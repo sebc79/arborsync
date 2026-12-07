@@ -1,6 +1,60 @@
-use arborsync_core::watch::{WatchEvent, WatchKind};
+use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+
+use anyhow::Context;
+use arborsync_core::CanonicalPath;
+use arborsync_core::watch::{LocalEvent, WatchEvent, WatchKind, to_local_events};
 use notify::event::{ModifyKind, RenameMode};
-use notify::{Event, EventKind};
+use notify::{Event, EventKind, RecursiveMode};
+use notify_debouncer_full::{DebounceEventResult, new_debouncer};
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_watch_loop<S>(
+    root: &Path,
+    debounce: Duration,
+    rescan_every: Duration,
+    rescan_on_arm: bool,
+    err_label: &str,
+    mut check_stop: impl FnMut() -> Option<S>,
+    mut map_path: impl FnMut(&Path) -> Option<CanonicalPath>,
+    mut on_event: impl FnMut(LocalEvent) -> anyhow::Result<()>,
+    mut on_rescan: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<Option<S>> {
+    if let Some(stop) = check_stop() {
+        return Ok(Some(stop));
+    }
+    let (tx, rx) = mpsc::channel::<DebounceEventResult>();
+    let mut debouncer = new_debouncer(debounce, None, tx)?;
+    debouncer
+        .watch(root, RecursiveMode::Recursive)
+        .with_context(|| format!("watch {}", root.display()))?;
+    if rescan_on_arm {
+        on_rescan()?;
+    }
+    loop {
+        if let Some(stop) = check_stop() {
+            return Ok(Some(stop));
+        }
+        match rx.recv_timeout(rescan_every) {
+            Ok(Ok(events)) => {
+                let (need_rescan, mapped) = classify(events);
+                if need_rescan {
+                    on_rescan()?;
+                }
+                for event in to_local_events(mapped, &mut map_path) {
+                    on_event(event)?;
+                }
+            }
+            Ok(Err(errs)) => {
+                log::warn!("{err_label}: {errs:?}");
+                on_rescan()?;
+            }
+            Err(RecvTimeoutError::Timeout) => on_rescan()?,
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
 
 pub fn classify(
     events: impl IntoIterator<Item = impl std::ops::Deref<Target = Event>>,

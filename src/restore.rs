@@ -1,11 +1,9 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
+use arborsync_core::RedbStorage;
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::restore::{pretend_lines, restore_prefix};
-use arborsync_core::{LoadedMaster, RedbStorage};
-
-const DEFAULT_CONFIG: &str = "/etc/arborsync/master.toml";
 
 pub fn run(
     config: Option<PathBuf>,
@@ -13,9 +11,7 @@ pub fn run(
     prefix: CanonicalPath,
     pretend: bool,
 ) -> anyhow::Result<()> {
-    let config_path = config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
-    let cfg = LoadedMaster::load(&config_path)
-        .with_context(|| format!("load {}", config_path.display()))?;
+    let (_, cfg) = crate::load_master_config(config)?;
     let source = std::fs::canonicalize(&source)
         .with_context(|| format!("source directory {}", source.display()))?;
     if pretend {

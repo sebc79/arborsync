@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,7 @@ use arborsync_core::hashing::{HashDone, HashNeed};
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::path::local_to_canonical;
 use arborsync_core::peers::{PeerView, report_period};
-use arborsync_core::protocol::{FrameError, ProtocolMessage};
+use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
     ApplyBulkPlan, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, WholeFileLater,
     fulfill_from_host, serve_peers,
@@ -25,15 +24,11 @@ use arborsync_core::transport::{
     stream_err,
 };
 use arborsync_core::tune::FulfillAdmission;
-use arborsync_core::watch::to_local_events;
-use arborsync_core::{CanonicalPath, LoadedSlave, RedbStorage, ReloadError, SlaveReload};
-use notify::RecursiveMode;
-use notify_debouncer_full::{DebounceEventResult, new_debouncer};
+use arborsync_core::{CanonicalPath, LoadedSlave, ReloadError, SlaveReload};
 use quinn::Connection;
-use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::reload::{apply_file_log_level, spawn_config_watch};
+use crate::reload::{ReloadTrigger, apply_file_log_level};
 
 type SharedSlave = Arc<Mutex<Slave<WholeFileLater>>>;
 
@@ -114,11 +109,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let pin = format_hex_key(&public_from_secret(&secret));
     log::info!("slave public key {pin}");
 
-    if let Some(parent) = cfg.db_path().parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let store = RedbStorage::open(cfg.db_path())
-        .with_context(|| format!("open cache {}", cfg.db_path().display()))?;
+    let store = crate::open_db(cfg.db_path(), "cache")?;
 
     let slave = Arc::new(Mutex::new(Slave::open(cfg, store, WholeFileLater)?));
     {
@@ -152,9 +143,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         &watch_gen,
     );
 
-    let mut hangup = signal(SignalKind::hangup())?;
-    let (cfg_tx, mut cfg_rx) = tokio::sync::mpsc::unbounded_channel();
-    spawn_config_watch(config_path.clone(), cfg_tx);
+    let mut reload = ReloadTrigger::new(config_path.clone())?;
 
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -162,8 +151,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             &secret,
             &slave,
             &mut work_rx,
-            &mut hangup,
-            &mut cfg_rx,
+            &mut reload,
             &config_path,
             &work_tx,
             &watch_gen,
@@ -179,14 +167,11 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             }
             Err(err) => {
                 log::warn!("{err:#}");
-                slave
-                    .lock()
-                    .expect("slave")
-                    .set_served_peers(PeerView::Waiting);
-                slave
-                    .lock()
-                    .expect("slave")
-                    .note_status_error(None, format!("{err:#}"));
+                {
+                    let mut guard = slave.lock().expect("slave");
+                    guard.set_served_peers(PeerView::Waiting);
+                    guard.note_status_error(None, format!("{err:#}"));
+                }
                 let deadline = std::time::Instant::now() + backoff;
                 let mut status_clock = crate::status::Clock::new();
                 loop {
@@ -200,11 +185,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                         _ = status_clock.wait(status_every) => {
                             let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len()));
                         }
-                        _ = hangup.recv() => {
-                            reload_slave_from_disk(&config_path, &slave, &work_tx, &watch_gen);
-                            break;
-                        }
-                        Some(()) = cfg_rx.recv() => {
+                        _ = reload.next() => {
                             reload_slave_from_disk(&config_path, &slave, &work_tx, &watch_gen);
                             break;
                         }
@@ -313,12 +294,12 @@ fn spawn_checkout_watchers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session(
     secret: &[u8; 32],
     slave: &SharedSlave,
     work: &mut tokio::sync::mpsc::UnboundedReceiver<Work>,
-    hangup: &mut Signal,
-    config_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    reload: &mut ReloadTrigger,
     config_path: &Path,
     work_tx: &UnboundedSender<Work>,
     watch_gen: &Arc<AtomicU64>,
@@ -400,14 +381,8 @@ async fn session(
         .expect("slave")
         .set_served_peers(PeerView::Waiting);
     let ack = loop {
-        match transport::read_frame(&mut recv).await {
-            Ok(SessionFrame::File(msg)) => break msg,
-            Ok(SessionFrame::Directory(view)) => {
-                slave.lock().expect("slave").set_served_peers(view);
-            }
-            Ok(SessionFrame::Report { .. }) => log::warn!("slave ignored a peer report"),
-            Err(err) if bad_peer(&err) => log::warn!("skipped peer frame: {err}"),
-            Err(err) => return Err(err.into()),
+        if let Some(msg) = handle_session_frame(transport::read_frame(&mut recv).await, slave)? {
+            break msg;
         }
     };
     outbound.ingest(slave, &conn, ack)?;
@@ -425,21 +400,9 @@ async fn session(
         let work_depth = work.len();
         tokio::select! {
             frame = transport::read_frame(&mut recv) => {
-                match frame {
-                    Ok(SessionFrame::File(msg)) => {
-                        outbound.ingest(slave, &conn, msg)?;
-                        offer_pending_hashes(slave, &mut hasher);
-                    }
-                    Ok(SessionFrame::Directory(view)) => {
-                        slave.lock().expect("slave").set_served_peers(view);
-                    }
-                    Ok(SessionFrame::Report { .. }) => {
-                        log::warn!("slave ignored a peer report");
-                    }
-                    Err(err) if bad_peer(&err) => {
-                        log::warn!("skipped peer frame: {err}");
-                    }
-                    Err(err) => return Err(err.into()),
+                if let Some(msg) = handle_session_frame(frame, slave)? {
+                    outbound.ingest(slave, &conn, msg)?;
+                    offer_pending_hashes(slave, &mut hasher);
                 }
             }
             incoming = conn.accept_uni() => {
@@ -517,17 +480,7 @@ async fn session(
                     }
                 }
             }
-            _ = hangup.recv() => {
-                apply_live_slave_reload(
-                    config_path,
-                    slave,
-                    work_tx,
-                    watch_gen,
-                    peer,
-                    &outbound.walk_tx,
-                )?;
-            }
-            Some(()) = config_rx.recv() => {
+            _ = reload.next() => {
                 apply_live_slave_reload(
                     config_path,
                     slave,
@@ -563,6 +516,50 @@ async fn session(
     }
 }
 
+fn handle_session_frame(
+    frame: Result<SessionFrame, TransportError>,
+    slave: &SharedSlave,
+) -> anyhow::Result<Option<ProtocolMessage>> {
+    match frame {
+        Ok(SessionFrame::File(msg)) => Ok(Some(msg)),
+        Ok(SessionFrame::Directory(view)) => {
+            slave.lock().expect("slave").set_served_peers(view);
+            Ok(None)
+        }
+        Ok(SessionFrame::Report { .. }) => {
+            log::warn!("slave ignored a peer report");
+            Ok(None)
+        }
+        Err(err) if crate::is_bad_peer(&err) => {
+            log::warn!("skipped peer frame: {err}");
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+enum CrawlReady {
+    Step,
+    Stat,
+    Idle,
+}
+
+fn crawl_readiness(slave: &Slave<WholeFileLater>, serving: bool, stat_busy: bool) -> CrawlReady {
+    if slave.crawl_has_pages() && slave.should_step_crawl(serving) {
+        return CrawlReady::Step;
+    }
+    if stat_busy || (serving && slave.crawl_has_pages()) {
+        return CrawlReady::Idle;
+    }
+    if slave.rescan_wants_stat() {
+        CrawlReady::Stat
+    } else if slave.should_step_crawl(serving) {
+        CrawlReady::Step
+    } else {
+        CrawlReady::Idle
+    }
+}
+
 fn kick_crawl(
     slave: &SharedSlave,
     outbound: &mut Outbound,
@@ -572,82 +569,62 @@ fn kick_crawl(
 ) -> anyhow::Result<()> {
     let serving = outbound.serving();
     let mut guard = slave.lock().expect("slave");
-    if guard.crawl_has_pages() && guard.should_step_crawl(serving) {
-        match guard.crawl_step() {
-            Ok(outs) => {
-                drop(guard);
-                outbound.enqueue(outs)?;
-                offer_pending_hashes(slave, hasher);
-            }
-            Err(SlaveError::UnknownCheckout(_)) => {}
-            Err(err) => return Err(err.into()),
-        }
-        return Ok(());
-    }
-    if *stat_busy || (serving && guard.crawl_has_pages()) {
-        return Ok(());
-    }
-    if guard.rescan_wants_stat() {
-        let batch = match guard.take_rescan_stats() {
-            Ok(batch) => batch,
-            Err(SlaveError::UnknownCheckout(_)) => return Ok(()),
-            Err(err) => return Err(err.into()),
-        };
-        if batch.is_empty() {
-            return Ok(());
-        }
-        *stat_busy = true;
-        drop(guard);
-        let tx = stat_tx.clone();
-        tokio::spawn(async move {
-            let stated = tokio::task::spawn_blocking(move || {
-                batch
-                    .into_iter()
-                    .map(RescanStat::inspect)
-                    .collect::<Vec<_>>()
-            })
-            .await;
-            match stated {
-                Ok(stated) => {
-                    if tx.send(stated).is_err() {
-                        log::warn!("rescan stat channel closed");
-                    }
+    match crawl_readiness(&guard, serving, *stat_busy) {
+        CrawlReady::Idle => Ok(()),
+        CrawlReady::Step => {
+            match guard.crawl_step() {
+                Ok(outs) => {
+                    drop(guard);
+                    outbound.enqueue(outs)?;
+                    offer_pending_hashes(slave, hasher);
                 }
-                Err(err) => log::warn!("rescan stat join: {err}"),
+                Err(SlaveError::UnknownCheckout(_)) => {}
+                Err(err) => return Err(err.into()),
             }
-        });
-        return Ok(());
-    }
-    if !guard.should_step_crawl(serving) {
-        return Ok(());
-    }
-    match guard.crawl_step() {
-        Ok(outs) => {
-            drop(guard);
-            outbound.enqueue(outs)?;
-            offer_pending_hashes(slave, hasher);
+            Ok(())
         }
-        Err(SlaveError::UnknownCheckout(_)) => {}
-        Err(err) => return Err(err.into()),
+        CrawlReady::Stat => {
+            let batch = match guard.take_rescan_stats() {
+                Ok(batch) => batch,
+                Err(SlaveError::UnknownCheckout(_)) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            };
+            if batch.is_empty() {
+                return Ok(());
+            }
+            *stat_busy = true;
+            drop(guard);
+            let tx = stat_tx.clone();
+            tokio::spawn(async move {
+                let stated = tokio::task::spawn_blocking(move || {
+                    batch
+                        .into_iter()
+                        .map(RescanStat::inspect)
+                        .collect::<Vec<_>>()
+                })
+                .await;
+                match stated {
+                    Ok(stated) => {
+                        if tx.send(stated).is_err() {
+                            log::warn!("rescan stat channel closed");
+                        }
+                    }
+                    Err(err) => log::warn!("rescan stat join: {err}"),
+                }
+            });
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 async fn wait_if_should_crawl(slave: &SharedSlave, serving: bool, stat_busy: bool) {
-    let guard = slave.lock().expect("slave");
-    if guard.crawl_has_pages() && guard.should_step_crawl(serving) {
-        return;
-    }
-    if stat_busy || (serving && guard.crawl_has_pages()) {
-        drop(guard);
+    let ready = {
+        let guard = slave.lock().expect("slave");
+        !matches!(crawl_readiness(&guard, serving, stat_busy), CrawlReady::Idle)
+    };
+    if !ready {
         std::future::pending::<()>().await;
-        return;
     }
-    if guard.should_step_crawl(serving) || guard.rescan_wants_stat() {
-        return;
-    }
-    drop(guard);
-    std::future::pending::<()>().await;
 }
 
 async fn next_outbound(
@@ -715,10 +692,6 @@ struct DueReport {
     seq: u64,
     pace: arborsync_core::peers::Pace,
     depth: arborsync_core::peers::QueueDepth,
-}
-
-fn bad_peer(err: &TransportError) -> bool {
-    matches!(err, TransportError::Frame(FrameError::BadPeer))
 }
 
 struct BulkDone {
@@ -872,41 +845,27 @@ impl Outbound {
                 fulfill_from_host(checkout_id, path, want_hash, &signature, &host)
             })
             .await;
-            let done = match reply {
+            let (result, control) = match reply {
                 Ok(Ok(Reply::Bulk(xfer))) => {
                     let bytes = xfer.body.len() as u64;
                     status.lock().expect("slave").note_bulk_out(bytes);
-                    let result = transport::write_bulk(&conn, &xfer)
-                        .await
-                        .map_err(|err| anyhow::anyhow!("{err:#}"));
-                    BulkDone {
-                        result,
-                        key,
-                        control: Vec::new(),
-                    }
+                    (
+                        transport::write_bulk(&conn, &xfer)
+                            .await
+                            .map_err(|err| anyhow::anyhow!("{err:#}")),
+                        Vec::new(),
+                    )
                 }
-                Ok(Ok(Reply::Send(control))) => BulkDone {
-                    result: Ok(()),
-                    key,
-                    control,
-                },
-                Ok(Ok(Reply::Hangup { reason })) => BulkDone {
-                    result: Err(anyhow::anyhow!("{reason}")),
-                    key,
-                    control: Vec::new(),
-                },
-                Ok(Err(err)) => BulkDone {
-                    result: Err(anyhow::anyhow!("{err}")),
-                    key,
-                    control: Vec::new(),
-                },
-                Err(err) => BulkDone {
-                    result: Err(anyhow::anyhow!("{err}")),
-                    key,
-                    control: Vec::new(),
-                },
+                Ok(Ok(Reply::Send(control))) => (Ok(()), control),
+                Ok(Ok(Reply::Hangup { reason })) => (Err(anyhow::anyhow!("{reason}")), Vec::new()),
+                Ok(Err(err)) => (Err(anyhow::anyhow!("{err}")), Vec::new()),
+                Err(err) => (Err(anyhow::anyhow!("{err}")), Vec::new()),
             };
-            let _ = tx.send(done);
+            let _ = tx.send(BulkDone {
+                result,
+                key,
+                control,
+            });
         });
         Ok(())
     }
@@ -971,6 +930,7 @@ fn signature_request_key(msg: &ProtocolMessage) -> Option<(String, CanonicalPath
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn watch_checkout(
     checkout: &str,
     local: &Path,
@@ -982,57 +942,38 @@ fn watch_checkout(
     watch_gen: &AtomicU64,
     start_gen: u64,
 ) -> anyhow::Result<WatchStop> {
-    if !still_this_checkout(slave, checkout, local, central) {
-        return Ok(WatchStop::Removed);
-    }
-    let (notify_tx, rx) = mpsc::channel::<DebounceEventResult>();
-    let mut debouncer = new_debouncer(debounce, None, notify_tx)?;
-    debouncer
-        .watch(local, RecursiveMode::Recursive)
-        .with_context(|| format!("watch {}", local.display()))?;
-
-    loop {
-        if !still_this_checkout(slave, checkout, local, central) {
-            return Ok(WatchStop::Removed);
-        }
-        if watch_gen.load(Ordering::Relaxed) != start_gen {
-            return Ok(WatchStop::Restart);
-        }
-        match rx.recv_timeout(rescan_every) {
-            Ok(Ok(events)) => {
-                let (need_rescan, mapped) = crate::watch::classify(events);
-                if need_rescan {
-                    tx.send(Work::Rescan {
-                        checkout: checkout.into(),
-                    })
-                    .context("session dropped")?;
-                }
-                let locals =
-                    to_local_events(mapped, |host| local_to_canonical(local, central, host).ok());
-                for event in locals {
-                    tx.send(Work::Local {
-                        checkout: checkout.into(),
-                        event,
-                    })
-                    .context("session dropped")?;
-                }
+    let label = format!("watch {checkout}");
+    let stopped = crate::watch::run_watch_loop(
+        local,
+        debounce,
+        rescan_every,
+        false,
+        &label,
+        || {
+            if !still_this_checkout(slave, checkout, local, central) {
+                Some(WatchStop::Removed)
+            } else if watch_gen.load(Ordering::Relaxed) != start_gen {
+                Some(WatchStop::Restart)
+            } else {
+                None
             }
-            Ok(Err(errs)) => {
-                log::warn!("watch {checkout}: {errs:?}");
-                tx.send(Work::Rescan {
-                    checkout: checkout.into(),
-                })
-                .context("session dropped")?;
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                tx.send(Work::Rescan {
-                    checkout: checkout.into(),
-                })
-                .context("session dropped")?;
-            }
-            Err(RecvTimeoutError::Disconnected) => return Ok(WatchStop::Restart),
-        }
-    }
+        },
+        |host| local_to_canonical(local, central, host).ok(),
+        |event| {
+            tx.send(Work::Local {
+                checkout: checkout.into(),
+                event,
+            })
+            .context("session dropped")
+        },
+        || {
+            tx.send(Work::Rescan {
+                checkout: checkout.into(),
+            })
+            .context("session dropped")
+        },
+    )?;
+    Ok(stopped.unwrap_or(WatchStop::Restart))
 }
 
 fn still_this_checkout(

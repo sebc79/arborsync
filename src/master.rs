@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,26 +14,57 @@ use arborsync_core::master::{
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::peers::report_period;
-use arborsync_core::protocol::{FrameError, ProtocolMessage};
+use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::transport::{
     self, AttemptLimiter, SessionFrame, TransportError, copy_bulk_body, listen, read_bulk_header,
     stream_err,
 };
-use arborsync_core::watch::to_local_events;
-use arborsync_core::{LoadedMaster, RedbStorage};
-use notify::RecursiveMode;
-use notify_debouncer_full::{DebounceEventResult, new_debouncer};
+use arborsync_core::LoadedMaster;
 use quinn::Incoming;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::reload::{apply_file_log_level, spawn_config_watch};
+use crate::reload::{ReloadTrigger, apply_file_log_level};
 
-const DEFAULT_CONFIG: &str = "/etc/arborsync/master.toml";
 const OUTBOX_BACKPRESSURE: usize = 32;
 
 type SharedMaster = Arc<Mutex<Master<WholeFileLater>>>;
+
+struct HashLimit {
+    inflight: AtomicUsize,
+    freed: Notify,
+}
+
+impl HashLimit {
+    fn new() -> Self {
+        Self {
+            inflight: AtomicUsize::new(0),
+            freed: Notify::new(),
+        }
+    }
+
+    async fn acquire(&self, master: &SharedMaster) {
+        loop {
+            let notified = self.freed.notified();
+            let cap = master.lock().expect("master").tune().hashing_workers().get();
+            let cur = self.inflight.load(Ordering::Acquire);
+            if cur < cap
+                && self
+                    .inflight
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&self) {
+        self.inflight.fetch_sub(1, Ordering::Release);
+        self.freed.notify_one();
+    }
+}
 
 struct SessionHandle {
     replaced: tokio::sync::watch::Sender<bool>,
@@ -46,9 +76,7 @@ pub fn run(config: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
-    let config_path = config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
-    let cfg = LoadedMaster::load(&config_path)
-        .with_context(|| format!("load {}", config_path.display()))?;
+    let (config_path, cfg) = crate::load_master_config(config)?;
     apply_file_log_level(cfg.log_level());
 
     let secret = read_static_key(cfg.master_key_path())
@@ -56,12 +84,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let pin = format_hex_key(&public_from_secret(&secret));
     log::info!("master public key {pin}");
 
-    if let Some(parent) = cfg.db_path().parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let store = RedbStorage::open(cfg.db_path())
-        .with_context(|| format!("open index {}", cfg.db_path().display()))?;
-
+    let store = crate::open_db(cfg.db_path(), "index")?;
     let listen_addr = cfg.listen_addr();
     let max_attempts = cfg.max_connection_attempts_per_minute();
 
@@ -85,7 +108,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let watched = master.clone();
     let watched_gen = watch_gen.clone();
     let rt = tokio::runtime::Handle::current();
-    let hash_inflight = Arc::new(AtomicU64::new(0));
+    let hash_limit = Arc::new(HashLimit::new());
     std::thread::spawn(move || {
         loop {
             let (debounce, rescan_every, start_gen) = {
@@ -103,12 +126,12 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                 &watched_gen,
                 start_gen,
                 &rt,
-                &hash_inflight,
+                &hash_limit,
             ) {
                 log::warn!("filesystem watcher stopped: {err}");
             }
             match rescan_off_lock(&watched) {
-                Ok(plan) => submit_master_hashes(&rt, &watched, &hash_inflight, plan.hash),
+                Ok(plan) => submit_master_hashes(&rt, &watched, &hash_limit, plan.hash),
                 Err(err) => log::warn!("rescan failed: {err}"),
             }
             log::warn!("rescanning and re-arming");
@@ -117,9 +140,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
     let limiter = Arc::new(Mutex::new(AttemptLimiter::new(max_attempts)));
     let sessions = Arc::new(Mutex::new(HashMap::<String, SessionHandle>::new()));
-    let mut hangup = signal(SignalKind::hangup())?;
-    let (cfg_tx, mut cfg_rx) = tokio::sync::mpsc::unbounded_channel();
-    spawn_config_watch(config_path.clone(), cfg_tx);
+    let mut reload = ReloadTrigger::new(config_path.clone())?;
     let mut status_clock = crate::status::Clock::new();
     let mut peer_clock = tokio::time::interval(report_period());
     peer_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -144,10 +165,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                     }
                 });
             }
-            _ = hangup.recv() => {
-                reload_master_from_disk(&config_path, &master, &limiter, &sessions, &watch_gen);
-            }
-            Some(()) = cfg_rx.recv() => {
+            _ = reload.next() => {
                 reload_master_from_disk(&config_path, &master, &limiter, &sessions, &watch_gen);
             }
             _ = status_clock.wait(status_every) => {
@@ -327,7 +345,7 @@ async fn accept_session(
     let session = async {
         let mut generation = 0u64;
         loop {
-            if drain_parked(&drive, &mut parked).await? {
+            if drive.drain_parked(&mut parked).await? {
                 break;
             }
             tokio::select! {
@@ -342,7 +360,7 @@ async fn accept_session(
                             let subscribed = matches!(msg, ProtocolMessage::Subscribe { .. });
                             if control_waits(&master, &msg) {
                                 parked.push_back(msg);
-                            } else if drive_control(&drive, &mut parked, msg).await? {
+                            } else if drive.drive_control(&mut parked, msg).await? {
                                 break;
                             }
                             if subscribed {
@@ -365,7 +383,7 @@ async fn accept_session(
                         Ok(SessionFrame::Directory(_)) => {
                             log::warn!("master ignored a peer directory");
                         }
-                        Err(err) if bad_peer(&err) => {
+                        Err(err) if crate::is_bad_peer(&err) => {
                             log::warn!("skipped peer frame: {err}");
                         }
                         Err(err) => return Err(err.into()),
@@ -397,7 +415,7 @@ async fn accept_session(
                         .lock()
                         .expect("master")
                         .end_apply_bulk(peer, &reply);
-                    if dispatch_master(&master, peer, &slave_id, &conn, &write_tx, reply, &limiter, ip)? {
+                    if drive.dispatch(reply)? {
                         break;
                     }
                 }
@@ -460,219 +478,174 @@ fn control_waits(master: &SharedMaster, msg: &ProtocolMessage) -> bool {
     }
 }
 
-async fn drain_parked(
-    drive: &SessionDrive<'_>,
-    parked: &mut VecDeque<ProtocolMessage>,
-) -> anyhow::Result<bool> {
-    let mut index = 0;
-    while index < parked.len() {
-        if control_waits(drive.master, &parked[index]) {
-            index += 1;
-            continue;
-        }
-        let msg = parked.remove(index).expect("parked index");
-        if drive_control(drive, parked, msg).await? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-async fn drive_control(
-    drive: &SessionDrive<'_>,
-    parked: &mut VecDeque<ProtocolMessage>,
-    msg: ProtocolMessage,
-) -> anyhow::Result<bool> {
-    if control_waits(drive.master, &msg) {
-        parked.push_back(msg);
-        return Ok(false);
-    }
-    if let ProtocolMessage::SignatureRequest {
-        checkout_id,
-        path,
-        want_hash,
-        signature,
-    } = msg
-    {
-        let plan = drive.master.lock().expect("master").plan_fulfill(
-            drive.peer,
-            checkout_id,
-            path,
-            want_hash,
-            signature,
-        )?;
-        return match plan {
-            FulfillPlan::Send(out) => dispatch_master(
-                drive.master,
-                drive.peer,
-                drive.slave_id,
-                drive.conn,
-                drive.write_tx,
-                Reply::Send(out),
-                drive.limiter,
-                drive.ip,
-            ),
-            job @ FulfillPlan::BulkHost { .. } => {
-                let conn = drive.conn.clone();
-                let write_tx = drive.write_tx.clone();
-                tokio::spawn(async move {
-                    match tokio::task::spawn_blocking(move || job.run()).await {
-                        Ok(Ok(Reply::Bulk(xfer))) => {
-                            if let Err(err) = transport::write_bulk(&conn, &xfer).await {
-                                log::warn!("master bulk send: {err:#}");
-                            }
-                        }
-                        Ok(Ok(Reply::Send(out))) => {
-                            if let Err(err) = fulfill_control(&write_tx, out) {
-                                log::warn!("master fulfill: {err:#}");
-                            }
-                        }
-                        Ok(Ok(Reply::SendMany(msgs))) => {
-                            if let Err(err) = enqueue_control(&write_tx, msgs) {
-                                log::warn!("master fulfill: {err:#}");
-                            }
-                        }
-                        Ok(Ok(Reply::Quiet)) => {}
-                        Ok(Ok(Reply::Hangup { reason, .. })) => {
-                            log::warn!("master fulfill hangup: {reason}");
-                        }
-                        Ok(Err(err)) => log::warn!("master fulfill: {err}"),
-                        Err(err) => log::warn!("master fulfill join: {err}"),
-                    }
-                });
-                Ok(false)
+impl SessionDrive<'_> {
+    async fn drain_parked(&self, parked: &mut VecDeque<ProtocolMessage>) -> anyhow::Result<bool> {
+        let mut index = 0;
+        while index < parked.len() {
+            if control_waits(self.master, &parked[index]) {
+                index += 1;
+                continue;
             }
-        };
+            let msg = parked.remove(index).expect("parked index");
+            if self.drive_control(parked, msg).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    if let ProtocolMessage::Delete {
-        checkout_id,
-        path,
-        basis,
-    } = msg
-    {
-        let prepared = drive.master.lock().expect("master").prepare_delete(
-            drive.peer,
-            checkout_id,
-            path,
-            basis,
-        )?;
-        return match prepared {
-            PreparedDelete::Later {
+    async fn drive_control(
+        &self,
+        parked: &mut VecDeque<ProtocolMessage>,
+        msg: ProtocolMessage,
+    ) -> anyhow::Result<bool> {
+        if control_waits(self.master, &msg) {
+            parked.push_back(msg);
+            return Ok(false);
+        }
+        match msg {
+            ProtocolMessage::SignatureRequest {
+                checkout_id,
+                path,
+                want_hash,
+                signature,
+            } => {
+                let plan = self.master.lock().expect("master").plan_fulfill(
+                    self.peer,
+                    checkout_id,
+                    path,
+                    want_hash,
+                    signature,
+                )?;
+                match plan {
+                    FulfillPlan::Send(out) => self.dispatch(Reply::Send(out)),
+                    job @ FulfillPlan::BulkHost { .. } => {
+                        let conn = self.conn.clone();
+                        let write_tx = self.write_tx.clone();
+                        tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(move || job.run()).await {
+                                Ok(Ok(Reply::Bulk(xfer))) => {
+                                    if let Err(err) = transport::write_bulk(&conn, &xfer).await {
+                                        log::warn!("master bulk send: {err:#}");
+                                    }
+                                }
+                                Ok(Ok(Reply::Send(out))) => {
+                                    if let Err(err) = enqueue_control(&write_tx, vec![out]) {
+                                        log::warn!("master fulfill: {err:#}");
+                                    }
+                                }
+                                Ok(Ok(Reply::SendMany(msgs))) => {
+                                    if let Err(err) = enqueue_control(&write_tx, msgs) {
+                                        log::warn!("master fulfill: {err:#}");
+                                    }
+                                }
+                                Ok(Ok(Reply::Quiet)) => {}
+                                Ok(Ok(Reply::Hangup { reason, .. })) => {
+                                    log::warn!("master fulfill hangup: {reason}");
+                                }
+                                Ok(Err(err)) => log::warn!("master fulfill: {err}"),
+                                Err(err) => log::warn!("master fulfill join: {err}"),
+                            }
+                        });
+                        Ok(false)
+                    }
+                }
+            }
+            ProtocolMessage::Delete {
                 checkout_id,
                 path,
                 basis,
             } => {
-                parked.push_back(ProtocolMessage::Delete {
+                let prepared = self.master.lock().expect("master").prepare_delete(
+                    self.peer,
                     checkout_id,
                     path,
                     basis,
-                });
+                )?;
+                match prepared {
+                    PreparedDelete::Later {
+                        checkout_id,
+                        path,
+                        basis,
+                    } => {
+                        parked.push_back(ProtocolMessage::Delete {
+                            checkout_id,
+                            path,
+                            basis,
+                        });
+                        Ok(false)
+                    }
+                    PreparedDelete::Reply(out) => self.dispatch(Reply::Send(out)),
+                    PreparedDelete::Reclaim { reply, root, path } => {
+                        let hangup = self.dispatch(Reply::Send(reply))?;
+                        let master = self.master.clone();
+                        let ready = self.wipe_ready.clone();
+                        let logged = path.clone();
+                        tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(move || reclaim_tree(&root, &path))
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.as_str()),
+                                Err(err) => log::warn!("reclaim {}: {err}", logged.as_str()),
+                            }
+                            master.lock().expect("master").finish_wipe(&logged);
+                            ready.notify_waiters();
+                        });
+                        Ok(hangup)
+                    }
+                }
+            }
+            other => {
+                let reply = self
+                    .master
+                    .lock()
+                    .expect("master")
+                    .handle(self.peer, other)?;
+                self.dispatch(reply)
+            }
+        }
+    }
+
+    fn dispatch(&self, reply: Reply) -> anyhow::Result<bool> {
+        match reply {
+            Reply::Hangup { reason, rate_limit } => {
+                if rate_limit {
+                    self.limiter
+                        .lock()
+                        .expect("limiter")
+                        .allow(self.ip, Instant::now());
+                }
+                log::info!("hangup {}: {reason}", self.slave_id);
+                self.master.lock().expect("master").disconnect(self.peer);
+                Ok(true)
+            }
+            Reply::Quiet => {
+                flush_outbox(self.master, self.peer, self.write_tx)?;
                 Ok(false)
             }
-            PreparedDelete::Reply(out) => dispatch_master(
-                drive.master,
-                drive.peer,
-                drive.slave_id,
-                drive.conn,
-                drive.write_tx,
-                Reply::Send(out),
-                drive.limiter,
-                drive.ip,
-            ),
-            PreparedDelete::Reclaim { reply, root, path } => {
-                let hangup = dispatch_master(
-                    drive.master,
-                    drive.peer,
-                    drive.slave_id,
-                    drive.conn,
-                    drive.write_tx,
-                    Reply::Send(reply),
-                    drive.limiter,
-                    drive.ip,
-                )?;
-                let master = drive.master.clone();
-                let ready = drive.wipe_ready.clone();
-                let logged = path.clone();
+            Reply::Send(out) => {
+                enqueue_control(self.write_tx, vec![out])?;
+                flush_outbox(self.master, self.peer, self.write_tx)?;
+                Ok(false)
+            }
+            Reply::SendMany(msgs) => {
+                enqueue_control(self.write_tx, msgs)?;
+                flush_outbox(self.master, self.peer, self.write_tx)?;
+                Ok(false)
+            }
+            Reply::Bulk(xfer) => {
+                let conn = self.conn.clone();
                 tokio::spawn(async move {
-                    match tokio::task::spawn_blocking(move || reclaim_tree(&root, &path)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.as_str()),
-                        Err(err) => log::warn!("reclaim {}: {err}", logged.as_str()),
+                    if let Err(err) = transport::write_bulk(&conn, &xfer).await {
+                        log::warn!("master bulk send: {err:#}");
                     }
-                    master.lock().expect("master").finish_wipe(&logged);
-                    ready.notify_waiters();
                 });
-                Ok(hangup)
+                flush_outbox(self.master, self.peer, self.write_tx)?;
+                Ok(false)
             }
-        };
-    }
-
-    let reply = drive
-        .master
-        .lock()
-        .expect("master")
-        .handle(drive.peer, msg)?;
-    dispatch_master(
-        drive.master,
-        drive.peer,
-        drive.slave_id,
-        drive.conn,
-        drive.write_tx,
-        reply,
-        drive.limiter,
-        drive.ip,
-    )
-}
-
-fn dispatch_master(
-    master: &SharedMaster,
-    peer: [u8; 32],
-    slave_id: &str,
-    conn: &quinn::Connection,
-    write_tx: &UnboundedSender<Vec<ProtocolMessage>>,
-    reply: Reply,
-    limiter: &Mutex<AttemptLimiter>,
-    ip: std::net::IpAddr,
-) -> anyhow::Result<bool> {
-    match reply {
-        Reply::Hangup { reason, rate_limit } => {
-            if rate_limit {
-                limiter.lock().expect("limiter").allow(ip, Instant::now());
-            }
-            log::info!("hangup {slave_id}: {reason}");
-            master.lock().expect("master").disconnect(peer);
-            Ok(true)
-        }
-        Reply::Quiet => {
-            flush_outbox(master, peer, write_tx)?;
-            Ok(false)
-        }
-        Reply::Send(out) => {
-            enqueue_control(write_tx, vec![out])?;
-            flush_outbox(master, peer, write_tx)?;
-            Ok(false)
-        }
-        Reply::SendMany(msgs) => {
-            enqueue_control(write_tx, msgs)?;
-            flush_outbox(master, peer, write_tx)?;
-            Ok(false)
-        }
-        Reply::Bulk(xfer) => {
-            let conn = conn.clone();
-            tokio::spawn(async move {
-                if let Err(err) = transport::write_bulk(&conn, &xfer).await {
-                    log::warn!("master bulk send: {err:#}");
-                }
-            });
-            flush_outbox(master, peer, write_tx)?;
-            Ok(false)
         }
     }
-}
-
-fn bad_peer(err: &TransportError) -> bool {
-    matches!(err, TransportError::Frame(FrameError::BadPeer))
 }
 
 async fn write_directory(
@@ -714,13 +687,6 @@ fn enqueue_control(
         .map_err(|_| anyhow::anyhow!("control writer closed"))
 }
 
-fn fulfill_control(
-    write_tx: &UnboundedSender<Vec<ProtocolMessage>>,
-    out: ProtocolMessage,
-) -> anyhow::Result<()> {
-    enqueue_control(write_tx, vec![out])
-}
-
 fn rescan_off_lock(master: &SharedMaster) -> anyhow::Result<arborsync_core::HashPlan> {
     let (root, store) = {
         let guard = master.lock().expect("master");
@@ -737,67 +703,44 @@ fn watch_central(
     watch_gen: &AtomicU64,
     start_gen: u64,
     rt: &tokio::runtime::Handle,
-    hash_inflight: &Arc<AtomicU64>,
+    hash_limit: &Arc<HashLimit>,
 ) -> anyhow::Result<()> {
     let root = master.lock().expect("master").central_root().to_path_buf();
-    let (tx, rx) = mpsc::channel::<DebounceEventResult>();
-    let mut debouncer = new_debouncer(debounce, None, tx)?;
-    debouncer
-        .watch(&root, RecursiveMode::Recursive)
-        .with_context(|| format!("watch {}", root.display()))?;
-    submit_master_hashes(rt, master, hash_inflight, rescan_off_lock(master)?.hash);
-
-    loop {
-        if watch_gen.load(Ordering::Relaxed) != start_gen {
-            return Ok(());
-        }
-        match rx.recv_timeout(rescan_every) {
-            Ok(Ok(events)) => {
-                let (need_rescan, mapped) = crate::watch::classify(events);
-                if need_rescan {
-                    submit_master_hashes(rt, master, hash_inflight, rescan_off_lock(master)?.hash);
-                }
-                let locals = to_local_events(mapped, |host| host_to_canonical(&root, host).ok());
-                for event in locals {
-                    let plan = master.lock().expect("master").plan_local(event)?;
-                    submit_master_hashes(rt, master, hash_inflight, plan.hash);
-                }
-            }
-            Ok(Err(errs)) => {
-                log::warn!("watch error, rescanning: {errs:?}");
-                submit_master_hashes(rt, master, hash_inflight, rescan_off_lock(master)?.hash);
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                submit_master_hashes(rt, master, hash_inflight, rescan_off_lock(master)?.hash)
-            }
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-        }
-    }
+    crate::watch::run_watch_loop(
+        &root,
+        debounce,
+        rescan_every,
+        true,
+        "watch error, rescanning",
+        || (watch_gen.load(Ordering::Relaxed) != start_gen).then_some(()),
+        |host| host_to_canonical(&root, host).ok(),
+        |event| {
+            let plan = master.lock().expect("master").plan_local(event)?;
+            submit_master_hashes(rt, master, hash_limit, plan.hash);
+            Ok(())
+        },
+        || {
+            submit_master_hashes(rt, master, hash_limit, rescan_off_lock(master)?.hash);
+            Ok(())
+        },
+    )?;
+    Ok(())
 }
 
 fn submit_master_hashes(
     rt: &tokio::runtime::Handle,
     master: &SharedMaster,
-    inflight: &Arc<AtomicU64>,
+    limit: &Arc<HashLimit>,
     needs: Vec<HashNeed>,
 ) {
     for need in needs {
         let master = master.clone();
-        let inflight = inflight.clone();
+        let limit = limit.clone();
         rt.spawn(async move {
-            let cap = master
-                .lock()
-                .expect("master")
-                .tune()
-                .hashing_workers()
-                .get() as u64;
-            while inflight.load(Ordering::Relaxed) >= cap {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            inflight.fetch_add(1, Ordering::Relaxed);
+            limit.acquire(&master).await;
             master.lock().expect("master").start_hashed(&need.key);
             let done = tokio::task::spawn_blocking(move || need.run()).await;
-            inflight.fetch_sub(1, Ordering::Relaxed);
+            limit.release();
             match done {
                 Ok(mut done) => loop {
                     let follow = {
@@ -835,7 +778,7 @@ fn submit_master_hashes(
 mod tests {
     use std::sync::Mutex;
 
-    use super::{fulfill_control, release_session};
+    use super::{enqueue_control, release_session};
     use arborsync_core::LoadedMaster;
     use arborsync_core::config::SlaveAcl;
     use arborsync_core::keys::format_hex_key;
@@ -852,7 +795,7 @@ mod tests {
             code: "missing_hash".into(),
             message: "/src/gone".into(),
         };
-        fulfill_control(&tx, msg.clone()).unwrap();
+        enqueue_control(&tx, vec![msg.clone()]).unwrap();
         assert_eq!(
             rx.try_recv().ok(),
             Some(vec![msg]),

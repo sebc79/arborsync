@@ -11,48 +11,53 @@ use arborsync_core::path::{
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::{LoadedMaster, LoadedSlave};
 
-const DEFAULT_MASTER_CONFIG: &str = "/etc/arborsync/master.toml";
-
 pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
-    let config_path = config.unwrap_or_else(|| PathBuf::from(DEFAULT_MASTER_CONFIG));
+    let config_path = config.unwrap_or_else(|| PathBuf::from(crate::DEFAULT_MASTER_CONFIG));
     let text = fs::read_to_string(&config_path)
         .with_context(|| format!("read {}", config_path.display()))?;
-    if text.contains("central_root") {
-        dump_master(&config_path, &path)
-    } else if text.contains("slave_id") {
-        dump_slave(&config_path, &path)
-    } else {
-        anyhow::bail!(
-            "{} is neither a master nor a slave config",
-            config_path.display()
-        )
-    }
-}
-
-fn dump_master(config_path: &Path, arg: &Path) -> anyhow::Result<()> {
-    let cfg = LoadedMaster::load(config_path)
-        .with_context(|| format!("load {}", config_path.display()))?;
-    let root = existing_root(cfg.central_root());
-    let (central, host) = master_path(&root, arg)?;
-    let snap = snapshot(cfg.db_path())?;
-    println!("role=master");
-    println!("central_root={}", root.display());
-    println!("db={}", cfg.db_path().display());
+    let (role, root_key, root_val, db_path, checkout_label, checkout, central, host) =
+        if text.contains("central_root") {
+            let cfg = LoadedMaster::load(&config_path)
+                .with_context(|| format!("load {}", config_path.display()))?;
+            let root = existing_root(cfg.central_root());
+            let (central, host) = master_path(&root, &path)?;
+            (
+                "master",
+                "central_root",
+                root,
+                cfg.db_path().to_path_buf(),
+                "-".to_string(),
+                CheckoutId::master(),
+                central,
+                host,
+            )
+        } else if text.contains("slave_id") {
+            let cfg = LoadedSlave::load(&config_path)
+                .with_context(|| format!("load {}", config_path.display()))?;
+            let (checkout, central, host, local) = slave_path(&cfg, &path)?;
+            let label = checkout.as_str().to_string();
+            (
+                "slave",
+                "local",
+                local,
+                cfg.db_path().to_path_buf(),
+                label,
+                checkout,
+                central,
+                host,
+            )
+        } else {
+            anyhow::bail!(
+                "{} is neither a master nor a slave config",
+                config_path.display()
+            );
+        };
+    let snap = snapshot(&db_path)?;
+    println!("role={role}");
+    println!("{root_key}={}", root_val.display());
+    println!("db={}", db_path.display());
     println!("snapshot={}", snap.label);
-    println!("checkout=-");
-    print_record(&snap.store, &CheckoutId::master(), &central, &host)
-}
-
-fn dump_slave(config_path: &Path, arg: &Path) -> anyhow::Result<()> {
-    let cfg = LoadedSlave::load(config_path)
-        .with_context(|| format!("load {}", config_path.display()))?;
-    let (checkout, central, host, local) = slave_path(&cfg, arg)?;
-    let snap = snapshot(cfg.db_path())?;
-    println!("role=slave");
-    println!("local={}", local.display());
-    println!("db={}", cfg.db_path().display());
-    println!("snapshot={}", snap.label);
-    println!("checkout={}", checkout.as_str());
+    println!("checkout={checkout_label}");
     print_record(&snap.store, &checkout, &central, &host)
 }
 
@@ -77,7 +82,7 @@ fn snapshot(db: &Path) -> anyhow::Result<Snapshot> {
             label: "live",
             copy: None,
         }),
-        Err(err) if database_locked(&err) => {
+        Err(err) if err.is_index_locked() => {
             let copy =
                 std::env::temp_dir().join(format!("arborsync-path-{}.redb", std::process::id()));
             fs::copy(db, &copy).with_context(|| format!("copy locked index {}", db.display()))?;
@@ -91,10 +96,6 @@ fn snapshot(db: &Path) -> anyhow::Result<Snapshot> {
         }
         Err(err) => Err(err).with_context(|| format!("open index {}", db.display())),
     }
-}
-
-fn database_locked(err: &impl std::fmt::Display) -> bool {
-    err.to_string().contains("already open")
 }
 
 fn print_record(
@@ -125,22 +126,24 @@ fn print_record(
         Disk::Error { message } => println!("disk=error {message}"),
         Disk::Here(meta) => println!("disk={}", meta_fields(meta)),
     }
-    match &indexed {
-        None => println!("index=absent"),
-        Some(meta) => println!("index={}", meta_fields(meta)),
-    }
-    match dir_node {
-        None => println!("dir_node=absent"),
-        Some(node) => println!("dir_node={}", format_hex_key(node.as_bytes())),
-    }
-    match last_synced {
-        None => println!("last_synced=absent"),
-        Some(node) => println!("last_synced={}", format_hex_key(node.as_bytes())),
-    }
-    match last_content {
-        None => println!("last_synced_content=absent"),
-        Some(hash) => println!("last_synced_content={}", format_hex_key(hash.as_bytes())),
-    }
+    println!(
+        "index={}",
+        indexed
+            .as_ref()
+            .map_or_else(|| "absent".into(), meta_fields)
+    );
+    let hex_opt = |bytes: Option<&[u8; 32]>| {
+        bytes.map_or_else(|| "absent".into(), format_hex_key)
+    };
+    println!("dir_node={}", hex_opt(dir_node.as_ref().map(|n| n.as_bytes())));
+    println!(
+        "last_synced={}",
+        hex_opt(last_synced.as_ref().map(|n| n.as_bytes()))
+    );
+    println!(
+        "last_synced_content={}",
+        hex_opt(last_content.as_ref().map(|h| h.as_bytes()))
+    );
     println!(
         "disk_index={}",
         match (&disk, &indexed) {
@@ -173,9 +176,6 @@ enum Disk {
 fn read_disk(host: &Path) -> anyhow::Result<Disk> {
     match fs::symlink_metadata(host) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Disk::Absent),
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(Disk::Error {
-            message: err.to_string(),
-        }),
         Err(err) => Ok(Disk::Error {
             message: err.to_string(),
         }),

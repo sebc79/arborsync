@@ -21,7 +21,6 @@ libc = "0.2"
 log = "0.4"
 notify = "8"
 notify-debouncer-full = "0.5"
-notify-debouncer-mini = "0.5"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
 quinn-hyphae = "0.1.0-beta.0"
 redb = "2"
@@ -53,7 +52,6 @@ env_logger.workspace = true
 log.workspace = true
 notify.workspace = true
 notify-debouncer-full.workspace = true
-notify-debouncer-mini.workspace = true
 quinn.workspace = true
 tokio.workspace = true
 

@@ -1,9 +1,31 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use notify_debouncer_mini::new_debouncer;
-use notify_debouncer_mini::notify::RecursiveMode;
-use tokio::sync::mpsc::UnboundedSender;
+use notify::RecursiveMode;
+use notify_debouncer_full::new_debouncer;
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+pub struct ReloadTrigger {
+    hangup: Signal,
+    cfg_rx: UnboundedReceiver<()>,
+}
+
+impl ReloadTrigger {
+    pub fn new(path: PathBuf) -> anyhow::Result<Self> {
+        let hangup = signal(SignalKind::hangup())?;
+        let (cfg_tx, cfg_rx) = unbounded_channel();
+        spawn_config_watch(path, cfg_tx);
+        Ok(Self { hangup, cfg_rx })
+    }
+
+    pub async fn next(&mut self) {
+        tokio::select! {
+            _ = self.hangup.recv() => {}
+            Some(()) = self.cfg_rx.recv() => {}
+        }
+    }
+}
 
 pub fn apply_file_log_level(level: &str) {
     if std::env::var_os("ARBORSYNC_LOG_LEVEL").is_some() {
@@ -53,21 +75,21 @@ fn watch_config(path: &Path, tx: &UnboundedSender<()>) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("config path {} has no parent", path.display()))?;
     let name = path.file_name().map(|name| name.to_owned());
     let (notify_tx, rx) = std::sync::mpsc::channel();
-    let mut debouncer = new_debouncer(Duration::from_millis(200), notify_tx)?;
-    debouncer
-        .watcher()
-        .watch(parent, RecursiveMode::NonRecursive)?;
+    let mut debouncer = new_debouncer(Duration::from_millis(200), None, notify_tx)?;
+    debouncer.watch(parent, RecursiveMode::NonRecursive)?;
     while let Ok(result) = rx.recv() {
         match result {
             Ok(events) => {
-                if events
-                    .iter()
-                    .any(|event| event.path.file_name() == name.as_deref())
-                {
+                if events.iter().any(|event| {
+                    event
+                        .paths
+                        .iter()
+                        .any(|path| path.file_name() == name.as_deref())
+                }) {
                     let _ = tx.send(());
                 }
             }
-            Err(err) => log::warn!("config watch: {err}"),
+            Err(errs) => log::warn!("config watch: {errs:?}"),
         }
     }
     Ok(())
