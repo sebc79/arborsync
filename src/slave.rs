@@ -21,8 +21,8 @@ use arborsync_core::slave::{
 };
 use arborsync_core::status::SlaveStatus;
 use arborsync_core::transport::{
-    SessionFrame, Transport, TransportError, client_endpoint, connect, copy_bulk_body,
-    read_bulk_header, stream_err,
+    self, SessionFrame, TransportError, client_endpoint, connect, copy_bulk_body, read_bulk_header,
+    stream_err,
 };
 use arborsync_core::tune::FulfillAdmission;
 use arborsync_core::watch::to_local_events;
@@ -335,13 +335,13 @@ async fn session(
 
     let endpoint = client_endpoint(secret)?;
     let conn = connect(&endpoint, addr).await?;
-    let peer = conn.peer_static_key()?;
+    let peer = transport::peer_static_key(&conn)?;
     if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
         anyhow::bail!("{reason}");
     }
 
-    let (mut send, mut recv) = conn.open_control().await?;
-    Connection::write_control(&mut send, &subscribe).await?;
+    let (mut send, mut recv) = transport::open_control(&conn).await?;
+    transport::write_frame(&mut send, &SessionFrame::File(subscribe)).await?;
     let (urgent_tx, mut urgent_rx) = unbounded_channel::<ProtocolMessage>();
     let (walk_tx, mut walk_rx) = unbounded_channel::<ProtocolMessage>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
@@ -356,7 +356,7 @@ async fn session(
                     }
                     let due = report_rx.borrow_and_update().clone();
                     if let Some(due) = due {
-                        if let Err(err) = Connection::write_frame(
+                        if let Err(err) = transport::write_frame(
                             &mut send,
                             &SessionFrame::Report {
                                 seq: due.seq,
@@ -376,7 +376,7 @@ async fn session(
                         return;
                     };
                     if let Err(err) =
-                        Connection::write_frame(&mut send, &SessionFrame::File(msg)).await
+                        transport::write_frame(&mut send, &SessionFrame::File(msg)).await
                     {
                         let _ = write_err_tx.send(err);
                         return;
@@ -400,7 +400,7 @@ async fn session(
         .expect("slave")
         .set_served_peers(PeerView::Waiting);
     let ack = loop {
-        match Connection::read_frame(&mut recv).await {
+        match transport::read_frame(&mut recv).await {
             Ok(SessionFrame::File(msg)) => break msg,
             Ok(SessionFrame::Directory(view)) => {
                 slave.lock().expect("slave").set_served_peers(view);
@@ -424,7 +424,7 @@ async fn session(
         let status_every = slave.lock().expect("slave").status_interval_seconds();
         let work_depth = work.len();
         tokio::select! {
-            frame = Connection::read_frame(&mut recv) => {
+            frame = transport::read_frame(&mut recv) => {
                 match frame {
                     Ok(SessionFrame::File(msg)) => {
                         outbound.ingest(slave, &conn, msg)?;
@@ -767,7 +767,7 @@ impl Outbound {
         let Some(status) = emit_slave_status(slave, link) else {
             return;
         };
-        Transport::send_datagram(conn, &status.gauge(self.gauge_seq).encode());
+        transport::send_datagram(conn, &status.gauge(self.gauge_seq).encode());
         self.gauge_seq += 1;
     }
 
@@ -887,8 +887,7 @@ impl Outbound {
                 Ok(Ok(Reply::Bulk(xfer))) => {
                     let bytes = xfer.body.len() as u64;
                     status.lock().expect("slave").note_bulk_out(bytes);
-                    let result = conn
-                        .write_bulk(&xfer)
+                    let result = transport::write_bulk(&conn, &xfer)
                         .await
                         .map_err(|err| anyhow::anyhow!("{err:#}"));
                     BulkDone {

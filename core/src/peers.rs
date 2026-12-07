@@ -6,11 +6,15 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 
 use crate::config::is_slave_id;
-use crate::protocol::{FrameError, MAX_CONTROL_FRAME, ProtocolMessage, decode_control};
+use crate::protocol::{
+    FrameError, MAX_CONTROL_FRAME, ProtocolMessage, decode_control, encode_control, frame_payload,
+    split_frame,
+};
 use crate::status::{Flow, Health, Queues, classify};
 
 const REPORT_PERIOD: Duration = Duration::from_secs(5);
@@ -23,10 +27,8 @@ const PEER_MAGIC: &[u8] = b"asp1";
 const VIEW_MAGIC: &[u8] = b"aspv";
 const TAG_DIRECTORY: u8 = 1;
 const TAG_REPORT: u8 = 2;
-const TAG_WAITING: u8 = 0;
-const TAG_CURRENT: u8 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PeerName(String);
 
 impl PeerName {
@@ -39,14 +41,16 @@ impl PeerName {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Presence {
     Connected,
+    #[default]
     Disconnected,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pace {
+    #[default]
     Idle,
     Busy,
     Stuck,
@@ -60,26 +64,9 @@ impl Pace {
             Self::Stuck => "stuck",
         }
     }
-
-    fn tag(self) -> u8 {
-        match self {
-            Self::Idle => 1,
-            Self::Busy => 2,
-            Self::Stuck => 3,
-        }
-    }
-
-    fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            1 => Some(Self::Idle),
-            2 => Some(Self::Busy),
-            3 => Some(Self::Stuck),
-            _ => None,
-        }
-    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct QueueDepth(u32);
 
 impl QueueDepth {
@@ -92,7 +79,7 @@ impl QueueDepth {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSync {
     pub name: PeerName,
     pub presence: Presence,
@@ -103,7 +90,7 @@ pub struct PeerSync {
 
 /// `Waiting` means this link has no directory yet.
 /// `Current` with an empty vec means the directory arrived and named nobody else.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerView {
     Waiting,
     Current(Vec<PeerSync>),
@@ -116,6 +103,24 @@ impl PeerView {
         };
         peers.iter().find(|peer| peer.name.as_str() == name)
     }
+
+    fn names_valid(&self) -> bool {
+        match self {
+            Self::Waiting => true,
+            Self::Current(peers) => peers.iter().all(|peer| is_slave_id(peer.name.as_str())),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionFrame {
+    File(ProtocolMessage),
+    Directory(PeerView),
+    Report {
+        seq: u64,
+        pace: Pace,
+        depth: QueueDepth,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -138,10 +143,8 @@ pub fn query_peers(socket: &Path) -> Result<PeerView, PeerError> {
     }
     let mut payload = vec![0u8; len];
     read_exact(&mut stream, &mut payload)?;
-    let Some(body) = payload.strip_prefix(VIEW_MAGIC) else {
-        return Err(PeerError::BadFrame);
-    };
-    decode_view(body).map_err(|_| PeerError::BadFrame)
+    let body = payload.strip_prefix(VIEW_MAGIC).ok_or(PeerError::BadFrame)?;
+    decode_view(body).ok_or(PeerError::BadFrame)
 }
 
 fn read_exact(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), PeerError> {
@@ -188,7 +191,7 @@ pub(crate) fn serve_peers(
     }))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SelfReport {
     pub seq: u64,
     pub pace: Pace,
@@ -219,6 +222,7 @@ pub(crate) fn queue_depth(queues: &Queues) -> QueueDepth {
     QueueDepth::from_units(units)
 }
 
+#[derive(Default)]
 struct Card {
     presence: Presence,
     reported: Pace,
@@ -229,20 +233,6 @@ struct Card {
     heard_at: Option<Instant>,
 }
 
-impl Card {
-    fn absent() -> Self {
-        Self {
-            presence: Presence::Disconnected,
-            reported: Pace::Idle,
-            depth: QueueDepth::from_units(0),
-            generation: 0,
-            last_seq: 0,
-            accept_restart: false,
-            heard_at: None,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct PeerBoard {
     cards: BTreeMap<PeerName, Card>,
@@ -250,10 +240,9 @@ pub(crate) struct PeerBoard {
 
 impl PeerBoard {
     pub(crate) fn sync_acl(&mut self, ids: &[PeerName]) {
-        let keep: BTreeMap<PeerName, ()> = ids.iter().map(|id| (id.clone(), ())).collect();
-        self.cards.retain(|id, _| keep.contains_key(id));
+        self.cards.retain(|id, _| ids.contains(id));
         for id in ids {
-            self.cards.entry(id.clone()).or_insert_with(Card::absent);
+            self.cards.entry(id.clone()).or_default();
         }
     }
 
@@ -288,10 +277,8 @@ impl PeerBoard {
         if generation == 0 || card.generation != generation {
             return false;
         }
-        if !card.accept_restart {
-            if report.seq == card.last_seq || report.seq < card.last_seq {
-                return false;
-            }
+        if !card.accept_restart && report.seq <= card.last_seq {
+            return false;
         }
         let before = snapshot(id, card, now);
         card.accept_restart = false;
@@ -331,195 +318,69 @@ fn snapshot(name: &PeerName, card: &Card, now: Instant) -> PeerSync {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum Outbound {
-    Directory(PeerView),
-    Report(SelfReport),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Inbound {
-    File(ProtocolMessage),
-    Directory(PeerView),
-    Report(SelfReport),
-}
-
-pub(crate) fn encode_outbound(frame: &Outbound) -> Result<Vec<u8>, FrameError> {
+pub(crate) fn encode_session(frame: &SessionFrame) -> Result<Vec<u8>, FrameError> {
     match frame {
-        Outbound::Directory(view) => peer_frame(TAG_DIRECTORY, &encode_view_body(view)?),
-        Outbound::Report(report) => peer_frame(TAG_REPORT, &encode_report(report)),
+        SessionFrame::File(msg) => encode_control(msg),
+        SessionFrame::Directory(view) => peer_frame(TAG_DIRECTORY, view),
+        SessionFrame::Report { seq, pace, depth } => peer_frame(
+            TAG_REPORT,
+            &SelfReport {
+                seq: *seq,
+                pace: *pace,
+                depth: *depth,
+            },
+        ),
     }
 }
 
-pub(crate) fn decode_inbound(buf: &[u8]) -> Result<Inbound, FrameError> {
-    let payload = payload(buf)?;
+pub(crate) fn decode_session(buf: &[u8]) -> Result<SessionFrame, FrameError> {
+    let (payload, _) = split_frame(buf)?;
     if let Some(body) = payload.strip_prefix(PEER_MAGIC) {
-        return decode_peer(body).map_err(|_| FrameError::BadPeer);
+        return decode_peer(body).ok_or(FrameError::BadPeer);
     }
-    decode_control(buf).map(|(msg, _)| Inbound::File(msg))
+    decode_control(buf).map(|(msg, _)| SessionFrame::File(msg))
 }
 
 fn encode_snapshot(view: &PeerView) -> Result<Vec<u8>, FrameError> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(VIEW_MAGIC);
-    payload.extend(encode_view_body(view)?);
-    length_prefix(&payload)
+    let mut payload = VIEW_MAGIC.to_vec();
+    payload.extend(encode_bincode(view)?);
+    frame_payload(&payload)
 }
 
-fn peer_frame(tag: u8, body: &[u8]) -> Result<Vec<u8>, FrameError> {
-    let mut payload = Vec::with_capacity(PEER_MAGIC.len() + 1 + body.len());
+fn peer_frame<T: Serialize>(tag: u8, body: &T) -> Result<Vec<u8>, FrameError> {
+    let mut payload = Vec::with_capacity(PEER_MAGIC.len() + 1);
     payload.extend_from_slice(PEER_MAGIC);
     payload.push(tag);
-    payload.extend_from_slice(body);
-    length_prefix(&payload)
+    payload.extend(encode_bincode(body)?);
+    frame_payload(&payload)
 }
 
-fn length_prefix(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
-    if payload.len() > MAX_CONTROL_FRAME {
-        return Err(FrameError::TooLarge);
-    }
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    Ok(frame)
+fn encode_bincode<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
+    bincode::serde::encode_to_vec(value, bincode::config::standard())
+        .map_err(|err| FrameError::Bincode(err.to_string()))
 }
 
-fn payload(buf: &[u8]) -> Result<&[u8], FrameError> {
-    if buf.len() < 4 {
-        return Err(FrameError::Truncated);
-    }
-    let len = u32::from_be_bytes(buf[0..4].try_into().expect("4 bytes")) as usize;
-    if len > MAX_CONTROL_FRAME {
-        return Err(FrameError::TooLarge);
-    }
-    let total = 4 + len;
-    if buf.len() < total {
-        return Err(FrameError::Truncated);
-    }
-    Ok(&buf[4..total])
+fn decode_exact<T: for<'de> Deserialize<'de>>(buf: &[u8]) -> Option<T> {
+    let (value, len): (T, usize) =
+        bincode::serde::decode_from_slice(buf, bincode::config::standard()).ok()?;
+    (len == buf.len()).then_some(value)
 }
 
-fn decode_peer(body: &[u8]) -> Result<Inbound, ()> {
-    let (tag, rest) = body.split_first().ok_or(())?;
+fn decode_view(buf: &[u8]) -> Option<PeerView> {
+    let view: PeerView = decode_exact(buf)?;
+    view.names_valid().then_some(view)
+}
+
+fn decode_peer(body: &[u8]) -> Option<SessionFrame> {
+    let (tag, rest) = body.split_first()?;
     match *tag {
-        TAG_DIRECTORY => decode_view(rest).map(Inbound::Directory),
-        TAG_REPORT => decode_report(rest).map(Inbound::Report),
-        _ => Err(()),
-    }
-}
-
-fn encode_view_body(view: &PeerView) -> Result<Vec<u8>, FrameError> {
-    let mut body = Vec::new();
-    match view {
-        PeerView::Waiting => body.push(TAG_WAITING),
-        PeerView::Current(peers) => {
-            body.push(TAG_CURRENT);
-            body.extend_from_slice(&(peers.len() as u32).to_be_bytes());
-            for peer in peers {
-                let name = peer.name.as_str().as_bytes();
-                if name.len() > u16::MAX as usize {
-                    return Err(FrameError::TooLarge);
-                }
-                body.extend_from_slice(&(name.len() as u16).to_be_bytes());
-                body.extend_from_slice(name);
-                body.push(presence_tag(peer.presence));
-                body.push(peer.pace.tag());
-                body.extend_from_slice(&peer.depth.get().to_be_bytes());
-                body.push(u8::from(peer.fresh));
-            }
-        }
-    }
-    Ok(body)
-}
-
-fn decode_view(buf: &[u8]) -> Result<PeerView, ()> {
-    let (tag, rest) = buf.split_first().ok_or(())?;
-    match *tag {
-        TAG_WAITING if rest.is_empty() => Ok(PeerView::Waiting),
-        TAG_CURRENT => {
-            if rest.len() < 4 {
-                return Err(());
-            }
-            let count = u32::from_be_bytes(rest[0..4].try_into().expect("4 bytes")) as usize;
-            let mut peers = Vec::with_capacity(count);
-            let mut pos = 4;
-            for _ in 0..count {
-                let (peer, next) = decode_peer_sync(&rest[pos..])?;
-                peers.push(peer);
-                pos += next;
-            }
-            if pos != rest.len() {
-                return Err(());
-            }
-            Ok(PeerView::Current(peers))
-        }
-        _ => Err(()),
-    }
-}
-
-fn decode_peer_sync(buf: &[u8]) -> Result<(PeerSync, usize), ()> {
-    if buf.len() < 2 {
-        return Err(());
-    }
-    let name_len = u16::from_be_bytes(buf[0..2].try_into().expect("2 bytes")) as usize;
-    let end = 2 + name_len;
-    if buf.len() < end + 1 + 1 + 4 + 1 {
-        return Err(());
-    }
-    let name = std::str::from_utf8(&buf[2..end]).map_err(|_| ())?;
-    let name = PeerName::parse(name).ok_or(())?;
-    let presence = presence_from(buf[end])?;
-    let pace = Pace::from_tag(buf[end + 1]).ok_or(())?;
-    let depth = QueueDepth(u32::from_be_bytes(
-        buf[end + 2..end + 6].try_into().expect("4 bytes"),
-    ));
-    let fresh = match buf[end + 6] {
-        0 => false,
-        1 => true,
-        _ => return Err(()),
-    };
-    Ok((
-        PeerSync {
-            name,
-            presence,
-            pace,
-            depth,
-            fresh,
-        },
-        end + 7,
-    ))
-}
-
-fn encode_report(report: &SelfReport) -> Vec<u8> {
-    let mut body = Vec::with_capacity(8 + 1 + 4);
-    body.extend_from_slice(&report.seq.to_be_bytes());
-    body.push(report.pace.tag());
-    body.extend_from_slice(&report.depth.get().to_be_bytes());
-    body
-}
-
-fn decode_report(buf: &[u8]) -> Result<SelfReport, ()> {
-    if buf.len() != 8 + 1 + 4 {
-        return Err(());
-    }
-    let seq = u64::from_be_bytes(buf[0..8].try_into().expect("8 bytes"));
-    let pace = Pace::from_tag(buf[8]).ok_or(())?;
-    let depth = QueueDepth(u32::from_be_bytes(buf[9..13].try_into().expect("4 bytes")));
-    Ok(SelfReport { seq, pace, depth })
-}
-
-fn presence_tag(presence: Presence) -> u8 {
-    match presence {
-        Presence::Connected => 1,
-        Presence::Disconnected => 2,
-    }
-}
-
-fn presence_from(tag: u8) -> Result<Presence, ()> {
-    match tag {
-        1 => Ok(Presence::Connected),
-        2 => Ok(Presence::Disconnected),
-        _ => Err(()),
+        TAG_DIRECTORY => decode_view(rest).map(SessionFrame::Directory),
+        TAG_REPORT => decode_exact::<SelfReport>(rest).map(|r| SessionFrame::Report {
+            seq: r.seq,
+            pace: r.pace,
+            depth: r.depth,
+        }),
+        _ => None,
     }
 }
 
@@ -528,7 +389,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::protocol::encode_control;
 
     fn name(raw: &str) -> PeerName {
         PeerName::parse(raw).unwrap()
@@ -673,15 +533,12 @@ mod tests {
     fn bad_asp1_is_bad_peer_and_a_bad_file_frame_is_not() {
         let mut payload = b"asp1".to_vec();
         payload.push(9);
-        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
-        frame.extend(payload);
-        assert_eq!(decode_inbound(&frame), Err(FrameError::BadPeer));
+        let frame = frame_payload(&payload).unwrap();
+        assert_eq!(decode_session(&frame), Err(FrameError::BadPeer));
 
-        let junk = b"nope";
-        let mut file = (junk.len() as u32).to_be_bytes().to_vec();
-        file.extend_from_slice(junk);
+        let file = frame_payload(b"nope").unwrap();
         assert!(matches!(
-            decode_inbound(&file),
+            decode_session(&file),
             Err(err) if err != FrameError::BadPeer
         ));
     }
@@ -695,29 +552,22 @@ mod tests {
             depth: depth(0),
             fresh: false,
         }]);
-        let encoded = encode_outbound(&Outbound::Directory(view.clone())).unwrap();
-        assert_eq!(decode_inbound(&encoded), Ok(Inbound::Directory(view)));
+        let encoded = encode_session(&SessionFrame::Directory(view.clone())).unwrap();
+        assert_eq!(decode_session(&encoded), Ok(SessionFrame::Directory(view)));
 
-        let report = SelfReport {
+        let report_frame = SessionFrame::Report {
             seq: 4,
             pace: Pace::Busy,
             depth: depth(7),
         };
-        let encoded = encode_outbound(&Outbound::Report(report)).unwrap();
-        assert_eq!(
-            decode_inbound(&encoded),
-            Ok(Inbound::Report(SelfReport {
-                seq: 4,
-                pace: Pace::Busy,
-                depth: depth(7),
-            }))
-        );
+        let encoded = encode_session(&report_frame).unwrap();
+        assert_eq!(decode_session(&encoded), Ok(report_frame));
 
         let msg = ProtocolMessage::Disconnect {
             reason: "bye".into(),
         };
         let encoded = encode_control(&msg).unwrap();
-        assert_eq!(decode_inbound(&encoded), Ok(Inbound::File(msg)));
+        assert_eq!(decode_session(&encoded), Ok(SessionFrame::File(msg)));
     }
 
     #[tokio::test]

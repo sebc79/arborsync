@@ -7,18 +7,14 @@ use arborsync_core::config::SlaveAcl;
 use arborsync_core::hash::ContentHash;
 use arborsync_core::keys::{format_hex_key, public_from_secret, write_static_key};
 use arborsync_core::master::{Master, MemoryContent, Reply};
-use arborsync_core::meta::FileMetadata;
-use arborsync_core::meta::hash_bytes;
-use arborsync_core::peers::PeerView;
+use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage, encode_control};
 use arborsync_core::slave::Slave;
 use arborsync_core::test_support::{SyncSandbox, mem_store, p};
 use arborsync_core::transfer::BulkTransfer;
 use arborsync_core::transport::{
-    AttemptLimiter, MemoryTransport, SessionFrame, Transport, TransportError, client_endpoint,
-    connect, listen,
+    self, AttemptLimiter, SessionFrame, client_endpoint, connect, listen,
 };
-use quinn::Connection;
 
 fn write_key(dir: &std::path::Path, name: &str) -> [u8; 32] {
     write_static_key(dir.join(name)).unwrap()
@@ -33,6 +29,13 @@ fn gauge() -> Gauge {
         parked: 3,
         sending: 1,
         pending: 118,
+    }
+}
+
+async fn read_file(recv: &mut transport::ControlReader) -> ProtocolMessage {
+    match transport::read_frame(recv).await.unwrap() {
+        SessionFrame::File(msg) => msg,
+        other => panic!("expected File frame, got {other:?}"),
     }
 }
 
@@ -79,8 +82,8 @@ async fn xx_accept_exposes_the_peer_static_key() {
     let client_conn = connect(&client, addr).await.unwrap();
     let server_conn = incoming.await.unwrap();
 
-    assert_eq!(server_conn.peer_static_key().unwrap(), slave_pub);
-    assert_eq!(client_conn.peer_static_key().unwrap(), master_pub);
+    assert_eq!(transport::peer_static_key(&server_conn).unwrap(), slave_pub);
+    assert_eq!(transport::peer_static_key(&client_conn).unwrap(), master_pub);
 }
 
 #[tokio::test]
@@ -123,16 +126,16 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
-        let peer = conn.peer_static_key().unwrap();
-        let (send, mut recv) = conn.accept_control().await.unwrap();
-        let msg = Connection::read_control(&mut recv).await.unwrap();
+        let peer = transport::peer_static_key(&conn).unwrap();
+        let (send, mut recv) = transport::accept_control(&conn).await.unwrap();
+        let msg = read_file(&mut recv).await;
         (peer, msg, send, recv, conn)
     });
 
     let conn = connect(&client, addr).await.unwrap();
-    slave.pin_check(conn.peer_static_key().unwrap()).unwrap();
-    let (mut send, mut recv) = conn.open_control().await.unwrap();
-    Connection::write_control(&mut send, &slave.subscribe())
+    slave.pin_check(transport::peer_static_key(&conn).unwrap()).unwrap();
+    let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
+    transport::write_frame(&mut send, &SessionFrame::File(slave.subscribe()))
         .await
         .unwrap();
 
@@ -141,9 +144,9 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
         Reply::Send(ProtocolMessage::SubscribeAck { checkouts }) => {
             assert_eq!(checkouts.len(), 1);
             assert_eq!(checkouts[0].id, "src");
-            Connection::write_control(
+            transport::write_frame(
                 &mut server_send,
-                &ProtocolMessage::SubscribeAck { checkouts },
+                &SessionFrame::File(ProtocolMessage::SubscribeAck { checkouts }),
             )
             .await
             .unwrap();
@@ -151,87 +154,9 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
         other => panic!("expected SubscribeAck, got {other:?}"),
     }
 
-    match Connection::read_control(&mut recv).await.unwrap() {
+    match read_file(&mut recv).await {
         ProtocolMessage::SubscribeAck { checkouts } => assert_eq!(checkouts[0].id, "src"),
         other => panic!("expected SubscribeAck, got {other:?}"),
-    }
-}
-
-#[test]
-fn memory_pair_exposes_the_peer_static_keys() {
-    let a = [0x11u8; 32];
-    let b = [0x22u8; 32];
-    let (left, right) = MemoryTransport::pair(a, b);
-    assert_eq!(left.peer_static_key().unwrap(), b);
-    assert_eq!(right.peer_static_key().unwrap(), a);
-}
-
-#[tokio::test]
-async fn memory_control_roundtrip() {
-    let (left, right) = MemoryTransport::pair([0x11u8; 32], [0x22u8; 32]);
-    let (mut left_send, mut left_recv) = left.open_control().await.unwrap();
-    let (mut right_send, mut right_recv) = right.accept_control().await.unwrap();
-
-    MemoryTransport::write_control(
-        &mut left_send,
-        &ProtocolMessage::Disconnect {
-            reason: "bye".into(),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        MemoryTransport::read_control(&mut right_recv)
-            .await
-            .unwrap(),
-        ProtocolMessage::Disconnect {
-            reason: "bye".into()
-        }
-    );
-
-    MemoryTransport::write_control(
-        &mut right_send,
-        &ProtocolMessage::Disconnect {
-            reason: "ack".into(),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        MemoryTransport::read_control(&mut left_recv).await.unwrap(),
-        ProtocolMessage::Disconnect {
-            reason: "ack".into()
-        }
-    );
-}
-
-#[tokio::test]
-async fn memory_frame_roundtrip_keeps_a_directory_off_the_file_codec() {
-    let (left, right) = MemoryTransport::pair([0x11u8; 32], [0x22u8; 32]);
-    let (mut send, _) = left.open_control().await.unwrap();
-    let (_, mut recv) = right.accept_control().await.unwrap();
-
-    MemoryTransport::write_frame(&mut send, &SessionFrame::Directory(PeerView::Waiting))
-        .await
-        .unwrap();
-    match MemoryTransport::read_frame(&mut recv).await.unwrap() {
-        SessionFrame::Directory(PeerView::Waiting) => {}
-        other => panic!("expected Waiting, got {other:?}"),
-    }
-
-    MemoryTransport::write_frame(
-        &mut send,
-        &SessionFrame::File(ProtocolMessage::Disconnect {
-            reason: "bye".into(),
-        }),
-    )
-    .await
-    .unwrap();
-    match MemoryTransport::read_frame(&mut recv).await.unwrap() {
-        SessionFrame::File(ProtocolMessage::Disconnect { reason }) => {
-            assert_eq!(reason, "bye");
-        }
-        other => panic!("expected Disconnect, got {other:?}"),
     }
 }
 
@@ -249,7 +174,7 @@ async fn quic_bulk_roundtrip_two_megabytes() {
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
-        conn.accept_bulk().await.expect("accept bulk")
+        transport::accept_bulk(&conn).await.expect("accept bulk")
     });
 
     let conn = connect(&client, addr).await.unwrap();
@@ -265,7 +190,7 @@ async fn quic_bulk_roundtrip_two_megabytes() {
         },
         body,
     };
-    conn.write_bulk(&xfer).await.expect("write bulk");
+    transport::write_bulk(&conn, &xfer).await.expect("write bulk");
     let (header, got) = server_task.await.unwrap();
     assert_eq!(header.size, 2 << 20);
     assert_eq!(got.len(), 2 << 20);
@@ -286,30 +211,30 @@ async fn quic_bulk_two_megabytes_after_control_open() {
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
-        let (mut send, mut recv) = conn.accept_control().await.unwrap();
-        let _ = Connection::read_control(&mut recv).await.unwrap();
-        Connection::write_control(
+        let (mut send, mut recv) = transport::accept_control(&conn).await.unwrap();
+        let _ = read_file(&mut recv).await;
+        transport::write_frame(
             &mut send,
-            &ProtocolMessage::Disconnect {
+            &SessionFrame::File(ProtocolMessage::Disconnect {
                 reason: "ack".into(),
-            },
+            }),
         )
         .await
         .unwrap();
-        conn.accept_bulk().await.expect("accept bulk")
+        transport::accept_bulk(&conn).await.expect("accept bulk")
     });
 
     let conn = connect(&client, addr).await.unwrap();
-    let (mut send, mut recv) = conn.open_control().await.unwrap();
-    Connection::write_control(
+    let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
+    transport::write_frame(
         &mut send,
-        &ProtocolMessage::Disconnect {
+        &SessionFrame::File(ProtocolMessage::Disconnect {
             reason: "hi".into(),
-        },
+        }),
     )
     .await
     .unwrap();
-    let _ = Connection::read_control(&mut recv).await.unwrap();
+    let _ = read_file(&mut recv).await;
     let body = vec![0x5a; 2 << 20];
     let want_hash = hash_bytes(&body);
     let xfer = BulkTransfer {
@@ -322,7 +247,7 @@ async fn quic_bulk_two_megabytes_after_control_open() {
         },
         body,
     };
-    conn.write_bulk(&xfer)
+    transport::write_bulk(&conn, &xfer)
         .await
         .expect("write bulk after control");
     let (header, got) = server_task.await.unwrap();
@@ -344,14 +269,12 @@ async fn quic_bulk_survives_a_50ms_select_tick() {
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
         loop {
             tokio::select! {
                 incoming = conn.accept_uni() => {
                     let mut recv = incoming.expect("uni");
-                    return arborsync_core::transport::read_bulk(&mut recv)
-                        .await
-                        .expect("read bulk");
+                    return transport::read_bulk(&mut recv).await.expect("read bulk");
                 }
                 _ = tick.tick() => {}
             }
@@ -361,16 +284,19 @@ async fn quic_bulk_survives_a_50ms_select_tick() {
     let conn = connect(&client, addr).await.unwrap();
     let body = vec![0x5a; 2 << 20];
     let want_hash = hash_bytes(&body);
-    conn.write_bulk(&BulkTransfer {
-        header: BulkHeader {
-            path: p("/src/two.bin"),
-            checkout_id: "src".into(),
-            want_hash,
-            encoding: BulkEncoding::Whole,
-            size: body.len() as u64,
+    transport::write_bulk(
+        &conn,
+        &BulkTransfer {
+            header: BulkHeader {
+                path: p("/src/two.bin"),
+                checkout_id: "src".into(),
+                want_hash,
+                encoding: BulkEncoding::Whole,
+                size: body.len() as u64,
+            },
+            body,
         },
-        body,
-    })
+    )
     .await
     .expect("write bulk under tick");
     let (header, got) = server_task.await.unwrap();
@@ -406,14 +332,14 @@ async fn quic_control_survives_select_cancel_mid_frame() {
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
-        let (_send, mut recv) = conn.accept_control().await.unwrap();
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+        let (_send, mut recv) = transport::accept_control(&conn).await.unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
         loop {
             tokio::select! {
-                result = Connection::read_control(&mut recv) => return result,
+                result = transport::read_frame(&mut recv) => return result,
                 incoming = conn.accept_uni() => {
                     let mut bulk = incoming.expect("uni");
-                    let _ = arborsync_core::transport::read_bulk(&mut bulk).await;
+                    let _ = transport::read_bulk(&mut bulk).await;
                 }
                 _ = tick.tick() => {}
             }
@@ -421,84 +347,33 @@ async fn quic_control_survives_select_cancel_mid_frame() {
     });
 
     let conn = connect(&client, addr).await.unwrap();
-    let (mut send, _recv) = conn.open_control().await.unwrap();
+    let (mut send, _recv) = transport::open_control(&conn).await.unwrap();
     send.write_all(&frame[..at]).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    conn.write_bulk(&BulkTransfer {
-        header: BulkHeader {
-            path: p("/src/pico/obj/c/err.txt"),
-            checkout_id: "src".into(),
-            want_hash: ContentHash::from_bytes([1; 32]),
-            encoding: BulkEncoding::Whole,
-            size: 1,
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    transport::write_bulk(
+        &conn,
+        &BulkTransfer {
+            header: BulkHeader {
+                path: p("/src/pico/obj/c/err.txt"),
+                checkout_id: "src".into(),
+                want_hash: ContentHash::from_bytes([1; 32]),
+                encoding: BulkEncoding::Whole,
+                size: 1,
+            },
+            body: vec![0x5a],
         },
-        body: vec![0x5a],
-    })
+    )
     .await
     .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     send.write_all(&frame[at..]).await.unwrap();
 
-    let got = tokio::time::timeout(std::time::Duration::from_secs(10), server_task)
+    let got = tokio::time::timeout(Duration::from_secs(10), server_task)
         .await
         .expect("control read timed out")
+        .unwrap()
         .unwrap();
-    match got {
-        Ok(got) => assert_eq!(got, msg),
-        Err(err) => panic!("{err}"),
-    }
-}
-
-#[tokio::test]
-async fn memory_bulk_roundtrip() {
-    let (left, right) = MemoryTransport::pair([0x11u8; 32], [0x22u8; 32]);
-    let body = b"hello".to_vec();
-    let want_hash = hash_bytes(&body);
-    let xfer = BulkTransfer {
-        header: BulkHeader {
-            path: p("/src/foo.rs"),
-            checkout_id: "src".into(),
-            want_hash,
-            encoding: BulkEncoding::Whole,
-            size: body.len() as u64,
-        },
-        body,
-    };
-
-    left.write_bulk(&xfer).await.unwrap();
-    let (header, body) = right.accept_bulk().await.unwrap();
-    assert_eq!(
-        header,
-        BulkHeader {
-            path: p("/src/foo.rs"),
-            checkout_id: "src".into(),
-            want_hash,
-            encoding: BulkEncoding::Whole,
-            size: 5,
-        }
-    );
-    assert_eq!(body, b"hello");
-}
-
-#[tokio::test]
-async fn memory_datagrams_are_off_unless_the_pair_asks_for_them() {
-    let (left, right) = MemoryTransport::pair([0x11u8; 32], [0x22u8; 32]);
-
-    assert!(!left.send_datagram(&gauge().encode()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), right.recv_datagram())
-            .await
-            .is_err(),
-        "recv_datagram must pend, not resolve"
-    );
-}
-
-#[tokio::test]
-async fn memory_datagram_roundtrip_carries_a_gauge() {
-    let (left, right) = MemoryTransport::pair_with_datagrams([0x11u8; 32], [0x22u8; 32]);
-
-    assert!(left.send_datagram(&gauge().encode()));
-    assert_eq!(Gauge::decode(&right.recv_datagram().await), Some(gauge()));
+    assert_eq!(got, SessionFrame::File(msg));
 }
 
 #[tokio::test]
@@ -519,8 +394,8 @@ async fn quic_datagram_roundtrip_carries_a_gauge() {
     let client_conn = connect(&client, addr).await.unwrap();
     let server_conn = incoming.await.unwrap();
 
-    assert!(Transport::send_datagram(&client_conn, &gauge().encode()));
-    let frame = tokio::time::timeout(Duration::from_secs(5), server_conn.recv_datagram())
+    assert!(transport::send_datagram(&client_conn, &gauge().encode()));
+    let frame = tokio::time::timeout(Duration::from_secs(5), transport::recv_datagram(&server_conn))
         .await
         .expect("datagram");
     assert_eq!(Gauge::decode(&frame), Some(gauge()));
@@ -545,81 +420,5 @@ async fn a_frame_too_large_for_the_path_is_refused_without_an_error() {
     let _server_conn = incoming.await.unwrap();
 
     let oversized = vec![0u8; 64 * 1024];
-    assert!(!Transport::send_datagram(&client_conn, &oversized));
-}
-
-#[tokio::test]
-async fn memory_close_stops_reads() {
-    let (left, right) = MemoryTransport::pair([0x11u8; 32], [0x22u8; 32]);
-    let (_left_send, _left_recv) = left.open_control().await.unwrap();
-    let (_right_send, mut right_recv) = right.accept_control().await.unwrap();
-    left.close();
-    assert!(matches!(
-        MemoryTransport::read_control(&mut right_recv).await,
-        Err(TransportError::Closed)
-    ));
-}
-
-#[tokio::test]
-async fn subscribe_over_memory_acks_a_pinned_slave() {
-    let sandbox = SyncSandbox::new();
-    let dir = sandbox.path();
-    let master_pub = write_key(dir, "master.key");
-    let slave_pub = write_key(dir, "slave.key");
-
-    sandbox.write_master_config(vec![SlaveAcl {
-        id: "dev-alice".into(),
-        public_keys: vec![format_hex_key(&slave_pub)],
-        allowed_prefixes: vec!["/src".into()],
-    }]);
-    let master_cfg = LoadedMaster::load(sandbox.master_config_path()).unwrap();
-    let mut master = Master::open(master_cfg, mem_store(), MemoryContent::new()).unwrap();
-
-    let local = sandbox.add_checkout("dev-alice", "src");
-    let slave_cfg = sandbox.write_slave_config(
-        "dev-alice",
-        vec![arborsync_core::config::CheckoutConfig {
-            id: "src".into(),
-            central: "/src".into(),
-            local: local.to_string_lossy().into_owned(),
-        }],
-        vec![format_hex_key(&master_pub)],
-    );
-    let mut slave = Slave::open(
-        arborsync_core::LoadedSlave::load(&slave_cfg).unwrap(),
-        mem_store(),
-        MemoryContent::new(),
-    )
-    .unwrap();
-
-    let (slave_t, master_t) = MemoryTransport::pair(slave_pub, master_pub);
-    slave.pin_check(slave_t.peer_static_key().unwrap()).unwrap();
-    let (mut send, mut recv) = slave_t.open_control().await.unwrap();
-    MemoryTransport::write_control(&mut send, &slave.subscribe())
-        .await
-        .unwrap();
-
-    let (mut server_send, mut server_recv) = master_t.accept_control().await.unwrap();
-    let peer = master_t.peer_static_key().unwrap();
-    let incoming = MemoryTransport::read_control(&mut server_recv)
-        .await
-        .unwrap();
-    match master.handle(peer, incoming).unwrap() {
-        Reply::Send(ProtocolMessage::SubscribeAck { checkouts }) => {
-            assert_eq!(checkouts.len(), 1);
-            assert_eq!(checkouts[0].id, "src");
-            MemoryTransport::write_control(
-                &mut server_send,
-                &ProtocolMessage::SubscribeAck { checkouts },
-            )
-            .await
-            .unwrap();
-        }
-        other => panic!("expected SubscribeAck, got {other:?}"),
-    }
-
-    match MemoryTransport::read_control(&mut recv).await.unwrap() {
-        ProtocolMessage::SubscribeAck { checkouts } => assert_eq!(checkouts[0].id, "src"),
-        other => panic!("expected SubscribeAck, got {other:?}"),
-    }
+    assert!(!transport::send_datagram(&client_conn, &oversized));
 }

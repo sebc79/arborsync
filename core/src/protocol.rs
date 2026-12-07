@@ -253,24 +253,17 @@ pub fn page_dir_list(
     }
 }
 
-/// `u32be length || bincode(version) || bincode(msg)`, the byte layout of
-/// `bincode(Envelope)`.
-pub fn encode_control(msg: &ProtocolMessage) -> Result<Vec<u8>, FrameError> {
-    let mut payload = encode_wire(&PROTOCOL_VERSION).map_err(FrameError::Bincode)?;
-    payload.extend(encode_wire(msg).map_err(FrameError::Bincode)?);
+pub(crate) fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     if payload.len() > MAX_CONTROL_FRAME {
         return Err(FrameError::TooLarge);
     }
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&payload);
+    frame.extend_from_slice(payload);
     Ok(frame)
 }
 
-/// Decode one control frame. Returns the message and the number of bytes
-/// consumed from `buf` (4 + length). The length prefix must cover exactly
-/// `bincode(version) || bincode(msg)` with no trailing bytes inside it.
-pub fn decode_control(buf: &[u8]) -> Result<(ProtocolMessage, usize), FrameError> {
+pub(crate) fn split_frame(buf: &[u8]) -> Result<(&[u8], usize), FrameError> {
     if buf.len() < 4 {
         return Err(FrameError::Truncated);
     }
@@ -282,7 +275,22 @@ pub fn decode_control(buf: &[u8]) -> Result<(ProtocolMessage, usize), FrameError
     if buf.len() < total {
         return Err(FrameError::Truncated);
     }
-    let payload = &buf[4..total];
+    Ok((&buf[4..total], total))
+}
+
+/// `u32be length || bincode(version) || bincode(msg)`, the byte layout of
+/// `bincode(Envelope)`.
+pub fn encode_control(msg: &ProtocolMessage) -> Result<Vec<u8>, FrameError> {
+    let mut payload = encode_wire(&PROTOCOL_VERSION).map_err(FrameError::Bincode)?;
+    payload.extend(encode_wire(msg).map_err(FrameError::Bincode)?);
+    frame_payload(&payload)
+}
+
+/// Decode one control frame. Returns the message and the number of bytes
+/// consumed from `buf` (4 + length). The length prefix must cover exactly
+/// `bincode(version) || bincode(msg)` with no trailing bytes inside it.
+pub fn decode_control(buf: &[u8]) -> Result<(ProtocolMessage, usize), FrameError> {
+    let (payload, total) = split_frame(buf)?;
     let (version, ver_len): (u16, usize) = decode_wire(payload).map_err(FrameError::Bincode)?;
     if version != PROTOCOL_VERSION {
         return Err(FrameError::UnsupportedVersion(version));
@@ -340,13 +348,7 @@ fn encode_bulk_chunks_owned(
 
 pub(crate) fn bulk_header_frame(header: &BulkHeader) -> Result<Vec<u8>, FrameError> {
     let payload = encode_wire(header).map_err(FrameError::Bincode)?;
-    if payload.len() > MAX_CONTROL_FRAME {
-        return Err(FrameError::TooLarge);
-    }
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&payload);
-    Ok(frame)
+    frame_payload(&payload)
 }
 
 pub fn decode_bulk(buf: &[u8]) -> Result<(BulkHeader, Vec<u8>, usize), FrameError> {
@@ -356,19 +358,8 @@ pub fn decode_bulk(buf: &[u8]) -> Result<(BulkHeader, Vec<u8>, usize), FrameErro
 }
 
 pub(crate) fn decode_bulk_header(buf: &[u8]) -> Result<(BulkHeader, usize), FrameError> {
-    if buf.len() < 4 {
-        return Err(FrameError::Truncated);
-    }
-    let len = u32::from_be_bytes(buf[0..4].try_into().expect("4 bytes")) as usize;
-    if len > MAX_CONTROL_FRAME {
-        return Err(FrameError::TooLarge);
-    }
-    let header_end = 4 + len;
-    if buf.len() < header_end {
-        return Err(FrameError::Truncated);
-    }
-    let (header, _): (BulkHeader, usize) =
-        decode_wire(&buf[4..header_end]).map_err(FrameError::Bincode)?;
+    let (payload, header_end) = split_frame(buf)?;
+    let (header, _): (BulkHeader, usize) = decode_wire(payload).map_err(FrameError::Bincode)?;
     Ok((header, header_end))
 }
 

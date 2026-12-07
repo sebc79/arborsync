@@ -17,14 +17,14 @@ use arborsync_core::path::host_to_canonical;
 use arborsync_core::peers::report_period;
 use arborsync_core::protocol::{FrameError, ProtocolMessage};
 use arborsync_core::transport::{
-    AttemptLimiter, SessionFrame, Transport, TransportError, copy_bulk_body, listen,
-    read_bulk_header, stream_err,
+    self, AttemptLimiter, SessionFrame, TransportError, copy_bulk_body, listen, read_bulk_header,
+    stream_err,
 };
 use arborsync_core::watch::to_local_events;
 use arborsync_core::{LoadedMaster, RedbStorage};
 use notify::RecursiveMode;
 use notify_debouncer_full::{DebounceEventResult, new_debouncer};
-use quinn::{Connection, Incoming};
+use quinn::Incoming;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -228,7 +228,7 @@ async fn accept_session(
         return Ok(());
     }
     let conn = incoming.await.context("handshake")?;
-    let peer = conn.peer_static_key().context("peer static key")?;
+    let peer = transport::peer_static_key(&conn).context("peer static key")?;
     let slave_id = master
         .lock()
         .expect("master")
@@ -265,7 +265,7 @@ async fn accept_session(
         }
     }
 
-    let (mut send, mut recv) = conn.accept_control().await?;
+    let (mut send, mut recv) = transport::accept_control(&conn).await?;
     let (write_tx, mut write_rx) = unbounded_channel::<Vec<ProtocolMessage>>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
     let directory_notify = Arc::new(Notify::new());
@@ -295,7 +295,7 @@ async fn accept_session(
                     let large = batch.len() > OUTBOX_BACKPRESSURE;
                     for msg in batch {
                         if let Err(err) =
-                            Connection::write_frame(&mut send, &SessionFrame::File(msg)).await
+                            transport::write_frame(&mut send, &SessionFrame::File(msg)).await
                         {
                             let _ = write_err_tx.send(err);
                             return;
@@ -336,7 +336,7 @@ async fn accept_session(
                         break;
                     }
                 }
-                frame = Connection::read_frame(&mut recv) => {
+                frame = transport::read_frame(&mut recv) => {
                     match frame {
                         Ok(SessionFrame::File(msg)) => {
                             let subscribed = matches!(msg, ProtocolMessage::Subscribe { .. });
@@ -412,7 +412,7 @@ async fn accept_session(
                         break;
                     }
                 }
-                frame = conn.recv_datagram() => {
+                frame = transport::recv_datagram(&conn) => {
                     master.lock().expect("master").observe_gauge(peer, &frame);
                 }
                 Some(err) = write_err_rx.recv() => return Err(err.into()),
@@ -529,7 +529,7 @@ async fn drive_control(
                 tokio::spawn(async move {
                     match tokio::task::spawn_blocking(move || job.run()).await {
                         Ok(Ok(Reply::Bulk(xfer))) => {
-                            if let Err(err) = conn.write_bulk(&xfer).await {
+                            if let Err(err) = transport::write_bulk(&conn, &xfer).await {
                                 log::warn!("master bulk send: {err:#}");
                             }
                         }
@@ -672,7 +672,7 @@ fn dispatch_master(
         Reply::Bulk(xfer) => {
             let conn = conn.clone();
             tokio::spawn(async move {
-                if let Err(err) = conn.write_bulk(&xfer).await {
+                if let Err(err) = transport::write_bulk(&conn, &xfer).await {
                     log::warn!("master bulk send: {err:#}");
                 }
             });
@@ -687,13 +687,13 @@ fn bad_peer(err: &TransportError) -> bool {
 }
 
 async fn write_directory(
-    send: &mut <quinn::Connection as Transport>::ControlSend,
+    send: &mut quinn::SendStream,
     master: &SharedMaster,
     peer: [u8; 32],
 ) -> Result<(), TransportError> {
     let view = master.lock().expect("master").poll_peer_directory(peer);
     if let Some(view) = view {
-        Connection::write_frame(send, &SessionFrame::Directory(view)).await?;
+        transport::write_frame(send, &SessionFrame::Directory(view)).await?;
     }
     Ok(())
 }
