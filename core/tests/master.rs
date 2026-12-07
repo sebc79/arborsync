@@ -2779,3 +2779,99 @@ fn finish_apply_bulk_rejects_when_path_overlaps_active_wipe() {
     reclaim_tree(&root, &path).unwrap();
     master.finish_wipe(&path);
 }
+
+#[test]
+fn two_slaves_sharing_checkout_id_do_not_collide_in_pending_apply() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("src", "/src")]))
+        .unwrap();
+
+    let body_a = b"from-alice";
+    let body_b = b"from-backup";
+    let meta_a = FileMetadata::file(body_a.len() as u64, MTIME, 0o100644, hash_bytes(body_a));
+    let meta_b = FileMetadata::file(body_b.len() as u64, MTIME + 1, 0o100644, hash_bytes(body_b));
+
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/shared.txt"),
+                new: meta_a.clone(),
+                basis: None,
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
+        other => panic!("expected SignatureRequest for Alice, got {other:?}"),
+    }
+
+    match master
+        .handle(
+            BACKUP,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/shared.txt"),
+                new: meta_b,
+                basis: None,
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
+        other => panic!("expected SignatureRequest for Backup, got {other:?}"),
+    }
+
+    // Alice's bulk arrives first; Backup's concurrent announce with the same
+    // checkout_id must not have overwritten Alice's PendingApply.
+    match master
+        .apply_bulk(
+            ALICE,
+            BulkHeader {
+                path: p("/src/shared.txt"),
+                checkout_id: "src".into(),
+                want_hash: hash_bytes(body_a),
+                encoding: BulkEncoding::Whole,
+                size: body_a.len() as u64,
+            },
+            body_a,
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasAccept { path, .. }) => {
+            assert_eq!(path, p("/src/shared.txt"));
+        }
+        other => panic!("expected CasAccept for Alice, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/shared.txt")).unwrap(),
+        body_a
+    );
+
+    // Backup's bulk arrives second and must see a proper CasReject against Alice's committed row.
+    match master
+        .apply_bulk(
+            BACKUP,
+            BulkHeader {
+                path: p("/src/shared.txt"),
+                checkout_id: "src".into(),
+                want_hash: hash_bytes(body_b),
+                encoding: BulkEncoding::Whole,
+                size: body_b.len() as u64,
+            },
+            body_b,
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasReject { current, .. }) => {
+            assert_eq!(current, Some(meta_a));
+        }
+        other => panic!("expected CasReject for Backup, got {other:?}"),
+    }
+}

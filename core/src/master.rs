@@ -140,8 +140,10 @@ pub enum ApplyBulkPlan {
     Reconstruct(ApplyBulkJob),
 }
 
+type PendingKey = ([u8; 32], String, CanonicalPath);
+
 pub struct ApplyBulkJob {
-    key: (String, CanonicalPath),
+    key: PendingKey,
     encoding: BulkEncoding,
     stage_root: PathBuf,
     /// Streamed copy of the live basis for a delta. Not the file bytes.
@@ -151,12 +153,12 @@ pub struct ApplyBulkJob {
 
 pub enum ApplyBulkOutcome {
     Ready {
-        key: (String, CanonicalPath),
+        key: PendingKey,
         verified: apply::VerifiedContent,
         want_hash: ContentHash,
     },
     Failed {
-        key: (String, CanonicalPath),
+        key: PendingKey,
         path: CanonicalPath,
     },
 }
@@ -197,7 +199,7 @@ impl ApplyBulkJob {
         self,
         staged: Result<apply::VerifiedContent, apply::ApplyError>,
     ) -> ApplyBulkOutcome {
-        let path = self.key.1.clone();
+        let path = self.key.2.clone();
         let key = self.key.clone();
         let want_hash = self.want_hash;
         match staged {
@@ -654,7 +656,7 @@ pub struct Master<S: Storage, C: ContentHook> {
     roster: Roster,
     inflight: Inflight,
     bodies: C,
-    pending: Waiting<(String, CanonicalPath), PendingApply>,
+    pending: Waiting<PendingKey, PendingApply>,
     hashing: Waiting<HashKey, ()>,
     dirs: index::DirChildren,
     status: StatusLedger,
@@ -875,7 +877,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         peer: [u8; 32],
         header: BulkHeader,
     ) -> Result<ApplyBulkPlan, MasterError> {
-        let key = (header.checkout_id.clone(), header.path.clone());
+        let key = (peer, header.checkout_id.clone(), header.path.clone());
         if self.overlaps_wipe(&header.path) {
             self.pending.remove(&key);
             return Ok(ApplyBulkPlan::Done(Reply::Send(wiping(&header.path))));
@@ -917,14 +919,14 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                 verified,
                 want_hash,
             } => {
-                if self.overlaps_wipe(&key.1) {
+                if self.overlaps_wipe(&key.2) {
                     self.pending.remove(&key);
-                    return Ok(Reply::Send(wiping(&key.1)));
+                    return Ok(Reply::Send(wiping(&key.2)));
                 }
                 let Some(pending) = self.pending.get(&key) else {
                     return self.accept_if_live_matches(&BulkHeader {
-                        checkout_id: key.0,
-                        path: key.1,
+                        checkout_id: key.1,
+                        path: key.2,
                         want_hash,
                         encoding: BulkEncoding::Whole,
                         size: 0,
@@ -932,8 +934,8 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                 };
                 if pending.peer != peer || want_hash != pending.new.content_hash {
                     return self.accept_if_live_matches(&BulkHeader {
-                        checkout_id: key.0.clone(),
-                        path: key.1.clone(),
+                        checkout_id: key.1.clone(),
+                        path: key.2.clone(),
                         want_hash: pending.new.content_hash,
                         encoding: BulkEncoding::Whole,
                         size: 0,
@@ -1272,7 +1274,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
             0 => Duration::from_secs(5),
             seconds => Duration::from_secs(seconds),
         };
-        let due: Vec<(String, CanonicalPath)> = self
+        let due: Vec<PendingKey> = self
             .pending
             .keys()
             .cloned()
@@ -1730,7 +1732,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                     let kind = new.kind;
                     let want_hash = new.content_hash;
                     self.pending.insert(
-                        (checkout_id.clone(), path.clone()),
+                        (peer, checkout_id.clone(), path.clone()),
                         PendingApply {
                             peer,
                             checkout_id: checkout_id.clone(),
