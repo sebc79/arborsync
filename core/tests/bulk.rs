@@ -1,61 +1,23 @@
-use arborsync_core::LoadedMaster;
-use arborsync_core::config::{CheckoutConfig, SlaveAcl};
-use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{Master, MemoryContent, Reply};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::protocol::{BulkEncoding, ProtocolMessage};
 use arborsync_core::slave::Slave;
-use arborsync_core::test_support::{SyncSandbox, mem_store, p};
+use arborsync_core::test_support::{self, ALICE, MTIME, SyncSandbox, p};
 use arborsync_core::transfer::{
     MIN_DELTA_BASIS, ask_kind, delta_bytes, fulfill, patch_bytes, signature_bytes,
 };
 
-const ALICE: [u8; 32] = [0xA1; 32];
-const MTIME: i64 = 1_700_000_000_000;
-const MASTER: [u8; 32] = [0x11; 32];
-
-fn slave_acl() -> SlaveAcl {
-    SlaveAcl {
-        id: "dev-alice".into(),
-        public_keys: vec![format_hex_key(&ALICE)],
-        allowed_prefixes: vec!["/src".into()],
-    }
-}
-
 fn subscribe() -> ProtocolMessage {
-    ProtocolMessage::Subscribe {
-        slave_id: "dev-alice".into(),
-        checkouts: vec![arborsync_core::protocol::CheckoutRef {
-            id: "src".into(),
-            central: p("/src"),
-        }],
-    }
+    test_support::subscribe("dev-alice", &[("src", "/src")])
 }
 
 fn alice_master(sandbox: &SyncSandbox) -> Master<MemoryContent> {
-    let cfg_path = sandbox.write_master_config(vec![slave_acl()]);
-    let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, mem_store(), MemoryContent::new()).unwrap()
+    test_support::alice_master(sandbox, MemoryContent::new())
 }
 
 fn alice_slave(sandbox: &SyncSandbox) -> Slave<MemoryContent> {
-    let local = sandbox.add_checkout("dev-alice", "src");
-    let cfg_path = sandbox.write_slave_config(
-        "dev-alice",
-        vec![CheckoutConfig {
-            id: "src".into(),
-            central: "/src".into(),
-            local: local.to_string_lossy().into_owned(),
-        }],
-        vec![format_hex_key(&MASTER)],
-    );
-    Slave::open(
-        arborsync_core::LoadedSlave::load(&cfg_path).unwrap(),
-        mem_store(),
-        MemoryContent::new(),
-    )
-    .unwrap()
+    test_support::alice_slave(sandbox, MemoryContent::new())
 }
 
 #[test]

@@ -14,13 +14,11 @@ use arborsync_core::master::{
 use arborsync_core::merkle::{self, DirChild, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
-use arborsync_core::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage};
+use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage};
 use arborsync_core::storage::RestoreMark;
-use arborsync_core::test_support::{SyncSandbox, mem_store, name, p};
-
-const ALICE: [u8; 32] = [0xA1; 32];
-const BACKUP: [u8; 32] = [0xB1; 32];
-const MTIME: i64 = 1_700_000_000_000;
+use arborsync_core::test_support::{
+    ALICE, BACKUP, MTIME, SyncSandbox, mem_store, name, p, slave_acl, subscribe, two_slave_master,
+};
 
 fn file(byte: u8) -> FileMetadata {
     FileMetadata::file(3, MTIME, 0o100644, ContentHash::from_bytes([byte; 32]))
@@ -28,39 +26,6 @@ fn file(byte: u8) -> FileMetadata {
 
 fn dir() -> FileMetadata {
     FileMetadata::directory(MTIME, 0o040755)
-}
-
-fn slave_acl(id: &str, key: [u8; 32], prefixes: &[&str]) -> SlaveAcl {
-    SlaveAcl {
-        id: id.into(),
-        public_keys: vec![format_hex_key(&key)],
-        allowed_prefixes: prefixes.iter().map(|s| (*s).to_string()).collect(),
-    }
-}
-
-fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
-    ProtocolMessage::Subscribe {
-        slave_id: id.into(),
-        checkouts: checkouts
-            .iter()
-            .map(|(id, central)| CheckoutRef {
-                id: (*id).into(),
-                central: p(central),
-            })
-            .collect(),
-    }
-}
-
-fn two_slave_master(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Master<MemoryContent> {
-    let cfg_path = sandbox.write_master_config(vec![
-        slave_acl("dev-alice", ALICE, &["/src"]),
-        slave_acl("backup-1", BACKUP, &["/"]),
-    ]);
-    let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, mem_store(), bodies).unwrap()
 }
 
 #[test]

@@ -1,113 +1,17 @@
-use arborsync_core::LoadedMaster;
-use arborsync_core::LoadedSlave;
 use arborsync_core::LocalEvent;
-use arborsync_core::config::{CheckoutConfig, SlaveAcl};
-use arborsync_core::keys::format_hex_key;
-use arborsync_core::master::{Master, MemoryContent, Reply as MasterReply};
+use arborsync_core::master::{MemoryContent, Reply as MasterReply};
 use arborsync_core::merkle::{empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, collect_from_path, hash_bytes};
 use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path};
-use arborsync_core::protocol::{CheckoutRef, ProtocolMessage};
-use arborsync_core::slave::{Reply as SlaveReply, Slave};
-use arborsync_core::test_support::{SyncSandbox, mem_store, p};
-
-const ALICE: [u8; 32] = [0xA1; 32];
-const BACKUP: [u8; 32] = [0xB1; 32];
-const MASTER: [u8; 32] = [0x11; 32];
-const MTIME: i64 = 1_700_000_000_000;
-
-fn slave_acl(id: &str, key: [u8; 32], prefixes: &[&str]) -> SlaveAcl {
-    SlaveAcl {
-        id: id.into(),
-        public_keys: vec![format_hex_key(&key)],
-        allowed_prefixes: prefixes.iter().map(|s| (*s).to_string()).collect(),
-    }
-}
-
-fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
-    ProtocolMessage::Subscribe {
-        slave_id: id.into(),
-        checkouts: checkouts
-            .iter()
-            .map(|(id, central)| CheckoutRef {
-                id: (*id).into(),
-                central: p(central),
-            })
-            .collect(),
-    }
-}
-
-fn two_slave_master(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Master<MemoryContent> {
-    let cfg_path = sandbox.write_master_config(vec![
-        slave_acl("dev-alice", ALICE, &["/src"]),
-        slave_acl("backup-1", BACKUP, &["/"]),
-    ]);
-    let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, mem_store(), bodies).unwrap()
-}
-
-fn alice_slave(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Slave<MemoryContent> {
-    let local = sandbox.add_checkout("dev-alice", "src");
-    let cfg_path = sandbox.write_slave_config(
-        "dev-alice",
-        vec![CheckoutConfig {
-            id: "src".into(),
-            central: "/src".into(),
-            local: local.to_string_lossy().into_owned(),
-        }],
-        vec![format_hex_key(&MASTER)],
-    );
-    let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, mem_store(), bodies).unwrap()
-}
-
-fn backup_slave(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Slave<MemoryContent> {
-    let overlap = sandbox.overlap_backup_slave();
-    let cfg_path = sandbox.write_slave_config(
-        "backup-1",
-        vec![
-            CheckoutConfig {
-                id: "src".into(),
-                central: "/src".into(),
-                local: overlap.src.to_string_lossy().into_owned(),
-            },
-            CheckoutConfig {
-                id: "bak".into(),
-                central: "/".into(),
-                local: overlap.bak.to_string_lossy().into_owned(),
-            },
-        ],
-        vec![format_hex_key(&MASTER)],
-    );
-    let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, mem_store(), bodies).unwrap()
-}
+use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::slave::Reply as SlaveReply;
+use arborsync_core::test_support::{
+    ALICE, BACKUP, MTIME, SyncSandbox, alice_slave, backup_slave, master_send as master_msg, p,
+    slave_send as slave_msgs, subscribe, two_slave_master,
+};
 
 fn file_meta(bytes: &[u8], mode: u32) -> FileMetadata {
     FileMetadata::file(bytes.len() as u64, MTIME, mode, hash_bytes(bytes))
-}
-
-fn master_msg(reply: MasterReply) -> ProtocolMessage {
-    match reply {
-        MasterReply::Send(msg) => msg,
-        other => panic!("expected Send, got {other:?}"),
-    }
-}
-
-fn slave_msgs(reply: SlaveReply) -> Vec<ProtocolMessage> {
-    match reply {
-        SlaveReply::Send(msgs) => msgs,
-        other => panic!("expected Send, got {other:?}"),
-    }
 }
 
 fn tmp_contains_body(tmp: &std::path::Path, body: &[u8]) -> bool {

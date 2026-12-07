@@ -1,40 +1,19 @@
 use arborsync_core::LoadedMaster;
 use arborsync_core::LocalEvent;
-use arborsync_core::config::SlaveAcl;
-use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{Master, MemoryContent, Reply};
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, hash_bytes};
-use arborsync_core::protocol::{CheckoutRef, ProtocolMessage, RestoreEpoch};
-use arborsync_core::test_support::{SyncSandbox, mem_store, name, p};
-
-const ALICE: [u8; 32] = [0xA1; 32];
+use arborsync_core::protocol::{ProtocolMessage, RestoreEpoch};
+use arborsync_core::test_support::{
+    self, ALICE, SyncSandbox, master_send as send, mem_store, name, p, slave_acl,
+};
 
 fn alice_master(sandbox: &SyncSandbox) -> Master<MemoryContent> {
-    let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
-        id: "dev-alice".into(),
-        public_keys: vec![format_hex_key(&ALICE)],
-        allowed_prefixes: vec!["/src".into()],
-    }]);
-    let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, mem_store(), MemoryContent::new()).unwrap()
+    test_support::alice_master(sandbox, MemoryContent::new())
 }
 
 fn subscribe() -> ProtocolMessage {
-    ProtocolMessage::Subscribe {
-        slave_id: "dev-alice".into(),
-        checkouts: vec![CheckoutRef {
-            id: "src".into(),
-            central: p("/src"),
-        }],
-    }
-}
-
-fn send(reply: Reply) -> ProtocolMessage {
-    match reply {
-        Reply::Send(msg) => msg,
-        other => panic!("expected Send, got {other:?}"),
-    }
+    test_support::subscribe("dev-alice", &[("src", "/src")])
 }
 
 #[test]
@@ -203,11 +182,7 @@ fn subscribe_with_a_stored_epoch_sends_epochs_before_ack() {
     let sandbox = SyncSandbox::new();
     let store = mem_store();
     store.put_restore_epoch(&p("/src"), 4).unwrap();
-    let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
-        id: "dev-alice".into(),
-        public_keys: vec![format_hex_key(&ALICE)],
-        allowed_prefixes: vec!["/src".into()],
-    }]);
+    let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
     let mut master = Master::open(
         LoadedMaster::load(&cfg_path).unwrap(),
         store,

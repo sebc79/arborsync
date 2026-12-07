@@ -3,20 +3,19 @@ use std::time::{Duration, Instant};
 
 use arborsync_core::LoadedSlave;
 use arborsync_core::bottleneck::{Stage, Wait};
-use arborsync_core::config::{ReloadError, SlaveAcl};
+use arborsync_core::config::ReloadError;
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{Master, MemoryContent, Reply};
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::peers::{Pace, PeerView, Presence, query_peers};
-use arborsync_core::protocol::{CheckoutRef, ProtocolMessage};
+use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{self, LinkState, Slave};
 use arborsync_core::status::{Queues, StatusLedger};
-use arborsync_core::test_support::{SyncSandbox, mem_store, p};
+use arborsync_core::test_support::{
+    ALICE, BACKUP, MTIME, SyncSandbox, mem_store, p, slave_acl, subscribe,
+};
 
-const ALICE: [u8; 32] = [0xA1; 32];
-const BACKUP: [u8; 32] = [0xB1; 32];
 const STANDBY: [u8; 32] = [0xC1; 32];
-const MTIME: i64 = 1_700_000_000_000;
 
 #[test]
 fn report_and_log_watermarks_do_not_steal() {
@@ -51,27 +50,6 @@ fn a_second_log_take_with_no_new_events_is_zeros() {
     assert_eq!(second.flow.local, 0);
     assert_eq!(second.flow.in_msgs, 0);
     assert!(!second.connected);
-}
-
-fn slave_acl(id: &str, key: [u8; 32], prefixes: &[&str]) -> SlaveAcl {
-    SlaveAcl {
-        id: id.into(),
-        public_keys: vec![format_hex_key(&key)],
-        allowed_prefixes: prefixes.iter().map(|s| (*s).to_string()).collect(),
-    }
-}
-
-fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
-    ProtocolMessage::Subscribe {
-        slave_id: id.into(),
-        checkouts: checkouts
-            .iter()
-            .map(|(id, central)| CheckoutRef {
-                id: (*id).into(),
-                central: p(central),
-            })
-            .collect(),
-    }
 }
 
 fn open_master(sandbox: &SyncSandbox) -> Master<MemoryContent> {

@@ -1,20 +1,15 @@
 use std::time::Instant;
 
-use arborsync_core::config::SlaveAcl;
 use arborsync_core::hash::ContentHash;
-use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{Master, Reply, WholeFileLater};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::storage::CheckoutId;
-use arborsync_core::test_support::SyncSandbox;
+use arborsync_core::test_support::{self, ALICE, MTIME, SyncSandbox, slave_acl};
 use arborsync_core::transfer::fulfill;
 use arborsync_core::{LoadedMaster, RedbStorage};
-
-const ALICE: [u8; 32] = [0xA1; 32];
-const MTIME: i64 = 1_700_000_000_000;
 
 fn sizes() -> Vec<usize> {
     match std::env::var("ARBORSYNC_APPLY_NS") {
@@ -27,21 +22,11 @@ fn sizes() -> Vec<usize> {
 }
 
 fn subscribe() -> ProtocolMessage {
-    ProtocolMessage::Subscribe {
-        slave_id: "dev-alice".into(),
-        checkouts: vec![arborsync_core::protocol::CheckoutRef {
-            id: "src".into(),
-            central: CanonicalPath::parse("/src").unwrap(),
-        }],
-    }
+    test_support::subscribe("dev-alice", &[("src", "/src")])
 }
 
 fn open_master(sandbox: &SyncSandbox) -> Master<WholeFileLater> {
-    let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
-        id: "dev-alice".into(),
-        public_keys: vec![format_hex_key(&ALICE)],
-        allowed_prefixes: vec!["/src".into()],
-    }]);
+    let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
     let store = RedbStorage::open(&sandbox.master_db()).unwrap();
     Master::open(cfg, store, WholeFileLater).unwrap()

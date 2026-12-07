@@ -6,30 +6,12 @@ use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{self, FileMetadata, hash_bytes};
 use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
 use arborsync_core::protocol::{CheckoutAck, ProtocolMessage, RestoreEpoch};
-use arborsync_core::slave::{MemoryContent, Reply, RescanStat, Slave};
+use arborsync_core::slave::{MemoryContent, RescanStat, Slave};
 use arborsync_core::storage::CheckoutId;
-use arborsync_core::test_support::{SyncSandbox, mem_store, name, p};
-
-const MASTER_PIN: [u8; 32] = [0x11; 32];
-const MTIME: i64 = 1_700_000_000_000;
-
-fn alice_slave(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Slave<MemoryContent> {
-    let local = sandbox.add_checkout("dev-alice", "src");
-    let cfg_path = sandbox.write_slave_config(
-        "dev-alice",
-        vec![CheckoutConfig {
-            id: "src".into(),
-            central: "/src".into(),
-            local: local.to_string_lossy().into_owned(),
-        }],
-        vec![format_hex_key(&MASTER_PIN)],
-    );
-    let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, mem_store(), bodies).unwrap()
-}
+use arborsync_core::test_support::{
+    MASTER_PIN, MTIME, SyncSandbox, alice_slave, mem_store, name, p, slave_send as send,
+    slave_send_and_drain as send_and_drain,
+};
 
 fn subscribe_ack() -> ProtocolMessage {
     ProtocolMessage::SubscribeAck {
@@ -39,22 +21,6 @@ fn subscribe_ack() -> ProtocolMessage {
             master_root: empty_dir_node().into(),
         }],
     }
-}
-
-fn send(reply: Reply) -> Vec<ProtocolMessage> {
-    match reply {
-        Reply::Send(msgs) => msgs,
-        other => panic!("expected Send, got {other:?}"),
-    }
-}
-
-fn send_and_drain(
-    slave: &mut Slave<MemoryContent>,
-    reply: Reply,
-) -> Vec<ProtocolMessage> {
-    let mut msgs = send(reply);
-    msgs.extend(slave.drain_hashes().unwrap());
-    msgs
 }
 
 #[test]

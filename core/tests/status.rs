@@ -1,76 +1,17 @@
 use std::time::{Duration, Instant};
 
-use arborsync_core::LoadedMaster;
-use arborsync_core::LoadedSlave;
 use arborsync_core::LocalEvent;
 use arborsync_core::bottleneck::{Gauge, Stage};
-use arborsync_core::config::CheckoutConfig;
-use arborsync_core::config::SlaveAcl;
 use arborsync_core::hash::{ContentHash, SubtreeRoot};
-use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{Master, MemoryContent, Reply};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
-use arborsync_core::protocol::{CheckoutRef, ProtocolMessage};
-use arborsync_core::slave::{LinkState, Slave};
+use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::slave::LinkState;
 use arborsync_core::status::{Flow, Health, PeerLive, Queues, StatusLedger, classify};
-use arborsync_core::test_support::{SyncSandbox, mem_store, p};
-
-const ALICE: [u8; 32] = [0xA1; 32];
-const BACKUP: [u8; 32] = [0xB1; 32];
-const MASTER: [u8; 32] = [0x11; 32];
-const MTIME: i64 = 1_700_000_000_000;
-
-fn slave_acl(id: &str, key: [u8; 32], prefixes: &[&str]) -> SlaveAcl {
-    SlaveAcl {
-        id: id.into(),
-        public_keys: vec![format_hex_key(&key)],
-        allowed_prefixes: prefixes.iter().map(|s| (*s).to_string()).collect(),
-    }
-}
-
-fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
-    ProtocolMessage::Subscribe {
-        slave_id: id.into(),
-        checkouts: checkouts
-            .iter()
-            .map(|(id, central)| CheckoutRef {
-                id: (*id).into(),
-                central: p(central),
-            })
-            .collect(),
-    }
-}
-
-fn two_slave_master(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Master<MemoryContent> {
-    let cfg_path = sandbox.write_master_config(vec![
-        slave_acl("dev-alice", ALICE, &["/src"]),
-        slave_acl("backup-1", BACKUP, &["/"]),
-    ]);
-    let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, mem_store(), bodies).unwrap()
-}
-
-fn alice_slave(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Slave<MemoryContent> {
-    let local = sandbox.add_checkout("dev-alice", "src");
-    let cfg_path = sandbox.write_slave_config(
-        "dev-alice",
-        vec![CheckoutConfig {
-            id: "src".into(),
-            central: "/src".into(),
-            local: local.to_string_lossy().into_owned(),
-        }],
-        vec![format_hex_key(&MASTER)],
-    );
-    let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, mem_store(), bodies).unwrap()
-}
+use arborsync_core::test_support::{
+    ALICE, MTIME, SyncSandbox, alice_slave, p, subscribe, two_slave_master,
+};
 
 /// What an idle slave sends: no fulfill stage, nothing parked or sending.
 fn idle_gauge(seq: u32) -> Gauge {

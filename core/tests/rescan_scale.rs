@@ -7,11 +7,9 @@ use arborsync_core::keys::format_hex_key;
 use arborsync_core::merkle::empty_dir_node;
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::protocol::ProtocolMessage;
-use arborsync_core::slave::{MemoryContent, Reply, Slave};
-use arborsync_core::test_support::SyncSandbox;
+use arborsync_core::slave::{MemoryContent, Slave};
+use arborsync_core::test_support::{MASTER_PIN, SyncSandbox, slave_send as send};
 use arborsync_core::{LoadedSlave, RedbStorage};
-
-const MASTER_PIN: [u8; 32] = [0x11; 32];
 
 fn sizes() -> Vec<usize> {
     match std::env::var("ARBORSYNC_RESCAN_NS") {
@@ -20,13 +18,6 @@ fn sizes() -> Vec<usize> {
             .filter_map(|part| part.trim().parse().ok())
             .collect(),
         Err(_) => vec![250, 500, 1000],
-    }
-}
-
-fn send(reply: Reply) -> Vec<ProtocolMessage> {
-    match reply {
-        Reply::Send(msgs) => msgs,
-        other => panic!("expected Send, got {other:?}"),
     }
 }
 

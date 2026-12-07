@@ -779,22 +779,16 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{enqueue_control, release_session};
-    use arborsync_core::LoadedMaster;
-    use arborsync_core::config::SlaveAcl;
-    use arborsync_core::keys::format_hex_key;
     use arborsync_core::master::{Master, MemoryContent, Reply};
     use arborsync_core::meta::{FileMetadata, hash_bytes};
-    use arborsync_core::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage};
-    use arborsync_core::test_support::{SyncSandbox, mem_store, p};
+    use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage};
+    use arborsync_core::test_support::{ALICE, MTIME, SyncSandbox, alice_master, p, subscribe};
     use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
     fn a_failed_fulfill_is_written_on_the_control_stream() {
         let (tx, mut rx) = unbounded_channel();
-        let msg = ProtocolMessage::Error {
-            code: "missing_hash".into(),
-            message: "/src/gone".into(),
-        };
+        let msg = ProtocolMessage::error("missing_hash", "/src/gone");
         enqueue_control(&tx, vec![msg.clone()]).unwrap();
         assert_eq!(
             rx.try_recv().ok(),
@@ -803,35 +797,18 @@ mod tests {
         );
     }
 
-    const ALICE: [u8; 32] = [0xA1; 32];
-
-    fn subscribed_master() -> Mutex<Master<MemoryContent>> {
+    fn subscribed_master() -> (SyncSandbox, Mutex<Master<MemoryContent>>) {
         let sandbox = SyncSandbox::new();
-        let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
-            id: "dev-alice".into(),
-            public_keys: vec![format_hex_key(&ALICE)],
-            allowed_prefixes: vec!["/src".into()],
-        }]);
-        let cfg = LoadedMaster::load(&cfg_path).unwrap();
-        let mut master = Master::open(cfg, mem_store(), MemoryContent::new()).unwrap();
+        let mut master = alice_master(&sandbox, MemoryContent::new());
         master
-            .handle(
-                ALICE,
-                ProtocolMessage::Subscribe {
-                    slave_id: "dev-alice".into(),
-                    checkouts: vec![CheckoutRef {
-                        id: "src".into(),
-                        central: p("/src"),
-                    }],
-                },
-            )
+            .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
             .unwrap();
-        Mutex::new(master)
+        (sandbox, Mutex::new(master))
     }
 
     #[test]
     fn ending_a_session_drops_the_slave_from_the_roster() {
-        let master = subscribed_master();
+        let (_sandbox, master) = subscribed_master();
         let sessions = Mutex::new(std::collections::HashMap::new());
         release_session(&sessions, &master, "dev-alice", ALICE, false);
         assert_eq!(
@@ -843,7 +820,7 @@ mod tests {
 
     #[test]
     fn a_replaced_session_keeps_the_new_roster_entry() {
-        let master = subscribed_master();
+        let (_sandbox, master) = subscribed_master();
         let sessions = Mutex::new(std::collections::HashMap::new());
         release_session(&sessions, &master, "dev-alice", ALICE, true);
         assert_eq!(
@@ -855,38 +832,12 @@ mod tests {
 
     #[test]
     fn a_replaced_session_drops_that_peers_pending() {
-        let sandbox = SyncSandbox::new();
-        let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
-            id: "dev-alice".into(),
-            public_keys: vec![format_hex_key(&ALICE)],
-            allowed_prefixes: vec!["/src".into()],
-        }]);
-        let mut master = Master::open(
-            LoadedMaster::load(&cfg_path).unwrap(),
-            mem_store(),
-            MemoryContent::new(),
-        )
-        .unwrap();
-        master
-            .handle(
-                ALICE,
-                ProtocolMessage::Subscribe {
-                    slave_id: "dev-alice".into(),
-                    checkouts: vec![CheckoutRef {
-                        id: "src".into(),
-                        central: p("/src"),
-                    }],
-                },
-            )
-            .unwrap();
+        let (sandbox, master) = subscribed_master();
         let body = b"pending-bytes";
-        let new = FileMetadata::file(
-            body.len() as u64,
-            1_700_000_000_000,
-            0o100644,
-            hash_bytes(body),
-        );
+        let new = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body));
         match master
+            .lock()
+            .expect("master")
             .handle(
                 ALICE,
                 ProtocolMessage::FileAnnounce {
@@ -901,7 +852,6 @@ mod tests {
             Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
             other => panic!("expected SignatureRequest, got {other:?}"),
         }
-        let master = Mutex::new(master);
         let sessions = Mutex::new(std::collections::HashMap::new());
         release_session(&sessions, &master, "dev-alice", ALICE, true);
         assert_eq!(master.lock().expect("master").take_status().connected, 1);

@@ -5,12 +5,21 @@ use std::path::{Path, PathBuf};
 use filetime::FileTime;
 use tempfile::TempDir;
 
-use crate::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig};
+use crate::config::{CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, SlaveAcl, SlaveConfig};
 use crate::hash::{DirNode, FileNode};
+use crate::keys::format_hex_key;
+use crate::master::{Master, MemoryContent, Reply as MasterReply};
 use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP};
+use crate::protocol::{CheckoutRef, ProtocolMessage};
+use crate::slave::{Reply as SlaveReply, Slave};
 use crate::storage::RedbStorage;
 use crate::tune::TuneSpec;
+
+pub const ALICE: [u8; 32] = [0xA1; 32];
+pub const BACKUP: [u8; 32] = [0xB1; 32];
+pub const MASTER_PIN: [u8; 32] = [0x11; 32];
+pub const MTIME: i64 = 1_700_000_000_000;
 
 /// Canonical path from a test literal. Panics on a non-canonical spelling,
 /// which in a test is a typo, not an input to handle.
@@ -25,6 +34,98 @@ pub fn name(value: &str) -> EntryName {
 /// In-memory [`RedbStorage`] for unit and integration tests.
 pub fn mem_store() -> RedbStorage {
     RedbStorage::in_memory().expect("in-memory redb")
+}
+
+pub fn slave_acl(id: &str, key: [u8; 32], prefixes: &[&str]) -> SlaveAcl {
+    SlaveAcl {
+        id: id.into(),
+        public_keys: vec![format_hex_key(&key)],
+        allowed_prefixes: prefixes.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+pub fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
+    ProtocolMessage::Subscribe {
+        slave_id: id.into(),
+        checkouts: checkouts
+            .iter()
+            .map(|(id, central)| CheckoutRef {
+                id: (*id).into(),
+                central: p(central),
+            })
+            .collect(),
+    }
+}
+
+pub fn alice_master(sandbox: &SyncSandbox, bodies: MemoryContent) -> Master<MemoryContent> {
+    let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+}
+
+pub fn two_slave_master(sandbox: &SyncSandbox, bodies: MemoryContent) -> Master<MemoryContent> {
+    let cfg_path = sandbox.write_master_config(vec![
+        slave_acl("dev-alice", ALICE, &["/src"]),
+        slave_acl("backup-1", BACKUP, &["/"]),
+    ]);
+    Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+}
+
+pub fn alice_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<MemoryContent> {
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let cfg_path = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+}
+
+pub fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<MemoryContent> {
+    let overlap = sandbox.overlap_backup_slave();
+    let cfg_path = sandbox.write_slave_config(
+        "backup-1",
+        vec![
+            CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: overlap.src.to_string_lossy().into_owned(),
+            },
+            CheckoutConfig {
+                id: "bak".into(),
+                central: "/".into(),
+                local: overlap.bak.to_string_lossy().into_owned(),
+            },
+        ],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+}
+
+pub fn master_send(reply: MasterReply) -> ProtocolMessage {
+    match reply {
+        MasterReply::Send(msg) => msg,
+        other => panic!("expected Send, got {other:?}"),
+    }
+}
+
+pub fn slave_send(reply: SlaveReply) -> Vec<ProtocolMessage> {
+    match reply {
+        SlaveReply::Send(msgs) => msgs,
+        other => panic!("expected Send, got {other:?}"),
+    }
+}
+
+pub fn slave_send_and_drain(
+    slave: &mut Slave<MemoryContent>,
+    reply: SlaveReply,
+) -> Vec<ProtocolMessage> {
+    let mut msgs = slave_send(reply);
+    msgs.extend(slave.drain_hashes().unwrap());
+    msgs
 }
 
 pub struct TempTree {

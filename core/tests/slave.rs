@@ -14,31 +14,12 @@ use arborsync_core::slave::{
     DeleteAction, MemoryContent, ReplicaAction, Reply, Slave, SlaveError, decide_incoming,
     decide_master_won_delete,
 };
-use arborsync_core::test_support::{SyncSandbox, mem_store, name, p};
-
-const MASTER: [u8; 32] = [0x11; 32];
-const MTIME: i64 = 1_700_000_000_000;
+use arborsync_core::test_support::{
+    MASTER_PIN as MASTER, MTIME, SyncSandbox, alice_slave, mem_store, name, p,
+};
 
 fn file(byte: u8) -> FileMetadata {
     FileMetadata::file(3, MTIME, 0o100644, ContentHash::from_bytes([byte; 32]))
-}
-
-fn alice_slave(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Slave<MemoryContent> {
-    let local = sandbox.add_checkout("dev-alice", "src");
-    let cfg_path = sandbox.write_slave_config(
-        "dev-alice",
-        vec![CheckoutConfig {
-            id: "src".into(),
-            central: "/src".into(),
-            local: local.to_string_lossy().into_owned(),
-        }],
-        vec![format_hex_key(&MASTER)],
-    );
-    let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, mem_store(), bodies).unwrap()
 }
 
 #[test]
