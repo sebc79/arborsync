@@ -210,8 +210,9 @@ pub fn canonical_to_host(central_root: &Path, path: &CanonicalPath) -> PathBuf {
     central_root.join(relative)
 }
 
-/// Join `root` and `path`, then refuse the result when an existing ancestor
-/// is a symlink whose target leaves `root`. Missing components stay lexical.
+/// Join `root` and `path`, refusing the result when any existing ancestor
+/// component is a symlink (in-tree symlinks are never followed, `spec.md` §1/§6).
+/// Missing components stay lexical.
 pub fn confine_host(root: &Path, path: &CanonicalPath) -> Result<PathBuf, PathError> {
     let relative = path.as_str().trim_start_matches('/');
     if relative.is_empty() {
@@ -236,13 +237,7 @@ pub fn confine_host(root: &Path, path: &CanonicalPath) -> Result<PathBuf, PathEr
                 return Ok(host);
             }
             Err(_) => return Err(PathError::EscapesRoot),
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let resolved = fs::canonicalize(&next).map_err(|_| PathError::EscapesRoot)?;
-                if !resolved.starts_with(root) {
-                    return Err(PathError::EscapesRoot);
-                }
-                current = resolved;
-            }
+            Ok(meta) if meta.file_type().is_symlink() => return Err(PathError::EscapesRoot),
             Ok(_) => current = next,
         }
     }

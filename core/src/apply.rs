@@ -580,6 +580,60 @@ mod tests {
     }
 
     #[test]
+    fn atomic_put_and_remove_do_not_follow_an_in_tree_symlink() {
+        let unique = unique_name();
+        let base = std::env::temp_dir().join(format!("arborsync-intree-link-{unique}"));
+        let root_raw = base.join("root");
+        fs::create_dir_all(&root_raw).unwrap();
+        let root = fs::canonicalize(&root_raw).unwrap();
+        let real_dir = root.join("real");
+        let conflicts = root.join(crate::path::RESERVED_CONFLICTS);
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&conflicts).unwrap();
+        fs::write(real_dir.join("important.txt"), b"precious").unwrap();
+        fs::write(conflicts.join("saved"), b"conflict").unwrap();
+        symlink(&real_dir, root.join("alias")).unwrap();
+        symlink(&conflicts, root.join("c_alias")).unwrap();
+
+        let overwrite = b"clobbered";
+        let meta = FileMetadata::file(overwrite.len() as u64, 0, 0o100644, hash_bytes(overwrite));
+        let put_res = atomic_put(
+            &root,
+            &CanonicalPath::parse("/alias/important.txt").unwrap(),
+            &meta,
+            overwrite,
+        );
+        assert!(
+            matches!(put_res, Err(ApplyError::EscapesRoot)),
+            "expected EscapesRoot on write through in-tree symlink, got {put_res:?}"
+        );
+        assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
+
+        let rm_res = remove_live(
+            &root,
+            &CanonicalPath::parse("/alias/important.txt").unwrap(),
+        );
+        assert!(
+            matches!(rm_res, Err(ApplyError::EscapesRoot)),
+            "expected EscapesRoot on remove through in-tree symlink, got {rm_res:?}"
+        );
+        assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
+
+        let rm_conflict = remove_live(&root, &CanonicalPath::parse("/c_alias/saved").unwrap());
+        assert!(
+            matches!(rm_conflict, Err(ApplyError::EscapesRoot)),
+            "expected EscapesRoot on remove through symlink to conflicts dir, got {rm_conflict:?}"
+        );
+        assert_eq!(fs::read(conflicts.join("saved")).unwrap(), b"conflict");
+
+        // Removing the symlink itself (leaf component) must still succeed and leave real/ untouched.
+        remove_live(&root, &CanonicalPath::parse("/alias").unwrap()).unwrap();
+        assert!(!root.join("alias").exists());
+        assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn mkdir_live_uses_announced_mode_not_umask() {
         let unique = unique_name();
         let base = std::env::temp_dir().join(format!("arborsync-mkdir-mode-{unique}"));
