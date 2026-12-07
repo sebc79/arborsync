@@ -48,7 +48,7 @@ struct MemoryInner {
 pub struct MemoryStorage {
     inner: Mutex<MemoryInner>,
     restore_epochs: Mutex<HashMap<CanonicalPath, RestoreMark>>,
-    applied_epochs: Mutex<HashMap<CanonicalPath, u64>>,
+    applied_epochs: Mutex<HashMap<(String, CanonicalPath), u64>>,
 }
 
 impl MemoryStorage {
@@ -172,6 +172,10 @@ impl Storage for MemoryStorage {
         inner.meta.retain(|(id, _), _| id != &ck.0);
         inner.dir_nodes.retain(|(id, _), _| id != &ck.0);
         inner.last_synced.retain(|(id, _), _| id != &ck.0);
+        self.applied_epochs
+            .lock()
+            .map_err(|_| MemoryError::Poisoned)?
+            .retain(|(id, _), _| id != &ck.0);
         Ok(())
     }
 
@@ -240,24 +244,29 @@ impl Storage for MemoryStorage {
         Ok(out)
     }
 
-    fn applied_epoch(&self, prefix: &CanonicalPath) -> Result<Option<u64>, Self::Error> {
+    fn applied_epoch(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Option<u64>, Self::Error> {
         Ok(self
             .applied_epochs
             .lock()
             .map_err(|_| MemoryError::Poisoned)?
-            .get(prefix)
+            .get(&(ck.0.clone(), prefix.clone()))
             .copied())
     }
 
     fn put_applied_epoch(
         &self,
+        ck: &CheckoutId,
         prefix: &CanonicalPath,
         generation: u64,
     ) -> Result<(), Self::Error> {
         self.applied_epochs
             .lock()
             .map_err(|_| MemoryError::Poisoned)?
-            .insert(prefix.clone(), generation);
+            .insert((ck.0.clone(), prefix.clone()), generation);
         Ok(())
     }
 }

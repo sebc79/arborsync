@@ -82,6 +82,11 @@ pub enum RestoreError {
     Index(String),
     #[error("source {} is not a directory", .0.display())]
     SourceNotDirectory(PathBuf),
+    #[error("source {} overlaps restore target {}", source_dir.display(), target.display())]
+    SourceOverlapsTarget {
+        source_dir: PathBuf,
+        target: PathBuf,
+    },
 }
 
 fn io_at(path: &Path, source: io::Error) -> RestoreError {
@@ -191,30 +196,31 @@ pub fn restore_prefix<S: Storage>(
     source: &Path,
     prefix: &CanonicalPath,
 ) -> Result<RestoreOutcome, RestoreError> {
+    require_source_dir(source)?;
+    reject_overlapping_source(central_root, source, prefix)?;
     let (changes, manifest) = diff_trees(central_root, source, prefix)?;
     let copied = count(&changes, RestoreAction::Copy);
     let replaced = count(&changes, RestoreAction::Replace);
     let deleted = count(&changes, RestoreAction::Delete);
     let walk_node = manifest_dir_node(prefix, &manifest)?;
     let mark = store.restore_mark(prefix).map_err(index_err)?;
+    let indexed_node = store
+        .get_dir_node(&CheckoutId::master(), prefix)
+        .map_err(index_err)?;
 
     if let Some(RestoreMark::Sealed {
         generation,
         dir_node,
     }) = mark
     {
-        if dir_node == walk_node {
-            if !changes.is_empty() {
-                apply_disk(central_root, source, prefix, &changes, &manifest)?;
-                commit_manifest(store, prefix, &manifest)?;
-            }
+        if dir_node == walk_node && changes.is_empty() && indexed_node == Some(walk_node) {
             return Ok(RestoreOutcome {
                 prefix: prefix.clone(),
                 generation,
                 copied,
                 replaced,
                 deleted,
-                already_matched: changes.is_empty(),
+                already_matched: true,
             });
         }
     }
@@ -224,7 +230,7 @@ pub fn restore_prefix<S: Storage>(
         Some(RestoreMark::Sealed { generation, .. }) => generation.saturating_add(1),
         None => 1,
     };
-    if !changes.is_empty() {
+    if !changes.is_empty() || indexed_node != Some(walk_node) {
         store
             .put_restore_mark(prefix, RestoreMark::Replacing { generation })
             .map_err(index_err)?;
@@ -308,6 +314,55 @@ fn require_source_dir(source: &Path) -> Result<(), RestoreError> {
         return Err(RestoreError::SourceNotDirectory(source.to_path_buf()));
     }
     Ok(())
+}
+
+fn reject_overlapping_source(
+    central_root: &Path,
+    source: &Path,
+    prefix: &CanonicalPath,
+) -> Result<(), RestoreError> {
+    let canon_source = fs::canonicalize(source).map_err(|err| io_at(source, err))?;
+    let target_host = canonical_to_host(central_root, prefix);
+    let canon_target = resolve_overlap_path(&target_host)?;
+    if crate::path::local_paths_overlap(&canon_source, &canon_target) {
+        return Err(RestoreError::SourceOverlapsTarget {
+            source_dir: canon_source,
+            target: canon_target,
+        });
+    }
+    Ok(())
+}
+
+fn resolve_overlap_path(path: &Path) -> Result<PathBuf, RestoreError> {
+    let mut existing = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|err| io_at(path, err))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut tail = Vec::new();
+    loop {
+        match fs::canonicalize(&existing) {
+            Ok(mut canon) => {
+                for comp in tail.into_iter().rev() {
+                    canon.push(comp);
+                }
+                return Ok(canon);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+                    return Err(io_at(&existing, err));
+                };
+                tail.push(name);
+                let Some(parent) = existing.parent() else {
+                    return Err(io_at(&existing, err));
+                };
+                existing = parent.to_path_buf();
+            }
+            Err(err) => return Err(io_at(&existing, err)),
+        }
+    }
 }
 
 fn collect_tree(
@@ -827,5 +882,75 @@ mod tests {
             Some(RestoreMark::Sealed { generation, .. }) => assert_eq!(generation, 2),
             other => panic!("expected a sealed epoch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn re_restoring_a_previously_sealed_snapshot_after_divergence_bumps_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.txt"), b"v1-snapshot").unwrap();
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+
+        let first = restore_prefix(&store, &central, &source, &prefix("/src")).unwrap();
+        assert_eq!(first.generation, 1);
+        assert!(!first.already_matched);
+
+        // Tree diverges after the first restore.
+        fs::write(central.join("src/keep.txt"), b"v2-later-edit").unwrap();
+        fs::write(central.join("src/extra.txt"), b"post-restore-file").unwrap();
+
+        // Restoring the exact same snapshot again must bump generation so slaves
+        // that already applied generation 1 treat /src under Restore authority.
+        let second = restore_prefix(&store, &central, &source, &prefix("/src")).unwrap();
+        assert!(!second.already_matched);
+        assert_eq!(second.generation, 2);
+        assert_eq!(fs::read(central.join("src/keep.txt")).unwrap(), b"v1-snapshot");
+        assert!(!central.join("src/extra.txt").exists());
+        match store.restore_mark(&prefix("/src")).unwrap() {
+            Some(RestoreMark::Sealed { generation, .. }) => assert_eq!(generation, 2),
+            other => panic!("expected sealed generation 2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restore_rejects_source_overlapping_central_target_without_deleting_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        fs::create_dir_all(central.join("src/backup")).unwrap();
+        fs::write(central.join("src/backup/keep.txt"), b"precious-backup").unwrap();
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+
+        // Source inside target: must fail before deleting anything.
+        let inside = restore_prefix(&store, &central, &central.join("src/backup"), &prefix("/src"));
+        assert!(
+            matches!(inside, Err(RestoreError::SourceOverlapsTarget { .. })),
+            "source inside target must be rejected, got {inside:?}"
+        );
+        assert_eq!(
+            fs::read(central.join("src/backup/keep.txt")).unwrap(),
+            b"precious-backup",
+            "source inside target must not be deleted"
+        );
+
+        // Source equal to target: must be rejected.
+        let equal = restore_prefix(&store, &central, &central.join("src"), &prefix("/src"));
+        assert!(
+            matches!(equal, Err(RestoreError::SourceOverlapsTarget { .. })),
+            "source equal to target must be rejected, got {equal:?}"
+        );
+
+        // Source ancestor of target: must be rejected.
+        let ancestor = restore_prefix(&store, &central, &central, &prefix("/src"));
+        assert!(
+            matches!(ancestor, Err(RestoreError::SourceOverlapsTarget { .. })),
+            "source ancestor of target must be rejected, got {ancestor:?}"
+        );
+        assert_eq!(
+            fs::read(central.join("src/backup/keep.txt")).unwrap(),
+            b"precious-backup"
+        );
     }
 }

@@ -426,3 +426,22 @@ fn reopen_sees_committed_rows() {
             .is_none()
     );
 }
+
+#[test]
+fn applied_epochs_are_isolated_per_checkout_and_cleared_on_delete_checkout() {
+    let (_dir, store) = open_tmp();
+    let src = CheckoutId::new("src");
+    let bak = CheckoutId::new("bak");
+
+    store.put_applied_epoch(&src, &p("/src"), 1).unwrap();
+    assert_eq!(store.applied_epoch(&src, &p("/src")).unwrap(), Some(1));
+    assert_eq!(store.applied_epoch(&bak, &p("/src")).unwrap(), None);
+
+    store.put_applied_epoch(&bak, &p("/src"), 2).unwrap();
+    assert_eq!(store.applied_epoch(&src, &p("/src")).unwrap(), Some(1));
+    assert_eq!(store.applied_epoch(&bak, &p("/src")).unwrap(), Some(2));
+
+    store.delete_checkout(&src).unwrap();
+    assert_eq!(store.applied_epoch(&src, &p("/src")).unwrap(), None);
+    assert_eq!(store.applied_epoch(&bak, &p("/src")).unwrap(), Some(2));
+}

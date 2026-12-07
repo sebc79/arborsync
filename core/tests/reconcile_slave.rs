@@ -1621,3 +1621,100 @@ fn steady_kind_mismatch_without_last_synced_does_not_wipe_local_dir_without_side
         "steady kind mismatch with last_synced=None wiped local directory without sidecar; out={out:?}"
     );
 }
+
+#[test]
+fn matched_root_ack_on_one_checkout_does_not_mark_epoch_applied_for_overlapping_checkout() {
+    let sandbox = SyncSandbox::new();
+    let overlap = sandbox.overlap_backup_slave();
+    let cfg_path = sandbox.write_slave_config(
+        "backup-1",
+        vec![
+            CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: overlap.src.to_string_lossy().into_owned(),
+            },
+            CheckoutConfig {
+                id: "bak".into(),
+                central: "/".into(),
+                local: overlap.bak.to_string_lossy().into_owned(),
+            },
+        ],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let old = b"pre-restore-deleted-file";
+    let hash = hash_bytes(old);
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash, old.to_vec());
+    let cfg = LoadedSlave::load(&cfg_path).unwrap();
+    let mut slave = Slave::open(cfg, MemoryStorage::new(), bodies).unwrap();
+
+    // `bak` holds /src/old.txt (synced before the restore); `src` does not.
+    send(
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "bak".into(),
+                path: p("/src/old.txt"),
+                new: FileMetadata::file(old.len() as u64, MTIME, 0o100644, hash),
+                basis: None,
+            })
+            .unwrap(),
+    );
+    assert!(
+        slave
+            .checkout_local("bak")
+            .unwrap()
+            .join("src/old.txt")
+            .is_file()
+    );
+
+    let epochs = ProtocolMessage::RestoreEpochs {
+        epochs: vec![RestoreEpoch {
+            prefix: p("/src"),
+            generation: 1,
+        }],
+    };
+    send(slave.handle(epochs.clone()).unwrap());
+
+    // `src` matches master immediately and acknowledges generation 1.
+    send(
+        slave
+            .handle(ProtocolMessage::RootAck {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                matched: true,
+                master_root: empty_dir_node().into(),
+            })
+            .unwrap(),
+    );
+
+    // Even after a reconnect before `bak` finishes reconciling, `bak` must still
+    // treat `/src` as unapplied generation 1 and drop `/src/old.txt` rather than
+    // re-announcing it to master.
+    let _ = slave.subscribe();
+    send(slave.handle(epochs).unwrap());
+
+    let reply = slave
+        .handle(ProtocolMessage::DirListResponse {
+            checkout_id: "bak".into(),
+            path: p("/src"),
+            after: None,
+            entries: vec![],
+            more: false,
+        })
+        .unwrap();
+    let out = send_and_drain(&mut slave, reply);
+    assert!(
+        !out.iter()
+            .any(|msg| matches!(msg, ProtocolMessage::FileAnnounce { .. })),
+        "overlapping checkout `bak` must not re-announce pre-restore file: {out:?}"
+    );
+    assert!(
+        !slave
+            .checkout_local("bak")
+            .unwrap()
+            .join("src/old.txt")
+            .exists(),
+        "overlapping checkout `bak` must drop pre-restore file under restore authority"
+    );
+}

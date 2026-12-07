@@ -133,9 +133,17 @@ pub trait Storage: Send + Sync + 'static {
         mark: RestoreMark,
     ) -> Result<(), Self::Error>;
     fn replacing_prefixes(&self) -> Result<Vec<CanonicalPath>, Self::Error>;
-    fn applied_epoch(&self, prefix: &CanonicalPath) -> Result<Option<u64>, Self::Error>;
-    fn put_applied_epoch(&self, prefix: &CanonicalPath, generation: u64)
-    -> Result<(), Self::Error>;
+    fn applied_epoch(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Option<u64>, Self::Error>;
+    fn put_applied_epoch(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+        generation: u64,
+    ) -> Result<(), Self::Error>;
 }
 
 pub trait WriteBatch {
@@ -386,6 +394,7 @@ impl Storage for RedbStorage {
         delete_checkout_table(&txn, META, ck)?;
         delete_checkout_table(&txn, DIR_NODES, ck)?;
         delete_checkout_table(&txn, LAST_SYNCED, ck)?;
+        delete_checkout_table(&txn, APPLIED_EPOCHS, ck)?;
         txn.commit()?;
         Ok(())
     }
@@ -432,30 +441,37 @@ impl Storage for RedbStorage {
             .collect())
     }
 
-    fn applied_epoch(&self, prefix: &CanonicalPath) -> Result<Option<u64>, Self::Error> {
-        get_epoch(&self.db, APPLIED_EPOCHS, prefix)
+    fn applied_epoch(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Option<u64>, Self::Error> {
+        get_epoch(&self.db, APPLIED_EPOCHS, ck, prefix)
     }
 
     fn put_applied_epoch(
         &self,
+        ck: &CheckoutId,
         prefix: &CanonicalPath,
         generation: u64,
     ) -> Result<(), Self::Error> {
-        put_epoch(&self.db, APPLIED_EPOCHS, prefix, generation)
+        put_epoch(&self.db, APPLIED_EPOCHS, ck, prefix, generation)
     }
 }
 
 fn put_epoch(
     db: &Database,
     table: TableDefinition<&[u8], &[u8]>,
+    ck: &CheckoutId,
     prefix: &CanonicalPath,
     generation: u64,
 ) -> Result<(), RedbStoreError> {
     let txn = db.begin_write()?;
     {
         let mut rows = txn.open_table(table)?;
+        let key = storage_key(ck, prefix);
         let bytes = generation.to_le_bytes();
-        rows.insert(prefix.as_str().as_bytes(), bytes.as_slice())?;
+        rows.insert(key.as_slice(), bytes.as_slice())?;
     }
     txn.commit()?;
     Ok(())
@@ -464,11 +480,13 @@ fn put_epoch(
 fn get_epoch(
     db: &Database,
     table: TableDefinition<&[u8], &[u8]>,
+    ck: &CheckoutId,
     prefix: &CanonicalPath,
 ) -> Result<Option<u64>, RedbStoreError> {
     let txn = db.begin_read()?;
     let rows = txn.open_table(table)?;
-    let Some(value) = rows.get(prefix.as_str().as_bytes())? else {
+    let key = storage_key(ck, prefix);
+    let Some(value) = rows.get(key.as_slice())? else {
         return Ok(None);
     };
     Ok(Some(decode_epoch(value.value())?))

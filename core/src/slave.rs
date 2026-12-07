@@ -266,6 +266,7 @@ struct Checkout {
     central: CanonicalPath,
     local: PathBuf,
     inflight: Inflight,
+    unapplied_epochs: Vec<RestoreEpoch>,
 }
 
 struct PendingApply {
@@ -310,7 +311,6 @@ pub struct Slave<S: Storage, C: ContentHook> {
     status: StatusLedger,
     cas_since_dir_list: HashMap<String, u64>,
     dir_list_sent: HashMap<(String, CanonicalPath, Option<EntryName>), u64>,
-    unapplied_epochs: Vec<RestoreEpoch>,
     subscribed: bool,
     served: PeerView,
     served_tx: Option<tokio::sync::watch::Sender<PeerView>>,
@@ -332,6 +332,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                     central: loaded.central().clone(),
                     local,
                     inflight: Inflight::new(debounce),
+                    unapplied_epochs: Vec::new(),
                 },
             );
         }
@@ -352,7 +353,6 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
             status: StatusLedger::default(),
             cas_since_dir_list: HashMap::new(),
             dir_list_sent: HashMap::new(),
-            unapplied_epochs: Vec::new(),
             subscribed: false,
             served: PeerView::Waiting,
             served_tx: None,
@@ -380,7 +380,9 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
 
     pub fn subscribe(&mut self) -> ProtocolMessage {
         self.subscribed = false;
-        self.unapplied_epochs.clear();
+        for checkout in self.checkouts.values_mut() {
+            checkout.unapplied_epochs.clear();
+        }
         let msg = self.subscribe_message();
         self.status.outbound(None, &msg);
         msg
@@ -717,6 +719,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                     central: loaded.central().clone(),
                     local,
                     inflight: Inflight::new(debounce),
+                    unapplied_epochs: Vec::new(),
                 },
             ));
         }
@@ -1702,12 +1705,13 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         Ok(())
     }
 
-    fn authority_for(&self, path: &CanonicalPath) -> TreeAuthority {
-        if self
-            .unapplied_epochs
-            .iter()
-            .any(|epoch| epoch.prefix.covers(path))
-        {
+    fn authority_for(&self, checkout_id: &str, path: &CanonicalPath) -> TreeAuthority {
+        if self.checkouts.get(checkout_id).is_some_and(|checkout| {
+            checkout
+                .unapplied_epochs
+                .iter()
+                .any(|epoch| epoch.prefix.covers(path))
+        }) {
             TreeAuthority::Restore
         } else {
             TreeAuthority::Steady
@@ -1938,33 +1942,51 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
     }
 
     fn on_restore_epochs(&mut self, epochs: Vec<RestoreEpoch>) -> Result<Reply, SlaveError> {
-        let mut kept = Vec::new();
-        for epoch in epochs {
-            let stored = self
-                .store
-                .applied_epoch(&epoch.prefix)
-                .map_err(SlaveError::index)?;
-            if stored.is_none_or(|generation| epoch.generation > generation) {
-                kept.push(epoch);
+        let mut ids: Vec<String> = self.checkouts.keys().cloned().collect();
+        ids.sort();
+        for id in &ids {
+            let (ck, central) = {
+                let checkout = self.checkout(id)?;
+                (checkout.id.clone(), checkout.central.clone())
+            };
+            let mut kept = Vec::new();
+            for epoch in &epochs {
+                if !central.covers(&epoch.prefix) && !epoch.prefix.covers(&central) {
+                    continue;
+                }
+                let stored = self
+                    .store
+                    .applied_epoch(&ck, &epoch.prefix)
+                    .map_err(SlaveError::index)?;
+                if stored.is_none_or(|generation| epoch.generation > generation) {
+                    kept.push(epoch.clone());
+                }
             }
+            self.checkout_mut(id)?.unapplied_epochs = kept;
         }
-        self.unapplied_epochs = kept;
         if !self.subscribed {
             return Ok(Reply::Send(Vec::new()));
         }
-        let mut ids: Vec<String> = self.checkouts.keys().cloned().collect();
-        ids.sort();
         let mut out = Vec::new();
-        for id in ids {
-            let (ck, central) = {
-                let checkout = self.checkout(&id)?;
-                (checkout.id.clone(), checkout.central.clone())
+        for id in &ids {
+            let (ck, central, unapplied) = {
+                let checkout = self.checkout(id)?;
+                (
+                    checkout.id.clone(),
+                    checkout.central.clone(),
+                    checkout.unapplied_epochs.clone(),
+                )
             };
-            for epoch in &self.unapplied_epochs {
-                if !central.covers(&epoch.prefix) {
-                    continue;
+            let mut reported = HashSet::new();
+            for epoch in &unapplied {
+                let report_path = if central.covers(&epoch.prefix) {
+                    &epoch.prefix
+                } else {
+                    &central
+                };
+                if reported.insert(report_path.clone()) {
+                    out.push(self.root_report(id, &ck, report_path)?);
                 }
-                out.push(self.root_report(&id, &ck, &epoch.prefix)?);
             }
         }
         Ok(Reply::Send(out))
@@ -1977,7 +1999,10 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         ck: &CheckoutId,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = Vec::new();
-        for epoch in &self.unapplied_epochs {
+        let Some(checkout) = self.checkouts.get(checkout_id) else {
+            return Ok(out);
+        };
+        for epoch in &checkout.unapplied_epochs {
             if epoch.prefix == *central || !central.covers(&epoch.prefix) {
                 continue;
             }
@@ -2005,16 +2030,29 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         path: CanonicalPath,
         matched: bool,
     ) -> Result<Reply, SlaveError> {
-        let central = self.checkout(checkout_id)?.central.clone();
+        let (ck, central) = {
+            let checkout = self.checkout(checkout_id)?;
+            (checkout.id.clone(), checkout.central.clone())
+        };
         if matched {
-            if let Some(index) = self
-                .unapplied_epochs
-                .iter()
-                .position(|epoch| epoch.prefix == path)
-            {
-                let epoch = self.unapplied_epochs.remove(index);
+            let completed = {
+                let checkout = self.checkout_mut(checkout_id)?;
+                let mut done = Vec::new();
+                checkout.unapplied_epochs.retain(|epoch| {
+                    let covered = path.covers(&epoch.prefix)
+                        || (path == central && epoch.prefix.covers(&central));
+                    if covered {
+                        done.push(epoch.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                done
+            };
+            for epoch in completed {
                 self.store
-                    .put_applied_epoch(&epoch.prefix, epoch.generation)
+                    .put_applied_epoch(&ck, &epoch.prefix, epoch.generation)
                     .map_err(SlaveError::index)?;
             }
             return Ok(Reply::Send(Vec::new()));
@@ -2328,7 +2366,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         let last_synced = self.last_synced(checkout_id, &child_path)?;
         let local_meta = self.meta(checkout_id, &child_path)?;
         let local_file = local_meta.as_ref().map(file_node);
-        let authority = self.authority_for(&child_path);
+        let authority = self.authority_for(checkout_id, &child_path);
         let mut plan = HashPlan::default();
         match decide_under(
             authority,
