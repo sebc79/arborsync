@@ -1461,3 +1461,163 @@ fn pending_pull_announce_sidecars_local_edit_made_before_announce_arrives() {
         "local edit made while pull was pending must be sidecared"
     );
 }
+
+#[test]
+fn restore_drop_local_sidecars_unsynced_file() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    let unsynced = b"brand-new-unsynced-notes";
+    sandbox.tree(&local).file("notes.txt", unsynced);
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/notes.txt")))
+        .unwrap();
+    assert_eq!(slave.last_synced("src", &p("/src/notes.txt")).unwrap(), None);
+
+    send(
+        slave
+            .handle(ProtocolMessage::RestoreEpochs {
+                epochs: vec![RestoreEpoch {
+                    prefix: p("/src"),
+                    generation: 1,
+                }],
+            })
+            .unwrap(),
+    );
+    send(
+        slave
+            .handle(ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                after: None,
+                entries: vec![],
+                more: false,
+            })
+            .unwrap(),
+    );
+
+    assert!(!local.join("notes.txt").exists());
+    let sidecar = conflict_sidecar_path(&local, &p("/src/notes.txt"), &hash_bytes(unsynced));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        unsynced,
+        "unsynced local file dropped by restore must be sidecared"
+    );
+}
+
+#[test]
+fn restore_drop_local_sidecars_modified_and_unsynced_files_inside_dir() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-synced";
+    let v2 = b"v2-edited-locally";
+    let brand_new = b"brand-new-in-dir";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    send(
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/folder"),
+                new: FileMetadata::directory(MTIME, 0o040755),
+                basis: None,
+            })
+            .unwrap(),
+    );
+    send(
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/folder/edited.txt"),
+                new: FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1)),
+                basis: None,
+            })
+            .unwrap(),
+    );
+    std::fs::write(local.join("folder/edited.txt"), v2).unwrap();
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/folder/edited.txt")))
+        .unwrap();
+    sandbox.tree(&local).file("folder/sub/new.txt", brand_new);
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/folder/sub/new.txt")))
+        .unwrap();
+
+    send(
+        slave
+            .handle(ProtocolMessage::RestoreEpochs {
+                epochs: vec![RestoreEpoch {
+                    prefix: p("/src"),
+                    generation: 1,
+                }],
+            })
+            .unwrap(),
+    );
+    send(
+        slave
+            .handle(ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                after: None,
+                entries: vec![],
+                more: false,
+            })
+            .unwrap(),
+    );
+
+    assert!(!local.join("folder").exists());
+    let edited_sidecar =
+        conflict_sidecar_path(&local, &p("/src/folder/edited.txt"), &hash_bytes(v2));
+    assert_eq!(std::fs::read(&edited_sidecar).unwrap(), v2);
+    let new_sidecar = conflict_sidecar_path(
+        &local,
+        &p("/src/folder/sub/new.txt"),
+        &hash_bytes(brand_new),
+    );
+    assert_eq!(std::fs::read(&new_sidecar).unwrap(), brand_new);
+}
+
+#[test]
+fn steady_kind_mismatch_without_last_synced_does_not_wipe_local_dir_without_sidecar() {
+    let sandbox = SyncSandbox::new();
+    let local_bytes = b"important-local-child";
+    let master_bytes = b"master-file-at-same-name";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(master_bytes), master_bytes.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    sandbox.tree(&local).file("item/keep.txt", local_bytes);
+    slave.rescan("src").unwrap();
+    assert_eq!(slave.last_synced("src", &p("/src/item")).unwrap(), None);
+
+    let master_file = FileMetadata::file(
+        master_bytes.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(master_bytes),
+    );
+    let out = send(
+        slave
+            .handle(ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                after: None,
+                entries: vec![DirChild::File {
+                    name: name("item"),
+                    node: file_node(&master_file),
+                }],
+                more: false,
+            })
+            .unwrap(),
+    );
+
+    // Must not have deleted item/keep.txt without sidecaring it (should AnnounceCas instead).
+    let sidecar = conflict_sidecar_path(&local, &p("/src/item/keep.txt"), &hash_bytes(local_bytes));
+    assert!(
+        local.join("item/keep.txt").is_file() || sidecar.is_file(),
+        "steady kind mismatch with last_synced=None wiped local directory without sidecar; out={out:?}"
+    );
+}

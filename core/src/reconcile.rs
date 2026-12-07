@@ -69,7 +69,7 @@ pub fn decide_child(
             }),
         ) => WalkAction::Recurse,
         (Some(left), Some(right)) if left.kind != right.kind => {
-            if last_synced.is_none() || local_node == last_synced {
+            if last_synced.is_some() && local_node == last_synced {
                 WalkAction::Pull
             } else {
                 WalkAction::AnnounceCas

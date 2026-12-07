@@ -1686,9 +1686,6 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         path: &CanonicalPath,
         agreed: Option<ContentHash>,
     ) -> Result<(), SlaveError> {
-        let Some(agreed) = agreed else {
-            return Ok(());
-        };
         let (local, host) = {
             let checkout = self.checkout(checkout_id)?;
             let relative = strip_central(&checkout.central, path)?;
@@ -1700,11 +1697,14 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         let Some(live) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
             return Ok(());
         };
-        if live.kind == EntryKind::Dir || live.content_hash == agreed {
+        if live.kind == EntryKind::Dir {
+            return self.sidecar_dir_contents(checkout_id, path);
+        }
+        if agreed == Some(live.content_hash) {
             return Ok(());
         }
         let sidecar = conflict_sidecar_path(&local, path, &live.content_hash);
-        apply::sidecar_if_content_differs(&host, &sidecar, &live, agreed)?;
+        apply::write_sidecar(&host, &sidecar, live.kind)?;
         Ok(())
     }
 
@@ -2304,6 +2304,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                 let master_dir = matches!(master_child, Some(DirChild::Directory { .. }));
                 let slave_dir = matches!(slave_child, Some(DirChild::Directory { .. }));
                 if slave_child.is_some() && master_dir != slave_dir {
+                    self.sidecar_diverged(checkout_id, &child_path)?;
                     self.remove_path(checkout_id, &child_path, local_meta.as_ref())?;
                 }
                 if master_dir {

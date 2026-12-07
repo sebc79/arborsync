@@ -214,3 +214,19 @@ fn decide_child_equal_symlink_hashes_is_matched() {
         WalkAction::Matched
     );
 }
+
+#[test]
+fn decide_child_kind_change_without_last_synced_is_announce_cas() {
+    let local_file = file("item", 1);
+    let master_dir = directory("item", false);
+    assert_eq!(
+        decide_child(Some(&local_file), Some(&master_dir), None, Some(node(1))),
+        WalkAction::AnnounceCas
+    );
+    let local_dir = directory("item", true);
+    let master_file = file("item", 2);
+    assert_eq!(
+        decide_child(Some(&local_dir), Some(&master_file), None, None),
+        WalkAction::AnnounceCas
+    );
+}
