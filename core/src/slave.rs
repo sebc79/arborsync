@@ -1153,15 +1153,17 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(Reply::Send(Vec::new()));
         }
-        if self
+        let was_pending_pull = self
             .pending_pulls
             .remove(&(checkout_id.clone(), path.clone()))
-            .is_some()
-        {
-            return self.apply_new(&checkout_id, path, new);
-        }
+            .is_some();
         let current = self.meta(&checkout_id, &path)?;
-        match decide_incoming(current.as_ref(), basis, &new) {
+        let effective_basis = if was_pending_pull && basis.is_none() {
+            self.last_synced(&checkout_id, &path)?
+        } else {
+            basis
+        };
+        match decide_incoming(current.as_ref(), effective_basis, &new) {
             ReplicaAction::NoopRefresh => {
                 self.write_last_synced(
                     &checkout_id,
@@ -2163,6 +2165,15 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                     .push(self.dir_list_request(checkout_id, child_path, None))
             }
             WalkAction::Pull => {
+                if self.crawl.rescanning(checkout_id)
+                    && self.rescan_path_unindexed_or_dirty(
+                        checkout_id,
+                        &child_path,
+                        local_meta.as_ref(),
+                    )?
+                {
+                    return Ok(plan);
+                }
                 if authority == TreeAuthority::Restore {
                     self.sidecar_diverged(checkout_id, &child_path)?;
                 }
@@ -2211,6 +2222,20 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
             }
         }
         Ok(plan)
+    }
+
+    fn rescan_path_unindexed_or_dirty(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        indexed: Option<&FileMetadata>,
+    ) -> Result<bool, SlaveError> {
+        let host = self.host_for(checkout_id, path)?;
+        match meta::inspect_for_hash(&host, indexed).map_err(SlaveError::io(&host))? {
+            Inspected::Absent => Ok(false),
+            Inspected::NeedHash(_) => Ok(true),
+            Inspected::Ready(live) => Ok(indexed != Some(&live)),
+        }
     }
 
     fn walk_from(

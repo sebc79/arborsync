@@ -1246,3 +1246,218 @@ fn subscribe_ack_repairs_a_stale_parent_before_listing() {
         "stale parent hash hid the indexed file, got {listed:?}"
     );
 }
+
+#[test]
+fn subscribe_ack_dir_list_does_not_overwrite_offline_edit_before_hash_finishes() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-synced";
+    let v2 = b"v2-master";
+    let v3 = b"v3-offline-edit";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    bodies.offer(hash_bytes(v2), v2.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    send(
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/doc.txt"),
+                new: v1_meta,
+                basis: None,
+            })
+            .unwrap(),
+    );
+
+    // Offline edit on disk without notifying the slave.
+    std::fs::write(local.join("doc.txt"), v3).unwrap();
+
+    // Reconnect: SubscribeAck starts rescan (doc.txt is queued for hashing) and emits RootReport.
+    let _ = send(slave.handle(subscribe_ack()).unwrap());
+
+    // Master's DirListResponse arrives before the background hash job completes.
+    let v2_meta = FileMetadata::file(v2.len() as u64, MTIME + 1, 0o100644, hash_bytes(v2));
+    let pull_reqs = send(
+        slave
+            .handle(ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                after: None,
+                entries: vec![DirChild::File {
+                    name: name("doc.txt"),
+                    node: file_node(&v2_meta),
+                }],
+                more: false,
+            })
+            .unwrap(),
+    );
+    // Simulate master answering any pull DirListRequest before hashes finish.
+    for msg in &pull_reqs {
+        if let ProtocolMessage::DirListRequest { path, .. } = msg {
+            if path == &p("/src/doc.txt") {
+                send(
+                    slave
+                        .handle(ProtocolMessage::FileAnnounce {
+                            checkout_id: "src".into(),
+                            path: p("/src/doc.txt"),
+                            new: v2_meta.clone(),
+                            basis: None,
+                        })
+                        .unwrap(),
+                );
+            }
+        }
+    }
+
+    let sidecar = conflict_sidecar_path(&local, &p("/src/doc.txt"), &hash_bytes(v3));
+    let on_disk = std::fs::read(local.join("doc.txt")).unwrap();
+    assert!(
+        on_disk == v3 || sidecar.is_file(),
+        "offline edit was overwritten without a sidecar; disk={:?}",
+        String::from_utf8_lossy(&on_disk)
+    );
+}
+
+#[test]
+fn subscribe_ack_dir_list_does_not_overwrite_unwalked_local_file() {
+    let sandbox = SyncSandbox::new();
+    let master_bytes = b"master-copy";
+    let local_bytes = b"local-unwalked-copy";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(master_bytes), master_bytes.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    // Create > STEP_BUDGET files so a file stays unwalked when SubscribeAck returns.
+    for i in 0..80 {
+        sandbox
+            .tree(&local)
+            .file(&format!("f{i:02}.txt"), local_bytes);
+    }
+
+    let _ = send(slave.handle(subscribe_ack()).unwrap());
+    let target_name = (0..80)
+        .map(|i| format!("f{i:02}.txt"))
+        .find(|n| slave.meta("src", &p(&format!("/src/{n}"))).unwrap().is_none())
+        .expect("expected at least one unindexed file while rescan is in progress");
+    let target_path = p(&format!("/src/{target_name}"));
+
+    let master_meta = FileMetadata::file(
+        master_bytes.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(master_bytes),
+    );
+    let pull_reqs = send(
+        slave
+            .handle(ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                after: None,
+                entries: vec![DirChild::File {
+                    name: name(&target_name),
+                    node: file_node(&master_meta),
+                }],
+                more: false,
+            })
+            .unwrap(),
+    );
+    for msg in &pull_reqs {
+        if let ProtocolMessage::DirListRequest { path, .. } = msg {
+            if path == &target_path {
+                send(
+                    slave
+                        .handle(ProtocolMessage::FileAnnounce {
+                            checkout_id: "src".into(),
+                            path: target_path.clone(),
+                            new: master_meta.clone(),
+                            basis: None,
+                        })
+                        .unwrap(),
+                );
+            }
+        }
+    }
+
+    let sidecar = conflict_sidecar_path(&local, &target_path, &hash_bytes(local_bytes));
+    let on_disk = std::fs::read(local.join(&target_name)).unwrap();
+    assert!(
+        on_disk == local_bytes || sidecar.is_file(),
+        "unwalked local file was overwritten without a sidecar; disk={:?}",
+        String::from_utf8_lossy(&on_disk)
+    );
+}
+
+#[test]
+fn pending_pull_announce_sidecars_local_edit_made_before_announce_arrives() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-synced";
+    let v2 = b"v2-master";
+    let v3 = b"v3-local-edit";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    bodies.offer(hash_bytes(v2), v2.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    send(
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/doc.txt"),
+                new: v1_meta,
+                basis: None,
+            })
+            .unwrap(),
+    );
+
+    // Master advertises v2; slave queues a pending pull for /src/doc.txt.
+    let v2_meta = FileMetadata::file(v2.len() as u64, MTIME + 1, 0o100644, hash_bytes(v2));
+    let reqs = send(
+        slave
+            .handle(ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: p("/src"),
+                after: None,
+                entries: vec![DirChild::File {
+                    name: name("doc.txt"),
+                    node: file_node(&v2_meta),
+                }],
+                more: false,
+            })
+            .unwrap(),
+    );
+    assert!(reqs.iter().any(|msg| matches!(
+        msg,
+        ProtocolMessage::DirListRequest { path, .. } if path == &p("/src/doc.txt")
+    )));
+
+    // Before master's FileAnnounce arrives, user edits doc.txt locally and watcher indexes it.
+    std::fs::write(local.join("doc.txt"), v3).unwrap();
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/doc.txt")))
+        .unwrap();
+
+    // Master's FileAnnounce for the pending pull arrives with basis = None.
+    send(
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/doc.txt"),
+                new: v2_meta,
+                basis: None,
+            })
+            .unwrap(),
+    );
+
+    assert_eq!(std::fs::read(local.join("doc.txt")).unwrap(), v2);
+    let sidecar = conflict_sidecar_path(&local, &p("/src/doc.txt"), &hash_bytes(v3));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        v3,
+        "local edit made while pull was pending must be sidecared"
+    );
+}
