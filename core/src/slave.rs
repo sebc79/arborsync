@@ -1208,6 +1208,12 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                 Ok(Reply::Send(Vec::new()))
             }
             DeleteAction::Remove => {
+                if current
+                    .as_ref()
+                    .is_some_and(|meta| meta.kind == EntryKind::Dir)
+                {
+                    self.sidecar_dir_contents(&checkout_id, &path)?;
+                }
                 self.remove_path(&checkout_id, &path, current.as_ref())?;
                 Ok(Reply::Send(Vec::new()))
             }
@@ -1362,6 +1368,12 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         }
         match current {
             None => {
+                if local
+                    .as_ref()
+                    .is_some_and(|meta| meta.kind == EntryKind::Dir)
+                {
+                    self.sidecar_dir_contents(&checkout_id, &path)?;
+                }
                 self.remove_path(&checkout_id, &path, local.as_ref())?;
                 Ok(Reply::Send(Vec::new()))
             }
@@ -1419,6 +1431,13 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         verified: apply::VerifiedContent,
     ) -> Result<Reply, SlaveError> {
         let previous = self.meta(checkout_id, &path)?;
+        if previous
+            .as_ref()
+            .is_some_and(|prev| prev.kind == EntryKind::Dir)
+            && new.kind != EntryKind::Dir
+        {
+            self.sidecar_dir_contents(checkout_id, &path)?;
+        }
         let (local, relative) = {
             let checkout = self.checkout(checkout_id)?;
             (
@@ -1456,6 +1475,13 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         body: &[u8],
     ) -> Result<Reply, SlaveError> {
         let previous = self.meta(checkout_id, &path)?;
+        if previous
+            .as_ref()
+            .is_some_and(|prev| prev.kind == EntryKind::Dir)
+            && new.kind != EntryKind::Dir
+        {
+            self.sidecar_dir_contents(checkout_id, &path)?;
+        }
         let (local, relative) = {
             let checkout = self.checkout(checkout_id)?;
             (
@@ -1673,6 +1699,61 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         let live = canonical_to_host(&checkout.local, &relative);
         let sidecar = conflict_sidecar_path(&checkout.local, path, &previous.content_hash);
         apply::sidecar_if_content_differs(&live, &sidecar, previous, incoming)?;
+        Ok(())
+    }
+
+    fn sidecar_dir_contents(
+        &self,
+        checkout_id: &str,
+        dir_path: &CanonicalPath,
+    ) -> Result<(), SlaveError> {
+        let (local, central) = {
+            let checkout = self.checkout(checkout_id)?;
+            (checkout.local.clone(), checkout.central.clone())
+        };
+        let mut pending = vec![dir_path.clone()];
+        while let Some(dir) = pending.pop() {
+            let relative = strip_central(&central, &dir)?;
+            let host = canonical_to_host(&local, &relative);
+            let entries = match fs::read_dir(&host) {
+                Ok(entries) => entries,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::NotADirectory
+                        || err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(SlaveError::io(&host)(err)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(SlaveError::io(&host))?;
+                let raw = entry.file_name();
+                let Some(name) = raw.to_str() else {
+                    continue;
+                };
+                if relative.as_str() == "/" && is_reserved_root_entry(name) {
+                    continue;
+                }
+                let child = join_central(&dir, name)?;
+                let child_host = entry.path();
+                let Some(live) =
+                    meta::collect_from_path(&child_host).map_err(SlaveError::io(&child_host))?
+                else {
+                    continue;
+                };
+                if live.kind == EntryKind::Dir {
+                    pending.push(child);
+                    continue;
+                }
+                let agreed = self.last_synced_content(checkout_id, &child)?;
+                if agreed == Some(live.content_hash) {
+                    continue;
+                }
+                let sidecar = conflict_sidecar_path(&local, &child, &live.content_hash);
+                apply::write_sidecar(&child_host, &sidecar, live.kind)?;
+            }
+        }
         Ok(())
     }
 
@@ -2726,15 +2807,36 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         let Some(previous) = self.meta(checkout_id, path)? else {
             return Ok(Vec::new());
         };
-        let last_synced = self.last_synced(checkout_id, path)?;
-        let basis = last_synced.unwrap_or_else(|| file_node(&previous));
         let ck = self.checkout(checkout_id)?.id.clone();
+        let mut msgs = Vec::new();
+        if previous.kind == EntryKind::Dir {
+            let mut entries = self
+                .store
+                .range_meta(&ck, path)
+                .map_err(SlaveError::index)?;
+            entries.sort_by_key(|(entry_path, _)| {
+                std::cmp::Reverse(entry_path.as_str().bytes().filter(|&b| b == b'/').count())
+            });
+            for (entry_path, entry_meta) in entries {
+                let last_synced = self.last_synced(checkout_id, &entry_path)?;
+                let basis = last_synced.unwrap_or_else(|| file_node(&entry_meta));
+                msgs.push(ProtocolMessage::Delete {
+                    checkout_id: checkout_id.into(),
+                    path: entry_path,
+                    basis,
+                });
+            }
+        } else {
+            let last_synced = self.last_synced(checkout_id, path)?;
+            let basis = last_synced.unwrap_or_else(|| file_node(&previous));
+            msgs.push(ProtocolMessage::Delete {
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
+                basis,
+            });
+        }
         self.write_index(&ck, path, None, index::LastSynced::Keep)?;
-        Ok(vec![ProtocolMessage::Delete {
-            checkout_id: checkout_id.into(),
-            path: path.clone(),
-            basis,
-        }])
+        Ok(msgs)
     }
 
     fn index_ancestors(

@@ -472,7 +472,7 @@ fn handle_type_change_dir_to_file_drops_children() {
             ProtocolMessage::FileAnnounce {
                 checkout_id: "src".into(),
                 path: p("/src/nested/kid.txt"),
-                new: kid,
+                new: kid.clone(),
                 basis: None,
             },
         )
@@ -482,6 +482,22 @@ fn handle_type_change_dir_to_file_drops_children() {
         other => panic!("expected CasAccept, got {other:?}"),
     }
     assert!(sandbox.central_root().join("src/nested/kid.txt").is_file());
+
+    // Delete the child first via CAS so the directory is empty before replacing it.
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::Delete {
+                checkout_id: "src".into(),
+                path: p("/src/nested/kid.txt"),
+                basis: file_node(&kid),
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasAccept { .. }) => {}
+        other => panic!("expected CasAccept for child delete, got {other:?}"),
+    }
 
     let replacement = FileMetadata::file(file_bytes.len() as u64, MTIME, 0o100644, file_hash);
     match master
@@ -2351,4 +2367,159 @@ fn dir_create_indexes_a_file_already_under_it() {
     assert_eq!(child.kind, EntryKind::File);
     assert_eq!(child.size, 4);
     assert_eq!(child.content_hash, hash_bytes(b"abcd"));
+}
+
+#[test]
+fn directory_delete_rejects_when_children_exist() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1";
+    let v2 = b"v2-from-backup";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    bodies.offer(hash_bytes(v2), v2.to_vec());
+    let mut master = two_slave_master(&sandbox, bodies);
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+
+    let project = dir();
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/project"),
+                new: project.clone(),
+                basis: None,
+            },
+        )
+        .unwrap();
+    let doc_v1 = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/project/doc.txt"),
+                new: doc_v1.clone(),
+                basis: None,
+            },
+        )
+        .unwrap();
+    // Backup edits doc.txt; /src/project's directory metadata is unchanged.
+    let doc_v2 = FileMetadata::file(v2.len() as u64, MTIME + 1, 0o100644, hash_bytes(v2));
+    master
+        .handle(
+            BACKUP,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "bak".into(),
+                path: p("/src/project/doc.txt"),
+                new: doc_v2.clone(),
+                basis: Some(file_node(&doc_v1)),
+            },
+        )
+        .unwrap();
+
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::Delete {
+                checkout_id: "src".into(),
+                path: p("/src/project"),
+                basis: file_node(&project),
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasReject { path, current, .. }) => {
+            assert_eq!(path, p("/src/project"));
+            assert_eq!(current, Some(project));
+        }
+        other => panic!("non-empty directory delete must CasReject, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/project/doc.txt")).unwrap(),
+        v2
+    );
+    assert_eq!(
+        master.meta(&p("/src/project/doc.txt")).unwrap(),
+        Some(doc_v2)
+    );
+}
+
+#[test]
+fn directory_type_change_to_file_rejects_when_children_exist() {
+    let sandbox = SyncSandbox::new();
+    let kid_bytes = b"important-child";
+    let file_bytes = b"now-a-file";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(kid_bytes), kid_bytes.to_vec());
+    bodies.offer(hash_bytes(file_bytes), file_bytes.to_vec());
+    let mut master = two_slave_master(&sandbox, bodies);
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+
+    let nested = dir();
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/nested"),
+                new: nested.clone(),
+                basis: None,
+            },
+        )
+        .unwrap();
+    let kid = FileMetadata::file(
+        kid_bytes.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(kid_bytes),
+    );
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/nested/kid.txt"),
+                new: kid.clone(),
+                basis: None,
+            },
+        )
+        .unwrap();
+
+    let replacement = FileMetadata::file(
+        file_bytes.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(file_bytes),
+    );
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/nested"),
+                new: replacement,
+                basis: Some(file_node(&nested)),
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasReject { path, current, .. }) => {
+            assert_eq!(path, p("/src/nested"));
+            assert_eq!(current, Some(nested));
+        }
+        other => panic!("non-empty dir->file must CasReject, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/nested/kid.txt")).unwrap(),
+        kid_bytes
+    );
+    assert_eq!(master.meta(&p("/src/nested/kid.txt")).unwrap(), Some(kid));
 }

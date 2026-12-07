@@ -428,7 +428,14 @@ pub fn sidecar_if_content_differs(
     if previous.kind == EntryKind::Dir || previous.content_hash == incoming {
         return Ok(());
     }
-    let bytes = match previous.kind {
+    write_sidecar(live, sidecar, previous.kind)
+}
+
+pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(), ApplyError> {
+    if kind == EntryKind::Dir {
+        return Ok(());
+    }
+    let bytes = match kind {
         EntryKind::Symlink => fs::read_link(live)
             .map_err(at(live))?
             .as_os_str()

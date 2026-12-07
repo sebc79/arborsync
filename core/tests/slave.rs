@@ -1719,3 +1719,153 @@ fn open_rescans_when_checkout_root_is_dirty() {
         "dirty root on open must rescan before network CAS"
     );
 }
+
+#[test]
+fn incoming_directory_delete_sidecars_modified_and_unsynced_descendants() {
+    let sandbox = SyncSandbox::new();
+    let clean = b"clean-synced";
+    let v1 = b"edited-v1";
+    let v2 = b"edited-v2-local";
+    let brand_new = b"brand-new-unsynced";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(clean), clean.to_vec());
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let dir_meta = FileMetadata::directory(MTIME, 0o040755);
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/project"),
+            new: dir_meta.clone(),
+            basis: None,
+        })
+        .unwrap();
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/project/clean.txt"),
+            new: FileMetadata::file(clean.len() as u64, MTIME, 0o100644, hash_bytes(clean)),
+            basis: None,
+        })
+        .unwrap();
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/project/edited.txt"),
+            new: FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1)),
+            basis: None,
+        })
+        .unwrap();
+
+    // Edit one synced file and create a brand-new nested file locally.
+    std::fs::write(local.join("project/edited.txt"), v2).unwrap();
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/project/edited.txt")))
+        .unwrap();
+    sandbox.tree(&local).file("project/sub/new.txt", brand_new);
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/project/sub/new.txt")))
+        .unwrap();
+
+    slave
+        .handle(ProtocolMessage::Delete {
+            checkout_id: "src".into(),
+            path: p("/src/project"),
+            basis: file_node(&dir_meta),
+        })
+        .unwrap();
+
+    assert!(!local.join("project").exists());
+    let edited_sidecar =
+        conflict_sidecar_path(&local, &p("/src/project/edited.txt"), &hash_bytes(v2));
+    assert_eq!(
+        std::fs::read(&edited_sidecar).unwrap(),
+        v2,
+        "locally edited file inside deleted dir must be sidecared"
+    );
+    let new_sidecar = conflict_sidecar_path(
+        &local,
+        &p("/src/project/sub/new.txt"),
+        &hash_bytes(brand_new),
+    );
+    assert_eq!(
+        std::fs::read(&new_sidecar).unwrap(),
+        brand_new,
+        "unsynced file inside deleted dir must be sidecared"
+    );
+    let clean_sidecar =
+        conflict_sidecar_path(&local, &p("/src/project/clean.txt"), &hash_bytes(clean));
+    assert!(
+        !clean_sidecar.exists(),
+        "unmodified synced file should not be sidecared"
+    );
+}
+
+#[test]
+fn incoming_type_change_dir_to_file_sidecars_modified_and_unsynced_descendants() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-synced";
+    let v2 = b"v2-local-edit";
+    let brand_new = b"brand-new-file";
+    let replacement = b"now-a-file";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    bodies.offer(hash_bytes(replacement), replacement.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let dir_meta = FileMetadata::directory(MTIME, 0o040755);
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/project"),
+            new: dir_meta.clone(),
+            basis: None,
+        })
+        .unwrap();
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/project/edited.txt"),
+            new: FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1)),
+            basis: None,
+        })
+        .unwrap();
+
+    std::fs::write(local.join("project/edited.txt"), v2).unwrap();
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/project/edited.txt")))
+        .unwrap();
+    sandbox.tree(&local).file("project/sub/new.txt", brand_new);
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/project/sub/new.txt")))
+        .unwrap();
+
+    let file_meta = FileMetadata::file(
+        replacement.len() as u64,
+        MTIME + 1,
+        0o100644,
+        hash_bytes(replacement),
+    );
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/project"),
+            new: file_meta,
+            basis: Some(file_node(&dir_meta)),
+        })
+        .unwrap();
+
+    assert_eq!(std::fs::read(local.join("project")).unwrap(), replacement);
+    let edited_sidecar =
+        conflict_sidecar_path(&local, &p("/src/project/edited.txt"), &hash_bytes(v2));
+    assert_eq!(std::fs::read(&edited_sidecar).unwrap(), v2);
+    let new_sidecar = conflict_sidecar_path(
+        &local,
+        &p("/src/project/sub/new.txt"),
+        &hash_bytes(brand_new),
+    );
+    assert_eq!(std::fs::read(&new_sidecar).unwrap(), brand_new);
+}

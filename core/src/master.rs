@@ -946,6 +946,16 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                         current,
                     }));
                 }
+                if live.as_ref().is_some_and(|meta| meta.kind == EntryKind::Dir)
+                    && pending.new.kind != EntryKind::Dir
+                    && self.dir_has_children(&pending.path)?
+                {
+                    return Ok(Reply::Send(ProtocolMessage::CasReject {
+                        checkout_id: pending.checkout_id,
+                        path: pending.path,
+                        current: live,
+                    }));
+                }
                 self.publish_verified(&pending.path, &pending.new, live.as_ref(), verified)?;
                 self.commit(
                     &pending.origin,
@@ -1543,6 +1553,12 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
             .map_err(MasterError::index)
     }
 
+    fn dir_has_children(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
+        Ok(!index::list_children(&self.store, &CheckoutId::master(), path)
+            .map_err(MasterError::index)?
+            .is_empty())
+    }
+
     fn on_subscribe(
         &mut self,
         peer: [u8; 32],
@@ -1657,6 +1673,18 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
 
         let current = self.meta(&path)?;
         if let CasDecision::Reject { current } = decide_cas(current.as_ref(), basis, Some(new.kind))
+        {
+            return Ok(ProtocolMessage::CasReject {
+                checkout_id,
+                path,
+                current,
+            });
+        }
+        if current
+            .as_ref()
+            .is_some_and(|meta| meta.kind == EntryKind::Dir)
+            && new.kind != EntryKind::Dir
+            && self.dir_has_children(&path)?
         {
             return Ok(ProtocolMessage::CasReject {
                 checkout_id,
@@ -1853,6 +1881,17 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         }
         let current = self.meta(&path)?;
         if let CasDecision::Reject { current } = decide_cas(current.as_ref(), Some(basis), None) {
+            return Ok(DeleteClass::Reply(ProtocolMessage::CasReject {
+                checkout_id,
+                path,
+                current,
+            }));
+        }
+        if current
+            .as_ref()
+            .is_some_and(|meta| meta.kind == EntryKind::Dir)
+            && self.dir_has_children(&path)?
+        {
             return Ok(DeleteClass::Reply(ProtocolMessage::CasReject {
                 checkout_id,
                 path,
