@@ -2523,3 +2523,56 @@ fn directory_type_change_to_file_rejects_when_children_exist() {
     );
     assert_eq!(master.meta(&p("/src/nested/kid.txt")).unwrap(), Some(kid));
 }
+
+#[test]
+fn handle_rename_rejects_content_mismatch_instead_of_indexing_stale_bytes() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-bytes";
+    let v2 = b"v2-edited-bytes";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    let mut master = two_slave_master(&sandbox, bodies);
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+
+    let from_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/a.txt"),
+                new: from_meta.clone(),
+                basis: None,
+            },
+        )
+        .unwrap();
+
+    let edited_to = FileMetadata::file(v2.len() as u64, MTIME + 1, 0o100644, hash_bytes(v2));
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::Rename {
+                checkout_id: "src".into(),
+                from: p("/src/a.txt"),
+                to: p("/src/b.txt"),
+                from_basis: file_node(&from_meta),
+                to_new: edited_to,
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasReject { path, current, .. }) => {
+            assert_eq!(path, p("/src/a.txt"));
+            assert_eq!(current, Some(from_meta.clone()));
+        }
+        other => panic!("rename with mismatched content_hash must CasReject, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/a.txt")).unwrap(),
+        v1
+    );
+    assert!(!sandbox.central_root().join("src/b.txt").exists());
+    assert_eq!(master.meta(&p("/src/b.txt")).unwrap(), None);
+}

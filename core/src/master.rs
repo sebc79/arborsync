@@ -1965,6 +1965,18 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                 current,
             });
         }
+        let from_previous = current_from.expect("from CAS accepted a live path");
+        let content_matches = to_new.kind == from_previous.kind
+            && (to_new.kind == EntryKind::Dir
+                || (to_new.content_hash == from_previous.content_hash
+                    && to_new.size == from_previous.size));
+        if !content_matches {
+            return Ok(ProtocolMessage::CasReject {
+                checkout_id,
+                path: from,
+                current: Some(from_previous),
+            });
+        }
 
         apply::rename_live(&self.central_root, &from, &to, &to_new)?;
         let hash = match to_new.kind {
@@ -1976,7 +1988,6 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
             slave: session.slave,
             checkout: checkout.clone(),
         };
-        let from_previous = current_from.expect("from CAS accepted a live path");
         self.commit_rename(&origin, &from, &to, &from_previous, &to_new)?;
         self.roster.push_peer_checkout(
             &peer,

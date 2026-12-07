@@ -1254,6 +1254,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                 Ok(Reply::Send(Vec::new()))
             }
             RenameAction::CreateAtTo => {
+                self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
                 self.write_last_synced(&checkout_id, &from, None, None)?;
                 self.apply_new(&checkout_id, to, to_new)
             }
@@ -1265,8 +1266,19 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                     to_new.content_hash,
                 )?;
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
-                self.apply_rename(&checkout_id, from, to, to_new)?;
-                Ok(Reply::Send(Vec::new()))
+                let can_move_local = from_local.as_ref().is_some_and(|local| {
+                    local.kind == to_new.kind
+                        && (local.kind == EntryKind::Dir
+                            || (local.content_hash == to_new.content_hash
+                                && local.size == to_new.size))
+                });
+                if can_move_local {
+                    self.apply_rename(&checkout_id, from, to, to_new)?;
+                    Ok(Reply::Send(Vec::new()))
+                } else {
+                    self.remove_path(&checkout_id, &from, from_local.as_ref())?;
+                    self.apply_new(&checkout_id, to, to_new)
+                }
             }
             RenameAction::Apply => {
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
@@ -1340,24 +1352,54 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         current: Option<FileMetadata>,
     ) -> Result<Reply, SlaveError> {
         if let Some((from, to)) = self.take_pending_rename(&checkout_id, &path) {
-            if self.undo_rename_disk(&checkout_id, &from, &to).is_err() {
-                let local_to = self.meta(&checkout_id, &to)?;
-                let incoming = current
-                    .as_ref()
-                    .map(|winner| winner.content_hash)
-                    .unwrap_or(ContentHash::ZERO);
-                self.sidecar_local(&checkout_id, &to, local_to.as_ref(), incoming)?;
-                return match current {
-                    None => {
-                        self.remove_path(
-                            &checkout_id,
-                            &to,
-                            self.meta(&checkout_id, &to)?.as_ref(),
-                        )?;
-                        Ok(Reply::Send(Vec::new()))
+            match self.undo_rename_disk(&checkout_id, &from, &to) {
+                Ok(true) => {
+                    let moved = self.meta(&checkout_id, &to)?;
+                    let ck = self.checkout(&checkout_id)?.id.clone();
+                    self.write_index(&ck, &to, None, index::LastSynced::Keep)?;
+                    if let Some(moved) = moved {
+                        self.index_ancestors(&checkout_id, &from)?;
+                        self.write_index(&ck, &from, Some(&moved), index::LastSynced::Keep)?;
+                        if moved.kind == EntryKind::Dir {
+                            self.reindex_descendants(
+                                &checkout_id,
+                                &from,
+                                index::LastSynced::Keep,
+                            )?;
+                        }
                     }
-                    Some(winner) => self.apply_new(&checkout_id, to, winner),
-                };
+                }
+                Ok(false) => {
+                    if path == from {
+                        let host = self.host_for(&checkout_id, &from)?;
+                        if let Some(live) =
+                            meta::collect_from_path(&host).map_err(SlaveError::io(&host))?
+                        {
+                            let ck = self.checkout(&checkout_id)?.id.clone();
+                            self.index_ancestors(&checkout_id, &from)?;
+                            self.write_index(&ck, &from, Some(&live), index::LastSynced::Keep)?;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let local_to = self.meta(&checkout_id, &to)?;
+                    let incoming = current
+                        .as_ref()
+                        .map(|winner| winner.content_hash)
+                        .unwrap_or(ContentHash::ZERO);
+                    self.sidecar_local(&checkout_id, &to, local_to.as_ref(), incoming)?;
+                    return match current {
+                        None => {
+                            self.remove_path(
+                                &checkout_id,
+                                &to,
+                                self.meta(&checkout_id, &to)?.as_ref(),
+                            )?;
+                            Ok(Reply::Send(Vec::new()))
+                        }
+                        Some(winner) => self.apply_new(&checkout_id, to, winner),
+                    };
+                }
             }
         }
         let local = self.meta(&checkout_id, &path)?;
@@ -2682,6 +2724,20 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         else {
             return Ok(HashPlan::send(self.note_removed(checkout_id, &from)?));
         };
+        let from_prev = from_meta.as_ref().expect("checked above");
+        let same_content = found.kind == from_prev.kind
+            && (found.kind == EntryKind::Dir
+                || (found.content_hash == from_prev.content_hash && found.size == from_prev.size));
+        let agreed_matches = match self.last_synced_content(checkout_id, &from)? {
+            Some(agreed) if found.kind != EntryKind::Dir => agreed == found.content_hash,
+            _ => true,
+        };
+        if !same_content || !agreed_matches {
+            self.checkout_mut(checkout_id)?.inflight.disarm(&from);
+            let mut plan = HashPlan::send(self.reconcile_delete(checkout_id, &from)?);
+            plan.append(self.note_changed(checkout_id, to)?);
+            return Ok(plan);
+        }
 
         let ck = self.checkout(checkout_id)?.id.clone();
         self.write_index(&ck, &from, None, index::LastSynced::Keep)?;
@@ -2759,7 +2815,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         checkout_id: &str,
         from: &CanonicalPath,
         to: &CanonicalPath,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<bool, SlaveError> {
         let checkout = self.checkout(checkout_id)?;
         let from_rel = strip_central(&checkout.central, from)?;
         let to_rel = strip_central(&checkout.central, to)?;
@@ -2780,8 +2836,9 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                 fs::create_dir_all(parent).map_err(SlaveError::io(parent))?;
             }
             fs::rename(&to_host, &from_host).map_err(SlaveError::io(&from_host))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn note_removed(

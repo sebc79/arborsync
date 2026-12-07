@@ -1869,3 +1869,267 @@ fn incoming_type_change_dir_to_file_sidecars_modified_and_unsynced_descendants()
     );
     assert_eq!(std::fs::read(&new_sidecar).unwrap(), brand_new);
 }
+
+#[test]
+fn local_rename_with_edit_falls_back_to_delete_and_announce() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-original";
+    let v2 = b"v2-modified-in-same-window";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            new: v1_meta,
+            basis: None,
+        })
+        .unwrap();
+
+    // Rename a.txt -> b.txt and edit b.txt inside the same debounce window.
+    std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
+    std::fs::write(local.join("b.txt"), v2).unwrap();
+
+    let out = slave
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/a.txt"),
+                to: p("/src/b.txt"),
+            },
+        )
+        .unwrap();
+
+    assert!(
+        !out.iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Rename { .. })),
+        "edited rename must not emit ProtocolMessage::Rename, got {out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/a.txt"))),
+        "expected Delete for /src/a.txt, got {out:?}"
+    );
+    assert!(
+        out.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/b.txt") && new.content_hash == hash_bytes(v2)
+        )),
+        "expected FileAnnounce for edited /src/b.txt, got {out:?}"
+    );
+}
+
+#[test]
+fn cas_reject_on_rename_from_sidecars_moved_back_file() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-original";
+    let v2_master = b"v2-from-master";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    bodies.offer(hash_bytes(v2_master), v2_master.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            new: v1_meta,
+            basis: None,
+        })
+        .unwrap();
+
+    std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
+    slave
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/a.txt"),
+                to: p("/src/b.txt"),
+            },
+        )
+        .unwrap();
+
+    // Master rejects on `from` because master updated /src/a.txt to v2_master.
+    let v2_meta = FileMetadata::file(
+        v2_master.len() as u64,
+        MTIME + 1,
+        0o100644,
+        hash_bytes(v2_master),
+    );
+    slave
+        .handle(ProtocolMessage::CasReject {
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            current: Some(v2_meta),
+        })
+        .unwrap();
+
+    assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), v2_master);
+    assert!(!local.join("b.txt").exists());
+    assert_eq!(slave.meta("src", &p("/src/b.txt")).unwrap(), None);
+    let sidecar = conflict_sidecar_path(&local, &p("/src/a.txt"), &hash_bytes(v1));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        v1,
+        "local file undone back to `from` must be sidecared before adopting winner"
+    );
+}
+
+#[test]
+fn cas_reject_on_rename_to_restores_from_and_adopts_winner_at_to() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-moved";
+    let winner_to = b"winner-at-destination";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    bodies.offer(hash_bytes(winner_to), winner_to.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            new: v1_meta,
+            basis: None,
+        })
+        .unwrap();
+
+    std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
+    slave
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/a.txt"),
+                to: p("/src/b.txt"),
+            },
+        )
+        .unwrap();
+
+    // Master rejects on `to` because /src/b.txt already exists on master.
+    let winner_meta = FileMetadata::file(
+        winner_to.len() as u64,
+        MTIME + 1,
+        0o100644,
+        hash_bytes(winner_to),
+    );
+    slave
+        .handle(ProtocolMessage::CasReject {
+            checkout_id: "src".into(),
+            path: p("/src/b.txt"),
+            current: Some(winner_meta),
+        })
+        .unwrap();
+
+    assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), v1);
+    assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), winner_to);
+    assert!(slave.meta("src", &p("/src/a.txt")).unwrap().is_some());
+    assert_eq!(
+        slave
+            .meta("src", &p("/src/b.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(winner_to)
+    );
+}
+
+#[test]
+fn incoming_rename_create_at_to_sidecars_existing_destination() {
+    let sandbox = SyncSandbox::new();
+    let local_to = b"local-file-at-to";
+    let incoming = b"master-renamed-file";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(incoming), incoming.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    sandbox.tree(&local).file("to.txt", local_to);
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/to.txt")))
+        .unwrap();
+
+    let to_new = FileMetadata::file(
+        incoming.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(incoming),
+    );
+    slave
+        .handle(ProtocolMessage::Rename {
+            checkout_id: "src".into(),
+            from: p("/src/absent_from.txt"),
+            to: p("/src/to.txt"),
+            from_basis: file_node(&to_new),
+            to_new,
+        })
+        .unwrap();
+
+    assert_eq!(std::fs::read(local.join("to.txt")).unwrap(), incoming);
+    let sidecar = conflict_sidecar_path(&local, &p("/src/to.txt"), &hash_bytes(local_to));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        local_to,
+        "CreateAtTo must sidecar existing local destination before overwriting"
+    );
+}
+
+#[test]
+fn incoming_rename_with_diverged_from_pulls_master_bytes_instead_of_renaming_local_bytes() {
+    let sandbox = SyncSandbox::new();
+    let master_v1 = b"master-v1-bytes";
+    let local_v2 = b"local-v2-diverg"; // same length as master_v1!
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(master_v1), master_v1.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(
+        master_v1.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(master_v1),
+    );
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/from.txt"),
+            new: v1_meta.clone(),
+            basis: None,
+        })
+        .unwrap();
+
+    // User edits from.txt locally to local_v2.
+    std::fs::write(local.join("from.txt"), local_v2).unwrap();
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/from.txt")))
+        .unwrap();
+
+    // Master renames v1 from /src/from.txt to /src/to.txt.
+    slave
+        .handle(ProtocolMessage::Rename {
+            checkout_id: "src".into(),
+            from: p("/src/from.txt"),
+            to: p("/src/to.txt"),
+            from_basis: file_node(&v1_meta),
+            to_new: v1_meta,
+        })
+        .unwrap();
+
+    assert!(!local.join("from.txt").exists());
+    assert_eq!(
+        std::fs::read(local.join("to.txt")).unwrap(),
+        master_v1,
+        "destination must hold master's bytes, not diverged local bytes"
+    );
+    let sidecar = conflict_sidecar_path(&local, &p("/src/from.txt"), &hash_bytes(local_v2));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), local_v2);
+}
