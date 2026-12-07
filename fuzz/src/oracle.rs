@@ -228,8 +228,6 @@ impl Fold {
     }
 }
 
-use std::collections::BTreeMap as FoldMap;
-
 pub(crate) fn project(intent: &Intent) -> Projection {
     let mut fold = Fold::new(&intent.layout, intent.yard);
     let mut closed_deny = false;
@@ -315,7 +313,7 @@ fn commit(fold: &mut Fold) {
     let basis: Vec<TreeSnap> = fold.slaves.clone();
     let batch = std::mem::take(&mut fold.pending);
     let mut later = Vec::new();
-    let mut grouped: FoldMap<Actor, Vec<(DiskOp, LocalSnap)>> = FoldMap::new();
+    let mut grouped: BTreeMap<Actor, Vec<(DiskOp, LocalSnap)>> = BTreeMap::new();
     for item in batch {
         grouped.entry(item.0.actor()).or_default().push(item);
     }
@@ -352,7 +350,7 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
     };
     match op {
         DiskOp::RetouchSameStamp { actor, path, .. } => {
-            write_actor(fold, actor, &path, body);
+            write_node(actor_tree_mut(fold, actor), &path, body);
         }
         DiskOp::Special { actor, path, kind } => {
             let residue = match kind {
@@ -360,9 +358,17 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
                 crate::schedule::SpecialFile::Socket => Residue::Socket,
                 crate::schedule::SpecialFile::Device => Residue::Device,
             };
-            write_actor(fold, actor, &path, SnapBody::Residue(residue));
+            write_node(
+                actor_tree_mut(fold, actor),
+                &path,
+                SnapBody::Residue(residue),
+            );
         }
-        DiskOp::NonUtf8 { actor, parent, name } => {
+        DiskOp::NonUtf8 {
+            actor,
+            parent,
+            name,
+        } => {
             let tree = actor_tree_mut(fold, actor);
             ensure_parents(tree, &parent);
             tree.nodes.insert(
@@ -370,16 +376,19 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
                 SnapBody::Residue(Residue::NonUtf8),
             );
         }
-        DiskOp::Put {
-            actor, path, ..
-        } => publish_body(fold, basis, actor, &path, body),
+        DiskOp::Put { actor, path, .. }
+        | DiskOp::Symlink { actor, path, .. }
+        | DiskOp::EscapeLink { actor, path, .. } => publish_body(fold, basis, actor, &path, body),
         DiskOp::Chmod { actor, path, mode } => {
-            chmod_actor(fold, actor, &path, mode);
+            touch_mode(actor_tree_mut(fold, actor), &path, mode);
             if actor == Actor::Master {
-                replicate_mode(fold, &path, mode);
+                for index in 0..fold.slaves.len() {
+                    if let Some(local) = to_local(&fold.layout, index, &path) {
+                        touch_mode(&mut fold.slaves[index], &local, mode);
+                    }
+                }
             }
         }
-        DiskOp::Symlink { actor, path, .. } => publish_body(fold, basis, actor, &path, body),
         DiskOp::Mkdir { actor, path, .. } => {
             let mut dir = body;
             if let SnapBody::Dir {
@@ -401,7 +410,6 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
                 publish_body(fold, basis, actor, &to, body);
             }
         }
-        DiskOp::EscapeLink { actor, path, .. } => publish_body(fold, basis, actor, &path, body),
         DiskOp::Deny { .. } => {}
     }
 }
@@ -409,9 +417,8 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
 fn publish_body(fold: &mut Fold, basis: &[TreeSnap], actor: Actor, path: &RelPath, body: SnapBody) {
     match actor {
         Actor::Master => {
-            let global = path.clone();
-            write_global(fold, &global, body.clone());
-            fanout(fold, basis, &global, &body);
+            write_node(&mut fold.master, path, body.clone());
+            fanout(fold, basis, path, &body);
         }
         Actor::Slave(ix) => {
             let index = ix.get() as usize;
@@ -420,24 +427,27 @@ fn publish_body(fold: &mut Fold, basis: &[TreeSnap], actor: Actor, path: &RelPat
                 .get(index)
                 .and_then(|tree| tree.nodes.get(&EntryKey::Path(path.clone())))
                 .cloned();
-            let master_body = fold.master.nodes.get(&EntryKey::Path(global.clone())).cloned();
+            let master_body = fold
+                .master
+                .nodes
+                .get(&EntryKey::Path(global.clone()))
+                .cloned();
             if cas_accepts(basis_body.as_ref(), master_body.as_ref(), &body) {
-                write_global(fold, &global, body.clone());
+                write_node(&mut fold.master, &global, body.clone());
                 fanout(fold, basis, &global, &body);
             } else if let Some(losing) = content_bytes(&body) {
                 if content_differs(master_body.as_ref(), &body) {
-                    push_sidecar(fold, index, path, losing);
-                    fold.slave_errors[index] = ErrorExpect::CasReject(path.clone());
+                    record_cas_reject(fold, index, path, losing);
                 }
                 if let Some(master_body) = master_body {
-                    write_actor(fold, actor, path, master_body);
+                    write_node(actor_tree_mut(fold, actor), path, master_body);
                 }
             } else {
-                if let Some(master_body) = master_body {
-                    write_actor(fold, actor, path, master_body);
-                } else {
-                    write_actor(fold, actor, path, body);
-                }
+                write_node(
+                    actor_tree_mut(fold, actor),
+                    path,
+                    master_body.unwrap_or(body),
+                );
             }
         }
     }
@@ -470,20 +480,10 @@ fn fanout(fold: &mut Fold, basis: &[TreeSnap], global: &RelPath, body: &SnapBody
             && content_differs(current.as_ref(), agreed.as_ref().unwrap_or(&SnapBody::Absent))
         {
             if let Some(losing) = current.as_ref().and_then(content_bytes) {
-                push_sidecar(fold, index, &local, losing);
-                fold.slave_errors[index] = ErrorExpect::CasReject(local.clone());
+                record_cas_reject(fold, index, &local, losing);
             }
         }
-        write_local(fold, index, &local, body.clone());
-    }
-}
-
-fn replicate_mode(fold: &mut Fold, global: &RelPath, mode: UnixMode) {
-    for index in 0..fold.slaves.len() {
-        let Some(local) = to_local(&fold.layout, index, global) else {
-            continue;
-        };
-        chmod_local(fold, index, &local, mode);
+        write_node(&mut fold.slaves[index], &local, body.clone());
     }
 }
 
@@ -491,7 +491,7 @@ fn unlink_actor(fold: &mut Fold, basis: &[TreeSnap], actor: Actor, path: &RelPat
     match actor {
         Actor::Master => {
             let previous = fold.master.nodes.get(&EntryKey::Path(path.clone())).cloned();
-            remove_global(fold, path);
+            remove_prefix(&mut fold.master, path);
             for index in 0..fold.slaves.len() {
                 let Some(local) = to_local(&fold.layout, index, path) else {
                     continue;
@@ -500,13 +500,15 @@ fn unlink_actor(fold: &mut Fold, basis: &[TreeSnap], actor: Actor, path: &RelPat
                     .nodes
                     .get(&EntryKey::Path(local.clone()))
                     .cloned();
-                if content_differs(current.as_ref(), previous.as_ref().unwrap_or(&SnapBody::Absent))
-                {
+                if content_differs(
+                    current.as_ref(),
+                    previous.as_ref().unwrap_or(&SnapBody::Absent),
+                ) {
                     if let Some(losing) = current.as_ref().and_then(content_bytes) {
                         push_sidecar(fold, index, &local, losing);
                     }
                 }
-                remove_local(fold, index, &local);
+                remove_prefix(&mut fold.slaves[index], &local);
             }
         }
         Actor::Slave(ix) => {
@@ -516,19 +518,22 @@ fn unlink_actor(fold: &mut Fold, basis: &[TreeSnap], actor: Actor, path: &RelPat
                 .get(index)
                 .and_then(|tree| tree.nodes.get(&EntryKey::Path(path.clone())))
                 .cloned();
-            let master_body = fold.master.nodes.get(&EntryKey::Path(global.clone())).cloned();
+            let master_body = fold
+                .master
+                .nodes
+                .get(&EntryKey::Path(global.clone()))
+                .cloned();
             if same_content(basis_body.as_ref(), master_body.as_ref()) || master_body.is_none() {
-                remove_global(fold, &global);
+                remove_prefix(&mut fold.master, &global);
                 for slave in 0..fold.slaves.len() {
                     if let Some(local) = to_local(&fold.layout, slave, &global) {
-                        remove_local(fold, slave, &local);
+                        remove_prefix(&mut fold.slaves[slave], &local);
                     }
                 }
             } else if let Some(losing) = basis_body.as_ref().and_then(content_bytes) {
-                push_sidecar(fold, index, path, losing);
-                fold.slave_errors[index] = ErrorExpect::CasReject(path.clone());
+                record_cas_reject(fold, index, path, losing);
                 if let Some(master_body) = master_body {
-                    write_actor(fold, actor, path, master_body);
+                    write_node(actor_tree_mut(fold, actor), path, master_body);
                 }
             }
         }
@@ -545,7 +550,7 @@ fn rename_actor(
 ) {
     match actor {
         Actor::Master => {
-            move_global(fold, from, to, body.clone());
+            move_prefix(&mut fold.master, from, to, body.clone());
             for index in 0..fold.slaves.len() {
                 let (Some(local_from), Some(local_to)) = (
                     to_local(&fold.layout, index, from),
@@ -564,13 +569,17 @@ fn rename_actor(
                 if source.is_none() {
                     if content_differs(dest.as_ref(), &body) {
                         if let Some(losing) = dest.as_ref().and_then(content_bytes) {
-                            push_sidecar(fold, index, &local_to, losing);
-                            fold.slave_errors[index] = ErrorExpect::CasReject(local_to.clone());
+                            record_cas_reject(fold, index, &local_to, losing);
                         }
                     }
-                    write_local(fold, index, &local_to, body.clone());
+                    write_node(&mut fold.slaves[index], &local_to, body.clone());
                 } else {
-                    move_local(fold, index, &local_from, &local_to, body.clone());
+                    move_prefix(
+                        &mut fold.slaves[index],
+                        &local_from,
+                        &local_to,
+                        body.clone(),
+                    );
                 }
             }
         }
@@ -578,22 +587,29 @@ fn rename_actor(
             let index = ix.get() as usize;
             let from_g = to_global(&fold.layout, index, from);
             let to_g = to_global(&fold.layout, index, to);
-            let master_from = fold.master.nodes.get(&EntryKey::Path(from_g.clone())).cloned();
-            let master_to = fold.master.nodes.get(&EntryKey::Path(to_g.clone())).cloned();
+            let master_from = fold
+                .master
+                .nodes
+                .get(&EntryKey::Path(from_g.clone()))
+                .cloned();
+            let master_to = fold
+                .master
+                .nodes
+                .get(&EntryKey::Path(to_g.clone()))
+                .cloned();
             if master_from.is_none() {
                 if content_differs(master_to.as_ref(), &body) {
                     if let Some(losing) = content_bytes(&body) {
-                        push_sidecar(fold, index, to, losing);
-                        fold.slave_errors[index] = ErrorExpect::CasReject(to.clone());
+                        record_cas_reject(fold, index, to, losing);
                     }
                 }
-                remove_local(fold, index, from);
+                remove_prefix(&mut fold.slaves[index], from);
                 if let Some(master_to) = master_to {
-                    write_local(fold, index, to, master_to);
+                    write_node(&mut fold.slaves[index], to, master_to);
                 }
                 return;
             }
-            move_global(fold, &from_g, &to_g, body.clone());
+            move_prefix(&mut fold.master, &from_g, &to_g, body.clone());
             for slave in 0..fold.slaves.len() {
                 let (Some(local_from), Some(local_to)) = (
                     to_local(&fold.layout, slave, &from_g),
@@ -601,7 +617,12 @@ fn rename_actor(
                 ) else {
                     continue;
                 };
-                move_local(fold, slave, &local_from, &local_to, body.clone());
+                move_prefix(
+                    &mut fold.slaves[slave],
+                    &local_from,
+                    &local_to,
+                    body.clone(),
+                );
             }
         }
     }
@@ -624,21 +645,6 @@ fn replicate_master(fold: &mut Fold) {
     }
 }
 
-fn chmod_actor(fold: &mut Fold, actor: Actor, path: &RelPath, mode: UnixMode) {
-    match actor {
-        Actor::Master => chmod_global(fold, path, mode),
-        Actor::Slave(ix) => chmod_local(fold, ix.get() as usize, path, mode),
-    }
-}
-
-fn chmod_global(fold: &mut Fold, path: &RelPath, mode: UnixMode) {
-    touch_mode(&mut fold.master, path, mode);
-}
-
-fn chmod_local(fold: &mut Fold, index: usize, path: &RelPath, mode: UnixMode) {
-    touch_mode(&mut fold.slaves[index], path, mode);
-}
-
 fn touch_mode(tree: &mut TreeSnap, path: &RelPath, mode: UnixMode) {
     let key = EntryKey::Path(path.clone());
     match tree.nodes.get_mut(&key) {
@@ -655,46 +661,16 @@ fn touch_mode(tree: &mut TreeSnap, path: &RelPath, mode: UnixMode) {
     }
 }
 
-fn write_actor(fold: &mut Fold, actor: Actor, path: &RelPath, body: SnapBody) {
-    match actor {
-        Actor::Master => write_global(fold, path, body),
-        Actor::Slave(ix) => write_local(fold, ix.get() as usize, path, body),
-    }
-}
-
-fn write_global(fold: &mut Fold, path: &RelPath, body: SnapBody) {
-    ensure_parents(&mut fold.master, path);
-    fold.master.nodes.insert(EntryKey::Path(path.clone()), body);
-}
-
-fn write_local(fold: &mut Fold, index: usize, path: &RelPath, body: SnapBody) {
-    ensure_parents(&mut fold.slaves[index], path);
-    fold.slaves[index]
-        .nodes
-        .insert(EntryKey::Path(path.clone()), body);
-}
-
-fn remove_global(fold: &mut Fold, path: &RelPath) {
-    remove_prefix(&mut fold.master, path);
-}
-
-fn remove_local(fold: &mut Fold, index: usize, path: &RelPath) {
-    remove_prefix(&mut fold.slaves[index], path);
-}
-
-fn move_global(fold: &mut Fold, from: &RelPath, to: &RelPath, body: SnapBody) {
-    move_prefix(&mut fold.master, from, to, body);
-}
-
-fn move_local(fold: &mut Fold, index: usize, from: &RelPath, to: &RelPath, body: SnapBody) {
-    move_prefix(&mut fold.slaves[index], from, to, body);
+fn write_node(tree: &mut TreeSnap, path: &RelPath, body: SnapBody) {
+    ensure_parents(tree, path);
+    tree.nodes.insert(EntryKey::Path(path.clone()), body);
 }
 
 fn remove_prefix(tree: &mut TreeSnap, path: &RelPath) {
     let prefix = path.parts().to_vec();
     tree.nodes.retain(|key, _| match key {
-        EntryKey::Path(other) => !is_prefix(&prefix, other.parts()),
-        EntryKey::Raw { parent, .. } => !is_prefix(&prefix, parent.parts()),
+        EntryKey::Path(other) => !other.parts().starts_with(&prefix),
+        EntryKey::Raw { parent, .. } => !parent.parts().starts_with(&prefix),
     });
 }
 
@@ -713,8 +689,7 @@ fn move_prefix(tree: &mut TreeSnap, from: &RelPath, to: &RelPath, body: SnapBody
         })
         .collect();
     remove_prefix(tree, from);
-    ensure_parents(tree, to);
-    tree.nodes.insert(EntryKey::Path(to.clone()), body);
+    write_node(tree, to, body);
     for (rest, child) in old {
         if rest.is_empty() {
             continue;
@@ -727,24 +702,19 @@ fn move_prefix(tree: &mut TreeSnap, from: &RelPath, to: &RelPath, body: SnapBody
     }
 }
 
-fn is_prefix(prefix: &[String], parts: &[String]) -> bool {
-    parts.starts_with(prefix)
-}
-
 fn ensure_parents(tree: &mut TreeSnap, path: &RelPath) {
     let parts = path.parts();
-    if parts.len() <= 1 {
-        return;
-    }
     for len in 1..parts.len() {
         let Ok(parent) = RelPath::new(parts[..len].to_vec()) else {
             continue;
         };
-        tree.nodes.entry(EntryKey::Path(parent)).or_insert(SnapBody::Dir {
-            mode: UnixMode::new(0o755).expect("mode"),
-            mtime: MtimeNs::new(0),
-            meta_authoritative: false,
-        });
+        tree.nodes
+            .entry(EntryKey::Path(parent))
+            .or_insert(SnapBody::Dir {
+                mode: UnixMode::new(0o755).expect("mode"),
+                mtime: MtimeNs::new(0),
+                meta_authoritative: false,
+            });
     }
 }
 
@@ -760,6 +730,11 @@ fn actor_tree_mut(fold: &mut Fold, actor: Actor) -> &mut TreeSnap {
         Actor::Master => &mut fold.master,
         Actor::Slave(ix) => &mut fold.slaves[ix.get() as usize],
     }
+}
+
+fn record_cas_reject(fold: &mut Fold, index: usize, path: &RelPath, bytes: Vec<u8>) {
+    push_sidecar(fold, index, path, bytes);
+    fold.slave_errors[index] = ErrorExpect::CasReject(path.clone());
 }
 
 fn push_sidecar(fold: &mut Fold, index: usize, path: &RelPath, bytes: Vec<u8>) {

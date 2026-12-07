@@ -606,35 +606,21 @@ fn generate(seed: u64, limits: &Limits) -> Schedule {
             menu.push((3, Gen::Thaw));
         }
         if !frozen.is_empty() && remaining > frozen.len() && !deny {
-            if disk {
-                menu.extend([
-                    (5, Gen::Put),
-                    (2, Gen::Retouch),
-                    (2, Gen::Chmod),
-                    (2, Gen::Symlink),
-                    (2, Gen::Unlink),
-                    (2, Gen::Rename),
-                    (2, Gen::Mkdir),
-                    (1, Gen::Special),
-                    (1, Gen::NonUtf8),
-                    (1, Gen::HardLink),
-                    (1, Gen::Escape),
-                ]);
-            } else {
-                menu.extend([
-                    (5, Gen::Put),
-                    (2, Gen::Retouch),
-                    (2, Gen::Chmod),
-                    (2, Gen::Symlink),
-                    (2, Gen::Unlink),
-                    (2, Gen::Rename),
-                    (2, Gen::Mkdir),
-                    (1, Gen::Special),
-                    (1, Gen::NonUtf8),
-                    (1, Gen::HardLink),
-                    (1, Gen::Escape),
-                    (1, Gen::Deny),
-                ]);
+            menu.extend([
+                (5, Gen::Put),
+                (2, Gen::Retouch),
+                (2, Gen::Chmod),
+                (2, Gen::Symlink),
+                (2, Gen::Unlink),
+                (2, Gen::Rename),
+                (2, Gen::Mkdir),
+                (1, Gen::Special),
+                (1, Gen::NonUtf8),
+                (1, Gen::HardLink),
+                (1, Gen::Escape),
+            ]);
+            if !disk {
+                menu.push((1, Gen::Deny));
             }
         }
         let master_frozen = frozen.contains(&Actor::Master);
@@ -651,7 +637,11 @@ fn generate(seed: u64, limits: &Limits) -> Schedule {
         let choice = rng.pick(&menu);
         match choice {
             Gen::Freeze => {
-                let open: Vec<Actor> = actors.iter().copied().filter(|a| !frozen.contains(a)).collect();
+                let open: Vec<Actor> = actors
+                    .iter()
+                    .copied()
+                    .filter(|a| !frozen.contains(a))
+                    .collect();
                 let actor = open[rng.below(open.len())];
                 frozen.push(actor);
                 steps.push(Step::Freeze(actor));
@@ -660,22 +650,6 @@ fn generate(seed: u64, limits: &Limits) -> Schedule {
                 let idx = rng.below(frozen.len());
                 let actor = frozen.remove(idx);
                 steps.push(Step::Thaw(actor));
-            }
-            Gen::Put => steps.push(Step::Disk(put(&mut rng, &frozen))),
-            Gen::Retouch => steps.push(Step::Disk(retouch(&mut rng, &frozen))),
-            Gen::Chmod => steps.push(Step::Disk(chmod(&mut rng, &frozen))),
-            Gen::Symlink => steps.push(Step::Disk(symlink(&mut rng, &frozen))),
-            Gen::Unlink => steps.push(Step::Disk(unlink(&mut rng, &frozen))),
-            Gen::Rename => steps.push(Step::Disk(rename(&mut rng, &frozen))),
-            Gen::Mkdir => steps.push(Step::Disk(mkdir(&mut rng, &frozen))),
-            Gen::Special => steps.push(Step::Disk(special(&mut rng, &frozen))),
-            Gen::NonUtf8 => steps.push(Step::Disk(non_utf8(&mut rng, &frozen))),
-            Gen::HardLink => steps.push(Step::Disk(hard_link(&mut rng, &frozen))),
-            Gen::Escape => steps.push(Step::Disk(escape(&mut rng, &frozen))),
-            Gen::Deny => {
-                deny = true;
-                disk = true;
-                steps.push(Step::Disk(deny_op(&mut rng, &frozen)));
             }
             Gen::Struck => steps.push(Step::World(WorldOp::StruckReload)),
             Gen::Restore => {
@@ -689,22 +663,14 @@ fn generate(seed: u64, limits: &Limits) -> Schedule {
                 deny = false;
                 steps.push(Step::Settle);
             }
-        }
-        if matches!(
-            choice,
-            Gen::Put
-                | Gen::Retouch
-                | Gen::Chmod
-                | Gen::Symlink
-                | Gen::Unlink
-                | Gen::Rename
-                | Gen::Mkdir
-                | Gen::Special
-                | Gen::NonUtf8
-                | Gen::HardLink
-                | Gen::Escape
-        ) {
-            disk = true;
+            disk_choice => {
+                let actor = frozen[rng.below(frozen.len())];
+                if matches!(disk_choice, Gen::Deny) {
+                    deny = true;
+                }
+                disk = true;
+                steps.push(Step::Disk(gen_disk(disk_choice, &mut rng, actor)));
+            }
         }
     }
     Schedule {
@@ -720,10 +686,6 @@ fn actors(layout: &Layout) -> Vec<Actor> {
         out.push(Actor::Slave(SlaveIx(index)));
     }
     out
-}
-
-fn frozen_actor(rng: &mut Rng, frozen: &[Actor]) -> Actor {
-    frozen[rng.below(frozen.len())]
 }
 
 fn rel(parts: &[&str]) -> RelPath {
@@ -753,8 +715,7 @@ fn other_path(rng: &mut Rng, first: &RelPath) -> RelPath {
 }
 
 fn mode(rng: &mut Rng) -> UnixMode {
-    let bits = [0o644, 0o600, 0o755][rng.below(3)];
-    UnixMode::new(bits).expect("mode")
+    UnixMode::new([0o644, 0o600, 0o755][rng.below(3)]).expect("mode")
 }
 
 fn mtime(rng: &mut Rng) -> MtimeNs {
@@ -765,121 +726,97 @@ fn bytes(rng: &mut Rng) -> Vec<u8> {
     (0..4).map(|_| (rng.next_u64() & 0xff) as u8).collect()
 }
 
-fn put(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::Put {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-        bytes: bytes(rng),
-        mode: mode(rng),
-        mtime: mtime(rng),
+fn gen_disk(choice: Gen, rng: &mut Rng, actor: Actor) -> DiskOp {
+    match choice {
+        Gen::Put => DiskOp::Put {
+            actor,
+            path: path(rng),
+            bytes: bytes(rng),
+            mode: mode(rng),
+            mtime: mtime(rng),
+        },
+        Gen::Retouch => DiskOp::RetouchSameStamp {
+            actor,
+            path: path(rng),
+            bytes: bytes(rng),
+        },
+        Gen::Chmod => DiskOp::Chmod {
+            actor,
+            path: path(rng),
+            mode: mode(rng),
+        },
+        Gen::Symlink => DiskOp::Symlink {
+            actor,
+            path: path(rng),
+            target: bytes(rng),
+        },
+        Gen::Unlink => DiskOp::Unlink {
+            actor,
+            path: path(rng),
+        },
+        Gen::Rename => {
+            let from = path(rng);
+            let to = other_path(rng, &from);
+            DiskOp::Rename { actor, from, to }
+        }
+        Gen::Mkdir => DiskOp::Mkdir {
+            actor,
+            path: path(rng),
+            mode: mode(rng),
+        },
+        Gen::Special => DiskOp::Special {
+            actor,
+            path: path(rng),
+            kind: SPECIALS[rng.below(SPECIALS.len())].0,
+        },
+        Gen::NonUtf8 => DiskOp::NonUtf8 {
+            actor,
+            parent: rel(&["dir"]),
+            name: vec![0xff, (rng.next_u64() & 0xff) as u8],
+        },
+        Gen::HardLink => {
+            let from = path(rng);
+            let to = other_path(rng, &from);
+            DiskOp::HardLink { actor, from, to }
+        }
+        Gen::Escape => DiskOp::EscapeLink {
+            actor,
+            path: path(rng),
+        },
+        Gen::Deny => DiskOp::Deny {
+            actor,
+            path: path(rng),
+        },
+        _ => unreachable!("non-disk choice"),
     }
 }
 
-fn retouch(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::RetouchSameStamp {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-        bytes: bytes(rng),
-    }
-}
+const GRAMMARS: [(GrammarFault, &str); 9] = [
+    (GrammarFault::TruncatedLength, "truncated"),
+    (GrammarFault::ControlOver1MiB, "control"),
+    (GrammarFault::TrailingBytes, "trailing"),
+    (GrammarFault::BadVersion, "version"),
+    (GrammarFault::UnknownVariant, "variant"),
+    (GrammarFault::BulkChunkOver16MiB, "bulk"),
+    (GrammarFault::BodySizeMismatch, "bodysize"),
+    (GrammarFault::UnknownBulkEncoding, "encoding"),
+    (GrammarFault::BadAsp1, "asp1"),
+];
 
-fn chmod(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::Chmod {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-        mode: mode(rng),
-    }
-}
-
-fn symlink(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::Symlink {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-        target: bytes(rng),
-    }
-}
-
-fn unlink(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::Unlink {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-    }
-}
-
-fn rename(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    let from = path(rng);
-    let to = other_path(rng, &from);
-    DiskOp::Rename {
-        actor: frozen_actor(rng, frozen),
-        from,
-        to,
-    }
-}
-
-fn mkdir(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::Mkdir {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-        mode: mode(rng),
-    }
-}
-
-fn special(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    let kind = [SpecialFile::Fifo, SpecialFile::Socket, SpecialFile::Device][rng.below(3)];
-    DiskOp::Special {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-        kind,
-    }
-}
-
-fn non_utf8(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::NonUtf8 {
-        actor: frozen_actor(rng, frozen),
-        parent: rel(&["dir"]),
-        name: vec![0xff, (rng.next_u64() & 0xff) as u8],
-    }
-}
-
-fn hard_link(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    let from = path(rng);
-    let to = other_path(rng, &from);
-    DiskOp::HardLink {
-        actor: frozen_actor(rng, frozen),
-        from,
-        to,
-    }
-}
-
-fn escape(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::EscapeLink {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-    }
-}
-
-fn deny_op(rng: &mut Rng, frozen: &[Actor]) -> DiskOp {
-    DiskOp::Deny {
-        actor: frozen_actor(rng, frozen),
-        path: path(rng),
-    }
-}
+const SPECIALS: [(SpecialFile, &str); 3] = [
+    (SpecialFile::Fifo, "fifo"),
+    (SpecialFile::Socket, "socket"),
+    (SpecialFile::Device, "device"),
+];
 
 fn step_token(step: &Step) -> String {
     match step {
-        Step::Freeze(actor) => format!("freeze {}", actor_token(*actor)),
-        Step::Thaw(actor) => format!("thaw {}", actor_token(*actor)),
+        Step::Freeze(actor) => format!("freeze {}", actor.label()),
+        Step::Thaw(actor) => format!("thaw {}", actor.label()),
         Step::Quiesce => "quiesce".into(),
         Step::Settle => "settle".into(),
         Step::World(op) => format!("world {}", world_token(op)),
         Step::Disk(op) => format!("disk {}", disk_token(op)),
-    }
-}
-
-fn actor_token(actor: Actor) -> String {
-    match actor {
-        Actor::Master => "master".into(),
-        Actor::Slave(ix) => format!("slave:{}", ix.get()),
     }
 }
 
@@ -888,102 +825,57 @@ fn world_token(op: &WorldOp) -> String {
         WorldOp::StruckReload => "struck".into(),
         WorldOp::Restore { epoch } => format!("restore:{epoch}"),
         WorldOp::BadBulk { path } => format!("badbulk:{}", path.join()),
-        WorldOp::Grammar(fault) => format!("grammar:{}", grammar_token(*fault)),
-    }
-}
-
-fn grammar_token(fault: GrammarFault) -> &'static str {
-    match fault {
-        GrammarFault::TruncatedLength => "truncated",
-        GrammarFault::ControlOver1MiB => "control",
-        GrammarFault::TrailingBytes => "trailing",
-        GrammarFault::BadVersion => "version",
-        GrammarFault::UnknownVariant => "variant",
-        GrammarFault::BulkChunkOver16MiB => "bulk",
-        GrammarFault::BodySizeMismatch => "bodysize",
-        GrammarFault::UnknownBulkEncoding => "encoding",
-        GrammarFault::BadAsp1 => "asp1",
+        WorldOp::Grammar(fault) => {
+            let name = GRAMMARS.iter().find(|(f, _)| f == fault).unwrap().1;
+            format!("grammar:{name}")
+        }
     }
 }
 
 fn disk_token(op: &DiskOp) -> String {
+    let a = op.actor().label();
     match op {
         DiskOp::Put {
-            actor,
             path,
             bytes,
             mode,
             mtime,
+            ..
         } => format!(
-            "put {} {} {:o} {} {}",
-            actor_token(*actor),
+            "put {a} {} {:o} {} {}",
             path.join(),
             mode.bits(),
             mtime.get(),
             hex_encode(bytes)
         ),
-        DiskOp::RetouchSameStamp { actor, path, bytes } => format!(
-            "retouch {} {} {}",
-            actor_token(*actor),
-            path.join(),
-            hex_encode(bytes)
-        ),
-        DiskOp::Chmod { actor, path, mode } => {
-            format!("chmod {} {} {:o}", actor_token(*actor), path.join(), mode.bits())
+        DiskOp::RetouchSameStamp { path, bytes, .. } => {
+            format!("retouch {a} {} {}", path.join(), hex_encode(bytes))
         }
-        DiskOp::Symlink { actor, path, target } => format!(
-            "symlink {} {} {}",
-            actor_token(*actor),
-            path.join(),
-            hex_encode(target)
-        ),
-        DiskOp::Unlink { actor, path } => {
-            format!("unlink {} {}", actor_token(*actor), path.join())
+        DiskOp::Chmod { path, mode, .. } => format!("chmod {a} {} {:o}", path.join(), mode.bits()),
+        DiskOp::Symlink { path, target, .. } => {
+            format!("symlink {a} {} {}", path.join(), hex_encode(target))
         }
-        DiskOp::Rename { actor, from, to } => format!(
-            "rename {} {} {}",
-            actor_token(*actor),
-            from.join(),
-            to.join()
-        ),
-        DiskOp::Mkdir { actor, path, mode } => {
-            format!("mkdir {} {} {:o}", actor_token(*actor), path.join(), mode.bits())
+        DiskOp::Unlink { path, .. } => format!("unlink {a} {}", path.join()),
+        DiskOp::Rename { from, to, .. } => format!("rename {a} {} {}", from.join(), to.join()),
+        DiskOp::Mkdir { path, mode, .. } => format!("mkdir {a} {} {:o}", path.join(), mode.bits()),
+        DiskOp::Special { path, kind, .. } => {
+            let name = SPECIALS.iter().find(|(k, _)| k == kind).unwrap().1;
+            format!("special {a} {} {name}", path.join())
         }
-        DiskOp::Special { actor, path, kind } => format!(
-            "special {} {} {}",
-            actor_token(*actor),
-            path.join(),
-            match kind {
-                SpecialFile::Fifo => "fifo",
-                SpecialFile::Socket => "socket",
-                SpecialFile::Device => "device",
-            }
-        ),
-        DiskOp::NonUtf8 { actor, parent, name } => format!(
-            "nonutf8 {} {} {}",
-            actor_token(*actor),
-            parent.join(),
-            hex_encode(name)
-        ),
-        DiskOp::HardLink { actor, from, to } => format!(
-            "hardlink {} {} {}",
-            actor_token(*actor),
-            from.join(),
-            to.join()
-        ),
-        DiskOp::EscapeLink { actor, path } => {
-            format!("escape {} {}", actor_token(*actor), path.join())
+        DiskOp::NonUtf8 { parent, name, .. } => {
+            format!("nonutf8 {a} {} {}", parent.join(), hex_encode(name))
         }
-        DiskOp::Deny { actor, path } => format!("deny {} {}", actor_token(*actor), path.join()),
+        DiskOp::HardLink { from, to, .. } => format!("hardlink {a} {} {}", from.join(), to.join()),
+        DiskOp::EscapeLink { path, .. } => format!("escape {a} {}", path.join()),
+        DiskOp::Deny { path, .. } => format!("deny {a} {}", path.join()),
     }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0xf) as usize] as char);
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }
@@ -992,30 +884,23 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, HarnessError> {
     if text.len() % 2 != 0 {
         return Err(HarnessError::Artifact("odd hex".into()));
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = hex_val(bytes[i])?;
-        let lo = hex_val(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Ok(out)
-}
-
-fn hex_val(byte: u8) -> Result<u8, HarnessError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(HarnessError::Artifact("bad hex".into())),
-    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&text[i..i + 2], 16)
+                .map_err(|_| HarnessError::Artifact("bad hex".into()))
+        })
+        .collect()
 }
 
 fn parse_artifact(text: &str) -> Result<Schedule, HarnessError> {
-    let seed = scan_u64(text, "\"seed\":")?;
-    let layout_name = scan_str(text, "\"layout\":\"")?;
+    let seed = after_key(text, "\"seed\":")?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .map_err(|_| HarnessError::Artifact("bad number after \"seed\":".into()))?;
+    let layout_name = scan_until(text, "\"layout\":\"", '"')?;
     let layout = match layout_name {
         "one" => Layout::One,
         "two-whole" => Layout::Two {
@@ -1028,7 +913,7 @@ fn parse_artifact(text: &str) -> Result<Schedule, HarnessError> {
             return Err(HarnessError::Artifact(format!("unknown layout {other}")));
         }
     };
-    let steps_body = scan_array(text, "\"steps\":[")?;
+    let steps_body = scan_until(text, "\"steps\":[", ']')?;
     let mut steps = Vec::new();
     if !steps_body.is_empty() {
         for raw in split_json_strings(steps_body)? {
@@ -1038,36 +923,17 @@ fn parse_artifact(text: &str) -> Result<Schedule, HarnessError> {
     Schedule::try_from_parts(seed, layout, steps)
 }
 
-fn scan_u64(text: &str, key: &str) -> Result<u64, HarnessError> {
-    let rest = text
-        .split_once(key)
-        .ok_or_else(|| HarnessError::Artifact(format!("missing {key}")))?
-        .1;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits
-        .parse()
-        .map_err(|_| HarnessError::Artifact(format!("bad number after {key}")))
+fn after_key<'a>(text: &'a str, key: &str) -> Result<&'a str, HarnessError> {
+    text.split_once(key)
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| HarnessError::Artifact(format!("missing {key}")))
 }
 
-fn scan_str<'a>(text: &'a str, key: &str) -> Result<&'a str, HarnessError> {
-    let rest = text
-        .split_once(key)
-        .ok_or_else(|| HarnessError::Artifact(format!("missing {key}")))?
-        .1;
+fn scan_until<'a>(text: &'a str, key: &str, delim: char) -> Result<&'a str, HarnessError> {
+    let rest = after_key(text, key)?;
     let end = rest
-        .find('"')
+        .find(delim)
         .ok_or_else(|| HarnessError::Artifact(format!("unterminated {key}")))?;
-    Ok(&rest[..end])
-}
-
-fn scan_array<'a>(text: &'a str, key: &str) -> Result<&'a str, HarnessError> {
-    let rest = text
-        .split_once(key)
-        .ok_or_else(|| HarnessError::Artifact(format!("missing {key}")))?
-        .1;
-    let end = rest
-        .find(']')
-        .ok_or_else(|| HarnessError::Artifact("unterminated steps".into()))?;
     Ok(&rest[..end])
 }
 
@@ -1079,14 +945,14 @@ fn split_json_strings(body: &str) -> Result<Vec<&str>, HarnessError> {
         if rest.is_empty() {
             break;
         }
-        if !rest.starts_with('"') {
-            return Err(HarnessError::Artifact("step is not a string".into()));
-        }
-        let end = rest[1..]
+        let inner = rest
+            .strip_prefix('"')
+            .ok_or_else(|| HarnessError::Artifact("step is not a string".into()))?;
+        let end = inner
             .find('"')
             .ok_or_else(|| HarnessError::Artifact("unterminated step".into()))?;
-        out.push(&rest[1..1 + end]);
-        rest = &rest[1 + end + 1..];
+        out.push(&inner[..end]);
+        rest = &inner[end + 1..];
     }
     Ok(out)
 }
@@ -1103,7 +969,9 @@ fn parse_step(token: &str, slaves: SlaveCount) -> Result<Step, HarnessError> {
         "settle" => Ok(Step::Settle),
         "world" => Ok(Step::World(parse_world(parts.next())?)),
         "disk" => {
-            let op = parts.next().ok_or_else(|| HarnessError::Artifact("disk op".into()))?;
+            let op = parts
+                .next()
+                .ok_or_else(|| HarnessError::Artifact("disk op".into()))?;
             let rest: Vec<&str> = parts.collect();
             Ok(Step::Disk(parse_disk(op, &rest, slaves)?))
         }
@@ -1115,12 +983,10 @@ fn parse_actor(token: Option<&str>, slaves: SlaveCount) -> Result<Actor, Harness
     match token {
         Some("master") => Ok(Actor::Master),
         Some(other) => {
-            let index = other
+            let index: u8 = other
                 .strip_prefix("slave:")
+                .and_then(|s| s.parse().ok())
                 .ok_or_else(|| HarnessError::Artifact(format!("bad actor {other}")))?;
-            let index: u8 = index
-                .parse()
-                .map_err(|_| HarnessError::Artifact(format!("bad actor {other}")))?;
             Ok(Actor::Slave(SlaveIx::new(index, slaves)?))
         }
         None => Err(HarnessError::Artifact("missing actor".into())),
@@ -1144,18 +1010,11 @@ fn parse_world(token: Option<&str>) -> Result<WorldOp, HarnessError> {
         });
     }
     if let Some(name) = token.strip_prefix("grammar:") {
-        let fault = match name {
-            "truncated" => GrammarFault::TruncatedLength,
-            "control" => GrammarFault::ControlOver1MiB,
-            "trailing" => GrammarFault::TrailingBytes,
-            "version" => GrammarFault::BadVersion,
-            "variant" => GrammarFault::UnknownVariant,
-            "bulk" => GrammarFault::BulkChunkOver16MiB,
-            "bodysize" => GrammarFault::BodySizeMismatch,
-            "encoding" => GrammarFault::UnknownBulkEncoding,
-            "asp1" => GrammarFault::BadAsp1,
-            _ => return Err(HarnessError::Artifact(format!("bad grammar {name}"))),
-        };
+        let fault = GRAMMARS
+            .iter()
+            .find(|(_, label)| *label == name)
+            .map(|(f, _)| *f)
+            .ok_or_else(|| HarnessError::Artifact(format!("bad grammar {name}")))?;
         return Ok(WorldOp::Grammar(fault));
     }
     Err(HarnessError::Artifact(format!("bad world op {token}")))
@@ -1172,122 +1031,77 @@ fn parse_mode(text: &str) -> Result<UnixMode, HarnessError> {
 }
 
 fn parse_disk(op: &str, rest: &[&str], slaves: SlaveCount) -> Result<DiskOp, HarnessError> {
-    let need = |n: usize| -> Result<(), HarnessError> {
-        if rest.len() != n {
-            Err(HarnessError::Artifact(format!("{op} has wrong arity")))
-        } else {
-            Ok(())
-        }
+    let arity = match op {
+        "put" => 5,
+        "unlink" | "escape" | "deny" => 2,
+        "retouch" | "chmod" | "symlink" | "rename" | "mkdir" | "special" | "nonutf8"
+        | "hardlink" => 3,
+        other => return Err(HarnessError::Artifact(format!("unknown disk op {other}"))),
     };
+    if rest.len() != arity {
+        return Err(HarnessError::Artifact(format!("{op} has wrong arity")));
+    }
+    let actor = parse_actor(Some(rest[0]), slaves)?;
+    let path = parse_path(rest[1])?;
     match op {
-        "put" => {
-            need(5)?;
-            Ok(DiskOp::Put {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-                mode: parse_mode(rest[2])?,
-                mtime: MtimeNs::new(
-                    rest[3]
-                        .parse()
-                        .map_err(|_| HarnessError::Artifact("bad mtime".into()))?,
-                ),
-                bytes: hex_decode(rest[4])?,
-            })
-        }
-        "retouch" => {
-            need(3)?;
-            Ok(DiskOp::RetouchSameStamp {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-                bytes: hex_decode(rest[2])?,
-            })
-        }
-        "chmod" => {
-            need(3)?;
-            Ok(DiskOp::Chmod {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-                mode: parse_mode(rest[2])?,
-            })
-        }
-        "symlink" => {
-            need(3)?;
-            Ok(DiskOp::Symlink {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-                target: hex_decode(rest[2])?,
-            })
-        }
-        "unlink" => {
-            need(2)?;
-            Ok(DiskOp::Unlink {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-            })
-        }
-        "rename" => {
-            need(3)?;
-            Ok(DiskOp::Rename {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                from: parse_path(rest[1])?,
-                to: parse_path(rest[2])?,
-            })
-        }
-        "mkdir" => {
-            need(3)?;
-            Ok(DiskOp::Mkdir {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-                mode: parse_mode(rest[2])?,
-            })
-        }
+        "put" => Ok(DiskOp::Put {
+            actor,
+            path,
+            mode: parse_mode(rest[2])?,
+            mtime: MtimeNs::new(
+                rest[3]
+                    .parse()
+                    .map_err(|_| HarnessError::Artifact("bad mtime".into()))?,
+            ),
+            bytes: hex_decode(rest[4])?,
+        }),
+        "retouch" => Ok(DiskOp::RetouchSameStamp {
+            actor,
+            path,
+            bytes: hex_decode(rest[2])?,
+        }),
+        "chmod" => Ok(DiskOp::Chmod {
+            actor,
+            path,
+            mode: parse_mode(rest[2])?,
+        }),
+        "symlink" => Ok(DiskOp::Symlink {
+            actor,
+            path,
+            target: hex_decode(rest[2])?,
+        }),
+        "unlink" => Ok(DiskOp::Unlink { actor, path }),
+        "rename" => Ok(DiskOp::Rename {
+            actor,
+            from: path,
+            to: parse_path(rest[2])?,
+        }),
+        "mkdir" => Ok(DiskOp::Mkdir {
+            actor,
+            path,
+            mode: parse_mode(rest[2])?,
+        }),
         "special" => {
-            need(3)?;
-            let kind = match rest[2] {
-                "fifo" => SpecialFile::Fifo,
-                "socket" => SpecialFile::Socket,
-                "device" => SpecialFile::Device,
-                other => {
-                    return Err(HarnessError::Artifact(format!("bad special {other}")));
-                }
-            };
-            Ok(DiskOp::Special {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-                kind,
-            })
+            let kind = SPECIALS
+                .iter()
+                .find(|(_, label)| *label == rest[2])
+                .map(|(k, _)| *k)
+                .ok_or_else(|| HarnessError::Artifact(format!("bad special {}", rest[2])))?;
+            Ok(DiskOp::Special { actor, path, kind })
         }
-        "nonutf8" => {
-            need(3)?;
-            Ok(DiskOp::NonUtf8 {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                parent: parse_path(rest[1])?,
-                name: hex_decode(rest[2])?,
-            })
-        }
-        "hardlink" => {
-            need(3)?;
-            Ok(DiskOp::HardLink {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                from: parse_path(rest[1])?,
-                to: parse_path(rest[2])?,
-            })
-        }
-        "escape" => {
-            need(2)?;
-            Ok(DiskOp::EscapeLink {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-            })
-        }
-        "deny" => {
-            need(2)?;
-            Ok(DiskOp::Deny {
-                actor: parse_actor(Some(rest[0]), slaves)?,
-                path: parse_path(rest[1])?,
-            })
-        }
-        other => Err(HarnessError::Artifact(format!("unknown disk op {other}"))),
+        "nonutf8" => Ok(DiskOp::NonUtf8 {
+            actor,
+            parent: path,
+            name: hex_decode(rest[2])?,
+        }),
+        "hardlink" => Ok(DiskOp::HardLink {
+            actor,
+            from: path,
+            to: parse_path(rest[2])?,
+        }),
+        "escape" => Ok(DiskOp::EscapeLink { actor, path }),
+        "deny" => Ok(DiskOp::Deny { actor, path }),
+        _ => unreachable!(),
     }
 }
 

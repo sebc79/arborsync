@@ -20,33 +20,6 @@ use crate::schedule::{Actor, Bin, DiskOp, Layout, MtimeNs, RelPath, SecondView, 
 use crate::types::{Finding, HarnessError};
 
 const SETTLE_LIMIT: Duration = Duration::from_secs(30);
-const SIGKILL: i32 = 9;
-const SIGCONT: i32 = 18;
-const SIGSTOP: i32 = 19;
-const O_WRONLY: i32 = 1;
-const O_CREAT: i32 = 0x40;
-const O_APPEND: i32 = 0x400;
-const O_CLOEXEC: i32 = 0x80000;
-const AT_FDCWD: i32 = -100;
-const WNOHANG: i32 = 1;
-
-unsafe extern "C" {
-    fn open(path: *const i8, flags: i32, mode: u32) -> i32;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
-    fn close(fd: i32) -> i32;
-    fn getpid() -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
-    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-    fn utimensat(fd: i32, path: *const i8, times: *const Timespec, flag: i32) -> i32;
-    fn mkfifo(path: *const i8, mode: u32) -> i32;
-    fn mknod(path: *const i8, mode: u32, dev: u64) -> i32;
-}
-
-#[repr(C)]
-struct Timespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
 
 pub(crate) struct PrivateRoot {
     path: PathBuf,
@@ -117,12 +90,12 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let rc = unsafe { kill(pid as i32, 0) };
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     if rc == 0 {
         return true;
     }
     // EPERM means the pid exists and is owned by someone else.
-    std::io::Error::last_os_error().raw_os_error() == Some(1)
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 pub(crate) fn reap_abandoned() -> Result<(), HarnessError> {
@@ -193,10 +166,10 @@ fn reap_pid(pid: u32) {
     if pid == 0 {
         return;
     }
-    unsafe { kill(pid as i32, SIGKILL) };
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     let mut status = 0;
     for _ in 0..50 {
-        let rc = unsafe { waitpid(pid as i32, &mut status, WNOHANG) };
+        let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
         if rc != 0 || !pid_alive(pid) {
             break;
         }
@@ -415,63 +388,56 @@ impl World {
 
     pub(crate) fn spawn(&mut self) -> Result<Boot, HarnessError> {
         if self.phase != Phase::Claimed {
-            return Err(HarnessError::Sandbox("spawn requires a claimed world".into()));
+            return Err(HarnessError::Sandbox(
+                "spawn requires a claimed world".into(),
+            ));
         }
-        let mut master = self.spawn_daemon(Actor::Master, &self.master_toml.clone(), &self.master_log.clone())?;
-        let ready = wait_line(&mut master, "listening on ", Duration::from_secs(15))?;
-        let master = match ready {
-            LineWait::Found(text) => {
-                let addr = parse_listening(&text).ok_or_else(|| {
-                    HarnessError::Sandbox(format!("master log has no bound address: {text}"))
-                })?;
-                self.addr = Some(addr);
-                self.daemons.push(master);
-                addr
-            }
-            LineWait::Died(note) => {
-                self.daemons.push(master);
-                return Ok(Boot::Failed(Finding::Crash {
-                    actor: "master".into(),
-                    note,
-                }));
-            }
-            LineWait::TimedOut(note) => {
-                self.daemons.push(master);
-                return Ok(Boot::Failed(Finding::Hang {
-                    actor: "master".into(),
-                    last_status: note,
-                }));
-            }
+        let addr = match self.boot_master()? {
+            Ok(addr) => addr,
+            Err(found) => return Ok(Boot::Failed(found)),
         };
         self.phase = Phase::MasterBound;
-        let addr = master;
         for index in 0..self.slaves.len() {
-            self.write_slave_toml(index, addr)?;
-            let toml = self.slaves[index].toml_path.clone();
-            let log = self.slaves[index].log_path.clone();
-            let actor = Actor::Slave(crate::schedule::SlaveIx::new(index as u8, self.layout.slave_count())?);
-            let mut daemon = self.spawn_daemon(actor, &toml, &log)?;
-            let ready = wait_line(&mut daemon, "connected to ", Duration::from_secs(15))?;
-            match ready {
-                LineWait::Found(_) => self.daemons.push(daemon),
-                LineWait::Died(note) => {
-                    self.daemons.push(daemon);
-                    return Ok(Boot::Failed(Finding::Crash {
-                        actor: actor.label(),
-                        note,
-                    }));
-                }
-                LineWait::TimedOut(note) => {
-                    self.daemons.push(daemon);
-                    return Ok(Boot::Failed(Finding::Hang {
-                        actor: actor.label(),
-                        last_status: note,
-                    }));
-                }
+            if let Some(found) = self.boot_slave(index, addr)? {
+                return Ok(Boot::Failed(found));
             }
         }
         self.phase = Phase::Live;
         Ok(Boot::Up)
+    }
+
+    fn boot_master(&mut self) -> Result<Result<BoundAddr, Finding>, HarnessError> {
+        let daemon = self.spawn_daemon(
+            Actor::Master,
+            &self.master_toml.clone(),
+            &self.master_log.clone(),
+        )?;
+        match wait_ready(&mut self.daemons, daemon, "listening on ", Actor::Master)? {
+            Ok(text) => {
+                let addr = parse_listening(&text).ok_or_else(|| {
+                    HarnessError::Sandbox(format!("master log has no bound address: {text}"))
+                })?;
+                self.addr = Some(addr);
+                Ok(Ok(addr))
+            }
+            Err(found) => Ok(Err(found)),
+        }
+    }
+
+    fn boot_slave(
+        &mut self,
+        index: usize,
+        addr: BoundAddr,
+    ) -> Result<Option<Finding>, HarnessError> {
+        self.write_slave_toml(index, addr)?;
+        let toml = self.slaves[index].toml_path.clone();
+        let log = self.slaves[index].log_path.clone();
+        let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+            index as u8,
+            self.layout.slave_count(),
+        )?);
+        let daemon = self.spawn_daemon(actor, &toml, &log)?;
+        Ok(wait_ready(&mut self.daemons, daemon, "connected to ", actor)?.err())
     }
 
     pub(crate) fn freeze(&mut self, actor: Actor) -> Result<FreezeToken, HarnessError> {
@@ -483,7 +449,7 @@ impl World {
             )));
         }
         let pid = self.daemon(actor)?.pid;
-        signal(pid, SIGSTOP)?;
+        signal(pid, libc::SIGSTOP)?;
         wait_proc_state(pid, true)?;
         self.frozen.insert(actor);
         Ok(FreezeToken { actor })
@@ -514,7 +480,7 @@ impl World {
             )));
         }
         let pid = self.daemon(token.actor)?.pid;
-        signal(pid, SIGCONT)?;
+        signal(pid, libc::SIGCONT)?;
         wait_proc_state(pid, false)?;
         Ok(())
     }
@@ -887,60 +853,19 @@ impl World {
                 ),
             }));
         }
-        let mut master = self.spawn_daemon(Actor::Master, &self.master_toml.clone(), &self.master_log.clone())?;
-        let ready = wait_line(&mut master, "listening on ", Duration::from_secs(15))?;
-        let addr = match ready {
-            LineWait::Found(text) => {
-                let addr = parse_listening(&text).ok_or_else(|| {
-                    HarnessError::Sandbox(format!("restored master has no address: {text}"))
-                })?;
-                self.daemons.push(master);
-                addr
-            }
-            LineWait::Died(note) => {
-                self.daemons.push(master);
-                return Ok(Boot::Failed(Finding::Crash {
-                    actor: "master".into(),
-                    note,
-                }));
-            }
-            LineWait::TimedOut(note) => {
-                self.daemons.push(master);
-                return Ok(Boot::Failed(Finding::Hang {
-                    actor: "master".into(),
-                    last_status: note,
-                }));
-            }
+        let addr = match self.boot_master()? {
+            Ok(addr) => addr,
+            Err(found) => return Ok(Boot::Failed(found)),
         };
-        self.addr = Some(addr);
         // master_addr is RestartRequired, so the slave process has to be replaced.
-        let count = self.slaves.len();
-        for index in 0..count {
-            let actor = Actor::Slave(
-                crate::schedule::SlaveIx::new(index as u8, self.layout.slave_count())?,
-            );
+        for index in 0..self.slaves.len() {
+            let actor = Actor::Slave(crate::schedule::SlaveIx::new(
+                index as u8,
+                self.layout.slave_count(),
+            )?);
             self.stop_actor(actor)?;
-            self.write_slave_toml(index, addr)?;
-            let toml = self.slaves[index].toml_path.clone();
-            let log = self.slaves[index].log_path.clone();
-            let mut daemon = self.spawn_daemon(actor, &toml, &log)?;
-            let ready = wait_line(&mut daemon, "connected to ", Duration::from_secs(15))?;
-            match ready {
-                LineWait::Found(_) => self.daemons.push(daemon),
-                LineWait::Died(note) => {
-                    self.daemons.push(daemon);
-                    return Ok(Boot::Failed(Finding::Crash {
-                        actor: actor.label(),
-                        note,
-                    }));
-                }
-                LineWait::TimedOut(note) => {
-                    self.daemons.push(daemon);
-                    return Ok(Boot::Failed(Finding::Hang {
-                        actor: actor.label(),
-                        last_status: note,
-                    }));
-                }
+            if let Some(found) = self.boot_slave(index, addr)? {
+                return Ok(Boot::Failed(found));
             }
         }
         Ok(Boot::Up)
@@ -979,6 +904,27 @@ enum LineWait {
     TimedOut(String),
 }
 
+fn wait_ready(
+    daemons: &mut Vec<Daemon>,
+    mut daemon: Daemon,
+    needle: &str,
+    actor: Actor,
+) -> Result<Result<String, Finding>, HarnessError> {
+    let ready = wait_line(&mut daemon, needle, Duration::from_secs(15))?;
+    daemons.push(daemon);
+    Ok(match ready {
+        LineWait::Found(text) => Ok(text),
+        LineWait::Died(note) => Err(Finding::Crash {
+            actor: actor.label(),
+            note,
+        }),
+        LineWait::TimedOut(last_status) => Err(Finding::Hang {
+            actor: actor.label(),
+            last_status,
+        }),
+    })
+}
+
 fn wait_line(daemon: &mut Daemon, needle: &str, timeout: Duration) -> Result<LineWait, HarnessError> {
     let start = Instant::now();
     let begin = daemon.log_offset as usize;
@@ -1015,23 +961,29 @@ fn log_file(path: &Path) -> Result<Stdio, HarnessError> {
 }
 
 fn append_pid_raw(manifest: &std::ffi::CString) -> std::io::Result<()> {
-    let pid = unsafe { getpid() };
+    let pid = unsafe { libc::getpid() };
     let mut buf = [0u8; 32];
     let line = format_pid_line(pid as u32, &mut buf);
-    let fd = unsafe { open(manifest.as_ptr(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600) };
+    let fd = unsafe {
+        libc::open(
+            manifest.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
     if fd < 0 {
         return Err(std::io::Error::other("pid record failed"));
     }
     let mut off = 0;
     while off < line.len() {
-        let n = unsafe { write(fd, line[off..].as_ptr(), line.len() - off) };
+        let n = unsafe { libc::write(fd, line[off..].as_ptr().cast(), line.len() - off) };
         if n < 0 {
-            unsafe { close(fd) };
+            unsafe { libc::close(fd) };
             return Err(std::io::Error::other("pid record failed"));
         }
         off += n as usize;
     }
-    unsafe { close(fd) };
+    unsafe { libc::close(fd) };
     Ok(())
 }
 
@@ -1212,7 +1164,7 @@ fn strip_prefix_for(central: &str) -> String {
 }
 
 fn signal(pid: u32, sig: i32) -> Result<(), HarnessError> {
-    let rc = unsafe { kill(pid as i32, sig) };
+    let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
     if rc == 0 {
         Ok(())
     } else {
@@ -1397,22 +1349,26 @@ fn apply_special(root: &Path, path: &RelPath, kind: SpecialFile) -> Result<Local
     let c_path = std::ffi::CString::new(host.as_os_str().as_bytes())
         .map_err(|err| HarnessError::Io(err.to_string()))?;
     let rc = match kind {
-        SpecialFile::Fifo => unsafe { mkfifo(c_path.as_ptr(), 0o644) },
-        SpecialFile::Socket => {
-            match std::os::unix::net::UnixListener::bind(&host) {
-                Ok(listener) => {
-                    drop(listener);
-                    0
-                }
-                Err(err) if err.raw_os_error() == Some(1) => return Ok(LocalSnap::Skipped),
-                Err(err) => return Err(HarnessError::Io(err.to_string())),
+        SpecialFile::Fifo => unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) },
+        SpecialFile::Socket => match std::os::unix::net::UnixListener::bind(&host) {
+            Ok(listener) => {
+                drop(listener);
+                0
             }
-        }
-        SpecialFile::Device => unsafe { mknod(c_path.as_ptr(), 0o020000 | 0o666, 1 << 8 | 3) },
+            Err(err) if err.raw_os_error() == Some(libc::EPERM) => return Ok(LocalSnap::Skipped),
+            Err(err) => return Err(HarnessError::Io(err.to_string())),
+        },
+        SpecialFile::Device => unsafe {
+            libc::mknod(
+                c_path.as_ptr(),
+                (libc::S_IFCHR | 0o666) as libc::mode_t,
+                ((1 << 8) | 3) as libc::dev_t,
+            )
+        },
     };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(1) {
+        if err.raw_os_error() == Some(libc::EPERM) {
             return Ok(LocalSnap::Skipped);
         }
         return Err(HarnessError::Io(err.to_string()));
@@ -1438,40 +1394,51 @@ fn host_path(root: &Path, path: &RelPath) -> Result<PathBuf, HarnessError> {
 
 fn snap_file(path: &Path) -> Result<SnapBody, HarnessError> {
     let meta = fs::symlink_metadata(path).map_err(ioe)?;
-    let bytes = fs::read(path).map_err(ioe)?;
-    Ok(SnapBody::File {
-        bytes,
-        mode: UnixMode::new(meta.mode() & 0o7777).expect("mode mask"),
-        mtime: mtime_of(&meta),
-    })
+    Ok(snap_meta(path, &meta, false)?.expect("file snap"))
 }
 
 fn snap_any(path: &Path) -> Result<SnapBody, HarnessError> {
     let meta = fs::symlink_metadata(path).map_err(ioe)?;
+    Ok(snap_meta(path, &meta, false)?.expect("any snap"))
+}
+
+fn snap_meta(
+    path: &Path,
+    meta: &fs::Metadata,
+    skip_eperm: bool,
+) -> Result<Option<SnapBody>, HarnessError> {
     let ft = meta.file_type();
     if ft.is_symlink() {
         let target = fs::read_link(path).map_err(ioe)?;
-        return Ok(SnapBody::Symlink {
+        return Ok(Some(SnapBody::Symlink {
             target: target.as_os_str().as_bytes().to_vec(),
-        });
+        }));
     }
     if ft.is_dir() {
-        return Ok(SnapBody::Dir {
+        return Ok(Some(SnapBody::Dir {
             mode: UnixMode::new(meta.mode() & 0o7777).expect("mode mask"),
-            mtime: mtime_of(&meta),
+            mtime: mtime_of(meta),
             meta_authoritative: false,
-        });
+        }));
     }
     if ft.is_fifo() {
-        return Ok(SnapBody::Residue(Residue::Fifo));
+        return Ok(Some(SnapBody::Residue(Residue::Fifo)));
     }
     if ft.is_socket() {
-        return Ok(SnapBody::Residue(Residue::Socket));
+        return Ok(Some(SnapBody::Residue(Residue::Socket)));
     }
     if ft.is_char_device() || ft.is_block_device() {
-        return Ok(SnapBody::Residue(Residue::Device));
+        return Ok(Some(SnapBody::Residue(Residue::Device)));
     }
-    snap_file(path)
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(SnapBody::File {
+            bytes,
+            mode: UnixMode::new(meta.mode() & 0o7777).expect("mode mask"),
+            mtime: mtime_of(meta),
+        })),
+        Err(err) if skip_eperm && err.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
+        Err(err) => Err(ioe(err)),
+    }
 }
 
 fn mtime_of(meta: &fs::Metadata) -> MtimeNs {
@@ -1487,25 +1454,9 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), HarnessError> {
 
 fn set_mtime(path: &Path, ns: i64) -> Result<(), HarnessError> {
     let sec = ns.div_euclid(1_000_000_000);
-    let nsec = ns.rem_euclid(1_000_000_000);
-    let times = [
-        Timespec {
-            tv_sec: sec,
-            tv_nsec: nsec,
-        },
-        Timespec {
-            tv_sec: sec,
-            tv_nsec: nsec,
-        },
-    ];
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|err| HarnessError::Io(err.to_string()))?;
-    let rc = unsafe { utimensat(AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(HarnessError::Io(std::io::Error::last_os_error().to_string()))
-    }
+    let nsec = ns.rem_euclid(1_000_000_000) as u32;
+    let ft = filetime::FileTime::from_unix_time(sec, nsec);
+    filetime::set_file_times(path, ft, ft).map_err(ioe)
 }
 
 fn walk_tree(root: &Path) -> Result<TreeSnap, HarnessError> {
@@ -1552,63 +1503,14 @@ fn walk_into(
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => continue,
             Err(err) => return Err(HarnessError::Io(err.to_string())),
         };
-        let rel = {
-            let mut parts = Vec::new();
-            for component in host.strip_prefix(root).unwrap_or(&host).components() {
-                if let std::path::Component::Normal(part) = component {
-                    parts.push(part.to_string_lossy().into_owned());
-                }
-            }
-            RelPath::new(parts).map_err(|err| HarnessError::Io(err.to_string()))?
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            let target = fs::read_link(&host).map_err(ioe)?;
-            nodes.insert(
-                EntryKey::Path(rel),
-                SnapBody::Symlink {
-                    target: target.as_os_str().as_bytes().to_vec(),
-                },
-            );
-            continue;
+        let rel = rel_path(host.strip_prefix(root).unwrap_or(&host))
+            .ok_or_else(|| HarnessError::Io("empty relative path".into()))?;
+        let is_dir = meta.file_type().is_dir();
+        if let Some(body) = snap_meta(&host, &meta, true)? {
+            nodes.insert(EntryKey::Path(rel), body);
         }
-        if ft.is_dir() {
-            nodes.insert(
-                EntryKey::Path(rel),
-                SnapBody::Dir {
-                    mode: UnixMode::new(meta.mode() & 0o7777).expect("mode mask"),
-                    mtime: mtime_of(&meta),
-                    meta_authoritative: false,
-                },
-            );
+        if is_dir {
             walk_into(root, &host, nodes)?;
-            continue;
-        }
-        if ft.is_fifo() {
-            nodes.insert(EntryKey::Path(rel), SnapBody::Residue(Residue::Fifo));
-            continue;
-        }
-        if ft.is_socket() {
-            nodes.insert(EntryKey::Path(rel), SnapBody::Residue(Residue::Socket));
-            continue;
-        }
-        if ft.is_char_device() || ft.is_block_device() {
-            nodes.insert(EntryKey::Path(rel), SnapBody::Residue(Residue::Device));
-            continue;
-        }
-        match fs::read(&host) {
-            Ok(bytes) => {
-                nodes.insert(
-                    EntryKey::Path(rel),
-                    SnapBody::File {
-                        bytes,
-                        mode: UnixMode::new(meta.mode() & 0o7777).expect("mode mask"),
-                        mtime: mtime_of(&meta),
-                    },
-                );
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
-            Err(err) => return Err(HarnessError::Io(err.to_string())),
         }
     }
     Ok(())

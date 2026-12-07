@@ -16,4 +16,6 @@ path = "src/main.rs"
 [dependencies]
 arborsync-core.workspace = true
 clap.workspace = true
+filetime.workspace = true
+libc.workspace = true
 thiserror.workspace = true

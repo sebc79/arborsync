@@ -7,29 +7,15 @@ use crate::campaign::{execute, replay};
 use crate::schedule::{Bin, Limits, Schedule};
 use crate::types::{HarnessError, Verdict};
 
-#[derive(Clone, Debug)]
-pub(crate) enum Command {
-    Run {
-        bin: Option<PathBuf>,
-        seed: Option<u64>,
-        steps: u16,
-        slaves: u8,
-    },
-    Replay {
-        bin: Option<PathBuf>,
-        artifact: PathBuf,
-    },
-}
-
 #[derive(Parser, Debug)]
 #[command(name = "arborsync-fuzz")]
 struct Cli {
     #[command(subcommand)]
-    command: Cmd,
+    command: Command,
 }
 
-#[derive(Subcommand, Debug)]
-enum Cmd {
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum Command {
     /// Drive a real master and one or two slaves.
     Run {
         #[arg(long)]
@@ -49,28 +35,9 @@ enum Cmd {
     },
 }
 
-impl From<Cli> for Command {
-    fn from(cli: Cli) -> Self {
-        match cli.command {
-            Cmd::Run {
-                bin,
-                seed,
-                steps,
-                slaves,
-            } => Command::Run {
-                bin,
-                seed,
-                steps,
-                slaves,
-            },
-            Cmd::Replay { bin, artifact } => Command::Replay { bin, artifact },
-        }
-    }
-}
-
 pub(crate) fn main_from_env() -> i32 {
     match Cli::try_parse() {
-        Ok(cli) => main_result(cli.into()),
+        Ok(cli) => main_result(cli.command),
         Err(err) => {
             let code = err.exit_code();
             let _ = err.print();
@@ -80,45 +47,15 @@ pub(crate) fn main_from_env() -> i32 {
 }
 
 pub(crate) fn main_result(cmd: Command) -> i32 {
-    match cmd {
+    let result = match cmd {
         Command::Run {
             bin,
             seed,
             steps,
             slaves,
-        } => {
-            let limits = match Limits::new(steps, slaves) {
-                Ok(limits) => limits,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 2;
-                }
-            };
-            let seed = seed.unwrap_or_else(draw_seed);
-            println!("seed {seed}");
-            let bin = match open_bin(bin) {
-                Ok(bin) => bin,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 2;
-                }
-            };
-            finish(execute(&bin, Schedule::from_seed(seed, limits)))
-        }
-        Command::Replay { bin, artifact } => {
-            let bin = match open_bin(bin) {
-                Ok(bin) => bin,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 2;
-                }
-            };
-            finish(replay(&bin, &artifact))
-        }
-    }
-}
-
-fn finish(result: Result<Verdict, HarnessError>) -> i32 {
+        } => run_new(bin, seed, steps, slaves),
+        Command::Replay { bin, artifact } => open_bin(bin).and_then(|bin| replay(&bin, &artifact)),
+    };
     match result {
         Ok(Verdict::Clean) => 0,
         Ok(Verdict::Finding { found, artifact }) => {
@@ -130,6 +67,19 @@ fn finish(result: Result<Verdict, HarnessError>) -> i32 {
             2
         }
     }
+}
+
+fn run_new(
+    bin: Option<PathBuf>,
+    seed: Option<u64>,
+    steps: u16,
+    slaves: u8,
+) -> Result<Verdict, HarnessError> {
+    let limits = Limits::new(steps, slaves)?;
+    let seed = seed.unwrap_or_else(draw_seed);
+    println!("seed {seed}");
+    let bin = open_bin(bin)?;
+    execute(&bin, Schedule::from_seed(seed, limits))
 }
 
 fn open_bin(path: Option<PathBuf>) -> Result<Bin, HarnessError> {

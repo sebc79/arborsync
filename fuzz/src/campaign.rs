@@ -263,9 +263,38 @@ mod tests {
         (RestoreDir(prev), lock)
     }
 
+    fn run_live_hello(schedule: Schedule) -> Vec<u8> {
+        let (_cwd, _lock) = in_temp_cwd();
+        let bin = arborsync();
+        let mut world = World::claim(&bin, schedule.layout()).unwrap();
+        let slave = Actor::Slave(SlaveIx::new(0, Layout::One.slave_count()).unwrap());
+        let dump_logs = |world: &World| {
+            format!(
+                "master:\n{}\nslave:\n{}",
+                fs::read_to_string(world.log_path(Actor::Master)).unwrap_or_default(),
+                fs::read_to_string(world.log_path(slave)).unwrap_or_default()
+            )
+        };
+        if let Boot::Failed(found) = world.spawn().unwrap() {
+            panic!("{found}\n{}", dump_logs(&world));
+        }
+        let driven = drive(&mut world, &schedule)
+            .unwrap_or_else(|err| panic!("{err}\n{}", dump_logs(&world)));
+        let bytes = fs::read(world.tree_root(slave).join("hello.txt"))
+            .unwrap_or_else(|err| panic!("read hello: {err} finding={:?}\n{}", driven.finding, dump_logs(&world)));
+        let projection = project(&driven.intent);
+        assert_eq!(
+            judge(&projection, driven.observed.as_ref().expect("observed")),
+            None,
+            "verdict clean"
+        );
+        assert!(driven.finding.is_none(), "verdict clean");
+        world.close();
+        bytes
+    }
+
     #[test]
     fn live_put_replicates_hello_before_close() {
-        let (_cwd, _lock) = in_temp_cwd();
         let schedule = Schedule::try_from_parts(
             1,
             Layout::One,
@@ -277,41 +306,11 @@ mod tests {
             ],
         )
         .unwrap();
-        let bin = arborsync();
-        let mut world = World::claim(&bin, schedule.layout()).unwrap();
-        match world.spawn().unwrap() {
-            Boot::Up => {}
-            Boot::Failed(found) => {
-                let log = fs::read_to_string(world.log_path(Actor::Master)).unwrap_or_default();
-                panic!("{found}\n{log}");
-            }
-        }
-        let driven = drive(&mut world, &schedule).unwrap_or_else(|err| {
-            let master = fs::read_to_string(world.log_path(Actor::Master)).unwrap_or_default();
-            let slave = fs::read_to_string(world.log_path(Actor::Slave(
-                SlaveIx::new(0, Layout::One.slave_count()).unwrap(),
-            )))
-            .unwrap_or_default();
-            panic!("{err}\nmaster:\n{master}\nslave:\n{slave}");
-        });
-        let slave = Actor::Slave(SlaveIx::new(0, Layout::One.slave_count()).unwrap());
-        let bytes = fs::read(world.tree_root(slave).join("hello.txt")).unwrap_or_else(|err| {
-            let master = fs::read_to_string(world.log_path(Actor::Master)).unwrap_or_default();
-            let slave_log = fs::read_to_string(world.log_path(slave)).unwrap_or_default();
-            panic!("read hello: {err}\nmaster:\n{master}\nslave:\n{slave_log}\nfinding: {:?}", driven.finding);
-        });
-        assert_eq!(bytes, b"hello");
-        let projection = project(&driven.intent);
-        assert_eq!(
-            judge(&projection, driven.observed.as_ref().expect("observed")),
-            None
-        );
-        world.close();
+        assert_eq!(run_live_hello(schedule), b"hello");
     }
 
     #[test]
     fn live_retouch_same_stamp_keeps_previous_bytes() {
-        let (_cwd, _lock) = in_temp_cwd();
         let schedule = Schedule::try_from_parts(
             2,
             Layout::One,
@@ -331,31 +330,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let bin = arborsync();
-        let mut world = World::claim(&bin, schedule.layout()).unwrap();
-        match world.spawn().unwrap() {
-            Boot::Up => {}
-            Boot::Failed(found) => panic!("{found}"),
-        }
-        let driven = drive(&mut world, &schedule).unwrap();
-        let slave = Actor::Slave(SlaveIx::new(0, Layout::One.slave_count()).unwrap());
-        let bytes = fs::read(world.tree_root(slave).join("hello.txt")).unwrap_or_else(|err| {
-            panic!(
-                "read hello: {err} finding={:?} master={} slave={}",
-                driven.finding,
-                fs::read_to_string(world.log_path(Actor::Master)).unwrap_or_default(),
-                fs::read_to_string(world.log_path(slave)).unwrap_or_default()
-            );
-        });
-        assert_eq!(bytes, b"hello");
-        let projection = project(&driven.intent);
-        assert_eq!(
-            judge(&projection, driven.observed.as_ref().expect("observed")),
-            None,
-            "verdict clean"
-        );
-        assert!(driven.finding.is_none(), "verdict clean");
-        world.close();
+        assert_eq!(run_live_hello(schedule), b"hello");
     }
 
     #[test]
