@@ -2133,3 +2133,66 @@ fn incoming_rename_with_diverged_from_pulls_master_bytes_instead_of_renaming_loc
     let sidecar = conflict_sidecar_path(&local, &p("/src/from.txt"), &hash_bytes(local_v2));
     assert_eq!(std::fs::read(&sidecar).unwrap(), local_v2);
 }
+
+#[test]
+fn unreadable_file_on_watch_event_does_not_emit_delete() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    sandbox.tree(&local).file("secret.txt", b"top-secret");
+    sandbox.tree(&local).file("gated/inner.txt", b"inner-secret");
+    slave.rescan("src").unwrap();
+    for path in ["/src/secret.txt", "/src/gated/inner.txt"] {
+        let m = slave.meta("src", &p(path)).unwrap().unwrap();
+        slave
+            .handle(ProtocolMessage::CasAccept {
+                checkout_id: "src".into(),
+                path: p(path),
+                file_node: Some(file_node(&m)),
+            })
+            .unwrap();
+    }
+
+    // Case A: file modified then chmod 000 (hits PermissionDenied during hash_file).
+    let secret_host = local.join("secret.txt");
+    std::fs::write(&secret_host, b"top-secret-updated").unwrap();
+    std::fs::set_permissions(&secret_host, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let changed_out = slave.note_local("src", LocalEvent::Changed(p("/src/secret.txt")));
+    std::fs::set_permissions(&secret_host, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let changed_out = changed_out.unwrap();
+    assert!(
+        !changed_out
+            .iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
+        "PermissionDenied during hash must not emit Delete, got {changed_out:?}"
+    );
+    assert!(slave.meta("src", &p("/src/secret.txt")).unwrap().is_some());
+
+    // Case B: parent dir chmod 000 (hits PermissionDenied during symlink_metadata).
+    let gated_dir = local.join("gated");
+    std::fs::set_permissions(&gated_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let dir_changed = slave.note_local("src", LocalEvent::Changed(p("/src/gated/inner.txt")));
+    let dir_meta = slave.note_local("src", LocalEvent::Metadata(p("/src/gated/inner.txt")));
+    std::fs::set_permissions(&gated_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir_changed = dir_changed.unwrap();
+    let dir_meta = dir_meta.unwrap();
+    assert!(
+        !dir_changed
+            .iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
+        "PermissionDenied on Changed must not emit Delete, got {dir_changed:?}"
+    );
+    assert!(
+        !dir_meta
+            .iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
+        "PermissionDenied on Metadata must not emit Delete, got {dir_meta:?}"
+    );
+    assert!(
+        slave
+            .meta("src", &p("/src/gated/inner.txt"))
+            .unwrap()
+            .is_some()
+    );
+}

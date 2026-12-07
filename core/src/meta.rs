@@ -119,16 +119,32 @@ pub fn hash_file(host: &Path) -> Result<ContentHash, io::Error> {
     Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Collected {
+    Present(FileMetadata),
+    Absent,
+    Skipped,
+}
+
 /// Read one host path as an index row (`spec.md` §6). `None` for a path
 /// that is gone, for `PermissionDenied`, and for the types the spec skips:
 /// device files, sockets, FIFOs. Symlinks are stored, never followed.
 pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error> {
+    Ok(match collect_from_path_status(host)? {
+        Collected::Present(meta) => Some(meta),
+        Collected::Absent | Collected::Skipped => None,
+    })
+}
+
+/// Like [`collect_from_path`], but distinguishes genuinely absent (`NotFound`)
+/// paths from `PermissionDenied` and skipped special files.
+pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.display());
-            return Ok(None);
+            return Ok(Collected::Skipped);
         }
         Err(err) => return Err(err),
     };
@@ -139,14 +155,15 @@ pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error>
     if kind.is_symlink() {
         let target = match fs::read_link(host) {
             Ok(target) => target,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok(None);
+                return Ok(Collected::Skipped);
             }
             Err(err) => return Err(err),
         };
         let bytes = target.as_os_str().as_bytes();
-        return Ok(Some(FileMetadata::symlink(
+        return Ok(Collected::Present(FileMetadata::symlink(
             bytes.len() as u64,
             mtime_ns,
             mode,
@@ -154,22 +171,23 @@ pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error>
         )));
     }
     if kind.is_dir() {
-        return Ok(Some(FileMetadata::directory(mtime_ns, mode)));
+        return Ok(Collected::Present(FileMetadata::directory(mtime_ns, mode)));
     }
     if !kind.is_file() {
         log::warn!("skipping special file {}", host.display());
-        return Ok(None);
+        return Ok(Collected::Skipped);
     }
     let content_hash = match hash_file(host) {
         Ok(hash) => hash,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.display());
-            return Ok(None);
+            return Ok(Collected::Skipped);
         }
-        Err(err) if err.raw_os_error() == Some(40) => return collect_from_path(host),
+        Err(err) if err.raw_os_error() == Some(40) => return collect_from_path_status(host),
         Err(err) => return Err(err),
     };
-    Ok(Some(FileMetadata::file(
+    Ok(Collected::Present(FileMetadata::file(
         md.len(),
         mtime_ns,
         mode,
@@ -181,6 +199,7 @@ pub enum Inspected {
     Ready(FileMetadata),
     NeedHash(PathBuf),
     Absent,
+    Skipped,
 }
 
 /// Stat, directory, and symlink. A regular file whose mtime, size, and kind
@@ -196,7 +215,7 @@ pub fn inspect_for_hash(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Inspected::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.display());
-            return Ok(Inspected::Absent);
+            return Ok(Inspected::Skipped);
         }
         Err(err) => return Err(err),
     };
@@ -204,14 +223,15 @@ pub fn inspect_for_hash(
     let mtime_ns = md.mtime() * 1_000_000_000 + md.mtime_nsec();
     let ft = md.file_type();
     if ft.is_symlink() || ft.is_dir() {
-        return Ok(match collect_from_path(host)? {
-            Some(meta) => Inspected::Ready(meta),
-            None => Inspected::Absent,
+        return Ok(match collect_from_path_status(host)? {
+            Collected::Present(meta) => Inspected::Ready(meta),
+            Collected::Absent => Inspected::Absent,
+            Collected::Skipped => Inspected::Skipped,
         });
     }
     if !ft.is_file() {
         log::warn!("skipping special file {}", host.display());
-        return Ok(Inspected::Absent);
+        return Ok(Inspected::Skipped);
     }
     let size = md.len();
     if let Some(prev) = previous {
@@ -226,6 +246,20 @@ pub fn inspect_for_hash(
         }
     }
     Ok(Inspected::NeedHash(host.to_path_buf()))
+}
+
+/// Like [`collect_for_rescan`], preserving whether a missing result was
+/// `NotFound` (`Absent`) or `PermissionDenied`/special (`Skipped`).
+pub fn collect_for_rescan_status(
+    host: &Path,
+    previous: Option<&FileMetadata>,
+) -> Result<Collected, io::Error> {
+    match inspect_for_hash(host, previous)? {
+        Inspected::Ready(meta) => Ok(Collected::Present(meta)),
+        Inspected::Absent => Ok(Collected::Absent),
+        Inspected::Skipped => Ok(Collected::Skipped),
+        Inspected::NeedHash(_) => collect_from_path_status(host),
+    }
 }
 
 #[cfg(test)]
@@ -263,9 +297,8 @@ pub fn collect_for_rescan(
     host: &Path,
     previous: Option<&FileMetadata>,
 ) -> Result<Option<FileMetadata>, io::Error> {
-    match inspect_for_hash(host, previous)? {
-        Inspected::Ready(meta) => Ok(Some(meta)),
-        Inspected::Absent => Ok(None),
-        Inspected::NeedHash(_) => collect_from_path(host),
-    }
+    Ok(match collect_for_rescan_status(host, previous)? {
+        Collected::Present(meta) => Some(meta),
+        Collected::Absent | Collected::Skipped => None,
+    })
 }

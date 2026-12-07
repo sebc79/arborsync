@@ -2576,3 +2576,55 @@ fn handle_rename_rejects_content_mismatch_instead_of_indexing_stale_bytes() {
     assert!(!sandbox.central_root().join("src/b.txt").exists());
     assert_eq!(master.meta(&p("/src/b.txt")).unwrap(), None);
 }
+
+#[test]
+fn unreadable_central_file_on_watch_event_does_not_delete_or_fanout() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+
+    sandbox
+        .tree(&sandbox.central_root())
+        .file("src/secret.txt", b"central-secret");
+    sandbox
+        .tree(&sandbox.central_root())
+        .file("src/gated/inner.txt", b"inner-secret");
+    master.rescan().unwrap();
+    let _ = master.poll(BACKUP);
+
+    // Case A: file modified then chmod 000 (hits PermissionDenied in hash_file).
+    let secret_host = sandbox.central_root().join("src/secret.txt");
+    std::fs::write(&secret_host, b"central-secret-updated").unwrap();
+    std::fs::set_permissions(&secret_host, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let res = master.note_local(LocalEvent::Changed(p("/src/secret.txt")));
+    std::fs::set_permissions(&secret_host, std::fs::Permissions::from_mode(0o644)).unwrap();
+    res.unwrap();
+    assert!(master.meta(&p("/src/secret.txt")).unwrap().is_some());
+    assert!(
+        !master
+            .poll(BACKUP)
+            .iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
+        "PermissionDenied during master hash must not fan out Delete"
+    );
+
+    // Case B: parent dir chmod 000 (hits PermissionDenied in symlink_metadata).
+    let gated_dir = sandbox.central_root().join("src/gated");
+    std::fs::set_permissions(&gated_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let res = master.note_local(LocalEvent::Changed(p("/src/gated/inner.txt")));
+    std::fs::set_permissions(&gated_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    res.unwrap();
+    assert!(master.meta(&p("/src/gated/inner.txt")).unwrap().is_some());
+    assert!(
+        !master
+            .poll(BACKUP)
+            .iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
+        "PermissionDenied on master watch must not fan out Delete"
+    );
+}

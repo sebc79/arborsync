@@ -1037,6 +1037,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                 HashOutcome::Absent => {
                     out.extend(self.note_removed(&id, &path)?);
                 }
+                HashOutcome::Skipped => {}
                 HashOutcome::Io(kind) => {
                     log::warn!("hash {}: {kind}", path.as_str());
                 }
@@ -2356,7 +2357,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         let host = self.host_for(checkout_id, path)?;
         match meta::inspect_for_hash(&host, indexed).map_err(SlaveError::io(&host))? {
             Inspected::Absent => Ok(false),
-            Inspected::NeedHash(_) => Ok(true),
+            Inspected::NeedHash(_) | Inspected::Skipped => Ok(true),
             Inspected::Ready(live) => Ok(indexed != Some(&live)),
         }
     }
@@ -2440,6 +2441,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                 Ok(plan)
             }
             Inspected::Absent => Ok(HashPlan::send(self.note_removed(checkout_id, &path)?)),
+            Inspected::Skipped => Ok(HashPlan::default()),
             Inspected::NeedHash(host) => Ok(self.enqueue_hash(HashNeed {
                 key: HashKey::Checkout {
                     id: checkout_id.into(),
@@ -2508,7 +2510,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                             previous,
                         }));
                     }
-                    Inspected::Absent => {}
+                    Inspected::Absent | Inspected::Skipped => {}
                 }
             }
         }
@@ -2632,6 +2634,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
             Inspected::Absent => {
                 return Ok(HashPlan::send(self.note_removed(checkout_id, &path)?));
             }
+            Inspected::Skipped => return Ok(HashPlan::default()),
             Inspected::NeedHash(host) => {
                 return Ok(self.enqueue_hash(HashNeed {
                     key: HashKey::Checkout {
@@ -2719,10 +2722,14 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
             )
         };
         let host = canonical_to_host(&local, &relative);
-        let Some(found) =
-            meta::collect_for_rescan(&host, from_meta.as_ref()).map_err(SlaveError::io(&host))?
-        else {
-            return Ok(HashPlan::send(self.note_removed(checkout_id, &from)?));
+        let found = match meta::collect_for_rescan_status(&host, from_meta.as_ref())
+            .map_err(SlaveError::io(&host))?
+        {
+            meta::Collected::Present(found) => found,
+            meta::Collected::Absent => {
+                return Ok(HashPlan::send(self.note_removed(checkout_id, &from)?));
+            }
+            meta::Collected::Skipped => return Ok(HashPlan::default()),
         };
         let from_prev = from_meta.as_ref().expect("checked above");
         let same_content = found.kind == from_prev.kind

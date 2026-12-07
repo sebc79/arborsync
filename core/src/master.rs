@@ -1066,6 +1066,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                 self.note_removed(&path)?;
                 Ok(HashPlan::default())
             }
+            HashOutcome::Skipped => Ok(HashPlan::default()),
             HashOutcome::Io(kind) => {
                 log::warn!("hash {}: {kind}", path.as_str());
                 Ok(HashPlan::default())
@@ -1207,7 +1208,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
             .map_err(MasterError::io(&host))?
         {
             Inspected::NeedHash(_) => Ok(true),
-            Inspected::Ready(_) | Inspected::Absent => Ok(false),
+            Inspected::Ready(_) | Inspected::Absent | Inspected::Skipped => Ok(false),
         }
     }
 
@@ -2212,6 +2213,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                 self.note_removed(&path)?;
                 Ok(HashPlan::default())
             }
+            Inspected::Skipped => Ok(HashPlan::default()),
             Inspected::NeedHash(host) => {
                 let key = HashKey::Central(path);
                 self.hashing.insert(key.clone(), (), Instant::now());
@@ -2272,7 +2274,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                             previous,
                         });
                     }
-                    Inspected::Absent => {}
+                    Inspected::Absent | Inspected::Skipped => {}
                 }
             }
         }
@@ -2309,11 +2311,15 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         }
         let host_to = canonical_to_host(&self.central_root, &to);
         let from_previous = self.meta(&from)?;
-        let Some(found) = meta::collect_for_rescan(&host_to, from_previous.as_ref())
+        let found = match meta::collect_for_rescan_status(&host_to, from_previous.as_ref())
             .map_err(MasterError::io(&host_to))?
-        else {
-            self.note_removed(&from)?;
-            return Ok(HashPlan::default());
+        {
+            meta::Collected::Present(found) => found,
+            meta::Collected::Absent => {
+                self.note_removed(&from)?;
+                return Ok(HashPlan::default());
+            }
+            meta::Collected::Skipped => return Ok(HashPlan::default()),
         };
         if self.inflight.consume_if_echo(&to, &found.content_hash) {
             return Ok(HashPlan::default());
@@ -2536,7 +2542,7 @@ pub fn survey_central<S: Storage>(root: &Path, store: &S) -> Result<CentralWalk,
                 previous: root_prev,
             });
         }
-        Inspected::Absent => {}
+        Inspected::Absent | Inspected::Skipped => {}
     }
     let mut pending = vec![CanonicalPath::root()];
     while let Some(dir) = pending.pop() {
@@ -2578,7 +2584,7 @@ pub fn survey_central<S: Storage>(root: &Path, store: &S) -> Result<CentralWalk,
                         previous,
                     });
                 }
-                Inspected::Absent => {}
+                Inspected::Absent | Inspected::Skipped => {}
             }
         }
     }

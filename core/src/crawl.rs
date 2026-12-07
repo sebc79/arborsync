@@ -321,7 +321,7 @@ impl RescanWalk {
                     previous: stat.prior,
                 })))
             }
-            Inspected::Absent => Ok(None),
+            Inspected::Absent | Inspected::Skipped => Ok(None),
         }
     }
 

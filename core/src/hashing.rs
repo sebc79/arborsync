@@ -29,6 +29,7 @@ pub struct HashDone {
 pub enum HashOutcome {
     File(FileMetadata),
     Absent,
+    Skipped,
     Io(io::ErrorKind),
 }
 
@@ -54,9 +55,10 @@ impl HashPlan {
 
 impl HashNeed {
     pub fn run(self) -> HashDone {
-        let outcome = match meta::collect_for_rescan(&self.host, self.previous.as_ref()) {
-            Ok(Some(meta)) => HashOutcome::File(meta),
-            Ok(None) => HashOutcome::Absent,
+        let outcome = match meta::collect_for_rescan_status(&self.host, self.previous.as_ref()) {
+            Ok(meta::Collected::Present(meta)) => HashOutcome::File(meta),
+            Ok(meta::Collected::Absent) => HashOutcome::Absent,
+            Ok(meta::Collected::Skipped) => HashOutcome::Skipped,
             Err(err) => HashOutcome::Io(err.kind()),
         };
         HashDone {
