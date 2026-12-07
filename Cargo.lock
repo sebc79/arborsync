@@ -127,6 +127,7 @@ dependencies = [
  "blake3",
  "copia",
  "filetime",
+ "libc",
  "log",
  "quinn",
  "quinn-hyphae",

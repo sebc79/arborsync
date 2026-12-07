@@ -103,16 +103,14 @@ pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
     ContentHash::from_bytes(*blake3::hash(bytes).as_bytes())
 }
 
-/// Linux `asm-generic/fcntl.h` `O_NOFOLLOW`. Opening a symlink fails with `ELOOP`.
-const O_NOFOLLOW: i32 = 0x20000;
-
 /// Streaming so a large file never lands in memory whole.
-/// A symlink is not opened, so its target is not hashed as file bytes.
+/// A symlink is not opened (`O_NOFOLLOW` fails with `ELOOP`), so its target is
+/// not hashed as file bytes.
 pub fn hash_file(host: &Path) -> Result<ContentHash, io::Error> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(host)?;
     let mut hasher = blake3::Hasher::new();
     io::copy(&mut file, &mut hasher)?;
@@ -184,7 +182,7 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
             log::warn!("skipping {}: permission denied", host.display());
             return Ok(Collected::Skipped);
         }
-        Err(err) if err.raw_os_error() == Some(40) => return collect_from_path_status(host),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return collect_from_path_status(host),
         Err(err) => return Err(err),
     };
     Ok(Collected::Present(FileMetadata::file(
@@ -287,6 +285,17 @@ mod tests {
         assert_eq!(second.mtime_ns, first.mtime_ns);
         assert_ne!(second.content_hash, first.content_hash);
         assert_eq!(second.content_hash, hash_bytes(b"second-targ!"));
+    }
+
+    #[test]
+    fn hash_file_on_symlink_fails_with_os_eloop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, b"target-bytes").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = hash_file(&link).expect_err("hash_file must not follow symlinks");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
     }
 }
 

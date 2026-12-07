@@ -11,6 +11,7 @@ bincode.workspace = true
 blake3.workspace = true
 copia.workspace = true
 filetime.workspace = true
+libc.workspace = true
 log.workspace = true
 quinn.workspace = true
 quinn-hyphae.workspace = true
