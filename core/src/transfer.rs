@@ -1,7 +1,9 @@
-use std::io::Cursor;
+use std::io::{self, Cursor};
+use std::path::Path;
 
 use copia::{Sync, SyncBuilder};
 
+use crate::apply;
 use crate::hash::ContentHash;
 use crate::meta::{EntryKind, hash_bytes};
 use crate::path::CanonicalPath;
@@ -31,13 +33,15 @@ pub struct BulkTransfer {
     pub body: Vec<u8>,
 }
 
+pub(crate) enum FulfillOutcome {
+    Bulk(BulkTransfer),
+    Control(ProtocolMessage),
+}
+
 pub fn ask_kind(kind: EntryKind, basis_size: Option<u64>) -> AskKind {
-    match kind {
-        EntryKind::File => match basis_size {
-            Some(n) if n >= MIN_DELTA_BASIS => AskKind::Delta,
-            _ => AskKind::Whole,
-        },
-        EntryKind::Dir | EntryKind::Symlink => AskKind::Whole,
+    match (kind, basis_size) {
+        (EntryKind::File, Some(n)) if n >= MIN_DELTA_BASIS => AskKind::Delta,
+        _ => AskKind::Whole,
     }
 }
 
@@ -62,21 +66,17 @@ pub fn patch_bytes(basis: &[u8], delta: &[u8]) -> Result<Vec<u8>, TransferError>
     Ok(out)
 }
 
-pub fn patch_into<R: std::io::Read + std::io::Seek, W: std::io::Write>(
+pub fn patch_into<R: io::Read + io::Seek, W: io::Write>(
     basis: Option<R>,
     delta: &[u8],
     out: &mut W,
 ) -> Result<(), TransferError> {
     let delta: copia::Delta = decode_copia(delta)?;
-    match basis {
-        Some(basis) => engine()
-            .patch(basis, &delta, out)
-            .map_err(|err| TransferError::Copia(err.to_string()))?,
-        None => engine()
-            .patch(Cursor::new(&[][..]), &delta, out)
-            .map_err(|err| TransferError::Copia(err.to_string()))?,
-    }
-    Ok(())
+    let res = match basis {
+        Some(basis) => engine().patch(basis, &delta, out),
+        None => engine().patch(Cursor::new(&[][..]), &delta, out),
+    };
+    res.map_err(|err| TransferError::Copia(err.to_string()))
 }
 
 pub fn fulfill(
@@ -89,33 +89,49 @@ pub fn fulfill(
     if hash_bytes(source) != want_hash {
         return Err(TransferError::HashMismatch);
     }
-    if signature.is_empty() {
-        return Ok(whole(checkout_id, path, want_hash, source));
-    }
-    match delta_bytes(source, signature) {
-        Ok(body) => Ok(BulkTransfer {
-            header: BulkHeader {
-                checkout_id: checkout_id.into(),
-                path,
-                want_hash,
-                encoding: BulkEncoding::Delta,
-                size: body.len() as u64,
-            },
-            body,
-        }),
-        Err(_) => Ok(whole(checkout_id, path, want_hash, source)),
-    }
+    let (encoding, body) = match (!signature.is_empty())
+        .then(|| delta_bytes(source, signature).ok())
+        .flatten()
+    {
+        Some(delta) => (BulkEncoding::Delta, delta),
+        None => (BulkEncoding::Whole, source.to_vec()),
+    };
+    Ok(BulkTransfer {
+        header: BulkHeader {
+            checkout_id: checkout_id.into(),
+            path,
+            want_hash,
+            encoding,
+            size: body.len() as u64,
+        },
+        body,
+    })
 }
 
-pub fn reconstruct(
-    encoding: BulkEncoding,
-    body: &[u8],
-    basis: Option<&[u8]>,
-) -> Result<Vec<u8>, TransferError> {
-    match encoding {
-        BulkEncoding::Whole => Ok(body.to_vec()),
-        BulkEncoding::Delta => patch_bytes(basis.unwrap_or_default(), body),
-    }
+pub(crate) fn fulfill_host(
+    checkout_id: String,
+    path: CanonicalPath,
+    want_hash: ContentHash,
+    signature: &[u8],
+    host: &Path,
+) -> io::Result<FulfillOutcome> {
+    let Some(source) = apply::try_read_file_or_link(host)? else {
+        return Ok(FulfillOutcome::Control(ProtocolMessage::Error {
+            code: "missing_hash".into(),
+            message: path.as_str().into(),
+        }));
+    };
+    Ok(match fulfill(checkout_id, path.clone(), want_hash, &source, signature) {
+        Ok(xfer) => FulfillOutcome::Bulk(xfer),
+        Err(TransferError::HashMismatch) => FulfillOutcome::Control(ProtocolMessage::Error {
+            code: "missing_hash".into(),
+            message: path.as_str().into(),
+        }),
+        Err(err) => FulfillOutcome::Control(ProtocolMessage::Error {
+            code: "transfer".into(),
+            message: err.to_string(),
+        }),
+    })
 }
 
 pub fn signature_request(
@@ -125,68 +141,38 @@ pub fn signature_request(
     kind: EntryKind,
     live: Option<&[u8]>,
 ) -> ProtocolMessage {
-    let checkout_id = checkout_id.into();
     let signature = match (ask_kind(kind, live.map(|b| b.len() as u64)), live) {
-        (AskKind::Delta, Some(bytes)) => match signature_bytes(bytes) {
-            Ok(signature) => signature,
-            Err(err) => {
-                log::warn!("copia signature failed, asking for a whole file: {err}");
-                Vec::new()
-            }
-        },
+        (AskKind::Delta, Some(bytes)) => signature_bytes(bytes).unwrap_or_else(|err| {
+            log::warn!("copia signature failed, asking for a whole file: {err}");
+            Vec::new()
+        }),
         _ => Vec::new(),
     };
-    let msg = ProtocolMessage::SignatureRequest {
-        checkout_id: checkout_id.clone(),
-        path: path.clone(),
+    let mut msg = ProtocolMessage::SignatureRequest {
+        checkout_id: checkout_id.into(),
+        path,
         want_hash,
         signature,
     };
-    if encode_control(&msg).is_ok() {
-        msg
-    } else {
-        ProtocolMessage::SignatureRequest {
-            checkout_id,
-            path,
-            want_hash,
-            signature: Vec::new(),
+    if encode_control(&msg).is_err() {
+        if let ProtocolMessage::SignatureRequest { signature, .. } = &mut msg {
+            signature.clear();
         }
     }
-}
-
-fn whole(
-    checkout_id: impl Into<String>,
-    path: CanonicalPath,
-    want_hash: ContentHash,
-    source: &[u8],
-) -> BulkTransfer {
-    BulkTransfer {
-        header: BulkHeader {
-            checkout_id: checkout_id.into(),
-            path,
-            want_hash,
-            encoding: BulkEncoding::Whole,
-            size: source.len() as u64,
-        },
-        body: source.to_vec(),
-    }
+    msg
 }
 
 fn engine() -> copia::CopiaSync {
     SyncBuilder::new().build()
 }
 
-fn copia_bincode() -> impl bincode::config::Config {
-    bincode::config::standard()
-}
-
 fn encode_copia<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, TransferError> {
-    bincode::serde::encode_to_vec(value, copia_bincode())
+    bincode::serde::encode_to_vec(value, bincode::config::standard())
         .map_err(|err| TransferError::Bincode(err.to_string()))
 }
 
 fn decode_copia<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, TransferError> {
-    let (value, _) = bincode::serde::decode_from_slice(bytes, copia_bincode())
+    let (value, _) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
         .map_err(|err| TransferError::Bincode(err.to_string()))?;
     Ok(value)
 }

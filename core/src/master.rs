@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,8 +27,7 @@ use crate::path::{
 };
 use crate::peers::{self, Pace, PeerName, PeerView, QueueDepth};
 use crate::protocol::{
-    BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, RestoreEpoch,
-    page_dir_list,
+    BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, RestoreEpoch, page_dir_list,
 };
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
@@ -133,84 +132,11 @@ pub enum FulfillPlan {
     Send(ProtocolMessage),
 }
 
-/// Work that can run without the master mutex: stream or patch into tmp, then BLAKE3.
-pub enum ApplyBulkPlan {
-    Done(Reply),
-    Reconstruct(ApplyBulkJob),
-}
-
 type PendingKey = ([u8; 32], String, CanonicalPath);
 
-pub struct ApplyBulkJob {
-    key: PendingKey,
-    encoding: BulkEncoding,
-    stage_root: PathBuf,
-    /// Streamed copy of the live basis for a delta. Not the file bytes.
-    basis_tmp: Option<PathBuf>,
-    want_hash: ContentHash,
-}
-
-pub enum ApplyBulkOutcome {
-    Ready {
-        key: PendingKey,
-        verified: apply::VerifiedContent,
-        want_hash: ContentHash,
-    },
-    Failed {
-        key: PendingKey,
-        path: CanonicalPath,
-    },
-}
-
-impl Drop for ApplyBulkJob {
-    fn drop(&mut self) {
-        if let Some(path) = self.basis_tmp.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-impl ApplyBulkJob {
-    pub fn is_delta(&self) -> bool {
-        self.encoding == BulkEncoding::Delta
-    }
-
-    pub fn open_stage(&self) -> Result<apply::BulkStage, MasterError> {
-        Ok(apply::BulkStage::create(&self.stage_root)?)
-    }
-
-    pub fn complete_whole(self, stage: apply::BulkStage) -> ApplyBulkOutcome {
-        let want = self.want_hash;
-        self.outcome_from(stage.finish(want))
-    }
-
-    pub fn complete_delta(self, body: Vec<u8>) -> ApplyBulkOutcome {
-        let staged = apply::stage_delta(
-            &self.stage_root,
-            self.basis_tmp.as_deref(),
-            &body,
-            self.want_hash,
-        );
-        self.outcome_from(staged)
-    }
-
-    fn outcome_from(
-        self,
-        staged: Result<apply::VerifiedContent, apply::ApplyError>,
-    ) -> ApplyBulkOutcome {
-        let path = self.key.2.clone();
-        let key = self.key.clone();
-        let want_hash = self.want_hash;
-        match staged {
-            Ok(verified) => ApplyBulkOutcome::Ready {
-                key,
-                verified,
-                want_hash,
-            },
-            Err(_) => ApplyBulkOutcome::Failed { key, path },
-        }
-    }
-}
+pub type ApplyBulkPlan = apply::ApplyBulkPlan<PendingKey, Reply>;
+pub type ApplyBulkJob = apply::ApplyBulkJob<PendingKey>;
+pub type ApplyBulkOutcome = apply::ApplyBulkOutcome<PendingKey>;
 
 impl FulfillPlan {
     pub fn run(self) -> Result<Reply, MasterError> {
@@ -222,23 +148,12 @@ impl FulfillPlan {
                 path,
                 want_hash,
                 signature,
-            } => {
-                let Some(source) =
-                    apply::try_read_file_or_link(&host).map_err(MasterError::io(&host))?
-                else {
-                    return Ok(Reply::Send(missing_hash(&path)));
-                };
-                match transfer::fulfill(checkout_id, path.clone(), want_hash, &source, &signature) {
-                    Ok(xfer) => Ok(Reply::Bulk(xfer)),
-                    Err(transfer::TransferError::HashMismatch) => {
-                        Ok(Reply::Send(missing_hash(&path)))
-                    }
-                    Err(err) => Ok(Reply::Send(ProtocolMessage::Error {
-                        code: "transfer".into(),
-                        message: err.to_string(),
-                    })),
-                }
-            }
+            } => match transfer::fulfill_host(checkout_id, path, want_hash, &signature, &host)
+                .map_err(MasterError::io(&host))?
+            {
+                transfer::FulfillOutcome::Bulk(xfer) => Ok(Reply::Bulk(xfer)),
+                transfer::FulfillOutcome::Control(msg) => Ok(Reply::Send(msg)),
+            },
         }
     }
 }
@@ -834,15 +749,7 @@ impl<C: ContentHook> Master<C> {
         let reply = match self.prepare_apply_bulk(peer, header)? {
             ApplyBulkPlan::Done(reply) => reply,
             ApplyBulkPlan::Reconstruct(job) => {
-                let outcome = if job.is_delta() {
-                    job.complete_delta(body.to_vec())
-                } else {
-                    let mut stage = job.open_stage()?;
-                    stage
-                        .write_all(body)
-                        .map_err(MasterError::io(stage.path()))?;
-                    job.complete_whole(stage)
-                };
+                let outcome = job.run_slice(body)?;
                 self.finish_apply_bulk(peer, outcome)?
             }
         };
@@ -882,29 +789,32 @@ impl<C: ContentHook> Master<C> {
             return Ok(ApplyBulkPlan::Done(Reply::Send(wiping(&header.path))));
         }
         let Some(pending) = self.pending.get(&key) else {
-            return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(&header)?));
+            return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
+                &header.checkout_id,
+                &header.path,
+                header.want_hash,
+            )?));
         };
         if pending.peer != peer || pending.new.content_hash != header.want_hash {
-            return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(&header)?));
+            return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
+                &header.checkout_id,
+                &header.path,
+                header.want_hash,
+            )?));
         }
         let host = canonical_to_host(&self.central_root, &header.path);
-        let basis_tmp = if header.encoding == BulkEncoding::Whole
-            || pending
-                .previous
-                .as_ref()
-                .is_some_and(|prev| prev.kind != pending.new.kind)
-        {
-            None
-        } else {
-            apply::snapshot_basis(&host, &self.central_root)?
-        };
-        Ok(ApplyBulkPlan::Reconstruct(ApplyBulkJob {
+        let kind_changed = pending
+            .previous
+            .as_ref()
+            .is_some_and(|prev| prev.kind != pending.new.kind);
+        let job = ApplyBulkJob::prepare(
             key,
-            encoding: header.encoding,
-            stage_root: self.central_root.clone(),
-            basis_tmp,
-            want_hash: header.want_hash,
-        }))
+            &header,
+            self.central_root.clone(),
+            &host,
+            kind_changed,
+        )?;
+        Ok(ApplyBulkPlan::Reconstruct(job))
     }
 
     pub fn finish_apply_bulk(
@@ -923,22 +833,10 @@ impl<C: ContentHook> Master<C> {
                     return Ok(Reply::Send(wiping(&key.2)));
                 }
                 let Some(pending) = self.pending.get(&key) else {
-                    return self.accept_if_live_matches(&BulkHeader {
-                        checkout_id: key.1,
-                        path: key.2,
-                        want_hash,
-                        encoding: BulkEncoding::Whole,
-                        size: 0,
-                    });
+                    return self.accept_if_live_matches(&key.1, &key.2, want_hash);
                 };
                 if pending.peer != peer || want_hash != pending.new.content_hash {
-                    return self.accept_if_live_matches(&BulkHeader {
-                        checkout_id: key.1.clone(),
-                        path: key.2.clone(),
-                        want_hash: pending.new.content_hash,
-                        encoding: BulkEncoding::Whole,
-                        size: 0,
-                    });
+                    return self.accept_if_live_matches(&key.1, &key.2, pending.new.content_hash);
                 }
                 let pending = self.pending.remove(&key).expect("pending");
                 let live = self.meta(&pending.path)?;
@@ -1004,19 +902,24 @@ impl<C: ContentHook> Master<C> {
         }
     }
 
-    fn accept_if_live_matches(&self, header: &BulkHeader) -> Result<Reply, MasterError> {
-        let host = canonical_to_host(&self.central_root, &header.path);
-        if apply::content_matches(&host, header.want_hash).map_err(MasterError::io(&host))? {
-            let node = self.meta(&header.path)?.as_ref().map(file_node);
+    fn accept_if_live_matches(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        want_hash: ContentHash,
+    ) -> Result<Reply, MasterError> {
+        let host = canonical_to_host(&self.central_root, path);
+        if apply::content_matches(&host, want_hash).map_err(MasterError::io(&host))? {
+            let node = self.meta(path)?.as_ref().map(file_node);
             return Ok(Reply::Send(ProtocolMessage::CasAccept {
-                checkout_id: header.checkout_id.clone(),
-                path: header.path.clone(),
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
                 file_node: node,
             }));
         }
         Ok(Reply::Send(ProtocolMessage::Error {
             code: "unknown_transfer".into(),
-            message: header.path.as_str().into(),
+            message: path.as_str().into(),
         }))
     }
 

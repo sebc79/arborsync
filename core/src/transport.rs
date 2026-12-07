@@ -280,6 +280,28 @@ pub async fn read_bulk(recv: &mut RecvStream) -> Result<(BulkHeader, Vec<u8>), T
     Ok((header, body))
 }
 
+pub async fn receive_bulk_outcome<K: Send + 'static>(
+    recv: &mut RecvStream,
+    size: u64,
+    job: crate::apply::ApplyBulkJob<K>,
+) -> Result<crate::apply::ApplyBulkOutcome<K>, TransportError> {
+    if job.is_delta() {
+        let mut body = Vec::new();
+        copy_bulk_body(recv, size, &mut body).await?;
+        tokio::task::spawn_blocking(move || job.complete_delta(body))
+            .await
+            .map_err(|err| TransportError::Stream(format!("apply join: {err}")))
+    } else {
+        let mut stage = job
+            .open_stage()
+            .map_err(|err| TransportError::Stream(err.to_string()))?;
+        copy_bulk_body(recv, size, &mut stage).await?;
+        tokio::task::spawn_blocking(move || job.complete_whole(stage))
+            .await
+            .map_err(|err| TransportError::Stream(format!("apply join: {err}")))
+    }
+}
+
 fn control_summary(msg: &ProtocolMessage) -> String {
     match msg {
         ProtocolMessage::DirListResponse {

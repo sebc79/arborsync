@@ -13,6 +13,7 @@ use filetime::FileTime;
 use crate::hash::ContentHash;
 use crate::meta::{EntryKind, FileMetadata, hash_bytes, hash_file};
 use crate::path::{CanonicalPath, RESERVED_TMP, confine_host, is_reserved_root_entry};
+use crate::protocol::{BulkEncoding, BulkHeader};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -36,6 +37,114 @@ fn at(path: &Path) -> impl Fn(io::Error) -> ApplyError + '_ {
     move |source| ApplyError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+/// Work that can run without the state mutex: stream or patch into tmp, then BLAKE3.
+pub enum ApplyBulkPlan<K, R> {
+    Done(R),
+    Reconstruct(ApplyBulkJob<K>),
+}
+
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub struct ApplyBulkJob<K> {
+    key: K,
+    path: CanonicalPath,
+    encoding: BulkEncoding,
+    stage_root: PathBuf,
+    /// Streamed copy of the live basis for a delta. Not the file bytes.
+    basis_tmp: Option<TempFile>,
+    want_hash: ContentHash,
+}
+
+pub enum ApplyBulkOutcome<K> {
+    Ready {
+        key: K,
+        verified: VerifiedContent,
+        want_hash: ContentHash,
+    },
+    Failed {
+        key: K,
+        path: CanonicalPath,
+    },
+}
+
+impl<K> ApplyBulkJob<K> {
+    pub(crate) fn prepare(
+        key: K,
+        header: &BulkHeader,
+        stage_root: PathBuf,
+        host: &Path,
+        kind_changed: bool,
+    ) -> Result<Self, ApplyError> {
+        let basis_tmp = if header.encoding == BulkEncoding::Whole || kind_changed {
+            None
+        } else {
+            snapshot_basis(host, &stage_root)?.map(TempFile)
+        };
+        Ok(Self {
+            key,
+            path: header.path.clone(),
+            encoding: header.encoding,
+            stage_root,
+            basis_tmp,
+            want_hash: header.want_hash,
+        })
+    }
+
+    pub fn is_delta(&self) -> bool {
+        self.encoding == BulkEncoding::Delta
+    }
+
+    pub fn open_stage(&self) -> Result<BulkStage, ApplyError> {
+        BulkStage::create(&self.stage_root)
+    }
+
+    pub fn complete_whole(self, stage: BulkStage) -> ApplyBulkOutcome<K> {
+        let want = self.want_hash;
+        self.outcome_from(stage.finish(want))
+    }
+
+    pub fn complete_delta(self, body: Vec<u8>) -> ApplyBulkOutcome<K> {
+        let staged = stage_delta(
+            &self.stage_root,
+            self.basis_tmp.as_ref().map(|t| t.0.as_path()),
+            &body,
+            self.want_hash,
+        );
+        self.outcome_from(staged)
+    }
+
+    pub(crate) fn run_slice(self, body: &[u8]) -> Result<ApplyBulkOutcome<K>, ApplyError> {
+        if self.is_delta() {
+            Ok(self.complete_delta(body.to_vec()))
+        } else {
+            let mut stage = self.open_stage()?;
+            stage.write_all(body).map_err(at(stage.path()))?;
+            Ok(self.complete_whole(stage))
+        }
+    }
+
+    fn outcome_from(self, staged: Result<VerifiedContent, ApplyError>) -> ApplyBulkOutcome<K> {
+        let want_hash = self.want_hash;
+        match staged {
+            Ok(verified) => ApplyBulkOutcome::Ready {
+                key: self.key,
+                verified,
+                want_hash,
+            },
+            Err(_) => ApplyBulkOutcome::Failed {
+                key: self.key,
+                path: self.path,
+            },
+        }
     }
 }
 

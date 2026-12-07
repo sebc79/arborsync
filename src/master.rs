@@ -385,19 +385,8 @@ async fn accept_session(
                             reply
                         }
                         ApplyBulkPlan::Reconstruct(job) => {
-                            let outcome = if job.is_delta() {
-                                let mut body = Vec::new();
-                                copy_bulk_body(&mut recv, header.size, &mut body).await?;
-                                tokio::task::spawn_blocking(move || job.complete_delta(body))
-                                    .await
-                                    .map_err(|err| anyhow::anyhow!("apply join: {err}"))?
-                            } else {
-                                let mut stage = job.open_stage()?;
-                                copy_bulk_body(&mut recv, header.size, &mut stage).await?;
-                                tokio::task::spawn_blocking(move || job.complete_whole(stage))
-                                    .await
-                                    .map_err(|err| anyhow::anyhow!("apply join: {err}"))?
-                            };
+                            let outcome =
+                                transport::receive_bulk_outcome(&mut recv, header.size, job).await?;
                             master
                                 .lock()
                                 .expect("master")
