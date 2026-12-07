@@ -7,75 +7,57 @@ use std::time::{Duration, Instant};
 
 /// A named end-to-end hop. The strings are the operator-facing contract and
 /// tests match on them, so they do not change once shipped.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     /// Stat and hash of a local change, and the announce decision behind it.
-    Hashing,
+    Hashing = 1,
     /// A control frame is queued and the writer has not put it on the wire.
-    Uplink,
+    Uplink = 2,
     /// We asked the peer for a body and no bulk has arrived.
-    OriginBytes,
+    OriginBytes = 3,
     /// Reading and sending a body for the peer.
-    FulfillRead,
+    FulfillRead = 4,
     /// The peer's ask is deferred behind the inflight cap or a large send.
-    FulfillParked,
+    FulfillParked = 5,
     /// Reconstruct, atomic_put, fsync, reread, rename, commit.
-    ApplyWrite,
+    ApplyWrite = 6,
     /// Frames queued in a peer's outbox that have not flushed.
-    Fanout,
+    Fanout = 7,
     /// Announces dropped because the peer is not writable.
-    FanoutDropped,
+    FanoutDropped = 8,
     /// A crawl or dir-list round trip is outstanding.
-    Reconcile,
+    Reconcile = 9,
     /// A connected peer whose own verdict has not reached us.
-    Unobserved,
+    Unobserved = 10,
 }
+
+const STAGES: [(Stage, &str); 10] = [
+    (Stage::Hashing, "hashing"),
+    (Stage::Uplink, "uplink"),
+    (Stage::OriginBytes, "origin_bytes"),
+    (Stage::FulfillRead, "fulfill_read"),
+    (Stage::FulfillParked, "fulfill_parked"),
+    (Stage::ApplyWrite, "apply_write"),
+    (Stage::Fanout, "fanout"),
+    (Stage::FanoutDropped, "fanout_dropped"),
+    (Stage::Reconcile, "reconcile"),
+    (Stage::Unobserved, "unobserved"),
+];
 
 impl Stage {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Hashing => "hashing",
-            Self::Uplink => "uplink",
-            Self::OriginBytes => "origin_bytes",
-            Self::FulfillRead => "fulfill_read",
-            Self::FulfillParked => "fulfill_parked",
-            Self::ApplyWrite => "apply_write",
-            Self::Fanout => "fanout",
-            Self::FanoutDropped => "fanout_dropped",
-            Self::Reconcile => "reconcile",
-            Self::Unobserved => "unobserved",
-        }
+        STAGES[self as usize - 1].1
     }
 
     fn code(self) -> u8 {
-        match self {
-            Self::Hashing => 1,
-            Self::Uplink => 2,
-            Self::OriginBytes => 3,
-            Self::FulfillRead => 4,
-            Self::FulfillParked => 5,
-            Self::ApplyWrite => 6,
-            Self::Fanout => 7,
-            Self::FanoutDropped => 8,
-            Self::Reconcile => 9,
-            Self::Unobserved => 10,
-        }
+        self as u8
     }
 
     fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::Hashing),
-            2 => Some(Self::Uplink),
-            3 => Some(Self::OriginBytes),
-            4 => Some(Self::FulfillRead),
-            5 => Some(Self::FulfillParked),
-            6 => Some(Self::ApplyWrite),
-            7 => Some(Self::Fanout),
-            8 => Some(Self::FanoutDropped),
-            9 => Some(Self::Reconcile),
-            10 => Some(Self::Unobserved),
-            _ => None,
-        }
+        code.checked_sub(1)
+            .and_then(|idx| STAGES.get(idx as usize))
+            .map(|(stage, _)| *stage)
     }
 
     fn refines(self, coarse: Stage) -> bool {
@@ -378,14 +360,16 @@ impl Gauge {
             0 => None,
             code => Some(Stage::from_code(code)?),
         };
+        let u32_at = |i| u32::from_le_bytes(frame[i..i + 4].try_into().unwrap());
+        let u16_at = |i| u16::from_le_bytes(frame[i..i + 2].try_into().unwrap());
         Some(Self {
-            seq: u32::from_le_bytes(frame[4..8].try_into().expect("4 bytes")),
+            seq: u32_at(4),
             stage,
-            age_ms: u32::from_le_bytes(frame[9..13].try_into().expect("4 bytes")),
-            depth: u32::from_le_bytes(frame[13..17].try_into().expect("4 bytes")),
-            parked: u16::from_le_bytes(frame[17..19].try_into().expect("2 bytes")),
-            sending: u16::from_le_bytes(frame[19..21].try_into().expect("2 bytes")),
-            pending: u32::from_le_bytes(frame[21..25].try_into().expect("4 bytes")),
+            age_ms: u32_at(9),
+            depth: u32_at(13),
+            parked: u16_at(17),
+            sending: u16_at(19),
+            pending: u32_at(21),
         })
     }
 

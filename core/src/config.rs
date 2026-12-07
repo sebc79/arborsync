@@ -190,8 +190,6 @@ pub enum ConfigError {
     WorkersOutOfRange { value: u16 },
     #[error("tune.fulfill_parked.inflight {value} not in 1..=64")]
     InflightOutOfRange { value: u16 },
-    #[error("tune.hashing.workers {value} is not \"nproc\" or an integer")]
-    BadWorkers { value: String },
     #[error("{field} is not valid on {role}")]
     TuneNotOnRole { field: String, role: &'static str },
     #[error("peer_socket_mode {value} is not an octal mode 000..=777")]
@@ -278,6 +276,44 @@ pub struct LoadedCheckout {
     local: PathBuf,
 }
 
+macro_rules! getters {
+    ($( $vis:vis fn $name:ident(&$self:ident) -> $ret:ty { $body:expr } )*) => {
+        $( $vis fn $name(&$self) -> $ret { $body } )*
+    };
+}
+
+fn load_config_file<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, ConfigError>,
+) -> Result<T, ConfigError> {
+    require_mode_600(path)?;
+    let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    match parse(&text) {
+        Ok(loaded) => Ok(loaded),
+        Err(ConfigError::Toml { source, .. }) => Err(ConfigError::Toml {
+            path: path.to_path_buf(),
+            source,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn check_immutable(checks: &[(&str, bool)]) -> Result<(), ReloadError> {
+    let mut fields: Vec<String> = checks
+        .iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(name, _)| (*name).into())
+        .collect();
+    if fields.is_empty() {
+        return Ok(());
+    }
+    fields.sort();
+    Err(ReloadError::RestartRequired { fields })
+}
+
 impl LoadedMaster {
     pub fn parse(s: &str) -> Result<Self, ConfigError> {
         let config = MasterConfig::from_toml(s).map_err(|source| ConfigError::Toml {
@@ -288,24 +324,23 @@ impl LoadedMaster {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let path = path.as_ref();
-        require_mode_600(path)?;
-        let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        match Self::parse(&text) {
-            Ok(loaded) => Ok(loaded),
-            Err(ConfigError::Toml { source, .. }) => Err(ConfigError::Toml {
-                path: path.to_path_buf(),
-                source,
-            }),
-            Err(err) => Err(err),
-        }
+        load_config_file(path.as_ref(), Self::parse)
     }
 
-    pub fn slaves(&self) -> &[LoadedAcl] {
-        &self.slaves
+    getters! {
+        pub fn slaves(&self) -> &[LoadedAcl] { &self.slaves }
+        pub fn listen_addr(&self) -> SocketAddr { self.listen_addr }
+        pub fn central_root(&self) -> &Path { &self.central_root }
+        pub fn master_key_path(&self) -> &Path { &self.master_key_path }
+        pub fn db_path(&self) -> &Path { &self.db_path }
+        pub fn log_level(&self) -> &str { &self.log_level }
+        pub fn watcher_debounce_ms(&self) -> u64 { self.watcher_debounce_ms }
+        pub fn rescan_interval_seconds(&self) -> u64 { self.rescan_interval_seconds }
+        pub fn status_interval_seconds(&self) -> u64 { self.status_interval_seconds }
+        pub fn max_checkouts_per_slave(&self) -> u32 { self.max_checkouts_per_slave }
+        pub fn max_connections(&self) -> u32 { self.max_connections }
+        pub fn max_connection_attempts_per_minute(&self) -> u32 { self.max_connection_attempts_per_minute }
+        pub fn tune(&self) -> &Tune { &self.tune }
     }
 
     pub fn acl_for_public_key(&self, pin: &[u8; 32]) -> Option<&LoadedAcl> {
@@ -316,82 +351,19 @@ impl LoadedMaster {
         self.slaves.iter().find(|acl| acl.id == id)
     }
 
-    pub fn listen_addr(&self) -> SocketAddr {
-        self.listen_addr
-    }
-
-    pub fn central_root(&self) -> &Path {
-        &self.central_root
-    }
-
-    pub fn master_key_path(&self) -> &Path {
-        &self.master_key_path
-    }
-
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
-
-    pub fn log_level(&self) -> &str {
-        &self.log_level
-    }
-
-    pub fn watcher_debounce_ms(&self) -> u64 {
-        self.watcher_debounce_ms
-    }
-
-    pub fn rescan_interval_seconds(&self) -> u64 {
-        self.rescan_interval_seconds
-    }
-
-    pub fn status_interval_seconds(&self) -> u64 {
-        self.status_interval_seconds
-    }
-
-    pub fn max_checkouts_per_slave(&self) -> u32 {
-        self.max_checkouts_per_slave
-    }
-
-    pub fn max_connections(&self) -> u32 {
-        self.max_connections
-    }
-
-    pub fn max_connection_attempts_per_minute(&self) -> u32 {
-        self.max_connection_attempts_per_minute
-    }
-
-    pub fn tune(&self) -> &Tune {
-        &self.tune
-    }
-
     pub fn plan_reload(&self, next: &Self) -> Result<MasterReload, ReloadError> {
-        let mut fields = Vec::new();
-        if self.listen_addr != next.listen_addr {
-            fields.push("listen_addr".into());
-        }
-        if self.db_path != next.db_path {
-            fields.push("db_path".into());
-        }
-        if self.central_root != next.central_root {
-            fields.push("central_root".into());
-        }
-        if self.master_key_path != next.master_key_path {
-            fields.push("master_key_path".into());
-        }
-        fields.sort();
-        if !fields.is_empty() {
-            return Err(ReloadError::RestartRequired { fields });
-        }
+        check_immutable(&[
+            ("listen_addr", self.listen_addr != next.listen_addr),
+            ("db_path", self.db_path != next.db_path),
+            ("central_root", self.central_root != next.central_root),
+            ("master_key_path", self.master_key_path != next.master_key_path),
+        ])?;
 
-        let next_by_id: HashMap<&str, &LoadedAcl> = next
-            .slaves
-            .iter()
-            .map(|acl| (acl.id.as_str(), acl))
-            .collect();
+        let next_ids: HashSet<&str> = next.slaves.iter().map(|acl| acl.id.as_str()).collect();
         let mut drop_slave_ids: Vec<String> = self
             .slaves
             .iter()
-            .filter(|acl| !next_by_id.contains_key(acl.id.as_str()))
+            .filter(|acl| !next_ids.contains(acl.id.as_str()))
             .map(|acl| acl.id.clone())
             .collect();
         drop_slave_ids.sort();
@@ -411,16 +383,10 @@ impl LoadedMaster {
 }
 
 impl LoadedAcl {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub fn public_keys(&self) -> &[[u8; 32]] {
-        &self.public_keys
-    }
-
-    pub fn allowed_prefixes(&self) -> &[CanonicalPath] {
-        &self.allowed_prefixes
+    getters! {
+        pub fn id(&self) -> &str { &self.id }
+        pub fn public_keys(&self) -> &[[u8; 32]] { &self.public_keys }
+        pub fn allowed_prefixes(&self) -> &[CanonicalPath] { &self.allowed_prefixes }
     }
 
     pub fn allows_central(&self, central: &CanonicalPath) -> bool {
@@ -440,36 +406,24 @@ impl LoadedSlave {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let path = path.as_ref();
-        require_mode_600(path)?;
-        let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        match Self::parse(&text) {
-            Ok(loaded) => Ok(loaded),
-            Err(ConfigError::Toml { source, .. }) => Err(ConfigError::Toml {
-                path: path.to_path_buf(),
-                source,
-            }),
-            Err(err) => Err(err),
-        }
+        load_config_file(path.as_ref(), Self::parse)
     }
 
-    pub fn slave_id(&self) -> &str {
-        &self.slave_id
-    }
-
-    pub fn master_addr(&self) -> &str {
-        &self.master_addr
-    }
-
-    pub fn pins_master(&self) -> &[[u8; 32]] {
-        &self.master_public_keys
-    }
-
-    pub fn checkouts(&self) -> &[LoadedCheckout] {
-        &self.checkouts
+    getters! {
+        pub fn slave_id(&self) -> &str { &self.slave_id }
+        pub fn master_addr(&self) -> &str { &self.master_addr }
+        pub fn pins_master(&self) -> &[[u8; 32]] { &self.master_public_keys }
+        pub fn checkouts(&self) -> &[LoadedCheckout] { &self.checkouts }
+        pub fn slave_key_path(&self) -> &Path { &self.slave_key_path }
+        pub fn db_path(&self) -> &Path { &self.db_path }
+        pub fn log_level(&self) -> &str { &self.log_level }
+        pub fn watcher_debounce_ms(&self) -> u64 { self.watcher_debounce_ms }
+        pub fn rescan_interval_seconds(&self) -> u64 { self.rescan_interval_seconds }
+        pub fn status_interval_seconds(&self) -> u64 { self.status_interval_seconds }
+        pub fn peer_socket(&self) -> &Path { &self.peer_socket }
+        pub fn peer_socket_mode(&self) -> u32 { self.peer_socket_mode }
+        pub fn max_checkouts_per_slave(&self) -> u32 { self.max_checkouts_per_slave }
+        pub fn tune(&self) -> &Tune { &self.tune }
     }
 
     pub fn checkout(&self, id: &str) -> Option<&LoadedCheckout> {
@@ -484,100 +438,27 @@ impl LoadedSlave {
         })
     }
 
-    pub fn slave_key_path(&self) -> &Path {
-        &self.slave_key_path
-    }
-
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
-
-    pub fn log_level(&self) -> &str {
-        &self.log_level
-    }
-
-    pub fn watcher_debounce_ms(&self) -> u64 {
-        self.watcher_debounce_ms
-    }
-
-    pub fn rescan_interval_seconds(&self) -> u64 {
-        self.rescan_interval_seconds
-    }
-
-    pub fn status_interval_seconds(&self) -> u64 {
-        self.status_interval_seconds
-    }
-
-    pub fn peer_socket(&self) -> &Path {
-        &self.peer_socket
-    }
-
-    pub fn peer_socket_mode(&self) -> u32 {
-        self.peer_socket_mode
-    }
-
-    pub fn max_checkouts_per_slave(&self) -> u32 {
-        self.max_checkouts_per_slave
-    }
-
-    pub fn tune(&self) -> &Tune {
-        &self.tune
-    }
-
     pub fn plan_reload(&self, next: &Self) -> Result<SlaveReload, ReloadError> {
-        let mut fields = Vec::new();
-        if self.master_addr != next.master_addr {
-            fields.push("master_addr".into());
-        }
-        if self.db_path != next.db_path {
-            fields.push("db_path".into());
-        }
-        if self.slave_key_path != next.slave_key_path {
-            fields.push("slave_key_path".into());
-        }
-        if self.slave_id != next.slave_id {
-            fields.push("slave_id".into());
-        }
-        if self.peer_socket != next.peer_socket {
-            fields.push("peer_socket".into());
-        }
-        if self.peer_socket_mode != next.peer_socket_mode {
-            fields.push("peer_socket_mode".into());
-        }
-        fields.sort();
-        if !fields.is_empty() {
-            return Err(ReloadError::RestartRequired { fields });
-        }
+        check_immutable(&[
+            ("master_addr", self.master_addr != next.master_addr),
+            ("db_path", self.db_path != next.db_path),
+            ("slave_key_path", self.slave_key_path != next.slave_key_path),
+            ("slave_id", self.slave_id != next.slave_id),
+            ("peer_socket", self.peer_socket != next.peer_socket),
+            ("peer_socket_mode", self.peer_socket_mode != next.peer_socket_mode),
+        ])?;
 
-        let same_identity = |a: &LoadedCheckout, b: &LoadedCheckout| {
-            a.id == b.id && a.central == b.central && a.local == b.local
+        let diff_ids = |from: &[LoadedCheckout], against: &[LoadedCheckout]| {
+            let mut ids: Vec<String> = from
+                .iter()
+                .filter(|c| !against.contains(c))
+                .map(|c| c.id.as_str().to_string())
+                .collect();
+            ids.sort();
+            ids
         };
-        let removed: Vec<String> = self
-            .checkouts
-            .iter()
-            .filter(|current| {
-                !next
-                    .checkouts
-                    .iter()
-                    .any(|upcoming| same_identity(current, upcoming))
-            })
-            .map(|current| current.id.as_str().to_string())
-            .collect();
-        let added: Vec<String> = next
-            .checkouts
-            .iter()
-            .filter(|upcoming| {
-                !self
-                    .checkouts
-                    .iter()
-                    .any(|current| same_identity(current, upcoming))
-            })
-            .map(|upcoming| upcoming.id.as_str().to_string())
-            .collect();
-        let mut removed = removed;
-        let mut added = added;
-        removed.sort();
-        added.sort();
+        let removed = diff_ids(&self.checkouts, &next.checkouts);
+        let added = diff_ids(&next.checkouts, &self.checkouts);
         let resubscribe = !added.is_empty() || !removed.is_empty();
         Ok(SlaveReload {
             log_level: next.log_level.clone(),
@@ -592,24 +473,69 @@ impl LoadedSlave {
 }
 
 impl LoadedCheckout {
-    pub fn id(&self) -> &CheckoutId {
-        &self.id
-    }
-
-    pub fn central(&self) -> &CanonicalPath {
-        &self.central
-    }
-
-    pub fn local(&self) -> &Path {
-        &self.local
+    getters! {
+        pub fn id(&self) -> &CheckoutId { &self.id }
+        pub fn central(&self) -> &CanonicalPath { &self.central }
+        pub fn local(&self) -> &Path { &self.local }
     }
 }
 
+fn validate_common(
+    debounce_ms: u64,
+    rescan_seconds: u64,
+    status_seconds: u64,
+    log_level: &str,
+) -> Result<(), ConfigError> {
+    if !(200..=500).contains(&debounce_ms) {
+        return Err(ConfigError::DebounceOutOfRange { value: debounce_ms });
+    }
+    if rescan_seconds == 0 {
+        return Err(ConfigError::RescanIntervalZero);
+    }
+    if status_seconds > 3600 {
+        return Err(ConfigError::StatusIntervalOutOfRange {
+            value: status_seconds,
+        });
+    }
+    if log_level_filter(log_level).is_none() {
+        return Err(ConfigError::BadLogLevel {
+            value: log_level.into(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_pins(
+    field_prefix: &str,
+    raw: &[String],
+    mut accept: impl FnMut([u8; 32]) -> bool,
+) -> Result<Vec<[u8; 32]>, ConfigError> {
+    if raw.is_empty() {
+        return Err(ConfigError::EmptyPins {
+            field: field_prefix.into(),
+        });
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for (j, pin) in raw.iter().enumerate() {
+        let field = format!("{field_prefix}[{j}]");
+        let bytes = parse_hex_key(pin).map_err(|_| ConfigError::BadPin {
+            field: field.clone(),
+        })?;
+        if !accept(bytes) {
+            return Err(ConfigError::DuplicatePin { field });
+        }
+        out.push(bytes);
+    }
+    Ok(out)
+}
+
 fn project_master(config: MasterConfig) -> Result<LoadedMaster, ConfigError> {
-    check_debounce(config.watcher_debounce_ms)?;
-    check_rescan_interval(config.rescan_interval_seconds)?;
-    check_status_interval(config.status_interval_seconds)?;
-    check_log_level(&config.log_level)?;
+    validate_common(
+        config.watcher_debounce_ms,
+        config.rescan_interval_seconds,
+        config.status_interval_seconds,
+        &config.log_level,
+    )?;
     let listen_addr =
         config
             .listen_addr
@@ -634,20 +560,10 @@ fn project_master(config: MasterConfig) -> Result<LoadedMaster, ConfigError> {
                 value: acl.id,
             });
         }
-        if acl.public_keys.is_empty() {
-            return Err(ConfigError::EmptyPins {
-                field: format!("slaves[{i}].public_keys"),
-            });
-        }
-        let mut public_keys = Vec::with_capacity(acl.public_keys.len());
-        for (j, pin) in acl.public_keys.iter().enumerate() {
-            let field = format!("slaves[{i}].public_keys[{j}]");
-            let bytes = parse_pin(&field, pin)?;
-            if by_key.insert(bytes, slaves.len()).is_some() {
-                return Err(ConfigError::DuplicatePin { field });
-            }
-            public_keys.push(bytes);
-        }
+        let idx = slaves.len();
+        let public_keys = parse_pins(&format!("slaves[{i}].public_keys"), &acl.public_keys, |k| {
+            by_key.insert(k, idx).is_none()
+        })?;
         let mut allowed_prefixes = Vec::with_capacity(acl.allowed_prefixes.len());
         for (j, prefix) in acl.allowed_prefixes.iter().enumerate() {
             allowed_prefixes.push(check_prefix(
@@ -684,21 +600,10 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
     check_id("slave_id", &config.slave_id)?;
     check_master_addr(&config.master_addr)?;
     let slave_key_path = expand_host_path("slave_key_path", &config.slave_key_path)?;
-    if config.master_public_keys.is_empty() {
-        return Err(ConfigError::EmptyPins {
-            field: "master_public_keys".into(),
-        });
-    }
     let mut seen_pins = HashSet::new();
-    let mut master_public_keys = Vec::with_capacity(config.master_public_keys.len());
-    for (j, pin) in config.master_public_keys.iter().enumerate() {
-        let field = format!("master_public_keys[{j}]");
-        let bytes = parse_pin(&field, pin)?;
-        if !seen_pins.insert(bytes) {
-            return Err(ConfigError::DuplicatePin { field });
-        }
-        master_public_keys.push(bytes);
-    }
+    let master_public_keys = parse_pins("master_public_keys", &config.master_public_keys, |k| {
+        seen_pins.insert(k)
+    })?;
     let db_path = expand_host_path("db_path", &config.db_path)?;
     let peer_socket = match config.peer_socket {
         Some(raw) => expand_host_path("peer_socket", &raw)?,
@@ -708,10 +613,12 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
             .join("peers.sock"),
     };
     let peer_socket_mode = check_socket_mode(config.peer_socket_mode.as_deref())?;
-    check_log_level(&config.log_level)?;
-    check_debounce(config.watcher_debounce_ms)?;
-    check_rescan_interval(config.rescan_interval_seconds)?;
-    check_status_interval(config.status_interval_seconds)?;
+    validate_common(
+        config.watcher_debounce_ms,
+        config.rescan_interval_seconds,
+        config.status_interval_seconds,
+        &config.log_level,
+    )?;
     let tune = project_tune(config.tune, TuneRole::Slave)?;
 
     if config.checkouts.len() > config.max_checkouts_per_slave as usize {
@@ -852,82 +759,32 @@ pub fn log_level_filter(level: &str) -> Option<log::LevelFilter> {
     }
 }
 
-fn check_log_level(value: &str) -> Result<(), ConfigError> {
-    match log_level_filter(value) {
-        Some(_) => Ok(()),
-        None => Err(ConfigError::BadLogLevel {
-            value: value.into(),
-        }),
-    }
-}
-
-fn check_debounce(ms: u64) -> Result<(), ConfigError> {
-    if (200..=500).contains(&ms) {
-        Ok(())
-    } else {
-        Err(ConfigError::DebounceOutOfRange { value: ms })
-    }
-}
-
-fn check_rescan_interval(seconds: u64) -> Result<(), ConfigError> {
-    if seconds == 0 {
-        Err(ConfigError::RescanIntervalZero)
-    } else {
-        Ok(())
-    }
-}
-
 fn check_socket_mode(raw: Option<&str>) -> Result<u32, ConfigError> {
     let Some(raw) = raw else {
         return Ok(0o660);
     };
-    if raw.is_empty() || raw.len() > 4 || !raw.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-        return Err(ConfigError::BadSocketMode {
-            value: raw.to_string(),
-        });
-    }
-    let mode = u32::from_str_radix(raw, 8).map_err(|_| ConfigError::BadSocketMode {
+    let bad = || ConfigError::BadSocketMode {
         value: raw.to_string(),
-    })?;
+    };
+    if raw.is_empty() || raw.len() > 4 || !raw.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err(bad());
+    }
+    let mode = u32::from_str_radix(raw, 8).map_err(|_| bad())?;
     if mode > 0o777 {
-        return Err(ConfigError::BadSocketMode {
-            value: raw.to_string(),
-        });
+        return Err(bad());
     }
     Ok(mode)
 }
 
-fn check_status_interval(seconds: u64) -> Result<(), ConfigError> {
-    if seconds <= 3600 {
-        Ok(())
-    } else {
-        Err(ConfigError::StatusIntervalOutOfRange { value: seconds })
-    }
-}
-
 fn check_master_addr(value: &str) -> Result<(), ConfigError> {
-    let Some((host, port)) = value.rsplit_once(':') else {
-        return Err(ConfigError::BadMasterAddr {
-            value: value.into(),
-        });
+    let bad = || ConfigError::BadMasterAddr {
+        value: value.into(),
     };
-    if host.is_empty() {
-        return Err(ConfigError::BadMasterAddr {
-            value: value.into(),
-        });
+    let (host, port) = value.rsplit_once(':').ok_or_else(bad)?;
+    if host.is_empty() || port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+        return Err(bad());
     }
-    match port.parse::<u16>() {
-        Ok(port) if port > 0 => Ok(()),
-        _ => Err(ConfigError::BadMasterAddr {
-            value: value.into(),
-        }),
-    }
-}
-
-fn parse_pin(field: &str, value: &str) -> Result<[u8; 32], ConfigError> {
-    parse_hex_key(value).map_err(|_| ConfigError::BadPin {
-        field: field.into(),
-    })
+    Ok(())
 }
 
 fn check_prefix(field: &str, value: &str) -> Result<CanonicalPath, ConfigError> {

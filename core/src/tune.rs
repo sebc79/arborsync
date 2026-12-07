@@ -1,7 +1,7 @@
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroUsize};
 
-use serde::de::{self, Deserializer, Visitor};
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ConfigError;
@@ -168,8 +168,7 @@ pub fn resolve_nproc(spec: &WorkerCountSpec) -> Result<WorkerCount, ConfigError>
                     1
                 }
             };
-            n.min(usize::from(WORKERS_MAX))
-                .max(usize::from(WORKERS_MIN))
+            n.clamp(usize::from(WORKERS_MIN), usize::from(WORKERS_MAX))
         }
         WorkerCountSpec::Count(n) => {
             let value = n.get();
@@ -204,45 +203,29 @@ impl Serialize for WorkerCountSpec {
 
 impl<'de> Deserialize<'de> for WorkerCountSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct WorkerCountVisitor;
-
-        impl<'de> Visitor<'de> for WorkerCountVisitor {
-            type Value = WorkerCountSpec;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "\"nproc\" or an integer")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                if value == "nproc" {
-                    Ok(WorkerCountSpec::Nproc)
-                } else {
-                    Err(de::Error::custom(format!(
-                        "tune.hashing.workers {value} is not \"nproc\" or an integer"
-                    )))
-                }
-            }
-
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                let n = u16::try_from(value).map_err(|_| {
-                    de::Error::custom(format!("tune.hashing.workers {value} exceeds u16"))
-                })?;
-                NonZeroU16::new(n)
-                    .map(WorkerCountSpec::Count)
-                    .ok_or_else(|| de::Error::custom("tune.hashing.workers 0 is not in 1..=256"))
-            }
-
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                let n = u16::try_from(value).map_err(|_| {
-                    de::Error::custom(format!("tune.hashing.workers {value} is not a u16"))
-                })?;
-                NonZeroU16::new(n)
-                    .map(WorkerCountSpec::Count)
-                    .ok_or_else(|| de::Error::custom("tune.hashing.workers 0 is not in 1..=256"))
-            }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Str(String),
+            Uint(u64),
+            Int(i64),
         }
-
-        deserializer.deserialize_any(WorkerCountVisitor)
+        let from_u16 = |n: Result<u16, _>, label: &dyn fmt::Display| -> Result<Self, D::Error> {
+            let n = n.map_err(|_| {
+                de::Error::custom(format!("tune.hashing.workers {label} is not a u16"))
+            })?;
+            NonZeroU16::new(n)
+                .map(Self::Count)
+                .ok_or_else(|| de::Error::custom("tune.hashing.workers 0 is not in 1..=256"))
+        };
+        match Raw::deserialize(deserializer)? {
+            Raw::Str(s) if s == "nproc" => Ok(Self::Nproc),
+            Raw::Str(s) => Err(de::Error::custom(format!(
+                "tune.hashing.workers {s} is not \"nproc\" or an integer"
+            ))),
+            Raw::Uint(v) => from_u16(u16::try_from(v), &v),
+            Raw::Int(v) => from_u16(u16::try_from(v), &v),
+        }
     }
 }
 

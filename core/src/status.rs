@@ -198,6 +198,20 @@ struct SampleMark {
     error: Option<LastError>,
 }
 
+impl SampleMark {
+    fn take_delta(
+        &mut self,
+        cur_flow: &Flow,
+        cur_err: &Option<LastError>,
+    ) -> (Flow, Option<LastError>) {
+        let flow = flow_since(cur_flow, &self.flow);
+        let err = error_since(cur_err, &self.error);
+        self.flow = cur_flow.clone();
+        self.error = cur_err.clone();
+        (flow, err)
+    }
+}
+
 #[derive(Default)]
 pub struct StatusLedger {
     aggregate: Flow,
@@ -210,18 +224,20 @@ pub struct StatusLedger {
 
 impl StatusLedger {
     pub fn inbound(&mut self, slave: Option<&str>, msg: &ProtocolMessage) {
-        self.touch(slave, |flow| {
-            flow.in_msgs += 1;
-            note_kind(flow, msg);
-        });
-        if let Some(reason) = error_reason(msg) {
-            self.error(slave, reason);
-        }
+        self.record_msg(slave, true, msg);
     }
 
     pub fn outbound(&mut self, slave: Option<&str>, msg: &ProtocolMessage) {
+        self.record_msg(slave, false, msg);
+    }
+
+    fn record_msg(&mut self, slave: Option<&str>, inbound: bool, msg: &ProtocolMessage) {
         self.touch(slave, |flow| {
-            flow.out_msgs += 1;
+            if inbound {
+                flow.in_msgs += 1;
+            } else {
+                flow.out_msgs += 1;
+            }
             note_kind(flow, msg);
         });
         if let Some(reason) = error_reason(msg) {
@@ -337,48 +353,44 @@ impl StatusLedger {
 
         for peer in live {
             let acc = accs.remove(&peer.slave_id).unwrap_or_default();
-            let mut peer_queues = peer.queues;
-            peer_queues.fanout_dropped = acc.flow.fanout_dropped;
-            queues.add_assign(&peer_queues);
-            let error_count = acc.last_error.as_ref().map(|e| e.count).unwrap_or(0);
             let (hint, heard) = self.heard(&peer.slave_id, now, stale_after);
             let mut waits = peer.waits;
             waits.extend(heard);
             let bottleneck = peer_line(verdict(&waits, now), hint, &peer.slave_id);
             all_waits.extend(waits);
-            slaves.push(SlavePeerStatus {
-                health: classify(&acc.flow, &peer_queues, error_count),
-                slave_id: peer.slave_id,
-                connected: true,
-                checkouts: peer.checkouts,
+            let mut peer_queues = peer.queues;
+            peer_queues.fanout_dropped = acc.flow.fanout_dropped;
+            queues.add_assign(&peer_queues);
+            slaves.push(slave_peer_status(
+                peer.slave_id,
+                true,
+                peer.checkouts,
+                peer_queues,
+                acc,
                 bottleneck,
                 hint,
-                flow: acc.flow,
-                queues: peer_queues,
-                last_error: acc.last_error,
-            });
+            ));
         }
 
         for (slave_id, acc) in accs {
-            let error_count = acc.last_error.as_ref().map(|e| e.count).unwrap_or(0);
-            let mut empty = Queues::default();
-            empty.fanout_dropped = acc.flow.fanout_dropped;
-            queues.add_assign(&empty);
-            slaves.push(SlavePeerStatus {
-                health: classify(&acc.flow, &empty, error_count),
+            let peer_queues = Queues {
+                fanout_dropped: acc.flow.fanout_dropped,
+                ..Queues::default()
+            };
+            queues.add_assign(&peer_queues);
+            slaves.push(slave_peer_status(
                 slave_id,
-                connected: false,
-                checkouts: 0,
-                bottleneck: Bottleneck::None,
-                hint: Hint::Absent,
-                flow: acc.flow,
-                queues: empty,
-                last_error: acc.last_error,
-            });
+                false,
+                0,
+                peer_queues,
+                acc,
+                Bottleneck::None,
+                Hint::Absent,
+            ));
         }
 
         slaves.sort_by(|a, b| a.slave_id.cmp(&b.slave_id));
-        let error_count = last_error.as_ref().map(|e| e.count).unwrap_or(0);
+        let error_count = last_error.as_ref().map_or(0, |e| e.count);
         MasterStatus {
             health: classify(&flow, &queues, error_count),
             bottleneck: verdict(&all_waits, now),
@@ -391,13 +403,8 @@ impl StatusLedger {
     }
 
     pub fn take_slave(&mut self, connected: bool, queues: Queues, waits: &[Wait]) -> SlaveStatus {
-        let flow = flow_since(&self.aggregate, &self.log_mark.flow);
-        let last_error = error_since(&self.last_error, &self.log_mark.error);
-        self.log_mark = SampleMark {
-            flow: self.aggregate.clone(),
-            error: self.last_error.clone(),
-        };
-        let error_count = last_error.as_ref().map(|e| e.count).unwrap_or(0);
+        let (flow, last_error) = self.log_mark.take_delta(&self.aggregate, &self.last_error);
+        let error_count = last_error.as_ref().map_or(0, |e| e.count);
         SlaveStatus {
             health: classify(&flow, &queues, error_count),
             bottleneck: verdict(waits, Instant::now()),
@@ -409,14 +416,10 @@ impl StatusLedger {
     }
 
     pub fn report_delta(&mut self) -> (Flow, u64) {
-        let flow = flow_since(&self.aggregate, &self.report_mark.flow);
-        let last_error = error_since(&self.last_error, &self.report_mark.error);
-        let error_count = last_error.as_ref().map(|e| e.count).unwrap_or(0);
-        self.report_mark = SampleMark {
-            flow: self.aggregate.clone(),
-            error: self.last_error.clone(),
-        };
-        (flow, error_count)
+        let (flow, last_error) = self
+            .report_mark
+            .take_delta(&self.aggregate, &self.last_error);
+        (flow, last_error.map_or(0, |e| e.count))
     }
 
     fn heard(&self, slave: &str, now: Instant, stale_after: Duration) -> (Hint, Option<Wait>) {
@@ -440,26 +443,22 @@ impl StatusLedger {
 impl MasterStatus {
     pub fn lines(&self, period_secs: u64) -> Vec<String> {
         let mut out = vec![format!(
-            "status {period_secs}s health={} {} connected={} {} {} last_error={}",
+            "status {period_secs}s health={} {} connected={} {}",
             self.health.as_str(),
             self.bottleneck.field(),
             self.connected,
-            flow_fields(&self.flow),
-            queue_fields(&self.queues, true),
-            display_error(&self.last_error),
+            status_tail(&self.flow, &self.queues, true, &self.last_error),
         )];
         for slave in &self.slaves {
             out.push(format!(
-                "status slave={} health={} {} hint={} connected={} checkouts={} {} {} last_error={}",
+                "status slave={} health={} {} hint={} connected={} checkouts={} {}",
                 slave.slave_id,
                 slave.health.as_str(),
                 slave.bottleneck.peer_field(),
                 slave.hint.as_str(),
                 slave.connected,
                 slave.checkouts,
-                flow_fields(&slave.flow),
-                queue_fields(&slave.queues, true),
-                display_error(&slave.last_error),
+                status_tail(&slave.flow, &slave.queues, true, &slave.last_error),
             ));
         }
         out
@@ -491,13 +490,11 @@ impl SlaveStatus {
 
     pub fn line(&self, period_secs: u64) -> String {
         format!(
-            "status {period_secs}s health={} {} connected={} {} {} last_error={}",
+            "status {period_secs}s health={} {} connected={} {}",
             self.health.as_str(),
             self.bottleneck.peer_field(),
             self.connected,
-            flow_fields(&self.flow),
-            queue_fields(&self.queues, false),
-            display_error(&self.last_error),
+            status_tail(&self.flow, &self.queues, false, &self.last_error),
         )
     }
 }
@@ -514,25 +511,39 @@ impl fmt::Display for SlaveStatus {
     }
 }
 
-fn flow_since(current: &Flow, mark: &Flow) -> Flow {
-    Flow {
-        in_msgs: current.in_msgs.saturating_sub(mark.in_msgs),
-        out_msgs: current.out_msgs.saturating_sub(mark.out_msgs),
-        cas_accept: current.cas_accept.saturating_sub(mark.cas_accept),
-        cas_reject: current.cas_reject.saturating_sub(mark.cas_reject),
-        apply_ok: current.apply_ok.saturating_sub(mark.apply_ok),
-        apply_fail: current.apply_fail.saturating_sub(mark.apply_fail),
-        bulk_in: current.bulk_in.saturating_sub(mark.bulk_in),
-        bulk_out: current.bulk_out.saturating_sub(mark.bulk_out),
-        bytes_in: current.bytes_in.saturating_sub(mark.bytes_in),
-        bytes_out: current.bytes_out.saturating_sub(mark.bytes_out),
-        root: current.root.saturating_sub(mark.root),
-        dir_list: current.dir_list.saturating_sub(mark.dir_list),
-        local: current.local.saturating_sub(mark.local),
-        rescan: current.rescan.saturating_sub(mark.rescan),
-        flushed: current.flushed.saturating_sub(mark.flushed),
-        fanout_dropped: current.fanout_dropped.saturating_sub(mark.fanout_dropped),
+fn slave_peer_status(
+    slave_id: String,
+    connected: bool,
+    checkouts: usize,
+    queues: Queues,
+    acc: PeerAcc,
+    bottleneck: Bottleneck,
+    hint: Hint,
+) -> SlavePeerStatus {
+    let error_count = acc.last_error.as_ref().map_or(0, |e| e.count);
+    SlavePeerStatus {
+        health: classify(&acc.flow, &queues, error_count),
+        slave_id,
+        connected,
+        checkouts,
+        bottleneck,
+        hint,
+        flow: acc.flow,
+        queues,
+        last_error: acc.last_error,
     }
+}
+
+fn flow_since(current: &Flow, mark: &Flow) -> Flow {
+    macro_rules! delta {
+        ($($field:ident),* $(,)?) => {
+            Flow { $($field: current.$field.saturating_sub(mark.$field)),* }
+        };
+    }
+    delta!(
+        in_msgs, out_msgs, cas_accept, cas_reject, apply_ok, apply_fail, bulk_in, bulk_out,
+        bytes_in, bytes_out, root, dir_list, local, rescan, flushed, fanout_dropped,
+    )
 }
 
 fn error_since(current: &Option<LastError>, mark: &Option<LastError>) -> Option<LastError> {
@@ -612,11 +623,11 @@ fn display_error(error: &Option<LastError>) -> String {
     }
 }
 
-fn flow_fields(flow: &Flow) -> String {
+fn status_tail(flow: &Flow, queues: &Queues, master: bool, error: &Option<LastError>) -> String {
     let mut s = String::new();
     let _ = write!(
         s,
-        "in={} out={} cas_ok={} cas_rej={} apply_ok={} apply_fail={} bulk_in={} bulk_out={} bytes_in={} bytes_out={} dir_list={} root={} local={} rescan={} flushed={}",
+        "in={} out={} cas_ok={} cas_rej={} apply_ok={} apply_fail={} bulk_in={} bulk_out={} bytes_in={} bytes_out={} dir_list={} root={} local={} rescan={} flushed={} ",
         flow.in_msgs,
         flow.out_msgs,
         flow.cas_accept,
@@ -633,24 +644,24 @@ fn flow_fields(flow: &Flow) -> String {
         flow.rescan,
         flow.flushed,
     );
-    s
-}
-
-fn queue_fields(queues: &Queues, master: bool) -> String {
     if master {
-        format!(
-            "pending={} outbox={} writable={} fanout_dropped={}",
+        let _ = write!(
+            s,
+            "pending={} outbox={} writable={} fanout_dropped={} ",
             queues.pending, queues.outbox, queues.writable, queues.fanout_dropped
-        )
+        );
     } else {
-        format!(
-            "pending={} pending_pulls={} pending_renames={} parked={} sending={} work={}",
+        let _ = write!(
+            s,
+            "pending={} pending_pulls={} pending_renames={} parked={} sending={} work={} ",
             queues.pending,
             queues.pending_pulls,
             queues.pending_renames,
             queues.parked,
             queues.sending,
             queues.work,
-        )
+        );
     }
+    let _ = write!(s, "last_error={}", display_error(error));
+    s
 }
