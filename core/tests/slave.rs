@@ -2196,3 +2196,199 @@ fn unreadable_file_on_watch_event_does_not_emit_delete() {
             .is_some()
     );
 }
+
+#[test]
+fn incoming_announce_sidecars_unindexed_local_edit() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-synced";
+    let v2 = b"v2-unindexed-debounce-edit";
+    let v3 = b"v3-from-master";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    bodies.offer(hash_bytes(v3), v3.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/doc.txt"),
+            new: v1_meta.clone(),
+            basis: None,
+        })
+        .unwrap();
+
+    // Local edit on disk before watcher debounce fires (index still holds v1).
+    std::fs::write(local.join("doc.txt"), v2).unwrap();
+
+    let v3_meta = FileMetadata::file(v3.len() as u64, MTIME + 1, 0o100644, hash_bytes(v3));
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/doc.txt"),
+            new: v3_meta,
+            basis: Some(file_node(&v1_meta)),
+        })
+        .unwrap();
+
+    assert_eq!(std::fs::read(local.join("doc.txt")).unwrap(), v3);
+    let sidecar = conflict_sidecar_path(&local, &p("/src/doc.txt"), &hash_bytes(v2));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        v2,
+        "unindexed local edit must be sidecared before incoming announce overwrites it"
+    );
+}
+
+#[test]
+fn incoming_announce_sidecars_unindexed_local_create() {
+    let sandbox = SyncSandbox::new();
+    let local_new = b"local-unindexed-new-file";
+    let master_new = b"master-new-file";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(master_new), master_new.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    // User creates file on disk, not yet indexed.
+    std::fs::write(local.join("new.txt"), local_new).unwrap();
+    assert_eq!(slave.meta("src", &p("/src/new.txt")).unwrap(), None);
+
+    let master_meta = FileMetadata::file(
+        master_new.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(master_new),
+    );
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/new.txt"),
+            new: master_meta,
+            basis: None,
+        })
+        .unwrap();
+
+    assert_eq!(std::fs::read(local.join("new.txt")).unwrap(), master_new);
+    let sidecar = conflict_sidecar_path(&local, &p("/src/new.txt"), &hash_bytes(local_new));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        local_new,
+        "unindexed local create must be sidecared before incoming announce overwrites it"
+    );
+}
+
+#[test]
+fn incoming_delete_sidecars_unindexed_local_edit() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"v1-synced";
+    let v2 = b"v2-unindexed-local-edit";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(v1), v1.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/doc.txt"),
+            new: v1_meta.clone(),
+            basis: None,
+        })
+        .unwrap();
+
+    // Edit on disk before watcher indexes it.
+    std::fs::write(local.join("doc.txt"), v2).unwrap();
+
+    slave
+        .handle(ProtocolMessage::Delete {
+            checkout_id: "src".into(),
+            path: p("/src/doc.txt"),
+            basis: file_node(&v1_meta),
+        })
+        .unwrap();
+
+    assert!(!local.join("doc.txt").exists());
+    let sidecar = conflict_sidecar_path(&local, &p("/src/doc.txt"), &hash_bytes(v2));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        v2,
+        "unindexed local edit must be sidecared before incoming delete removes it"
+    );
+}
+
+#[test]
+fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
+    use arborsync_core::protocol::{BulkEncoding, BulkHeader};
+    use arborsync_core::slave::WholeFileLater;
+
+    let sandbox = SyncSandbox::new();
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let cfg_path = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER)],
+    );
+    let cfg = LoadedSlave::load(&cfg_path).unwrap();
+    let mut slave = Slave::open(cfg, MemoryStorage::new(), WholeFileLater).unwrap();
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1 = b"v1-synced";
+    let v2 = b"v2-edited-during-bulk-download";
+    let v3 = b"v3-downloaded-from-master";
+    std::fs::write(local.join("doc.txt"), v1).unwrap();
+    slave.rescan("src").unwrap();
+    let v1_meta = slave.meta("src", &p("/src/doc.txt")).unwrap().unwrap();
+    slave
+        .handle(ProtocolMessage::CasAccept {
+            checkout_id: "src".into(),
+            path: p("/src/doc.txt"),
+            file_node: Some(file_node(&v1_meta)),
+        })
+        .unwrap();
+
+    let v3_meta = FileMetadata::file(v3.len() as u64, MTIME + 1, 0o100644, hash_bytes(v3));
+    match slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/doc.txt"),
+            new: v3_meta,
+            basis: Some(file_node(&v1_meta)),
+        })
+        .unwrap()
+    {
+        Reply::Send(msgs)
+            if matches!(&msgs[..], [ProtocolMessage::SignatureRequest { .. }]) => {}
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    }
+
+    // While bulk transfer is in flight, user edits doc.txt locally.
+    std::fs::write(local.join("doc.txt"), v2).unwrap();
+
+    slave
+        .apply_bulk(
+            BulkHeader {
+                path: p("/src/doc.txt"),
+                checkout_id: "src".into(),
+                want_hash: hash_bytes(v3),
+                encoding: BulkEncoding::Whole,
+                size: v3.len() as u64,
+            },
+            v3,
+        )
+        .unwrap();
+
+    assert_eq!(std::fs::read(local.join("doc.txt")).unwrap(), v3);
+    let sidecar = conflict_sidecar_path(&local, &p("/src/doc.txt"), &hash_bytes(v2));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        v2,
+        "local edit made during bulk pull must be sidecared before apply"
+    );
+}

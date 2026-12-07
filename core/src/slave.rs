@@ -272,6 +272,7 @@ struct PendingApply {
     checkout_id: String,
     path: CanonicalPath,
     new: FileMetadata,
+    accepted_content: Option<ContentHash>,
     retried: bool,
 }
 
@@ -927,7 +928,13 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                     });
                 }
                 let pending = self.pending.remove(&key).expect("pending");
-                self.finish_verified(&pending.checkout_id, pending.path, pending.new, verified)
+                self.finish_verified(
+                    &pending.checkout_id,
+                    pending.path,
+                    pending.new,
+                    pending.accepted_content,
+                    verified,
+                )
             }
             ApplyBulkOutcome::Failed { key, path } => {
                 let Some(pending) = self.pending.get_mut(&key) else {
@@ -1158,7 +1165,10 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
             .pending_pulls
             .remove(&(checkout_id.clone(), path.clone()))
             .is_some();
-        let current = self.meta(&checkout_id, &path)?;
+        let indexed = self.meta(&checkout_id, &path)?;
+        let current = self
+            .live_meta(&checkout_id, &path, indexed.as_ref())?
+            .or(indexed);
         let effective_basis = if was_pending_pull && basis.is_none() {
             self.last_synced(&checkout_id, &path)?
         } else {
@@ -1195,7 +1205,10 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(Reply::Send(Vec::new()));
         }
-        let current = self.meta(&checkout_id, &path)?;
+        let indexed = self.meta(&checkout_id, &path)?;
+        let current = self
+            .live_meta(&checkout_id, &path, indexed.as_ref())?
+            .or(indexed);
         let last_synced = self.last_synced(&checkout_id, &path)?;
         let last_content = self.last_synced_content(&checkout_id, &path)?;
         match decide_master_won_delete(current.as_ref(), basis, last_synced, last_content) {
@@ -1435,6 +1448,11 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
             EntryKind::Dir => return self.finish_apply(checkout_id, path, new, &[]),
             EntryKind::File | EntryKind::Symlink => match self.bodies.fetch(new.content_hash) {
                 ContentBytes::AskSender => {
+                    let accepted_content = self
+                        .live_meta(checkout_id, &path, previous.as_ref())?
+                        .and_then(|meta| {
+                            (meta.kind != EntryKind::Dir).then_some(meta.content_hash)
+                        });
                     let live = if previous.as_ref().is_some_and(|live| live.kind != new.kind) {
                         None
                     } else {
@@ -1449,6 +1467,7 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
                             checkout_id: checkout_id.into(),
                             path: path.clone(),
                             new,
+                            accepted_content,
                             retried: false,
                         },
                         Instant::now(),
@@ -1471,10 +1490,31 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
+        accepted_content: Option<ContentHash>,
         verified: apply::VerifiedContent,
     ) -> Result<Reply, SlaveError> {
         let previous = self.meta(checkout_id, &path)?;
-        if previous
+        let live_now = self.live_meta(checkout_id, &path, previous.as_ref())?;
+        if let Some(live) = &live_now {
+            if live.kind == EntryKind::Dir && new.kind != EntryKind::Dir {
+                self.sidecar_dir_contents(checkout_id, &path)?;
+            } else if live.kind != EntryKind::Dir && live.content_hash != new.content_hash {
+                let agreed = self.last_synced_content(checkout_id, &path)?;
+                if accepted_content != Some(live.content_hash) && agreed != Some(live.content_hash)
+                {
+                    let (local, host) = {
+                        let checkout = self.checkout(checkout_id)?;
+                        let relative = strip_central(&checkout.central, &path)?;
+                        (
+                            checkout.local.clone(),
+                            canonical_to_host(&checkout.local, &relative),
+                        )
+                    };
+                    let sidecar = conflict_sidecar_path(&local, &path, &live.content_hash);
+                    apply::write_sidecar(&host, &sidecar, live.kind)?;
+                }
+            }
+        } else if previous
             .as_ref()
             .is_some_and(|prev| prev.kind == EntryKind::Dir)
             && new.kind != EntryKind::Dir
@@ -1595,6 +1635,16 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         let checkout = self.checkout(checkout_id)?;
         let relative = strip_central(&checkout.central, path)?;
         Ok(canonical_to_host(&checkout.local, &relative))
+    }
+
+    fn live_meta(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        indexed: Option<&FileMetadata>,
+    ) -> Result<Option<FileMetadata>, SlaveError> {
+        let host = self.host_for(checkout_id, path)?;
+        meta::collect_for_rescan(&host, indexed).map_err(SlaveError::io(&host))
     }
 
     fn apply_meta(
