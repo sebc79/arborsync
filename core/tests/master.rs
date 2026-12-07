@@ -2628,3 +2628,64 @@ fn unreadable_central_file_on_watch_event_does_not_delete_or_fanout() {
         "PermissionDenied on master watch must not fan out Delete"
     );
 }
+
+#[test]
+fn master_refuses_delete_and_type_change_of_root() {
+    let sandbox = SyncSandbox::new();
+    let replacement_bytes = b"not-a-dir";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(replacement_bytes), replacement_bytes.to_vec());
+    let mut master = two_slave_master(&sandbox, bodies);
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+
+    let saved = sandbox
+        .central_root()
+        .join(RESERVED_CONFLICTS)
+        .join("kept--0123456789abcdef");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, b"precious-conflict").unwrap();
+
+    let root_meta = master.meta(&p("/")).unwrap().expect("root indexed");
+    match master
+        .handle(
+            BACKUP,
+            ProtocolMessage::Delete {
+                checkout_id: "bak".into(),
+                path: p("/"),
+                basis: file_node(&root_meta),
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::Error { .. }) => {}
+        other => panic!("Delete of / must be rejected with Error, got {other:?}"),
+    }
+    assert!(sandbox.central_root().is_dir());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"precious-conflict");
+
+    let as_file = FileMetadata::file(
+        replacement_bytes.len() as u64,
+        MTIME,
+        0o100644,
+        hash_bytes(replacement_bytes),
+    );
+    match master
+        .handle(
+            BACKUP,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "bak".into(),
+                path: p("/"),
+                new: as_file,
+                basis: Some(file_node(&root_meta)),
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::Error { .. }) => {}
+        other => panic!("FileAnnounce replacing / with a file must be rejected, got {other:?}"),
+    }
+    assert!(sandbox.central_root().is_dir());
+    assert_eq!(std::fs::read(&saved).unwrap(), b"precious-conflict");
+}

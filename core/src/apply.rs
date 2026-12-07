@@ -12,7 +12,7 @@ use filetime::FileTime;
 
 use crate::hash::ContentHash;
 use crate::meta::{EntryKind, FileMetadata, hash_bytes, hash_file};
-use crate::path::{CanonicalPath, RESERVED_TMP, confine_host};
+use crate::path::{CanonicalPath, RESERVED_TMP, confine_host, is_reserved_root_entry};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -379,6 +379,9 @@ pub fn rename_live(
 }
 
 pub fn remove_live(central_root: &Path, path: &CanonicalPath) -> Result<(), ApplyError> {
+    if path.as_str() == "/" {
+        return remove_root_children(central_root);
+    }
     let host = host_in_root(central_root, path)?;
     match fs::symlink_metadata(&host) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -386,6 +389,33 @@ pub fn remove_live(central_root: &Path, path: &CanonicalPath) -> Result<(), Appl
         Ok(md) if md.is_dir() => remove_dir_children_first(&host),
         Ok(_) => fs::remove_file(&host).map_err(at(&host)),
     }
+}
+
+fn remove_root_children(root: &Path) -> Result<(), ApplyError> {
+    match fs::symlink_metadata(root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(at(root)(err)),
+        Ok(md) if !md.is_dir() => return fs::remove_file(root).map_err(at(root)),
+        Ok(_) => {}
+    }
+    for entry in fs::read_dir(root).map_err(at(root))? {
+        let entry = entry.map_err(at(root))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_reserved_root_entry)
+        {
+            continue;
+        }
+        let child = entry.path();
+        match fs::symlink_metadata(&child) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(at(&child)(err)),
+            Ok(md) if md.is_dir() => remove_dir_children_first(&child)?,
+            Ok(_) => fs::remove_file(&child).map_err(at(&child))?,
+        }
+    }
+    Ok(())
 }
 
 pub fn replace_live(

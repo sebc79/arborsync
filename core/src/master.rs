@@ -1668,6 +1668,9 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         if path_is_reserved(&session.central, &path) {
             return Ok(reserved_name(&path));
         }
+        if path.as_str() == "/" && new.kind != EntryKind::Dir {
+            return Ok(invalid_root());
+        }
         if self.overlaps_wipe(&path) {
             return Ok(wiping(&path));
         }
@@ -1880,6 +1883,9 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         if path_is_reserved(&session.central, &path) {
             return Ok(DeleteClass::Reply(reserved_name(&path)));
         }
+        if path.as_str() == "/" {
+            return Ok(DeleteClass::Reply(invalid_root()));
+        }
         let current = self.meta(&path)?;
         if let CasDecision::Reject { current } = decide_cas(current.as_ref(), Some(basis), None) {
             return Ok(DeleteClass::Reply(ProtocolMessage::CasReject {
@@ -1944,6 +1950,9 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         }
         if path_is_reserved(&session.central, &to) {
             return Ok(reserved_name(&to));
+        }
+        if from.as_str() == "/" || to.as_str() == "/" {
+            return Ok(invalid_root());
         }
 
         let current_from = self.meta(&from)?;
@@ -2449,7 +2458,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
     }
 
     fn note_removed(&mut self, path: &CanonicalPath) -> Result<(), MasterError> {
-        if path.has_reserved_root_name() {
+        if path.as_str() == "/" || path.has_reserved_root_name() {
             return Ok(());
         }
         if self.inflight.is_armed(path) {
@@ -2644,6 +2653,13 @@ fn reserved_name(path: &CanonicalPath) -> ProtocolMessage {
     ProtocolMessage::Error {
         code: "reserved_name".into(),
         message: path.as_str().into(),
+    }
+}
+
+fn invalid_root() -> ProtocolMessage {
+    ProtocolMessage::Error {
+        code: "invalid_root".into(),
+        message: "cannot delete or replace root /".into(),
     }
 }
 

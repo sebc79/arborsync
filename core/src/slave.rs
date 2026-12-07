@@ -1247,6 +1247,10 @@ impl<S: Storage, C: ContentHook> Slave<S, C> {
         {
             return Ok(Reply::Send(Vec::new()));
         }
+        let central = self.checkout(&checkout_id)?.central.clone();
+        if from == central || to == central {
+            return Ok(Reply::Send(Vec::new()));
+        }
         let from_local = self.meta(&checkout_id, &from)?;
         let to_local = self.meta(&checkout_id, &to)?;
         let last_synced_from = self.last_synced(&checkout_id, &from)?;

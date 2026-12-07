@@ -2392,3 +2392,58 @@ fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
         "local edit made during bulk pull must be sidecared before apply"
     );
 }
+
+#[test]
+fn deleting_checkout_central_preserves_checkout_dir_and_conflicts_sidecars() {
+    let sandbox = SyncSandbox::new();
+    let synced = b"synced-file";
+    let unsynced = b"unsynced-local-file";
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash_bytes(synced), synced.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/hello.txt"),
+            new: FileMetadata::file(synced.len() as u64, MTIME, 0o100644, hash_bytes(synced)),
+            basis: None,
+        })
+        .unwrap();
+    sandbox.tree(&local).file("unsynced.txt", unsynced);
+    slave
+        .note_local("src", LocalEvent::Changed(p("/src/unsynced.txt")))
+        .unwrap();
+
+    // Existing historical conflict sidecar inside checkout's .arborsync-conflicts.
+    let prior_sidecar = local
+        .join(RESERVED_CONFLICTS)
+        .join("src/older.txt--0123456789abcdef");
+    std::fs::create_dir_all(prior_sidecar.parent().unwrap()).unwrap();
+    std::fs::write(&prior_sidecar, b"historical-conflict").unwrap();
+
+    let src_meta = slave.meta("src", &p("/src")).unwrap().expect("/src indexed");
+    slave
+        .handle(ProtocolMessage::Delete {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            basis: file_node(&src_meta),
+        })
+        .unwrap();
+
+    assert!(local.is_dir(), "checkout root directory must remain on disk");
+    assert!(!local.join("hello.txt").exists());
+    assert!(!local.join("unsynced.txt").exists());
+    assert_eq!(
+        std::fs::read(&prior_sidecar).unwrap(),
+        b"historical-conflict",
+        "pre-existing conflict sidecars must not be deleted"
+    );
+    let new_sidecar = conflict_sidecar_path(&local, &p("/src/unsynced.txt"), &hash_bytes(unsynced));
+    assert_eq!(
+        std::fs::read(&new_sidecar).unwrap(),
+        unsynced,
+        "unsynced file under deleted checkout root must stay sidecared"
+    );
+}
