@@ -9,10 +9,7 @@ use crate::apply;
 use crate::index::{self, LastSynced, LeafChange};
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
-use crate::path::{
-    CanonicalPath, PathError, canonical_to_host, confine_host, is_reserved_root_entry,
-    strip_central,
-};
+use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
 use crate::storage::{CheckoutId, RedbStorage, RestoreMark};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,44 +313,36 @@ fn collect_tree(
     host_root: &Path,
     prefix: &CanonicalPath,
 ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
-    match fs::symlink_metadata(host_root) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => return Err(io_at(host_root, err)),
-        Ok(_) => {}
-    }
     let mut out = BTreeMap::new();
-    walk(host_root, prefix, prefix, &mut out)?;
-    Ok(out)
-}
-
-fn walk(
-    host: &Path,
-    path: &CanonicalPath,
-    prefix: &CanonicalPath,
-    out: &mut BTreeMap<CanonicalPath, FileMetadata>,
-) -> Result<(), RestoreError> {
-    let Some(meta) = meta::collect_from_path(host).map_err(|err| io_at(host, err))? else {
-        return Ok(());
+    let Some(root_meta) = meta::collect_from_path(host_root).map_err(|err| io_at(host_root, err))?
+    else {
+        return Ok(out);
     };
-    out.insert(path.clone(), meta.clone());
-    if meta.kind != EntryKind::Dir {
-        return Ok(());
+    let is_dir = root_meta.kind == EntryKind::Dir;
+    out.insert(prefix.clone(), root_meta);
+    if is_dir {
+        crate::crawl::walk_children(
+            host_root,
+            prefix,
+            prefix,
+            prefix.as_str() == "/",
+            false,
+            false,
+            io_at,
+            RestoreError::from,
+            |child, host_child| {
+                let Some(meta) =
+                    meta::collect_from_path(&host_child).map_err(|err| io_at(&host_child, err))?
+                else {
+                    return Ok(false);
+                };
+                let descend = meta.kind == EntryKind::Dir;
+                out.insert(child, meta);
+                Ok(descend)
+            },
+        )?;
     }
-    let entries = fs::read_dir(host).map_err(|err| io_at(host, err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| io_at(host, err))?;
-        let raw = entry.file_name();
-        let Some(name) = raw.to_str() else {
-            log::warn!("skipping non-UTF-8 name under {}", host.display());
-            continue;
-        };
-        if prefix.as_str() == "/" && path.as_str() == "/" && is_reserved_root_entry(name) {
-            continue;
-        }
-        let child = crate::path::join_central(path, name)?;
-        walk(&entry.path(), &child, prefix, out)?;
-    }
-    Ok(())
+    Ok(out)
 }
 
 fn apply_disk(

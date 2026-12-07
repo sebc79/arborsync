@@ -23,8 +23,7 @@ use crate::keys::format_hex_key;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::{
-    CanonicalPath, EntryName, PathError, canonical_to_host, confine_host, is_reserved_root_entry,
-    join_central, strip_central,
+    CanonicalPath, EntryName, PathError, canonical_to_host, confine_host, strip_central,
 };
 use crate::peers::{self, Pace, PeerName, PeerView, QueueDepth};
 use crate::protocol::{
@@ -1098,7 +1097,7 @@ impl<C: ContentHook> Master<C> {
     }
 
     pub fn rescan(&mut self) -> Result<(), MasterError> {
-        let walk = self.walk_central_stats()?;
+        let walk = survey_central(&self.central_root, &self.store)?;
         let plan = self.adopt_survey(walk)?;
         for need in plan.hash {
             self.hashing.remove(&need.key);
@@ -2247,39 +2246,25 @@ impl<C: ContentHook> Master<C> {
 
     fn plan_existing_children(&mut self, dir: &CanonicalPath) -> Result<HashPlan, MasterError> {
         let mut plan = HashPlan::default();
-        let mut pending = vec![dir.clone()];
-        while let Some(dir) = pending.pop() {
-            let host = canonical_to_host(&self.central_root, &dir);
-            let entries = match fs::read_dir(&host) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!("skipping {}: permission denied", host.display());
-                    continue;
-                }
-                Err(err) => return Err(MasterError::io(&host)(err)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(MasterError::io(&host))?;
-                let raw = entry.file_name();
-                let Some(name) = raw.to_str() else {
-                    log::warn!("skipping non-UTF-8 name under {}", host.display());
-                    continue;
-                };
-                if dir.as_str() == "/" && is_reserved_root_entry(name) {
-                    continue;
-                }
-                let child = join_central(&dir, name)?;
-                let host_child = entry.path();
+        let root = self.central_root.clone();
+        crate::crawl::walk_children(
+            &root,
+            &CanonicalPath::root(),
+            dir,
+            true,
+            false,
+            true,
+            |p, err| MasterError::io(p)(err),
+            MasterError::from,
+            |child, host_child| {
                 let previous = self.meta(&child)?;
                 match meta::inspect_for_hash(&host_child, previous.as_ref())
                     .map_err(MasterError::io(&host_child))?
                 {
                     Inspected::Ready(found) => {
                         let is_dir = found.kind == EntryKind::Dir;
-                        self.note_present(child.clone(), found)?;
-                        if is_dir {
-                            pending.push(child);
-                        }
+                        self.note_present(child, found)?;
+                        Ok(is_dir)
                     }
                     Inspected::NeedHash(host) => {
                         let key = HashKey::Central(child);
@@ -2289,11 +2274,12 @@ impl<C: ContentHook> Master<C> {
                             host,
                             previous,
                         });
+                        Ok(false)
                     }
-                    Inspected::Absent | Inspected::Skipped => {}
+                    Inspected::Absent | Inspected::Skipped => Ok(false),
                 }
-            }
-        }
+            },
+        )?;
         Ok(plan)
     }
 
@@ -2477,15 +2463,6 @@ impl<C: ContentHook> Master<C> {
         self.commit(&Origin::Local, path, None, Some(&previous))
     }
 
-    fn walk_central_stats(&self) -> Result<CentralWalk, MasterError> {
-        survey_central(&self.central_root, &self.store)
-    }
-
-    #[allow(dead_code)]
-    fn walk_central(&self) -> Result<BTreeMap<CanonicalPath, FileMetadata>, MasterError> {
-        self.walk_prefix(&CanonicalPath::root())
-    }
-
     fn walk_prefix(
         &self,
         start: &CanonicalPath,
@@ -2498,41 +2475,27 @@ impl<C: ContentHook> Master<C> {
         {
             found.insert(start.clone(), root);
         }
-        let mut pending = vec![start.clone()];
-        while let Some(dir) = pending.pop() {
-            let host = canonical_to_host(&self.central_root, &dir);
-            let entries = match fs::read_dir(&host) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!("skipping {}: permission denied", host.display());
-                    continue;
-                }
-                Err(err) => return Err(MasterError::io(&host)(err)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(MasterError::io(&host))?;
-                let raw = entry.file_name();
-                let Some(name) = raw.to_str() else {
-                    log::warn!("skipping non-UTF-8 name under {}", host.display());
-                    continue;
-                };
-                if dir.as_str() == "/" && is_reserved_root_entry(name) {
-                    continue;
-                }
-                let child = join_central(&dir, name)?;
-                let host_child = entry.path();
+        crate::crawl::walk_children(
+            &self.central_root,
+            &CanonicalPath::root(),
+            start,
+            true,
+            false,
+            true,
+            |p, err| MasterError::io(p)(err),
+            MasterError::from,
+            |child, host_child| {
                 let previous = self.meta(&child)?;
                 let Some(meta) = meta::collect_for_rescan(&host_child, previous.as_ref())
                     .map_err(MasterError::io(&host_child))?
                 else {
-                    continue;
+                    return Ok(false);
                 };
-                if meta.kind == EntryKind::Dir {
-                    pending.push(child.clone());
-                }
+                let is_dir = meta.kind == EntryKind::Dir;
                 found.insert(child, meta);
-            }
-        }
+                Ok(is_dir)
+            },
+        )?;
         Ok(found)
     }
 }
@@ -2546,52 +2509,37 @@ pub fn recompute_index(store: &RedbStorage) -> Result<bool, RedbStoreError> {
 pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, MasterError> {
     let mut ready = BTreeMap::new();
     let mut needs = Vec::new();
-    let root_prev = master_meta(store, &CanonicalPath::root())?;
+    let root_path = CanonicalPath::root();
+    let root_prev = master_meta(store, &root_path)?;
     match meta::inspect_for_hash(root, root_prev.as_ref()).map_err(MasterError::io(root))? {
         Inspected::Ready(found) => {
-            ready.insert(CanonicalPath::root(), found);
+            ready.insert(root_path.clone(), found);
         }
-        Inspected::NeedHash(host) => {
-            needs.push(HashNeed {
-                key: HashKey::Central(CanonicalPath::root()),
-                host,
-                previous: root_prev,
-            });
-        }
+        Inspected::NeedHash(host) => needs.push(HashNeed {
+            key: HashKey::Central(root_path.clone()),
+            host,
+            previous: root_prev,
+        }),
         Inspected::Absent | Inspected::Skipped => {}
     }
-    let mut pending = vec![CanonicalPath::root()];
-    while let Some(dir) = pending.pop() {
-        let host = canonical_to_host(root, &dir);
-        let entries = match fs::read_dir(&host) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("skipping {}: permission denied", host.display());
-                continue;
-            }
-            Err(err) => return Err(MasterError::io(&host)(err)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(MasterError::io(&host))?;
-            let raw = entry.file_name();
-            let Some(name) = raw.to_str() else {
-                log::warn!("skipping non-UTF-8 name under {}", host.display());
-                continue;
-            };
-            if dir.as_str() == "/" && is_reserved_root_entry(name) {
-                continue;
-            }
-            let child = join_central(&dir, name)?;
-            let host_child = entry.path();
+    crate::crawl::walk_children(
+        root,
+        &root_path,
+        &root_path,
+        true,
+        false,
+        true,
+        |p, err| MasterError::io(p)(err),
+        MasterError::from,
+        |child, host_child| {
             let previous = master_meta(store, &child)?;
             match meta::inspect_for_hash(&host_child, previous.as_ref())
                 .map_err(MasterError::io(&host_child))?
             {
                 Inspected::Ready(found) => {
-                    if found.kind == EntryKind::Dir {
-                        pending.push(child.clone());
-                    }
+                    let is_dir = found.kind == EntryKind::Dir;
                     ready.insert(child, found);
+                    Ok(is_dir)
                 }
                 Inspected::NeedHash(host) => {
                     needs.push(HashNeed {
@@ -2599,11 +2547,12 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                         host,
                         previous,
                     });
+                    Ok(false)
                 }
-                Inspected::Absent | Inspected::Skipped => {}
+                Inspected::Absent | Inspected::Skipped => Ok(false),
             }
-        }
-    }
+        },
+    )?;
     Ok(CentralWalk { ready, needs })
 }
 

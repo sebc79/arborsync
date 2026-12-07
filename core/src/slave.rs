@@ -17,7 +17,7 @@ use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::{
     CanonicalPath, EntryName, PathError, canonical_to_host, confine_host, conflict_sidecar_path,
-    is_reserved_root_entry, join_central, local_paths_overlap, strip_central,
+    join_central, local_paths_overlap, strip_central,
 };
 use crate::peers::{self, PeerView, QueueDepth};
 use crate::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage, RestoreEpoch};
@@ -1812,50 +1812,31 @@ impl<C: ContentHook> Slave<C> {
             let checkout = self.checkout(checkout_id)?;
             (checkout.local.clone(), checkout.central.clone())
         };
-        let mut pending = vec![dir_path.clone()];
-        while let Some(dir) = pending.pop() {
-            let relative = strip_central(&central, &dir)?;
-            let host = canonical_to_host(&local, &relative);
-            let entries = match fs::read_dir(&host) {
-                Ok(entries) => entries,
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound
-                        || err.kind() == io::ErrorKind::NotADirectory
-                        || err.kind() == io::ErrorKind::PermissionDenied =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(SlaveError::io(&host)(err)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(SlaveError::io(&host))?;
-                let raw = entry.file_name();
-                let Some(name) = raw.to_str() else {
-                    continue;
-                };
-                if relative.as_str() == "/" && is_reserved_root_entry(name) {
-                    continue;
-                }
-                let child = join_central(&dir, name)?;
-                let child_host = entry.path();
+        crate::crawl::walk_children(
+            &local,
+            &central,
+            dir_path,
+            true,
+            true,
+            true,
+            |p, err| SlaveError::io(p)(err),
+            SlaveError::from,
+            |child, child_host| {
                 let Some(live) =
                     meta::collect_from_path(&child_host).map_err(SlaveError::io(&child_host))?
                 else {
-                    continue;
+                    return Ok(false);
                 };
                 if live.kind == EntryKind::Dir {
-                    pending.push(child);
-                    continue;
+                    return Ok(true);
                 }
-                let agreed = self.last_synced_content(checkout_id, &child)?;
-                if agreed == Some(live.content_hash) {
-                    continue;
+                if self.last_synced_content(checkout_id, &child)? != Some(live.content_hash) {
+                    let sidecar = conflict_sidecar_path(&local, &child, &live.content_hash);
+                    apply::write_sidecar(&child_host, &sidecar, live.kind)?;
                 }
-                let sidecar = conflict_sidecar_path(&local, &child, &live.content_hash);
-                apply::write_sidecar(&child_host, &sidecar, live.kind)?;
-            }
-        }
-        Ok(())
+                Ok(false)
+            },
+        )
     }
 
     fn write_last_synced(
@@ -2556,31 +2537,16 @@ impl<C: ContentHook> Slave<C> {
             (checkout.local.clone(), checkout.central.clone())
         };
         let mut plan = HashPlan::default();
-        let mut pending = vec![dir.clone()];
-        while let Some(dir) = pending.pop() {
-            let relative = strip_central(&central, &dir)?;
-            let host = canonical_to_host(&local, &relative);
-            let entries = match fs::read_dir(&host) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!("skipping {}: permission denied", host.display());
-                    continue;
-                }
-                Err(err) => return Err(SlaveError::io(&host)(err)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(SlaveError::io(&host))?;
-                let raw = entry.file_name();
-                let Some(name) = raw.to_str() else {
-                    log::warn!("skipping non-UTF-8 name under {}", host.display());
-                    continue;
-                };
-                if relative.as_str() == "/" && is_reserved_root_entry(name) {
-                    continue;
-                }
-                let child = join_central(&dir, name)?;
-                let child_rel = strip_central(&central, &child)?;
-                let host_child = canonical_to_host(&local, &child_rel);
+        crate::crawl::walk_children(
+            &local,
+            &central,
+            dir,
+            true,
+            false,
+            true,
+            |p, err| SlaveError::io(p)(err),
+            SlaveError::from,
+            |child, host_child| {
                 let previous = self.meta(checkout_id, &child)?;
                 match meta::inspect_for_hash(&host_child, previous.as_ref())
                     .map_err(SlaveError::io(&host_child))?
@@ -2588,10 +2554,8 @@ impl<C: ContentHook> Slave<C> {
                     Inspected::Ready(found) => {
                         let is_dir = found.kind == EntryKind::Dir;
                         plan.send
-                            .extend(self.announce_live(checkout_id, child.clone(), found)?);
-                        if is_dir {
-                            pending.push(child);
-                        }
+                            .extend(self.announce_live(checkout_id, child, found)?);
+                        Ok(is_dir)
                     }
                     Inspected::NeedHash(host) => {
                         plan.append(self.enqueue_hash(HashNeed {
@@ -2602,11 +2566,12 @@ impl<C: ContentHook> Slave<C> {
                             host,
                             previous,
                         }));
+                        Ok(false)
                     }
-                    Inspected::Absent | Inspected::Skipped => {}
+                    Inspected::Absent | Inspected::Skipped => Ok(false),
                 }
-            }
-        }
+            },
+        )?;
         Ok(plan)
     }
 

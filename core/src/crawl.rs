@@ -8,6 +8,7 @@ use crate::merkle::DirChild;
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::{
     CanonicalPath, EntryName, PathError, canonical_to_host, is_reserved_root_entry, join_central,
+    strip_central,
 };
 use crate::protocol::ProtocolMessage;
 use crate::storage::CheckoutId;
@@ -222,35 +223,17 @@ impl RescanWalk {
         if self.inflight_stat > 0 {
             return Ok(Vec::new());
         }
-        let mut used = 0;
         let mut needs = Vec::new();
-        while used < budget {
+        while needs.len() < budget {
             if let Some(open) = &mut self.open {
                 if let Some((name, host_child)) = open.remaining.pop() {
-                    let rel_child = match join_central(&open.rel, &name) {
-                        Ok(path) => path,
-                        Err(err) => {
-                            self.inflight_stat = self.inflight_stat.saturating_sub(needs.len());
-                            return Err(WalkError::Path(err));
-                        }
-                    };
-                    let child = match join_central(
+                    let rel_child = join_central(&open.rel, &name).map_err(WalkError::Path)?;
+                    let child = join_central(
                         &self.central,
                         rel_child.as_str().trim_start_matches('/'),
-                    ) {
-                        Ok(path) => path,
-                        Err(err) => {
-                            self.inflight_stat = self.inflight_stat.saturating_sub(needs.len());
-                            return Err(WalkError::Path(err));
-                        }
-                    };
-                    let prior = match previous(&child) {
-                        Ok(prior) => prior,
-                        Err(err) => {
-                            self.inflight_stat = self.inflight_stat.saturating_sub(needs.len());
-                            return Err(WalkError::Index(err));
-                        }
-                    };
+                    )
+                    .map_err(WalkError::Path)?;
+                    let prior = previous(&child).map_err(WalkError::Index)?;
                     needs.push(RescanStat {
                         checkout_id: self.checkout_id.clone(),
                         child,
@@ -258,37 +241,29 @@ impl RescanWalk {
                         host: host_child,
                         prior,
                     });
-                    self.inflight_stat += 1;
-                    used += 1;
                     continue;
                 }
                 self.open = None;
             }
             let Some(rel_dir) = self.pending.pop() else {
-                return Ok(needs);
+                break;
             };
             let host = canonical_to_host(&self.local, &rel_dir);
             let remaining = match read_dir_names(&host, rel_dir.as_str() == "/") {
                 Ok(names) => names,
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound
-                        || err.kind() == io::ErrorKind::PermissionDenied =>
-                {
-                    if err.kind() == io::ErrorKind::PermissionDenied {
-                        log::warn!("skipping {}: permission denied", host.display());
-                    }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!("skipping {}: permission denied", host.display());
                     continue;
                 }
-                Err(source) => {
-                    self.inflight_stat = self.inflight_stat.saturating_sub(needs.len());
-                    return Err(WalkError::Io { path: host, source });
-                }
+                Err(source) => return Err(WalkError::Io { path: host, source }),
             };
             self.open = Some(OpenDir {
                 rel: rel_dir,
                 remaining,
             });
         }
+        self.inflight_stat += needs.len();
         Ok(needs)
     }
 
@@ -339,21 +314,11 @@ impl RescanWalk {
             }
             let total = needs.len();
             for (i, need) in needs.into_iter().enumerate() {
-                let stated = need.inspect();
-                if let Err(source) = stated.result {
-                    let remaining = total - i;
-                    self.inflight_stat = self.inflight_stat.saturating_sub(remaining);
-                    return Err(WalkError::Io {
-                        path: stated.stat.host,
-                        source,
-                    });
-                }
-                match self.apply_stated(stated) {
+                match self.apply_stated(need.inspect()) {
                     Ok(Some(row)) => newly.push(row),
                     Ok(None) => {}
                     Err(WalkError::Io { path, source }) => {
-                        let remaining = total - i - 1;
-                        self.inflight_stat = self.inflight_stat.saturating_sub(remaining);
+                        self.inflight_stat = self.inflight_stat.saturating_sub(total - i - 1);
                         return Err(WalkError::Io { path, source });
                     }
                     Err(WalkError::Index(_)) | Err(WalkError::Path(_)) => unreachable!(),
@@ -363,6 +328,48 @@ impl RescanWalk {
         }
         Ok(newly)
     }
+}
+
+pub(crate) fn walk_children<E>(
+    root: &Path,
+    central: &CanonicalPath,
+    start: &CanonicalPath,
+    skip_reserved_at_root: bool,
+    skip_missing_or_not_dir: bool,
+    skip_eperm: bool,
+    mut on_io: impl FnMut(&Path, io::Error) -> E,
+    mut on_path: impl FnMut(PathError) -> E,
+    mut visit: impl FnMut(CanonicalPath, PathBuf) -> Result<bool, E>,
+) -> Result<(), E> {
+    let mut pending = vec![start.clone()];
+    while let Some(dir) = pending.pop() {
+        let rel = strip_central(central, &dir).map_err(&mut on_path)?;
+        let host = canonical_to_host(root, &rel);
+        let entries = match read_dir_names(&host, skip_reserved_at_root && rel.as_str() == "/") {
+            Ok(entries) => entries,
+            Err(err) if skip_eperm && err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                continue;
+            }
+            Err(err)
+                if skip_missing_or_not_dir
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(on_io(&host, err)),
+        };
+        for (name, host_child) in entries {
+            let child = join_central(&dir, &name).map_err(&mut on_path)?;
+            if visit(child.clone(), host_child)? {
+                pending.push(child);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_dir_names(
