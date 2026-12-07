@@ -876,7 +876,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         header: BulkHeader,
     ) -> Result<ApplyBulkPlan, MasterError> {
         let key = (header.checkout_id.clone(), header.path.clone());
-        if self.inside_wipe(&header.path) {
+        if self.overlaps_wipe(&header.path) {
             self.pending.remove(&key);
             return Ok(ApplyBulkPlan::Done(Reply::Send(wiping(&header.path))));
         }
@@ -917,6 +917,10 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                 verified,
                 want_hash,
             } => {
+                if self.overlaps_wipe(&key.1) {
+                    self.pending.remove(&key);
+                    return Ok(Reply::Send(wiping(&key.1)));
+                }
                 let Some(pending) = self.pending.get(&key) else {
                     return self.accept_if_live_matches(&BulkHeader {
                         checkout_id: key.0,
@@ -970,6 +974,10 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
                 }))
             }
             ApplyBulkOutcome::Failed { key, path } => {
+                if self.overlaps_wipe(&path) {
+                    self.pending.remove(&key);
+                    return Ok(Reply::Send(wiping(&path)));
+                }
                 let Some(pending) = self.pending.get_mut(&key) else {
                     return Ok(Reply::Send(ProtocolMessage::Error {
                         code: "unknown_transfer".into(),

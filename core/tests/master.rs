@@ -2689,3 +2689,93 @@ fn master_refuses_delete_and_type_change_of_root() {
     assert!(sandbox.central_root().is_dir());
     assert_eq!(std::fs::read(&saved).unwrap(), b"precious-conflict");
 }
+
+#[test]
+fn finish_apply_bulk_rejects_when_path_overlaps_active_wipe() {
+    use arborsync_core::master::ApplyBulkPlan;
+    use std::io::Write;
+
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+
+    let dir_meta = dir();
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/dir"),
+                new: dir_meta.clone(),
+                basis: None,
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasAccept { .. }) => {}
+        other => panic!("expected CasAccept for /src/dir, got {other:?}"),
+    }
+
+    // Backup announces a create under /src/dir; master asks for bytes and parks PendingApply.
+    let body = b"brand-new-file";
+    let new_meta = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body));
+    match master
+        .handle(
+            BACKUP,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "bak".into(),
+                path: p("/src/dir/new.txt"),
+                new: new_meta,
+                basis: None,
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    }
+
+    // Backup starts bulk transfer BEFORE the wipe begins.
+    let ApplyBulkPlan::Reconstruct(job) = master
+        .prepare_apply_bulk(
+            BACKUP,
+            BulkHeader {
+                path: p("/src/dir/new.txt"),
+                checkout_id: "bak".into(),
+                want_hash: hash_bytes(body),
+                encoding: BulkEncoding::Whole,
+                size: body.len() as u64,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Reconstruct plan");
+    };
+    let mut stage = job.open_stage().unwrap();
+    stage.write_all(body).unwrap();
+    let outcome = job.complete_whole(stage);
+
+    // While the bulk stream was finishing, Alice deletes /src/dir, starting a background wipe.
+    let PreparedDelete::Reclaim { root, path, .. } = master
+        .prepare_delete(ALICE, "src".into(), p("/src/dir"), file_node(&dir_meta))
+        .unwrap()
+    else {
+        panic!("expected Reclaim");
+    };
+
+    // Bulk finishes while /src/dir is still being reclaimed in the background.
+    match master.finish_apply_bulk(BACKUP, outcome).unwrap() {
+        Reply::Send(ProtocolMessage::Error { code, .. }) => assert_eq!(code, "wiping"),
+        other => panic!("finish_apply_bulk during active wipe must return wiping, got {other:?}"),
+    }
+    assert!(!sandbox.central_root().join("src/dir/new.txt").exists());
+    assert_eq!(master.meta(&p("/src/dir/new.txt")).unwrap(), None);
+
+    reclaim_tree(&root, &path).unwrap();
+    master.finish_wipe(&path);
+}
