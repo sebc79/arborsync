@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 
 use crate::hash::{DirNode, SubtreeRoot};
 use crate::merkle::{
@@ -26,7 +27,7 @@ pub struct LeafChange<'a> {
 /// First load uses `range_meta_children` (direct children only).
 #[derive(Clone, Debug, Default)]
 pub struct DirChildren {
-    by_parent: HashMap<CanonicalPath, DirKids>,
+    by_parent: BTreeMap<CanonicalPath, DirKids>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,7 +39,6 @@ struct DirKids {
 
 #[derive(Clone, Debug)]
 struct ChildSlot {
-    path: CanonicalPath,
     kind: EntryKind,
     node: [u8; 32],
     encode_off: usize,
@@ -70,7 +70,7 @@ impl DirKids {
         self.concat[hash_off..hash_off + 32].copy_from_slice(node);
     }
 
-    fn upsert(&mut self, path: CanonicalPath, kind: EntryKind, node: &[u8; 32], mark_stale: bool) {
+    fn upsert(&mut self, path: &CanonicalPath, kind: EntryKind, node: &[u8; 32], mark_stale: bool) {
         let Ok(name) = EntryName::parse(path.name()) else {
             return;
         };
@@ -86,7 +86,6 @@ impl DirKids {
             self.by_name.insert(
                 name,
                 ChildSlot {
-                    path,
                     kind,
                     node: *node,
                     encode_off: 0,
@@ -95,16 +94,10 @@ impl DirKids {
             self.concat_stale = true;
             return;
         }
-        self.splice_new(name, path, kind, *node);
+        self.splice_new(name, kind, *node);
     }
 
-    fn splice_new(
-        &mut self,
-        name: EntryName,
-        path: CanonicalPath,
-        kind: EntryKind,
-        node: [u8; 32],
-    ) {
+    fn splice_new(&mut self, name: EntryName, kind: EntryKind, node: [u8; 32]) {
         let mut encoded = Vec::new();
         encode_dir_entry(&mut encoded, kind, &name, &node);
         let added = encoded.len();
@@ -123,7 +116,6 @@ impl DirKids {
         self.by_name.insert(
             name,
             ChildSlot {
-                path,
                 kind,
                 node,
                 encode_off: off,
@@ -171,7 +163,6 @@ impl DirChildren {
             kids.by_name.insert(
                 name,
                 ChildSlot {
-                    path,
                     kind: meta.kind,
                     node,
                     encode_off: 0,
@@ -190,7 +181,7 @@ impl DirChildren {
                     if let Some(kids) = self.by_parent.get_mut(&parent) {
                         if kids.kind_of(path) != Some(EntryKind::Dir) {
                             kids.upsert(
-                                path.clone(),
+                                path,
                                 EntryKind::Dir,
                                 empty_dir_node().as_bytes(),
                                 mark_stale,
@@ -201,17 +192,10 @@ impl DirChildren {
                 self.by_parent.entry(path.clone()).or_default();
             }
             Some(meta) => {
-                if self.by_parent.contains_key(path) {
-                    self.drop_tree(path);
-                }
+                self.drop_subtree(path);
                 if let Some(parent) = path.parent() {
                     if let Some(kids) = self.by_parent.get_mut(&parent) {
-                        kids.upsert(
-                            path.clone(),
-                            meta.kind,
-                            file_node(meta).as_bytes(),
-                            mark_stale,
-                        );
+                        kids.upsert(path, meta.kind, file_node(meta).as_bytes(), mark_stale);
                     }
                 }
             }
@@ -219,18 +203,30 @@ impl DirChildren {
         }
     }
 
+    fn drop_subtree(&mut self, prefix: &CanonicalPath) {
+        if prefix.as_str() == "/" {
+            self.by_parent.clear();
+            return;
+        }
+        self.by_parent.remove(prefix);
+        let mut start = String::with_capacity(prefix.as_str().len() + 1);
+        start.push_str(prefix.as_str());
+        start.push('/');
+        let mut end = String::with_capacity(prefix.as_str().len() + 1);
+        end.push_str(prefix.as_str());
+        end.push('0');
+        let doomed: Vec<CanonicalPath> = self
+            .by_parent
+            .range::<str, _>((Bound::Included(start.as_str()), Bound::Excluded(end.as_str())))
+            .map(|(dir, _)| dir.clone())
+            .collect();
+        for dir in doomed {
+            self.by_parent.remove(&dir);
+        }
+    }
+
     fn drop_tree(&mut self, prefix: &CanonicalPath) {
-        self.by_parent.retain(|dir, kids| {
-            if prefix.covers(dir) {
-                return false;
-            }
-            let before = kids.by_name.len();
-            kids.by_name.retain(|_, slot| !prefix.covers(&slot.path));
-            if kids.by_name.len() != before {
-                kids.concat_stale = true;
-            }
-            true
-        });
+        self.drop_subtree(prefix);
         if let Some(parent) = prefix.parent() {
             if let Some(kids) = self.by_parent.get_mut(&parent) {
                 kids.remove_path(prefix);
@@ -660,7 +656,7 @@ mod tests {
         let ck = CheckoutId::master();
         let mut cache = DirChildren::default();
         let mut kids = DirKids::default();
-        kids.upsert(p("/ghost.txt"), EntryKind::File, &[9; 32], false);
+        kids.upsert(&p("/ghost.txt"), EntryKind::File, &[9; 32], false);
         cache.by_parent.insert(CanonicalPath::root(), kids);
         let path = p("/real.txt");
         let meta = file(1);
@@ -1278,5 +1274,53 @@ mod tests {
                 .by_name
                 .contains_key(&EntryName::parse("nested.txt").unwrap())
         );
+    }
+
+    #[test]
+    fn dir_to_file_to_dir_drops_cached_descendants_even_when_parent_was_not_cached() {
+        let store = MemoryStorage::new();
+        let ck = CheckoutId::new("src");
+        let dir_meta = FileMetadata::directory(0, 0o040755);
+        let dir = p("/src/a");
+        let sub = p("/src/a/sub");
+        let ghost = p("/src/a/sub/ghost.txt");
+        let sibling_dir = p("/src/a-2");
+        let sibling_file = p("/src/a-2/keep.txt");
+
+        // Populate store with /src/a/sub/ghost.txt and a sorting sibling /src/a-2/keep.txt.
+        commit_cold(&store, &ck, &p("/src"), Some(&dir_meta), LastSynced::AdoptLeaf).unwrap();
+        commit_cold(&store, &ck, &dir, Some(&dir_meta), LastSynced::AdoptLeaf).unwrap();
+        commit_cold(&store, &ck, &sub, Some(&dir_meta), LastSynced::AdoptLeaf).unwrap();
+        commit_cold(&store, &ck, &ghost, Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
+        commit_cold(&store, &ck, &sibling_dir, Some(&dir_meta), LastSynced::AdoptLeaf).unwrap();
+        commit_cold(&store, &ck, &sibling_file, Some(&file(9)), LastSynced::AdoptLeaf).unwrap();
+
+        // Warm cache with /src/a/sub and /src/a-2, without /src/a itself in by_parent.
+        let mut cache = DirChildren::default();
+        cache.ensure_loaded(&store, &ck, &sub).unwrap();
+        cache.ensure_loaded(&store, &ck, &sibling_dir).unwrap();
+        assert!(!cache.by_parent.contains_key(&dir));
+        assert!(cache.by_parent.contains_key(&sub));
+
+        // Replace /src/a (Dir) with a File — purges /src/a/sub/ghost.txt from store
+        // and must also drop the cached descendant /src/a/sub from DirChildren.
+        commit_leaf_with(&store, &ck, &dir, Some(&file(2)), LastSynced::AdoptLeaf, &mut cache)
+            .unwrap();
+        assert!(
+            !cache.by_parent.contains_key(&sub),
+            "cached descendant /src/a/sub must be dropped when /src/a becomes a file"
+        );
+        assert!(
+            cache.by_parent.contains_key(&sibling_dir),
+            "sorting sibling /src/a-2 must remain cached"
+        );
+
+        // Recreate /src/a and /src/a/sub as empty directories; /src/a/sub must hash empty.
+        commit_leaf_with(&store, &ck, &dir, Some(&dir_meta), LastSynced::AdoptLeaf, &mut cache)
+            .unwrap();
+        commit_leaf_with(&store, &ck, &sub, Some(&dir_meta), LastSynced::AdoptLeaf, &mut cache)
+            .unwrap();
+        assert_eq!(store.get_dir_node(&ck, &sub).unwrap(), Some(empty_dir_node()));
+        assert!(committed_dirs_match(&store, &ck, &[p("/"), p("/src"), dir, sub, sibling_dir]).unwrap());
     }
 }

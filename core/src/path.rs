@@ -33,6 +33,12 @@ pub enum PathError {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CanonicalPath(String);
 
+impl std::borrow::Borrow<str> for CanonicalPath {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl CanonicalPath {
     pub fn root() -> Self {
         Self("/".into())
