@@ -20,7 +20,6 @@ use arborsync_core::slave::{
     fulfill_from_host, serve_peers,
 };
 use arborsync_core::status::SlaveStatus;
-use arborsync_core::storage::Storage;
 use arborsync_core::transport::{
     SessionFrame, Transport, TransportError, client_endpoint, connect, copy_bulk_body,
     read_bulk_header, stream_err,
@@ -36,7 +35,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::reload::{apply_file_log_level, spawn_config_watch};
 
-type SharedSlave = Arc<Mutex<Slave<RedbStorage, WholeFileLater>>>;
+type SharedSlave = Arc<Mutex<Slave<WholeFileLater>>>;
 
 const HASH_DONE_BATCH: usize = 64;
 

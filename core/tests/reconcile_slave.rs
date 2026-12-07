@@ -7,8 +7,8 @@ use arborsync_core::meta::{self, FileMetadata, hash_bytes};
 use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
 use arborsync_core::protocol::{CheckoutAck, ProtocolMessage, RestoreEpoch};
 use arborsync_core::slave::{MemoryContent, Reply, RescanStat, Slave};
-use arborsync_core::storage::{CheckoutId, Storage, WriteBatch};
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, name, p};
+use arborsync_core::storage::CheckoutId;
+use arborsync_core::test_support::{SyncSandbox, mem_store, name, p};
 
 const MASTER_PIN: [u8; 32] = [0x11; 32];
 const MTIME: i64 = 1_700_000_000_000;
@@ -16,7 +16,7 @@ const MTIME: i64 = 1_700_000_000_000;
 fn alice_slave(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Slave<MemoryStorage, MemoryContent> {
+) -> Slave<MemoryContent> {
     let local = sandbox.add_checkout("dev-alice", "src");
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
@@ -28,7 +28,7 @@ fn alice_slave(
         vec![format_hex_key(&MASTER_PIN)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Slave::open(cfg, mem_store(), bodies).unwrap()
 }
 
 fn subscribe_ack() -> ProtocolMessage {
@@ -49,7 +49,7 @@ fn send(reply: Reply) -> Vec<ProtocolMessage> {
 }
 
 fn send_and_drain(
-    slave: &mut Slave<MemoryStorage, MemoryContent>,
+    slave: &mut Slave<MemoryContent>,
     reply: Reply,
 ) -> Vec<ProtocolMessage> {
     let mut msgs = send(reply);
@@ -1108,7 +1108,7 @@ fn a_write_after_rescan_keeps_last_synced_when_a_sibling_was_deleted() {
 }
 
 fn accept_local_file(
-    slave: &mut Slave<MemoryStorage, MemoryContent>,
+    slave: &mut Slave<MemoryContent>,
     local: &std::path::Path,
     name: &str,
     bytes: &[u8],
@@ -1195,7 +1195,7 @@ fn subscribe_ack_repairs_a_stale_parent_before_listing() {
         name: name("src"),
         node: stale_src,
     }]);
-    let store = MemoryStorage::new();
+    let store = mem_store();
     {
         let mut batch = store.begin_write().unwrap();
         batch
@@ -1647,7 +1647,7 @@ fn matched_root_ack_on_one_checkout_does_not_mark_epoch_applied_for_overlapping_
     let mut bodies = MemoryContent::new();
     bodies.offer(hash, old.to_vec());
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let mut slave = Slave::open(cfg, MemoryStorage::new(), bodies).unwrap();
+    let mut slave = Slave::open(cfg, mem_store(), bodies).unwrap();
 
     // `bak` holds /src/old.txt (synced before the restore); `src` does not.
     send(

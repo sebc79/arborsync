@@ -69,7 +69,7 @@ mod tests {
     use arborsync_core::path::{CanonicalPath, local_to_canonical};
     use arborsync_core::protocol::ProtocolMessage;
     use arborsync_core::slave::Slave;
-    use arborsync_core::test_support::{MemoryStorage, SyncSandbox};
+    use arborsync_core::test_support::{SyncSandbox, mem_store};
     use arborsync_core::tune::TuneSpec;
     use arborsync_core::watch::{WatchKind, to_local_events};
     use arborsync_core::{LoadedSlave, format_hex_key};
@@ -197,7 +197,7 @@ mod tests {
 
         let loaded = LoadedSlave::load(&cfg_path).expect("load slave.toml");
         let mut slave =
-            Slave::open(loaded, MemoryStorage::new(), MemoryContent::new()).expect("open slave");
+            Slave::open(loaded, mem_store(), MemoryContent::new()).expect("open slave");
         let checkout = slave
             .checkout_local("src")
             .expect("src checkout")

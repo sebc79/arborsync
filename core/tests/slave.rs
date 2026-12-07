@@ -14,7 +14,7 @@ use arborsync_core::slave::{
     DeleteAction, MemoryContent, ReplicaAction, Reply, Slave, SlaveError, decide_incoming,
     decide_master_won_delete,
 };
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, name, p};
+use arborsync_core::test_support::{SyncSandbox, mem_store, name, p};
 
 const MASTER: [u8; 32] = [0x11; 32];
 const MTIME: i64 = 1_700_000_000_000;
@@ -26,7 +26,7 @@ fn file(byte: u8) -> FileMetadata {
 fn alice_slave(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Slave<MemoryStorage, MemoryContent> {
+) -> Slave<MemoryContent> {
     let local = sandbox.add_checkout("dev-alice", "src");
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
@@ -38,7 +38,7 @@ fn alice_slave(
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Slave::open(cfg, mem_store(), bodies).unwrap()
 }
 
 #[test]
@@ -603,7 +603,7 @@ fn reload_rejects_slave_id_change_and_keeps_checkouts() {
 fn backup_slave(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Slave<MemoryStorage, MemoryContent> {
+) -> Slave<MemoryContent> {
     let overlap = sandbox.overlap_backup_slave();
     let cfg_path = sandbox.write_slave_config(
         "backup-1",
@@ -622,7 +622,7 @@ fn backup_slave(
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Slave::open(cfg, mem_store(), bodies).unwrap()
 }
 
 #[test]
@@ -654,7 +654,7 @@ fn symlink_resolved_local_overlap_fails_at_open() {
             let b_path = std::path::PathBuf::from(&b);
             assert!(a_path.ends_with("real") || b_path.ends_with("real"));
         }
-        Ok(cfg) => match Slave::open(cfg, MemoryStorage::new(), MemoryContent::new()) {
+        Ok(cfg) => match Slave::open(cfg, mem_store(), MemoryContent::new()) {
             Err(SlaveError::Config(arborsync_core::ConfigError::LocalOverlap { a, b })) => {
                 assert_ne!(a, b);
             }
@@ -1538,7 +1538,7 @@ fn a_later_dir_list_request_does_not_refresh_an_older_page() {
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let mut slave = Slave::open(cfg, MemoryStorage::new(), MemoryContent::new()).unwrap();
+    let mut slave = Slave::open(cfg, mem_store(), MemoryContent::new()).unwrap();
     slave.rescan("src").unwrap();
     let node = file_node(&slave.meta("src", &p("/src/z.txt")).unwrap().unwrap());
     slave
@@ -1688,7 +1688,7 @@ fn failed_apply_disarms_inflight() {
 #[test]
 fn open_rescans_when_checkout_root_is_dirty() {
     use arborsync_core::hash::DirNode;
-    use arborsync_core::storage::{CheckoutId, Storage, WriteBatch};
+    use arborsync_core::storage::CheckoutId;
 
     let sandbox = SyncSandbox::new();
     let local = sandbox.add_checkout("dev-alice", "src");
@@ -1703,7 +1703,7 @@ fn open_rescans_when_checkout_root_is_dirty() {
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let store = MemoryStorage::new();
+    let store = mem_store();
     let ck = CheckoutId::new("src");
     {
         let mut batch = store.begin_write().unwrap();
@@ -2336,7 +2336,7 @@ fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let mut slave = Slave::open(cfg, MemoryStorage::new(), WholeFileLater).unwrap();
+    let mut slave = Slave::open(cfg, mem_store(), WholeFileLater).unwrap();
     let local = slave.checkout_local("src").unwrap().to_path_buf();
 
     let v1 = b"v1-synced";

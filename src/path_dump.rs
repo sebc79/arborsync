@@ -8,7 +8,7 @@ use arborsync_core::meta::{self, EntryKind, FileMetadata};
 use arborsync_core::path::{
     CanonicalPath, canonical_to_host, host_to_canonical, local_to_canonical, strip_central,
 };
-use arborsync_core::storage::{CheckoutId, RedbStorage, Storage};
+use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::{LoadedMaster, LoadedSlave};
 
 const DEFAULT_MASTER_CONFIG: &str = "/etc/arborsync/master.toml";

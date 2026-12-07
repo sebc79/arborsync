@@ -11,7 +11,7 @@ use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::storage::CheckoutId;
 use arborsync_core::test_support::SyncSandbox;
 use arborsync_core::transfer::fulfill;
-use arborsync_core::{LoadedMaster, RedbStorage, Storage, WriteBatch};
+use arborsync_core::{LoadedMaster, RedbStorage};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const MTIME: i64 = 1_700_000_000_000;
@@ -36,7 +36,7 @@ fn subscribe() -> ProtocolMessage {
     }
 }
 
-fn open_master(sandbox: &SyncSandbox) -> Master<RedbStorage, WholeFileLater> {
+fn open_master(sandbox: &SyncSandbox) -> Master<WholeFileLater> {
     let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
         id: "dev-alice".into(),
         public_keys: vec![format_hex_key(&ALICE)],
@@ -47,7 +47,7 @@ fn open_master(sandbox: &SyncSandbox) -> Master<RedbStorage, WholeFileLater> {
     Master::open(cfg, store, WholeFileLater).unwrap()
 }
 
-fn apply_one(master: &mut Master<RedbStorage, WholeFileLater>, path: CanonicalPath, body: &[u8]) {
+fn apply_one(master: &mut Master<WholeFileLater>, path: CanonicalPath, body: &[u8]) {
     let hash = hash_bytes(body);
     let new = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash);
     match master

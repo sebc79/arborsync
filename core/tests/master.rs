@@ -1,7 +1,6 @@
 use arborsync_core::LoadedMaster;
 use arborsync_core::LocalEvent;
 use arborsync_core::RedbStorage;
-use arborsync_core::Storage;
 use arborsync_core::config::{ReloadError, SlaveAcl};
 use arborsync_core::hash::{ContentHash, FileNode};
 use arborsync_core::keys::format_hex_key;
@@ -17,7 +16,7 @@ use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
 use arborsync_core::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage};
 use arborsync_core::storage::RestoreMark;
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, name, p};
+use arborsync_core::test_support::{SyncSandbox, mem_store, name, p};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BACKUP: [u8; 32] = [0xB1; 32];
@@ -55,13 +54,13 @@ fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
 fn two_slave_master(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Master<MemoryStorage, MemoryContent> {
+) -> Master<MemoryContent> {
     let cfg_path = sandbox.write_master_config(vec![
         slave_acl("dev-alice", ALICE, &["/src"]),
         slave_acl("backup-1", BACKUP, &["/"]),
     ]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Master::open(cfg, mem_store(), bodies).unwrap()
 }
 
 #[test]
@@ -1365,7 +1364,7 @@ fn a_later_bulk_finish_loses_cas_against_the_live_node() {
         }
     }
 
-    let finish = |master: &mut Master<MemoryStorage, MemoryContent>,
+    let finish = |master: &mut Master<MemoryContent>,
                   peer: [u8; 32],
                   checkout_id: &str,
                   body: &[u8]| {
@@ -1492,7 +1491,7 @@ fn resubscribing_from_a_rotated_key_makes_the_old_key_inert() {
         allowed_prefixes: vec!["/src".into()],
     }]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let mut master = Master::open(cfg, MemoryStorage::new(), MemoryContent::new()).unwrap();
+    let mut master = Master::open(cfg, mem_store(), MemoryContent::new()).unwrap();
 
     master
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
@@ -1785,7 +1784,7 @@ fn disconnect_drops_that_peers_pending_and_keeps_the_other() {
         slave_acl("backup-1", BACKUP, &["/"]),
     ]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let mut master = Master::open(cfg, MemoryStorage::new(), WholeFileLater).unwrap();
+    let mut master = Master::open(cfg, mem_store(), WholeFileLater).unwrap();
     master
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
         .unwrap();
@@ -2051,7 +2050,7 @@ fn directory_cas_survives_when_dir_metadata_is_eperm() {
 }
 
 fn ready_with(
-    master: &Master<MemoryStorage, MemoryContent>,
+    master: &Master<MemoryContent>,
     extra: &[(&str, FileMetadata)],
 ) -> CentralWalk {
     let mut ready = BTreeMap::new();

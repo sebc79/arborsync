@@ -12,7 +12,7 @@ use arborsync_core::meta::hash_bytes;
 use arborsync_core::peers::PeerView;
 use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage, encode_control};
 use arborsync_core::slave::Slave;
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, p};
+use arborsync_core::test_support::{SyncSandbox, mem_store, p};
 use arborsync_core::transfer::BulkTransfer;
 use arborsync_core::transport::{
     AttemptLimiter, MemoryTransport, SessionFrame, Transport, TransportError, client_endpoint,
@@ -98,7 +98,7 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
         allowed_prefixes: vec!["/src".into()],
     }]);
     let master_cfg = LoadedMaster::load(sandbox.master_config_path()).unwrap();
-    let mut master = Master::open(master_cfg, MemoryStorage::new(), MemoryContent::new()).unwrap();
+    let mut master = Master::open(master_cfg, mem_store(), MemoryContent::new()).unwrap();
 
     let local = sandbox.add_checkout("dev-alice", "src");
     let slave_cfg = sandbox.write_slave_config(
@@ -112,7 +112,7 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
     );
     let mut slave = Slave::open(
         arborsync_core::LoadedSlave::load(&slave_cfg).unwrap(),
-        MemoryStorage::new(),
+        mem_store(),
         MemoryContent::new(),
     )
     .unwrap();
@@ -573,7 +573,7 @@ async fn subscribe_over_memory_acks_a_pinned_slave() {
         allowed_prefixes: vec!["/src".into()],
     }]);
     let master_cfg = LoadedMaster::load(sandbox.master_config_path()).unwrap();
-    let mut master = Master::open(master_cfg, MemoryStorage::new(), MemoryContent::new()).unwrap();
+    let mut master = Master::open(master_cfg, mem_store(), MemoryContent::new()).unwrap();
 
     let local = sandbox.add_checkout("dev-alice", "src");
     let slave_cfg = sandbox.write_slave_config(
@@ -587,7 +587,7 @@ async fn subscribe_over_memory_acks_a_pinned_slave() {
     );
     let mut slave = Slave::open(
         arborsync_core::LoadedSlave::load(&slave_cfg).unwrap(),
-        MemoryStorage::new(),
+        mem_store(),
         MemoryContent::new(),
     )
     .unwrap();

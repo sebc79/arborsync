@@ -9,7 +9,7 @@ use arborsync_core::meta::{EntryKind, FileMetadata, collect_from_path, hash_byte
 use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path};
 use arborsync_core::protocol::{CheckoutRef, ProtocolMessage};
 use arborsync_core::slave::{Reply as SlaveReply, Slave};
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, p};
+use arborsync_core::test_support::{SyncSandbox, mem_store, p};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BACKUP: [u8; 32] = [0xB1; 32];
@@ -40,19 +40,19 @@ fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
 fn two_slave_master(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Master<MemoryStorage, MemoryContent> {
+) -> Master<MemoryContent> {
     let cfg_path = sandbox.write_master_config(vec![
         slave_acl("dev-alice", ALICE, &["/src"]),
         slave_acl("backup-1", BACKUP, &["/"]),
     ]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Master::open(cfg, mem_store(), bodies).unwrap()
 }
 
 fn alice_slave(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Slave<MemoryStorage, MemoryContent> {
+) -> Slave<MemoryContent> {
     let local = sandbox.add_checkout("dev-alice", "src");
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
@@ -64,13 +64,13 @@ fn alice_slave(
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Slave::open(cfg, mem_store(), bodies).unwrap()
 }
 
 fn backup_slave(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Slave<MemoryStorage, MemoryContent> {
+) -> Slave<MemoryContent> {
     let overlap = sandbox.overlap_backup_slave();
     let cfg_path = sandbox.write_slave_config(
         "backup-1",
@@ -89,7 +89,7 @@ fn backup_slave(
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Slave::open(cfg, mem_store(), bodies).unwrap()
 }
 
 fn file_meta(bytes: &[u8], mode: u32) -> FileMetadata {

@@ -16,7 +16,6 @@ use arborsync_core::master::{
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::peers::report_period;
 use arborsync_core::protocol::{FrameError, ProtocolMessage};
-use arborsync_core::storage::Storage;
 use arborsync_core::transport::{
     AttemptLimiter, SessionFrame, Transport, TransportError, copy_bulk_body, listen,
     read_bulk_header, stream_err,
@@ -35,7 +34,7 @@ use crate::reload::{apply_file_log_level, spawn_config_watch};
 const DEFAULT_CONFIG: &str = "/etc/arborsync/master.toml";
 const OUTBOX_BACKPRESSURE: usize = 32;
 
-type SharedMaster = Arc<Mutex<Master<RedbStorage, WholeFileLater>>>;
+type SharedMaster = Arc<Mutex<Master<WholeFileLater>>>;
 
 struct SessionHandle {
     replaced: tokio::sync::watch::Sender<bool>,
@@ -433,9 +432,9 @@ async fn accept_session(
     session
 }
 
-fn release_session<S: Storage, C: ContentHook>(
+fn release_session<C: ContentHook>(
     sessions: &Mutex<HashMap<String, SessionHandle>>,
-    master: &Mutex<Master<S, C>>,
+    master: &Mutex<Master<C>>,
     slave_id: &str,
     peer: [u8; 32],
     replaced: bool,
@@ -854,7 +853,7 @@ mod tests {
     use arborsync_core::master::{Master, MemoryContent, Reply};
     use arborsync_core::meta::{FileMetadata, hash_bytes};
     use arborsync_core::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage};
-    use arborsync_core::test_support::{MemoryStorage, SyncSandbox, p};
+    use arborsync_core::test_support::{SyncSandbox, mem_store, p};
     use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
@@ -874,7 +873,7 @@ mod tests {
 
     const ALICE: [u8; 32] = [0xA1; 32];
 
-    fn subscribed_master() -> Mutex<Master<MemoryStorage, MemoryContent>> {
+    fn subscribed_master() -> Mutex<Master<MemoryContent>> {
         let sandbox = SyncSandbox::new();
         let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
             id: "dev-alice".into(),
@@ -882,7 +881,7 @@ mod tests {
             allowed_prefixes: vec!["/src".into()],
         }]);
         let cfg = LoadedMaster::load(&cfg_path).unwrap();
-        let mut master = Master::open(cfg, MemoryStorage::new(), MemoryContent::new()).unwrap();
+        let mut master = Master::open(cfg, mem_store(), MemoryContent::new()).unwrap();
         master
             .handle(
                 ALICE,
@@ -932,7 +931,7 @@ mod tests {
         }]);
         let mut master = Master::open(
             LoadedMaster::load(&cfg_path).unwrap(),
-            MemoryStorage::new(),
+            mem_store(),
             MemoryContent::new(),
         )
         .unwrap();

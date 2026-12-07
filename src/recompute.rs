@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use arborsync_core::master::recompute_index;
-use arborsync_core::storage::Storage;
 use arborsync_core::{LoadedMaster, RedbStorage};
 
 const DEFAULT_CONFIG: &str = "/etc/arborsync/master.toml";

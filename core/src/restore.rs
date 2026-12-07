@@ -17,7 +17,7 @@ use crate::path::{
     CanonicalPath, EntryName, PathError, RESERVED_TMP, canonical_to_host, confine_host,
     is_reserved_root_entry,
 };
-use crate::storage::{CheckoutId, RestoreMark, Storage};
+use crate::storage::{CheckoutId, RedbStorage, RestoreMark};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreAction {
@@ -190,8 +190,8 @@ fn diff_trees(
 }
 
 /// Copy `source` onto `prefix`, commit the index, then seal the epoch.
-pub fn restore_prefix<S: Storage>(
-    store: &S,
+pub fn restore_prefix(
+    store: &RedbStorage,
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
@@ -577,8 +577,8 @@ fn reserved_kept(prefix: &CanonicalPath, path: &CanonicalPath) -> bool {
     prefix.as_str() == "/" && path.has_reserved_root_name()
 }
 
-fn commit_manifest<S: Storage>(
-    store: &S,
+fn commit_manifest(
+    store: &RedbStorage,
     prefix: &CanonicalPath,
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
 ) -> Result<(), RestoreError> {

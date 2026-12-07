@@ -10,15 +10,10 @@ use crate::path::{CanonicalPath, join_central};
 /// Layout of a stored `meta` value. Bumped when the row encoding changes.
 const META_SCHEMA_VERSION: u16 = 1;
 
-fn meta_bincode_config() -> impl bincode::config::Config {
-    bincode::config::standard()
-}
-
-/// `u16le META_SCHEMA_VERSION || bincode(FileMetadata)`.
 fn encode_meta(meta: &FileMetadata) -> Result<Vec<u8>, RedbStoreError> {
     let mut out = META_SCHEMA_VERSION.to_le_bytes().to_vec();
     out.extend(
-        bincode::serde::encode_to_vec(meta, meta_bincode_config())
+        bincode::serde::encode_to_vec(meta, bincode::config::standard())
             .map_err(|e| RedbStoreError::Bincode(e.to_string()))?,
     );
     Ok(out)
@@ -32,7 +27,7 @@ fn decode_meta(bytes: &[u8]) -> Result<FileMetadata, RedbStoreError> {
     if version != META_SCHEMA_VERSION {
         return Err(RedbStoreError::UnsupportedMetaSchema(version));
     }
-    let (meta, _) = bincode::serde::decode_from_slice(body, meta_bincode_config())
+    let (meta, _) = bincode::serde::decode_from_slice(body, bincode::config::standard())
         .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
     Ok(meta)
 }
@@ -59,150 +54,6 @@ impl CheckoutId {
 pub enum RestoreMark {
     Replacing { generation: u64 },
     Sealed { generation: u64, dir_node: DirNode },
-}
-
-/// Reads use a consistent snapshot. Writes go through a batch that can
-/// update metadata, directory nodes, and `last_synced` together.
-pub trait Storage: Send + Sync + 'static {
-    type Error: std::error::Error + Send + Sync + 'static;
-    type WriteBatch<'a>: WriteBatch<Error = Self::Error>
-    where
-        Self: 'a;
-
-    fn open(path: &Path) -> Result<Self, Self::Error>
-    where
-        Self: Sized;
-
-    fn get_meta(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<FileMetadata>, Self::Error>;
-    fn get_dir_node(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<DirNode>, Self::Error>;
-    fn get_last_synced(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<FileNode>, Self::Error>;
-    fn get_last_synced_content(
-        &self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<Option<ContentHash>, Self::Error>;
-    fn range_meta(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, Self::Error>;
-    fn range_dir_nodes(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, DirNode)>, Self::Error>;
-
-    /// Direct children of `dir` only (one path component past `dir`).
-    /// Default filters [`Self::range_meta`]; redb seeks past each child subtree.
-    fn range_meta_children(
-        &self,
-        ck: &CheckoutId,
-        dir: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, Self::Error> {
-        Ok(self
-            .range_meta(ck, dir)?
-            .into_iter()
-            .filter(|(path, _)| path.parent().as_ref() == Some(dir))
-            .collect())
-    }
-
-    fn begin_write(&self) -> Result<Self::WriteBatch<'_>, Self::Error>;
-    fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), Self::Error>;
-
-    /// Master table `restore_epochs`. Sealed generations only.
-    /// A prefix still in `Replacing` is omitted. Slaves must not apply it.
-    fn restore_epochs(&self) -> Result<Vec<(CanonicalPath, u64)>, Self::Error>;
-    fn put_restore_epoch(&self, prefix: &CanonicalPath, generation: u64)
-    -> Result<(), Self::Error>;
-    fn restore_mark(&self, prefix: &CanonicalPath) -> Result<Option<RestoreMark>, Self::Error>;
-    fn put_restore_mark(
-        &self,
-        prefix: &CanonicalPath,
-        mark: RestoreMark,
-    ) -> Result<(), Self::Error>;
-    fn replacing_prefixes(&self) -> Result<Vec<CanonicalPath>, Self::Error>;
-    fn applied_epoch(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Option<u64>, Self::Error>;
-    fn put_applied_epoch(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-        generation: u64,
-    ) -> Result<(), Self::Error>;
-}
-
-pub trait WriteBatch {
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    fn put_meta(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        meta: &FileMetadata,
-    ) -> Result<(), Self::Error>;
-    fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), Self::Error>;
-    fn del_meta_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), Self::Error>;
-    fn put_dir_node(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        node: DirNode,
-    ) -> Result<(), Self::Error>;
-    fn del_dir_node(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), Self::Error>;
-    fn del_dir_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), Self::Error>;
-    fn put_last_synced(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        file_node: FileNode,
-        content_hash: Option<ContentHash>,
-    ) -> Result<(), Self::Error>;
-    fn del_last_synced(&mut self, ck: &CheckoutId, path: &CanonicalPath)
-    -> Result<(), Self::Error>;
-    fn del_last_synced_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), Self::Error>;
-
-    /// Drop everything at or below `prefix` from all three tables.
-    fn purge_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), Self::Error> {
-        self.del_meta_prefix(ck, prefix)?;
-        self.del_dir_prefix(ck, prefix)?;
-        self.del_last_synced_prefix(ck, prefix)
-    }
-
-    /// Drop one path from all three tables.
-    fn del_entry(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), Self::Error> {
-        self.del_meta(ck, path)?;
-        self.del_dir_node(ck, path)?;
-        self.del_last_synced(ck, path)
-    }
-
-    fn commit(self) -> Result<(), Self::Error>;
 }
 
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
@@ -232,301 +83,324 @@ impl RedbStoreError {
     }
 }
 
-impl From<redb::Error> for RedbStoreError {
-    fn from(err: redb::Error) -> Self {
-        Self::Redb(Box::new(err))
-    }
+macro_rules! from_redb {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl From<$ty> for RedbStoreError {
+                fn from(err: $ty) -> Self {
+                    Self::Redb(Box::new(redb::Error::from(err)))
+                }
+            }
+        )+
+    };
 }
 
-impl From<redb::DatabaseError> for RedbStoreError {
-    fn from(err: redb::DatabaseError) -> Self {
-        redb::Error::from(err).into()
-    }
-}
+from_redb!(
+    redb::Error,
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError,
+);
 
-impl From<redb::TransactionError> for RedbStoreError {
-    fn from(err: redb::TransactionError) -> Self {
-        redb::Error::from(err).into()
-    }
-}
-
-impl From<redb::TableError> for RedbStoreError {
-    fn from(err: redb::TableError) -> Self {
-        redb::Error::from(err).into()
-    }
-}
-
-impl From<redb::StorageError> for RedbStoreError {
-    fn from(err: redb::StorageError) -> Self {
-        redb::Error::from(err).into()
-    }
-}
-
-impl From<redb::CommitError> for RedbStoreError {
-    fn from(err: redb::CommitError) -> Self {
-        redb::Error::from(err).into()
-    }
-}
-
-/// On-disk [`Storage`] backed by a single redb file (`spec.md` §13).
+/// On-disk (or in-memory) storage backed by a single redb database (`spec.md` §13).
 #[derive(Clone)]
 pub struct RedbStorage {
     db: Arc<Database>,
 }
 
 impl RedbStorage {
-    /// Open a database that already exists. Does not create a file and does not
-    /// write table headers, so a dump can read a daemon's index.
-    pub fn open_existing(path: &Path) -> Result<Self, RedbStoreError> {
-        let db = Database::open(path)?;
-        Ok(Self { db: Arc::new(db) })
-    }
-
-    fn ensure_tables(db: &Database) -> Result<(), RedbStoreError> {
-        let txn = db.begin_write()?;
-        txn.open_table(META)?;
-        txn.open_table(DIR_NODES)?;
-        txn.open_table(LAST_SYNCED)?;
-        txn.open_table(RESTORE_EPOCHS)?;
-        txn.open_table(APPLIED_EPOCHS)?;
-        txn.commit()?;
-        Ok(())
-    }
-}
-
-impl Storage for RedbStorage {
-    type Error = RedbStoreError;
-    type WriteBatch<'a> = RedbWriteBatch;
-
-    fn open(path: &Path) -> Result<Self, Self::Error> {
+    pub fn open(path: &Path) -> Result<Self, RedbStoreError> {
         let db = Database::create(path)?;
         Self::ensure_tables(&db)?;
         Ok(Self { db: Arc::new(db) })
     }
 
-    fn get_meta(
+    /// Open a database that already exists without creating a file or writing table headers.
+    pub fn open_existing(path: &Path) -> Result<Self, RedbStoreError> {
+        Ok(Self {
+            db: Arc::new(Database::open(path)?),
+        })
+    }
+
+    /// In-memory redb database for tests.
+    pub fn in_memory() -> Result<Self, RedbStoreError> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        Self::ensure_tables(&db)?;
+        Ok(Self { db: Arc::new(db) })
+    }
+
+    fn ensure_tables(db: &Database) -> Result<(), RedbStoreError> {
+        let txn = db.begin_write()?;
+        for table in [META, DIR_NODES, LAST_SYNCED, RESTORE_EPOCHS, APPLIED_EPOCHS] {
+            txn.open_table(table)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_meta(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
-    ) -> Result<Option<FileMetadata>, Self::Error> {
-        get_meta_row(&self.db, META, ck, path)
+    ) -> Result<Option<FileMetadata>, RedbStoreError> {
+        get_row(&self.db, META, ck, path, decode_meta)
     }
 
-    fn get_dir_node(
+    pub fn get_dir_node(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
-    ) -> Result<Option<DirNode>, Self::Error> {
-        get_hash(&self.db, DIR_NODES, ck, path, decode_dir_node)
+    ) -> Result<Option<DirNode>, RedbStoreError> {
+        get_row(&self.db, DIR_NODES, ck, path, decode_dir_node)
     }
 
-    fn get_last_synced(
+    pub fn get_last_synced(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
-    ) -> Result<Option<FileNode>, Self::Error> {
-        Ok(last_synced_row(&self.db, ck, path)?.map(|row| row.node))
+    ) -> Result<Option<FileNode>, RedbStoreError> {
+        Ok(get_row(&self.db, LAST_SYNCED, ck, path, LastSyncedRow::decode)?.map(|row| row.node))
     }
 
-    fn get_last_synced_content(
+    pub fn get_last_synced_content(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
-    ) -> Result<Option<ContentHash>, Self::Error> {
-        Ok(last_synced_row(&self.db, ck, path)?.and_then(|row| row.content_hash))
+    ) -> Result<Option<ContentHash>, RedbStoreError> {
+        Ok(
+            get_row(&self.db, LAST_SYNCED, ck, path, LastSyncedRow::decode)?
+                .and_then(|row| row.content_hash),
+        )
     }
 
-    fn range_meta(
+    pub fn range_meta(
         &self,
         ck: &CheckoutId,
         prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, Self::Error> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(META)?;
-        let mut out = Vec::new();
-        for_each_in_prefix(&table, ck, prefix, |path, value| {
-            let meta = decode_meta(value)?;
-            out.push((path, meta));
-            Ok(())
-        })?;
-        Ok(out)
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
+        collect_range(&self.db, META, ck, prefix, false, decode_meta)
     }
 
-    fn range_meta_children(
+    /// Direct children of `dir` only (one path component past `dir`), seeking past subtrees.
+    pub fn range_meta_children(
         &self,
         ck: &CheckoutId,
         dir: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, Self::Error> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(META)?;
-        let mut out = Vec::new();
-        for_each_direct_child(&table, ck, dir, |path, value| {
-            let meta = decode_meta(value)?;
-            out.push((path, meta));
-            Ok(())
-        })?;
-        Ok(out)
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
+        collect_range(&self.db, META, ck, dir, true, decode_meta)
     }
 
-    fn range_dir_nodes(
+    pub fn range_dir_nodes(
         &self,
         ck: &CheckoutId,
         prefix: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, DirNode)>, Self::Error> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(DIR_NODES)?;
-        let mut out = Vec::new();
-        for_each_in_prefix(&table, ck, prefix, |path, value| {
-            out.push((path, decode_dir_node(value)?));
-            Ok(())
-        })?;
-        Ok(out)
+    ) -> Result<Vec<(CanonicalPath, DirNode)>, RedbStoreError> {
+        collect_range(&self.db, DIR_NODES, ck, prefix, false, decode_dir_node)
     }
 
-    fn begin_write(&self) -> Result<Self::WriteBatch<'_>, Self::Error> {
+    pub fn begin_write(&self) -> Result<RedbWriteBatch, RedbStoreError> {
         Ok(RedbWriteBatch {
             txn: self.db.begin_write()?,
         })
     }
 
-    fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), Self::Error> {
+    pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
-        delete_checkout_table(&txn, META, ck)?;
-        delete_checkout_table(&txn, DIR_NODES, ck)?;
-        delete_checkout_table(&txn, LAST_SYNCED, ck)?;
-        delete_checkout_table(&txn, APPLIED_EPOCHS, ck)?;
+        for table in [META, DIR_NODES, LAST_SYNCED, APPLIED_EPOCHS] {
+            delete_checkout_table(&txn, table, ck)?;
+        }
         txn.commit()?;
         Ok(())
     }
 
-    fn restore_epochs(&self) -> Result<Vec<(CanonicalPath, u64)>, Self::Error> {
-        Ok(sealed_generations(list_marks(&self.db, RESTORE_EPOCHS)?))
+    /// Master table `restore_epochs`. Sealed generations only; `Replacing` prefixes are omitted.
+    pub fn restore_epochs(&self) -> Result<Vec<(CanonicalPath, u64)>, RedbStoreError> {
+        Ok(list_marks(&self.db)?
+            .into_iter()
+            .filter_map(|(path, mark)| match mark {
+                RestoreMark::Sealed { generation, .. } => Some((path, generation)),
+                RestoreMark::Replacing { .. } => None,
+            })
+            .collect())
     }
 
-    fn put_restore_epoch(
+    pub fn put_restore_epoch(
         &self,
         prefix: &CanonicalPath,
         generation: u64,
-    ) -> Result<(), Self::Error> {
-        put_mark(
-            &self.db,
-            RESTORE_EPOCHS,
+    ) -> Result<(), RedbStoreError> {
+        self.put_restore_mark(
             prefix,
-            &RestoreMark::Sealed {
+            RestoreMark::Sealed {
                 generation,
                 dir_node: DirNode::ZERO,
             },
         )
     }
 
-    fn restore_mark(&self, prefix: &CanonicalPath) -> Result<Option<RestoreMark>, Self::Error> {
-        get_mark(&self.db, RESTORE_EPOCHS, prefix)
+    pub fn restore_mark(&self, prefix: &CanonicalPath) -> Result<Option<RestoreMark>, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let rows = txn.open_table(RESTORE_EPOCHS)?;
+        rows.get(prefix.as_str().as_bytes())?
+            .map(|value| decode_mark(value.value()))
+            .transpose()
     }
 
-    fn put_restore_mark(
+    pub fn put_restore_mark(
         &self,
         prefix: &CanonicalPath,
         mark: RestoreMark,
-    ) -> Result<(), Self::Error> {
-        put_mark(&self.db, RESTORE_EPOCHS, prefix, &mark)
+    ) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(RESTORE_EPOCHS)?
+            .insert(prefix.as_str().as_bytes(), encode_mark(&mark).as_slice())?;
+        txn.commit()?;
+        Ok(())
     }
 
-    fn replacing_prefixes(&self) -> Result<Vec<CanonicalPath>, Self::Error> {
-        Ok(list_marks(&self.db, RESTORE_EPOCHS)?
+    pub fn replacing_prefixes(&self) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        Ok(list_marks(&self.db)?
             .into_iter()
-            .filter_map(|(path, mark)| match mark {
-                RestoreMark::Replacing { .. } => Some(path),
-                RestoreMark::Sealed { .. } => None,
-            })
+            .filter_map(|(path, mark)| matches!(mark, RestoreMark::Replacing { .. }).then_some(path))
             .collect())
     }
 
-    fn applied_epoch(
+    pub fn applied_epoch(
         &self,
         ck: &CheckoutId,
         prefix: &CanonicalPath,
-    ) -> Result<Option<u64>, Self::Error> {
-        get_epoch(&self.db, APPLIED_EPOCHS, ck, prefix)
+    ) -> Result<Option<u64>, RedbStoreError> {
+        get_row(&self.db, APPLIED_EPOCHS, ck, prefix, decode_epoch)
     }
 
-    fn put_applied_epoch(
+    pub fn put_applied_epoch(
         &self,
         ck: &CheckoutId,
         prefix: &CanonicalPath,
         generation: u64,
-    ) -> Result<(), Self::Error> {
-        put_epoch(&self.db, APPLIED_EPOCHS, ck, prefix, generation)
+    ) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        put_row(&txn, APPLIED_EPOCHS, ck, prefix, &generation.to_le_bytes())?;
+        txn.commit()?;
+        Ok(())
     }
 }
 
-fn put_epoch(
-    db: &Database,
-    table: TableDefinition<&[u8], &[u8]>,
-    ck: &CheckoutId,
-    prefix: &CanonicalPath,
-    generation: u64,
-) -> Result<(), RedbStoreError> {
-    let txn = db.begin_write()?;
-    {
-        let mut rows = txn.open_table(table)?;
-        let key = storage_key(ck, prefix);
-        let bytes = generation.to_le_bytes();
-        rows.insert(key.as_slice(), bytes.as_slice())?;
+pub struct RedbWriteBatch {
+    txn: redb::WriteTransaction,
+}
+
+impl RedbWriteBatch {
+    pub fn put_meta(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        meta: &FileMetadata,
+    ) -> Result<(), RedbStoreError> {
+        put_row(&self.txn, META, ck, path, &encode_meta(meta)?)
     }
-    txn.commit()?;
-    Ok(())
-}
 
-fn get_epoch(
-    db: &Database,
-    table: TableDefinition<&[u8], &[u8]>,
-    ck: &CheckoutId,
-    prefix: &CanonicalPath,
-) -> Result<Option<u64>, RedbStoreError> {
-    let txn = db.begin_read()?;
-    let rows = txn.open_table(table)?;
-    let key = storage_key(ck, prefix);
-    let Some(value) = rows.get(key.as_slice())? else {
-        return Ok(None);
-    };
-    Ok(Some(decode_epoch(value.value())?))
-}
-
-fn put_mark(
-    db: &Database,
-    table: TableDefinition<&[u8], &[u8]>,
-    prefix: &CanonicalPath,
-    mark: &RestoreMark,
-) -> Result<(), RedbStoreError> {
-    let txn = db.begin_write()?;
-    {
-        let mut rows = txn.open_table(table)?;
-        let bytes = encode_mark(mark);
-        rows.insert(prefix.as_str().as_bytes(), bytes.as_slice())?;
+    pub fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError> {
+        remove_key(&self.txn, META, ck, path)
     }
-    txn.commit()?;
-    Ok(())
+
+    pub fn del_meta_prefix(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        delete_interest_prefix(&self.txn, META, ck, prefix)
+    }
+
+    pub fn put_dir_node(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        node: DirNode,
+    ) -> Result<(), RedbStoreError> {
+        put_row(&self.txn, DIR_NODES, ck, path, node.as_bytes())
+    }
+
+    pub fn del_dir_node(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        remove_key(&self.txn, DIR_NODES, ck, path)
+    }
+
+    pub fn del_dir_prefix(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        delete_interest_prefix(&self.txn, DIR_NODES, ck, prefix)
+    }
+
+    pub fn put_last_synced(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        file_node: FileNode,
+        content_hash: Option<ContentHash>,
+    ) -> Result<(), RedbStoreError> {
+        let value = LastSyncedRow {
+            node: file_node,
+            content_hash,
+        }
+        .encode();
+        put_row(&self.txn, LAST_SYNCED, ck, path, &value)
+    }
+
+    pub fn del_last_synced(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        remove_key(&self.txn, LAST_SYNCED, ck, path)
+    }
+
+    pub fn del_last_synced_prefix(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        delete_interest_prefix(&self.txn, LAST_SYNCED, ck, prefix)
+    }
+
+    /// Drop everything at or below `prefix` from all three tables.
+    pub fn purge_prefix(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.del_meta_prefix(ck, prefix)?;
+        self.del_dir_prefix(ck, prefix)?;
+        self.del_last_synced_prefix(ck, prefix)
+    }
+
+    /// Drop one path from all three tables.
+    pub fn del_entry(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.del_meta(ck, path)?;
+        self.del_dir_node(ck, path)?;
+        self.del_last_synced(ck, path)
+    }
+
+    pub fn commit(self) -> Result<(), RedbStoreError> {
+        self.txn.commit()?;
+        Ok(())
+    }
 }
 
-fn get_mark(
-    db: &Database,
-    table: TableDefinition<&[u8], &[u8]>,
-    prefix: &CanonicalPath,
-) -> Result<Option<RestoreMark>, RedbStoreError> {
+fn list_marks(db: &Database) -> Result<Vec<(CanonicalPath, RestoreMark)>, RedbStoreError> {
     let txn = db.begin_read()?;
-    let rows = txn.open_table(table)?;
-    let Some(value) = rows.get(prefix.as_str().as_bytes())? else {
-        return Ok(None);
-    };
-    Ok(Some(decode_mark(value.value())?))
-}
-
-fn list_marks(
-    db: &Database,
-    table: TableDefinition<&[u8], &[u8]>,
-) -> Result<Vec<(CanonicalPath, RestoreMark)>, RedbStoreError> {
-    let txn = db.begin_read()?;
-    let rows = txn.open_table(table)?;
+    let rows = txn.open_table(RESTORE_EPOCHS)?;
     let mut out = Vec::new();
     for row in rows.iter()? {
         let (key, value) = row?;
@@ -538,16 +412,6 @@ fn list_marks(
     }
     out.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(out)
-}
-
-fn sealed_generations(marks: Vec<(CanonicalPath, RestoreMark)>) -> Vec<(CanonicalPath, u64)> {
-    marks
-        .into_iter()
-        .filter_map(|(path, mark)| match mark {
-            RestoreMark::Sealed { generation, .. } => Some((path, generation)),
-            RestoreMark::Replacing { .. } => None,
-        })
-        .collect()
 }
 
 fn encode_mark(mark: &RestoreMark) -> Vec<u8> {
@@ -570,23 +434,15 @@ fn encode_mark(mark: &RestoreMark) -> Vec<u8> {
 }
 
 fn decode_mark(bytes: &[u8]) -> Result<RestoreMark, RedbStoreError> {
-    let generation = |body: &[u8]| -> Result<u64, RedbStoreError> {
-        let raw: [u8; 8] = body
-            .try_into()
-            .map_err(|_| RedbStoreError::Bincode("epoch generation is not 8 bytes".into()))?;
-        Ok(u64::from_le_bytes(raw))
-    };
     match bytes.split_first() {
         Some((1, rest)) if rest.len() == 8 => Ok(RestoreMark::Replacing {
-            generation: generation(rest)?,
+            generation: decode_epoch(rest)?,
         }),
         Some((2, rest)) if rest.len() == 40 => {
-            let (generation_bytes, node) = rest.split_at(8);
-            let mut raw = [0u8; 32];
-            raw.copy_from_slice(node);
+            let (gen_bytes, node) = rest.split_at(8);
             Ok(RestoreMark::Sealed {
-                generation: generation(generation_bytes)?,
-                dir_node: DirNode::from_bytes(raw),
+                generation: decode_epoch(gen_bytes)?,
+                dir_node: decode_dir_node(node)?,
             })
         }
         _ => Err(RedbStoreError::Bincode(
@@ -596,155 +452,10 @@ fn decode_mark(bytes: &[u8]) -> Result<RestoreMark, RedbStoreError> {
 }
 
 fn decode_epoch(bytes: &[u8]) -> Result<u64, RedbStoreError> {
-    let bytes: [u8; 8] = bytes
+    let raw: [u8; 8] = bytes
         .try_into()
         .map_err(|_| RedbStoreError::Bincode("epoch row is not 8 bytes".into()))?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-pub struct RedbWriteBatch {
-    txn: redb::WriteTransaction,
-}
-
-impl WriteBatch for RedbWriteBatch {
-    type Error = RedbStoreError;
-
-    fn put_meta(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        meta: &FileMetadata,
-    ) -> Result<(), Self::Error> {
-        let key = storage_key(ck, path);
-        let value = encode_meta(meta)?;
-        let mut table = self.txn.open_table(META)?;
-        table.insert(key.as_slice(), value.as_slice())?;
-        Ok(())
-    }
-
-    fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), Self::Error> {
-        remove_key(&self.txn, META, ck, path)
-    }
-
-    fn del_meta_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), Self::Error> {
-        delete_interest_prefix(&self.txn, META, ck, prefix)
-    }
-
-    fn put_dir_node(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        node: DirNode,
-    ) -> Result<(), Self::Error> {
-        put_hash(&self.txn, DIR_NODES, ck, path, node.as_bytes())
-    }
-
-    fn del_dir_node(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), Self::Error> {
-        remove_key(&self.txn, DIR_NODES, ck, path)
-    }
-
-    fn del_dir_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), Self::Error> {
-        delete_interest_prefix(&self.txn, DIR_NODES, ck, prefix)
-    }
-
-    fn put_last_synced(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        file_node: FileNode,
-        content_hash: Option<ContentHash>,
-    ) -> Result<(), Self::Error> {
-        let key = storage_key(ck, path);
-        let value = LastSyncedRow {
-            node: file_node,
-            content_hash,
-        }
-        .encode();
-        let mut table = self.txn.open_table(LAST_SYNCED)?;
-        table.insert(key.as_slice(), value.as_slice())?;
-        Ok(())
-    }
-
-    fn del_last_synced(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-    ) -> Result<(), Self::Error> {
-        remove_key(&self.txn, LAST_SYNCED, ck, path)
-    }
-
-    fn del_last_synced_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), Self::Error> {
-        delete_interest_prefix(&self.txn, LAST_SYNCED, ck, prefix)
-    }
-
-    fn commit(self) -> Result<(), Self::Error> {
-        self.txn.commit()?;
-        Ok(())
-    }
-}
-
-fn storage_key(ck: &CheckoutId, path: &CanonicalPath) -> Vec<u8> {
-    let path = path.as_str();
-    let mut key = Vec::with_capacity(ck.0.len() + 1 + path.len());
-    key.extend_from_slice(ck.0.as_bytes());
-    key.push(0);
-    key.extend_from_slice(path.as_bytes());
-    key
-}
-
-fn checkout_start(ck: &CheckoutId) -> Vec<u8> {
-    let mut key = ck.0.as_bytes().to_vec();
-    key.push(0);
-    key
-}
-
-fn checkout_end(ck: &CheckoutId) -> Vec<u8> {
-    let mut key = ck.0.as_bytes().to_vec();
-    key.push(1);
-    key
-}
-
-fn path_from_key(ck: &CheckoutId, key: &[u8]) -> Option<CanonicalPath> {
-    let prefix_len = ck.0.len() + 1;
-    if key.len() < prefix_len || !key.starts_with(ck.0.as_bytes()) || key[ck.0.len()] != 0 {
-        return None;
-    }
-    let path = std::str::from_utf8(&key[prefix_len..]).ok()?;
-    Some(CanonicalPath::from_stored(path))
-}
-
-fn descendant_range(ck: &CheckoutId, prefix: &CanonicalPath) -> (Vec<u8>, Vec<u8>) {
-    if prefix.as_str() == "/" {
-        return (storage_key(ck, prefix), checkout_end(ck));
-    }
-    let mut start = storage_key(ck, prefix);
-    start.push(b'/');
-    let mut end = start.clone();
-    increment_key(&mut end);
-    (start, end)
-}
-
-fn increment_key(key: &mut Vec<u8>) {
-    for i in (0..key.len()).rev() {
-        if key[i] != 0xFF {
-            key[i] += 1;
-            key.truncate(i + 1);
-            return;
-        }
-    }
-    key.push(0);
+    Ok(u64::from_le_bytes(raw))
 }
 
 fn decode_dir_node(bytes: &[u8]) -> Result<DirNode, RedbStoreError> {
@@ -769,58 +480,70 @@ impl LastSyncedRow {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, RedbStoreError> {
+        let hash = |slice: &[u8]| -> Result<[u8; 32], RedbStoreError> {
+            slice.try_into().map_err(|_| RedbStoreError::BadHash)
+        };
         match bytes.len() {
             32 => Ok(Self {
-                node: FileNode::from_bytes(bytes.try_into().map_err(|_| RedbStoreError::BadHash)?),
+                node: FileNode::from_bytes(hash(bytes)?),
                 content_hash: None,
             }),
             64 => Ok(Self {
-                node: FileNode::from_bytes(
-                    bytes[..32]
-                        .try_into()
-                        .map_err(|_| RedbStoreError::BadHash)?,
-                ),
-                content_hash: Some(ContentHash::from_bytes(
-                    bytes[32..]
-                        .try_into()
-                        .map_err(|_| RedbStoreError::BadHash)?,
-                )),
+                node: FileNode::from_bytes(hash(&bytes[..32])?),
+                content_hash: Some(ContentHash::from_bytes(hash(&bytes[32..])?)),
             }),
             _ => Err(RedbStoreError::BadHash),
         }
     }
 }
 
-fn last_synced_row(
-    db: &Database,
-    ck: &CheckoutId,
-    path: &CanonicalPath,
-) -> Result<Option<LastSyncedRow>, RedbStoreError> {
-    let txn = db.begin_read()?;
-    let table = txn.open_table(LAST_SYNCED)?;
-    let key = storage_key(ck, path);
-    match table.get(key.as_slice())? {
-        Some(guard) => Ok(Some(LastSyncedRow::decode(guard.value())?)),
-        None => Ok(None),
-    }
+fn storage_key(ck: &CheckoutId, path: &CanonicalPath) -> Vec<u8> {
+    let path = path.as_str();
+    let mut key = Vec::with_capacity(ck.0.len() + 1 + path.len());
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0);
+    key.extend_from_slice(path.as_bytes());
+    key
 }
 
-fn get_meta_row(
-    db: &Database,
-    table_def: TableDefinition<&[u8], &[u8]>,
-    ck: &CheckoutId,
-    path: &CanonicalPath,
-) -> Result<Option<FileMetadata>, RedbStoreError> {
-    let txn = db.begin_read()?;
-    let table = txn.open_table(table_def)?;
-    let key = storage_key(ck, path);
-    match table.get(key.as_slice())? {
-        Some(guard) => Ok(Some(decode_meta(guard.value())?)),
-        None => Ok(None),
-    }
+fn checkout_bound(ck: &CheckoutId, sep: u8) -> Vec<u8> {
+    let mut key = ck.0.as_bytes().to_vec();
+    key.push(sep);
+    key
 }
 
-fn get_hash<T>(
+fn path_from_key(ck: &CheckoutId, key: &[u8]) -> Option<CanonicalPath> {
+    let prefix_len = ck.0.len() + 1;
+    if key.len() < prefix_len || !key.starts_with(ck.0.as_bytes()) || key[ck.0.len()] != 0 {
+        return None;
+    }
+    let path = std::str::from_utf8(&key[prefix_len..]).ok()?;
+    Some(CanonicalPath::from_stored(path))
+}
+
+fn descendant_range(ck: &CheckoutId, prefix: &CanonicalPath) -> (Vec<u8>, Vec<u8>) {
+    if prefix.as_str() == "/" {
+        return (storage_key(ck, prefix), checkout_bound(ck, 1));
+    }
+    let mut start = storage_key(ck, prefix);
+    start.push(b'/');
+    let mut end = start.clone();
+    increment_key(&mut end);
+    (start, end)
+}
+
+fn increment_key(key: &mut Vec<u8>) {
+    for i in (0..key.len()).rev() {
+        if key[i] != 0xFF {
+            key[i] += 1;
+            key.truncate(i + 1);
+            return;
+        }
+    }
+    key.push(0);
+}
+
+fn get_row<T>(
     db: &Database,
     table_def: TableDefinition<&[u8], &[u8]>,
     ck: &CheckoutId,
@@ -830,22 +553,22 @@ fn get_hash<T>(
     let txn = db.begin_read()?;
     let table = txn.open_table(table_def)?;
     let key = storage_key(ck, path);
-    match table.get(key.as_slice())? {
-        Some(guard) => Ok(Some(decode(guard.value())?)),
-        None => Ok(None),
-    }
+    table
+        .get(key.as_slice())?
+        .map(|guard| decode(guard.value()))
+        .transpose()
 }
 
-fn put_hash(
+fn put_row(
     txn: &redb::WriteTransaction,
     table_def: TableDefinition<&[u8], &[u8]>,
     ck: &CheckoutId,
     path: &CanonicalPath,
-    hash: &[u8; 32],
+    value: &[u8],
 ) -> Result<(), RedbStoreError> {
     let key = storage_key(ck, path);
-    let mut table = txn.open_table(table_def)?;
-    table.insert(key.as_slice(), hash.as_slice())?;
+    txn.open_table(table_def)?
+        .insert(key.as_slice(), value)?;
     Ok(())
 }
 
@@ -856,9 +579,31 @@ fn remove_key(
     path: &CanonicalPath,
 ) -> Result<(), RedbStoreError> {
     let key = storage_key(ck, path);
-    let mut table = txn.open_table(table_def)?;
-    table.remove(key.as_slice())?;
+    txn.open_table(table_def)?.remove(key.as_slice())?;
     Ok(())
+}
+
+fn collect_range<T>(
+    db: &Database,
+    table_def: TableDefinition<&[u8], &[u8]>,
+    ck: &CheckoutId,
+    prefix: &CanonicalPath,
+    direct_children_only: bool,
+    decode: fn(&[u8]) -> Result<T, RedbStoreError>,
+) -> Result<Vec<(CanonicalPath, T)>, RedbStoreError> {
+    let txn = db.begin_read()?;
+    let table = txn.open_table(table_def)?;
+    let mut out = Vec::new();
+    let mut push = |path, value: &[u8]| {
+        out.push((path, decode(value)?));
+        Ok(())
+    };
+    if direct_children_only {
+        for_each_direct_child(&table, ck, prefix, &mut push)?;
+    } else {
+        for_each_in_prefix(&table, ck, prefix, &mut push)?;
+    }
+    Ok(out)
 }
 
 fn for_each_in_prefix<T>(
@@ -882,19 +627,14 @@ where
         let Some(path) = path_from_key(ck, key.value()) else {
             continue;
         };
-        if !prefix.covers(&path) {
-            continue;
+        if prefix.covers(&path) {
+            visit(path, value.value())?;
         }
-        visit(path, value.value())?;
     }
     Ok(())
 }
 
-/// Walk only direct children of `dir`.
-///
-/// After a child row, the next key may be a sibling that sorts before that
-/// child's descendants (`pages` then `pages-v2`, then `pages/index.md`). Skip
-/// a subtree only once the cursor is already inside it.
+/// Walk only direct children of `dir`, skipping subtrees once inside them.
 fn for_each_direct_child<T>(
     table: &T,
     ck: &CheckoutId,
@@ -917,33 +657,32 @@ where
         #[cfg(test)]
         DIRECT_CHILD_RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
 
-        let mut iter = table.range(cursor.as_slice()..range_end.as_slice())?;
-        let Some(item) = iter.next() else {
-            break;
-        };
-        let (key, value) = item?;
-        let Some(path) = path_from_key(ck, key.value()) else {
-            cursor = key.value().to_vec();
-            increment_key(&mut cursor);
-            continue;
-        };
-        if !dir.covers(&path) || path.as_str() == dir.as_str() {
-            break;
+        let mut next_cursor: Option<Vec<u8>> = None;
+        for item in table.range(cursor.as_slice()..range_end.as_slice())? {
+            let (key, value) = item?;
+            let Some(path) = path_from_key(ck, key.value()) else {
+                let mut skip = key.value().to_vec();
+                increment_key(&mut skip);
+                next_cursor = Some(skip);
+                break;
+            };
+            if !dir.covers(&path) || path.as_str() == dir.as_str() {
+                break;
+            }
+            let Some(child) = first_direct_child(dir, &path) else {
+                break;
+            };
+            if path == child {
+                visit(child, value.value())?;
+            } else {
+                let (_, after_child) = descendant_range(ck, &child);
+                next_cursor = Some(after_child);
+                break;
+            }
         }
-        let Some(child) = first_direct_child(dir, &path) else {
-            break;
-        };
-
-        if path == child {
-            visit(child.clone(), value.value())?;
-            // The next sibling can sort before this child's descendants.
-            // `pages-v2` is after `pages` and before `pages/…`, and jumping
-            // to the descendant bound (`pages0`) skips it.
-            cursor = key.value().to_vec();
-            cursor.push(0);
-        } else {
-            let (_, after_child) = descendant_range(ck, &child);
-            cursor = after_child;
+        match next_cursor {
+            Some(c) => cursor = c,
+            None => break,
         }
     }
     Ok(())
@@ -960,8 +699,7 @@ fn first_direct_child(dir: &CanonicalPath, path: &CanonicalPath) -> Option<Canon
             .strip_prefix(dir.as_str())?
             .strip_prefix('/')?
     };
-    let name = relative.split('/').next()?;
-    join_central(dir, name).ok()
+    join_central(dir, relative.split('/').next()?).ok()
 }
 
 #[cfg(test)]
@@ -980,19 +718,14 @@ fn delete_interest_prefix(
     ck: &CheckoutId,
     prefix: &CanonicalPath,
 ) -> Result<(), RedbStoreError> {
-    let keys = {
-        let table = txn.open_table(table_def)?;
-        let mut keys = Vec::new();
-        for_each_in_prefix(&table, ck, prefix, |path, _| {
-            keys.push(storage_key(ck, &path));
-            Ok(())
-        })?;
-        keys
-    };
     let mut table = txn.open_table(table_def)?;
-    for key in keys {
-        table.remove(key.as_slice())?;
+    if prefix.as_str() != "/" {
+        table.remove(storage_key(ck, prefix).as_slice())?;
     }
+    let (start, end) = descendant_range(ck, prefix);
+    table.retain_in(start.as_slice()..end.as_slice(), |key, _| {
+        !path_from_key(ck, key).is_some_and(|path| prefix.covers(&path))
+    })?;
     Ok(())
 }
 
@@ -1001,21 +734,10 @@ fn delete_checkout_table(
     table_def: TableDefinition<&[u8], &[u8]>,
     ck: &CheckoutId,
 ) -> Result<(), RedbStoreError> {
-    let start = checkout_start(ck);
-    let end = checkout_end(ck);
-    let keys = {
-        let table = txn.open_table(table_def)?;
-        let mut keys = Vec::new();
-        for item in table.range(start.as_slice()..end.as_slice())? {
-            let (key, _) = item?;
-            keys.push(key.value().to_vec());
-        }
-        keys
-    };
-    let mut table = txn.open_table(table_def)?;
-    for key in keys {
-        table.remove(key.as_slice())?;
-    }
+    let start = checkout_bound(ck, 0);
+    let end = checkout_bound(ck, 1);
+    txn.open_table(table_def)?
+        .retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
     Ok(())
 }
 

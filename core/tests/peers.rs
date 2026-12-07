@@ -11,7 +11,7 @@ use arborsync_core::peers::{Pace, PeerView, Presence, query_peers};
 use arborsync_core::protocol::{CheckoutRef, ProtocolMessage};
 use arborsync_core::slave::{self, LinkState, Slave};
 use arborsync_core::status::{Queues, StatusLedger};
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, p};
+use arborsync_core::test_support::{SyncSandbox, mem_store, p};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BACKUP: [u8; 32] = [0xB1; 32];
@@ -74,18 +74,18 @@ fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
     }
 }
 
-fn open_master(sandbox: &SyncSandbox) -> Master<MemoryStorage, MemoryContent> {
+fn open_master(sandbox: &SyncSandbox) -> Master<MemoryContent> {
     let cfg_path = sandbox.write_master_config(vec![
         slave_acl("dev-alice", ALICE, &["/src"]),
         slave_acl("backup-1", BACKUP, &["/"]),
         slave_acl("standby", STANDBY, &["/src"]),
     ]);
     let cfg = arborsync_core::LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, MemoryStorage::new(), MemoryContent::new()).unwrap()
+    Master::open(cfg, mem_store(), MemoryContent::new()).unwrap()
 }
 
 fn subscribe_ok(
-    master: &mut Master<MemoryStorage, MemoryContent>,
+    master: &mut Master<MemoryContent>,
     peer: [u8; 32],
     msg: ProtocolMessage,
 ) {
@@ -230,7 +230,7 @@ fn sample_report_depth_is_ten_and_failed_health_stays_on_the_log() {
     );
     let mut slave = Slave::open(
         arborsync_core::LoadedSlave::load(&cfg_path).unwrap(),
-        MemoryStorage::new(),
+        mem_store(),
         MemoryContent::new(),
     )
     .unwrap();

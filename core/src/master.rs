@@ -32,7 +32,7 @@ use crate::protocol::{
     page_dir_list,
 };
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
-use crate::storage::{CheckoutId, Storage};
+use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{self, BulkTransfer};
 use crate::tune::Tune;
 use crate::watch::LocalEvent;
@@ -649,9 +649,9 @@ enum DeleteClass {
     },
 }
 
-pub struct Master<S: Storage, C: ContentHook> {
+pub struct Master<C: ContentHook> {
     cfg: LoadedMaster,
-    store: S,
+    store: RedbStorage,
     central_root: PathBuf,
     roster: Roster,
     inflight: Inflight,
@@ -665,8 +665,8 @@ pub struct Master<S: Storage, C: ContentHook> {
     pending_notifies: HashMap<[u8; 32], Arc<Notify>>,
 }
 
-impl<S: Storage, C: ContentHook> Master<S, C> {
-    pub fn open(cfg: LoadedMaster, store: S, bodies: C) -> Result<Self, MasterError> {
+impl<C: ContentHook> Master<C> {
+    pub fn open(cfg: LoadedMaster, store: RedbStorage, bodies: C) -> Result<Self, MasterError> {
         let configured = cfg.central_root().to_path_buf();
         fs::create_dir_all(&configured).map_err(MasterError::io(&configured))?;
         let central_root = fs::canonicalize(&configured).map_err(MasterError::io(&configured))?;
@@ -1341,10 +1341,7 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
         &self.central_root
     }
 
-    pub fn storage_handle(&self) -> S
-    where
-        S: Clone,
-    {
+    pub fn storage_handle(&self) -> RedbStorage {
         self.store.clone()
     }
 
@@ -2541,12 +2538,12 @@ impl<S: Storage, C: ContentHook> Master<S, C> {
 }
 
 /// Rewrite master directory hashes that do not match indexed children.
-pub fn recompute_index<S: Storage>(store: &S) -> Result<bool, S::Error> {
+pub fn recompute_index(store: &RedbStorage) -> Result<bool, RedbStoreError> {
     index::repair_dir_nodes(store, &CheckoutId::master(), &CanonicalPath::root())
 }
 
 /// Stat `central_root` and read index rows. Does not write.
-pub fn survey_central<S: Storage>(root: &Path, store: &S) -> Result<CentralWalk, MasterError> {
+pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, MasterError> {
     let mut ready = BTreeMap::new();
     let mut needs = Vec::new();
     let root_prev = master_meta(store, &CanonicalPath::root())?;
@@ -2610,8 +2607,8 @@ pub fn survey_central<S: Storage>(root: &Path, store: &S) -> Result<CentralWalk,
     Ok(CentralWalk { ready, needs })
 }
 
-fn master_meta<S: Storage>(
-    store: &S,
+fn master_meta(
+    store: &RedbStorage,
     path: &CanonicalPath,
 ) -> Result<Option<FileMetadata>, MasterError> {
     store
@@ -2694,8 +2691,7 @@ mod tests {
     use crate::keys::format_hex_key;
     use crate::merkle::{DirChild, dir_node, empty_dir_node};
     use crate::path::EntryName;
-    use crate::storage::{Storage, WriteBatch};
-    use crate::test_support::{MemoryStorage, SyncSandbox};
+    use crate::test_support::{SyncSandbox, mem_store};
 
     #[test]
     fn open_repairs_a_dir_node_when_the_root_still_matches() {
@@ -2709,7 +2705,7 @@ mod tests {
         let src = CanonicalPath::parse("/src").unwrap();
         let file_path = CanonicalPath::parse("/src/hello.txt").unwrap();
 
-        let store = MemoryStorage::new();
+        let store = mem_store();
         let ck = CheckoutId::master();
         let mut cache = index::DirChildren::default();
         index::commit_leaf_with(

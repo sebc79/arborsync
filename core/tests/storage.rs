@@ -1,6 +1,6 @@
 use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
-use arborsync_core::storage::{CheckoutId, RedbStorage, Storage, WriteBatch};
+use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::test_support::p;
 use redb::{Database, ReadableTable, TableDefinition};
 

@@ -1,12 +1,9 @@
-use std::time::Duration;
-
 use arborsync_core::config::{CheckoutConfig, SlaveAcl};
 use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP, is_reserved_root_entry};
-use arborsync_core::protocol::ProtocolMessage;
-use arborsync_core::storage::{CheckoutId, Storage, WriteBatch};
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, TempTree, memory_link, p};
+use arborsync_core::storage::CheckoutId;
+use arborsync_core::test_support::{SyncSandbox, TempTree, mem_store, p};
 
 fn meta(content_byte: u8) -> FileMetadata {
     FileMetadata::file(1, 0, 0o100644, ContentHash::from_bytes([content_byte; 32]))
@@ -76,7 +73,7 @@ fn sandbox_writes_round_trippable_toml() {
 
 #[test]
 fn memory_storage_commit_is_atomic_and_ranges_respect_interest() {
-    let store = MemoryStorage::new();
+    let store = mem_store();
     let master = CheckoutId::master();
     let src = CheckoutId::new("src");
 
@@ -119,7 +116,7 @@ fn memory_storage_commit_is_atomic_and_ranges_respect_interest() {
 
 #[test]
 fn memory_storage_purge_prefix_spares_the_sorting_sibling() {
-    let store = MemoryStorage::new();
+    let store = mem_store();
     let master = CheckoutId::master();
 
     let mut batch = store.begin_write().unwrap();
@@ -168,18 +165,6 @@ fn memory_storage_purge_prefix_spares_the_sorting_sibling() {
         store.get_last_synced(&master, &p("/src2/bar.rs")).unwrap(),
         Some(FileNode::from_bytes([6; 32]))
     );
-}
-
-#[test]
-fn memory_link_is_bidirectional() {
-    let (master, slave) = memory_link();
-    slave.send(ProtocolMessage::Disconnect {
-        reason: "from-slave".into(),
-    });
-    match master.recv_timeout(Duration::from_secs(1)) {
-        Some(ProtocolMessage::Disconnect { reason }) => assert_eq!(reason, "from-slave"),
-        other => panic!("unexpected {other:?}"),
-    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::protocol::{BulkEncoding, ProtocolMessage};
 use arborsync_core::slave::Slave;
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, p};
+use arborsync_core::test_support::{SyncSandbox, mem_store, p};
 use arborsync_core::transfer::{
     MIN_DELTA_BASIS, ask_kind, delta_bytes, fulfill, patch_bytes, signature_bytes,
 };
@@ -33,13 +33,13 @@ fn subscribe() -> ProtocolMessage {
     }
 }
 
-fn alice_master(sandbox: &SyncSandbox) -> Master<MemoryStorage, MemoryContent> {
+fn alice_master(sandbox: &SyncSandbox) -> Master<MemoryContent> {
     let cfg_path = sandbox.write_master_config(vec![slave_acl()]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, MemoryStorage::new(), MemoryContent::new()).unwrap()
+    Master::open(cfg, mem_store(), MemoryContent::new()).unwrap()
 }
 
-fn alice_slave(sandbox: &SyncSandbox) -> Slave<MemoryStorage, MemoryContent> {
+fn alice_slave(sandbox: &SyncSandbox) -> Slave<MemoryContent> {
     let local = sandbox.add_checkout("dev-alice", "src");
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
@@ -52,7 +52,7 @@ fn alice_slave(sandbox: &SyncSandbox) -> Slave<MemoryStorage, MemoryContent> {
     );
     Slave::open(
         arborsync_core::LoadedSlave::load(&cfg_path).unwrap(),
-        MemoryStorage::new(),
+        mem_store(),
         MemoryContent::new(),
     )
     .unwrap()

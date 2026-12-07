@@ -23,7 +23,7 @@ use crate::peers::{self, PeerView, QueueDepth};
 use crate::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage, RestoreEpoch};
 use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
 use crate::status::{Queues, SlaveStatus, StatusLedger};
-use crate::storage::{CheckoutId, Storage, WriteBatch};
+use crate::storage::{CheckoutId, RedbStorage};
 use crate::transfer::{self, BulkTransfer};
 use crate::tune::Tune;
 use crate::watch::LocalEvent;
@@ -295,9 +295,9 @@ impl LinkState {
     }
 }
 
-pub struct Slave<S: Storage, C: ContentHook> {
+pub struct Slave<C: ContentHook> {
     cfg: LoadedSlave,
-    store: S,
+    store: RedbStorage,
     bodies: C,
     checkouts: HashMap<String, Checkout>,
     pending: Waiting<(String, CanonicalPath), PendingApply>,
@@ -316,8 +316,8 @@ pub struct Slave<S: Storage, C: ContentHook> {
     served_tx: Option<tokio::sync::watch::Sender<PeerView>>,
 }
 
-impl<S: Storage, C: ContentHook> Slave<S, C> {
-    pub fn open(cfg: LoadedSlave, store: S, bodies: C) -> Result<Self, SlaveError> {
+impl<C: ContentHook> Slave<C> {
+    pub fn open(cfg: LoadedSlave, store: RedbStorage, bodies: C) -> Result<Self, SlaveError> {
         let debounce = Duration::from_millis(cfg.watcher_debounce_ms());
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
@@ -2287,7 +2287,7 @@ fn stat_still_present(
     }
 }
 
-impl<S: Storage, C: ContentHook> Slave<S, C> {
+impl<C: ContentHook> Slave<C> {
     fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
         let (checkout_id, parent, batch, next, list_epoch) = {
             let Some(page) = self.crawl.front_page_mut() else {

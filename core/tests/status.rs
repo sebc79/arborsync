@@ -14,7 +14,7 @@ use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::protocol::{CheckoutRef, ProtocolMessage};
 use arborsync_core::slave::{LinkState, Slave};
 use arborsync_core::status::{Flow, Health, PeerLive, Queues, StatusLedger, classify};
-use arborsync_core::test_support::{MemoryStorage, SyncSandbox, p};
+use arborsync_core::test_support::{SyncSandbox, mem_store, p};
 
 const ALICE: [u8; 32] = [0xA1; 32];
 const BACKUP: [u8; 32] = [0xB1; 32];
@@ -45,19 +45,19 @@ fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
 fn two_slave_master(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Master<MemoryStorage, MemoryContent> {
+) -> Master<MemoryContent> {
     let cfg_path = sandbox.write_master_config(vec![
         slave_acl("dev-alice", ALICE, &["/src"]),
         slave_acl("backup-1", BACKUP, &["/"]),
     ]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    Master::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Master::open(cfg, mem_store(), bodies).unwrap()
 }
 
 fn alice_slave(
     sandbox: &SyncSandbox,
     bodies: MemoryContent,
-) -> Slave<MemoryStorage, MemoryContent> {
+) -> Slave<MemoryContent> {
     let local = sandbox.add_checkout("dev-alice", "src");
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
@@ -69,7 +69,7 @@ fn alice_slave(
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, MemoryStorage::new(), bodies).unwrap()
+    Slave::open(cfg, mem_store(), bodies).unwrap()
 }
 
 /// What an idle slave sends: no fulfill stage, nothing parked or sending.
@@ -99,7 +99,7 @@ fn parked_gauge(seq: u32) -> Gauge {
 }
 
 /// Leaves the master holding an `origin_bytes` wait on `dev-alice`.
-fn ask_alice_for_bytes(master: &mut Master<MemoryStorage, MemoryContent>) {
+fn ask_alice_for_bytes(master: &mut Master<MemoryContent>) {
     let body = b"bytes the master does not hold";
     match master
         .handle(

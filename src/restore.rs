@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use anyhow::Context;
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::restore::{pretend_lines, restore_prefix};
-use arborsync_core::storage::Storage;
 use arborsync_core::{LoadedMaster, RedbStorage};
 
 const DEFAULT_CONFIG: &str = "/etc/arborsync/master.toml";
