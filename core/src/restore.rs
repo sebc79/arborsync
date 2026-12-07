@@ -1,21 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use filetime::FileTime;
 use thiserror::Error;
 
 use crate::apply;
-use crate::hash::DirNode;
 use crate::index::{self, LastSynced, LeafChange};
-use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node};
+use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{
-    CanonicalPath, EntryName, PathError, RESERVED_TMP, canonical_to_host, confine_host,
-    is_reserved_root_entry,
+    CanonicalPath, PathError, canonical_to_host, confine_host, is_reserved_root_entry,
+    strip_central,
 };
 use crate::storage::{CheckoutId, RedbStorage, RestoreMark};
 
@@ -44,25 +40,15 @@ pub struct RestoreOutcome {
 
 impl RestoreOutcome {
     pub fn summary(&self) -> String {
-        if self.already_matched {
-            format!(
-                "{} already matches at generation {}, copied {}, replaced {}, deleted {}",
-                self.prefix.as_str(),
-                self.generation,
-                self.copied,
-                self.replaced,
-                self.deleted
-            )
+        let lead = if self.already_matched {
+            format!("{} already matches", self.prefix.as_str())
         } else {
-            format!(
-                "restored {} at generation {}, copied {}, replaced {}, deleted {}",
-                self.prefix.as_str(),
-                self.generation,
-                self.copied,
-                self.replaced,
-                self.deleted
-            )
-        }
+            format!("restored {}", self.prefix.as_str())
+        };
+        format!(
+            "{lead} at generation {}, copied {}, replaced {}, deleted {}",
+            self.generation, self.copied, self.replaced, self.deleted
+        )
     }
 }
 
@@ -122,19 +108,13 @@ pub fn pretend_lines(
     source: &Path,
     prefix: &CanonicalPath,
 ) -> Result<Vec<String>, RestoreError> {
-    require_source_dir(source)?;
-    let from_source = collect_tree(source, prefix)?;
-    let central_host = canonical_to_host(central_root, prefix);
-    let on_central = collect_tree(&central_host, prefix)?;
+    let (from_source, on_central) = collect_pair(central_root, source, prefix)?;
     let mut paths: BTreeSet<CanonicalPath> = from_source.keys().cloned().collect();
     paths.extend(on_central.keys().cloned());
-    let mut lines = Vec::new();
-    for path in paths {
-        if let Some(line) = pull_line(&path, on_central.get(&path), from_source.get(&path)) {
-            lines.push(line);
-        }
-    }
-    Ok(lines)
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| pull_line(&path, on_central.get(&path), from_source.get(&path)))
+        .collect())
 }
 
 fn pull_line(
@@ -154,15 +134,23 @@ fn pull_line(
     }
 }
 
+fn collect_pair(
+    central_root: &Path,
+    source: &Path,
+    prefix: &CanonicalPath,
+) -> Result<(BTreeMap<CanonicalPath, FileMetadata>, BTreeMap<CanonicalPath, FileMetadata>), RestoreError> {
+    require_source_dir(source)?;
+    let from_source = collect_tree(source, prefix)?;
+    let on_central = collect_tree(&canonical_to_host(central_root, prefix), prefix)?;
+    Ok((from_source, on_central))
+}
+
 fn diff_trees(
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
 ) -> Result<(Vec<RestoreChange>, BTreeMap<CanonicalPath, FileMetadata>), RestoreError> {
-    require_source_dir(source)?;
-    let from_source = collect_tree(source, prefix)?;
-    let central_host = canonical_to_host(central_root, prefix);
-    let on_central = collect_tree(&central_host, prefix)?;
+    let (from_source, on_central) = collect_pair(central_root, source, prefix)?;
     let mut changes = Vec::new();
     for (path, meta) in &from_source {
         match on_central.get(path) {
@@ -202,7 +190,7 @@ pub fn restore_prefix(
     let copied = count(&changes, RestoreAction::Copy);
     let replaced = count(&changes, RestoreAction::Replace);
     let deleted = count(&changes, RestoreAction::Delete);
-    let walk_node = manifest_dir_node(prefix, &manifest)?;
+    let walk_node = index::manifest_dir_node(prefix, &manifest);
     let mark = store.restore_mark(prefix).map_err(index_err)?;
     let indexed_node = store
         .get_dir_node(&CheckoutId::master(), prefix)
@@ -258,47 +246,6 @@ pub fn restore_prefix(
         deleted,
         already_matched: false,
     })
-}
-
-fn manifest_dir_node(
-    prefix: &CanonicalPath,
-    manifest: &BTreeMap<CanonicalPath, FileMetadata>,
-) -> Result<DirNode, RestoreError> {
-    let mut dirs: Vec<&CanonicalPath> = manifest
-        .iter()
-        .filter(|(_, meta)| meta.kind == EntryKind::Dir)
-        .map(|(path, _)| path)
-        .collect();
-    if !dirs.iter().any(|dir| *dir == prefix) {
-        dirs.push(prefix);
-    }
-    dirs.sort_by_key(|path| std::cmp::Reverse(depth(path)));
-    let mut computed: HashMap<CanonicalPath, DirNode> = HashMap::new();
-    for dir in dirs {
-        let mut entries = Vec::new();
-        for (path, meta) in manifest {
-            if path.parent().as_ref() != Some(dir) {
-                continue;
-            }
-            let name = EntryName::parse(path.name())?;
-            entries.push(match meta.kind {
-                EntryKind::File => DirChild::File {
-                    name,
-                    node: file_node(meta),
-                },
-                EntryKind::Symlink => DirChild::Symlink {
-                    name,
-                    node: file_node(meta),
-                },
-                EntryKind::Dir => DirChild::Directory {
-                    name,
-                    node: computed.get(path).copied().unwrap_or_else(empty_dir_node),
-                },
-            });
-        }
-        computed.insert(dir.clone(), dir_node(&entries));
-    }
-    Ok(computed.get(prefix).copied().unwrap_or_else(empty_dir_node))
 }
 
 fn count(changes: &[RestoreChange], action: RestoreAction) -> u64 {
@@ -420,7 +367,7 @@ fn apply_disk(
         .iter()
         .filter(|change| change.action == RestoreAction::Delete)
         .collect();
-    deletes.sort_by_key(|change| std::cmp::Reverse(depth(&change.path)));
+    deletes.sort_by_key(|change| std::cmp::Reverse(change.path.depth()));
     for change in deletes {
         apply::remove_live(central_root, &change.path)?;
     }
@@ -429,7 +376,7 @@ fn apply_disk(
         .iter()
         .filter(|change| change.action != RestoreAction::Delete)
         .collect();
-    writes.sort_by_key(|change| depth(&change.path));
+    writes.sort_by_key(|change| change.path.depth());
     for change in writes {
         let Some(meta) = manifest.get(&change.path) else {
             return Err(RestoreError::Index(format!(
@@ -447,25 +394,6 @@ fn apply_disk(
     Ok(())
 }
 
-fn depth(path: &CanonicalPath) -> usize {
-    path.as_str().bytes().filter(|byte| *byte == b'/').count()
-}
-
-fn source_host(source: &Path, prefix: &CanonicalPath, path: &CanonicalPath) -> PathBuf {
-    if path == prefix {
-        return source.to_path_buf();
-    }
-    let relative = if prefix.as_str() == "/" {
-        path.as_str().trim_start_matches('/')
-    } else {
-        path.as_str()
-            .strip_prefix(prefix.as_str())
-            .unwrap_or("")
-            .trim_start_matches('/')
-    };
-    source.join(relative)
-}
-
 fn install(
     central_root: &Path,
     source: &Path,
@@ -479,98 +407,16 @@ fn install(
             apply::remove_live(central_root, path)?;
         }
     }
+    let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match meta.kind {
         EntryKind::Dir => apply::mkdir_live(central_root, path, meta)?,
-        EntryKind::File => stage_file(
-            central_root,
-            &host,
-            &source_host(source, prefix, path),
-            meta,
-        )?,
-        EntryKind::Symlink => stage_symlink(
-            central_root,
-            &host,
-            &source_host(source, prefix, path),
-            meta,
-        )?,
+        EntryKind::File => apply::copy_file_live(central_root, &src_host, &host, meta)?,
+        EntryKind::Symlink => {
+            let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
+            apply::stage_symlink_target(central_root, link_target.as_os_str(), &host, meta)?;
+        }
     }
     Ok(())
-}
-
-fn stage_file(
-    central_root: &Path,
-    target: &Path,
-    source_host: &Path,
-    meta: &FileMetadata,
-) -> Result<(), RestoreError> {
-    let tmp = TmpPath::create(central_root)?;
-    {
-        let mut src = File::open(source_host).map_err(|err| io_at(source_host, err))?;
-        let mut dst = File::create(&tmp.0).map_err(|err| io_at(&tmp.0, err))?;
-        io::copy(&mut src, &mut dst).map_err(|err| io_at(&tmp.0, err))?;
-        dst.sync_all().map_err(|err| io_at(&tmp.0, err))?;
-    }
-    fs::set_permissions(&tmp.0, fs::Permissions::from_mode(meta.mode & 0o7777))
-        .map_err(|err| io_at(&tmp.0, err))?;
-    filetime::set_file_mtime(&tmp.0, file_time(meta.mtime_ns)).map_err(|err| io_at(&tmp.0, err))?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|err| io_at(parent, err))?;
-    }
-    fs::rename(&tmp.0, target).map_err(|err| io_at(target, err))?;
-    Ok(())
-}
-
-fn stage_symlink(
-    central_root: &Path,
-    target: &Path,
-    source_host: &Path,
-    meta: &FileMetadata,
-) -> Result<(), RestoreError> {
-    let link_target = fs::read_link(source_host).map_err(|err| io_at(source_host, err))?;
-    let tmp = TmpPath::create(central_root)?;
-    std::os::unix::fs::symlink(&link_target, &tmp.0).map_err(|err| io_at(&tmp.0, err))?;
-    let mtime = file_time(meta.mtime_ns);
-    filetime::set_symlink_file_times(&tmp.0, mtime, mtime).map_err(|err| io_at(&tmp.0, err))?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|err| io_at(parent, err))?;
-    }
-    match fs::symlink_metadata(target) {
-        Ok(meta) if !meta.is_dir() => fs::remove_file(target).map_err(|err| io_at(target, err))?,
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(io_at(target, err)),
-    }
-    fs::rename(&tmp.0, target).map_err(|err| io_at(target, err))?;
-    Ok(())
-}
-
-fn file_time(mtime_ns: i64) -> FileTime {
-    FileTime::from_unix_time(
-        mtime_ns.div_euclid(1_000_000_000),
-        mtime_ns.rem_euclid(1_000_000_000) as u32,
-    )
-}
-
-struct TmpPath(PathBuf);
-
-impl TmpPath {
-    fn create(central_root: &Path) -> Result<Self, RestoreError> {
-        let dir = central_root.join(RESERVED_TMP);
-        fs::create_dir_all(&dir).map_err(|err| io_at(&dir, err))?;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = dir.join(format!(
-            "restore-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TmpPath {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 fn reserved_kept(prefix: &CanonicalPath, path: &CanonicalPath) -> bool {
@@ -624,7 +470,7 @@ mod tests {
     }
 
     fn set_mtime(path: &Path, mtime_ns: i64) {
-        filetime::set_file_mtime(path, file_time(mtime_ns)).unwrap();
+        filetime::set_file_mtime(path, apply::file_time(mtime_ns)).unwrap();
     }
 
     #[test]

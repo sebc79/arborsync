@@ -22,7 +22,7 @@ impl DirChild {
         self.parts().0
     }
 
-    fn parts(&self) -> (EntryKind, &EntryName, &[u8; 32]) {
+    pub(crate) fn parts(&self) -> (EntryKind, &EntryName, &[u8; 32]) {
         match self {
             Self::File { name, node } => (EntryKind::File, name, node.as_bytes()),
             Self::Directory { name, node } => (EntryKind::Dir, name, node.as_bytes()),
@@ -98,36 +98,28 @@ pub fn dir_node(entries: &[DirChild]) -> DirNode {
             .as_bytes()
             .cmp(b.name().as_str().as_bytes())
     });
-    let mut buf = Vec::new();
+    let mut hasher = blake3::Hasher::new();
     for child in sorted {
         let (kind, name, node_hash) = child.parts();
-        encode_dir_entry(&mut buf, kind, name, node_hash);
+        hash_dir_entry(&mut hasher, kind, name, node_hash);
     }
-    dir_node_from_concat(&buf)
+    DirNode::from_bytes(*hasher.finalize().as_bytes())
 }
 
-pub(crate) fn encode_dir_entry(
-    buf: &mut Vec<u8>,
+pub(crate) fn hash_dir_entry(
+    hasher: &mut blake3::Hasher,
     kind: EntryKind,
     name: &EntryName,
     node: &[u8; 32],
 ) {
-    buf.push(u8::from(kind));
+    hasher.update(&[u8::from(kind)]);
     let name_bytes = name.as_str().as_bytes();
-    buf.extend_from_slice(&(name_bytes.len() as u32).to_be_bytes());
-    buf.extend_from_slice(name_bytes);
-    buf.extend_from_slice(node);
-}
-
-pub(crate) fn dir_entry_hash_off(name: &EntryName) -> usize {
-    1 + 4 + name.as_str().len()
-}
-
-pub(crate) fn dir_node_from_concat(buf: &[u8]) -> DirNode {
-    DirNode::from_bytes(*blake3::hash(buf).as_bytes())
+    hasher.update(&(name_bytes.len() as u32).to_be_bytes());
+    hasher.update(name_bytes);
+    hasher.update(node);
 }
 
 /// Empty directory hash is `BLAKE3("")`.
 pub fn empty_dir_node() -> DirNode {
-    dir_node(&[])
+    DirNode::from_bytes(*blake3::hash(&[]).as_bytes())
 }

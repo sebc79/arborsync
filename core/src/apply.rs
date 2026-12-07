@@ -82,44 +82,15 @@ impl ContentHook for WholeFileLater {
     }
 }
 
-/// Bytes under `{central_root}/.arborsync-tmp`, not yet live.
-#[must_use]
-pub struct StagedContent {
-    tmp: PathBuf,
-}
-
-/// Bytes whose BLAKE3 matched the announced hash. Only [`StagedContent::verify`]
+/// Bytes whose BLAKE3 matched the announced hash. Only [`BulkStage::finish`]
 /// produces one, so unhashed bytes cannot reach the live tree.
 #[must_use]
 pub struct VerifiedContent {
     tmp: PathBuf,
 }
 
-impl StagedContent {
-    pub fn write(central_root: &Path, bytes: &[u8]) -> Result<Self, ApplyError> {
-        let dir = central_root.join(RESERVED_TMP);
-        fs::create_dir_all(&dir).map_err(at(&dir))?;
-        let tmp = dir.join(unique_name());
-        let mut file = File::create(&tmp).map_err(at(&tmp))?;
-        file.write_all(bytes).map_err(at(&tmp))?;
-        file.sync_all().map_err(at(&tmp))?;
-        Ok(Self { tmp })
-    }
-
-    /// Hashes the staged file in chunks, so a short write fails here instead
-    /// of publishing truncated bytes and the file is not loaded whole.
-    pub fn verify(self, want: ContentHash) -> Result<VerifiedContent, ApplyError> {
-        let got = hash_file(&self.tmp).map_err(at(&self.tmp))?;
-        if got != want {
-            let _ = fs::remove_file(&self.tmp);
-            return Err(ApplyError::ContentMismatch);
-        }
-        Ok(VerifiedContent { tmp: self.tmp })
-    }
-}
-
 /// Chunk writer for `{root}/.arborsync-tmp`. Drop removes the file unless
-/// [`BulkStage::finish`] has already handed it to [`VerifiedContent`].
+/// [`BulkStage::finish`] or [`BulkStage::publish_copied`] consumes it.
 pub struct BulkStage {
     tmp: PathBuf,
     file: Option<File>,
@@ -153,9 +124,7 @@ impl Drop for BulkStage {
 
 impl BulkStage {
     pub fn create(root: &Path) -> Result<Self, ApplyError> {
-        let dir = root.join(RESERVED_TMP);
-        fs::create_dir_all(&dir).map_err(at(&dir))?;
-        let tmp = dir.join(unique_name());
+        let tmp = tmp_path(root)?;
         let file = File::create(&tmp).map_err(at(&tmp))?;
         Ok(Self {
             tmp,
@@ -168,12 +137,16 @@ impl BulkStage {
         &self.tmp
     }
 
-    pub fn finish(mut self, want: ContentHash) -> Result<VerifiedContent, ApplyError> {
+    fn sync(&mut self) -> Result<(), ApplyError> {
         if let Some(file) = self.file.take() {
             file.sync_all().map_err(at(&self.tmp))?;
         }
-        let got = hash_file(&self.tmp).map_err(at(&self.tmp))?;
-        if got != want {
+        Ok(())
+    }
+
+    pub fn finish(mut self, want: ContentHash) -> Result<VerifiedContent, ApplyError> {
+        self.sync()?;
+        if hash_file(&self.tmp).map_err(at(&self.tmp))? != want {
             return Err(ApplyError::ContentMismatch);
         }
         self.finished = true;
@@ -196,20 +169,64 @@ impl VerifiedContent {
         fs::read(&self.tmp).map_err(at(&self.tmp))
     }
 
-    /// The rename is the publish point. A crash before it leaves the live
-    /// path untouched and a stray tmp file that `Master::open` wipes; a
-    /// crash after it leaves an index the next rescan repairs.
+    /// The rename is the publish point.
     pub fn publish(mut self, target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
-        if let Some(parent) = target.parent() {
-            create_dir_all_with_mode(parent, 0o755)?;
-        }
-        fs::set_permissions(&self.tmp, Permissions::from_mode(meta.mode & 0o7777))
-            .map_err(at(&self.tmp))?;
-        filetime::set_file_mtime(&self.tmp, file_time(meta.mtime_ns)).map_err(at(&self.tmp))?;
-        fs::rename(&self.tmp, target).map_err(at(target))?;
+        publish_tmp_file(&self.tmp, target, meta)?;
         self.tmp.clear();
         Ok(())
     }
+}
+
+fn publish_tmp_file(tmp: &Path, target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
+    if let Some(parent) = target.parent() {
+        create_dir_all_with_mode(parent, 0o755)?;
+    }
+    fs::set_permissions(tmp, Permissions::from_mode(meta.mode & 0o7777)).map_err(at(tmp))?;
+    filetime::set_file_mtime(tmp, file_time(meta.mtime_ns)).map_err(at(tmp))?;
+    fs::rename(tmp, target).map_err(at(target))
+}
+
+/// Stage a copy of `source_host` into `.arborsync-tmp` and atomically publish it at `target`.
+pub(crate) fn copy_file_live(
+    root: &Path,
+    source_host: &Path,
+    target: &Path,
+    meta: &FileMetadata,
+) -> Result<(), ApplyError> {
+    let mut src = File::open(source_host).map_err(at(source_host))?;
+    let mut stage = BulkStage::create(root)?;
+    io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
+    stage.sync()?;
+    publish_tmp_file(&stage.tmp, target, meta)?;
+    stage.finished = true;
+    Ok(())
+}
+
+/// Stage a symlink in `.arborsync-tmp` and atomically publish it at `target`.
+pub(crate) fn stage_symlink_target(
+    root: &Path,
+    link_target: &OsStr,
+    target: &Path,
+    meta: &FileMetadata,
+) -> Result<(), ApplyError> {
+    let tmp = tmp_path(root)?;
+    std::os::unix::fs::symlink(link_target, &tmp).map_err(at(&tmp))?;
+    let mtime = file_time(meta.mtime_ns);
+    if let Err(err) = filetime::set_symlink_file_times(&tmp, mtime, mtime) {
+        let _ = fs::remove_file(&tmp);
+        return Err(at(&tmp)(err));
+    }
+    if let Some(parent) = target.parent() {
+        if let Err(err) = create_dir_all_with_mode(parent, 0o755) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(at(target)(err));
+    }
+    Ok(())
 }
 
 /// Copy a regular file into `.arborsync-tmp` with a small buffer, so a delta
@@ -224,9 +241,7 @@ pub fn snapshot_basis(host: &Path, stage_root: &Path) -> Result<Option<PathBuf>,
     let mut src = File::open(host).map_err(at(host))?;
     let mut stage = BulkStage::create(stage_root)?;
     io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
-    if let Some(file) = stage.file.take() {
-        file.sync_all().map_err(at(stage.path()))?;
-    }
+    stage.sync()?;
     stage.finished = true;
     Ok(Some(stage.tmp.clone()))
 }
@@ -238,15 +253,43 @@ pub fn stage_delta(
     want: ContentHash,
 ) -> Result<VerifiedContent, ApplyError> {
     let mut stage = BulkStage::create(stage_root)?;
-    let basis_file = match basis {
-        Some(path) => Some(File::open(path).map_err(at(path))?),
-        None => None,
-    };
+    let basis_file = basis.map(|p| File::open(p).map_err(at(p))).transpose()?;
     crate::transfer::patch_into(basis_file, delta, &mut stage).map_err(|err| ApplyError::Io {
         path: stage.path().to_path_buf(),
         source: io::Error::other(err.to_string()),
     })?;
     stage.finish(want)
+}
+
+enum LiveBytes<'a> {
+    Slice(&'a [u8]),
+    Verified(VerifiedContent),
+}
+
+fn install_live(
+    root: &Path,
+    path: &CanonicalPath,
+    new: &FileMetadata,
+    previous: Option<&FileMetadata>,
+    bytes: LiveBytes<'_>,
+) -> Result<(), ApplyError> {
+    if previous.is_some_and(|prev| prev.kind != new.kind) {
+        remove_live(root, path)?;
+    }
+    match (new.kind, bytes) {
+        (EntryKind::Dir, _) => mkdir_live(root, path, new),
+        (EntryKind::File, LiveBytes::Slice(body)) => atomic_put(root, path, new, body),
+        (EntryKind::File, LiveBytes::Verified(verified)) => {
+            let target = host_in_root(root, path)?;
+            verified.publish(&target, new)
+        }
+        (EntryKind::Symlink, LiveBytes::Slice(body)) => atomic_symlink(root, path, new, body),
+        (EntryKind::Symlink, LiveBytes::Verified(verified)) => {
+            let body = verified.read_bytes()?;
+            drop(verified);
+            atomic_symlink(root, path, new, &body)
+        }
+    }
 }
 
 pub fn install_verified(
@@ -256,24 +299,17 @@ pub fn install_verified(
     previous: Option<&FileMetadata>,
     verified: VerifiedContent,
 ) -> Result<(), ApplyError> {
-    if previous.is_some_and(|prev| prev.kind != new.kind) {
-        remove_live(root, path)?;
-    }
-    match new.kind {
-        EntryKind::Dir => {
-            drop(verified);
-            mkdir_live(root, path, new)
-        }
-        EntryKind::File => {
-            let target = host_in_root(root, path)?;
-            verified.publish(&target, new)
-        }
-        EntryKind::Symlink => {
-            let bytes = verified.read_bytes()?;
-            drop(verified);
-            atomic_symlink(root, path, new, &bytes)
-        }
-    }
+    install_live(root, path, new, previous, LiveBytes::Verified(verified))
+}
+
+pub fn replace_live(
+    root: &Path,
+    path: &CanonicalPath,
+    new: &FileMetadata,
+    body: &[u8],
+    previous: Option<&FileMetadata>,
+) -> Result<(), ApplyError> {
+    install_live(root, path, new, previous, LiveBytes::Slice(body))
 }
 
 /// True when the live file or symlink target hashes to `want`, without
@@ -283,8 +319,7 @@ pub fn content_matches(host: &Path, want: ContentHash) -> io::Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
         Ok(md) if md.file_type().is_symlink() => {
-            let target = fs::read_link(host)?;
-            Ok(hash_bytes(target.as_os_str().as_bytes()) == want)
+            Ok(hash_bytes(fs::read_link(host)?.as_os_str().as_bytes()) == want)
         }
         Ok(md) if md.file_type().is_file() => Ok(hash_file(host)? == want),
         Ok(_) => Ok(false),
@@ -298,9 +333,9 @@ pub fn atomic_put(
     bytes: &[u8],
 ) -> Result<(), ApplyError> {
     let target = host_in_root(central_root, path)?;
-    StagedContent::write(central_root, bytes)?
-        .verify(meta.content_hash)?
-        .publish(&target, meta)
+    let mut stage = BulkStage::create(central_root)?;
+    stage.write_all(bytes).map_err(at(stage.path()))?;
+    stage.finish(meta.content_hash)?.publish(&target, meta)
 }
 
 pub fn atomic_symlink(
@@ -313,13 +348,7 @@ pub fn atomic_symlink(
         return Err(ApplyError::ContentMismatch);
     }
     let link = host_in_root(central_root, path)?;
-    if let Some(parent) = link.parent() {
-        create_dir_all_with_mode(parent, 0o755)?;
-    }
-    remove_if_present(&link)?;
-    std::os::unix::fs::symlink(OsStr::from_bytes(target_bytes), &link).map_err(at(&link))?;
-    let mtime = file_time(meta.mtime_ns);
-    filetime::set_symlink_file_times(&link, mtime, mtime).map_err(at(&link))
+    stage_symlink_target(central_root, OsStr::from_bytes(target_bytes), &link, meta)
 }
 
 pub fn mkdir_live(
@@ -380,73 +409,35 @@ pub fn rename_live(
 
 pub fn remove_live(central_root: &Path, path: &CanonicalPath) -> Result<(), ApplyError> {
     if path.as_str() == "/" {
-        return remove_root_children(central_root);
+        return remove_path_tree(central_root, true, false);
     }
     let host = host_in_root(central_root, path)?;
-    match fs::symlink_metadata(&host) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(at(&host)(err)),
-        Ok(md) if md.is_dir() => remove_dir_children_first(&host),
-        Ok(_) => fs::remove_file(&host).map_err(at(&host)),
-    }
+    remove_path_tree(&host, false, true)
 }
 
-fn remove_root_children(root: &Path) -> Result<(), ApplyError> {
-    match fs::symlink_metadata(root) {
+fn remove_path_tree(path: &Path, skip_reserved: bool, remove_self: bool) -> Result<(), ApplyError> {
+    match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(at(root)(err)),
-        Ok(md) if !md.is_dir() => return fs::remove_file(root).map_err(at(root)),
+        Err(err) => return Err(at(path)(err)),
+        Ok(md) if !md.is_dir() => return fs::remove_file(path).map_err(at(path)),
         Ok(_) => {}
     }
-    for entry in fs::read_dir(root).map_err(at(root))? {
-        let entry = entry.map_err(at(root))?;
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(is_reserved_root_entry)
+    for entry in fs::read_dir(path).map_err(at(path))? {
+        let entry = entry.map_err(at(path))?;
+        if skip_reserved
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_reserved_root_entry)
         {
             continue;
         }
-        let child = entry.path();
-        match fs::symlink_metadata(&child) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(at(&child)(err)),
-            Ok(md) if md.is_dir() => remove_dir_children_first(&child)?,
-            Ok(_) => fs::remove_file(&child).map_err(at(&child))?,
-        }
+        remove_path_tree(&entry.path(), false, true)?;
+    }
+    if remove_self {
+        fs::remove_dir(path).map_err(at(path))?;
     }
     Ok(())
-}
-
-pub fn replace_live(
-    root: &Path,
-    path: &CanonicalPath,
-    new: &FileMetadata,
-    body: &[u8],
-    previous: Option<&FileMetadata>,
-) -> Result<(), ApplyError> {
-    if previous.is_some_and(|prev| prev.kind != new.kind) {
-        remove_live(root, path)?;
-    }
-    match new.kind {
-        EntryKind::Dir => mkdir_live(root, path, new),
-        EntryKind::File => atomic_put(root, path, new, body),
-        EntryKind::Symlink => atomic_symlink(root, path, new, body),
-    }
-}
-
-fn remove_dir_children_first(dir: &Path) -> Result<(), ApplyError> {
-    for entry in fs::read_dir(dir).map_err(at(dir))? {
-        let entry = entry.map_err(at(dir))?;
-        let child = entry.path();
-        match fs::symlink_metadata(&child) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(at(&child)(err)),
-            Ok(md) if md.is_dir() => remove_dir_children_first(&child)?,
-            Ok(_) => fs::remove_file(&child).map_err(at(&child))?,
-        }
-    }
-    fs::remove_dir(dir).map_err(at(dir))
 }
 
 pub fn sidecar_if_content_differs(
@@ -501,49 +492,47 @@ pub fn wipe_tmp(central_root: &Path) -> Result<(), ApplyError> {
 }
 
 fn apply_mode_and_mtime(path: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
-    if let Err(err) = fs::set_permissions(path, Permissions::from_mode(meta.mode & 0o7777)) {
-        if err.kind() == io::ErrorKind::PermissionDenied {
-            log::warn!("skipping mode on {}: permission denied", path.display());
-        } else {
-            return Err(at(path)(err));
-        }
-    }
-    if let Err(err) = filetime::set_file_mtime(path, file_time(meta.mtime_ns)) {
-        if err.kind() == io::ErrorKind::PermissionDenied {
-            log::warn!("skipping mtime on {}: permission denied", path.display());
-        } else {
-            return Err(at(path)(err));
+    for (what, res) in [
+        (
+            "mode",
+            fs::set_permissions(path, Permissions::from_mode(meta.mode & 0o7777)),
+        ),
+        (
+            "mtime",
+            filetime::set_file_mtime(path, file_time(meta.mtime_ns)),
+        ),
+    ] {
+        if let Err(err) = res {
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                log::warn!("skipping {what} on {}: permission denied", path.display());
+            } else {
+                return Err(at(path)(err));
+            }
         }
     }
     Ok(())
 }
 
-fn remove_if_present(path: &Path) -> Result<(), ApplyError> {
-    match fs::remove_file(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(at(path)(err)),
-        Ok(()) => Ok(()),
-    }
-}
-
-fn file_time(mtime_ns: i64) -> FileTime {
+pub(crate) fn file_time(mtime_ns: i64) -> FileTime {
     FileTime::from_unix_time(
         mtime_ns.div_euclid(1_000_000_000),
         mtime_ns.rem_euclid(1_000_000_000) as u32,
     )
 }
 
-fn unique_name() -> String {
+fn tmp_path(root: &Path) -> Result<PathBuf, ApplyError> {
+    let dir = root.join(RESERVED_TMP);
+    fs::create_dir_all(&dir).map_err(at(&dir))?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    format!(
+    Ok(dir.join(format!(
         "{}-{nanos}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    )
+    )))
 }
 
 #[cfg(test)]
@@ -552,38 +541,32 @@ mod tests {
 
     use super::*;
 
-    unsafe extern "C" {
-        fn umask(mask: u32) -> u32;
+    fn with_umask<T>(mask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+        let old = unsafe { libc::umask(mask) };
+        let out = f();
+        unsafe { libc::umask(old) };
+        out
     }
 
     #[test]
     fn atomic_put_does_not_write_through_a_symlink_that_leaves_the_root() {
-        let unique = unique_name();
-        let base = std::env::temp_dir().join(format!("arborsync-escape-{unique}"));
-        let root = base.join("root");
-        let outside = base.join("outside");
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let outside = base.path().join("outside");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&outside).unwrap();
         symlink(&outside, root.join("escape")).unwrap();
         let bytes = b"pwned";
         let meta = FileMetadata::file(bytes.len() as u64, 0, 0o100644, hash_bytes(bytes));
-        let path = CanonicalPath::parse("/escape/pwned").unwrap();
-
-        let result = atomic_put(&root, &path, &meta, bytes);
-
-        assert!(
-            !outside.join("pwned").exists(),
-            "wrote outside the checkout root"
-        );
+        let result = atomic_put(&root, &CanonicalPath::parse("/escape/pwned").unwrap(), &meta, bytes);
+        assert!(!outside.join("pwned").exists(), "wrote outside the checkout root");
         assert!(matches!(result, Err(ApplyError::EscapesRoot)));
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn atomic_put_and_remove_do_not_follow_an_in_tree_symlink() {
-        let unique = unique_name();
-        let base = std::env::temp_dir().join(format!("arborsync-intree-link-{unique}"));
-        let root_raw = base.join("root");
+        let base = tempfile::tempdir().unwrap();
+        let root_raw = base.path().join("root");
         fs::create_dir_all(&root_raw).unwrap();
         let root = fs::canonicalize(&root_raw).unwrap();
         let real_dir = root.join("real");
@@ -597,111 +580,68 @@ mod tests {
 
         let overwrite = b"clobbered";
         let meta = FileMetadata::file(overwrite.len() as u64, 0, 0o100644, hash_bytes(overwrite));
-        let put_res = atomic_put(
-            &root,
-            &CanonicalPath::parse("/alias/important.txt").unwrap(),
-            &meta,
-            overwrite,
-        );
-        assert!(
-            matches!(put_res, Err(ApplyError::EscapesRoot)),
-            "expected EscapesRoot on write through in-tree symlink, got {put_res:?}"
-        );
+        assert!(matches!(
+            atomic_put(&root, &CanonicalPath::parse("/alias/important.txt").unwrap(), &meta, overwrite),
+            Err(ApplyError::EscapesRoot)
+        ));
+        assert!(matches!(
+            remove_live(&root, &CanonicalPath::parse("/alias/important.txt").unwrap()),
+            Err(ApplyError::EscapesRoot)
+        ));
+        assert!(matches!(
+            remove_live(&root, &CanonicalPath::parse("/c_alias/saved").unwrap()),
+            Err(ApplyError::EscapesRoot)
+        ));
         assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
-
-        let rm_res = remove_live(
-            &root,
-            &CanonicalPath::parse("/alias/important.txt").unwrap(),
-        );
-        assert!(
-            matches!(rm_res, Err(ApplyError::EscapesRoot)),
-            "expected EscapesRoot on remove through in-tree symlink, got {rm_res:?}"
-        );
-        assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
-
-        let rm_conflict = remove_live(&root, &CanonicalPath::parse("/c_alias/saved").unwrap());
-        assert!(
-            matches!(rm_conflict, Err(ApplyError::EscapesRoot)),
-            "expected EscapesRoot on remove through symlink to conflicts dir, got {rm_conflict:?}"
-        );
         assert_eq!(fs::read(conflicts.join("saved")).unwrap(), b"conflict");
 
-        // Removing the symlink itself (leaf component) must still succeed and leave real/ untouched.
         remove_live(&root, &CanonicalPath::parse("/alias").unwrap()).unwrap();
         assert!(!root.join("alias").exists());
         assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn mkdir_live_uses_announced_mode_not_umask() {
-        let unique = unique_name();
-        let base = std::env::temp_dir().join(format!("arborsync-mkdir-mode-{unique}"));
-        let root = base.join("root");
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
-        let path = CanonicalPath::parse("/nested/dir").unwrap();
         let meta = FileMetadata::directory(1_700_000_000_000, 0o40750);
-
-        let old = unsafe { umask(0o077) };
-        let result = mkdir_live(&root, &path, &meta);
-        unsafe {
-            umask(old);
-        }
-        result.unwrap();
-
-        let host = root.join("nested/dir");
-        let mode = fs::symlink_metadata(&host).unwrap().mode() & 0o7777;
-        assert_eq!(mode, 0o0750, "leaf must keep the announced mode");
-        let parent_mode = fs::symlink_metadata(root.join("nested")).unwrap().mode() & 0o7777;
-        assert_eq!(
-            parent_mode, 0o0750,
-            "dirs created for this announce must keep the announced mode"
-        );
-        let _ = fs::remove_dir_all(&base);
+        with_umask(0o077, || mkdir_live(&root, &CanonicalPath::parse("/nested/dir").unwrap(), &meta))
+            .unwrap();
+        assert_eq!(fs::symlink_metadata(root.join("nested/dir")).unwrap().mode() & 0o7777, 0o0750);
+        assert_eq!(fs::symlink_metadata(root.join("nested")).unwrap().mode() & 0o7777, 0o0750);
     }
 
     #[test]
     fn file_parents_are_0755_under_a_restrictive_umask() {
-        let unique = unique_name();
-        let base = std::env::temp_dir().join(format!("arborsync-file-parent-{unique}"));
-        let root = base.join("root");
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
         let bytes = b"hello";
         let meta = FileMetadata::file(bytes.len() as u64, 0, 0o100644, hash_bytes(bytes));
-        let path = CanonicalPath::parse("/nested/hello.txt").unwrap();
-
-        let old = unsafe { umask(0o077) };
-        let result = atomic_put(&root, &path, &meta, bytes);
-        unsafe {
-            umask(old);
-        }
-        result.unwrap();
-
-        let parent_mode = fs::symlink_metadata(root.join("nested")).unwrap().mode() & 0o777;
-        assert_eq!(parent_mode, 0o755);
-        let _ = fs::remove_dir_all(&base);
+        with_umask(0o077, || {
+            atomic_put(&root, &CanonicalPath::parse("/nested/hello.txt").unwrap(), &meta, bytes)
+        })
+        .unwrap();
+        assert_eq!(fs::symlink_metadata(root.join("nested")).unwrap().mode() & 0o777, 0o755);
     }
 
     #[test]
     fn chunked_stage_publishes_without_a_second_buffer() {
-        let unique = unique_name();
-        let base = std::env::temp_dir().join(format!("arborsync-chunk-stage-{unique}"));
-        let root = base.join("root");
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
         let bytes = b"hello-from-chunks";
         let meta = FileMetadata::file(bytes.len() as u64, 0, 0o100644, hash_bytes(bytes));
-        let path = CanonicalPath::parse("/hello.txt").unwrap();
 
         let mut stage = BulkStage::create(&root).unwrap();
         stage.write_all(&bytes[..5]).unwrap();
         stage.write_all(&bytes[5..]).unwrap();
         let verified = stage.finish(meta.content_hash).unwrap();
-        install_verified(&root, &path, &meta, None, verified).unwrap();
+        install_verified(&root, &CanonicalPath::parse("/hello.txt").unwrap(), &meta, None, verified)
+            .unwrap();
 
         assert_eq!(fs::read(root.join("hello.txt")).unwrap(), bytes);
-        let tmp = root.join(RESERVED_TMP);
-        let leftovers = fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
-        assert_eq!(leftovers, 0);
-        let _ = fs::remove_dir_all(&base);
+        assert_eq!(fs::read_dir(root.join(RESERVED_TMP)).map(|d| d.count()).unwrap_or(0), 0);
     }
 }

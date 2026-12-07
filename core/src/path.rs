@@ -86,6 +86,15 @@ impl CanonicalPath {
         Some(Self(head.into()))
     }
 
+    /// Number of path segments (`/` is 0, `/src` is 1, `/src/a` is 2).
+    pub fn depth(&self) -> usize {
+        if self.0 == "/" {
+            0
+        } else {
+            self.0.bytes().filter(|&b| b == b'/').count()
+        }
+    }
+
     /// Strict ancestors, nearest first, ending at `/`. Empty at `/`.
     pub fn ancestors(&self) -> impl Iterator<Item = CanonicalPath> {
         let mut next = self.parent();
