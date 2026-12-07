@@ -97,6 +97,40 @@ impl FileMetadata {
             content_hash,
         }
     }
+
+    pub(crate) fn inflight_hash(&self) -> ContentHash {
+        match self.kind {
+            EntryKind::Dir => ContentHash::ZERO,
+            EntryKind::File | EntryKind::Symlink => self.content_hash,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathPresence {
+    Here,
+    Gone,
+    Unreadable,
+}
+
+pub(crate) fn probe_presence(host: &Path) -> io::Result<PathPresence> {
+    match fs::symlink_metadata(host) {
+        Ok(_) => Ok(PathPresence::Here),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathPresence::Gone),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(PathPresence::Unreadable),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn still_present(host: &Path) -> io::Result<bool> {
+    match probe_presence(host)? {
+        PathPresence::Here => Ok(true),
+        PathPresence::Gone => Ok(false),
+        PathPresence::Unreadable => {
+            log::warn!("keeping {}: permission denied", host.display());
+            Ok(true)
+        }
+    }
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> ContentHash {

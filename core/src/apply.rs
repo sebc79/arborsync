@@ -591,6 +591,13 @@ pub fn try_read_file_or_link(host: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+pub(crate) fn prepare_root(configured: &Path) -> Result<PathBuf, ApplyError> {
+    fs::create_dir_all(configured).map_err(at(configured))?;
+    let root = fs::canonicalize(configured).map_err(at(configured))?;
+    wipe_tmp(&root)?;
+    Ok(root)
+}
+
 pub fn wipe_tmp(central_root: &Path) -> Result<(), ApplyError> {
     let dir = central_root.join(RESERVED_TMP);
     match fs::remove_dir_all(&dir) {

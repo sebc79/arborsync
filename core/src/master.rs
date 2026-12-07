@@ -21,7 +21,7 @@ use crate::index;
 use crate::inflight::Inflight;
 use crate::keys::format_hex_key;
 use crate::merkle::file_node;
-use crate::meta::{self, EntryKind, FileMetadata, Inspected};
+use crate::meta::{self, EntryKind, FileMetadata, Inspected, PathPresence};
 use crate::path::{
     CanonicalPath, EntryName, PathError, canonical_to_host, confine_host, strip_central,
 };
@@ -305,33 +305,13 @@ impl Roster {
         }
     }
 
-    fn forget(&mut self, slave: &SlaveId) {
-        let Some(live) = self.by_slave.remove(slave) else {
-            return;
-        };
-        self.by_peer.remove(&live.peer);
-        for (checkout, central) in &live.checkouts {
-            let Some(keys) = self.by_central.get_mut(central) else {
-                continue;
-            };
-            keys.remove(&InterestKey {
-                slave: slave.clone(),
-                checkout: checkout.clone(),
-            });
-            if keys.is_empty() {
-                self.by_central.remove(central);
-            }
-        }
-    }
-
-    fn drop_checkout(&mut self, slave: &SlaveId, checkout: &CheckoutName) {
-        let Some(live) = self.by_slave.get_mut(slave) else {
-            return;
-        };
-        let Some(central) = live.checkouts.remove(checkout) else {
-            return;
-        };
-        let Some(keys) = self.by_central.get_mut(&central) else {
+    fn remove_interest(
+        &mut self,
+        central: &CanonicalPath,
+        slave: &SlaveId,
+        checkout: &CheckoutName,
+    ) {
+        let Some(keys) = self.by_central.get_mut(central) else {
             return;
         };
         keys.remove(&InterestKey {
@@ -339,8 +319,29 @@ impl Roster {
             checkout: checkout.clone(),
         });
         if keys.is_empty() {
-            self.by_central.remove(&central);
+            self.by_central.remove(central);
         }
+    }
+
+    fn forget(&mut self, slave: &SlaveId) {
+        let Some(live) = self.by_slave.remove(slave) else {
+            return;
+        };
+        self.by_peer.remove(&live.peer);
+        for (checkout, central) in &live.checkouts {
+            self.remove_interest(central, slave, checkout);
+        }
+    }
+
+    fn drop_checkout(&mut self, slave: &SlaveId, checkout: &CheckoutName) {
+        let Some(central) = self
+            .by_slave
+            .get_mut(slave)
+            .and_then(|live| live.checkouts.remove(checkout))
+        else {
+            return;
+        };
+        self.remove_interest(&central, slave, checkout);
     }
 
     fn disconnect_peer(&mut self, peer: &[u8; 32]) {
@@ -451,15 +452,15 @@ enum NotSubscribed {
 
 impl NotSubscribed {
     fn into_error(self, checkout: &CheckoutName) -> ProtocolMessage {
-        ProtocolMessage::Error {
-            code: "not_subscribed".into(),
-            message: match self {
+        ProtocolMessage::error(
+            "not_subscribed",
+            match self {
                 Self::NoSession => "no live session for this key".into(),
                 Self::UnknownCheckout => {
                     format!("checkout {} is not in the live set", checkout.as_str())
                 }
             },
-        }
+        )
     }
 }
 
@@ -581,10 +582,7 @@ pub struct Master<C: ContentHook> {
 
 impl<C: ContentHook> Master<C> {
     pub fn open(cfg: LoadedMaster, store: RedbStorage, bodies: C) -> Result<Self, MasterError> {
-        let configured = cfg.central_root().to_path_buf();
-        fs::create_dir_all(&configured).map_err(MasterError::io(&configured))?;
-        let central_root = fs::canonicalize(&configured).map_err(MasterError::io(&configured))?;
-        apply::wipe_tmp(&central_root)?;
+        let central_root = apply::prepare_root(cfg.central_root())?;
 
         let debounce = Duration::from_millis(cfg.watcher_debounce_ms());
         let mut master = Self {
@@ -732,10 +730,10 @@ impl<C: ContentHook> Master<C> {
                 path,
                 after,
             )?)),
-            other => Ok(Reply::Send(ProtocolMessage::Error {
-                code: "unsupported".into(),
-                message: format!("{other:?}"),
-            })),
+            other => Ok(Reply::Send(ProtocolMessage::error(
+                "unsupported",
+                format!("{other:?}"),
+            ))),
         }
     }
 
@@ -786,7 +784,10 @@ impl<C: ContentHook> Master<C> {
         let key = (peer, header.checkout_id.clone(), header.path.clone());
         if self.overlaps_wipe(&header.path) {
             self.pending.remove(&key);
-            return Ok(ApplyBulkPlan::Done(Reply::Send(wiping(&header.path))));
+            return Ok(ApplyBulkPlan::Done(Reply::Send(ProtocolMessage::error(
+                "wiping",
+                header.path.as_str(),
+            ))));
         }
         let Some(pending) = self.pending.get(&key) else {
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
@@ -830,7 +831,7 @@ impl<C: ContentHook> Master<C> {
             } => {
                 if self.overlaps_wipe(&key.2) {
                     self.pending.remove(&key);
-                    return Ok(Reply::Send(wiping(&key.2)));
+                    return Ok(Reply::Send(ProtocolMessage::error("wiping", key.2.as_str())));
                 }
                 let Some(pending) = self.pending.get(&key) else {
                     return self.accept_if_live_matches(&key.1, &key.2, want_hash);
@@ -840,26 +841,24 @@ impl<C: ContentHook> Master<C> {
                 }
                 let pending = self.pending.remove(&key).expect("pending");
                 let live = self.meta(&pending.path)?;
-                if let CasDecision::Reject { current } =
-                    decide_cas(live.as_ref(), pending.basis, Some(pending.new.kind))
-                {
-                    return Ok(Reply::Send(ProtocolMessage::CasReject {
-                        checkout_id: pending.checkout_id,
-                        path: pending.path,
-                        current,
-                    }));
+                if let Some(reject) = self.check_cas_replace(
+                    &pending.checkout_id,
+                    &pending.path,
+                    live.as_ref(),
+                    pending.basis,
+                    pending.new.kind,
+                )? {
+                    return Ok(Reply::Send(reject));
                 }
-                if live.as_ref().is_some_and(|meta| meta.kind == EntryKind::Dir)
-                    && pending.new.kind != EntryKind::Dir
-                    && self.dir_has_children(&pending.path)?
-                {
-                    return Ok(Reply::Send(ProtocolMessage::CasReject {
-                        checkout_id: pending.checkout_id,
-                        path: pending.path,
-                        current: live,
-                    }));
-                }
-                self.publish_verified(&pending.path, &pending.new, live.as_ref(), verified)?;
+                self.publish_with(&pending.path, &pending.new, |root| {
+                    apply::install_verified(
+                        root,
+                        &pending.path,
+                        &pending.new,
+                        live.as_ref(),
+                        verified,
+                    )
+                })?;
                 self.commit(
                     &pending.origin,
                     &pending.path,
@@ -875,20 +874,20 @@ impl<C: ContentHook> Master<C> {
             ApplyBulkOutcome::Failed { key, path } => {
                 if self.overlaps_wipe(&path) {
                     self.pending.remove(&key);
-                    return Ok(Reply::Send(wiping(&path)));
+                    return Ok(Reply::Send(ProtocolMessage::error("wiping", path.as_str())));
                 }
                 let Some(pending) = self.pending.get_mut(&key) else {
-                    return Ok(Reply::Send(ProtocolMessage::Error {
-                        code: "unknown_transfer".into(),
-                        message: path.as_str().into(),
-                    }));
+                    return Ok(Reply::Send(ProtocolMessage::error(
+                        "unknown_transfer",
+                        path.as_str(),
+                    )));
                 };
                 if pending.retried {
                     self.pending.remove(&key);
-                    return Ok(Reply::Send(ProtocolMessage::Error {
-                        code: "keep_live".into(),
-                        message: path.as_str().into(),
-                    }));
+                    return Ok(Reply::Send(ProtocolMessage::error(
+                        "keep_live",
+                        path.as_str(),
+                    )));
                 }
                 pending.retried = true;
                 pending.asked_at = Instant::now();
@@ -917,10 +916,10 @@ impl<C: ContentHook> Master<C> {
                 file_node: node,
             }));
         }
-        Ok(Reply::Send(ProtocolMessage::Error {
-            code: "unknown_transfer".into(),
-            message: path.as_str().into(),
-        }))
+        Ok(Reply::Send(ProtocolMessage::error(
+            "unknown_transfer",
+            path.as_str(),
+        )))
     }
 
     pub fn tune(&self) -> &Tune {
@@ -933,10 +932,10 @@ impl<C: ContentHook> Master<C> {
             return Ok(HashPlan::default());
         }
         let plan = match event {
-            LocalEvent::Changed(path) => self.note_changed(path)?,
-            LocalEvent::Metadata(path) => self.note_metadata(path)?,
+            LocalEvent::Changed(path) | LocalEvent::Metadata(path) => self.note_changed(path)?,
             LocalEvent::Removed(path) => {
-                if Self::central_still_present(&self.central_root, &path)? {
+                let host = canonical_to_host(&self.central_root, &path);
+                if meta::still_present(&host).map_err(MasterError::io(&host))? {
                     self.note_changed(path)?
                 } else {
                     self.note_removed(&path)?;
@@ -1002,11 +1001,7 @@ impl<C: ContentHook> Master<C> {
     pub fn rescan(&mut self) -> Result<(), MasterError> {
         let walk = survey_central(&self.central_root, &self.store)?;
         let plan = self.adopt_survey(walk)?;
-        for need in plan.hash {
-            self.hashing.remove(&need.key);
-            let next = self.commit_hashed(need.run())?;
-            self.drain_plan(next)?;
-        }
+        self.drain_plan(plan)?;
         self.repair_dir_nodes()?;
         Ok(())
     }
@@ -1019,11 +1014,6 @@ impl<C: ContentHook> Master<C> {
             self.dirs = index::DirChildren::default();
         }
         Ok(())
-    }
-
-    pub fn plan_rescan(&mut self) -> Result<HashPlan, MasterError> {
-        let walk = survey_central(&self.central_root, &self.store)?;
-        self.adopt_survey(walk)
     }
 
     /// Commit a survey taken without the session mutex.
@@ -1063,9 +1053,9 @@ impl<C: ContentHook> Master<C> {
             {
                 continue;
             }
-            match stat_on_disk(&self.central_root, &path)? {
-                OnDisk::Gone => {}
-                OnDisk::Here | OnDisk::Unreadable => continue,
+            let host = canonical_to_host(&self.central_root, &path);
+            if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Gone {
+                continue;
             }
             if self.meta(&path)?.is_none() {
                 continue;
@@ -1077,15 +1067,15 @@ impl<C: ContentHook> Master<C> {
                 continue;
             }
             let host = canonical_to_host(&self.central_root, path);
-            match stat_on_disk(&self.central_root, path)? {
-                OnDisk::Gone => {
+            match meta::probe_presence(&host).map_err(MasterError::io(&host))? {
+                PathPresence::Gone => {
                     if let Some(previous) = self.meta(path)? {
                         self.commit(&Origin::Local, path, None, Some(&previous))?;
                     }
                     continue;
                 }
-                OnDisk::Unreadable => continue,
-                OnDisk::Here => {}
+                PathPresence::Unreadable => continue,
+                PathPresence::Here => {}
             }
             let Inspected::Ready(live) =
                 meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))?
@@ -1112,9 +1102,8 @@ impl<C: ContentHook> Master<C> {
             return Ok(false);
         }
         let host = canonical_to_host(&self.central_root, path);
-        match stat_on_disk(&self.central_root, path)? {
-            OnDisk::Gone | OnDisk::Unreadable => return Ok(false),
-            OnDisk::Here => {}
+        if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Here {
+            return Ok(false);
         }
         match meta::inspect_for_hash(&host, need.previous.as_ref())
             .map_err(MasterError::io(&host))?
@@ -1201,13 +1190,10 @@ impl<C: ContentHook> Master<C> {
                 None
             } else {
                 let host = canonical_to_host(&self.central_root, &path);
-                match apply::try_read_file_or_link(&host) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        log::warn!("reask {}: {err}", path.as_str());
-                        None
-                    }
-                }
+                apply::try_read_file_or_link(&host).unwrap_or_else(|err| {
+                    log::warn!("reask {}: {err}", path.as_str());
+                    None
+                })
             };
             let msg =
                 transfer::signature_request(checkout_id, path, want_hash, kind, live.as_deref());
@@ -1453,10 +1439,6 @@ impl<C: ContentHook> Master<C> {
         self.cfg.max_connections()
     }
 
-    pub fn max_attempts_per_minute(&self) -> u32 {
-        self.cfg.max_connection_attempts_per_minute()
-    }
-
     pub fn meta(&self, path: &CanonicalPath) -> Result<Option<FileMetadata>, MasterError> {
         self.store
             .get_meta(&CheckoutId::master(), path)
@@ -1566,76 +1548,52 @@ impl<C: ContentHook> Master<C> {
         new: FileMetadata,
         basis: Option<FileNode>,
     ) -> Result<ProtocolMessage, MasterError> {
-        let checkout = CheckoutName::new(checkout_id.clone());
-        let session = match self.live_checkout(&peer, &checkout) {
-            Ok(session) => session,
-            Err(refusal) => return Ok(refusal.into_error(&checkout)),
+        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
+            Ok(pair) => pair,
+            Err(msg) => return Ok(msg),
         };
-        if !session.central.covers(&path) {
-            return Ok(outside_central(&path));
-        }
-        if path_is_reserved(&session.central, &path) {
-            return Ok(reserved_name(&path));
-        }
         if path.as_str() == "/" && new.kind != EntryKind::Dir {
-            return Ok(invalid_root());
+            return Ok(ProtocolMessage::error(
+                "invalid_root",
+                "cannot delete or replace root /",
+            ));
         }
         if self.overlaps_wipe(&path) {
-            return Ok(wiping(&path));
+            return Ok(ProtocolMessage::error("wiping", path.as_str()));
         }
 
         let current = self.meta(&path)?;
-        if let CasDecision::Reject { current } = decide_cas(current.as_ref(), basis, Some(new.kind))
+        if let Some(reject) =
+            self.check_cas_replace(&checkout_id, &path, current.as_ref(), basis, new.kind)?
         {
-            return Ok(ProtocolMessage::CasReject {
-                checkout_id,
-                path,
-                current,
-            });
-        }
-        if current
-            .as_ref()
-            .is_some_and(|meta| meta.kind == EntryKind::Dir)
-            && new.kind != EntryKind::Dir
-            && self.dir_has_children(&path)?
-        {
-            return Ok(ProtocolMessage::CasReject {
-                checkout_id,
-                path,
-                current,
-            });
+            return Ok(reject);
         }
 
         match new.kind {
             EntryKind::Dir => {
-                self.inflight.arm(path.clone(), ContentHash::ZERO);
-                if let Err(err) = self.index_ancestors(&path) {
-                    self.inflight.disarm(&path);
-                    return Err(err);
-                }
-                if let Err(err) =
-                    apply::replace_live(&self.central_root, &path, &new, &[], current.as_ref())
-                {
-                    self.inflight.disarm(&path);
-                    return Err(err.into());
-                }
+                self.publish_with(&path, &new, |root| {
+                    apply::replace_live(root, &path, &new, &[], current.as_ref())
+                })?;
             }
             EntryKind::File | EntryKind::Symlink => match self.bodies.fetch(new.content_hash) {
                 ContentBytes::AskSender => {
-                    let live = if current.as_ref().is_some_and(|live| live.kind != new.kind) {
-                        None
-                    } else {
-                        let host = canonical_to_host(&self.central_root, &path);
-                        apply::try_read_file_or_link(&host).map_err(MasterError::io(&host))?
-                    };
-                    let kind = new.kind;
-                    let want_hash = new.content_hash;
+                    let host = canonical_to_host(&self.central_root, &path);
+                    let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
+                    let msg = transfer::signature_request_for_host(
+                        checkout_id.clone(),
+                        path.clone(),
+                        new.content_hash,
+                        new.kind,
+                        &host,
+                        skip_live,
+                    )
+                    .map_err(MasterError::io(&host))?;
                     self.pending.insert(
                         (peer, checkout_id.clone(), path.clone()),
                         PendingApply {
                             peer,
-                            checkout_id: checkout_id.clone(),
-                            path: path.clone(),
+                            checkout_id,
+                            path,
                             new,
                             basis,
                             origin: Origin::Slave {
@@ -1648,16 +1606,12 @@ impl<C: ContentHook> Master<C> {
                         },
                         Instant::now(),
                     );
-                    return Ok(transfer::signature_request(
-                        checkout_id,
-                        path,
-                        want_hash,
-                        kind,
-                        live.as_deref(),
-                    ));
+                    return Ok(msg);
                 }
                 ContentBytes::Whole(body) => {
-                    self.publish(&path, &new, current.as_ref(), &body)?;
+                    self.publish_with(&path, &new, |root| {
+                        apply::replace_live(root, &path, &new, &body, current.as_ref())
+                    })?;
                 }
             },
         }
@@ -1683,7 +1637,7 @@ impl<C: ContentHook> Master<C> {
         basis: FileNode,
     ) -> Result<ProtocolMessage, MasterError> {
         if self.overlaps_wipe(&path) {
-            return Ok(wiping(&path));
+            return Ok(ProtocolMessage::error("wiping", path.as_str()));
         }
         match self.classify_delete(peer, checkout_id, path, basis)? {
             DeleteClass::Reply(msg) => Ok(msg),
@@ -1781,19 +1735,15 @@ impl<C: ContentHook> Master<C> {
         path: CanonicalPath,
         basis: FileNode,
     ) -> Result<DeleteClass, MasterError> {
-        let checkout = CheckoutName::new(checkout_id.clone());
-        let session = match self.live_checkout(&peer, &checkout) {
-            Ok(session) => session,
-            Err(refusal) => return Ok(DeleteClass::Reply(refusal.into_error(&checkout))),
+        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
+            Ok(pair) => pair,
+            Err(msg) => return Ok(DeleteClass::Reply(msg)),
         };
-        if !session.central.covers(&path) {
-            return Ok(DeleteClass::Reply(outside_central(&path)));
-        }
-        if path_is_reserved(&session.central, &path) {
-            return Ok(DeleteClass::Reply(reserved_name(&path)));
-        }
         if path.as_str() == "/" {
-            return Ok(DeleteClass::Reply(invalid_root()));
+            return Ok(DeleteClass::Reply(ProtocolMessage::error(
+                "invalid_root",
+                "cannot delete or replace root /",
+            )));
         }
         let current = self.meta(&path)?;
         if let CasDecision::Reject { current } = decide_cas(current.as_ref(), Some(basis), None) {
@@ -1840,28 +1790,29 @@ impl<C: ContentHook> Master<C> {
         from_basis: FileNode,
         to_new: FileMetadata,
     ) -> Result<ProtocolMessage, MasterError> {
-        let checkout = CheckoutName::new(checkout_id.clone());
-        let session = match self.live_checkout(&peer, &checkout) {
-            Ok(session) => session,
-            Err(refusal) => return Ok(refusal.into_error(&checkout)),
+        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &from, false) {
+            Ok(pair) => pair,
+            Err(msg) => return Ok(msg),
         };
-        if !session.central.covers(&from) {
-            return Ok(outside_central(&from));
-        }
         if !session.central.covers(&to) {
-            return Ok(outside_central(&to));
+            return Ok(ProtocolMessage::error(
+                "outside_central",
+                format!("{} is not under the subscribed central", to.as_str()),
+            ));
         }
         if self.overlaps_wipe(&from) || self.overlaps_wipe(&to) {
-            return Ok(wiping(&from));
+            return Ok(ProtocolMessage::error("wiping", from.as_str()));
         }
-        if path_is_reserved(&session.central, &from) {
-            return Ok(reserved_name(&from));
-        }
-        if path_is_reserved(&session.central, &to) {
-            return Ok(reserved_name(&to));
+        for p in [&from, &to] {
+            if path_is_reserved(&session.central, p) {
+                return Ok(ProtocolMessage::error("reserved_name", p.as_str()));
+            }
         }
         if from.as_str() == "/" || to.as_str() == "/" {
-            return Ok(invalid_root());
+            return Ok(ProtocolMessage::error(
+                "invalid_root",
+                "cannot delete or replace root /",
+            ));
         }
 
         let current_from = self.meta(&from)?;
@@ -1898,11 +1849,7 @@ impl<C: ContentHook> Master<C> {
         }
 
         apply::rename_live(&self.central_root, &from, &to, &to_new)?;
-        let hash = match to_new.kind {
-            EntryKind::Dir => ContentHash::ZERO,
-            EntryKind::File | EntryKind::Symlink => to_new.content_hash,
-        };
-        self.inflight.arm(to.clone(), hash);
+        self.inflight.arm(to.clone(), to_new.inflight_hash());
         let origin = Origin::Slave {
             slave: session.slave,
             checkout: checkout.clone(),
@@ -1931,13 +1878,8 @@ impl<C: ContentHook> Master<C> {
         path: CanonicalPath,
         root: SubtreeRoot,
     ) -> Result<ProtocolMessage, MasterError> {
-        let checkout = CheckoutName::new(checkout_id.clone());
-        let session = match self.live_checkout(&peer, &checkout) {
-            Ok(session) => session,
-            Err(refusal) => return Ok(refusal.into_error(&checkout)),
-        };
-        if !session.central.covers(&path) {
-            return Ok(outside_central(&path));
+        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, false) {
+            return Ok(msg);
         }
         let master_root = index::subtree_root(&self.store, &CheckoutId::master(), &path)
             .map_err(MasterError::index)?;
@@ -1956,16 +1898,8 @@ impl<C: ContentHook> Master<C> {
         path: CanonicalPath,
         after: Option<EntryName>,
     ) -> Result<ProtocolMessage, MasterError> {
-        let checkout = CheckoutName::new(checkout_id.clone());
-        let session = match self.live_checkout(&peer, &checkout) {
-            Ok(session) => session,
-            Err(refusal) => return Ok(refusal.into_error(&checkout)),
-        };
-        if !session.central.covers(&path) {
-            return Ok(outside_central(&path));
-        }
-        if path_is_reserved(&session.central, &path) {
-            return Ok(reserved_name(&path));
+        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
+            return Ok(msg);
         }
         match self.meta(&path)? {
             Some(meta) if meta.kind != EntryKind::Dir => Ok(ProtocolMessage::FileAnnounce {
@@ -1980,6 +1914,57 @@ impl<C: ContentHook> Master<C> {
                 Ok(page_dir_list(checkout_id, path, after, entries))
             }
         }
+    }
+
+    fn check_session_path(
+        &self,
+        peer: &[u8; 32],
+        checkout_id: &str,
+        path: &CanonicalPath,
+        check_reserved: bool,
+    ) -> Result<(Session, CheckoutName), ProtocolMessage> {
+        let checkout = CheckoutName::new(checkout_id);
+        let session = self
+            .live_checkout(peer, &checkout)
+            .map_err(|r| r.into_error(&checkout))?;
+        if !session.central.covers(path) {
+            return Err(ProtocolMessage::error(
+                "outside_central",
+                format!("{} is not under the subscribed central", path.as_str()),
+            ));
+        }
+        if check_reserved && path_is_reserved(&session.central, path) {
+            return Err(ProtocolMessage::error("reserved_name", path.as_str()));
+        }
+        Ok((session, checkout))
+    }
+
+    fn check_cas_replace(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        current: Option<&FileMetadata>,
+        basis: Option<FileNode>,
+        new_kind: EntryKind,
+    ) -> Result<Option<ProtocolMessage>, MasterError> {
+        if let CasDecision::Reject { current } = decide_cas(current, basis, Some(new_kind)) {
+            return Ok(Some(ProtocolMessage::CasReject {
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
+                current,
+            }));
+        }
+        if current.is_some_and(|meta| meta.kind == EntryKind::Dir)
+            && new_kind != EntryKind::Dir
+            && self.dir_has_children(path)?
+        {
+            return Ok(Some(ProtocolMessage::CasReject {
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
+                current: current.cloned(),
+            }));
+        }
+        Ok(None)
     }
 
     fn live_checkout(
@@ -2186,10 +2171,6 @@ impl<C: ContentHook> Master<C> {
         Ok(plan)
     }
 
-    fn note_metadata(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
-        self.note_changed(path)
-    }
-
     fn note_present(
         &mut self,
         path: CanonicalPath,
@@ -2260,43 +2241,20 @@ impl<C: ContentHook> Master<C> {
         Ok(())
     }
 
-    fn publish_verified(
+    fn publish_with(
         &mut self,
         path: &CanonicalPath,
         new: &FileMetadata,
-        previous: Option<&FileMetadata>,
-        verified: apply::VerifiedContent,
+        write: impl FnOnce(&Path) -> Result<(), ApplyError>,
     ) -> Result<(), MasterError> {
-        self.inflight.arm(path.clone(), new.content_hash);
-        if let Err(err) = self.index_ancestors(path) {
+        self.inflight.arm(path.clone(), new.inflight_hash());
+        let outcome = self
+            .index_ancestors(path)
+            .and_then(|()| write(&self.central_root).map_err(MasterError::from));
+        if outcome.is_err() {
             self.inflight.disarm(path);
-            return Err(err);
         }
-        if let Err(err) = apply::install_verified(&self.central_root, path, new, previous, verified)
-        {
-            self.inflight.disarm(path);
-            return Err(err.into());
-        }
-        Ok(())
-    }
-
-    fn publish(
-        &mut self,
-        path: &CanonicalPath,
-        new: &FileMetadata,
-        previous: Option<&FileMetadata>,
-        body: &[u8],
-    ) -> Result<(), MasterError> {
-        self.inflight.arm(path.clone(), new.content_hash);
-        if let Err(err) = self.index_ancestors(path) {
-            self.inflight.disarm(path);
-            return Err(err);
-        }
-        if let Err(err) = apply::replace_live(&self.central_root, path, new, body, previous) {
-            self.inflight.disarm(path);
-            return Err(err.into());
-        }
-        Ok(())
+        outcome
     }
 
     pub fn plan_fulfill(
@@ -2317,19 +2275,14 @@ impl<C: ContentHook> Master<C> {
                 signature: signature.clone(),
             },
         );
-        let checkout = CheckoutName::new(checkout_id.clone());
-        let session = match self.live_checkout(&peer, &checkout) {
-            Ok(session) => session,
-            Err(refusal) => return Ok(FulfillPlan::Send(refusal.into_error(&checkout))),
-        };
-        if !session.central.covers(&path) {
-            return Ok(FulfillPlan::Send(outside_central(&path)));
-        }
-        if path_is_reserved(&session.central, &path) {
-            return Ok(FulfillPlan::Send(reserved_name(&path)));
+        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
+            return Ok(FulfillPlan::Send(msg));
         }
         if self.inside_wipe(&path) {
-            return Ok(FulfillPlan::Send(missing_hash(&path)));
+            return Ok(FulfillPlan::Send(ProtocolMessage::error(
+                "missing_hash",
+                path.as_str(),
+            )));
         }
         Ok(FulfillPlan::BulkHost {
             host: canonical_to_host(&self.central_root, &path),
@@ -2338,19 +2291,6 @@ impl<C: ContentHook> Master<C> {
             want_hash,
             signature,
         })
-    }
-
-    fn central_still_present(root: &Path, path: &CanonicalPath) -> Result<bool, MasterError> {
-        let host = canonical_to_host(root, path);
-        match fs::symlink_metadata(&host) {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("keeping {}: permission denied", host.display());
-                Ok(true)
-            }
-            Err(err) => Err(MasterError::io(&host)(err)),
-        }
     }
 
     fn note_removed(&mut self, path: &CanonicalPath) -> Result<(), MasterError> {
@@ -2468,65 +2408,14 @@ fn master_meta(
         .map_err(MasterError::index)
 }
 
-enum OnDisk {
-    Here,
-    Gone,
-    Unreadable,
-}
-
-fn stat_on_disk(root: &Path, path: &CanonicalPath) -> Result<OnDisk, MasterError> {
-    let host = canonical_to_host(root, path);
-    match fs::symlink_metadata(&host) {
-        Ok(_) => Ok(OnDisk::Here),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(OnDisk::Gone),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(OnDisk::Unreadable),
-        Err(err) => Err(MasterError::io(&host)(err)),
-    }
-}
-
 pub fn reclaim_tree(root: &Path, path: &CanonicalPath) -> Result<(), MasterError> {
     apply::remove_live(root, path)?;
     Ok(())
 }
 
-fn wiping(path: &CanonicalPath) -> ProtocolMessage {
-    ProtocolMessage::Error {
-        code: "wiping".into(),
-        message: path.as_str().into(),
-    }
-}
-
-fn missing_hash(path: &CanonicalPath) -> ProtocolMessage {
-    ProtocolMessage::Error {
-        code: "missing_hash".into(),
-        message: path.as_str().into(),
-    }
-}
-
 fn path_is_reserved(central: &CanonicalPath, path: &CanonicalPath) -> bool {
     path.has_reserved_root_name()
         || strip_central(central, path).is_ok_and(|relative| relative.has_reserved_root_name())
-}
-
-fn reserved_name(path: &CanonicalPath) -> ProtocolMessage {
-    ProtocolMessage::Error {
-        code: "reserved_name".into(),
-        message: path.as_str().into(),
-    }
-}
-
-fn invalid_root() -> ProtocolMessage {
-    ProtocolMessage::Error {
-        code: "invalid_root".into(),
-        message: "cannot delete or replace root /".into(),
-    }
-}
-
-fn outside_central(path: &CanonicalPath) -> ProtocolMessage {
-    ProtocolMessage::Error {
-        code: "outside_central".into(),
-        message: format!("{} is not under the subscribed central", path.as_str()),
-    }
 }
 
 fn reject_all(checkouts: &[CheckoutRef], reason: &str) -> ProtocolMessage {

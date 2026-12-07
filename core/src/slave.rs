@@ -248,10 +248,7 @@ impl<C: ContentHook> Slave<C> {
         let debounce = Duration::from_millis(cfg.watcher_debounce_ms());
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
-            let configured = loaded.local().to_path_buf();
-            fs::create_dir_all(&configured).map_err(SlaveError::io(&configured))?;
-            let local = fs::canonicalize(&configured).map_err(SlaveError::io(&configured))?;
-            apply::wipe_tmp(&local)?;
+            let local = apply::prepare_root(loaded.local())?;
             checkouts.insert(
                 loaded.id().as_str().to_string(),
                 Checkout {
@@ -284,9 +281,7 @@ impl<C: ContentHook> Slave<C> {
             served: PeerView::Waiting,
             served_tx: None,
         };
-        let mut ids: Vec<String> = slave.checkouts.keys().cloned().collect();
-        ids.sort();
-        for id in ids {
+        for id in slave.sorted_checkout_ids() {
             let ck = slave.checkout(&id)?.id.clone();
             if index::root_is_dirty(&slave.store, &ck).map_err(SlaveError::index)? {
                 slave.rescan(&id)?;
@@ -434,10 +429,6 @@ impl<C: ContentHook> Slave<C> {
         self.crawl.pending()
     }
 
-    pub fn crawl_runnable(&self) -> bool {
-        self.crawl.runnable()
-    }
-
     /// Leftover dir-list pages must not enqueue more asks while a fulfill is
     /// in flight. Rescan hashing can still step; those announces are not pages.
     pub fn should_step_crawl(&self, serving: bool) -> bool {
@@ -574,10 +565,6 @@ impl<C: ContentHook> Slave<C> {
 
     pub fn start_hashed(&mut self, key: &HashKey) {
         self.hashing.remove(key);
-    }
-
-    pub fn hashing_wait(&self) -> Option<Wait> {
-        self.hashing.oldest()
     }
 
     pub fn request_rescan(&mut self, checkout_id: &str) -> Result<(), SlaveError> {
@@ -755,10 +742,10 @@ impl<C: ContentHook> Slave<C> {
                 want_hash,
                 signature,
             } => self.on_signature_request(checkout_id, path, want_hash, signature),
-            other => Ok(Reply::Send(vec![ProtocolMessage::Error {
-                code: "unsupported".into(),
-                message: format!("{other:?}"),
-            }])),
+            other => Ok(Reply::Send(vec![ProtocolMessage::error(
+                "unsupported",
+                format!("{other:?}"),
+            )])),
         }
     }
 
@@ -845,17 +832,17 @@ impl<C: ContentHook> Slave<C> {
             }
             ApplyBulkOutcome::Failed { key, path } => {
                 let Some(pending) = self.pending.get_mut(&key) else {
-                    return Ok(Reply::Send(vec![ProtocolMessage::Error {
-                        code: "unknown_transfer".into(),
-                        message: path.as_str().into(),
-                    }]));
+                    return Ok(Reply::Send(vec![ProtocolMessage::error(
+                        "unknown_transfer",
+                        path.as_str(),
+                    )]));
                 };
                 if pending.retried {
                     self.pending.remove(&key);
-                    return Ok(Reply::Send(vec![ProtocolMessage::Error {
-                        code: "keep_live".into(),
-                        message: path.as_str().into(),
-                    }]));
+                    return Ok(Reply::Send(vec![ProtocolMessage::error(
+                        "keep_live",
+                        path.as_str(),
+                    )]));
                 }
                 pending.retried = true;
                 Ok(Reply::Send(vec![ProtocolMessage::SignatureRequest {
@@ -878,10 +865,10 @@ impl<C: ContentHook> Slave<C> {
         if apply::content_matches(&host, want_hash).map_err(SlaveError::io(&host))? {
             return Ok(Reply::Send(Vec::new()));
         }
-        Ok(Reply::Send(vec![ProtocolMessage::Error {
-            code: "unknown_transfer".into(),
-            message: path.as_str().into(),
-        }]))
+        Ok(Reply::Send(vec![ProtocolMessage::error(
+            "unknown_transfer",
+            path.as_str(),
+        )]))
     }
 
     pub fn plan_local(
@@ -891,13 +878,10 @@ impl<C: ContentHook> Slave<C> {
     ) -> Result<HashPlan, SlaveError> {
         let plan = match event {
             LocalEvent::Changed(path) => self.note_changed(checkout_id, path)?,
-            LocalEvent::Metadata(path) => self.note_metadata(checkout_id, path)?,
+            LocalEvent::Metadata(path) => self.note_path(checkout_id, path, false, true)?,
             LocalEvent::Removed(path) => {
-                let (local, central) = {
-                    let checkout = self.checkout(checkout_id)?;
-                    (checkout.local.clone(), checkout.central.clone())
-                };
-                if stat_still_present(&local, &central, &path)? {
+                let host = self.host_for(checkout_id, &path)?;
+                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
                     self.note_changed(checkout_id, path)?
                 } else {
                     HashPlan::send(self.note_removed(checkout_id, &path)?)
@@ -1233,13 +1217,9 @@ impl<C: ContentHook> Slave<C> {
                 strip_central(&checkout.central, &to)?,
             )
         };
-        let hash = match to_new.kind {
-            EntryKind::Dir => ContentHash::ZERO,
-            EntryKind::File | EntryKind::Symlink => to_new.content_hash,
-        };
         self.checkout_mut(checkout_id)?
             .inflight
-            .arm(to.clone(), hash);
+            .arm(to.clone(), to_new.inflight_hash());
         if let Err(err) = apply::rename_live(&local, &from_rel, &to_rel, &to_new) {
             self.checkout_mut(checkout_id)?.inflight.disarm(&to);
             return Err(err.into());
@@ -1369,32 +1349,29 @@ impl<C: ContentHook> Slave<C> {
                         .and_then(|meta| {
                             (meta.kind != EntryKind::Dir).then_some(meta.content_hash)
                         });
-                    let live = if previous.as_ref().is_some_and(|live| live.kind != new.kind) {
-                        None
-                    } else {
-                        let host = self.host_for(checkout_id, &path)?;
-                        apply::try_read_file_or_link(&host).map_err(SlaveError::io(&host))?
-                    };
-                    let kind = new.kind;
-                    let want_hash = new.content_hash;
+                    let host = self.host_for(checkout_id, &path)?;
+                    let skip_live = previous.as_ref().is_some_and(|live| live.kind != new.kind);
+                    let msg = transfer::signature_request_for_host(
+                        checkout_id,
+                        path.clone(),
+                        new.content_hash,
+                        new.kind,
+                        &host,
+                        skip_live,
+                    )
+                    .map_err(SlaveError::io(&host))?;
                     self.pending.insert(
                         (checkout_id.to_string(), path.clone()),
                         PendingApply {
                             checkout_id: checkout_id.into(),
-                            path: path.clone(),
+                            path,
                             new,
                             accepted_content,
                             retried: false,
                         },
                         Instant::now(),
                     );
-                    return Ok(Reply::Send(vec![transfer::signature_request(
-                        checkout_id,
-                        path,
-                        want_hash,
-                        kind,
-                        live.as_deref(),
-                    )]));
+                    return Ok(Reply::Send(vec![msg]));
                 }
                 ContentBytes::Whole(body) => self.finish_apply(checkout_id, path, new, &body),
             },
@@ -1418,14 +1395,8 @@ impl<C: ContentHook> Slave<C> {
                 let agreed = self.last_synced_content(checkout_id, &path)?;
                 if accepted_content != Some(live.content_hash) && agreed != Some(live.content_hash)
                 {
-                    let (local, host) = {
-                        let checkout = self.checkout(checkout_id)?;
-                        let relative = strip_central(&checkout.central, &path)?;
-                        (
-                            checkout.local.clone(),
-                            canonical_to_host(&checkout.local, &relative),
-                        )
-                    };
+                    let (local, relative) = self.checkout_target(checkout_id, &path)?;
+                    let host = canonical_to_host(&local, &relative);
                     let sidecar = conflict_sidecar_path(&local, &path, &live.content_hash);
                     apply::write_sidecar(&host, &sidecar, live.kind)?;
                 }
@@ -1437,32 +1408,9 @@ impl<C: ContentHook> Slave<C> {
         {
             self.sidecar_dir_contents(checkout_id, &path)?;
         }
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, &path)?,
-            )
-        };
-        let hash = match new.kind {
-            EntryKind::Dir => ContentHash::ZERO,
-            EntryKind::File | EntryKind::Symlink => new.content_hash,
-        };
-        self.checkout_mut(checkout_id)?
-            .inflight
-            .arm(path.clone(), hash);
-        if let Err(err) = self.index_ancestors(checkout_id, &path) {
-            self.checkout_mut(checkout_id)?.inflight.disarm(&path);
-            return Err(err);
-        }
-        if let Err(err) =
-            apply::install_verified(&local, &relative, &new, previous.as_ref(), verified)
-        {
-            self.checkout_mut(checkout_id)?.inflight.disarm(&path);
-            return Err(err.into());
-        }
-        let ck = self.checkout(checkout_id)?.id.clone();
-        self.write_index(&ck, &path, Some(&new), index::LastSynced::AdoptLeaf)?;
+        self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
+            apply::install_verified(local, relative, &new, previous.as_ref(), verified)
+        })?;
         Ok(Reply::Send(Vec::new()))
     }
 
@@ -1481,31 +1429,37 @@ impl<C: ContentHook> Slave<C> {
         {
             self.sidecar_dir_contents(checkout_id, &path)?;
         }
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, &path)?,
-            )
-        };
-        let hash = match new.kind {
-            EntryKind::Dir => ContentHash::ZERO,
-            EntryKind::File | EntryKind::Symlink => new.content_hash,
-        };
+        self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
+            apply::replace_live(local, relative, &new, body, previous.as_ref())
+        })?;
+        Ok(Reply::Send(Vec::new()))
+    }
+
+    fn publish_to_checkout(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        index_ancestors: bool,
+        write: impl FnOnce(&Path, &CanonicalPath) -> Result<(), ApplyError>,
+    ) -> Result<(), SlaveError> {
+        let (local, relative) = self.checkout_target(checkout_id, path)?;
         self.checkout_mut(checkout_id)?
             .inflight
-            .arm(path.clone(), hash);
-        if let Err(err) = self.index_ancestors(checkout_id, &path) {
-            self.checkout_mut(checkout_id)?.inflight.disarm(&path);
-            return Err(err);
-        }
-        if let Err(err) = apply::replace_live(&local, &relative, &new, body, previous.as_ref()) {
-            self.checkout_mut(checkout_id)?.inflight.disarm(&path);
-            return Err(err.into());
+            .arm(path.clone(), new.inflight_hash());
+        let outcome = (|| -> Result<(), SlaveError> {
+            if index_ancestors {
+                self.index_ancestors(checkout_id, path)?;
+            }
+            write(&local, &relative)?;
+            Ok(())
+        })();
+        if outcome.is_err() {
+            self.checkout_mut(checkout_id)?.inflight.disarm(path);
+            return outcome;
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        self.write_index(&ck, &path, Some(&new), index::LastSynced::AdoptLeaf)?;
-        Ok(Reply::Send(Vec::new()))
+        self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf)
     }
 
     fn on_signature_request(
@@ -1570,18 +1524,7 @@ impl<C: ContentHook> Slave<C> {
         new: &FileMetadata,
         _previous: Option<&FileMetadata>,
     ) -> Result<(), SlaveError> {
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, path)?,
-            )
-        };
-        let host = canonical_to_host(&local, &relative);
-        let hash = match new.kind {
-            EntryKind::Dir => ContentHash::ZERO,
-            EntryKind::File | EntryKind::Symlink => new.content_hash,
-        };
+        let host = self.host_for(checkout_id, path)?;
         let file_bytes = match new.kind {
             EntryKind::File => Some(fs::read(&host).map_err(SlaveError::io(&host))?),
             _ => None,
@@ -1590,28 +1533,20 @@ impl<C: ContentHook> Slave<C> {
             EntryKind::Symlink => Some(fs::read_link(&host).map_err(SlaveError::io(&host))?),
             _ => None,
         };
-        self.checkout_mut(checkout_id)?
-            .inflight
-            .arm(path.clone(), hash);
-        let applied = match new.kind {
-            EntryKind::Dir => apply::mkdir_live(&local, &relative, new),
-            EntryKind::File => {
-                apply::atomic_put(&local, &relative, new, file_bytes.as_ref().unwrap())
+        self.publish_to_checkout(checkout_id, path, new, false, |local, relative| {
+            match new.kind {
+                EntryKind::Dir => apply::mkdir_live(local, relative, new),
+                EntryKind::File => {
+                    apply::atomic_put(local, relative, new, file_bytes.as_ref().unwrap())
+                }
+                EntryKind::Symlink => apply::atomic_symlink(
+                    local,
+                    relative,
+                    new,
+                    link_target.as_ref().unwrap().as_os_str().as_bytes(),
+                ),
             }
-            EntryKind::Symlink => apply::atomic_symlink(
-                &local,
-                &relative,
-                new,
-                link_target.as_ref().unwrap().as_os_str().as_bytes(),
-            ),
-        };
-        if let Err(err) = applied {
-            self.checkout_mut(checkout_id)?.inflight.disarm(path);
-            return Err(err.into());
-        }
-        let ck = self.checkout(checkout_id)?.id.clone();
-        self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf)?;
-        Ok(())
+        })
     }
 
     fn authority_for(&self, checkout_id: &str, path: &CanonicalPath) -> TreeAuthority {
@@ -1653,14 +1588,8 @@ impl<C: ContentHook> Slave<C> {
         path: &CanonicalPath,
         agreed: Option<ContentHash>,
     ) -> Result<(), SlaveError> {
-        let (local, host) = {
-            let checkout = self.checkout(checkout_id)?;
-            let relative = strip_central(&checkout.central, path)?;
-            (
-                checkout.local.clone(),
-                canonical_to_host(&checkout.local, &relative),
-            )
-        };
+        let (local, relative) = self.checkout_target(checkout_id, path)?;
+        let host = canonical_to_host(&local, &relative);
         let Some(live) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
             return Ok(());
         };
@@ -1681,13 +1610,7 @@ impl<C: ContentHook> Slave<C> {
         path: &CanonicalPath,
         _previous: Option<&FileMetadata>,
     ) -> Result<(), SlaveError> {
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, path)?,
-            )
-        };
+        let (local, relative) = self.checkout_target(checkout_id, path)?;
         apply::remove_live(&local, &relative)?;
         let ck = self.checkout(checkout_id)?.id.clone();
         self.write_index(&ck, path, None, index::LastSynced::AdoptLeaf)?;
@@ -1793,13 +1716,9 @@ impl<C: ContentHook> Slave<C> {
         self.subscribed = true;
         self.pending.clear();
         self.pending_pulls.clear();
-        let mut ids: Vec<String> = self.checkouts.keys().cloned().collect();
-        ids.sort();
+        let ids = self.sorted_checkout_ids();
         for id in &ids {
-            let (ck, central) = {
-                let checkout = self.checkout(id)?;
-                (checkout.id.clone(), checkout.central.clone())
-            };
+            let (ck, central) = self.checkout_id_central(id)?;
             // A parent hash can still match the master after a child was indexed.
             // The listing then never opens that parent, so a slave-only file stays
             // put until this rescan finishes. Rewrite those hashes before the report.
@@ -1821,10 +1740,7 @@ impl<C: ContentHook> Slave<C> {
     fn root_reports_for(&self, ids: &[String]) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            let (ck, central) = {
-                let checkout = self.checkout(id)?;
-                (checkout.id.clone(), checkout.central.clone())
-            };
+            let (ck, central) = self.checkout_id_central(id)?;
             out.push(self.root_report(id, &ck, &central)?);
             out.extend(self.epoch_reports(id, &central, &ck)?);
         }
@@ -1832,13 +1748,9 @@ impl<C: ContentHook> Slave<C> {
     }
 
     fn on_restore_epochs(&mut self, epochs: Vec<RestoreEpoch>) -> Result<Reply, SlaveError> {
-        let mut ids: Vec<String> = self.checkouts.keys().cloned().collect();
-        ids.sort();
+        let ids = self.sorted_checkout_ids();
         for id in &ids {
-            let (ck, central) = {
-                let checkout = self.checkout(id)?;
-                (checkout.id.clone(), checkout.central.clone())
-            };
+            let (ck, central) = self.checkout_id_central(id)?;
             let mut kept = Vec::new();
             for epoch in &epochs {
                 if !central.covers(&epoch.prefix) && !epoch.prefix.covers(&central) {
@@ -1920,10 +1832,7 @@ impl<C: ContentHook> Slave<C> {
         path: CanonicalPath,
         matched: bool,
     ) -> Result<Reply, SlaveError> {
-        let (ck, central) = {
-            let checkout = self.checkout(checkout_id)?;
-            (checkout.id.clone(), checkout.central.clone())
-        };
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
         if matched {
             let completed = {
                 let checkout = self.checkout_mut(checkout_id)?;
@@ -2028,13 +1937,7 @@ impl<C: ContentHook> Slave<C> {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<(), SlaveError> {
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, path)?,
-            )
-        };
+        let (local, relative) = self.checkout_target(checkout_id, path)?;
         let host = confine_host(&local, &relative)?;
         fs::create_dir_all(&host).map_err(SlaveError::io(&host))?;
         let found = meta::collect_from_path(&host)
@@ -2053,14 +1956,7 @@ impl<C: ContentHook> Slave<C> {
         if self.crawl.rescanning(checkout_id) {
             return Ok(());
         }
-        let (ck, local, central) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.id.clone(),
-                checkout.local.clone(),
-                checkout.central.clone(),
-            )
-        };
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
         let previous = self
             .store
             .get_meta(&ck, &central)
@@ -2133,7 +2029,9 @@ impl<C: ContentHook> Slave<C> {
             if walk.found.contains_key(path) {
                 continue;
             }
-            if stat_still_present(&walk.local, &walk.central, path)? {
+            let relative = strip_central(&walk.central, path)?;
+            let host = canonical_to_host(&walk.local, &relative);
+            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
                 continue;
             }
             changes.push(index::LeafChange {
@@ -2157,27 +2055,7 @@ impl<C: ContentHook> Slave<C> {
         self.dirs.remove(&walk.ck);
         self.root_reports_for(&[walk.checkout_id])
     }
-}
 
-fn stat_still_present(
-    local: &Path,
-    central: &CanonicalPath,
-    path: &CanonicalPath,
-) -> Result<bool, SlaveError> {
-    let relative = strip_central(central, path)?;
-    let host = canonical_to_host(local, &relative);
-    match fs::symlink_metadata(&host) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("keeping {}: permission denied", host.display());
-            Ok(true)
-        }
-        Err(err) => Err(SlaveError::io(&host)(err)),
-    }
-}
-
-impl<C: ContentHook> Slave<C> {
     fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
         let (checkout_id, parent, batch, next, list_epoch) = {
             let Some(page) = self.crawl.front_page_mut() else {
@@ -2350,14 +2228,7 @@ impl<C: ContentHook> Slave<C> {
         checkout_id: &str,
         start_rel: CanonicalPath,
     ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, SlaveError> {
-        let (ck, local, central) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.id.clone(),
-                checkout.local.clone(),
-                checkout.central.clone(),
-            )
-        };
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
         let start_path = if start_rel.as_str() == "/" {
             central.clone()
         } else {
@@ -2400,24 +2271,31 @@ impl<C: ContentHook> Slave<C> {
         checkout_id: &str,
         path: CanonicalPath,
     ) -> Result<HashPlan, SlaveError> {
+        self.note_path(checkout_id, path, true, false)
+    }
+
+    fn note_path(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+        recurse_dirs: bool,
+        skip_unchanged: bool,
+    ) -> Result<HashPlan, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
         if is_reserved(&central, &path) {
             return Ok(HashPlan::default());
         }
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, &path)?,
-            )
-        };
-        let host = canonical_to_host(&local, &relative);
+        let host = self.host_for(checkout_id, &path)?;
         let previous = self.meta(checkout_id, &path)?;
         match meta::inspect_for_hash(&host, previous.as_ref()).map_err(SlaveError::io(&host))? {
             Inspected::Ready(found) => {
-                let walk = found.kind == EntryKind::Dir;
-                let mut plan =
-                    HashPlan::send(self.announce_live(checkout_id, path.clone(), found)?);
+                let walk = recurse_dirs && found.kind == EntryKind::Dir;
+                let mut plan = match self.stage_announce(checkout_id, path.clone(), found)? {
+                    Some(row) if !skip_unchanged || row.dirty => {
+                        HashPlan::send(self.commit_staged(vec![row])?)
+                    }
+                    _ => HashPlan::default(),
+                };
                 if walk {
                     plan.append(self.plan_existing_children(checkout_id, &path)?);
                 }
@@ -2576,68 +2454,6 @@ impl<C: ContentHook> Slave<C> {
             .collect())
     }
 
-    fn note_metadata(
-        &mut self,
-        checkout_id: &str,
-        path: CanonicalPath,
-    ) -> Result<HashPlan, SlaveError> {
-        let central = self.checkout(checkout_id)?.central.clone();
-        if is_reserved(&central, &path) {
-            return Ok(HashPlan::default());
-        }
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, &path)?,
-            )
-        };
-        let host = canonical_to_host(&local, &relative);
-        let previous = self.meta(checkout_id, &path)?;
-        let found = match meta::inspect_for_hash(&host, previous.as_ref())
-            .map_err(SlaveError::io(&host))?
-        {
-            Inspected::Ready(found) => found,
-            Inspected::Absent => {
-                return Ok(HashPlan::send(self.note_removed(checkout_id, &path)?));
-            }
-            Inspected::Skipped => return Ok(HashPlan::default()),
-            Inspected::NeedHash(host) => {
-                return Ok(self.enqueue_hash(HashNeed {
-                    key: HashKey::Checkout {
-                        id: checkout_id.into(),
-                        path,
-                    },
-                    host,
-                    previous,
-                }));
-            }
-        };
-        if self
-            .checkout_mut(checkout_id)?
-            .inflight
-            .consume_if_echo(&path, &found.content_hash)
-        {
-            return Ok(HashPlan::default());
-        }
-        let last_synced = self.last_synced(checkout_id, &path)?;
-        if last_synced == Some(file_node(&found)) {
-            return Ok(HashPlan::default());
-        }
-        if previous.as_ref() == Some(&found) {
-            return Ok(HashPlan::default());
-        }
-        let ck = self.checkout(checkout_id)?.id.clone();
-        self.index_ancestors(checkout_id, &path)?;
-        self.write_index(&ck, &path, Some(&found), index::LastSynced::Keep)?;
-        Ok(HashPlan::send(vec![ProtocolMessage::FileAnnounce {
-            checkout_id: checkout_id.into(),
-            path,
-            new: found,
-            basis: last_synced,
-        }]))
-    }
-
     fn note_renamed(
         &mut self,
         checkout_id: &str,
@@ -2657,20 +2473,13 @@ impl<C: ContentHook> Slave<C> {
             return Ok(HashPlan::send(self.note_removed(checkout_id, &from)?));
         }
 
+        let host = self.host_for(checkout_id, &to)?;
         let from_meta = self.meta(checkout_id, &from)?;
         let from_basis = match &from_meta {
             Some(meta) => self
                 .last_synced(checkout_id, &from)?
                 .unwrap_or_else(|| file_node(meta)),
             None => {
-                let (local, relative) = {
-                    let checkout = self.checkout(checkout_id)?;
-                    (
-                        checkout.local.clone(),
-                        strip_central(&checkout.central, &to)?,
-                    )
-                };
-                let host = canonical_to_host(&local, &relative);
                 if meta::collect_from_path(&host)
                     .map_err(SlaveError::io(&host))?
                     .is_some()
@@ -2681,14 +2490,6 @@ impl<C: ContentHook> Slave<C> {
             }
         };
 
-        let (local, relative) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.local.clone(),
-                strip_central(&checkout.central, &to)?,
-            )
-        };
-        let host = canonical_to_host(&local, &relative);
         let found = match meta::collect_for_rescan_status(&host, from_meta.as_ref())
             .map_err(SlaveError::io(&host))?
         {
@@ -2839,30 +2640,24 @@ impl<C: ContentHook> Slave<C> {
             return Ok(Vec::new());
         };
         let ck = self.checkout(checkout_id)?.id.clone();
-        let mut msgs = Vec::new();
-        if previous.kind == EntryKind::Dir {
+        let entries = if previous.kind == EntryKind::Dir {
             let mut entries = self
                 .store
                 .range_meta(&ck, path)
                 .map_err(SlaveError::index)?;
-            entries.sort_by_key(|(entry_path, _)| {
-                std::cmp::Reverse(entry_path.as_str().bytes().filter(|&b| b == b'/').count())
-            });
-            for (entry_path, entry_meta) in entries {
-                let last_synced = self.last_synced(checkout_id, &entry_path)?;
-                let basis = last_synced.unwrap_or_else(|| file_node(&entry_meta));
-                msgs.push(ProtocolMessage::Delete {
-                    checkout_id: checkout_id.into(),
-                    path: entry_path,
-                    basis,
-                });
-            }
+            entries.sort_by_key(|(entry_path, _)| std::cmp::Reverse(entry_path.depth()));
+            entries
         } else {
-            let last_synced = self.last_synced(checkout_id, path)?;
-            let basis = last_synced.unwrap_or_else(|| file_node(&previous));
+            vec![(path.clone(), previous)]
+        };
+        let mut msgs = Vec::with_capacity(entries.len());
+        for (entry_path, entry_meta) in entries {
+            let basis = self
+                .last_synced(checkout_id, &entry_path)?
+                .unwrap_or_else(|| file_node(&entry_meta));
             msgs.push(ProtocolMessage::Delete {
                 checkout_id: checkout_id.into(),
-                path: path.clone(),
+                path: entry_path,
                 basis,
             });
         }
@@ -2877,14 +2672,7 @@ impl<C: ContentHook> Slave<C> {
     ) -> Result<(), SlaveError> {
         let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
         ancestors.reverse();
-        let (ck, local, central) = {
-            let checkout = self.checkout(checkout_id)?;
-            (
-                checkout.id.clone(),
-                checkout.local.clone(),
-                checkout.central.clone(),
-            )
-        };
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
         for dir in ancestors {
             if !central.covers(&dir) {
                 continue;
@@ -2906,6 +2694,41 @@ impl<C: ContentHook> Slave<C> {
             self.write_index(&ck, &dir, Some(&found), index::LastSynced::AdoptLeaf)?;
         }
         Ok(())
+    }
+
+    fn sorted_checkout_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.checkouts.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    fn checkout_target(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<(PathBuf, CanonicalPath), SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        Ok((checkout.local.clone(), strip_central(&checkout.central, path)?))
+    }
+
+    fn checkout_id_central(
+        &self,
+        checkout_id: &str,
+    ) -> Result<(CheckoutId, CanonicalPath), SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        Ok((checkout.id.clone(), checkout.central.clone()))
+    }
+
+    fn checkout_info(
+        &self,
+        checkout_id: &str,
+    ) -> Result<(CheckoutId, PathBuf, CanonicalPath), SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        Ok((
+            checkout.id.clone(),
+            checkout.local.clone(),
+            checkout.central.clone(),
+        ))
     }
 
     fn checkout(&self, id: &str) -> Result<&Checkout, SlaveError> {

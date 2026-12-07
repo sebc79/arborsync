@@ -116,22 +116,40 @@ pub(crate) fn fulfill_host(
     host: &Path,
 ) -> io::Result<FulfillOutcome> {
     let Some(source) = apply::try_read_file_or_link(host)? else {
-        return Ok(FulfillOutcome::Control(ProtocolMessage::Error {
-            code: "missing_hash".into(),
-            message: path.as_str().into(),
-        }));
+        return Ok(FulfillOutcome::Control(ProtocolMessage::error(
+            "missing_hash",
+            path.as_str(),
+        )));
     };
     Ok(match fulfill(checkout_id, path.clone(), want_hash, &source, signature) {
         Ok(xfer) => FulfillOutcome::Bulk(xfer),
-        Err(TransferError::HashMismatch) => FulfillOutcome::Control(ProtocolMessage::Error {
-            code: "missing_hash".into(),
-            message: path.as_str().into(),
-        }),
-        Err(err) => FulfillOutcome::Control(ProtocolMessage::Error {
-            code: "transfer".into(),
-            message: err.to_string(),
-        }),
+        Err(TransferError::HashMismatch) => {
+            FulfillOutcome::Control(ProtocolMessage::error("missing_hash", path.as_str()))
+        }
+        Err(err) => FulfillOutcome::Control(ProtocolMessage::error("transfer", err.to_string())),
     })
+}
+
+pub(crate) fn signature_request_for_host(
+    checkout_id: impl Into<String>,
+    path: CanonicalPath,
+    want_hash: ContentHash,
+    kind: EntryKind,
+    host: &Path,
+    skip_live: bool,
+) -> io::Result<ProtocolMessage> {
+    let live = if skip_live {
+        None
+    } else {
+        apply::try_read_file_or_link(host)?
+    };
+    Ok(signature_request(
+        checkout_id,
+        path,
+        want_hash,
+        kind,
+        live.as_deref(),
+    ))
 }
 
 pub fn signature_request(

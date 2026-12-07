@@ -175,6 +175,15 @@ pub enum ProtocolMessage {
     },
 }
 
+impl ProtocolMessage {
+    pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// One prefix the master restored, and the generation slaves have to apply.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RestoreEpoch {
