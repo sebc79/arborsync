@@ -8,7 +8,10 @@ use crate::keys::format_hex_key;
 use crate::meta::EntryKind;
 use crate::path::{CanonicalPath, EntryName};
 use crate::peers::PeerName;
-use crate::protocol::{CheckoutAck, CheckoutRef, ProtocolMessage, RestoreEpoch, page_dir_list};
+use crate::protocol::{
+    CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, RestoreEpoch,
+    dir_list_fixed_payload_len,
+};
 use crate::storage::CheckoutId;
 
 use super::roster::{CheckoutName, SlaveId};
@@ -147,9 +150,23 @@ impl<C: ContentHook> Master<C> {
                 basis: None,
             }),
             _ => {
-                let entries = index::list_children(&self.store, &CheckoutId::master(), &path)
-                    .map_err(MasterError::index)?;
-                Ok(page_dir_list(checkout_id, path, after, entries))
+                let base_len = dir_list_fixed_payload_len(&checkout_id, &path, after.as_ref());
+                let (entries, more) = index::list_children_page(
+                    &self.store,
+                    &CheckoutId::master(),
+                    &path,
+                    after.as_ref(),
+                    base_len,
+                    MAX_DIR_LIST_PAYLOAD,
+                )
+                .map_err(MasterError::index)?;
+                Ok(ProtocolMessage::DirListResponse {
+                    checkout_id,
+                    path,
+                    after,
+                    entries,
+                    more,
+                })
             }
         }
     }

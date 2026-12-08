@@ -19,6 +19,10 @@ use crate::transfer::{BulkSource, BulkTransfer, MAX_DELTA_BYTES, PreparedBulk};
 const STREAM_BULK_CHUNK: usize = 256 * 1024;
 /// Buffer size used while copying incoming bulk chunks to a sink or stage file.
 const COPY_BUF_SIZE: usize = 64 * 1024;
+/// Read chunk size for control stream framing.
+const CONTROL_READ_CHUNK: usize = 8192;
+/// Capacity threshold above which an emptied control buffer shrinks back down.
+const CONTROL_SHRINK_CAP: usize = 64 * 1024;
 
 pub use crate::peers::SessionFrame;
 
@@ -192,8 +196,7 @@ pub async fn write_frame(send: &mut SendStream, frame: &SessionFrame) -> Result<
 }
 
 pub async fn read_frame(recv: &mut ControlReader) -> Result<SessionFrame, TransportError> {
-    let frame = recv.read_prefixed().await?;
-    peers::decode_session(&frame).map_err(TransportError::Frame)
+    recv.read_session().await
 }
 
 pub async fn write_bulk(conn: &Connection, xfer: &BulkTransfer) -> Result<(), TransportError> {
@@ -395,13 +398,14 @@ pub async fn copy_bulk_body_async(
     size: u64,
     dest: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), TransportError> {
-    copy_bulk_body_async_from(recv, size, dest).await
+    copy_bulk_body_async_from(recv, size, dest, None).await
 }
 
 async fn copy_bulk_body_async_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     recv: &mut R,
     size: u64,
     dest: &mut W,
+    mut hash_stage: Option<&mut crate::apply::BulkStage>,
 ) -> Result<(), TransportError> {
     let mut got = 0u64;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
@@ -430,6 +434,9 @@ async fn copy_bulk_body_async_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             dest.write_all(&buf[..take])
                 .await
                 .map_err(|err| TransportError::Stream(err.to_string()))?;
+            if let Some(stage) = hash_stage.as_deref_mut() {
+                stage.record_hashed_bytes(&buf[..take]);
+            }
             rem -= take;
         }
         got = end;
@@ -469,6 +476,11 @@ async fn receive_bulk_outcome_from<K: Send + 'static, R: AsyncRead + Unpin>(
     if is_delta && size > MAX_DELTA_BYTES {
         return Err(TransportError::Frame(FrameError::BulkTooLarge));
     }
+    if job.is_symlink() && !is_delta && size <= crate::apply::MAX_INLINE_SYMLINK {
+        let mut buf = Vec::with_capacity(size as usize);
+        copy_bulk_body_sync_from(recv, size, &mut buf).await?;
+        return Ok(job.complete_inline(buf));
+    }
     let (job, stage_res) = tokio::task::spawn_blocking(move || {
         let stage = job.open_stage();
         (job, stage)
@@ -480,7 +492,8 @@ async fn receive_bulk_outcome_from<K: Send + 'static, R: AsyncRead + Unpin>(
         .take_file()
         .ok_or_else(|| TransportError::Stream("staged file missing".into()))?;
     let mut async_file = tokio::fs::File::from_std(std_file);
-    copy_bulk_body_async_from(recv, size, &mut async_file).await?;
+    let hash_sink = (!is_delta).then_some(&mut stage);
+    copy_bulk_body_async_from(recv, size, &mut async_file, hash_sink).await?;
     async_file
         .flush()
         .await
@@ -523,22 +536,47 @@ fn control_summary(msg: &ProtocolMessage) -> String {
     }
 }
 
-pub struct ControlReader {
-    stream: RecvStream,
+struct ControlBuffer {
     pending: Vec<u8>,
+    pos: usize,
 }
 
-impl ControlReader {
-    fn new(stream: RecvStream) -> Self {
+impl ControlBuffer {
+    fn new() -> Self {
         Self {
-            stream,
             pending: Vec::new(),
+            pos: 0,
         }
     }
 
-    async fn read_prefixed(&mut self) -> Result<Vec<u8>, TransportError> {
-        self.fill(4).await?;
-        let header: [u8; 4] = self.pending[..4].try_into().expect("4 bytes");
+    fn available(&self) -> usize {
+        self.pending.len() - self.pos
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos == self.pending.len() {
+            self.pending.clear();
+            self.pos = 0;
+            if self.pending.capacity() > CONTROL_SHRINK_CAP {
+                self.pending.shrink_to(CONTROL_SHRINK_CAP);
+            }
+        } else if self.pos >= CONTROL_SHRINK_CAP && self.pos * 2 >= self.pending.len() {
+            let rem = self.available();
+            self.pending.copy_within(self.pos.., 0);
+            self.pending.truncate(rem);
+            self.pos = 0;
+        }
+    }
+
+    async fn read_prefixed_with<R: AsyncRead + Unpin, T>(
+        &mut self,
+        stream: &mut R,
+        decode: impl FnOnce(&[u8]) -> Result<T, FrameError>,
+    ) -> Result<T, TransportError> {
+        self.fill(stream, 4).await?;
+        let header: [u8; 4] = self.pending[self.pos..self.pos + 4]
+            .try_into()
+            .expect("4 bytes");
         let len = u32::from_be_bytes(header) as usize;
         if len > MAX_CONTROL_FRAME {
             log::warn!(
@@ -550,19 +588,72 @@ impl ControlReader {
             );
             return Err(TransportError::Frame(FrameError::TooLarge));
         }
-        self.fill(4 + len).await?;
-        Ok(self.pending.drain(..4 + len).collect())
+        let total = 4 + len;
+        self.fill(stream, total).await?;
+        let res = decode(&self.pending[self.pos..self.pos + total]).map_err(TransportError::Frame);
+        self.pos += total;
+        self.compact_if_needed();
+        res
     }
 
-    async fn fill(&mut self, need: usize) -> Result<(), TransportError> {
-        while self.pending.len() < need {
-            let mut buf = [0u8; 8192];
-            match self.stream.read(&mut buf).await.map_err(stream_err)? {
-                None | Some(0) => return Err(TransportError::Closed),
-                Some(n) => self.pending.extend_from_slice(&buf[..n]),
+    #[cfg(test)]
+    async fn read_prefixed<R: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut R,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.read_prefixed_with(stream, |frame| Ok(frame.to_vec()))
+            .await
+    }
+
+    async fn fill<R: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut R,
+        need: usize,
+    ) -> Result<(), TransportError> {
+        if self.available() >= need {
+            return Ok(());
+        }
+        if self.pos > 0 {
+            let rem = self.available();
+            if rem == 0 {
+                self.pending.clear();
+            } else {
+                self.pending.copy_within(self.pos.., 0);
+                self.pending.truncate(rem);
+            }
+            self.pos = 0;
+        }
+        if need > self.pending.capacity() {
+            self.pending.reserve(need - self.pending.len());
+        }
+        while self.available() < need {
+            let mut buf = [0u8; CONTROL_READ_CHUNK];
+            match stream.read(&mut buf).await.map_err(stream_err)? {
+                0 => return Err(TransportError::Closed),
+                n => self.pending.extend_from_slice(&buf[..n]),
             }
         }
         Ok(())
+    }
+}
+
+pub struct ControlReader {
+    stream: RecvStream,
+    buf: ControlBuffer,
+}
+
+impl ControlReader {
+    fn new(stream: RecvStream) -> Self {
+        Self {
+            stream,
+            buf: ControlBuffer::new(),
+        }
+    }
+
+    async fn read_session(&mut self) -> Result<SessionFrame, TransportError> {
+        self.buf
+            .read_prefixed_with(&mut self.stream, peers::decode_session)
+            .await
     }
 }
 
@@ -724,6 +815,7 @@ mod attempt_limiter_tests {
         let huge_job = ApplyBulkJob::prepare(
             "huge",
             &huge_hdr,
+            crate::meta::EntryKind::File,
             dir.path().to_path_buf(),
             &basis_path,
             false,
@@ -743,6 +835,7 @@ mod attempt_limiter_tests {
         let valid_job = ApplyBulkJob::prepare(
             "ok",
             &delta_xfer.header,
+            crate::meta::EntryKind::File,
             dir.path().to_path_buf(),
             &basis_path,
             false,
@@ -760,5 +853,97 @@ mod attempt_limiter_tests {
             }
             ApplyBulkOutcome::Failed { .. } => panic!("expected Ready delta outcome"),
         }
+
+        // Whole-file async receive stream-hashes incrementally without post-fsync re-read.
+        let whole_hdr = BulkHeader {
+            path: CanonicalPath::parse("/src/stream.bin").unwrap(),
+            checkout_id: "src".into(),
+            want_hash,
+            encoding: BulkEncoding::Whole,
+            size: body.len() as u64,
+        };
+        let whole_job = ApplyBulkJob::prepare(
+            "whole",
+            &whole_hdr,
+            crate::meta::EntryKind::File,
+            dir.path().to_path_buf(),
+            &dir.path().join("stream.bin"),
+            false,
+        )
+        .unwrap();
+        let whole_frame = encode_bulk(&whole_hdr, &body).unwrap();
+        let mut whole_cursor = std::io::Cursor::new(whole_frame);
+        let whole_read_hdr = read_bulk_header_from(&mut whole_cursor).await.unwrap();
+        match receive_bulk_outcome_from(&mut whole_cursor, whole_read_hdr.size, whole_job)
+            .await
+            .unwrap()
+        {
+            ApplyBulkOutcome::Ready { verified, .. } => {
+                assert_eq!(verified.len(), body.len() as u64);
+                assert_eq!(verified.read_bytes().unwrap(), body);
+            }
+            ApplyBulkOutcome::Failed { .. } => panic!("expected Ready whole outcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn control_buffer_reads_multiple_frames_with_cursor_and_shrinks_after_large_frame() {
+        use crate::peers::{SessionFrame, decode_session, encode_session};
+        use crate::protocol::ProtocolMessage;
+        use super::{CONTROL_SHRINK_CAP, ControlBuffer};
+
+        // 1. Multiple small frames coalesced in a single buffer advance `pos` without shifting.
+        let mut stream_bytes = Vec::new();
+        let msgs: Vec<SessionFrame> = (0..12)
+            .map(|i| {
+                SessionFrame::File(ProtocolMessage::Disconnect {
+                    reason: format!("msg-{i}"),
+                })
+            })
+            .collect();
+        for frame in &msgs {
+            stream_bytes.extend_from_slice(&encode_session(frame).unwrap());
+        }
+        let mut reader = ControlBuffer::new();
+        let mut cursor = std::io::Cursor::new(stream_bytes);
+        for (i, expected) in msgs.iter().enumerate() {
+            let raw = reader.read_prefixed(&mut cursor).await.unwrap();
+            assert_eq!(decode_session(&raw).unwrap(), *expected);
+            if i + 1 < msgs.len() {
+                assert!(reader.pos > 0, "cursor should advance without draining on frame {i}");
+            }
+        }
+        assert_eq!(reader.pos, 0, "consumed buffer must reset cursor");
+        assert!(reader.pending.is_empty());
+
+        // 2. Large frame expands buffer, then shrinks back to CONTROL_SHRINK_CAP once consumed.
+        let big = SessionFrame::File(ProtocolMessage::Disconnect {
+            reason: "L".repeat(256 * 1024),
+        });
+        let small = SessionFrame::File(ProtocolMessage::Disconnect {
+            reason: "after-big".into(),
+        });
+        let mut wire = encode_session(&big).unwrap();
+        wire.extend_from_slice(&encode_session(&small).unwrap());
+        let mut cursor = std::io::Cursor::new(wire);
+
+        let got_big = reader
+            .read_prefixed_with(&mut cursor, decode_session)
+            .await
+            .unwrap();
+        assert_eq!(got_big, big);
+        let got_small = reader
+            .read_prefixed_with(&mut cursor, decode_session)
+            .await
+            .unwrap();
+        assert_eq!(got_small, small);
+        assert_eq!(reader.pos, 0);
+        assert!(reader.pending.is_empty());
+        assert!(
+            reader.pending.capacity() <= CONTROL_SHRINK_CAP,
+            "capacity {} should shrink to <= {}",
+            reader.pending.capacity(),
+            CONTROL_SHRINK_CAP
+        );
     }
 }

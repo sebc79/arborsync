@@ -49,7 +49,7 @@ impl DirChild {
 }
 
 /// Field order is the wire order of `DirEntry` (`spec.md` §11).
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename = "DirEntry")]
 struct WireDirChild {
     name: EntryName,
@@ -57,13 +57,21 @@ struct WireDirChild {
     node_hash: [u8; 32],
 }
 
+#[derive(Serialize)]
+#[serde(rename = "DirEntry")]
+struct WireDirChildRef<'a> {
+    name: &'a EntryName,
+    kind: EntryKind,
+    node_hash: &'a [u8; 32],
+}
+
 impl Serialize for DirChild {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let (kind, name, node_hash) = self.parts();
-        WireDirChild {
-            name: name.clone(),
+        WireDirChildRef {
+            name,
             kind,
-            node_hash: *node_hash,
+            node_hash,
         }
         .serialize(serializer)
     }
@@ -78,12 +86,12 @@ impl<'de> Deserialize<'de> for DirChild {
 
 /// `FileNode = BLAKE3(u8 kind || content_hash || u64be size || i64be mtime_ns || u32be mode)`.
 pub fn file_node(meta: &FileMetadata) -> FileNode {
-    let mut buf = Vec::with_capacity(1 + 32 + 8 + 8 + 4);
-    buf.push(u8::from(meta.kind));
-    buf.extend_from_slice(meta.content_hash.as_bytes());
-    buf.extend_from_slice(&meta.size.to_be_bytes());
-    buf.extend_from_slice(&meta.mtime_ns.to_be_bytes());
-    buf.extend_from_slice(&meta.mode.to_be_bytes());
+    let mut buf = [0u8; 53];
+    buf[0] = u8::from(meta.kind);
+    buf[1..33].copy_from_slice(meta.content_hash.as_bytes());
+    buf[33..41].copy_from_slice(&meta.size.to_be_bytes());
+    buf[41..49].copy_from_slice(&meta.mtime_ns.to_be_bytes());
+    buf[49..53].copy_from_slice(&meta.mode.to_be_bytes());
     FileNode::from_bytes(*blake3::hash(&buf).as_bytes())
 }
 

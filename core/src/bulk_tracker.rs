@@ -42,7 +42,7 @@ pub(crate) struct BulkApplyTracker<K, M> {
     waiting: Waiting<K, PendingEntry<M>>,
 }
 
-impl<K: Eq + Hash, M> BulkApplyTracker<K, M> {
+impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     pub(crate) fn new() -> Self {
         Self {
             waiting: Waiting::new(Stage::OriginBytes),
@@ -339,7 +339,15 @@ mod tests {
             encoding: BulkEncoding::Whole,
             size: 3,
         };
-        let job = ApplyBulkJob::prepare(key.clone(), &header2, dir.path().to_path_buf(), &dir.path().join("a.txt"), false).unwrap();
+        let job = ApplyBulkJob::prepare(
+            key.clone(),
+            &header2,
+            crate::meta::EntryKind::File,
+            dir.path().to_path_buf(),
+            &dir.path().join("a.txt"),
+            false,
+        )
+        .unwrap();
         let outcome = job.run_slice(b"bad").unwrap();
         match tracker.finish(outcome) {
             FinishDecision::Retry(ProtocolMessage::SignatureRequest {

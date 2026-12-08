@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use crate::hash::{DirNode, SubtreeRoot};
 use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node, hash_dir_entry};
@@ -651,15 +651,111 @@ fn recompute(
     Ok(dir_node(&rows_to_dir_children(&refs, computed, Some((txn, ck)))?))
 }
 
+#[cfg(test)]
 pub(crate) fn list_children(
     store: &RedbStorage,
     ck: &CheckoutId,
     dir: &CanonicalPath,
 ) -> Result<Vec<DirChild>, RedbStoreError> {
+    list_children_range(store, ck, dir, None, None)
+}
+
+pub(crate) fn dir_has_children(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    dir: &CanonicalPath,
+) -> Result<bool, RedbStoreError> {
     let txn = store.begin_read()?;
-    let children = txn.range_meta_children(ck, dir, None)?;
-    let refs: Vec<_> = children.iter().map(|(p, m)| (p, m)).collect();
-    rows_to_dir_children(&refs, &HashMap::new(), Some((&txn, ck)))
+    let mut found = false;
+    txn.visit_meta_children(ck, dir, None, |_, _| {
+        found = true;
+        Ok(ControlFlow::Break(()))
+    })?;
+    Ok(found)
+}
+
+fn meta_to_dir_child(
+    txn: &RedbReadTxn,
+    ck: &CheckoutId,
+    path: &CanonicalPath,
+    meta: &FileMetadata,
+) -> Result<Option<DirChild>, RedbStoreError> {
+    let Ok(name) = EntryName::parse(path.name()) else {
+        return Ok(None);
+    };
+    Ok(Some(match meta.kind {
+        EntryKind::File => DirChild::File {
+            name,
+            node: file_node(meta),
+        },
+        EntryKind::Symlink => DirChild::Symlink {
+            name,
+            node: file_node(meta),
+        },
+        EntryKind::Dir => DirChild::Directory {
+            name,
+            node: txn
+                .get_dir_node(ck, path)?
+                .unwrap_or_else(empty_dir_node),
+        },
+    }))
+}
+
+/// Cursor-based page of direct children strictly after `after`, stopping as
+/// soon as the next entry would exceed `max_payload` (setting `more = true`
+/// via 1-entry lookahead).
+pub(crate) fn list_children_page(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    dir: &CanonicalPath,
+    after: Option<&EntryName>,
+    base_payload_len: usize,
+    max_payload: usize,
+) -> Result<(Vec<DirChild>, bool), RedbStoreError> {
+    let txn = store.begin_read()?;
+    let mut entries = Vec::new();
+    let mut entries_bytes = 0usize;
+    let mut more = false;
+    txn.visit_meta_children(ck, dir, after, |path, meta| {
+        let Some(child) = meta_to_dir_child(&txn, ck, &path, &meta)? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let child_len = crate::protocol::dir_entry_wire_len(&child);
+        let next_bytes = entries_bytes + child_len;
+        let next_n = entries.len() + 1;
+        let total = base_payload_len + crate::protocol::bincode_varint_len(next_n) + next_bytes;
+        if total > max_payload && !entries.is_empty() {
+            more = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        entries_bytes = next_bytes;
+        entries.push(child);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok((entries, more))
+}
+
+/// Direct children strictly after `after` and (when set) at or before
+/// `until_inclusive` in UTF-8 byte order.
+pub(crate) fn list_children_range(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    dir: &CanonicalPath,
+    after: Option<&EntryName>,
+    until_inclusive: Option<&str>,
+) -> Result<Vec<DirChild>, RedbStoreError> {
+    let txn = store.begin_read()?;
+    let mut entries = Vec::new();
+    txn.visit_meta_children(ck, dir, after, |path, meta| {
+        if until_inclusive.is_some_and(|end| path.name().as_bytes() > end.as_bytes()) {
+            return Ok(ControlFlow::Break(()));
+        }
+        if let Some(child) = meta_to_dir_child(&txn, ck, &path, &meta)? {
+            entries.push(child);
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(entries)
 }
 
 #[cfg(test)]

@@ -352,20 +352,31 @@ impl<C: ContentHook> Slave<C> {
         self.pending_pulls
             .remove(&(checkout_id.clone(), path.clone()));
         let ck = self.checkout(&checkout_id)?.id.clone();
-        let local = index::list_children(&self.store, &ck, &path).map_err(SlaveError::index)?;
         let page_end = entries
             .last()
             .map(|child| child.name().as_str().to_string());
+        let local = if more && page_end.is_none() {
+            Vec::new()
+        } else {
+            let until = more.then_some(page_end.as_deref()).flatten();
+            index::list_children_range(&self.store, &ck, &path, after.as_ref(), until)
+                .map_err(SlaveError::index)?
+        };
 
         let mut by_name: BTreeMap<String, (Option<DirChild>, Option<DirChild>)> = BTreeMap::new();
         for child in local {
             by_name.insert(child.name().as_str().to_string(), (Some(child), None));
         }
-        for child in &entries {
-            by_name
-                .entry(child.name().as_str().to_string())
-                .and_modify(|pair| pair.1 = Some(child.clone()))
-                .or_insert((None, Some(child.clone())));
+        for child in entries {
+            let key = child.name().as_str().to_string();
+            match by_name.entry(key) {
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().1 = Some(child);
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((None, Some(child)));
+                }
+            }
         }
 
         self.crawl.push_page(DirListPage::from_merge(

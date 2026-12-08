@@ -12,8 +12,8 @@ use tokio::net::UnixListener;
 
 use crate::config::is_slave_id;
 use crate::protocol::{
-    FrameError, MAX_CONTROL_FRAME, ProtocolMessage, decode_control, encode_control, frame_payload,
-    split_frame,
+    FrameError, MAX_CONTROL_FRAME, ProtocolMessage, decode_control_payload, encode_control,
+    frame_payload, split_frame,
 };
 use crate::status::{Flow, Health, Queues, classify};
 
@@ -338,7 +338,7 @@ pub(crate) fn decode_session(buf: &[u8]) -> Result<SessionFrame, FrameError> {
     if let Some(body) = payload.strip_prefix(PEER_MAGIC) {
         return decode_peer(body).ok_or(FrameError::BadPeer);
     }
-    decode_control(buf).map(|(msg, _)| SessionFrame::File(msg))
+    decode_control_payload(payload).map(SessionFrame::File)
 }
 
 fn encode_snapshot(view: &PeerView) -> Result<Vec<u8>, FrameError> {

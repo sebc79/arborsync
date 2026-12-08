@@ -195,16 +195,54 @@ fn wire_bincode_config() -> impl bincode::config::Config {
     bincode::config::standard()
 }
 
-fn encode_wire<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    bincode::serde::encode_to_vec(value, wire_bincode_config()).map_err(|e| e.to_string())
-}
-
 fn decode_wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize), String> {
     bincode::serde::decode_from_slice(bytes, wire_bincode_config()).map_err(|e| e.to_string())
 }
 
 fn dir_entry_name_bytes(entry: &DirEntry) -> &[u8] {
     entry.name().as_str().as_bytes()
+}
+
+/// Encoded byte length of a `usize` under `bincode::config::standard()` varint encoding.
+pub(crate) fn bincode_varint_len(n: usize) -> usize {
+    if n < 251 {
+        1
+    } else if n <= u16::MAX as usize {
+        3
+    } else if n <= u32::MAX as usize {
+        5
+    } else {
+        9
+    }
+}
+
+/// Exact encoded byte length of one `DirEntry` (`WireDirChild`) on the wire.
+pub(crate) fn dir_entry_wire_len(entry: &DirEntry) -> usize {
+    let name_len = entry.name().as_str().len();
+    bincode_varint_len(name_len) + name_len + 1 + 32
+}
+
+/// Exact wire payload length of a `DirListResponse` envelope excluding the
+/// `entries` vec length prefix and entry bytes.
+pub(crate) fn dir_list_fixed_payload_len(
+    checkout_id: &str,
+    path: &CanonicalPath,
+    after: Option<&EntryName>,
+) -> usize {
+    let version_len = bincode_varint_len(PROTOCOL_VERSION as usize);
+    let variant_len = 1; // ProtocolMessage::DirListResponse is discriminant 6 (< 251)
+    let checkout_len = bincode_varint_len(checkout_id.len()) + checkout_id.len();
+    let path_bytes = path.as_str().len();
+    let path_len = bincode_varint_len(path_bytes) + path_bytes;
+    let after_len = match after {
+        None => 1,
+        Some(name) => {
+            let n = name.as_str().len();
+            1 + bincode_varint_len(n) + n
+        }
+    };
+    let more_len = 1;
+    version_len + variant_len + checkout_len + path_len + after_len + more_len
 }
 
 /// One `DirListResponse` that `encode_control` can send.
@@ -220,45 +258,30 @@ pub fn page_dir_list(
         entries.retain(|entry| dir_entry_name_bytes(entry) > cursor);
     }
 
-    let fits =
-        |slice: &[DirEntry], more: bool| match encode_control(&ProtocolMessage::DirListResponse {
-            checkout_id: checkout_id.clone(),
-            path: path.clone(),
-            after: after.clone(),
-            entries: slice.to_vec(),
-            more,
-        }) {
-            Ok(frame) => frame.len() - 4 <= MAX_DIR_LIST_PAYLOAD,
-            Err(_) => false,
-        };
-
-    if fits(&entries, false) {
-        return ProtocolMessage::DirListResponse {
-            checkout_id,
-            path,
-            after,
-            entries,
-            more: false,
-        };
-    }
-
-    let mut lo = 0;
-    let mut hi = entries.len();
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2;
-        if fits(&entries[..mid], true) {
-            lo = mid;
-        } else {
-            hi = mid;
+    let base = dir_list_fixed_payload_len(&checkout_id, &path, after.as_ref());
+    let mut entries_bytes = 0usize;
+    let mut n = 0usize;
+    for entry in &entries {
+        let next_bytes = entries_bytes + dir_entry_wire_len(entry);
+        let next_n = n + 1;
+        let total = base + bincode_varint_len(next_n) + next_bytes;
+        if total > MAX_DIR_LIST_PAYLOAD {
+            break;
         }
+        entries_bytes = next_bytes;
+        n = next_n;
     }
-    let n = if lo > 0 { lo } else { 1.min(entries.len()) };
+    if n == 0 && !entries.is_empty() {
+        n = 1;
+    }
+    let more = n < entries.len();
+    entries.truncate(n);
     ProtocolMessage::DirListResponse {
         checkout_id,
         path,
         after,
-        entries: entries[..n].to_vec(),
-        more: true,
+        entries,
+        more,
     }
 }
 
@@ -290,16 +313,22 @@ pub(crate) fn split_frame(buf: &[u8]) -> Result<(&[u8], usize), FrameError> {
 /// `u32be length || bincode(version) || bincode(msg)`, the byte layout of
 /// `bincode(Envelope)`.
 pub fn encode_control(msg: &ProtocolMessage) -> Result<Vec<u8>, FrameError> {
-    let mut payload = encode_wire(&PROTOCOL_VERSION).map_err(FrameError::Bincode)?;
-    payload.extend(encode_wire(msg).map_err(FrameError::Bincode)?);
-    frame_payload(&payload)
+    let mut frame = Vec::with_capacity(64);
+    frame.extend_from_slice(&[0u8; 4]);
+    let cfg = wire_bincode_config();
+    bincode::serde::encode_into_std_write(&PROTOCOL_VERSION, &mut frame, cfg)
+        .map_err(|e| FrameError::Bincode(e.to_string()))?;
+    bincode::serde::encode_into_std_write(msg, &mut frame, cfg)
+        .map_err(|e| FrameError::Bincode(e.to_string()))?;
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_CONTROL_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    frame[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    Ok(frame)
 }
 
-/// Decode one control frame. Returns the message and the number of bytes
-/// consumed from `buf` (4 + length). The length prefix must cover exactly
-/// `bincode(version) || bincode(msg)` with no trailing bytes inside it.
-pub fn decode_control(buf: &[u8]) -> Result<(ProtocolMessage, usize), FrameError> {
-    let (payload, total) = split_frame(buf)?;
+pub(crate) fn decode_control_payload(payload: &[u8]) -> Result<ProtocolMessage, FrameError> {
     let (version, ver_len): (u16, usize) = decode_wire(payload).map_err(FrameError::Bincode)?;
     if version != PROTOCOL_VERSION {
         return Err(FrameError::UnsupportedVersion(version));
@@ -308,33 +337,33 @@ pub fn decode_control(buf: &[u8]) -> Result<(ProtocolMessage, usize), FrameError
     if ver_len + msg_len != payload.len() {
         return Err(FrameError::TrailingBytes);
     }
-    Ok((msg, total))
+    Ok(msg)
+}
+
+/// Decode one control frame. Returns the message and the number of bytes
+/// consumed from `buf` (4 + length). The length prefix must cover exactly
+/// `bincode(version) || bincode(msg)` with no trailing bytes inside it.
+pub fn decode_control(buf: &[u8]) -> Result<(ProtocolMessage, usize), FrameError> {
+    let (payload, total) = split_frame(buf)?;
+    Ok((decode_control_payload(payload)?, total))
 }
 
 /// `u32be header_len || bincode(BulkHeader) || chunks`.
 /// Each chunk is `u32be len || bytes`, `len` at most [`MAX_BULK_CHUNK`].
 /// The concatenation of the chunks is `header.size` bytes.
 pub fn encode_bulk(header: &BulkHeader, body: &[u8]) -> Result<Vec<u8>, FrameError> {
-    encode_bulk_owned(header, body.to_vec())
+    encode_bulk_chunks(header, body, MAX_BULK_CHUNK)
 }
 
-/// Like [`encode_bulk`], but takes ownership of `body` and moves it into the
-/// frame so a whole-file send does not keep a second full copy.
+/// Like [`encode_bulk`], but takes ownership of `body` and drops it as soon as
+/// the wire frame is built.
 pub fn encode_bulk_owned(header: &BulkHeader, body: Vec<u8>) -> Result<Vec<u8>, FrameError> {
-    encode_bulk_chunks_owned(header, body, MAX_BULK_CHUNK)
+    encode_bulk_chunks(header, &body, MAX_BULK_CHUNK)
 }
 
 pub fn encode_bulk_chunks(
     header: &BulkHeader,
     body: &[u8],
-    chunk_max: usize,
-) -> Result<Vec<u8>, FrameError> {
-    encode_bulk_chunks_owned(header, body.to_vec(), chunk_max)
-}
-
-fn encode_bulk_chunks_owned(
-    header: &BulkHeader,
-    mut body: Vec<u8>,
     chunk_max: usize,
 ) -> Result<Vec<u8>, FrameError> {
     if chunk_max == 0 || chunk_max > MAX_BULK_CHUNK {
@@ -346,18 +375,32 @@ fn encode_bulk_chunks_owned(
             want: header.size,
         });
     }
-    let mut frame = bulk_header_frame(header)?;
-    while !body.is_empty() {
-        let n = body.len().min(chunk_max);
-        frame.extend_from_slice(&(n as u32).to_be_bytes());
-        frame.extend(body.drain(..n));
+    let header_bytes = bulk_header_frame(header)?;
+    let num_chunks = body.len().div_ceil(chunk_max);
+    let total_cap = header_bytes
+        .len()
+        .saturating_add(body.len())
+        .saturating_add(num_chunks.saturating_mul(4));
+    let mut frame = Vec::with_capacity(total_cap);
+    frame.extend_from_slice(&header_bytes);
+    for chunk in body.chunks(chunk_max) {
+        frame.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        frame.extend_from_slice(chunk);
     }
     Ok(frame)
 }
 
 pub(crate) fn bulk_header_frame(header: &BulkHeader) -> Result<Vec<u8>, FrameError> {
-    let payload = encode_wire(header).map_err(FrameError::Bincode)?;
-    frame_payload(&payload)
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0u8; 4]);
+    bincode::serde::encode_into_std_write(header, &mut frame, wire_bincode_config())
+        .map_err(|e| FrameError::Bincode(e.to_string()))?;
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_CONTROL_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    frame[0..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    Ok(frame)
 }
 
 pub fn decode_bulk(buf: &[u8]) -> Result<(BulkHeader, Vec<u8>, usize), FrameError> {
@@ -415,4 +458,102 @@ fn take_chunks(buf: &[u8], size: u64) -> Result<(Vec<u8>, usize), FrameError> {
         pos = next;
     }
     Ok((body, pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::DirNode;
+
+    #[test]
+    fn dir_list_sizing_matches_encoded_wire_length_across_varint_boundaries() {
+        let path = CanonicalPath::parse("/src/sub").unwrap();
+        for (after, count) in [
+            (None, 0usize),
+            (None, 1),
+            (None, 250),
+            (None, 251),
+            (Some(EntryName::parse("cursor.txt").unwrap()), 300),
+            (Some(EntryName::parse(&"k".repeat(251)).unwrap()), 10),
+        ] {
+            let entries: Vec<DirEntry> = (0..count)
+                .map(|i| match i % 3 {
+                    0 => DirEntry::File {
+                        name: EntryName::parse(&format!("f{i:04}")).unwrap(),
+                        node: FileNode::from_bytes([1; 32]),
+                    },
+                    1 => DirEntry::Directory {
+                        name: EntryName::parse(&format!("d{i:04}")).unwrap(),
+                        node: DirNode::from_bytes([2; 32]),
+                    },
+                    _ => DirEntry::Symlink {
+                        name: EntryName::parse(&format!("s{i:04}")).unwrap(),
+                        node: FileNode::from_bytes([3; 32]),
+                    },
+                })
+                .collect();
+            let computed = dir_list_fixed_payload_len("src", &path, after.as_ref())
+                + bincode_varint_len(entries.len())
+                + entries.iter().map(dir_entry_wire_len).sum::<usize>();
+            let msg = ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: path.clone(),
+                after: after.clone(),
+                entries,
+                more: true,
+            };
+            let encoded = encode_control(&msg).unwrap();
+            assert_eq!(computed, encoded.len() - 4, "count={count}");
+        }
+    }
+
+    #[test]
+    fn page_dir_list_sets_more_accurately_at_exact_boundary_and_single_oversized_entry() {
+        let path = CanonicalPath::parse("/src").unwrap();
+        // Single entry larger than MAX_DIR_LIST_PAYLOAD still makes progress and sets more=false.
+        let huge_name = EntryName::parse(&"z".repeat(MAX_DIR_LIST_PAYLOAD + 100)).unwrap();
+        let single = vec![DirEntry::File {
+            name: huge_name,
+            node: FileNode::from_bytes([7; 32]),
+        }];
+        let page = page_dir_list("src".into(), path.clone(), None, single);
+        match page {
+            ProtocolMessage::DirListResponse { entries, more, .. } => {
+                assert_eq!(entries.len(), 1);
+                assert!(!more, "single remaining entry must set more=false");
+            }
+            other => panic!("expected DirListResponse, got {other:?}"),
+        }
+
+        // Exact fit vs +1 entry triggers more=true cleanly, and payload stays <= MAX_DIR_LIST_PAYLOAD.
+        let entries: Vec<DirEntry> = (0..10_000)
+            .map(|i| DirEntry::File {
+                name: EntryName::parse(&format!("file_{i:05}.txt")).unwrap(),
+                node: FileNode::from_bytes([3; 32]),
+            })
+            .collect();
+        let first = page_dir_list("src".into(), path.clone(), None, entries.clone());
+        let ProtocolMessage::DirListResponse {
+            entries: first_entries,
+            more,
+            ..
+        } = &first
+        else {
+            panic!("expected DirListResponse");
+        };
+        assert!(*more);
+        let first_len = encode_control(&first).unwrap().len() - 4;
+        assert!(first_len <= MAX_DIR_LIST_PAYLOAD);
+        // Adding one more entry would exceed MAX_DIR_LIST_PAYLOAD.
+        let mut plus_one = first_entries.clone();
+        plus_one.push(entries[first_entries.len()].clone());
+        let overflow_msg = ProtocolMessage::DirListResponse {
+            checkout_id: "src".into(),
+            path,
+            after: None,
+            entries: plus_one,
+            more: true,
+        };
+        assert!(encode_control(&overflow_msg).unwrap().len() - 4 > MAX_DIR_LIST_PAYLOAD);
+    }
 }

@@ -122,6 +122,7 @@ impl<C: ContentHook> Master<C> {
         let job = ApplyBulkJob::prepare(
             key,
             &header,
+            entry.new.kind,
             self.central_root.clone(),
             &host,
             kind_changed,

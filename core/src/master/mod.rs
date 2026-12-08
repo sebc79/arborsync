@@ -737,7 +737,9 @@ impl<C: ContentHook> Master<C> {
     }
 
     pub fn publish_peers(&mut self, now: Instant) {
-        self.sync_board();
+        if self.roster.by_slave.is_empty() {
+            return;
+        }
         let views = self.board.views(now);
         for (id, live) in &mut self.roster.by_slave {
             let Some(name) = PeerName::parse(id.as_str()) else {
@@ -780,9 +782,8 @@ impl<C: ContentHook> Master<C> {
     }
 
     fn dir_has_children(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
-        Ok(!index::list_children(&self.store, &CheckoutId::master(), path)
-            .map_err(MasterError::index)?
-            .is_empty())
+        index::dir_has_children(&self.store, &CheckoutId::master(), path)
+            .map_err(MasterError::index)
     }
 
     /// Handle `FileAnnounce` under the mutex, deferring Copia signature

@@ -230,12 +230,13 @@ impl Roster {
     }
 
     pub(super) fn interested(&self, path: &CanonicalPath) -> Vec<InterestKey> {
-        std::iter::once(path.clone())
-            .chain(path.ancestors())
-            .filter_map(|candidate| self.by_central.get(&candidate))
-            .flatten()
-            .cloned()
-            .collect()
+        let mut out = Vec::new();
+        for candidate in self_and_ancestors_str(path.as_str()) {
+            if let Some(keys) = self.by_central.get(candidate) {
+                out.extend(keys.iter().cloned());
+            }
+        }
+        out
     }
 
     pub(super) fn push(&mut self, key: &InterestKey, msg: ProtocolMessage) {
@@ -334,5 +335,68 @@ impl NotSubscribed {
                 }
             },
         )
+    }
+}
+
+fn self_and_ancestors_str(path: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(path);
+    std::iter::from_fn(move || {
+        let cur = next?;
+        next = if cur == "/" {
+            None
+        } else {
+            match cur.rsplit_once('/') {
+                Some(("", _)) => Some("/"),
+                Some((head, _)) => Some(head),
+                None => None,
+            }
+        };
+        Some(cur)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(raw: &str) -> CanonicalPath {
+        CanonicalPath::parse(raw).unwrap()
+    }
+
+    fn install_checkout(roster: &mut Roster, peer: u8, slave: &str, ck: &str, central: &str) {
+        let mut checkouts = HashMap::new();
+        checkouts.insert(CheckoutName::new(ck), p(central));
+        roster.install([peer; 32], SlaveId::new(slave), checkouts, None, None);
+    }
+
+    #[test]
+    fn interested_matches_root_nested_and_rejects_sibling_prefix_collisions() {
+        let mut roster = Roster::default();
+        install_checkout(&mut roster, 1, "root-slave", "all", "/");
+        install_checkout(&mut roster, 2, "a-slave", "a", "/a");
+        install_checkout(&mut roster, 3, "ab-slave", "ab", "/ab");
+        install_checkout(&mut roster, 4, "nested-slave", "nested", "/a/sub");
+
+        let names = |path: &str| {
+            let mut ids: Vec<String> = roster
+                .interested(&p(path))
+                .into_iter()
+                .map(|k| format!("{}:{}", k.slave.as_str(), k.checkout.as_str()))
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(names("/"), vec!["root-slave:all"]);
+        assert_eq!(names("/a"), vec!["a-slave:a", "root-slave:all"]);
+        assert_eq!(names("/a/file.txt"), vec!["a-slave:a", "root-slave:all"]);
+        assert_eq!(
+            names("/a/sub/deep.txt"),
+            vec!["a-slave:a", "nested-slave:nested", "root-slave:all"]
+        );
+        // Sibling prefix collision: `/ab` and `/ab/x` must NOT match `/a`.
+        assert_eq!(names("/ab"), vec!["ab-slave:ab", "root-slave:all"]);
+        assert_eq!(names("/ab/x"), vec!["ab-slave:ab", "root-slave:all"]);
+        assert_eq!(names("/other"), vec!["root-slave:all"]);
     }
 }

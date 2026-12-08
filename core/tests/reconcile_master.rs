@@ -318,3 +318,90 @@ fn dir_list_request_without_subscribe_is_an_error() {
         other => panic!("expected not_subscribed, got {other:?}"),
     }
 }
+
+#[test]
+fn master_on_dir_list_paginates_wide_directory_with_cursor() {
+    use arborsync_core::meta::FileMetadata;
+    use arborsync_core::protocol::{MAX_DIR_LIST_PAYLOAD, encode_control};
+    use arborsync_core::storage::CheckoutId;
+
+    let sandbox = SyncSandbox::new();
+    let mut master = alice_master(&sandbox);
+    send(master.handle(ALICE, subscribe()).unwrap());
+
+    let pad = "x".repeat(180);
+    let count = 1_600usize;
+    let store = master.storage_handle();
+    let ck = CheckoutId::master();
+    let meta = FileMetadata::file(1, 0, 0o100644, hash_bytes(b"a"));
+    let expected: Vec<String> = (0..count).map(|i| format!("f{i:04}_{pad}")).collect();
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &p("/src"), &FileMetadata::directory(0, 0o040755))?;
+            for entry in &expected {
+                batch.put_meta(&ck, &p(&format!("/src/{entry}")), &meta)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut after = None;
+    let mut seen = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let resp = send(
+            master
+                .handle(
+                    ALICE,
+                    ProtocolMessage::DirListRequest {
+                        checkout_id: "src".into(),
+                        path: p("/src"),
+                        after: after.clone(),
+                    },
+                )
+                .unwrap(),
+        );
+        let wire = encode_control(&resp).expect("each page must fit control frame");
+        assert!(wire.len() - 4 <= MAX_DIR_LIST_PAYLOAD);
+        let ProtocolMessage::DirListResponse {
+            entries,
+            more,
+            after: echoed,
+            ..
+        } = resp
+        else {
+            panic!("expected DirListResponse, got {resp:?}");
+        };
+        assert_eq!(echoed, after);
+        assert!(!entries.is_empty());
+        pages += 1;
+        seen.extend(entries.iter().map(|e| e.name().as_str().to_string()));
+        if !more {
+            break;
+        }
+        after = Some(entries.last().unwrap().name().clone());
+    }
+    assert!(pages >= 2, "expected multiple pages, got {pages}");
+    assert_eq!(seen, expected);
+
+    // Cursor past the final entry returns an empty final page.
+    let tail = send(
+        master
+            .handle(
+                ALICE,
+                ProtocolMessage::DirListRequest {
+                    checkout_id: "src".into(),
+                    path: p("/src"),
+                    after: Some(name("zzz_after_all")),
+                },
+            )
+            .unwrap(),
+    );
+    match tail {
+        ProtocolMessage::DirListResponse { entries, more, .. } => {
+            assert!(entries.is_empty());
+            assert!(!more);
+        }
+        other => panic!("expected empty DirListResponse, got {other:?}"),
+    }
+}

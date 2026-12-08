@@ -58,7 +58,7 @@ impl<C: ContentHook> Slave<C> {
         let previous = self.meta(&header.checkout_id, &header.path)?;
         let stage_root = self.checkout(&header.checkout_id)?.local.clone();
         let kind_changed = previous.as_ref().is_some_and(|prev| prev.kind != new_kind);
-        let job = ApplyBulkJob::prepare(key, &header, stage_root, &host, kind_changed)?;
+        let job = ApplyBulkJob::prepare(key, &header, new_kind, stage_root, &host, kind_changed)?;
         Ok(ApplyBulkPlan::Reconstruct(job))
     }
 

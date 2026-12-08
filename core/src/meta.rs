@@ -176,7 +176,7 @@ fn open_regular_nofollow(host: &Path) -> io::Result<(fs::File, fs::Metadata)> {
 
 fn hash_open_file(file: &mut fs::File) -> io::Result<ContentHash> {
     let mut hasher = blake3::Hasher::new();
-    io::copy(file, &mut hasher)?;
+    hasher.update_reader(file)?;
     Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
 }
 

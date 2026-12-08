@@ -353,6 +353,10 @@ impl<C: ContentHook> Slave<C> {
         self.cfg.tune()
     }
 
+    pub fn has_checkout(&self, id: &str) -> bool {
+        self.checkouts.contains_key(id)
+    }
+
     pub fn checkout_local(&self, id: &str) -> Option<&std::path::Path> {
         self.checkouts.get(id).map(|c| c.local.as_path())
     }

@@ -1988,3 +1988,98 @@ fn commit_rescan_staleness_guard_preserves_concurrent_remote_update_and_delete()
         "stale rescan hash must not overwrite newer remote update for slow.txt"
     );
 }
+
+#[test]
+fn slave_on_dir_list_cursor_pagination_reconciles_each_page_window_and_local_tail() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    // Seed local files spanning before page 1, matching page 1, between pages, and after page 2.
+    sandbox.tree(&local).file("a_local_only.txt", b"a-local");
+    sandbox.tree(&local).file("b_shared.txt", b"b-same");
+    sandbox.tree(&local).file("d_mid_local.txt", b"d-local");
+    sandbox.tree(&local).file("z_tail_local.txt", b"z-local");
+
+    let reply = slave.handle(subscribe_ack()).unwrap();
+    let _ = send_and_drain(&mut slave, reply);
+
+    let b_meta = slave.meta("src", &p("/src/b_shared.txt")).unwrap().unwrap();
+    let c_master = DirChild::File {
+        name: name("c_master_only.txt"),
+        node: file_node(&FileMetadata::file(3, MTIME, 0o100644, hash_bytes(b"ccc"))),
+    };
+    let e_master = DirChild::File {
+        name: name("e_master_only.txt"),
+        node: file_node(&FileMetadata::file(3, MTIME, 0o100644, hash_bytes(b"eee"))),
+    };
+
+    // Page 1 covers entries up through `c_master_only.txt` (`more: true`).
+    let page1_reply = slave
+        .handle(ProtocolMessage::DirListResponse {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            after: None,
+            entries: vec![
+                DirChild::File {
+                    name: name("b_shared.txt"),
+                    node: file_node(&b_meta),
+                },
+                c_master,
+            ],
+            more: true,
+        })
+        .unwrap();
+    let page1_out = send_and_drain(&mut slave, page1_reply);
+
+    // Page 1 must announce `a_local_only.txt`, request `c_master_only.txt`, and request page 2
+    // after `c_master_only.txt` — while NOT touching `d_mid_local.txt` or `z_tail_local.txt` yet.
+    assert!(page1_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/a_local_only.txt")
+    )));
+    assert!(page1_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::DirListRequest { path, after: None, .. } if path == &p("/src/c_master_only.txt")
+    )));
+    assert!(page1_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::DirListRequest { path, after: Some(cursor), .. }
+            if path == &p("/src") && cursor == &name("c_master_only.txt")
+    )));
+    assert!(!page1_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, .. }
+            if path == &p("/src/d_mid_local.txt") || path == &p("/src/z_tail_local.txt")
+    )));
+
+    // Page 2 covers entries strictly after `c_master_only.txt` (`more: false`), so both
+    // `d_mid_local.txt` and `z_tail_local.txt` are announced and `e_master_only.txt` is pulled.
+    let page2_reply = slave
+        .handle(ProtocolMessage::DirListResponse {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            after: Some(name("c_master_only.txt")),
+            entries: vec![e_master],
+            more: false,
+        })
+        .unwrap();
+    let page2_out = send_and_drain(&mut slave, page2_reply);
+
+    assert!(page2_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/d_mid_local.txt")
+    )));
+    assert!(page2_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/z_tail_local.txt")
+    )));
+    assert!(page2_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::DirListRequest { path, after: None, .. } if path == &p("/src/e_master_only.txt")
+    )));
+    assert!(!page2_out.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/a_local_only.txt")
+    )));
+}

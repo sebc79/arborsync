@@ -1,6 +1,6 @@
 //! Which hop is limiting progress, and for how long.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
@@ -128,11 +128,14 @@ impl Wait {
 /// `retried` path report an honest age.
 pub struct Waiting<K, V> {
     stage: Stage,
+    next_seq: u64,
     rows: HashMap<K, Row<V>>,
+    by_age: BTreeMap<(Instant, u64), K>,
 }
 
 struct Row<V> {
     since: Instant,
+    seq: u64,
     value: V,
 }
 
@@ -140,23 +143,16 @@ impl<K: Eq + Hash, V> Waiting<K, V> {
     pub fn new(stage: Stage) -> Self {
         Self {
             stage,
+            next_seq: 0,
             rows: HashMap::new(),
-        }
-    }
-
-    /// Returns the displaced value. The stamp of an existing key is kept.
-    pub fn insert(&mut self, key: K, value: V, now: Instant) -> Option<V> {
-        match self.rows.get_mut(&key) {
-            Some(row) => Some(std::mem::replace(&mut row.value, value)),
-            None => {
-                self.rows.insert(key, Row { since: now, value });
-                None
-            }
+            by_age: BTreeMap::new(),
         }
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        self.rows.remove(key).map(|row| row.value)
+        let row = self.rows.remove(key)?;
+        self.by_age.remove(&(row.since, row.seq));
+        Some(row.value)
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {
@@ -168,7 +164,14 @@ impl<K: Eq + Hash, V> Waiting<K, V> {
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        self.rows.retain(|key, row| keep(key, &mut row.value));
+        let by_age = &mut self.by_age;
+        self.rows.retain(|key, row| {
+            let kept = keep(key, &mut row.value);
+            if !kept {
+                by_age.remove(&(row.since, row.seq));
+            }
+            kept
+        });
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> {
@@ -181,6 +184,7 @@ impl<K: Eq + Hash, V> Waiting<K, V> {
 
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.by_age.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -193,7 +197,8 @@ impl<K: Eq + Hash, V> Waiting<K, V> {
 
     /// Oldest row, or `None` when empty. `depth` is [`Waiting::len`].
     pub fn oldest(&self) -> Option<Wait> {
-        self.oldest_where(|_, _| true)
+        let &(since, _) = self.by_age.keys().next()?;
+        Some(Wait::new(self.stage, since, self.rows.len()))
     }
 
     /// Oldest matching row. `depth` counts only the matches.
@@ -213,16 +218,42 @@ impl<K: Eq + Hash, V> Waiting<K, V> {
     }
 
     pub fn oldest_key_where(&self, mut matches: impl FnMut(&K, &V) -> bool) -> Option<&K> {
-        self.rows
-            .iter()
-            .filter(|(key, row)| matches(key, &row.value))
-            .min_by_key(|(_, row)| row.since)
-            .map(|(key, _)| key)
+        for key in self.by_age.values() {
+            let row = &self.rows[key];
+            if matches(key, &row.value) {
+                return Some(key);
+            }
+        }
+        None
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> Waiting<K, V> {
+    /// Returns the displaced value. The stamp of an existing key is kept.
+    pub fn insert(&mut self, key: K, value: V, now: Instant) -> Option<V> {
+        match self.rows.get_mut(&key) {
+            Some(row) => Some(std::mem::replace(&mut row.value, value)),
+            None => {
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                self.by_age.insert((now, seq), key.clone());
+                self.rows.insert(
+                    key,
+                    Row {
+                        since: now,
+                        seq,
+                        value,
+                    },
+                );
+                None
+            }
+        }
     }
 }
 
 impl<K: Eq + Hash + Ord, V> Waiting<K, V> {
     pub fn drain_ordered(&mut self) -> Vec<V> {
+        self.by_age.clear();
         let mut rows: Vec<(K, Row<V>)> = self.rows.drain().collect();
         rows.sort_by(|(a, _), (b, _)| a.cmp(b));
         rows.into_iter().map(|(_, row)| row.value).collect()
@@ -485,6 +516,46 @@ mod tests {
             waiting.oldest_key_where(|_, startable| *startable),
             Some(&"startable")
         );
+    }
+
+    #[test]
+    fn oldest_key_where_parity_across_inserts_overwrites_removes_and_filters() {
+        let now = Instant::now();
+        let mut waiting: Waiting<&str, (bool, u32)> = Waiting::new(Stage::FulfillParked);
+
+        waiting.insert("k3", (true, 1), ago(now, 30));
+        waiting.insert("k1", (false, 2), ago(now, 90));
+        waiting.insert("k2", (true, 3), ago(now, 60));
+        waiting.insert("k4", (true, 4), ago(now, 60)); // equal timestamp to k2, inserted later
+
+        // k1 is oldest overall, blocked; k2 is oldest matching (before k4 by insertion order).
+        assert_eq!(waiting.oldest_key_where(|_, (ok, _)| *ok), Some(&"k2"));
+        assert_eq!(waiting.oldest_key_where(|_, (ok, _)| !*ok), Some(&"k1"));
+        assert_eq!(waiting.oldest_key_where(|_, (_, v)| *v == 99), None);
+
+        // Overwriting k1 with a newer `now` must preserve its original 90s stamp.
+        assert_eq!(waiting.insert("k1", (true, 20), now), Some((false, 2)));
+        assert_eq!(waiting.oldest_key_where(|_, (ok, _)| *ok), Some(&"k1"));
+        assert_eq!(
+            waiting.oldest(),
+            Some(Wait::new(Stage::FulfillParked, ago(now, 90), 4))
+        );
+
+        // Removing k1 advances to k2, then removing k2 advances to k4, then retain drops k4.
+        assert_eq!(waiting.remove(&"k1"), Some((true, 20)));
+        assert_eq!(waiting.oldest_key_where(|_, (ok, _)| *ok), Some(&"k2"));
+        assert_eq!(waiting.remove(&"k2"), Some((true, 3)));
+        assert_eq!(waiting.oldest_key_where(|_, (ok, _)| *ok), Some(&"k4"));
+
+        waiting.retain(|k, _| *k != "k4");
+        assert_eq!(waiting.oldest_key_where(|_, (ok, _)| *ok), Some(&"k3"));
+        assert_eq!(waiting.by_age.len(), waiting.rows.len());
+
+        // Re-inserting a previously removed key takes the new timestamp.
+        waiting.insert("k1", (true, 99), now);
+        assert_eq!(waiting.oldest_key_where(|_, (ok, _)| *ok), Some(&"k3"));
+        assert_eq!(waiting.oldest_key_where(|_, (_, v)| *v == 99), Some(&"k1"));
+        assert_eq!(waiting.by_age.len(), waiting.rows.len());
     }
 
     #[test]

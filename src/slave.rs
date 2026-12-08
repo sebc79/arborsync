@@ -852,7 +852,13 @@ async fn session(
                 };
                 match work {
                     Work::Local { checkout, event } => {
-                        let planned = slave.lock().expect("slave").plan_local(&checkout, event);
+                        let planned = {
+                            let mut guard = slave.lock().expect("slave");
+                            if !guard.has_checkout(&checkout) {
+                                continue;
+                            }
+                            guard.plan_local(&checkout, event)
+                        };
                         match planned {
                             Ok(plan) => {
                                 outbound.enqueue(plan.send)?;
@@ -863,7 +869,14 @@ async fn session(
                         }
                     }
                     Work::Rescan { checkout } => {
-                        match slave.lock().expect("slave").request_rescan(&checkout) {
+                        let res = {
+                            let mut guard = slave.lock().expect("slave");
+                            if !guard.has_checkout(&checkout) {
+                                continue;
+                            }
+                            guard.request_rescan(&checkout)
+                        };
+                        match res {
                             Ok(()) => {}
                             Err(SlaveError::UnknownCheckout(_)) => {}
                             Err(err) => return Err(err.into()),
@@ -1275,6 +1288,9 @@ impl Outbound {
         };
         let (host, large) = {
             let guard = slave.lock().expect("slave");
+            if !guard.has_checkout(&checkout_id) {
+                return Ok(());
+            }
             let host = match guard.bulk_host(&checkout_id, &path) {
                 Ok(host) => host,
                 Err(SlaveError::UnknownCheckout(_)) => return Ok(()),

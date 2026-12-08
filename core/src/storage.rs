@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -391,6 +392,20 @@ impl RedbReadTxn {
         after: Option<&EntryName>,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
         collect_direct_children(self.meta_table()?, ck, dir, after, decode_meta)
+    }
+
+    /// Visit direct children of `dir` in ascending UTF-8 name order starting strictly after
+    /// `after`, stopping immediately when `visit` returns [`ControlFlow::Break`].
+    pub fn visit_meta_children(
+        &self,
+        ck: &CheckoutId,
+        dir: &CanonicalPath,
+        after: Option<&EntryName>,
+        mut visit: impl FnMut(CanonicalPath, FileMetadata) -> Result<ControlFlow<()>, RedbStoreError>,
+    ) -> Result<(), RedbStoreError> {
+        for_each_direct_child(self.meta_table()?, ck, dir, after, |path, raw| {
+            visit(path, decode_meta(raw)?)
+        })
     }
 
     pub fn range_dir_nodes(
@@ -823,7 +838,7 @@ where
     let mut out = Vec::new();
     let mut push = |path, value: &[u8]| {
         out.push((path, decode(value)?));
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     };
     for_each_direct_child(table, ck, dir, after, &mut push)?;
     Ok(out)
@@ -864,7 +879,7 @@ fn for_each_direct_child<T>(
     ck: &CheckoutId,
     dir: &CanonicalPath,
     after: Option<&EntryName>,
-    mut visit: impl FnMut(CanonicalPath, &[u8]) -> Result<(), RedbStoreError>,
+    mut visit: impl FnMut(CanonicalPath, &[u8]) -> Result<ControlFlow<()>, RedbStoreError>,
 ) -> Result<(), RedbStoreError>
 where
     T: ReadableTable<&'static [u8], &'static [u8]>,
@@ -906,7 +921,9 @@ where
                 break;
             };
             if path == child {
-                visit(child, value.value())?;
+                if visit(child, value.value())?.is_break() {
+                    return Ok(());
+                }
             } else {
                 let (_, after_child) = descendant_range(ck, &child);
                 next_cursor = Some(after_child);

@@ -293,10 +293,13 @@ impl StatusLedger {
         let reason = sanitize_reason(&reason.into());
         bump_error(&mut self.last_error, &reason);
         if let Some(id) = slave {
-            bump_error(
-                &mut self.by_slave.entry(id.to_string()).or_default().last_error,
-                &reason,
-            );
+            if let Some(acc) = self.by_slave.get_mut(id) {
+                bump_error(&mut acc.last_error, &reason);
+            } else {
+                let mut acc = PeerAcc::default();
+                bump_error(&mut acc.last_error, &reason);
+                self.by_slave.insert(id.to_string(), acc);
+            }
         }
     }
 
@@ -435,7 +438,13 @@ impl StatusLedger {
     fn touch(&mut self, slave: Option<&str>, f: impl Fn(&mut Flow)) {
         f(&mut self.aggregate);
         if let Some(id) = slave {
-            f(&mut self.by_slave.entry(id.to_string()).or_default().flow);
+            if let Some(acc) = self.by_slave.get_mut(id) {
+                f(&mut acc.flow);
+            } else {
+                let mut acc = PeerAcc::default();
+                f(&mut acc.flow);
+                self.by_slave.insert(id.to_string(), acc);
+            }
         }
     }
 }
