@@ -267,7 +267,8 @@ fn reject_overlapping_source(
 ) -> Result<(), RestoreError> {
     let canon_source = fs::canonicalize(source).map_err(|err| io_at(source, err))?;
     let target_host = canonical_to_host(central_root, prefix);
-    let canon_target = resolve_overlap_path(&target_host)?;
+    let canon_target = crate::path::resolve_existing_ancestor(&target_host)
+        .map_err(|err| io_at(&target_host, err))?;
     if crate::path::local_paths_overlap(&canon_source, &canon_target) {
         return Err(RestoreError::SourceOverlapsTarget {
             source_dir: canon_source,
@@ -275,38 +276,6 @@ fn reject_overlapping_source(
         });
     }
     Ok(())
-}
-
-fn resolve_overlap_path(path: &Path) -> Result<PathBuf, RestoreError> {
-    let mut existing = if path.is_relative() {
-        std::env::current_dir()
-            .map_err(|err| io_at(path, err))?
-            .join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let mut tail = Vec::new();
-    loop {
-        match fs::canonicalize(&existing) {
-            Ok(mut canon) => {
-                for comp in tail.into_iter().rev() {
-                    canon.push(comp);
-                }
-                return Ok(canon);
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
-                    return Err(io_at(&existing, err));
-                };
-                tail.push(name);
-                let Some(parent) = existing.parent() else {
-                    return Err(io_at(&existing, err));
-                };
-                existing = parent.to_path_buf();
-            }
-            Err(err) => return Err(io_at(&existing, err)),
-        }
-    }
 }
 
 fn collect_tree(

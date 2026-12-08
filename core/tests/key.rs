@@ -88,3 +88,47 @@ fn read_static_key_rejects_a_file_that_is_not_0600() {
         assert!(matches!(err, KeyError::InsecureMode { mode: 0o644, .. }));
     }
 }
+
+#[test]
+fn read_static_key_rejects_symlink_fifo_and_oversized_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_key = dir.path().join("real.key");
+    write_static_key(&real_key).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&real_key, &link).unwrap();
+        let err = read_static_key(&link).unwrap_err();
+        assert!(
+            matches!(err, KeyError::Io { ref source, .. } if source.raw_os_error() == Some(libc::ELOOP)),
+            "expected ELOOP on symlink key, got {err:?}"
+        );
+
+        let fifo = dir.path().join("fifo.key");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::set_permissions(&fifo, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = read_static_key(&fifo).unwrap_err();
+        assert!(
+            matches!(err, KeyError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput on FIFO key without blocking, got {err:?}"
+        );
+
+        let huge = dir.path().join("huge.key");
+        fs::write(&huge, vec![b'a'; 4096]).unwrap();
+        fs::set_permissions(&huge, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = read_static_key(&huge).unwrap_err();
+        assert!(
+            matches!(err, KeyError::BadSecret { .. }),
+            "expected BadSecret on oversized key file, got {err:?}"
+        );
+    }
+}

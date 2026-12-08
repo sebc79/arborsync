@@ -137,18 +137,50 @@ pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
     ContentHash::from_bytes(*blake3::hash(bytes).as_bytes())
 }
 
-/// Streaming so a large file never lands in memory whole.
-/// A symlink is not opened (`O_NOFOLLOW` fails with `ELOOP`), so its target is
-/// not hashed as file bytes.
-pub fn hash_file(host: &Path) -> Result<ContentHash, io::Error> {
+/// Canonical POSIX mode for symlinks across platforms (Linux reports
+/// `0o120777`, macOS reports umask-dependent bits such as `0o120755`, and
+/// `lchmod` is not portable).
+pub const SYMLINK_MODE: u32 = 0o120777;
+
+const MAX_COLLECT_RETRIES: usize = 3;
+
+fn mtime_ns_from_parts(secs: i64, nsecs: i64) -> i64 {
+    let total = i128::from(secs) * 1_000_000_000 + i128::from(nsecs);
+    total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+fn mtime_ns(md: &fs::Metadata) -> i64 {
+    mtime_ns_from_parts(md.mtime(), md.mtime_nsec())
+}
+
+fn open_regular_nofollow(host: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(host)?;
+    let md = file.metadata()?;
+    if !md.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, md))
+}
+
+fn hash_open_file(file: &mut fs::File) -> io::Result<ContentHash> {
     let mut hasher = blake3::Hasher::new();
-    io::copy(&mut file, &mut hasher)?;
+    io::copy(file, &mut hasher)?;
     Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+/// Streaming so a large file never lands in memory whole.
+/// Opens with `O_NOFOLLOW | O_NONBLOCK` and verifies `fstat` is a regular file,
+/// so symlinks fail with `ELOOP` and FIFOs never block.
+pub fn hash_file(host: &Path) -> Result<ContentHash, io::Error> {
+    let (mut file, _) = open_regular_nofollow(host)?;
+    hash_open_file(&mut file)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,22 +203,9 @@ pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error>
 /// Like [`collect_from_path`], but distinguishes genuinely absent (`NotFound`)
 /// paths from `PermissionDenied` and skipped special files.
 pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
-    let md = match fs::symlink_metadata(host) {
-        Ok(md) => md,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("skipping {}: permission denied", host.display());
-            return Ok(Collected::Skipped);
-        }
-        Err(err) => return Err(err),
-    };
-    let mode = md.mode();
-    let mtime_ns = md.mtime() * 1_000_000_000 + md.mtime_nsec();
-    let kind = md.file_type();
-
-    if kind.is_symlink() {
-        let target = match fs::read_link(host) {
-            Ok(target) => target,
+    for attempt in 0..=MAX_COLLECT_RETRIES {
+        let md = match fs::symlink_metadata(host) {
+            Ok(md) => md,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
@@ -194,37 +213,94 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
             }
             Err(err) => return Err(err),
         };
-        let bytes = target.as_os_str().as_bytes();
-        return Ok(Collected::Present(FileMetadata::symlink(
-            bytes.len() as u64,
-            mtime_ns,
-            mode,
-            hash_bytes(bytes),
-        )));
-    }
-    if kind.is_dir() {
-        return Ok(Collected::Present(FileMetadata::directory(mtime_ns, mode)));
-    }
-    if !kind.is_file() {
-        log::warn!("skipping special file {}", host.display());
-        return Ok(Collected::Skipped);
-    }
-    let content_hash = match hash_file(host) {
-        Ok(hash) => hash,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("skipping {}: permission denied", host.display());
+        let ft = md.file_type();
+
+        if ft.is_symlink() {
+            let link_mtime_ns = mtime_ns(&md);
+            match fs::read_link(host) {
+                Ok(target) => {
+                    let bytes = target.as_os_str().as_bytes();
+                    return Ok(Collected::Present(FileMetadata::symlink(
+                        bytes.len() as u64,
+                        link_mtime_ns,
+                        SYMLINK_MODE,
+                        hash_bytes(bytes),
+                    )));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!("skipping {}: permission denied", host.display());
+                    return Ok(Collected::Skipped);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    if attempt < MAX_COLLECT_RETRIES {
+                        continue;
+                    }
+                    log::warn!(
+                        "skipping {}: path type changed repeatedly during collect",
+                        host.display()
+                    );
+                    return Ok(Collected::Skipped);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if ft.is_dir() {
+            return Ok(Collected::Present(FileMetadata::directory(
+                mtime_ns(&md),
+                md.mode(),
+            )));
+        }
+        if !ft.is_file() {
+            log::warn!("skipping special file {}", host.display());
             return Ok(Collected::Skipped);
         }
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return collect_from_path_status(host),
-        Err(err) => return Err(err),
-    };
-    Ok(Collected::Present(FileMetadata::file(
-        md.len(),
-        mtime_ns,
-        mode,
-        content_hash,
-    )))
+
+        let (mut file, fmd) = match open_regular_nofollow(host) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                return Ok(Collected::Skipped);
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::InvalidInput
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
+                    ) =>
+            {
+                if attempt < MAX_COLLECT_RETRIES {
+                    continue;
+                }
+                log::warn!(
+                    "skipping {}: path type changed repeatedly during collect",
+                    host.display()
+                );
+                return Ok(Collected::Skipped);
+            }
+            Err(err) => return Err(err),
+        };
+        let content_hash = match hash_open_file(&mut file) {
+            Ok(hash) => hash,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                return Ok(Collected::Skipped);
+            }
+            Err(err) => return Err(err),
+        };
+        return Ok(Collected::Present(FileMetadata::file(
+            fmd.len(),
+            mtime_ns(&fmd),
+            fmd.mode(),
+            content_hash,
+        )));
+    }
+    log::warn!(
+        "skipping {}: exceeded retry bound during collect",
+        host.display()
+    );
+    Ok(Collected::Skipped)
 }
 
 pub enum Inspected {
@@ -252,14 +328,39 @@ pub fn inspect_for_hash(
         Err(err) => return Err(err),
     };
     let mode = md.mode();
-    let mtime_ns = md.mtime() * 1_000_000_000 + md.mtime_nsec();
+    let file_mtime_ns = mtime_ns(&md);
     let ft = md.file_type();
-    if ft.is_symlink() || ft.is_dir() {
-        return Ok(match collect_from_path_status(host)? {
-            Collected::Present(meta) => Inspected::Ready(meta),
-            Collected::Absent => Inspected::Absent,
-            Collected::Skipped => Inspected::Skipped,
-        });
+    if ft.is_dir() {
+        return Ok(Inspected::Ready(FileMetadata::directory(
+            file_mtime_ns,
+            mode,
+        )));
+    }
+    if ft.is_symlink() {
+        return match fs::read_link(host) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_bytes();
+                Ok(Inspected::Ready(FileMetadata::symlink(
+                    bytes.len() as u64,
+                    file_mtime_ns,
+                    SYMLINK_MODE,
+                    hash_bytes(bytes),
+                )))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Inspected::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                Ok(Inspected::Skipped)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                Ok(match collect_from_path_status(host)? {
+                    Collected::Present(meta) => Inspected::Ready(meta),
+                    Collected::Absent => Inspected::Absent,
+                    Collected::Skipped => Inspected::Skipped,
+                })
+            }
+            Err(err) => Err(err),
+        };
     }
     if !ft.is_file() {
         log::warn!("skipping special file {}", host.display());
@@ -267,11 +368,11 @@ pub fn inspect_for_hash(
     }
     let size = md.len();
     if let Some(prev) = previous {
-        if prev.kind == EntryKind::File && prev.size == size && prev.mtime_ns == mtime_ns {
+        if prev.kind == EntryKind::File && prev.size == size && prev.mtime_ns == file_mtime_ns {
             return Ok(Inspected::Ready(FileMetadata {
                 kind: EntryKind::File,
                 size,
-                mtime_ns,
+                mtime_ns: file_mtime_ns,
                 mode,
                 content_hash: prev.content_hash,
             }));
@@ -330,6 +431,35 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = hash_file(&link).expect_err("hash_file must not follow symlinks");
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn symlink_mode_is_canonical_0120777_in_collect_and_inspect() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("sym");
+        std::os::unix::fs::symlink("some-target", &link).unwrap();
+
+        let collected = collect_from_path(&link).unwrap().unwrap();
+        assert_eq!(collected.kind, EntryKind::Symlink);
+        assert_eq!(collected.mode, SYMLINK_MODE);
+        assert_eq!(collected.mode, 0o120777);
+
+        let Inspected::Ready(inspected) = inspect_for_hash(&link, None).unwrap() else {
+            panic!("expected Ready for symlink");
+        };
+        assert_eq!(inspected.kind, EntryKind::Symlink);
+        assert_eq!(inspected.mode, 0o120777);
+    }
+
+    #[test]
+    fn mtime_ns_clamps_extreme_timestamps_via_i128() {
+        assert_eq!(mtime_ns_from_parts(i64::MAX, 999_999_999), i64::MAX);
+        assert_eq!(mtime_ns_from_parts(i64::MIN, 0), i64::MIN);
+        assert_eq!(
+            mtime_ns_from_parts(1_700_000_000, 123_456_789),
+            1_700_000_000_123_456_789
+        );
+        assert_eq!(mtime_ns_from_parts(-1, 500_000_000), -500_000_000);
     }
 }
 

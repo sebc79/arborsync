@@ -99,3 +99,28 @@ fn collect_for_rescan_hashes_when_kind_changes_at_the_same_size_and_mtime() {
     assert_eq!(second.content_hash, ContentHash::ZERO);
     assert_ne!(second.content_hash, first.content_hash);
 }
+
+#[test]
+fn hash_file_on_fifo_fails_without_blocking() {
+    let tree = TempTree::new();
+    let fifo = tree.path().join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let err = hash_file(&fifo).expect_err("hash_file must reject FIFO without blocking");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn collect_canonicalizes_symlink_mode_to_0120777() {
+    let tree = TempTree::new();
+    let link = tree.path().join("sym");
+    std::os::unix::fs::symlink("target", &link).unwrap();
+    let row = collect_from_path(&link).unwrap().unwrap();
+    assert_eq!(row.kind, EntryKind::Symlink);
+    assert_eq!(row.mode, 0o120777);
+}

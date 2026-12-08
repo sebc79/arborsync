@@ -20,6 +20,8 @@ pub enum PathError {
     NotAbsolute(String),
     #[error("path contains '.' or '..' after normalization: {0}")]
     DotComponent(String),
+    #[error("path contains NUL byte")]
+    NullByte,
     #[error("path is outside the bound root")]
     EscapesRoot,
     #[error("path is not canonical: {value} normalizes to {normalized}")]
@@ -149,7 +151,12 @@ pub struct EntryName(String);
 
 impl EntryName {
     pub fn parse(value: &str) -> Result<Self, PathError> {
-        if value.is_empty() || value == "." || value == ".." || value.contains('/') {
+        if value.is_empty()
+            || value == "."
+            || value == ".."
+            || value.contains('/')
+            || value.contains('\0')
+        {
             return Err(PathError::BadEntryName(value.into()));
         }
         Ok(Self(value.into()))
@@ -293,6 +300,9 @@ pub fn join_central(central: &CanonicalPath, relative: &str) -> Result<Canonical
 }
 
 fn normalize_canonical(path: &str) -> Result<String, PathError> {
+    if path.contains('\0') {
+        return Err(PathError::NullByte);
+    }
     if !path.starts_with('/') {
         return Err(PathError::NotAbsolute(path.into()));
     }
@@ -312,27 +322,82 @@ fn normalize_canonical(path: &str) -> Result<String, PathError> {
     Ok(format!("/{}", parts.join("/")))
 }
 
+/// Resolve `path` by canonicalizing its deepest existing ancestor and rejoining
+/// any non-existent trailing components. This catches symlinked parents such as
+/// macOS `/tmp` -> `/private/tmp` even when the target directory does not yet exist.
+pub fn resolve_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
+    let mut existing = if path.is_relative() {
+        std::env::current_dir()?.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut tail = Vec::new();
+    loop {
+        match fs::canonicalize(&existing) {
+            Ok(mut canon) => {
+                for comp in tail.into_iter().rev() {
+                    canon.push(comp);
+                }
+                return Ok(canon);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+                    return Err(err);
+                };
+                tail.push(name);
+                let Some(parent) = existing.parent() else {
+                    return Err(err);
+                };
+                existing = parent.to_path_buf();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Two absolute paths overlap iff they are equal or one is a parent of the
 /// other after canonicalization (`spec.md` §3). `/opt/a` and `/opt/a/b`
 /// overlap; `/opt/a` and `/opt/ab` do not.
 pub fn local_paths_overlap(a: &Path, b: &Path) -> bool {
-    let a: Vec<_> = a.components().collect();
-    let b: Vec<_> = b.components().collect();
-    a.starts_with(&b) || b.starts_with(&a)
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// `{checkout_local}/.arborsync-conflicts/{canonical-relative}--{content_hash_hex[0..16]}`
-/// (`spec.md` §8).
+/// (`spec.md` §8). If appending `--{hex16}` would exceed `NAME_MAX` (255 bytes)
+/// for the final filename component, the stem is truncated on a UTF-8 char boundary.
 pub fn conflict_sidecar_path(
     checkout_local: &Path,
     canonical: &CanonicalPath,
     content_hash: &ContentHash,
 ) -> PathBuf {
+    const NAME_MAX_BYTES: usize = 255;
+    const SUFFIX_BYTES: usize = 2 + 16; // "--" + 16 hex chars
+    const MAX_STEM_BYTES: usize = NAME_MAX_BYTES - SUFFIX_BYTES;
+
     let relative = canonical.as_str().trim_start_matches('/');
     let hex16 = hex_prefix(content_hash.as_bytes(), 16);
-    checkout_local
-        .join(RESERVED_CONFLICTS)
-        .join(format!("{relative}--{hex16}"))
+    let base = checkout_local.join(RESERVED_CONFLICTS);
+    match relative.rsplit_once('/') {
+        Some((dir, name)) => {
+            let stem = truncate_utf8_bytes(name, MAX_STEM_BYTES);
+            base.join(dir).join(format!("{stem}--{hex16}"))
+        }
+        None => {
+            let stem = truncate_utf8_bytes(relative, MAX_STEM_BYTES);
+            base.join(format!("{stem}--{hex16}"))
+        }
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 #[cfg(test)]

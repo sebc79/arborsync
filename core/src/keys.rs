@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -62,6 +62,8 @@ fn nibble(b: u8) -> Option<u8> {
     }
 }
 
+const MAX_KEY_FILE_BYTES: u64 = 1024;
+
 pub fn write_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
     let path = path.as_ref();
     let secret = StaticSecret::random();
@@ -72,7 +74,7 @@ pub fn write_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts.open(path).map_err(|source| {
         if source.kind() == ErrorKind::AlreadyExists {
@@ -86,23 +88,44 @@ pub fn write_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
             }
         }
     })?;
-    file.write_all(secret.as_bytes())
-        .map_err(|source| KeyError::Io {
+    let write_res = file
+        .write_all(secret.as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(source) = write_res {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(KeyError::Io {
             path: path.to_path_buf(),
             source,
-        })?;
+        });
+    }
     Ok(*public.as_bytes())
 }
 
 pub fn read_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
     let path = path.as_ref();
+    let io_err = |source| KeyError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(io_err)?;
+    let metadata = file.metadata().map_err(io_err)?;
+    if !metadata.file_type().is_file() {
+        return Err(io_err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "key path is not a regular file",
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = fs::metadata(path).map_err(|source| KeyError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
         let mode = metadata.permissions().mode() & 0o777;
         if mode != 0o600 {
             return Err(KeyError::InsecureMode {
@@ -111,10 +134,15 @@ pub fn read_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
             });
         }
     }
-    let bytes = fs::read(path).map_err(|source| KeyError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_err)?;
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(KeyError::BadSecret {
+            path: path.to_path_buf(),
+        });
+    }
     if let Ok(raw) = <[u8; 32]>::try_from(bytes.as_slice()) {
         return Ok(raw);
     }

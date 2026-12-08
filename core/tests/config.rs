@@ -786,3 +786,96 @@ inflight = 8
         other => panic!("expected TuneNotOnRole, got {other:?}"),
     }
 }
+
+#[test]
+fn load_config_rejects_symlink_and_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.toml");
+    fs::write(&real, valid_master()).unwrap();
+    chmod(&real, 0o600);
+
+    let link = dir.path().join("link.toml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    match LoadedMaster::load(&link) {
+        Err(ConfigError::Io { source, .. }) => {
+            assert_eq!(source.raw_os_error(), Some(libc::ELOOP));
+        }
+        other => panic!("expected ELOOP on symlink config, got {other:?}"),
+    }
+
+    let fifo = dir.path().join("fifo.toml");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    chmod(&fifo, 0o600);
+    match LoadedMaster::load(&fifo) {
+        Err(ConfigError::Io { source, .. }) => {
+            assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        other => panic!("expected InvalidInput on FIFO config without blocking, got {other:?}"),
+    }
+}
+
+#[test]
+fn nonexistent_checkout_locals_overlapping_through_symlinked_parent_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_parent = dir.path().join("real");
+    let alias_parent = dir.path().join("alias");
+    fs::create_dir_all(&real_parent).unwrap();
+    std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+
+    let a = real_parent.join("not-yet-created");
+    let b = alias_parent.join("not-yet-created/nested");
+    let toml = slave_toml(&format!(
+        r#"
+checkouts = [
+    {{ id = "a", central = "/src",  local = "{}" }},
+    {{ id = "b", central = "/docs", local = "{}" }},
+]
+"#,
+        a.display(),
+        b.display(),
+    ));
+    match LoadedSlave::parse(&toml) {
+        Err(ConfigError::LocalOverlap { .. }) => {}
+        other => panic!("expected LocalOverlap across symlinked parent, got {other:?}"),
+    }
+}
+
+#[test]
+fn check_master_addr_accepts_valid_and_rejects_malformed_addresses() {
+    for good in [
+        "127.0.0.1:8443",
+        "[::1]:8443",
+        "master.example.com:8443",
+        "localhost:1",
+    ] {
+        let toml = slave_toml("checkouts = []").replace("master.example.com:8443", good);
+        LoadedSlave::parse(&toml).unwrap_or_else(|e| panic!("expected {good} to pass, got {e:?}"));
+    }
+    for bad in [
+        ":8443",
+        " :8443",
+        "master.example.com:0",
+        "master.example.com:+8443",
+        "::1:8443",
+        "[]:8443",
+        "[not-ipv6]:8443",
+        "http://master.example.com:8443",
+        "master..example.com:8443",
+        "has space:8443",
+    ] {
+        let toml = slave_toml("checkouts = []").replace("master.example.com:8443", bad);
+        assert!(
+            matches!(
+                LoadedSlave::parse(&toml),
+                Err(ConfigError::BadMasterAddr { .. })
+            ),
+            "expected BadMasterAddr for {bad}"
+        );
+    }
+}

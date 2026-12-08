@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::keys::parse_hex_key;
-use crate::path::{CanonicalPath, PathError, local_paths_overlap};
+use crate::path::{CanonicalPath, PathError, local_paths_overlap, resolve_existing_ancestor};
 use crate::storage::CheckoutId;
 use crate::tune::{Tune, TuneRole, TuneSpec, project_tune};
 
@@ -282,15 +282,47 @@ macro_rules! getters {
     };
 }
 
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 fn load_config_file<T>(
     path: &Path,
     parse: impl FnOnce(&str) -> Result<T, ConfigError>,
 ) -> Result<T, ConfigError> {
-    require_mode_600(path)?;
-    let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+    let io_err = |source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_err)?;
+    let metadata = file.metadata().map_err(io_err)?;
+    if !metadata.file_type().is_file() {
+        return Err(io_err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "config path is not a regular file",
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(ConfigError::InsecureMode {
+            path: path.to_path_buf(),
+            mode,
+        });
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_err)?;
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(io_err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("config file exceeds {MAX_CONFIG_FILE_BYTES} bytes"),
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|err| io_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
     match parse(&text) {
         Ok(loaded) => Ok(loaded),
         Err(ConfigError::Toml { source, .. }) => Err(ConfigError::Toml {
@@ -431,11 +463,9 @@ impl LoadedSlave {
     }
 
     pub fn owning_local(&self, host_path: &Path) -> Option<&LoadedCheckout> {
-        self.checkouts.iter().find(|c| {
-            let local: Vec<_> = c.local.components().collect();
-            let host: Vec<_> = host_path.components().collect();
-            host.starts_with(&local)
-        })
+        self.checkouts
+            .iter()
+            .find(|c| host_path.starts_with(&c.local))
     }
 
     pub fn plan_reload(&self, next: &Self) -> Result<SlaveReload, ReloadError> {
@@ -680,27 +710,8 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
     })
 }
 
-fn require_mode_600(path: &Path) -> Result<(), ConfigError> {
-    let metadata = fs::metadata(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(ConfigError::InsecureMode {
-            path: path.to_path_buf(),
-            mode,
-        });
-    }
-    Ok(())
-}
-
 fn resolve_existing_local(path: PathBuf) -> Result<PathBuf, ConfigError> {
-    if !path.exists() {
-        return Ok(path);
-    }
-    path.canonicalize()
-        .map_err(|source| ConfigError::Io { path, source })
+    resolve_existing_ancestor(&path).map_err(|source| ConfigError::Io { path, source })
 }
 
 fn expand_host_path(field: &str, raw: &str) -> Result<PathBuf, ConfigError> {
@@ -780,8 +791,23 @@ fn check_master_addr(value: &str) -> Result<(), ConfigError> {
     let bad = || ConfigError::BadMasterAddr {
         value: value.into(),
     };
+    if let Ok(sock) = value.parse::<SocketAddr>() {
+        return if sock.port() > 0 { Ok(()) } else { Err(bad()) };
+    }
     let (host, port) = value.rsplit_once(':').ok_or_else(bad)?;
-    if host.is_empty() || port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+    if !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+    {
+        return Err(bad());
+    }
+    let host_no_dot = host.strip_suffix('.').unwrap_or(host);
+    if host_no_dot.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        || host_no_dot.split('.').any(|label| label.is_empty())
+    {
         return Err(bad());
     }
     Ok(())

@@ -1624,8 +1624,14 @@ impl<C: ContentHook> Slave<C> {
         let relative = strip_central(&checkout.central, path)?;
         let live = canonical_to_host(&checkout.local, &relative);
         let sidecar = conflict_sidecar_path(&checkout.local, path, &previous.content_hash);
-        apply::sidecar_if_content_differs(&live, &sidecar, previous, incoming)?;
-        Ok(())
+        match apply::sidecar_if_content_differs(&live, &sidecar, previous, incoming) {
+            Ok(()) => Ok(()),
+            Err(apply::ApplyError::Io {
+                path: err_path,
+                source,
+            }) if err_path == live && source.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn sidecar_dir_contents(

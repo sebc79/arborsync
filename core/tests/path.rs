@@ -4,7 +4,7 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::path::{
     CanonicalPath, EntryName, PathError, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
     conflict_sidecar_path, host_to_canonical, is_reserved_root_entry, join_central,
-    local_paths_overlap, local_to_canonical, strip_central,
+    local_paths_overlap, local_to_canonical, resolve_existing_ancestor, strip_central,
 };
 use arborsync_core::test_support::p;
 
@@ -235,4 +235,60 @@ fn sidecar_uses_reserved_dir_and_hash_prefix() {
     assert!(text.contains("/.arborsync-conflicts/"));
     assert!(text.contains("src/foo.rs--abababababababab"));
     assert!(!text.contains("/opt/src/foo.rs--"));
+}
+
+#[test]
+fn interior_nul_is_rejected_by_canonical_path_and_entry_name() {
+    assert_eq!(CanonicalPath::parse("/src/a\0b"), Err(PathError::NullByte));
+    assert_eq!(CanonicalPath::parse("/\0"), Err(PathError::NullByte));
+    assert_eq!(
+        EntryName::parse("a\0b"),
+        Err(PathError::BadEntryName("a\0b".into()))
+    );
+    assert_eq!(
+        EntryName::parse("\0"),
+        Err(PathError::BadEntryName("\0".into()))
+    );
+}
+
+#[test]
+fn conflict_sidecar_path_truncates_long_utf8_filename_to_name_max() {
+    let hash = ContentHash::from_bytes([0xcd; 32]);
+    // 80 4-byte emoji characters = 320 bytes > 255 bytes; byte 237 falls mid-character.
+    let long_utf8 = "🦀".repeat(80);
+    let canonical = CanonicalPath::parse(&format!("/src/sub/{long_utf8}")).unwrap();
+    let sidecar = conflict_sidecar_path(Path::new("/opt/src"), &canonical, &hash);
+    let file_name = sidecar
+        .file_name()
+        .expect("file name")
+        .to_str()
+        .expect("valid UTF-8");
+    assert!(
+        file_name.len() <= 255,
+        "filename len {} exceeds NAME_MAX",
+        file_name.len()
+    );
+    assert!(file_name.ends_with("--cdcdcdcdcdcdcdcd"));
+    assert_eq!(
+        sidecar.parent().unwrap(),
+        Path::new("/opt/src/.arborsync-conflicts/src/sub")
+    );
+}
+
+#[test]
+fn resolve_existing_ancestor_detects_overlap_across_symlinked_parent_for_missing_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real_parent = tmp.path().join("real");
+    let alias_parent = tmp.path().join("alias");
+    std::fs::create_dir_all(&real_parent).unwrap();
+    std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+
+    let via_real = resolve_existing_ancestor(&real_parent.join("missing/checkout")).unwrap();
+    let via_alias = resolve_existing_ancestor(&alias_parent.join("missing/checkout")).unwrap();
+    assert_eq!(via_real, via_alias);
+    assert!(local_paths_overlap(&via_real, &via_alias));
+
+    let sub_via_alias =
+        resolve_existing_ancestor(&alias_parent.join("missing/checkout/sub")).unwrap();
+    assert!(local_paths_overlap(&via_real, &sub_via_alias));
 }
