@@ -5,17 +5,24 @@ use std::time::Instant;
 use crate::apply::ContentHook;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
+use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::watch::LocalEvent;
 
 use super::roster::Origin;
-use super::{Master, MasterError};
+use super::{Fanout, Master, MasterError};
 
 pub struct CentralWalk {
     pub ready: BTreeMap<CanonicalPath, FileMetadata>,
     pub needs: Vec<HashNeed>,
+}
+
+struct StagedLocal {
+    path: CanonicalPath,
+    new: Option<FileMetadata>,
+    previous: Option<FileMetadata>,
 }
 
 impl<C: ContentHook> Master<C> {
@@ -47,42 +54,133 @@ impl<C: ContentHook> Master<C> {
     }
 
     pub fn commit_hashed(&mut self, done: HashDone) -> Result<HashPlan, MasterError> {
-        self.hashing.remove(&done.key);
-        let HashKey::Central(path) = done.key else {
-            return Ok(HashPlan::default());
-        };
-        if self.inside_wipe(&path) {
-            return Ok(HashPlan::default());
-        }
-        match done.outcome {
-            HashOutcome::File(found) => {
-                if self.meta(&path)?.as_ref() == Some(&found) {
-                    return Ok(HashPlan::default());
+        self.commit_hashed_batch([done])
+    }
+
+    pub fn commit_hashed_batch(
+        &mut self,
+        dones: impl IntoIterator<Item = HashDone>,
+    ) -> Result<HashPlan, MasterError> {
+        let mut plan = HashPlan::default();
+        let mut staged: Vec<StagedLocal> = Vec::new();
+        let mut staged_paths: HashSet<CanonicalPath> = HashSet::new();
+        let mut recheck: Vec<CanonicalPath> = Vec::new();
+        let mut recheck_seen: HashSet<CanonicalPath> = HashSet::new();
+
+        for done in dones {
+            self.hashing.remove(&done.key);
+            let HashKey::Central(path) = done.key else {
+                continue;
+            };
+            if self.inside_wipe(&path) {
+                continue;
+            }
+            if staged_paths.contains(&path) {
+                if recheck_seen.insert(path.clone()) {
+                    recheck.push(path);
                 }
-                let current = self.meta(&path)?;
-                if current.as_ref() != done.previous.as_ref() {
-                    return self.note_changed(path);
+                continue;
+            }
+            match done.outcome {
+                HashOutcome::File(found) => {
+                    let current = self.meta(&path)?;
+                    if current.as_ref() == Some(&found) {
+                        continue;
+                    }
+                    if current.as_ref() != done.previous.as_ref() {
+                        if recheck_seen.insert(path.clone()) {
+                            recheck.push(path);
+                        }
+                        continue;
+                    }
+                    if self.inflight.consume_if_echo(&path, &found.content_hash) {
+                        continue;
+                    }
+                    staged_paths.insert(path.clone());
+                    staged.push(StagedLocal {
+                        path,
+                        new: Some(found),
+                        previous: current,
+                    });
                 }
-                self.note_present(path, found)?;
-                Ok(HashPlan::default())
-            }
-            HashOutcome::Absent => {
-                self.note_removed(&path)?;
-                Ok(HashPlan::default())
-            }
-            HashOutcome::Skipped => Ok(HashPlan::default()),
-            HashOutcome::Io(kind) => {
-                log::warn!("hash {}: {kind}", path.as_str());
-                Ok(HashPlan::default())
+                HashOutcome::Absent => {
+                    if path.as_str() == "/" || path.has_reserved_root_name() {
+                        continue;
+                    }
+                    if self.inflight.is_armed(&path) {
+                        continue;
+                    }
+                    let Some(previous) = self.meta(&path)? else {
+                        continue;
+                    };
+                    staged_paths.insert(path.clone());
+                    staged.push(StagedLocal {
+                        path,
+                        new: None,
+                        previous: Some(previous),
+                    });
+                }
+                HashOutcome::Skipped => {}
+                HashOutcome::Io(kind) => {
+                    log::warn!("hash {}: {kind}", path.as_str());
+                }
             }
         }
+
+        self.commit_staged_local(staged)?;
+        for path in recheck {
+            if !self.inside_wipe(&path) {
+                plan.append(self.note_changed(path)?);
+            }
+        }
+        Ok(plan)
+    }
+
+    fn commit_staged_local(&mut self, staged: Vec<StagedLocal>) -> Result<(), MasterError> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        for row in &staged {
+            if row.new.is_some() {
+                self.index_ancestors(&row.path)?;
+            } else {
+                self.drop_pending_under(&row.path);
+            }
+        }
+        let changes: Vec<index::LeafChange<'_>> = staged
+            .iter()
+            .map(|row| index::LeafChange {
+                path: &row.path,
+                meta: row.new.as_ref(),
+                last_synced: index::LastSynced::AdoptLeaf,
+            })
+            .collect();
+        self.write_indexes(changes)?;
+        for row in staged {
+            let payload = match (row.new, row.previous) {
+                (Some(new), previous) => Fanout::Announce {
+                    new,
+                    basis: previous.as_ref().map(file_node),
+                },
+                (None, Some(previous)) => Fanout::Remove {
+                    basis: file_node(&previous),
+                },
+                (None, None) => continue,
+            };
+            self.fanout(&Origin::Local, &row.path, &payload);
+        }
+        Ok(())
     }
 
     fn drain_plan(&mut self, plan: HashPlan) -> Result<(), MasterError> {
-        for need in plan.hash {
-            self.hashing.remove(&need.key);
-            let next = self.commit_hashed(need.run())?;
-            self.drain_plan(next)?;
+        let mut jobs = plan.hash;
+        while !jobs.is_empty() {
+            let mut dones = Vec::with_capacity(jobs.len());
+            for need in jobs {
+                self.start_hashed(&need.key);
+                dones.push(need.run());
+            }
+            jobs = self.commit_hashed_batch(dones)?.hash;
         }
         Ok(())
     }

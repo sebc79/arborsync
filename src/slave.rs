@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::convert::Infallible;
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +11,7 @@ use anyhow::Context;
 use arborsync_core::LocalEvent;
 use arborsync_core::bottleneck::{Stage, Wait, Waiting};
 use arborsync_core::hash::ContentHash;
-use arborsync_core::hashing::{HashDone, HashNeed};
+use arborsync_core::hashing::HashNeed;
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::path::local_to_canonical;
 use arborsync_core::peers::{PeerView, report_period};
@@ -27,18 +29,22 @@ use arborsync_core::transport::{
 use arborsync_core::tune::FulfillAdmission;
 use arborsync_core::{CanonicalPath, LoadedSlave, ReloadError, SlaveReload};
 use quinn::{Connection, Endpoint};
-use tokio::sync::Semaphore;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 
 type SharedSlave = Arc<Mutex<Slave<WholeFileLater>>>;
 
-const HASH_DONE_BATCH: usize = 64;
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_QUEUED_LOCAL_EVENTS: usize = 4096;
 const MAX_INBOUND_BULK: usize = 16;
 const MAX_SIGNATURES: usize = 16;
 
+#[derive(Debug)]
 enum Work {
     Local { checkout: String, event: LocalEvent },
     Rescan { checkout: String },
@@ -49,54 +55,240 @@ enum WatchStop {
     Removed,
 }
 
-struct HashPump {
-    inflight: usize,
-    queued: VecDeque<HashNeed>,
-    held: Vec<HashDone>,
-    done_tx: UnboundedSender<HashDone>,
+#[derive(Debug)]
+struct WorkClosed;
+
+impl fmt::Display for WorkClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("work receiver dropped")
+    }
 }
 
-impl HashPump {
-    fn offer(&mut self, slave: &SharedSlave, needs: Vec<HashNeed>) {
-        self.queued.extend(needs);
-        self.kick(slave);
-    }
+impl std::error::Error for WorkClosed {}
 
-    fn kick(&mut self, slave: &SharedSlave) {
-        let cap = slave.lock().expect("slave").tune().hashing_workers().get();
-        while self.inflight < cap {
-            let Some(need) = self.queued.pop_front() else {
-                break;
-            };
-            slave.lock().expect("slave").start_hashed(&need.key);
-            self.inflight += 1;
-            let tx = self.done_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                if tx.send(need.run()).is_err() {
-                    log::warn!("hash done channel closed");
-                }
-            });
+struct WorkBuffer {
+    max_locals: usize,
+    offline: bool,
+    rescans: HashSet<String>,
+    locals: VecDeque<(String, LocalEvent)>,
+    senders: usize,
+    receiver_dropped: bool,
+}
+
+impl WorkBuffer {
+    fn coalesce_all_to_rescans(&mut self) {
+        while let Some((checkout, _)) = self.locals.pop_front() {
+            self.rescans.insert(checkout);
         }
     }
 
-    fn absorb_ready(&mut self, first: HashDone, rx: &mut UnboundedReceiver<HashDone>) {
-        self.held.push(first);
-        self.inflight = self.inflight.saturating_sub(1);
-        while self.held.len() < HASH_DONE_BATCH {
-            match rx.try_recv() {
-                Ok(more) => {
-                    self.held.push(more);
-                    self.inflight = self.inflight.saturating_sub(1);
+    fn push(&mut self, work: Work) -> Result<(), WorkClosed> {
+        if self.receiver_dropped {
+            return Err(WorkClosed);
+        }
+        if self.offline {
+            let checkout = match work {
+                Work::Local { checkout, .. } | Work::Rescan { checkout } => checkout,
+            };
+            self.rescans.insert(checkout);
+            return Ok(());
+        }
+        match work {
+            Work::Rescan { checkout } => {
+                self.locals.retain(|(c, _)| c != &checkout);
+                self.rescans.insert(checkout);
+            }
+            Work::Local { checkout, event } => {
+                if self.rescans.contains(&checkout) {
+                    return Ok(());
                 }
-                Err(_) => break,
+                if self.locals.len() >= self.max_locals {
+                    self.locals.retain(|(c, _)| c != &checkout);
+                    self.rescans.insert(checkout);
+                    if self.locals.len() >= self.max_locals {
+                        self.coalesce_all_to_rescans();
+                    }
+                    return Ok(());
+                }
+                self.locals.push_back((checkout, event));
             }
         }
+        Ok(())
     }
+
+    fn pop_next(&mut self) -> Option<Work> {
+        if let Some((checkout, event)) = self.locals.pop_front() {
+            return Some(Work::Local { checkout, event });
+        }
+        let checkout = self.rescans.iter().next().cloned()?;
+        self.rescans.remove(&checkout);
+        Some(Work::Rescan { checkout })
+    }
+}
+
+struct WorkSender {
+    buf: Arc<Mutex<WorkBuffer>>,
+    notify: Arc<Notify>,
+}
+
+impl Clone for WorkSender {
+    fn clone(&self) -> Self {
+        self.buf.lock().expect("work buffer").senders += 1;
+        Self {
+            buf: Arc::clone(&self.buf),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+}
+
+impl Drop for WorkSender {
+    fn drop(&mut self) {
+        let notify = {
+            let mut buf = self.buf.lock().expect("work buffer");
+            buf.senders = buf.senders.saturating_sub(1);
+            buf.senders == 0
+        };
+        if notify {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+impl WorkSender {
+    fn send(&self, work: Work) -> Result<(), WorkClosed> {
+        self.buf.lock().expect("work buffer").push(work)?;
+        self.notify.notify_one();
+        Ok(())
+    }
+}
+
+struct WorkReceiver {
+    buf: Arc<Mutex<WorkBuffer>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for WorkReceiver {
+    fn drop(&mut self) {
+        let mut buf = self.buf.lock().expect("work buffer");
+        buf.receiver_dropped = true;
+        buf.locals.clear();
+        buf.rescans.clear();
+    }
+}
+
+impl WorkReceiver {
+    fn len(&self) -> usize {
+        let buf = self.buf.lock().expect("work buffer");
+        buf.locals.len() + buf.rescans.len()
+    }
+
+    fn set_offline(&self, offline: bool) {
+        let mut buf = self.buf.lock().expect("work buffer");
+        buf.offline = offline;
+        if offline {
+            buf.coalesce_all_to_rescans();
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Work> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut buf = self.buf.lock().expect("work buffer");
+                if let Some(work) = buf.pop_next() {
+                    return Some(work);
+                }
+                if buf.senders == 0 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+fn work_channel(max_locals: usize) -> (WorkSender, WorkReceiver) {
+    let buf = Arc::new(Mutex::new(WorkBuffer {
+        max_locals: max_locals.max(1),
+        offline: true,
+        rescans: HashSet::new(),
+        locals: VecDeque::new(),
+        senders: 1,
+        receiver_dropped: false,
+    }));
+    let notify = Arc::new(Notify::new());
+    (
+        WorkSender {
+            buf: Arc::clone(&buf),
+            notify: Arc::clone(&notify),
+        },
+        WorkReceiver { buf, notify },
+    )
+}
+
+struct ReconnectBackoff {
+    current: Duration,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            current: INITIAL_BACKOFF,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.current = INITIAL_BACKOFF;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.current;
+        self.current = (self.current * 2).min(MAX_BACKOFF);
+        delay
+    }
+}
+
+struct SessionConnGuard {
+    conn: Connection,
+}
+
+impl Drop for SessionConnGuard {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"session_end");
+    }
+}
+
+struct StatBatchDone {
+    generation: u64,
+    checkout_id: String,
+    result: Result<Vec<RescanStated>, String>,
+}
+
+fn offer_slave_hashes(slave: &SharedSlave, hasher: &mut HashPump, needs: Vec<HashNeed>) {
+    if needs.is_empty() {
+        return;
+    }
+    let mut guard = slave.lock().expect("slave");
+    let cap = guard.tune().hashing_workers().get();
+    hasher.offer(needs, cap, |key| guard.start_hashed(key));
+}
+
+fn kick_slave_hashes(slave: &SharedSlave, hasher: &mut HashPump) {
+    let mut guard = slave.lock().expect("slave");
+    let cap = guard.tune().hashing_workers().get();
+    hasher.kick(cap, |key| guard.start_hashed(key));
 }
 
 fn offer_pending_hashes(slave: &SharedSlave, hasher: &mut HashPump) {
-    let needs = slave.lock().expect("slave").take_hash_jobs();
-    hasher.offer(slave, needs);
+    let mut guard = slave.lock().expect("slave");
+    let needs = guard.take_hash_jobs();
+    if needs.is_empty() {
+        return;
+    }
+    let cap = guard.tune().hashing_workers().get();
+    hasher.offer(needs, cap, |key| guard.start_hashed(key));
 }
 
 pub fn run(config: Option<PathBuf>) -> anyhow::Result<()> {
@@ -140,7 +332,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     };
 
     let watch_gen = Arc::new(AtomicU64::new(0));
-    let (work_tx, mut work_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (work_tx, mut work_rx) = work_channel(MAX_QUEUED_LOCAL_EVENTS);
     spawn_checkout_watchers(
         watched.into_iter().map(|(id, _, _)| id),
         &slave,
@@ -150,9 +342,9 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
     let mut reload = ReloadTrigger::new(config_path.clone())?;
 
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = ReconnectBackoff::new();
     loop {
-        match session(
+        let Err(err) = session(
             &secret,
             &slave,
             &mut work_rx,
@@ -160,43 +352,35 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             &config_path,
             &work_tx,
             &watch_gen,
+            &mut backoff,
         )
-        .await
+        .await;
+        work_rx.set_offline(true);
+        log::warn!("{err:#}");
         {
-            Ok(()) => {
-                slave
-                    .lock()
-                    .expect("slave")
-                    .set_served_peers(PeerView::Waiting);
-                backoff = Duration::from_secs(1);
+            let mut guard = slave.lock().expect("slave");
+            guard.reset_session_state();
+            guard.set_served_peers(PeerView::Waiting);
+            guard.note_status_error(None, format!("{err:#}"));
+        }
+        let delay = backoff.next_delay();
+        let deadline = std::time::Instant::now() + delay;
+        let mut status_clock = crate::status::Clock::new();
+        loop {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() {
+                break;
             }
-            Err(err) => {
-                log::warn!("{err:#}");
-                {
-                    let mut guard = slave.lock().expect("slave");
-                    guard.set_served_peers(PeerView::Waiting);
-                    guard.note_status_error(None, format!("{err:#}"));
+            let status_every = slave.lock().expect("slave").status_interval_seconds();
+            tokio::select! {
+                _ = tokio::time::sleep(remain) => break,
+                _ = status_clock.wait(status_every) => {
+                    let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len()));
                 }
-                let deadline = std::time::Instant::now() + backoff;
-                let mut status_clock = crate::status::Clock::new();
-                loop {
-                    let remain = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remain.is_zero() {
-                        break;
-                    }
-                    let status_every = slave.lock().expect("slave").status_interval_seconds();
-                    tokio::select! {
-                        _ = tokio::time::sleep(remain) => break,
-                        _ = status_clock.wait(status_every) => {
-                            let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len()));
-                        }
-                        _ = reload.next() => {
-                            reload_slave_from_disk(&config_path, &slave, &work_tx, &watch_gen);
-                            break;
-                        }
-                    }
+                _ = reload.next() => {
+                    reload_slave_from_disk(&config_path, &slave, &work_tx, &watch_gen);
+                    break;
                 }
-                backoff = (backoff * 2).min(Duration::from_secs(60));
             }
         }
     }
@@ -205,7 +389,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 fn reload_slave_from_disk(
     path: &Path,
     slave: &SharedSlave,
-    work_tx: &UnboundedSender<Work>,
+    work_tx: &WorkSender,
     watch_gen: &Arc<AtomicU64>,
 ) -> Option<SlaveReload> {
     let next = match LoadedSlave::load(path) {
@@ -246,7 +430,7 @@ fn reload_slave_from_disk(
 fn spawn_checkout_watchers(
     ids: impl IntoIterator<Item = String>,
     slave: &SharedSlave,
-    work_tx: &UnboundedSender<Work>,
+    work_tx: &WorkSender,
     watch_gen: &Arc<AtomicU64>,
 ) {
     let watched = slave.lock().expect("slave").watched_checkouts();
@@ -303,12 +487,13 @@ fn spawn_checkout_watchers(
 async fn session(
     secret: &[u8; 32],
     slave: &SharedSlave,
-    work: &mut tokio::sync::mpsc::UnboundedReceiver<Work>,
+    work: &mut WorkReceiver,
     reload: &mut ReloadTrigger,
     config_path: &Path,
-    work_tx: &UnboundedSender<Work>,
+    work_tx: &WorkSender,
     watch_gen: &Arc<AtomicU64>,
-) -> anyhow::Result<()> {
+    backoff: &mut ReconnectBackoff,
+) -> Result<Infallible, anyhow::Error> {
     let (addr_text, subscribe) = {
         let mut guard = slave.lock().expect("slave");
         (guard.master_addr().to_string(), guard.subscribe())
@@ -322,6 +507,7 @@ async fn session(
     }
 
     let (_endpoint, conn) = connect_any(&addrs, secret).await?;
+    let _conn_guard = SessionConnGuard { conn: conn.clone() };
     let peer = transport::peer_static_key(&conn)?;
     if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
         anyhow::bail!("{reason}");
@@ -373,14 +559,8 @@ async fn session(
         }
     });
     let (bulk_tx, mut bulk_rx) = unbounded_channel();
-    let (hash_tx, mut hash_rx) = unbounded_channel();
-    let (stat_tx, mut stat_rx) = unbounded_channel::<Vec<RescanStated>>();
-    let mut hasher = HashPump {
-        inflight: 0,
-        queued: VecDeque::new(),
-        held: Vec::new(),
-        done_tx: hash_tx,
-    };
+    let (stat_tx, mut stat_rx) = unbounded_channel::<StatBatchDone>();
+    let mut hasher = HashPump::new();
     let mut outbound = Outbound::new(urgent_tx, walk_tx.clone(), bulk_tx);
     slave
         .lock()
@@ -391,10 +571,23 @@ async fn session(
             break msg;
         }
     };
+    let ack_subscribed = matches!(ack, ProtocolMessage::SubscribeAck { .. });
     outbound.ingest(slave, &conn, ack)?;
+    if ack_subscribed {
+        backoff.reset();
+    }
+    work.set_offline(false);
     offer_pending_hashes(slave, &mut hasher);
-    let mut stat_busy = false;
-    kick_crawl(slave, &mut outbound, &mut hasher, &mut stat_busy, &stat_tx)?;
+    let mut stat_gen = 0u64;
+    let mut active_stat_gen: Option<u64> = None;
+    kick_crawl(
+        slave,
+        &mut outbound,
+        &mut hasher,
+        &mut stat_gen,
+        &mut active_stat_gen,
+        &stat_tx,
+    )?;
     log::info!("connected to {addr_text}");
 
     let mut status_clock = crate::status::Clock::new();
@@ -406,10 +599,15 @@ async fn session(
     loop {
         let status_every = slave.lock().expect("slave").status_interval_seconds();
         let work_depth = work.len();
+        let stat_busy = active_stat_gen.is_some();
         tokio::select! {
             frame = transport::read_frame(&mut recv) => {
                 if let Some(msg) = handle_session_frame(frame, slave)? {
+                    let is_ack = matches!(msg, ProtocolMessage::SubscribeAck { .. });
                     outbound.ingest(slave, &conn, msg)?;
+                    if is_ack {
+                        backoff.reset();
+                    }
                     offer_pending_hashes(slave, &mut hasher);
                 }
             }
@@ -467,29 +665,57 @@ async fn session(
                 outbound.on_bulk_done(slave, &conn, result)?;
             }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
-            Some(done) = hash_rx.recv() => {
-                hasher.absorb_ready(done, &mut hash_rx);
-                hasher.kick(slave);
+            Some(first) = hasher.next_done(), if hasher.has_inflight() => {
+                hasher.absorb_ready(first);
+                kick_slave_hashes(slave, &mut hasher);
                 offer_pending_hashes(slave, &mut hasher);
-                if !hasher.held.is_empty()
-                    && (hasher.held.len() >= HASH_DONE_BATCH || hasher.inflight == 0)
-                {
-                    let dones = std::mem::take(&mut hasher.held);
+                if let Some(dones) = hasher.take_ready_batch() {
                     let outs = slave.lock().expect("slave").commit_hashed_batch(dones)?;
                     outbound.enqueue(outs)?;
                     offer_pending_hashes(slave, &mut hasher);
-                    kick_crawl(slave, &mut outbound, &mut hasher, &mut stat_busy, &stat_tx)?;
+                    kick_crawl(
+                        slave,
+                        &mut outbound,
+                        &mut hasher,
+                        &mut stat_gen,
+                        &mut active_stat_gen,
+                        &stat_tx,
+                    )?;
                 }
             }
-            Some(stated) = stat_rx.recv() => {
-                stat_busy = false;
-                let outs = slave.lock().expect("slave").apply_rescan_stats(stated)?;
-                outbound.enqueue(outs)?;
-                offer_pending_hashes(slave, &mut hasher);
-                kick_crawl(slave, &mut outbound, &mut hasher, &mut stat_busy, &stat_tx)?;
+            Some(done) = stat_rx.recv() => {
+                if active_stat_gen == Some(done.generation) {
+                    active_stat_gen = None;
+                }
+                match done.result {
+                    Ok(stated) => {
+                        let outs = slave.lock().expect("slave").apply_rescan_stats(stated)?;
+                        outbound.enqueue(outs)?;
+                        offer_pending_hashes(slave, &mut hasher);
+                    }
+                    Err(err) => {
+                        log::warn!("rescan stat worker failed for {}: {err}", done.checkout_id);
+                        slave.lock().expect("slave").abort_rescan(&done.checkout_id);
+                    }
+                }
+                kick_crawl(
+                    slave,
+                    &mut outbound,
+                    &mut hasher,
+                    &mut stat_gen,
+                    &mut active_stat_gen,
+                    &stat_tx,
+                )?;
             }
             _ = wait_if_should_crawl(slave, outbound.serving(), stat_busy) => {
-                kick_crawl(slave, &mut outbound, &mut hasher, &mut stat_busy, &stat_tx)?;
+                kick_crawl(
+                    slave,
+                    &mut outbound,
+                    &mut hasher,
+                    &mut stat_gen,
+                    &mut active_stat_gen,
+                    &stat_tx,
+                )?;
             }
             work = work.recv() => {
                 let Some(work) = work else {
@@ -501,7 +727,7 @@ async fn session(
                         match planned {
                             Ok(plan) => {
                                 outbound.enqueue(plan.send)?;
-                                hasher.offer(slave, plan.hash);
+                                offer_slave_hashes(slave, &mut hasher, plan.hash);
                             }
                             Err(SlaveError::UnknownCheckout(_)) => {}
                             Err(err) => return Err(err.into()),
@@ -517,14 +743,16 @@ async fn session(
                 }
             }
             _ = reload.next() => {
-                apply_live_slave_reload(
+                if apply_live_slave_reload(
                     config_path,
                     slave,
                     work_tx,
                     watch_gen,
                     peer,
                     &outbound.walk_tx,
-                )?;
+                )? {
+                    active_stat_gen = None;
+                }
             }
             _ = status_clock.wait(status_every) => {
                 let link = LinkState {
@@ -623,12 +851,14 @@ fn kick_crawl(
     slave: &SharedSlave,
     outbound: &mut Outbound,
     hasher: &mut HashPump,
-    stat_busy: &mut bool,
-    stat_tx: &UnboundedSender<Vec<RescanStated>>,
+    stat_gen: &mut u64,
+    active_stat_gen: &mut Option<u64>,
+    stat_tx: &UnboundedSender<StatBatchDone>,
 ) -> anyhow::Result<()> {
     let serving = outbound.serving();
+    let stat_busy = active_stat_gen.is_some();
     let mut guard = slave.lock().expect("slave");
-    match crawl_readiness(&guard, serving, *stat_busy) {
+    match crawl_readiness(&guard, serving, stat_busy) {
         CrawlReady::Idle => Ok(()),
         CrawlReady::Step => {
             match guard.crawl_step() {
@@ -648,10 +878,12 @@ fn kick_crawl(
                 Err(SlaveError::UnknownCheckout(_)) => return Ok(()),
                 Err(err) => return Err(err.into()),
             };
-            if batch.is_empty() {
+            let Some(checkout_id) = batch.first().map(|s| s.checkout_id().to_string()) else {
                 return Ok(());
-            }
-            *stat_busy = true;
+            };
+            *stat_gen = stat_gen.wrapping_add(1);
+            let generation = *stat_gen;
+            *active_stat_gen = Some(generation);
             drop(guard);
             let tx = stat_tx.clone();
             tokio::spawn(async move {
@@ -662,13 +894,19 @@ fn kick_crawl(
                         .collect::<Vec<_>>()
                 })
                 .await;
-                match stated {
-                    Ok(stated) => {
-                        if tx.send(stated).is_err() {
-                            log::warn!("rescan stat channel closed");
-                        }
-                    }
-                    Err(err) => log::warn!("rescan stat join: {err}"),
+                let result = match stated {
+                    Ok(stated) => Ok(stated),
+                    Err(err) => Err(err.to_string()),
+                };
+                if tx
+                    .send(StatBatchDone {
+                        generation,
+                        checkout_id,
+                        result,
+                    })
+                    .is_err()
+                {
+                    log::warn!("rescan stat channel closed");
                 }
             });
             Ok(())
@@ -717,13 +955,13 @@ fn emit_slave_status(slave: &SharedSlave, link: LinkState) -> Option<SlaveStatus
 fn apply_live_slave_reload(
     config_path: &Path,
     slave: &SharedSlave,
-    work_tx: &UnboundedSender<Work>,
+    work_tx: &WorkSender,
     watch_gen: &Arc<AtomicU64>,
     peer: [u8; 32],
     write_tx: &UnboundedSender<ProtocolMessage>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let Some(plan) = reload_slave_from_disk(config_path, slave, work_tx, watch_gen) else {
-        return Ok(());
+        return Ok(false);
     };
     if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
         anyhow::bail!("{reason}");
@@ -735,7 +973,7 @@ fn apply_live_slave_reload(
             .send(subscribe)
             .map_err(|_| anyhow::anyhow!("control writer closed"))?;
     }
-    Ok(())
+    Ok(plan.resubscribe)
 }
 
 type AskKey = (String, CanonicalPath, ContentHash);
@@ -1014,7 +1252,7 @@ fn watch_checkout(
     central: &CanonicalPath,
     debounce: Duration,
     rescan_every: Duration,
-    tx: &UnboundedSender<Work>,
+    tx: &WorkSender,
     slave: &SharedSlave,
     watch_gen: &AtomicU64,
     start_gen: u64,
@@ -1110,5 +1348,91 @@ mod tests {
             Instant::now(),
         );
         assert!(outbound.suppress_ask(&key));
+    }
+
+    #[test]
+    fn reconnect_backoff_grows_caps_and_resets_after_subscribe_ack() {
+        let mut backoff = ReconnectBackoff::new();
+        let expected = [1, 2, 4, 8, 16, 32, 60, 60];
+        for secs in expected {
+            assert_eq!(backoff.next_delay(), Duration::from_secs(secs));
+        }
+        // Simulates SubscribeAck succeeding after an extended outage.
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+        assert_eq!(backoff.next_delay(), Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn work_channel_coalesces_offline_events_and_bounds_online_queue() {
+        let (tx, mut rx) = work_channel(4);
+
+        // Channel starts offline: hundreds of events coalesce into one rescan per checkout.
+        for i in 0..200 {
+            tx.send(Work::Local {
+                checkout: "src".into(),
+                event: LocalEvent::Changed(
+                    CanonicalPath::parse(&format!("/src/f{i}.txt")).unwrap(),
+                ),
+            })
+            .unwrap();
+        }
+        for i in 0..50 {
+            tx.send(Work::Local {
+                checkout: "docs".into(),
+                event: LocalEvent::Changed(
+                    CanonicalPath::parse(&format!("/docs/d{i}.txt")).unwrap(),
+                ),
+            })
+            .unwrap();
+        }
+        assert_eq!(rx.len(), 2);
+
+        rx.set_offline(false);
+        let mut rescans = HashSet::new();
+        for _ in 0..2 {
+            match rx.recv().await.unwrap() {
+                Work::Rescan { checkout } => {
+                    rescans.insert(checkout);
+                }
+                other => panic!("expected coalesced Rescan, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            rescans,
+            HashSet::from(["src".to_string(), "docs".to_string()])
+        );
+        assert_eq!(rx.len(), 0);
+
+        // Online overflow above max_locals (4) folds into Work::Rescan instead of growing unboundedly.
+        for i in 0..25 {
+            tx.send(Work::Local {
+                checkout: "src".into(),
+                event: LocalEvent::Changed(
+                    CanonicalPath::parse(&format!("/src/live{i}.txt")).unwrap(),
+                ),
+            })
+            .unwrap();
+        }
+        assert_eq!(rx.len(), 1);
+        match rx.recv().await.unwrap() {
+            Work::Rescan { checkout } => assert_eq!(checkout, "src"),
+            other => panic!("expected overflow Rescan, got {other:?}"),
+        }
+
+        // Going back offline folds queued online locals into rescans immediately.
+        tx.send(Work::Local {
+            checkout: "src".into(),
+            event: LocalEvent::Changed(CanonicalPath::parse("/src/a.txt").unwrap()),
+        })
+        .unwrap();
+        tx.send(Work::Local {
+            checkout: "src".into(),
+            event: LocalEvent::Changed(CanonicalPath::parse("/src/b.txt").unwrap()),
+        })
+        .unwrap();
+        assert_eq!(rx.len(), 2);
+        rx.set_offline(true);
+        assert_eq!(rx.len(), 1);
     }
 }

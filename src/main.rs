@@ -1,4 +1,5 @@
 mod cli;
+mod hash_pump;
 mod keygen;
 mod master;
 mod path_dump;

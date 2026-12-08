@@ -148,6 +148,7 @@ impl DirChildren {
 
 /// Commit one leaf and every directory hash it changes in a single batch.
 /// `leaf` of `None` removes the path and, for a directory, everything under it.
+#[cfg(test)]
 pub fn commit_leaf_with(
     store: &RedbStorage,
     ck: &CheckoutId,

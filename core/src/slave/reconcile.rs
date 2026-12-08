@@ -55,6 +55,14 @@ impl<C: ContentHook> Slave<C> {
             .map_err(into_slave_walk_err)
     }
 
+    pub fn abort_rescan(&mut self, checkout_id: &str) {
+        self.crawl.drop_rescan(checkout_id);
+        self.hashing
+            .retain(|key, _| !matches!(key, HashKey::Checkout { id, .. } if id == checkout_id));
+        self.pending_hash
+            .retain(|need| !matches!(&need.key, HashKey::Checkout { id, .. } if id == checkout_id));
+    }
+
     pub fn apply_rescan_stats(
         &mut self,
         done: Vec<RescanStated>,
@@ -75,7 +83,7 @@ impl<C: ContentHook> Slave<C> {
                 let Some(walk) = self.crawl.front_rescan_mut() else {
                     break;
                 };
-                if stated.checkout_id() != walk.checkout_id {
+                if stated.walk_id() != walk.id || stated.checkout_id() != walk.checkout_id {
                     None
                 } else {
                     Some(walk.apply_stated(stated))
@@ -102,6 +110,7 @@ impl<C: ContentHook> Slave<C> {
             }
         }
         if let Some(err) = first_err {
+            self.abort_rescan(&front_id);
             return Err(err);
         }
         if let Some(walk) = self.crawl.take_finished_rescan() {
@@ -429,10 +438,25 @@ impl<C: ContentHook> Slave<C> {
         let checkout_id = walk.checkout_id.clone();
         let newly = {
             let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-            walk.collect(budget, |path| read_txn.get_meta(&ck, path))
-                .map_err(into_slave_walk_err)?
+            match walk
+                .collect(budget, |path| read_txn.get_meta(&ck, path))
+                .map_err(into_slave_walk_err)
+            {
+                Ok(newly) => newly,
+                Err(err) => {
+                    drop(read_txn);
+                    self.abort_rescan(&checkout_id);
+                    return Err(err);
+                }
+            }
         };
-        let mut plan = self.absorb_walked(&checkout_id, newly)?;
+        let mut plan = match self.absorb_walked(&checkout_id, newly) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.abort_rescan(&checkout_id);
+                return Err(err);
+            }
+        };
         let Some(walk) = self.crawl.take_finished_rescan() else {
             return Ok(plan);
         };

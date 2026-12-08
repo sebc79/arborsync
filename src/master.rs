@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,9 +23,10 @@ use arborsync_core::transport::{
 use arborsync_core::LoadedMaster;
 use quinn::Incoming;
 use tokio::sync::{Notify, Semaphore};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
 
+use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 
 const OUTBOX_BACKPRESSURE: usize = 32;
@@ -34,42 +35,6 @@ const MAX_OUTBOUND_BULK: usize = 16;
 const MAX_SIGNATURES: usize = 16;
 
 type SharedMaster = Arc<Mutex<Master<WholeFileLater>>>;
-
-struct HashLimit {
-    inflight: AtomicUsize,
-    freed: Notify,
-}
-
-impl HashLimit {
-    fn new() -> Self {
-        Self {
-            inflight: AtomicUsize::new(0),
-            freed: Notify::new(),
-        }
-    }
-
-    async fn acquire(&self, master: &SharedMaster) {
-        loop {
-            let notified = self.freed.notified();
-            let cap = master.lock().expect("master").tune().hashing_workers().get();
-            let cur = self.inflight.load(Ordering::Acquire);
-            if cur < cap
-                && self
-                    .inflight
-                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    fn release(&self) {
-        self.inflight.fetch_sub(1, Ordering::Release);
-        self.freed.notify_one();
-    }
-}
 
 struct SessionHandle {
     replaced: tokio::sync::watch::Sender<bool>,
@@ -112,8 +77,8 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let watch_gen = Arc::new(AtomicU64::new(0));
     let watched = master.clone();
     let watched_gen = watch_gen.clone();
-    let rt = tokio::runtime::Handle::current();
-    let hash_limit = Arc::new(HashLimit::new());
+    let (hash_tx, hash_rx) = unbounded_channel::<Vec<HashNeed>>();
+    tokio::spawn(run_master_hash_pump(master.clone(), hash_rx));
     std::thread::spawn(move || {
         loop {
             let (debounce, rescan_every, start_gen) = {
@@ -130,13 +95,12 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                 rescan_every,
                 &watched_gen,
                 start_gen,
-                &rt,
-                &hash_limit,
+                &hash_tx,
             ) {
                 log::warn!("filesystem watcher stopped: {err}");
             }
             match rescan_off_lock(&watched) {
-                Ok(plan) => submit_master_hashes(&rt, &watched, &hash_limit, plan.hash),
+                Ok(plan) => submit_master_hashes(&hash_tx, plan.hash),
                 Err(err) => log::warn!("rescan failed: {err}"),
             }
             log::warn!("rescanning and re-arming");
@@ -814,8 +778,7 @@ fn watch_central(
     rescan_every: Duration,
     watch_gen: &AtomicU64,
     start_gen: u64,
-    rt: &tokio::runtime::Handle,
-    hash_limit: &Arc<HashLimit>,
+    hash_tx: &UnboundedSender<Vec<HashNeed>>,
 ) -> anyhow::Result<()> {
     let root = master.lock().expect("master").central_root().to_path_buf();
     crate::watch::run_watch_loop(
@@ -828,62 +791,72 @@ fn watch_central(
         |host| host_to_canonical(&root, host).ok(),
         |event| {
             let plan = master.lock().expect("master").plan_local(event)?;
-            submit_master_hashes(rt, master, hash_limit, plan.hash);
+            submit_master_hashes(hash_tx, plan.hash);
             Ok(())
         },
         || {
-            submit_master_hashes(rt, master, hash_limit, rescan_off_lock(master)?.hash);
+            submit_master_hashes(hash_tx, rescan_off_lock(master)?.hash);
             Ok(())
         },
     )?;
     Ok(())
 }
 
-fn submit_master_hashes(
-    rt: &tokio::runtime::Handle,
-    master: &SharedMaster,
-    limit: &Arc<HashLimit>,
+fn submit_master_hashes(hash_tx: &UnboundedSender<Vec<HashNeed>>, needs: Vec<HashNeed>) {
+    if needs.is_empty() {
+        return;
+    }
+    if hash_tx.send(needs).is_err() {
+        log::warn!("master hash pump closed");
+    }
+}
+
+async fn run_master_hash_pump<C: ContentHook>(
+    master: Arc<Mutex<Master<C>>>,
+    mut needs_rx: UnboundedReceiver<Vec<HashNeed>>,
+) {
+    let mut pump = HashPump::new();
+    let mut rx_open = true;
+    while rx_open || pump.has_inflight() || pump.queued_len() > 0 {
+        tokio::select! {
+            maybe_needs = needs_rx.recv(), if rx_open => {
+                match maybe_needs {
+                    Some(needs) => offer_master_hashes(&master, &mut pump, needs),
+                    None => rx_open = false,
+                }
+            }
+            Some(first) = pump.next_done(), if pump.has_inflight() => {
+                pump.absorb_ready(first);
+                kick_master_hashes(&master, &mut pump);
+                if let Some(batch) = pump.take_ready_batch() {
+                    let follow = master.lock().expect("master").commit_hashed_batch(batch);
+                    match follow {
+                        Ok(plan) => offer_master_hashes(&master, &mut pump, plan.hash),
+                        Err(err) => log::warn!("commit hashed batch: {err}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn offer_master_hashes<C: ContentHook>(
+    master: &Mutex<Master<C>>,
+    pump: &mut HashPump,
     needs: Vec<HashNeed>,
 ) {
-    for need in needs {
-        let master = master.clone();
-        let limit = limit.clone();
-        rt.spawn(async move {
-            limit.acquire(&master).await;
-            master.lock().expect("master").start_hashed(&need.key);
-            let done = tokio::task::spawn_blocking(move || need.run()).await;
-            limit.release();
-            match done {
-                Ok(mut done) => loop {
-                    let follow = {
-                        let mut guard = master.lock().expect("master");
-                        match guard.commit_hashed(done) {
-                            Ok(plan) if plan.hash.is_empty() => None,
-                            Ok(mut plan) => Some(Ok(plan.hash.remove(0))),
-                            Err(err) => Some(Err(err)),
-                        }
-                    };
-                    match follow {
-                        None => break,
-                        Some(Ok(need)) => {
-                            match tokio::task::spawn_blocking(move || need.run()).await {
-                                Ok(next) => done = next,
-                                Err(err) => {
-                                    log::warn!("hash join: {err}");
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Err(err)) => {
-                            log::warn!("commit hashed: {err}");
-                            break;
-                        }
-                    }
-                },
-                Err(err) => log::warn!("hash join: {err}"),
-            }
-        });
+    if needs.is_empty() {
+        return;
     }
+    let mut guard = master.lock().expect("master");
+    let cap = guard.tune().hashing_workers().get();
+    pump.offer(needs, cap, |key| guard.start_hashed(key));
+}
+
+fn kick_master_hashes<C: ContentHook>(master: &Mutex<Master<C>>, pump: &mut HashPump) {
+    let mut guard = master.lock().expect("master");
+    let cap = guard.tune().hashing_workers().get();
+    pump.kick(cap, |key| guard.start_hashed(key));
 }
 
 #[cfg(test)]
@@ -989,5 +962,88 @@ mod tests {
             other => panic!("expected unknown_transfer, got {other:?}"),
         }
         assert!(!sandbox.central_root().join("src/hello.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn master_hash_pump_drains_multi_file_followup_plans_without_dropping_any() {
+        use std::sync::Arc;
+
+        use arborsync_core::LocalEvent;
+        use arborsync_core::hashing::{HashKey, HashNeed};
+
+        let (sandbox, master) = subscribed_master();
+        let master = Arc::new(master);
+        let root = sandbox.central_root().to_path_buf();
+        sandbox.tree(&root).file("src/swap", b"initial");
+        master
+            .lock()
+            .expect("master")
+            .note_local(LocalEvent::Changed(p("/src/swap")))
+            .unwrap();
+        let _ = master.lock().expect("master").poll(ALICE);
+
+        // Replace `/src/swap` on disk with a directory containing 4 files, then
+        // feed a stale HashNeed (previous = None) plus another file into the pump.
+        std::fs::remove_file(root.join("src/swap")).unwrap();
+        for i in 0..4 {
+            sandbox
+                .tree(&root)
+                .file(&format!("src/swap/c{i}.txt"), format!("child-{i}").as_bytes());
+        }
+        sandbox.tree(&root).file("src/extra.txt", b"extra");
+
+        let (tx, rx) = unbounded_channel();
+        let stale_need = HashNeed {
+            key: HashKey::Central(p("/src/swap")),
+            host: root.join("src/swap"),
+            previous: None,
+        };
+        let extra_need = HashNeed {
+            key: HashKey::Central(p("/src/extra.txt")),
+            host: root.join("src/extra.txt"),
+            previous: None,
+        };
+        super::submit_master_hashes(&tx, vec![stale_need, extra_need]);
+        drop(tx);
+
+        super::run_master_hash_pump(Arc::clone(&master), rx).await;
+
+        let mut guard = master.lock().expect("master");
+        assert_eq!(
+            guard.meta(&p("/src/extra.txt")).unwrap().unwrap().content_hash,
+            hash_bytes(b"extra")
+        );
+        for i in 0..4 {
+            let path = p(&format!("/src/swap/c{i}.txt"));
+            assert_eq!(
+                guard
+                    .meta(&path)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing committed child {}", path.as_str()))
+                    .content_hash,
+                hash_bytes(format!("child-{i}").as_bytes())
+            );
+        }
+        let outbox = guard.poll(ALICE);
+        let mut announced: Vec<String> = outbox
+            .into_iter()
+            .filter_map(|msg| match msg {
+                ProtocolMessage::FileAnnounce { path, .. } => Some(path.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        announced.sort();
+        for expected in [
+            "/src/extra.txt",
+            "/src/swap/c0.txt",
+            "/src/swap/c1.txt",
+            "/src/swap/c2.txt",
+            "/src/swap/c3.txt",
+        ] {
+            assert!(
+                announced.iter().any(|p| p == expected),
+                "expected fanout for {expected}, got {announced:?}"
+            );
+        }
     }
 }

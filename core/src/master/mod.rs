@@ -1127,15 +1127,35 @@ impl<C: ContentHook> Master<C> {
         leaf: Option<&FileMetadata>,
         last_synced: index::LastSynced,
     ) -> Result<(), MasterError> {
-        index::commit_leaf_with(
+        self.write_indexes([index::LeafChange {
+            path,
+            meta: leaf,
+            last_synced,
+        }])
+    }
+
+    fn write_indexes<'a>(
+        &mut self,
+        changes: impl IntoIterator<Item = index::LeafChange<'a>>,
+    ) -> Result<(), MasterError> {
+        index::commit_leaves_with(
             &self.store,
             &CheckoutId::master(),
-            path,
-            leaf,
-            last_synced,
+            changes,
             &mut self.dirs,
         )
         .map_err(MasterError::index)
+    }
+
+    fn fanout(&mut self, origin: &Origin, path: &CanonicalPath, payload: &Fanout) {
+        for key in self.roster.interested(path) {
+            if origin.committed(&key) {
+                continue;
+            }
+            let checkout_id = key.checkout.as_str().to_string();
+            self.roster
+                .push(&key, payload.to_message(checkout_id, path));
+        }
     }
 
     fn commit(
@@ -1160,14 +1180,7 @@ impl<C: ContentHook> Master<C> {
             },
             (None, None) => return Ok(()),
         };
-        for key in self.roster.interested(path) {
-            if origin.committed(&key) {
-                continue;
-            }
-            let checkout_id = key.checkout.as_str().to_string();
-            self.roster
-                .push(&key, payload.to_message(checkout_id, path));
-        }
+        self.fanout(origin, path, &payload);
         Ok(())
     }
 

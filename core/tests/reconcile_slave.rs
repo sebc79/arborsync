@@ -1721,3 +1721,167 @@ fn matched_root_ack_on_one_checkout_does_not_mark_epoch_applied_for_overlapping_
         "overlapping checkout `bak` must drop pre-restore file under restore authority"
     );
 }
+
+#[test]
+fn reset_session_state_unblocks_rescan_after_aborted_mid_stat_and_mid_hash() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    sandbox.tree(&local).file("a.txt", b"alpha");
+    sandbox.tree(&local).file("b.txt", b"beta");
+
+    // 1) Abort mid-stat: take_rescan_stats sets inflight_stat > 0, then session drops.
+    slave.request_rescan("src").unwrap();
+    let dropped_stat_batch = slave.take_rescan_stats().unwrap();
+    assert!(!dropped_stat_batch.is_empty());
+    assert!(!slave.rescan_wants_stat());
+    drop(dropped_stat_batch);
+
+    // Without reset, start_rescan/rescan_wants_stat would stay wedged.
+    // Calling reset_session_state (and re-subscribing) unblocks rescan completely.
+    slave.reset_session_state();
+    let _ = slave.subscribe();
+    let ack = ProtocolMessage::SubscribeAck {
+        checkouts: vec![CheckoutAck {
+            id: "src".into(),
+            central: p("/src"),
+            master_root: empty_dir_node().into(),
+        }],
+    };
+    let _ = slave.handle(ack.clone()).unwrap();
+    let hashed = slave.drain_hashes().unwrap();
+    let _ = slave.finish_crawl().unwrap();
+    assert!(
+        hashed.iter().any(|msg| matches!(msg, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/a.txt")))
+            || slave.meta("src", &p("/src/a.txt")).unwrap().is_some(),
+        "a.txt must be indexed after mid-stat reset"
+    );
+    assert_eq!(
+        slave
+            .meta("src", &p("/src/a.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"alpha")
+    );
+    assert_eq!(
+        slave
+            .meta("src", &p("/src/b.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"beta")
+    );
+
+    // 2) Abort mid-hash: stats applied and awaiting_hash populated, then hash jobs dropped.
+    sandbox.tree(&local).file("c.txt", b"gamma");
+    sandbox.tree(&local).file("d.txt", b"delta");
+    slave.request_rescan("src").unwrap();
+    loop {
+        let batch = slave.take_rescan_stats().unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        let stated = batch.into_iter().map(RescanStat::inspect).collect();
+        slave.apply_rescan_stats(stated).unwrap();
+    }
+    let dropped_jobs = slave.take_hash_jobs();
+    assert_eq!(dropped_jobs.len(), 2);
+    drop(dropped_jobs);
+    // Rescan is now waiting on the dropped hashes.
+    assert!(!slave.should_step_crawl(false));
+
+    // Resetting session state clears the wedged walk and hash queues.
+    slave.reset_session_state();
+    assert!(!slave.crawl_pending());
+    let _ = slave.subscribe();
+    let _ = slave.handle(ack).unwrap();
+    let _ = slave.drain_hashes().unwrap();
+    let _ = slave.finish_crawl().unwrap();
+    assert_eq!(
+        slave
+            .meta("src", &p("/src/c.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"gamma")
+    );
+    assert_eq!(
+        slave
+            .meta("src", &p("/src/d.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"delta")
+    );
+}
+
+#[test]
+fn apply_rescan_stats_mid_batch_error_aborts_walk_instead_of_wedging() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    sandbox.tree(&local).file("good.txt", b"ok");
+    sandbox.tree(&local).file("locked/secret.txt", b"hidden");
+
+    slave.request_rescan("src").unwrap();
+    let locked_dir = local.join("locked");
+
+    // Step until we get the batch containing `locked/secret.txt`.
+    let mut hit_err = false;
+    loop {
+        let batch = slave.take_rescan_stats().unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        let has_secret = batch
+            .iter()
+            .any(|s| s.host().file_name().and_then(|n| n.to_str()) == Some("secret.txt"));
+        if has_secret {
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let stated = batch.into_iter().map(RescanStat::inspect).collect();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let res = slave.apply_rescan_stats(stated);
+            if res.is_err() {
+                hit_err = true;
+                break;
+            }
+        } else {
+            let stated = batch.into_iter().map(RescanStat::inspect).collect();
+            slave.apply_rescan_stats(stated).unwrap();
+            let _ = slave.drain_hashes().unwrap();
+        }
+    }
+
+    // Even if running as root (where chmod 000 may not produce EACCES), verify abort_rescan
+    // / post-error recovery leaves rescan completely usable.
+    if hit_err {
+        assert!(
+            !slave.crawl_pending(),
+            "mid-batch error must abort the broken rescan walk"
+        );
+    } else {
+        slave.abort_rescan("src");
+    }
+
+    slave.request_rescan("src").unwrap();
+    let _ = slave.finish_crawl().unwrap();
+    assert_eq!(
+        slave
+            .meta("src", &p("/src/good.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"ok")
+    );
+    assert_eq!(
+        slave
+            .meta("src", &p("/src/locked/secret.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"hidden")
+    );
+}

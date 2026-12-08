@@ -28,11 +28,13 @@ pub(crate) enum WalkError<E> {
 
 #[derive(Default)]
 pub(crate) struct Crawl {
+    next_walk_id: u64,
     rescans: VecDeque<RescanWalk>,
     pages: VecDeque<DirListPage>,
 }
 
 pub(crate) struct RescanWalk {
+    pub id: u64,
     pub checkout_id: String,
     pub ck: CheckoutId,
     pub local: PathBuf,
@@ -50,6 +52,7 @@ struct OpenDir {
 }
 
 pub struct RescanStat {
+    walk_id: u64,
     checkout_id: String,
     child: CanonicalPath,
     rel_child: CanonicalPath,
@@ -80,6 +83,10 @@ impl RescanStat {
 impl RescanStated {
     pub fn checkout_id(&self) -> &str {
         self.stat.checkout_id()
+    }
+
+    pub(crate) fn walk_id(&self) -> u64 {
+        self.stat.walk_id
     }
 }
 
@@ -121,11 +128,22 @@ impl Crawl {
             .any(|walk| walk.checkout_id == checkout_id)
     }
 
-    pub(crate) fn push_rescan(&mut self, walk: RescanWalk) {
+    pub(crate) fn push_rescan(&mut self, mut walk: RescanWalk) {
         if self.rescanning(&walk.checkout_id) {
             return;
         }
+        self.next_walk_id = self.next_walk_id.wrapping_add(1);
+        walk.id = self.next_walk_id;
         self.rescans.push_back(walk);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.rescans.clear();
+        self.pages.clear();
+    }
+
+    pub(crate) fn drop_rescan(&mut self, checkout_id: &str) {
+        self.rescans.retain(|walk| walk.checkout_id != checkout_id);
     }
 
     pub(crate) fn push_page(&mut self, page: DirListPage) {
@@ -189,6 +207,7 @@ impl RescanWalk {
             pending.push(start_rel);
         }
         Ok(Self {
+            id: 0,
             checkout_id,
             ck,
             local,
@@ -234,6 +253,7 @@ impl RescanWalk {
                     .map_err(WalkError::Path)?;
                     let prior = previous(&child).map_err(WalkError::Index)?;
                     needs.push(RescanStat {
+                        walk_id: self.id,
                         checkout_id: self.checkout_id.clone(),
                         child,
                         rel_child,

@@ -302,14 +302,24 @@ impl<C: ContentHook> Slave<C> {
         }
     }
 
-    pub fn subscribe(&mut self) -> ProtocolMessage {
+    /// Clear all session-scoped in-flight state (crawl walks/pages, hashing
+    /// queues, pending bulk/pull/rename state, and unapplied restore epochs) so
+    /// disconnecting mid-rescan or mid-hash never wedges a later session.
+    pub fn reset_session_state(&mut self) {
         self.subscribed = false;
         self.pending.clear();
         self.pending_pulls.clear();
         self.pending_renames.clear();
+        self.crawl.clear();
+        self.hashing.clear();
+        self.pending_hash.clear();
         for checkout in self.checkouts.values_mut() {
             checkout.unapplied_epochs.clear();
         }
+    }
+
+    pub fn subscribe(&mut self) -> ProtocolMessage {
+        self.reset_session_state();
         let msg = self.subscribe_message();
         self.status.outbound(None, &msg);
         msg
@@ -531,6 +541,10 @@ impl<C: ContentHook> Slave<C> {
             self.pending_renames
                 .retain(|(checkout, _), _| checkout != id);
             self.crawl.drop_checkout(id);
+            self.hashing
+                .retain(|key, _| !matches!(key, HashKey::Checkout { id: cid, .. } if cid == id));
+            self.pending_hash
+                .retain(|need| !matches!(&need.key, HashKey::Checkout { id: cid, .. } if cid == id));
         }
         for (id, checkout) in added {
             self.checkouts.insert(id, checkout);
@@ -545,9 +559,7 @@ impl<C: ContentHook> Slave<C> {
         self.cfg = next;
         if plan.resubscribe || pins_changed {
             self.denied_centrals.clear();
-            self.pending.clear();
-            self.pending_pulls.clear();
-            self.pending_renames.clear();
+            self.reset_session_state();
         }
         Ok(plan)
     }
@@ -647,10 +659,7 @@ impl<C: ContentHook> Slave<C> {
                 current,
             } => self.on_cas_reject(checkout_id, path, current),
             ProtocolMessage::Disconnect { reason } => {
-                self.subscribed = false;
-                self.pending.clear();
-                self.pending_pulls.clear();
-                self.pending_renames.clear();
+                self.reset_session_state();
                 Ok(HandlePlan::Reply(Reply::Hangup { reason }))
             }
             ProtocolMessage::Error { code, message } => {

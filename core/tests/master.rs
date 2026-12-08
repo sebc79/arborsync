@@ -2842,3 +2842,158 @@ fn two_slaves_sharing_checkout_id_do_not_collide_in_pending_apply() {
         other => panic!("expected CasReject for Backup, got {other:?}"),
     }
 }
+
+#[test]
+fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
+    use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
+    use arborsync_core::master::survey_central;
+
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    let _ = master.poll(ALICE);
+
+    let root = sandbox.central_root().to_path_buf();
+    for i in 0..5 {
+        sandbox
+            .tree(&root)
+            .file(&format!("src/f{i}.txt"), format!("body-{i}").as_bytes());
+    }
+
+    let walk = survey_central(&root, &master.storage_handle()).unwrap();
+    let plan = master.adopt_survey(walk).unwrap();
+    let _ = master.poll(ALICE);
+    assert_eq!(plan.hash.len(), 5);
+    let dones: Vec<_> = plan
+        .hash
+        .into_iter()
+        .map(|need| {
+            master.start_hashed(&need.key);
+            need.run()
+        })
+        .collect();
+    let follow = master.commit_hashed_batch(dones).unwrap();
+    assert!(follow.hash.is_empty());
+
+    let outbox = master.poll(ALICE);
+    let mut announced: Vec<String> = outbox
+        .into_iter()
+        .filter_map(|msg| match msg {
+            ProtocolMessage::FileAnnounce { path, .. } => Some(path.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    announced.sort();
+    assert_eq!(
+        announced,
+        vec![
+            "/src/f0.txt",
+            "/src/f1.txt",
+            "/src/f2.txt",
+            "/src/f3.txt",
+            "/src/f4.txt",
+        ]
+    );
+    for i in 0..5 {
+        let path = p(&format!("/src/f{i}.txt"));
+        assert_eq!(
+            master.meta(&path).unwrap().unwrap().content_hash,
+            hash_bytes(format!("body-{i}").as_bytes())
+        );
+    }
+
+    // Mixed batch: remove f0.txt and add f5.txt in one commit_hashed_batch call.
+    std::fs::remove_file(root.join("src/f0.txt")).unwrap();
+    sandbox.tree(&root).file("src/f5.txt", b"body-5");
+    let f5_plan = master
+        .plan_local(LocalEvent::Changed(p("/src/f5.txt")))
+        .unwrap();
+    assert_eq!(f5_plan.hash.len(), 1);
+    let mut mixed = vec![HashDone {
+        key: HashKey::Central(p("/src/f0.txt")),
+        previous: master.meta(&p("/src/f0.txt")).unwrap(),
+        outcome: HashOutcome::Absent,
+    }];
+    mixed.extend(f5_plan.hash.into_iter().map(|need| need.run()));
+    let follow = master.commit_hashed_batch(mixed).unwrap();
+    assert!(follow.hash.is_empty());
+
+    assert!(master.meta(&p("/src/f0.txt")).unwrap().is_none());
+    assert_eq!(
+        master.meta(&p("/src/f5.txt")).unwrap().unwrap().content_hash,
+        hash_bytes(b"body-5")
+    );
+    let outbox = master.poll(ALICE);
+    assert!(
+        outbox
+            .iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/f0.txt")))
+    );
+    assert!(
+        outbox
+            .iter()
+            .any(|msg| matches!(msg, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/f5.txt")))
+    );
+}
+
+#[test]
+fn commit_hashed_batch_returns_all_followup_hashes_when_file_becomes_dir() {
+    use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
+
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    let _ = master.poll(ALICE);
+
+    let root = sandbox.central_root().to_path_buf();
+    sandbox.tree(&root).file("src/swap", b"old-file");
+    master
+        .note_local(LocalEvent::Changed(p("/src/swap")))
+        .unwrap();
+    let _ = master.poll(ALICE);
+
+    // Replace the file on disk with a directory containing 3 files while a stale
+    // hash completion (previous = None) arrives for `/src/swap`.
+    std::fs::remove_file(root.join("src/swap")).unwrap();
+    sandbox.tree(&root).file("src/swap/a.txt", b"aaa");
+    sandbox.tree(&root).file("src/swap/b.txt", b"bbb");
+    sandbox.tree(&root).file("src/swap/c.txt", b"ccc");
+
+    let stale_done = HashDone {
+        key: HashKey::Central(p("/src/swap")),
+        previous: None,
+        outcome: HashOutcome::File(file(9)),
+    };
+    let follow = master.commit_hashed_batch([stale_done]).unwrap();
+    assert_eq!(
+        follow.hash.len(),
+        3,
+        "all children needing hashes must be returned without dropping plan.hash[1..]"
+    );
+
+    let dones: Vec<_> = follow
+        .hash
+        .into_iter()
+        .map(|need| {
+            master.start_hashed(&need.key);
+            need.run()
+        })
+        .collect();
+    let next = master.commit_hashed_batch(dones).unwrap();
+    assert!(next.hash.is_empty());
+
+    for (name, body) in [
+        ("/src/swap/a.txt", b"aaa".as_slice()),
+        ("/src/swap/b.txt", b"bbb".as_slice()),
+        ("/src/swap/c.txt", b"ccc".as_slice()),
+    ] {
+        assert_eq!(
+            master.meta(&p(name)).unwrap().unwrap().content_hash,
+            hash_bytes(body)
+        );
+    }
+}
