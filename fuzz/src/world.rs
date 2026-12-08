@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig};
@@ -15,6 +16,7 @@ use arborsync_core::tune::TuneSpec;
 
 use crate::oracle::{
     ActorView, EntryKey, Health, LocalSnap, Observed, Residue, SnapBody, StatusSnap, TreeSnap,
+    status_settled,
 };
 use crate::schedule::{Actor, Bin, DiskOp, Layout, MtimeNs, RelPath, SecondView, SpecialFile, UnixMode, WorldOp};
 use crate::types::{Finding, HarnessError};
@@ -139,11 +141,7 @@ fn reap_one(root: &Path) -> Result<(), HarnessError> {
     for pid in manifest_pids(&text) {
         reap_pid(pid);
     }
-    match fs::remove_dir_all(root) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(HarnessError::Io(format!("remove {}: {err}", root.display()))),
-    }
+    remove_dir_tree(root).map_err(|err| HarnessError::Io(format!("remove {}: {err}", root.display())))
 }
 
 fn manifest_owner(text: &str) -> Option<u32> {
@@ -197,6 +195,52 @@ struct Daemon {
     rescan_sum: u64,
     status: Option<StatusSnap>,
     child: Child,
+    reaped: bool,
+}
+
+impl Daemon {
+    fn try_wait(&mut self) -> Result<bool, HarnessError> {
+        if self.reaped {
+            return Ok(true);
+        }
+        if self.child.try_wait().map_err(ioe)?.is_some() {
+            self.reaped = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn signal(&mut self, sig: i32) -> Result<(), HarnessError> {
+        if self.try_wait()? {
+            return Err(HarnessError::Sandbox(format!(
+                "{} (pid {}) already exited",
+                self.actor.label(),
+                self.pid
+            )));
+        }
+        signal(self.pid, sig)
+    }
+
+    fn wait_stopped(&mut self) -> Result<bool, HarnessError> {
+        wait_child_state(self.pid, true, &mut self.reaped)
+    }
+
+    fn wait_continued(&mut self) -> Result<bool, HarnessError> {
+        wait_child_state(self.pid, false, &mut self.reaped)
+    }
+
+    fn kill_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Ok(Some(_)) = self.child.try_wait() {
+            self.reaped = true;
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
 }
 
 struct SlaveDraft {
@@ -223,6 +267,7 @@ pub(crate) struct World {
     central_tree: PathBuf,
     central_root: PathBuf,
     master_toml: PathBuf,
+    master_toml_clean: String,
     master_log: PathBuf,
     manifest: PathBuf,
     child_tmp: PathBuf,
@@ -286,8 +331,11 @@ impl World {
         let mut acls = Vec::new();
         for index in 0..layout.slave_count().get() {
             let id = slave_id(index);
-            let dir = root.path().join("slaves").join(id);
-            fs::create_dir_all(dir.join("checkout")).map_err(ioe)?;
+            // Keep slave paths and Unix socket paths short so `sun_path` stays
+            // well under macOS's 104-byte sockaddr_un limit.
+            let dir = root.path().join(format!("s{index}"));
+            let checkout = dir.join("c");
+            fs::create_dir_all(&checkout).map_err(ioe)?;
             let key_path = dir.join("slave.key");
             let public = keygen(bin.path(), &key_path)?;
             let prefix = central_prefix(layout, index);
@@ -297,9 +345,9 @@ impl World {
                 key_path,
                 public: public.clone(),
                 db_path: dir.join("slave.redb"),
-                checkout: dir.join("checkout"),
+                checkout,
                 central: prefix.into(),
-                peer_socket: dir.join("peers.sock"),
+                peer_socket: root.path().join(format!("p{index}.sock")),
                 toml_path: dir.join("slave.toml"),
                 log_path: dir.join("slave.log"),
                 prefix: prefix.into(),
@@ -351,6 +399,7 @@ impl World {
             central_tree,
             central_root,
             master_toml,
+            master_toml_clean: toml,
             master_log,
             manifest,
             child_tmp,
@@ -448,9 +497,14 @@ impl World {
                 actor.label()
             )));
         }
-        let pid = self.daemon(actor)?.pid;
-        signal(pid, libc::SIGSTOP)?;
-        wait_proc_state(pid, true)?;
+        let daemon = self.daemon_mut(actor)?;
+        daemon.signal(libc::SIGSTOP)?;
+        if !daemon.wait_stopped()? {
+            return Err(HarnessError::Sandbox(format!(
+                "{} exited while freezing",
+                actor.label()
+            )));
+        }
         self.frozen.insert(actor);
         Ok(FreezeToken { actor })
     }
@@ -479,9 +533,12 @@ impl World {
                 token.actor.label()
             )));
         }
-        let pid = self.daemon(token.actor)?.pid;
-        signal(pid, libc::SIGCONT)?;
-        wait_proc_state(pid, false)?;
+        let daemon = self.daemon_mut(token.actor)?;
+        if daemon.try_wait()? {
+            return Ok(());
+        }
+        signal(daemon.pid, libc::SIGCONT)?;
+        let _ = daemon.wait_continued()?;
         Ok(())
     }
 
@@ -531,16 +588,7 @@ impl World {
                 let Some((_, baseline)) = start.iter().find(|(name, _)| *name == actor) else {
                     continue;
                 };
-                // Root reports and rescans share the master's status window, so
-                // `health=busy` with `pending=0` is the master's drained line.
-                // The slave does go `health=idle` between those windows.
-                let drained = status.pending == 0
-                    && !matches!(status.health, Health::Stuck | Health::Failed);
-                let settled = match actor {
-                    Actor::Master => drained,
-                    Actor::Slave(_) => drained && status.health == Health::Idle,
-                };
-                if sum > *baseline && settled {
+                if sum > *baseline && status_settled(actor, &status) {
                     quiet.insert(actor, status);
                 }
             }
@@ -608,15 +656,10 @@ impl World {
         }
         let daemons = std::mem::take(&mut self.daemons);
         for mut daemon in daemons {
-            reap_pid(daemon.pid);
-            let _ = daemon.child.kill();
-            let _ = daemon.child.wait();
-        }
-        if let Ok(mut file) = File::create(self.root.path().join("closed")) {
-            let _ = file.write_all(b"closed\n");
-            let _ = file.sync_all();
+            daemon.kill_and_reap();
         }
         self.frozen.clear();
+        let _ = remove_dir_tree(self.root.path());
         self.phase = Phase::Closed;
     }
 
@@ -628,9 +671,9 @@ impl World {
         }
     }
 
-    fn daemon(&self, actor: Actor) -> Result<&Daemon, HarnessError> {
+    fn daemon_mut(&mut self, actor: Actor) -> Result<&mut Daemon, HarnessError> {
         self.daemons
-            .iter()
+            .iter_mut()
             .find(|daemon| daemon.actor == actor)
             .ok_or_else(|| HarnessError::Sandbox(format!("no daemon for {}", actor.label())))
     }
@@ -648,12 +691,7 @@ impl World {
             if !thawed.contains(&daemon.actor) {
                 continue;
             }
-            if let Some(status) = daemon
-                .child
-                .try_wait()
-                .map_err(|err| HarnessError::Io(err.to_string()))?
-            {
-                let _ = status;
+            if daemon.try_wait()? {
                 return Ok(Some(daemon.actor));
             }
         }
@@ -663,33 +701,25 @@ impl World {
     fn pump_logs(&mut self) -> Result<Vec<(Actor, u64, StatusSnap)>, HarnessError> {
         let mut seen = Vec::new();
         for daemon in &mut self.daemons {
-            let mut file = match File::open(&daemon.log_path) {
-                Ok(file) => file,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(HarnessError::Io(err.to_string())),
-            };
-            let len = file.metadata().map_err(ioe)?.len();
-            if len < daemon.log_offset {
-                daemon.log_offset = 0;
-            }
-            file.seek(SeekFrom::Start(daemon.log_offset)).map_err(ioe)?;
-            let mut buf = String::new();
-            file.read_to_string(&mut buf).map_err(ioe)?;
-            daemon.log_offset = len;
-            for line in buf.lines() {
-                if let Some(status) = parse_status(line) {
-                    // The product logs rescan as a per-window delta, so the
-                    // post-mutation bump is the sum of windows after entry.
-                    daemon.rescan_sum = daemon.rescan_sum.saturating_add(status.rescan);
-                    daemon.status = Some(status.clone());
-                    seen.push((daemon.actor, daemon.rescan_sum, status));
-                }
+            for (sum, status) in pump_log_file(
+                &daemon.log_path,
+                &mut daemon.log_offset,
+                &mut daemon.rescan_sum,
+                &mut daemon.status,
+            )? {
+                seen.push((daemon.actor, sum, status));
             }
         }
         Ok(seen)
     }
 
-    fn observe(&self) -> Result<Observed, HarnessError> {
+    fn observe(&mut self) -> Result<Observed, HarnessError> {
+        let mut dead = Vec::new();
+        for daemon in &mut self.daemons {
+            if daemon.try_wait()? || !pid_alive(daemon.pid) {
+                dead.push(daemon.actor);
+            }
+        }
         let master = self.actor_view(Actor::Master, "src/")?;
         let mut slaves = Vec::new();
         for draft in &self.slaves {
@@ -701,12 +731,6 @@ impl World {
             slaves.push(self.actor_view(actor, &prefix)?);
         }
         let yard = hash_bytes(&fs::read(&self.yard_path).unwrap_or_default()).into_bytes();
-        let mut dead = Vec::new();
-        for daemon in &self.daemons {
-            if !pid_alive(daemon.pid) {
-                dead.push(daemon.actor);
-            }
-        }
         Ok(Observed {
             master,
             slaves,
@@ -773,6 +797,7 @@ impl World {
             rescan_sum: 0,
             status: None,
             child,
+            reaped: false,
         })
     }
 
@@ -810,11 +835,9 @@ impl World {
     }
 
     fn struck_reload(&mut self) -> Result<Boot, HarnessError> {
-        let mut text = fs::read_to_string(&self.master_toml).map_err(ioe)?;
-        text.insert_str(0, "quic_idle_timeout_ms = 1\n");
-        write_mode(&self.master_toml, &text, 0o600)?;
-        let pid = self.daemon(Actor::Master)?.pid;
-        if !pid_alive(pid) {
+        let struck = format!("quic_idle_timeout_ms = 1\n{}", self.master_toml_clean);
+        write_mode(&self.master_toml, &struck, 0o600)?;
+        if self.daemon_mut(Actor::Master)?.try_wait()? {
             return Ok(Boot::Failed(Finding::Crash {
                 actor: "master".into(),
                 note: "exited during struck reload".into(),
@@ -832,6 +855,8 @@ impl World {
             )));
         }
         self.stop_actor(Actor::Master)?;
+        // Roll back any prior StruckReload poisoning before running restore and booting master.
+        write_mode(&self.master_toml, &self.master_toml_clean, 0o600)?;
         let output = Command::new(&self.bin)
             .args(["restore", "--config"])
             .arg(&self.master_toml)
@@ -876,9 +901,7 @@ impl World {
             return Ok(());
         };
         let mut daemon = self.daemons.remove(pos);
-        reap_pid(daemon.pid);
-        let _ = daemon.child.kill();
-        let _ = daemon.child.wait();
+        daemon.kill_and_reap();
         self.frozen.remove(&actor);
         self.rewrite_manifest()
     }
@@ -925,21 +948,63 @@ fn wait_ready(
     })
 }
 
+fn pump_log_file(
+    log_path: &Path,
+    log_offset: &mut u64,
+    rescan_sum: &mut u64,
+    last_status: &mut Option<StatusSnap>,
+) -> Result<Vec<(u64, StatusSnap)>, HarnessError> {
+    let mut file = match File::open(log_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(HarnessError::Io(err.to_string())),
+    };
+    let len = file.metadata().map_err(ioe)?.len();
+    if len < *log_offset {
+        *log_offset = 0;
+    }
+    file.seek(SeekFrom::Start(*log_offset)).map_err(ioe)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(ioe)?;
+    // Only advance the offset through the last complete newline so a partial
+    // line being written concurrently is never dropped or corrupted.
+    let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') else {
+        return Ok(Vec::new());
+    };
+    let consumed = last_nl + 1;
+    *log_offset += consumed as u64;
+    let text = String::from_utf8_lossy(&raw[..consumed]);
+    let mut seen = Vec::new();
+    for line in text.lines() {
+        if let Some(status) = parse_status(line) {
+            // The product logs rescan as a per-window delta, so the
+            // post-mutation bump is the sum of windows after entry.
+            *rescan_sum = rescan_sum.saturating_add(status.rescan);
+            *last_status = Some(status.clone());
+            seen.push((*rescan_sum, status));
+        }
+    }
+    Ok(seen)
+}
+
 fn wait_line(daemon: &mut Daemon, needle: &str, timeout: Duration) -> Result<LineWait, HarnessError> {
     let start = Instant::now();
     let begin = daemon.log_offset as usize;
     loop {
-        if daemon.child.try_wait().map_err(ioe)?.is_some() {
-            let text = fs::read_to_string(&daemon.log_path).unwrap_or_default();
+        if daemon.try_wait()? {
+            let raw = fs::read(&daemon.log_path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&raw);
             return Ok(LineWait::Died(tail(&text)));
         }
-        let text = fs::read_to_string(&daemon.log_path).unwrap_or_default();
-        let slice = if begin < text.len() { &text[begin..] } else { "" };
+        let raw = fs::read(&daemon.log_path).unwrap_or_default();
+        let slice_bytes = if begin < raw.len() { &raw[begin..] } else { &[] };
+        let slice = String::from_utf8_lossy(slice_bytes);
         if let Some(pos) = slice.find(needle) {
-            let line = slice[pos..].lines().next().unwrap_or(slice);
+            let line = slice[pos..].lines().next().unwrap_or(&slice);
             return Ok(LineWait::Found(line.to_string()));
         }
         if start.elapsed() > timeout {
+            let text = String::from_utf8_lossy(&raw);
             return Ok(LineWait::TimedOut(tail(&text)));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -947,7 +1012,10 @@ fn wait_line(daemon: &mut Daemon, needle: &str, timeout: Duration) -> Result<Lin
 }
 
 fn tail(text: &str) -> String {
-    let start = text.len().saturating_sub(800);
+    let mut start = text.len().saturating_sub(800);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
     text[start..].to_string()
 }
 
@@ -1014,19 +1082,15 @@ fn format_pid_line(pid: u32, buf: &mut [u8; 32]) -> &[u8] {
     &buf[..pos + 1]
 }
 
+static ROOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn create_root() -> Result<PrivateRoot, HarnessError> {
     let temp = std::env::temp_dir();
     let temp = temp.canonicalize().map_err(ioe)?;
-    let mut n = 0u32;
+    let mut tries = 0u32;
     loop {
-        let path = temp.join(format!(
-            "arborsync-fuzz-{}-{}-{n}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let seq = ROOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = temp.join(format!("arborsync-fuzz-{:x}-{seq:x}", std::process::id()));
         match fs::create_dir(&path) {
             Ok(()) => {
                 let canon = path.canonicalize().map_err(ioe)?;
@@ -1044,8 +1108,8 @@ fn create_root() -> Result<PrivateRoot, HarnessError> {
                 return Ok(PrivateRoot { path: canon });
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                n += 1;
-                if n > 100 {
+                tries += 1;
+                if tries > 100 {
                     return Err(HarnessError::Io("could not mint a private root".into()));
                 }
             }
@@ -1175,31 +1239,105 @@ fn signal(pid: u32, sig: i32) -> Result<(), HarnessError> {
     }
 }
 
-fn wait_proc_state(pid: u32, stopped: bool) -> Result<(), HarnessError> {
+/// Portable POSIX waitpid poll for SIGSTOP (`expect_stopped = true`) and
+/// SIGCONT (`expect_stopped = false`).
+///
+/// Returns `Ok(true)` once the child reaches the requested stopped/continued
+/// state, or `Ok(false)` (marking `*reaped = true`) if the child exited before
+/// reaching that state so callers never double-reap or signal a reused PID.
+fn wait_child_state(
+    pid: u32,
+    expect_stopped: bool,
+    reaped: &mut bool,
+) -> Result<bool, HarnessError> {
+    if *reaped {
+        return Ok(false);
+    }
+    let flags = if expect_stopped {
+        libc::WUNTRACED | libc::WNOHANG
+    } else {
+        libc::WCONTINUED | libc::WNOHANG
+    };
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let state = proc_state(pid);
-        let is_stopped = state == Some('T') || state == Some('t');
-        if is_stopped == stopped {
-            return Ok(());
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, flags) };
+        if rc == pid as libc::pid_t {
+            if expect_stopped && libc::WIFSTOPPED(status) {
+                return Ok(true);
+            }
+            if !expect_stopped && libc::WIFCONTINUED(status) {
+                return Ok(true);
+            }
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                *reaped = true;
+                return Ok(false);
+            }
+        } else if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => {
+                    *reaped = true;
+                    return Ok(false);
+                }
+                _ => return Err(HarnessError::Io(format!("waitpid({pid}): {err}"))),
+            }
         }
         if Instant::now() >= deadline {
             return Err(HarnessError::Sandbox(format!(
-                "pid {pid} did not reach stopped={stopped} (state {state:?})"
+                "pid {pid} did not reach stopped={expect_stopped}"
             )));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn proc_state(pid: u32) -> Option<char> {
-    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("State:") {
-            return rest.trim().chars().next();
+fn ensure_dir_components(root: &Path, parts: &[String]) -> Result<bool, HarnessError> {
+    let mut cur = root.to_path_buf();
+    for part in parts {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(ioe(err)),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false),
+            Err(err) => return Err(ioe(err)),
         }
     }
-    None
+    Ok(true)
+}
+
+fn ensure_parent_dirs(root: &Path, path: &RelPath) -> Result<bool, HarnessError> {
+    let parts = path.parts();
+    if parts.len() <= 1 {
+        return Ok(true);
+    }
+    ensure_dir_components(root, &parts[..parts.len() - 1])
+}
+
+fn has_non_dir_ancestor(root: &Path, path: &RelPath) -> bool {
+    let parts = path.parts();
+    if parts.len() <= 1 {
+        return false;
+    }
+    let mut cur = root.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 fn apply_disk(root: &Path, yard: &Path, op: &DiskOp) -> Result<LocalSnap, HarnessError> {
@@ -1212,8 +1350,18 @@ fn apply_disk(root: &Path, yard: &Path, op: &DiskOp) -> Result<LocalSnap, Harnes
             ..
         } => {
             let host = host_path(root, path)?;
-            if let Some(parent) = host.parent() {
-                fs::create_dir_all(parent).map_err(ioe)?;
+            if !ensure_parent_dirs(root, path)? {
+                return Ok(LocalSnap::Skipped);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&host) {
+                if meta.file_type().is_dir() {
+                    return Ok(LocalSnap::Skipped);
+                }
+                if !meta.file_type().is_file() || (meta.mode() & 0o200) == 0 {
+                    // Never follow symlinks (e.g. EscapeLink -> yard), block on FIFOs,
+                    // or fail on a prior Deny's read-only file.
+                    fs::remove_file(&host).map_err(ioe)?;
+                }
             }
             fs::write(&host, bytes).map_err(ioe)?;
             set_mode(&host, mode.bits())?;
@@ -1221,9 +1369,12 @@ fn apply_disk(root: &Path, yard: &Path, op: &DiskOp) -> Result<LocalSnap, Harnes
             Ok(LocalSnap::Applied(snap_file(&host)?))
         }
         DiskOp::RetouchSameStamp { path, bytes, .. } => {
+            if has_non_dir_ancestor(root, path) {
+                return Ok(LocalSnap::Skipped);
+            }
             let host = host_path(root, path)?;
             let meta = match fs::symlink_metadata(&host) {
-                Ok(meta) if meta.is_file() => meta,
+                Ok(meta) if meta.file_type().is_file() => meta,
                 _ => return Ok(LocalSnap::Skipped),
             };
             if meta.len() as usize != bytes.len() {
@@ -1236,52 +1387,103 @@ fn apply_disk(root: &Path, yard: &Path, op: &DiskOp) -> Result<LocalSnap, Harnes
             Ok(LocalSnap::Applied(snap_file(&host)?))
         }
         DiskOp::Chmod { path, mode, .. } => {
-            let host = host_path(root, path)?;
-            if !host.exists() {
+            if has_non_dir_ancestor(root, path) {
                 return Ok(LocalSnap::Skipped);
             }
+            let host = host_path(root, path)?;
+            let meta = match fs::symlink_metadata(&host) {
+                Ok(meta) if meta.file_type().is_file() || meta.file_type().is_dir() => meta,
+                _ => return Ok(LocalSnap::Skipped),
+            };
+            let _ = meta;
             set_mode(&host, mode.bits())?;
             Ok(LocalSnap::Applied(snap_any(&host)?))
         }
         DiskOp::Symlink { path, target, .. } => {
-            let host = host_path(root, path)?;
-            if let Some(parent) = host.parent() {
-                fs::create_dir_all(parent).map_err(ioe)?;
+            if target.contains(&0) {
+                return Ok(LocalSnap::Skipped);
             }
-            if host.symlink_metadata().is_ok() {
-                fs::remove_file(&host).or_else(|_| fs::remove_dir_all(&host)).map_err(ioe)?;
+            let host = host_path(root, path)?;
+            if !ensure_parent_dirs(root, path)? {
+                return Ok(LocalSnap::Skipped);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&host) {
+                if meta.file_type().is_dir() {
+                    return Ok(LocalSnap::Skipped);
+                }
+                fs::remove_file(&host).map_err(ioe)?;
             }
             let target = std::ffi::OsStr::from_bytes(target);
             std::os::unix::fs::symlink(target, &host).map_err(ioe)?;
             Ok(LocalSnap::Applied(snap_any(&host)?))
         }
         DiskOp::Unlink { path, .. } => {
-            let host = host_path(root, path)?;
-            if fs::symlink_metadata(&host).is_err() {
+            if has_non_dir_ancestor(root, path) {
                 return Ok(LocalSnap::Skipped);
             }
-            if host.is_dir() && !host.is_symlink() {
-                fs::remove_dir_all(&host).map_err(ioe)?;
+            let host = host_path(root, path)?;
+            let Ok(meta) = fs::symlink_metadata(&host) else {
+                return Ok(LocalSnap::Skipped);
+            };
+            if meta.file_type().is_dir() {
+                remove_dir_tree(&host).map_err(ioe)?;
             } else {
                 fs::remove_file(&host).map_err(ioe)?;
             }
             Ok(LocalSnap::Applied(SnapBody::Absent))
         }
         DiskOp::Rename { from, to, .. } => {
-            let src = host_path(root, from)?;
-            let dst = host_path(root, to)?;
-            if fs::symlink_metadata(&src).is_err() {
+            if from == to || to.parts().starts_with(from.parts()) {
                 return Ok(LocalSnap::Skipped);
             }
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(ioe)?;
+            if has_non_dir_ancestor(root, from) {
+                return Ok(LocalSnap::Skipped);
             }
-            fs::rename(&src, &dst).map_err(ioe)?;
-            Ok(LocalSnap::Applied(snap_any(&dst)?))
+            let src = host_path(root, from)?;
+            let dst = host_path(root, to)?;
+            let Ok(src_meta) = fs::symlink_metadata(&src) else {
+                return Ok(LocalSnap::Skipped);
+            };
+            if !ensure_parent_dirs(root, to)? {
+                return Ok(LocalSnap::Skipped);
+            }
+            if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+                if src_meta.file_type().is_dir() != dst_meta.file_type().is_dir() {
+                    return Ok(LocalSnap::Skipped);
+                }
+            }
+            match fs::rename(&src, &dst) {
+                Ok(()) => Ok(LocalSnap::Applied(snap_any(&dst)?)),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(
+                            libc::ENOTEMPTY
+                                | libc::EEXIST
+                                | libc::EISDIR
+                                | libc::ENOTDIR
+                                | libc::EINVAL
+                        )
+                    ) =>
+                {
+                    Ok(LocalSnap::Skipped)
+                }
+                Err(err) => Err(ioe(err)),
+            }
         }
         DiskOp::Mkdir { path, mode, .. } => {
             let host = host_path(root, path)?;
-            fs::create_dir_all(&host).map_err(ioe)?;
+            if !ensure_parent_dirs(root, path)? {
+                return Ok(LocalSnap::Skipped);
+            }
+            match fs::symlink_metadata(&host) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => return Ok(LocalSnap::Skipped),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&host).map_err(ioe)?;
+                }
+                Err(err) => return Err(ioe(err)),
+            }
             set_mode(&host, mode.bits())?;
             let mut body = snap_any(&host)?;
             if let SnapBody::Dir {
@@ -1294,22 +1496,51 @@ fn apply_disk(root: &Path, yard: &Path, op: &DiskOp) -> Result<LocalSnap, Harnes
         }
         DiskOp::Special { path, kind, .. } => apply_special(root, path, *kind),
         DiskOp::NonUtf8 { parent, name, .. } => {
-            let dir = host_path(root, parent)?;
-            fs::create_dir_all(&dir).map_err(ioe)?;
-            let host = dir.join(std::ffi::OsStr::from_bytes(name));
-            fs::write(&host, b"x").map_err(ioe)?;
-            Ok(LocalSnap::Applied(SnapBody::Residue(Residue::NonUtf8)))
-        }
-        DiskOp::HardLink { from, to, .. } => {
-            let src = host_path(root, from)?;
-            let dst = host_path(root, to)?;
-            if !src.is_file() {
+            if name.is_empty() || name.contains(&0) || name.contains(&b'/') {
                 return Ok(LocalSnap::Skipped);
             }
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(ioe)?;
+            if !ensure_dir_components(root, parent.parts())? {
+                return Ok(LocalSnap::Skipped);
             }
-            if dst.symlink_metadata().is_ok() {
+            let dir = host_path(root, parent)?;
+            let host = dir.join(std::ffi::OsStr::from_bytes(name));
+            if let Ok(meta) = fs::symlink_metadata(&host) {
+                if !meta.file_type().is_file() {
+                    return Ok(LocalSnap::Skipped);
+                }
+            }
+            match fs::write(&host, b"x") {
+                Ok(()) => Ok(LocalSnap::Applied(SnapBody::Residue(Residue::NonUtf8))),
+                // macOS APFS rejects non-UTF-8 filenames with EILSEQ (and sandboxed macOS
+                // with EPERM; other strict filesystems may return EINVAL).
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EILSEQ | libc::EINVAL | libc::EPERM)
+                    ) =>
+                {
+                    Ok(LocalSnap::Skipped)
+                }
+                Err(err) => Err(ioe(err)),
+            }
+        }
+        DiskOp::HardLink { from, to, .. } => {
+            if from == to || has_non_dir_ancestor(root, from) {
+                return Ok(LocalSnap::Skipped);
+            }
+            let src = host_path(root, from)?;
+            let dst = host_path(root, to)?;
+            match fs::symlink_metadata(&src) {
+                Ok(meta) if meta.file_type().is_file() => {}
+                _ => return Ok(LocalSnap::Skipped),
+            }
+            if !ensure_parent_dirs(root, to)? {
+                return Ok(LocalSnap::Skipped);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&dst) {
+                if meta.file_type().is_dir() {
+                    return Ok(LocalSnap::Skipped);
+                }
                 fs::remove_file(&dst).map_err(ioe)?;
             }
             fs::hard_link(&src, &dst).map_err(ioe)?;
@@ -1317,19 +1548,26 @@ fn apply_disk(root: &Path, yard: &Path, op: &DiskOp) -> Result<LocalSnap, Harnes
         }
         DiskOp::EscapeLink { path, .. } => {
             let host = host_path(root, path)?;
-            if let Some(parent) = host.parent() {
-                fs::create_dir_all(parent).map_err(ioe)?;
+            if !ensure_parent_dirs(root, path)? {
+                return Ok(LocalSnap::Skipped);
             }
-            if host.symlink_metadata().is_ok() {
-                fs::remove_file(&host).or_else(|_| fs::remove_dir_all(&host)).map_err(ioe)?;
+            if let Ok(meta) = fs::symlink_metadata(&host) {
+                if meta.file_type().is_dir() {
+                    return Ok(LocalSnap::Skipped);
+                }
+                fs::remove_file(&host).map_err(ioe)?;
             }
             std::os::unix::fs::symlink(yard, &host).map_err(ioe)?;
             Ok(LocalSnap::Applied(snap_any(&host)?))
         }
         DiskOp::Deny { path, .. } => {
-            let host = host_path(root, path)?;
-            let Ok(meta) = fs::symlink_metadata(&host) else {
+            if has_non_dir_ancestor(root, path) {
                 return Ok(LocalSnap::Skipped);
+            }
+            let host = host_path(root, path)?;
+            let meta = match fs::symlink_metadata(&host) {
+                Ok(meta) if meta.file_type().is_file() || meta.file_type().is_dir() => meta,
+                _ => return Ok(LocalSnap::Skipped),
             };
             let next = (meta.mode() & 0o7777) & !0o500;
             set_mode(&host, next)?;
@@ -1340,8 +1578,8 @@ fn apply_disk(root: &Path, yard: &Path, op: &DiskOp) -> Result<LocalSnap, Harnes
 
 fn apply_special(root: &Path, path: &RelPath, kind: SpecialFile) -> Result<LocalSnap, HarnessError> {
     let host = host_path(root, path)?;
-    if let Some(parent) = host.parent() {
-        fs::create_dir_all(parent).map_err(ioe)?;
+    if !ensure_parent_dirs(root, path)? {
+        return Ok(LocalSnap::Skipped);
     }
     if host.symlink_metadata().is_ok() {
         return Ok(LocalSnap::Skipped);
@@ -1355,14 +1593,20 @@ fn apply_special(root: &Path, path: &RelPath, kind: SpecialFile) -> Result<Local
                 drop(listener);
                 0
             }
-            Err(err) if err.raw_os_error() == Some(libc::EPERM) => return Ok(LocalSnap::Skipped),
+            Err(err)
+                if err.raw_os_error() == Some(libc::EPERM)
+                    || err.raw_os_error() == Some(libc::ENAMETOOLONG)
+                    || err.kind() == std::io::ErrorKind::InvalidInput =>
+            {
+                return Ok(LocalSnap::Skipped);
+            }
             Err(err) => return Err(HarnessError::Io(err.to_string())),
         },
         SpecialFile::Device => unsafe {
             libc::mknod(
                 c_path.as_ptr(),
                 (libc::S_IFCHR | 0o666) as libc::mode_t,
-                ((1 << 8) | 3) as libc::dev_t,
+                0 as libc::dev_t,
             )
         },
     };
@@ -1587,7 +1831,12 @@ fn split_sidecar(rel: &Path) -> Option<(String, String)> {
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), HarnessError> {
     fs::create_dir_all(dst).map_err(ioe)?;
-    for entry in fs::read_dir(src).map_err(ioe)? {
+    let entries = match fs::read_dir(src) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(err) => return Err(ioe(err)),
+    };
+    for entry in entries {
         let entry = entry.map_err(ioe)?;
         let name = entry.file_name();
         if name == ".arborsync-tmp" || name == ".arborsync-conflicts" {
@@ -1595,7 +1844,11 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), HarnessError> {
         }
         let from = entry.path();
         let to = dst.join(&name);
-        let meta = fs::symlink_metadata(&from).map_err(ioe)?;
+        let meta = match fs::symlink_metadata(&from) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(err) => return Err(ioe(err)),
+        };
         let ft = meta.file_type();
         if ft.is_symlink() {
             let target = fs::read_link(&from).map_err(ioe)?;
@@ -1603,13 +1856,54 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), HarnessError> {
         } else if ft.is_dir() {
             copy_tree(&from, &to)?;
         } else if ft.is_file() {
-            fs::copy(&from, &to).map_err(ioe)?;
+            match fs::copy(&from, &to) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => continue,
+                Err(err) => return Err(ioe(err)),
+            }
             let mut perms = fs::metadata(&to).map_err(ioe)?.permissions();
             perms.set_mode(meta.mode() & 0o7777);
             fs::set_permissions(&to, perms).map_err(ioe)?;
         }
     }
     Ok(())
+}
+
+fn remove_dir_tree(root: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(root) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {}
+    }
+    restore_dir_perms(root);
+    match fs::remove_dir_all(root) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn restore_dir_perms(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    perms.set_mode((meta.mode() & 0o7777) | 0o700);
+    let _ = fs::set_permissions(dir, perms);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(m) = fs::symlink_metadata(&path) {
+            if m.file_type().is_dir() {
+                restore_dir_perms(&path);
+            }
+        }
+    }
 }
 
 fn ioe(err: impl std::fmt::Display) -> HarnessError {
@@ -1651,5 +1945,336 @@ mod tests {
         assert_eq!(addr.addr(), "127.0.0.1:12345".parse().unwrap());
         assert!(parse_listening("listening on 127.0.0.1:0").is_none());
         assert!(parse_listening("listening on 0.0.0.0:9").is_none());
+    }
+
+    #[test]
+    fn tail_handles_multibyte_utf8_without_panicking() {
+        // Test every byte alignment (0..4) against 2-, 3-, and 4-byte UTF-8 chars
+        // so `len - 800` is guaranteed to land mid-codepoint.
+        for ch in ["é", "中", "🌳"] {
+            for pad in 0..4 {
+                let mut text = "a".repeat(pad);
+                while text.len() < 1200 {
+                    text.push_str(ch);
+                }
+                let out = tail(&text);
+                assert!(out.len() <= 800);
+                assert!(text.ends_with(&out));
+                assert!(!out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pump_logs_preserves_incomplete_trailing_line_until_newline() {
+        let root = create_root().expect("temp root");
+        let log_path = root.path().join("daemon.log");
+        let line1 = "status 1s health=idle pending=0 rescan=1 last_error=-\n";
+        let line2_head = "status 1s health=busy pending=0 ";
+        let line2_tail = "rescan=2 last_error=-\n";
+
+        fs::write(&log_path, format!("{line1}{line2_head}")).expect("write partial log");
+
+        let mut offset = 0u64;
+        let mut rescan_sum = 0u64;
+        let mut status = None;
+        let first = pump_log_file(&log_path, &mut offset, &mut rescan_sum, &mut status).expect("pump 1");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 1);
+        assert_eq!(first[0].1.health, Health::Idle);
+        assert_eq!(
+            offset,
+            line1.len() as u64,
+            "offset must stop after the last complete newline"
+        );
+
+        // Pumping again before the newline arrives must not advance or drop anything.
+        let again = pump_log_file(&log_path, &mut offset, &mut rescan_sum, &mut status).expect("pump 2");
+        assert!(again.is_empty());
+        assert_eq!(offset, line1.len() as u64);
+
+        // Finish writing line 2; the next pump must parse it cleanly.
+        let mut file = OpenOptions::new().append(true).open(&log_path).expect("append");
+        std::io::Write::write_all(&mut file, line2_tail.as_bytes()).expect("write tail");
+        drop(file);
+
+        let second = pump_log_file(&log_path, &mut offset, &mut rescan_sum, &mut status).expect("pump 3");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, 3);
+        assert_eq!(second[0].1.health, Health::Busy);
+        assert_eq!(offset, (line1.len() + line2_head.len() + line2_tail.len()) as u64);
+
+        let _ = remove_dir_tree(root.path());
+    }
+
+    #[test]
+    fn wait_child_state_stops_continues_and_tracks_reaped_exit() {
+        let mut child = Command::new("sleep").arg("60").spawn().expect("sleep");
+        let pid = child.id();
+        let mut reaped = false;
+
+        signal(pid, libc::SIGSTOP).expect("SIGSTOP");
+        assert!(
+            wait_child_state(pid, true, &mut reaped).expect("wait stopped"),
+            "child should reach stopped state"
+        );
+        assert!(!reaped);
+
+        signal(pid, libc::SIGCONT).expect("SIGCONT");
+        assert!(
+            wait_child_state(pid, false, &mut reaped).expect("wait continued"),
+            "child should reach continued state"
+        );
+        assert!(!reaped);
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // A child that exits before stopping must be detected and marked reaped.
+        let short = Command::new("true").spawn().expect("true");
+        let short_pid = short.id();
+        let mut short_reaped = false;
+        assert!(
+            !wait_child_state(short_pid, true, &mut short_reaped).expect("wait exited"),
+            "exited child should report Ok(false)"
+        );
+        assert!(short_reaped, "exited child must be marked reaped");
+    }
+
+    #[test]
+    fn apply_disk_chmod_and_hardlink_never_follow_symlinks_into_yard() {
+        let root = create_root().expect("temp root");
+        let tree = root.path().join("tree");
+        let yard_dir = root.path().join("yard");
+        fs::create_dir_all(&tree).expect("tree");
+        fs::create_dir_all(&yard_dir).expect("yard");
+        let yard = yard_dir.join("marker");
+        fs::write(&yard, b"yard-marker-v1").expect("yard marker");
+        set_mode(&yard, 0o644).expect("yard mode");
+
+        let link_path = RelPath::new(vec!["esc".into()]).unwrap();
+        let hl_dest = RelPath::new(vec!["hl".into()]).unwrap();
+
+        let snap = apply_disk(
+            &tree,
+            &yard,
+            &DiskOp::EscapeLink {
+                actor: Actor::Master,
+                path: link_path.clone(),
+            },
+        )
+        .expect("escape link");
+        assert!(matches!(snap, LocalSnap::Applied(SnapBody::Symlink { .. })));
+
+        // Chmod must skip symlinks and leave yard mode untouched.
+        let chmod_snap = apply_disk(
+            &tree,
+            &yard,
+            &DiskOp::Chmod {
+                actor: Actor::Master,
+                path: link_path.clone(),
+                mode: UnixMode::new(0o777).unwrap(),
+            },
+        )
+        .expect("chmod on symlink");
+        assert_eq!(chmod_snap, LocalSnap::Skipped);
+        assert_eq!(fs::metadata(&yard).unwrap().mode() & 0o7777, 0o644);
+
+        // HardLink must skip symlinks and never hard-link yard/marker into tree.
+        let hl_snap = apply_disk(
+            &tree,
+            &yard,
+            &DiskOp::HardLink {
+                actor: Actor::Master,
+                from: link_path.clone(),
+                to: hl_dest.clone(),
+            },
+        )
+        .expect("hardlink from symlink");
+        assert_eq!(hl_snap, LocalSnap::Skipped);
+        assert!(!tree.join("hl").exists());
+        assert_eq!(fs::metadata(&yard).unwrap().nlink(), 1);
+
+        // Deny must skip symlinks and leave yard mode untouched.
+        let deny_snap = apply_disk(
+            &tree,
+            &yard,
+            &DiskOp::Deny {
+                actor: Actor::Master,
+                path: link_path.clone(),
+            },
+        )
+        .expect("deny on symlink");
+        assert_eq!(deny_snap, LocalSnap::Skipped);
+        assert_eq!(fs::metadata(&yard).unwrap().mode() & 0o7777, 0o644);
+
+        // Put over a symlink must replace the link without modifying yard/marker.
+        let put_snap = apply_disk(
+            &tree,
+            &yard,
+            &DiskOp::Put {
+                actor: Actor::Master,
+                path: link_path.clone(),
+                bytes: b"local-file".to_vec(),
+                mode: UnixMode::new(0o600).unwrap(),
+                mtime: MtimeNs::new(1_700_000_000_000_000_000),
+            },
+        )
+        .expect("put over symlink");
+        assert!(matches!(put_snap, LocalSnap::Applied(SnapBody::File { .. })));
+        assert_eq!(fs::read(&yard).unwrap(), b"yard-marker-v1");
+        assert_eq!(fs::metadata(&yard).unwrap().mode() & 0o7777, 0o644);
+
+        let _ = remove_dir_tree(root.path());
+    }
+
+    #[test]
+    fn apply_disk_handles_file_dir_collisions_and_non_utf8_cleanly() {
+        let root = create_root().expect("temp root");
+        let tree = root.path().join("tree");
+        let yard = root.path().join("yard-marker");
+        fs::create_dir_all(&tree).expect("tree");
+        fs::write(&yard, b"yard").expect("yard");
+
+        let a = RelPath::new(vec!["a".into()]).unwrap();
+        let d = RelPath::new(vec!["d".into()]).unwrap();
+        let under_a = RelPath::new(vec!["a".into(), "child".into()]).unwrap();
+
+        // Create file "a" and dir "d".
+        assert!(matches!(
+            apply_disk(
+                &tree,
+                &yard,
+                &DiskOp::Put {
+                    actor: Actor::Master,
+                    path: a.clone(),
+                    bytes: b"hi".to_vec(),
+                    mode: UnixMode::new(0o644).unwrap(),
+                    mtime: MtimeNs::new(1_700_000_000_000_000_000),
+                },
+            )
+            .unwrap(),
+            LocalSnap::Applied(SnapBody::File { .. })
+        ));
+        assert!(matches!(
+            apply_disk(
+                &tree,
+                &yard,
+                &DiskOp::Mkdir {
+                    actor: Actor::Master,
+                    path: d.clone(),
+                    mode: UnixMode::new(0o755).unwrap(),
+                },
+            )
+            .unwrap(),
+            LocalSnap::Applied(SnapBody::Dir { .. })
+        ));
+
+        // Mkdir over file, Put over dir, Put under file, Rename file<->dir, HardLink over dir.
+        assert_eq!(
+            apply_disk(
+                &tree,
+                &yard,
+                &DiskOp::Mkdir {
+                    actor: Actor::Master,
+                    path: a.clone(),
+                    mode: UnixMode::new(0o755).unwrap(),
+                },
+            )
+            .unwrap(),
+            LocalSnap::Skipped
+        );
+        assert_eq!(
+            apply_disk(
+                &tree,
+                &yard,
+                &DiskOp::Put {
+                    actor: Actor::Master,
+                    path: d.clone(),
+                    bytes: b"x".to_vec(),
+                    mode: UnixMode::new(0o644).unwrap(),
+                    mtime: MtimeNs::new(1_700_000_000_000_000_000),
+                },
+            )
+            .unwrap(),
+            LocalSnap::Skipped
+        );
+        assert_eq!(
+            apply_disk(
+                &tree,
+                &yard,
+                &DiskOp::Put {
+                    actor: Actor::Master,
+                    path: under_a,
+                    bytes: b"x".to_vec(),
+                    mode: UnixMode::new(0o644).unwrap(),
+                    mtime: MtimeNs::new(1_700_000_000_000_000_000),
+                },
+            )
+            .unwrap(),
+            LocalSnap::Skipped
+        );
+        assert_eq!(
+            apply_disk(
+                &tree,
+                &yard,
+                &DiskOp::Rename {
+                    actor: Actor::Master,
+                    from: a.clone(),
+                    to: d.clone(),
+                },
+            )
+            .unwrap(),
+            LocalSnap::Skipped
+        );
+        assert_eq!(
+            apply_disk(
+                &tree,
+                &yard,
+                &DiskOp::HardLink {
+                    actor: Actor::Master,
+                    from: a.clone(),
+                    to: d.clone(),
+                },
+            )
+            .unwrap(),
+            LocalSnap::Skipped
+        );
+
+        // NonUtf8 must succeed (Linux/ext4) or return Skipped cleanly (macOS APFS EILSEQ).
+        let non_utf8 = apply_disk(
+            &tree,
+            &yard,
+            &DiskOp::NonUtf8 {
+                actor: Actor::Master,
+                parent: d,
+                name: vec![0xff, 0xfe],
+            },
+        )
+        .expect("NonUtf8 must not error on APFS");
+        assert!(matches!(
+            non_utf8,
+            LocalSnap::Skipped | LocalSnap::Applied(SnapBody::Residue(Residue::NonUtf8))
+        ));
+
+        let _ = remove_dir_tree(root.path());
+    }
+
+    #[test]
+    fn short_socket_path_and_remove_dir_tree_with_denied_subdir() {
+        let root = create_root().expect("temp root");
+        let sock = root.path().join("p0.sock");
+        assert!(
+            sock.as_os_str().as_bytes().len() < 104,
+            "peer socket path {} exceeds macOS 104-byte sun_path limit",
+            sock.display()
+        );
+        // Ensure remove_dir_tree cleans up directories even after Deny strips r+x.
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).expect("locked dir");
+        fs::write(locked.join("f"), b"x").expect("file");
+        set_mode(&locked, 0o200).expect("strip rx");
+        remove_dir_tree(root.path()).expect("cleanup locked tree");
+        assert!(!root.path().exists());
     }
 }

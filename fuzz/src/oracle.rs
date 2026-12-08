@@ -230,9 +230,7 @@ impl Fold {
 
 pub(crate) fn project(intent: &Intent) -> Projection {
     let mut fold = Fold::new(&intent.layout, intent.yard);
-    let mut closed_deny = false;
     for event in &intent.events {
-        closed_deny = false;
         match event {
             Event::Freeze(actor) => {
                 fold.frozen.insert(*actor, ());
@@ -266,8 +264,6 @@ pub(crate) fn project(intent: &Intent) -> Projection {
             Event::Settle if fold.deny => {
                 fold.pending.clear();
                 fold.epochs.push(fold.master.clone());
-                fold.deny = false;
-                closed_deny = true;
             }
             Event::Settle => {
                 commit(&mut fold);
@@ -275,7 +271,7 @@ pub(crate) fn project(intent: &Intent) -> Projection {
             }
         }
     }
-    if fold.deny || closed_deny {
+    if fold.deny {
         return Projection::UnspecifiedIo { yard: fold.yard };
     }
     Projection::Determined(Determined {
@@ -379,16 +375,39 @@ fn apply_one(fold: &mut Fold, basis: &[TreeSnap], op: DiskOp, snap: LocalSnap) {
         DiskOp::Put { actor, path, .. }
         | DiskOp::Symlink { actor, path, .. }
         | DiskOp::EscapeLink { actor, path, .. } => publish_body(fold, basis, actor, &path, body),
-        DiskOp::Chmod { actor, path, mode } => {
-            touch_mode(actor_tree_mut(fold, actor), &path, mode);
-            if actor == Actor::Master {
+        DiskOp::Chmod { actor, path, mode } => match actor {
+            Actor::Master => {
+                touch_mode(&mut fold.master, &path, mode);
                 for index in 0..fold.slaves.len() {
                     if let Some(local) = to_local(&fold.layout, index, &path) {
                         touch_mode(&mut fold.slaves[index], &local, mode);
                     }
                 }
             }
-        }
+            Actor::Slave(ix) => {
+                let index = ix.get() as usize;
+                let global = to_global(&fold.layout, index, &path);
+                let basis_body = basis
+                    .get(index)
+                    .and_then(|tree| tree.nodes.get(&EntryKey::Path(path.clone())))
+                    .cloned();
+                let master_body = fold
+                    .master
+                    .nodes
+                    .get(&EntryKey::Path(global.clone()))
+                    .cloned();
+                if master_body.is_some()
+                    && cas_accepts(basis_body.as_ref(), master_body.as_ref(), &body)
+                {
+                    touch_mode(&mut fold.master, &global, mode);
+                    for slave in 0..fold.slaves.len() {
+                        if let Some(local) = to_local(&fold.layout, slave, &global) {
+                            touch_mode(&mut fold.slaves[slave], &local, mode);
+                        }
+                    }
+                }
+            }
+        },
         DiskOp::Mkdir { actor, path, .. } => {
             let mut dir = body;
             if let SnapBody::Dir {
@@ -803,6 +822,22 @@ fn nested(layout: &Layout, slave: usize) -> bool {
     ) && slave == 1
 }
 
+/// Shared definition of a drained status line used by both `world::wait_idle`
+/// and `oracle::judge`.
+///
+/// Root reports and rescans share the master's status window, so `health=busy`
+/// with `pending=0` is the master's drained line. Slaves go `health=idle`
+/// between those windows.
+pub(crate) fn status_settled(actor: Actor, status: &StatusSnap) -> bool {
+    if status.pending != 0 {
+        return false;
+    }
+    match actor {
+        Actor::Master => matches!(status.health, Health::Idle | Health::Busy),
+        Actor::Slave(_) => status.health == Health::Idle,
+    }
+}
+
 pub(crate) fn judge(projection: &Projection, observed: &Observed) -> Option<Finding> {
     if let Some(actor) = observed.dead.first() {
         return Some(Finding::Crash {
@@ -823,20 +858,17 @@ pub(crate) fn judge(projection: &Projection, observed: &Observed) -> Option<Find
             }),
     );
     for (actor, view) in views {
-        match &view.status.health {
-            Health::Stuck | Health::Failed => {
-                return Some(Finding::Protocol {
-                    actor: actor.label(),
-                    token: view.status.last_error.clone(),
-                });
-            }
-            Health::Idle if view.status.pending == 0 => {}
-            other => {
-                return Some(Finding::Hang {
-                    actor: actor.label(),
-                    last_status: format!("{other:?} pending={}", view.status.pending),
-                });
-            }
+        if matches!(view.status.health, Health::Stuck | Health::Failed) {
+            return Some(Finding::Protocol {
+                actor: actor.label(),
+                token: view.status.last_error.clone(),
+            });
+        }
+        if !status_settled(actor, &view.status) {
+            return Some(Finding::Hang {
+                actor: actor.label(),
+                last_status: format!("{:?} pending={}", view.status.health, view.status.pending),
+            });
         }
     }
     let yard = match projection {
@@ -1257,5 +1289,211 @@ mod tests {
             dead: vec![],
         };
         assert_eq!(judge(&projection, &observed), None);
+    }
+
+    #[test]
+    fn master_busy_with_zero_pending_is_settled_in_both_wait_idle_and_judge() {
+        let intent = Intent::new(&Layout::One);
+        let projection = project(&intent);
+        let master_busy_zero = StatusSnap {
+            health: Health::Busy,
+            pending: 0,
+            rescan: 1,
+            last_error: "-".into(),
+        };
+        assert!(status_settled(Actor::Master, &master_busy_zero));
+        assert!(!status_settled(Actor::Slave(slave_ix()), &master_busy_zero));
+
+        let observed_ok = Observed {
+            master: ActorView {
+                tree: tree(vec![]),
+                sidecars: vec![],
+                status: master_busy_zero.clone(),
+            },
+            slaves: vec![view(tree(vec![]), vec![], "-")],
+            yard: [0; 32],
+            dead: vec![],
+        };
+        assert_eq!(judge(&projection, &observed_ok), None);
+
+        // Master Busy with pending > 0 must still fail as Hang.
+        let master_busy_pending = StatusSnap {
+            health: Health::Busy,
+            pending: 2,
+            rescan: 1,
+            last_error: "-".into(),
+        };
+        assert!(!status_settled(Actor::Master, &master_busy_pending));
+        let observed_pending = Observed {
+            master: ActorView {
+                tree: tree(vec![]),
+                sidecars: vec![],
+                status: master_busy_pending,
+            },
+            slaves: vec![view(tree(vec![]), vec![], "-")],
+            yard: [0; 32],
+            dead: vec![],
+        };
+        assert!(matches!(
+            judge(&projection, &observed_pending),
+            Some(Finding::Hang { ref actor, .. }) if actor == "master"
+        ));
+
+        // Slave Busy with pending == 0 must still fail as Hang.
+        let observed_slave_busy = Observed {
+            master: view(tree(vec![]), vec![], "-"),
+            slaves: vec![ActorView {
+                tree: tree(vec![]),
+                sidecars: vec![],
+                status: master_busy_zero,
+            }],
+            yard: [0; 32],
+            dead: vec![],
+        };
+        assert!(matches!(
+            judge(&projection, &observed_slave_busy),
+            Some(Finding::Hang { ref actor, .. }) if actor == "slave:0"
+        ));
+    }
+
+    #[test]
+    fn slave_chmod_propagates_to_master_and_other_slaves() {
+        let layout = Layout::Two {
+            second: SecondView::Nested,
+        };
+        let slave0 = Actor::Slave(crate::schedule::SlaveIx::new(0, layout.slave_count()).unwrap());
+        let slave1 = Actor::Slave(crate::schedule::SlaveIx::new(1, layout.slave_count()).unwrap());
+        let global = path("nested/y");
+        let local = path("y");
+        let mode_init = UnixMode::new(0o644).unwrap();
+        let mode_next = UnixMode::new(0o755).unwrap();
+        let mtime = MtimeNs::new(10);
+
+        let mut intent = Intent::new(&layout);
+        intent.push(Event::Freeze(Actor::Master));
+        intent.push(Event::Disk {
+            op: DiskOp::Put {
+                actor: Actor::Master,
+                path: global.clone(),
+                bytes: b"data".to_vec(),
+                mode: mode_init,
+                mtime,
+            },
+            snap: LocalSnap::Applied(file(b"data", 0o644, 10)),
+        });
+        intent.push(Event::Thaw(Actor::Master));
+        intent.push(Event::Settle);
+
+        // Nested slave (slave:1) chmods local "y" -> global "nested/y".
+        intent.push(Event::Freeze(slave1));
+        intent.push(Event::Disk {
+            op: DiskOp::Chmod {
+                actor: slave1,
+                path: local.clone(),
+                mode: mode_next,
+            },
+            snap: LocalSnap::Applied(file(b"data", 0o755, 10)),
+        });
+        intent.push(Event::Thaw(slave1));
+        intent.push(Event::Settle);
+
+        let projection = project(&intent);
+        let Projection::Determined(determined) = &projection else {
+            panic!("expected determined projection");
+        };
+        assert_eq!(
+            determined.master.nodes.get(&EntryKey::Path(global.clone())),
+            Some(&file(b"data", 0o755, 10)),
+            "master must see slave chmod"
+        );
+        assert_eq!(
+            determined.slaves[0]
+                .tree
+                .nodes
+                .get(&EntryKey::Path(global.clone())),
+            Some(&file(b"data", 0o755, 10)),
+            "sibling slave:0 must see slave:1 chmod"
+        );
+        assert_eq!(
+            determined.slaves[1]
+                .tree
+                .nodes
+                .get(&EntryKey::Path(local.clone())),
+            Some(&file(b"data", 0o755, 10)),
+            "origin slave:1 must keep new mode"
+        );
+        let _ = slave0;
+    }
+
+    #[test]
+    fn post_deny_settles_preserve_unspecified_io_semantics() {
+        let a = path("a");
+        let b = path("b");
+        let mode = UnixMode::new(0o644).unwrap();
+        let mtime = MtimeNs::new(10);
+        let yard = [7u8; 32];
+        let mut intent = Intent::new(&Layout::One);
+        intent.set_yard(yard);
+
+        // Epoch 0: create "a".
+        intent.push(Event::Freeze(Actor::Master));
+        intent.push(Event::Disk {
+            op: DiskOp::Put {
+                actor: Actor::Master,
+                path: a.clone(),
+                bytes: b"init".to_vec(),
+                mode,
+                mtime,
+            },
+            snap: LocalSnap::Applied(file(b"init", 0o644, 10)),
+        });
+        intent.push(Event::Thaw(Actor::Master));
+        intent.push(Event::Settle);
+        assert!(matches!(project(&intent), Projection::Determined(_)));
+
+        // Epoch 1: Deny "a".
+        intent.push(Event::Freeze(Actor::Master));
+        intent.push(Event::Disk {
+            op: DiskOp::Deny {
+                actor: Actor::Master,
+                path: a.clone(),
+            },
+            snap: LocalSnap::Applied(SnapBody::Absent),
+        });
+        intent.push(Event::Thaw(Actor::Master));
+        intent.push(Event::Settle);
+        assert_eq!(project(&intent), Projection::UnspecifiedIo { yard });
+
+        // Epoch 2: normal Put on "b" + Settle must STILL be UnspecifiedIo because
+        // denied permissions from Epoch 1 persist on disk.
+        intent.push(Event::Freeze(Actor::Master));
+        intent.push(Event::Disk {
+            op: DiskOp::Put {
+                actor: Actor::Master,
+                path: b.clone(),
+                bytes: b"next".to_vec(),
+                mode,
+                mtime,
+            },
+            snap: LocalSnap::Applied(file(b"next", 0o644, 10)),
+        });
+        intent.push(Event::Thaw(Actor::Master));
+        intent.push(Event::Settle);
+        let projection = project(&intent);
+        assert_eq!(projection, Projection::UnspecifiedIo { yard });
+
+        // Judge still verifies yard integrity even under UnspecifiedIo.
+        let escaped = Observed {
+            master: view(tree(vec![]), vec![], "-"),
+            slaves: vec![view(tree(vec![]), vec![], "-")],
+            yard: [9u8; 32],
+            dead: vec![],
+        };
+        assert_eq!(
+            judge(&projection, &escaped),
+            Some(Finding::Escaped {
+                path: "yard".into()
+            })
+        );
     }
 }

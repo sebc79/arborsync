@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::oracle::{self, Intent, judge, project};
 use crate::schedule::{Actor, Bin, Schedule, Step};
@@ -173,19 +176,34 @@ fn run_once(bin: &Bin, schedule: &Schedule) -> Result<Run, HarnessError> {
     }
 }
 
+const SHRINK_BUDGET: usize = 6;
+static ARTIFACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn shrink_to(bin: &Bin, schedule: Schedule, fingerprint: Fingerprint) -> Result<Schedule, HarnessError> {
+    shrink_with(schedule, fingerprint, |candidate| run_once(bin, candidate))
+}
+
+fn shrink_with<F>(
+    schedule: Schedule,
+    fingerprint: Fingerprint,
+    mut runner: F,
+) -> Result<Schedule, HarnessError>
+where
+    F: FnMut(&Schedule) -> Result<Run, HarnessError>,
+{
     let mut best = schedule;
     let mut index = 0;
     let mut attempts = 0;
-    while index < best.steps().len() && attempts < 6 {
+    while index < best.steps().len() && attempts < SHRINK_BUDGET {
         let mut steps = best.steps().to_vec();
         steps.remove(index);
-        attempts += 1;
-        let Ok(candidate) = Schedule::try_from_parts(best.seed(), best.layout().clone(), steps) else {
+        let Ok(candidate) = Schedule::try_from_parts(best.seed(), best.layout().clone(), steps)
+        else {
             index += 1;
             continue;
         };
-        match run_once(bin, &candidate)? {
+        attempts += 1;
+        match runner(&candidate)? {
             Run::Found { found, .. } if found.fingerprint() == fingerprint => {
                 best = candidate;
             }
@@ -195,14 +213,42 @@ fn shrink_to(bin: &Bin, schedule: Schedule, fingerprint: Fingerprint) -> Result<
     Ok(best)
 }
 
-fn write_artifact(schedule: &Schedule, found: &Finding) -> Result<std::path::PathBuf, HarnessError> {
-    let dir = std::path::PathBuf::from("findings");
-    std::fs::create_dir_all(&dir).map_err(|err| HarnessError::Io(err.to_string()))?;
+fn artifact_tmp_path(dir: &Path, name: &str) -> PathBuf {
+    let seq = ARTIFACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn write_artifact(schedule: &Schedule, found: &Finding) -> Result<PathBuf, HarnessError> {
+    write_artifact_in(Path::new("findings"), schedule, found)
+}
+
+fn write_artifact_in(
+    dir: &Path,
+    schedule: &Schedule,
+    found: &Finding,
+) -> Result<PathBuf, HarnessError> {
+    std::fs::create_dir_all(dir).map_err(|err| HarnessError::Io(err.to_string()))?;
     let name = format!("{}-{}.json", found.kind(), schedule.seed());
     let final_path = dir.join(&name);
-    let tmp = dir.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, schedule.to_bytes()).map_err(|err| HarnessError::Io(err.to_string()))?;
-    std::fs::rename(&tmp, &final_path).map_err(|err| HarnessError::Io(err.to_string()))?;
+    let bytes = schedule.to_bytes();
+    let (tmp, mut file) = loop {
+        let tmp = artifact_tmp_path(dir, &name);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(HarnessError::Io(err.to_string())),
+        }
+    };
+    if let Err(err) = file.write_all(&bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(HarnessError::Io(err.to_string()));
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, &final_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(HarnessError::Io(err.to_string()));
+    }
     Ok(final_path)
 }
 
@@ -342,5 +388,79 @@ mod tests {
                 Step::World(WorldOp::Grammar(_)) | Step::World(WorldOp::BadBulk { .. })
             )
         }));
+    }
+
+    #[test]
+    fn shrink_budget_only_counts_valid_schedules() {
+        // Construct a schedule with 4 freeze/thaw pairs (= 8 steps where removing
+        // any single Freeze or Thaw is invalid) followed by a removable Quiesce.
+        // Removing any of the first 8 steps fails Schedule::validate(), so none
+        // of them may consume the 6-attempt budget; the trailing Quiesce must
+        // still be tried and removed!
+        let steps = vec![
+            Step::Freeze(Actor::Master),
+            Step::Thaw(Actor::Master),
+            Step::Freeze(Actor::Master),
+            Step::Thaw(Actor::Master),
+            Step::Freeze(Actor::Master),
+            Step::Thaw(Actor::Master),
+            Step::Freeze(Actor::Master),
+            Step::Thaw(Actor::Master),
+            Step::Quiesce,
+        ];
+        let schedule = Schedule::try_from_parts(42, Layout::One, steps).unwrap();
+        let finding = Finding::Crash {
+            actor: "master".into(),
+            note: "boom".into(),
+        };
+        let fp = finding.fingerprint();
+        let mut ran_count = 0usize;
+        let shrunk = shrink_with(schedule, fp, |candidate| {
+            ran_count += 1;
+            Ok(Run::Found {
+                found: finding.clone(),
+                ran: candidate.clone(),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(ran_count, 1, "only the single valid candidate should execute");
+        assert_eq!(shrunk.steps().len(), 8, "trailing Quiesce must be shrunk away");
+        assert!(!shrunk.steps().contains(&Step::Quiesce));
+    }
+
+    #[test]
+    fn write_artifact_uses_unique_temp_paths_and_leaves_no_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "arborsync-fuzz-artifact-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let t1 = artifact_tmp_path(&dir, "crash-1.json");
+        let t2 = artifact_tmp_path(&dir, "crash-1.json");
+        assert_ne!(t1, t2, "consecutive artifact temp paths must be unique");
+        assert!(
+            t1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&std::process::id().to_string()),
+            "temp filename should include pid"
+        );
+
+        let schedule = Schedule::try_from_parts(7, Layout::One, vec![Step::Settle]).unwrap();
+        let finding = Finding::Crash {
+            actor: "master".into(),
+            note: "test".into(),
+        };
+        let path = write_artifact_in(&dir, &schedule, &finding).unwrap();
+        assert!(path.is_file());
+        let loaded = Schedule::from_bytes(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded, schedule);
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["crash-7.json".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -881,8 +881,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Result<Vec<u8>, HarnessError> {
-    if text.len() % 2 != 0 {
-        return Err(HarnessError::Artifact("odd hex".into()));
+    if !text.is_ascii() || text.len() % 2 != 0 {
+        return Err(HarnessError::Artifact("bad hex".into()));
     }
     (0..text.len())
         .step_by(2)
