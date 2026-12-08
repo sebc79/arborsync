@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::apply::{self, ContentHook};
 use crate::crawl::{DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
-use crate::hashing::{HashKey, HashOutcome, HashPlan};
+use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
@@ -419,6 +419,7 @@ impl<C: ContentHook> Slave<C> {
             central,
             CanonicalPath::root(),
             root,
+            previous,
         )?);
         Ok(())
     }
@@ -473,9 +474,28 @@ impl<C: ContentHook> Slave<C> {
         let mut plan = HashPlan::default();
         for row in newly {
             match row {
-                Walked::Ready(path, found) => {
-                    plan.send
-                        .extend(self.announce_new_to_index(checkout_id, path, found)?);
+                Walked::Ready(path, found, previous) => {
+                    let current = self.meta(checkout_id, &path)?;
+                    if current != previous {
+                        if let Some(walk) = self.crawl.front_rescan_mut() {
+                            if walk.checkout_id == checkout_id {
+                                walk.found.remove(&path);
+                            }
+                        }
+                        continue;
+                    }
+                    let msgs =
+                        self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
+                    if !msgs.is_empty() {
+                        if let Some(walk) = self.crawl.front_rescan_mut() {
+                            if walk.checkout_id == checkout_id {
+                                if let Some(entry) = walk.found.get_mut(&path) {
+                                    entry.expected = Some(found);
+                                }
+                            }
+                        }
+                    }
+                    plan.send.extend(msgs);
                 }
                 Walked::Needs(need) => plan.append(self.enqueue_hash(need)),
             }
@@ -506,19 +526,26 @@ impl<C: ContentHook> Slave<C> {
                 last_synced: index::LastSynced::Keep,
             });
         }
-        for (path, found) in &walk.found {
-            if indexed.get(path) == Some(found) {
+        for (path, entry) in &walk.found {
+            let current = indexed.get(path);
+            if current == Some(&entry.meta) {
+                continue;
+            }
+            if current != entry.expected.as_ref() {
                 continue;
             }
             changes.push(index::LeafChange {
                 path,
-                meta: Some(found),
+                meta: Some(&entry.meta),
                 last_synced: index::LastSynced::Keep,
             });
         }
-        index::commit_leaves(&self.store, &walk.ck, changes).map_err(SlaveError::index)?;
-        index::repair_dir_nodes(&self.store, &walk.ck, &walk.central).map_err(SlaveError::index)?;
-        self.dirs.remove(&walk.ck);
+        if !changes.is_empty() {
+            index::commit_leaves(&self.store, &walk.ck, changes).map_err(SlaveError::index)?;
+            index::repair_dir_nodes(&self.store, &walk.ck, &walk.central)
+                .map_err(SlaveError::index)?;
+            self.dirs.remove(&walk.ck);
+        }
         self.root_reports_for(&[walk.checkout_id])
     }
 
@@ -666,50 +693,6 @@ impl<C: ContentHook> Slave<C> {
             Inspected::NeedHash(_) | Inspected::Skipped => Ok(true),
             Inspected::Ready(live) => Ok(indexed != Some(&live)),
         }
-    }
-
-    pub(super) fn walk_from(
-        &self,
-        checkout_id: &str,
-        start_rel: CanonicalPath,
-    ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, SlaveError> {
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
-        let start_path = if start_rel.as_str() == "/" {
-            central.clone()
-        } else {
-            join_central(&central, start_rel.as_str().trim_start_matches('/'))?
-        };
-        let host = canonical_to_host(&local, &start_rel);
-        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-        let previous = read_txn
-            .get_meta(&ck, &start_path)
-            .map_err(SlaveError::index)?;
-        let start_meta =
-            meta::collect_for_rescan(&host, previous.as_ref()).map_err(SlaveError::io(&host))?;
-        let mut walk = RescanWalk::begin(
-            checkout_id.into(),
-            ck.clone(),
-            local,
-            central,
-            start_rel,
-            start_meta,
-        )?;
-        let rows = walk
-            .collect(usize::MAX, |path| read_txn.get_meta(&ck, path))
-            .map_err(into_slave_walk_err)?;
-        drop(read_txn);
-        for row in rows {
-            if let Walked::Needs(need) = row {
-                let key = need.key.clone();
-                if let HashOutcome::File(found) = need.run().outcome {
-                    let HashKey::Checkout { path, .. } = key else {
-                        continue;
-                    };
-                    walk.found.insert(path, found);
-                }
-            }
-        }
-        Ok(walk.found)
     }
 }
 

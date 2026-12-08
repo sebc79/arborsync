@@ -4,8 +4,10 @@ use std::ops::Bound;
 use crate::hash::{DirNode, SubtreeRoot};
 use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node, hash_dir_entry};
 use crate::meta::{EntryKind, FileMetadata};
-use crate::path::{CanonicalPath, EntryName};
-use crate::storage::{CheckoutId, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch};
+use crate::path::{CanonicalPath, EntryName, join_central, strip_central};
+use crate::storage::{
+    CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LastSynced {
@@ -210,6 +212,95 @@ pub fn commit_leaves_with<'a>(
     commit_leaves_with_hook(store, ck, changes, cache, |_| Ok(()))
 }
 
+fn remap_prefix(
+    from: &CanonicalPath,
+    to: &CanonicalPath,
+    path: &CanonicalPath,
+) -> CanonicalPath {
+    if path == from {
+        return to.clone();
+    }
+    let rel = strip_central(from, path).expect("descendant under from");
+    join_central(to, rel.as_str().trim_start_matches('/')).expect("valid remapped path")
+}
+
+/// Atomically remap `from` (and any indexed descendants when `to_new` is a
+/// directory) to `to` in a single write transaction, moving descendant
+/// `last_synced` rows and updating all affected `DIR_NODES` and ancestors.
+pub fn rename_subtree_with(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    from: &CanonicalPath,
+    to: &CanonicalPath,
+    to_new: &FileMetadata,
+    last_synced: LastSynced,
+    cache: &mut DirChildren,
+) -> Result<(), RedbStoreError> {
+    let read_txn = store.begin_read()?;
+    let purge_to = to != from
+        && (read_txn.get_meta(ck, to)?.is_some()
+            || (to_new.kind == EntryKind::Dir && last_synced == LastSynced::AdoptLeaf));
+    let (descendant_meta, descendant_last_synced) = if to_new.kind == EntryKind::Dir {
+        let metas: Vec<(CanonicalPath, FileMetadata)> = read_txn
+            .range_meta(ck, from)?
+            .into_iter()
+            .filter(|(path, _)| path != from)
+            .map(|(old_path, meta)| (remap_prefix(from, to, &old_path), meta))
+            .collect();
+        let synced: Vec<(CanonicalPath, CanonicalPath, LastSyncedRow)> = read_txn
+            .range_last_synced(ck, from)?
+            .into_iter()
+            .filter(|(path, _)| path != from)
+            .map(|(old_path, row)| {
+                let new_path = remap_prefix(from, to, &old_path);
+                (old_path, new_path, row)
+            })
+            .collect();
+        (metas, synced)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    drop(read_txn);
+
+    let mut changes: Vec<LeafChange<'_>> = Vec::with_capacity(descendant_meta.len() + 3);
+    changes.push(LeafChange {
+        path: from,
+        meta: None,
+        last_synced,
+    });
+    if purge_to {
+        changes.push(LeafChange {
+            path: to,
+            meta: None,
+            last_synced,
+        });
+    }
+    changes.push(LeafChange {
+        path: to,
+        meta: Some(to_new),
+        last_synced,
+    });
+    for (new_path, meta) in &descendant_meta {
+        changes.push(LeafChange {
+            path: new_path,
+            meta: Some(meta),
+            last_synced: LastSynced::Keep,
+        });
+    }
+
+    commit_leaves_with_hook(store, ck, changes, cache, |batch| {
+        if last_synced == LastSynced::Keep {
+            for (old_path, _, _) in &descendant_last_synced {
+                batch.del_last_synced(ck, old_path)?;
+            }
+        }
+        for (_, new_path, row) in &descendant_last_synced {
+            batch.put_last_synced(ck, new_path, row.node, row.content_hash)?;
+        }
+        Ok(())
+    })
+}
+
 fn commit_leaves_with_hook<'a>(
     store: &RedbStorage,
     ck: &CheckoutId,
@@ -377,6 +468,25 @@ pub fn repair_dir_nodes(
     ck: &CheckoutId,
     root: &CanonicalPath,
 ) -> Result<bool, RedbStoreError> {
+    repair_dir_nodes_inner(store, ck, root, false)
+}
+
+/// Like [`repair_dir_nodes`], also repairing `root`'s ancestor chain up to `/`
+/// without scanning unrelated sibling subtrees.
+pub fn repair_dir_nodes_with_ancestors(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    root: &CanonicalPath,
+) -> Result<bool, RedbStoreError> {
+    repair_dir_nodes_inner(store, ck, root, true)
+}
+
+fn repair_dir_nodes_inner(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    root: &CanonicalPath,
+    include_ancestors: bool,
+) -> Result<bool, RedbStoreError> {
     let txn = store.begin_read()?;
     let rows = txn.range_meta(ck, root)?;
     let (by_parent, dirs) = group_by_parent(root, rows.iter().map(|(p, m)| (p, m)));
@@ -386,21 +496,30 @@ pub fn repair_dir_nodes(
     let mut writes: Vec<(CanonicalPath, DirNode)> = Vec::new();
     for dir in &dirs {
         let kids = by_parent.get(dir).map(Vec::as_slice).unwrap_or(&[]);
-        let fresh = dir_node(&rows_to_dir_children(kids, &computed, Some((&txn, ck)))?);
-        let stored = txn.get_dir_node(ck, dir)?;
-        if stored != Some(fresh) {
-            let against_stored =
-                dir_node(&rows_to_dir_children(kids, &HashMap::new(), Some((&txn, ck)))?);
-            if stored != Some(against_stored) {
-                for (path, meta) in kids {
-                    if matches!(meta.kind, EntryKind::File | EntryKind::Symlink) {
-                        stale_files.push((*path).clone());
-                    }
-                }
-            }
-            writes.push((dir.clone(), fresh));
+        check_and_record_dir(
+            &txn,
+            ck,
+            dir,
+            kids,
+            &mut computed,
+            &mut stale_files,
+            &mut writes,
+        )?;
+    }
+    if include_ancestors {
+        for ancestor in root.ancestors() {
+            let children = txn.range_meta_children(ck, &ancestor, None)?;
+            let refs: Vec<_> = children.iter().map(|(p, m)| (p, m)).collect();
+            check_and_record_dir(
+                &txn,
+                ck,
+                &ancestor,
+                &refs,
+                &mut computed,
+                &mut stale_files,
+                &mut writes,
+            )?;
         }
-        computed.insert(dir.clone(), fresh);
     }
     drop(txn);
     if writes.is_empty() {
@@ -416,6 +535,33 @@ pub fn repair_dir_nodes(
         Ok(())
     })?;
     Ok(true)
+}
+
+fn check_and_record_dir(
+    txn: &RedbReadTxn,
+    ck: &CheckoutId,
+    dir: &CanonicalPath,
+    kids: &[(&CanonicalPath, &FileMetadata)],
+    computed: &mut HashMap<CanonicalPath, DirNode>,
+    stale_files: &mut Vec<CanonicalPath>,
+    writes: &mut Vec<(CanonicalPath, DirNode)>,
+) -> Result<(), RedbStoreError> {
+    let fresh = dir_node(&rows_to_dir_children(kids, computed, Some((txn, ck)))?);
+    let stored = txn.get_dir_node(ck, dir)?;
+    if stored != Some(fresh) {
+        let against_stored =
+            dir_node(&rows_to_dir_children(kids, &HashMap::new(), Some((txn, ck)))?);
+        if stored != Some(against_stored) {
+            for (path, meta) in kids {
+                if matches!(meta.kind, EntryKind::File | EntryKind::Symlink) {
+                    stale_files.push((*path).clone());
+                }
+            }
+        }
+        writes.push((dir.clone(), fresh));
+    }
+    computed.insert(dir.clone(), fresh);
+    Ok(())
 }
 
 /// Compute the Merkle [`DirNode`] for `prefix` from an in-memory manifest in O(N).

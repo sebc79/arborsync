@@ -1885,3 +1885,106 @@ fn apply_rescan_stats_mid_batch_error_aborts_walk_instead_of_wedging() {
         hash_bytes(b"hidden")
     );
 }
+
+#[test]
+fn commit_rescan_staleness_guard_preserves_concurrent_remote_update_and_delete() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"version-1-bytes";
+    let v2 = b"version-2-newer-remote";
+    let slow_v1 = b"slow-file-v1";
+    let slow_v2 = b"slow-file-remote-v2";
+    let del_v1 = b"deleted-concurrently";
+    let mut bodies = MemoryContent::new();
+    for b in [v1.as_slice(), v2.as_slice(), slow_v1.as_slice(), slow_v2.as_slice(), del_v1.as_slice()] {
+        bodies.offer(hash_bytes(b), b.to_vec());
+    }
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let keep_v1 = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, hash_bytes(v1));
+    let del_meta = FileMetadata::file(del_v1.len() as u64, MTIME, 0o100644, hash_bytes(del_v1));
+    let slow_meta = FileMetadata::file(slow_v1.len() as u64, MTIME, 0o100644, hash_bytes(slow_v1));
+    for (path, meta) in [
+        ("/src/keep.txt", keep_v1.clone()),
+        ("/src/del.txt", del_meta.clone()),
+        ("/src/slow.txt", slow_meta.clone()),
+    ] {
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p(path),
+                new: meta,
+                basis: None,
+            })
+            .unwrap();
+    }
+
+    // Mutate slow.txt locally on disk (without informing slave) so rescan queues a HashNeed
+    // and stays open in awaiting_hash after recording keep.txt and del.txt as stat hits.
+    std::fs::write(local.join("slow.txt"), b"slow-local-edit-longer").unwrap();
+
+    slave.request_rescan("src").unwrap();
+    while slave.rescan_wants_stat() {
+        let batch = slave.take_rescan_stats().unwrap();
+        let stated = batch.into_iter().map(RescanStat::inspect).collect();
+        let _ = slave.apply_rescan_stats(stated).unwrap();
+    }
+    let hash_jobs = slave.take_hash_jobs();
+    assert_eq!(hash_jobs.len(), 1, "expected one pending hash job for slow.txt");
+    // Run the hash off-lock BEFORE the concurrent remote updates arrive.
+    let stale_done = hash_jobs.into_iter().next().unwrap().run();
+
+    // While rescan is paused mid-flight, master concurrently updates keep.txt,
+    // deletes del.txt, and updates slow.txt.
+    let keep_v2 = FileMetadata::file(v2.len() as u64, MTIME + 2, 0o100644, hash_bytes(v2));
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/keep.txt"),
+            new: keep_v2.clone(),
+            basis: Some(file_node(&keep_v1)),
+        })
+        .unwrap();
+    slave
+        .handle(ProtocolMessage::Delete {
+            checkout_id: "src".into(),
+            path: p("/src/del.txt"),
+            basis: file_node(&del_meta),
+        })
+        .unwrap();
+    let slow_remote = FileMetadata::file(
+        slow_v2.len() as u64,
+        MTIME + 3,
+        0o100644,
+        hash_bytes(slow_v2),
+    );
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/slow.txt"),
+            new: slow_remote.clone(),
+            basis: Some(file_node(&slow_meta)),
+        })
+        .unwrap();
+
+    // Now deliver the stale hash completion and let commit_rescan finish.
+    let _ = slave.commit_hashed(stale_done).unwrap();
+    let _ = slave.finish_crawl().unwrap();
+
+    // Staleness guard must preserve newer remote rows and never resurrect deleted rows.
+    assert_eq!(
+        slave.meta("src", &p("/src/keep.txt")).unwrap(),
+        Some(keep_v2),
+        "slow rescan must not overwrite newer remote update for keep.txt"
+    );
+    assert_eq!(
+        slave.meta("src", &p("/src/del.txt")).unwrap(),
+        None,
+        "slow rescan must not resurrect concurrently deleted del.txt"
+    );
+    assert_eq!(
+        slave.meta("src", &p("/src/slow.txt")).unwrap(),
+        Some(slow_remote),
+        "stale rescan hash must not overwrite newer remote update for slow.txt"
+    );
+}

@@ -2997,3 +2997,212 @@ fn commit_hashed_batch_returns_all_followup_hashes_when_file_becomes_dir() {
         );
     }
 }
+
+#[test]
+fn apply_survey_batches_unchanged_modified_added_and_deleted_entries() {
+    use arborsync_core::master::{recompute_index, survey_central};
+
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    let root = sandbox.central_root().to_path_buf();
+
+    sandbox.tree(&root).file("src/unchanged.txt", b"same");
+    sandbox.tree(&root).file("src/modified.txt", b"mod");
+    sandbox.tree(&root).file("src/deleted.txt", b"gone");
+    sandbox.tree(&root).file("src/gone_dir/nested.txt", b"bye");
+    master.rescan().unwrap();
+
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    let _ = master.poll(ALICE);
+
+    let unchanged_before = master.meta(&p("/src/unchanged.txt")).unwrap().unwrap();
+    let modified_before = master.meta(&p("/src/modified.txt")).unwrap().unwrap();
+    let deleted_before = master.meta(&p("/src/deleted.txt")).unwrap().unwrap();
+
+    // Mode change keeps modified.txt in walk.ready (stat hit with new mode).
+    std::fs::set_permissions(
+        root.join("src/modified.txt"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // Delete a file and a nested directory.
+    std::fs::remove_file(root.join("src/deleted.txt")).unwrap();
+    std::fs::remove_dir_all(root.join("src/gone_dir")).unwrap();
+    // Add an empty directory (Ready in survey_central) and a new file (HashNeed).
+    std::fs::create_dir(root.join("src/added_dir")).unwrap();
+    sandbox.tree(&root).file("src/added.txt", b"brand-new");
+
+    let walk = survey_central(&root, &master.storage_handle()).unwrap();
+    let plan = master.adopt_survey(walk).unwrap();
+    let dones: Vec<_> = plan
+        .hash
+        .into_iter()
+        .map(|need| {
+            master.start_hashed(&need.key);
+            need.run()
+        })
+        .collect();
+    let next = master.commit_hashed_batch(dones).unwrap();
+    assert!(next.hash.is_empty());
+
+    assert_eq!(
+        master.meta(&p("/src/unchanged.txt")).unwrap(),
+        Some(unchanged_before)
+    );
+    assert_eq!(
+        master.meta(&p("/src/modified.txt")).unwrap().unwrap().mode & 0o7777,
+        0o755
+    );
+    assert_eq!(master.meta(&p("/src/deleted.txt")).unwrap(), None);
+    assert_eq!(master.meta(&p("/src/gone_dir")).unwrap(), None);
+    assert_eq!(master.meta(&p("/src/gone_dir/nested.txt")).unwrap(), None);
+    assert!(master.meta(&p("/src/added_dir")).unwrap().is_some());
+    assert_eq!(
+        master.meta(&p("/src/added.txt")).unwrap().unwrap().content_hash,
+        hash_bytes(b"brand-new")
+    );
+    assert!(
+        !recompute_index(&master.storage_handle()).unwrap(),
+        "root DirNode must match children after batched apply_survey"
+    );
+
+    let outbox = master.poll(ALICE);
+    assert!(
+        !outbox.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, .. } | ProtocolMessage::Delete { path, .. }
+            if path == &p("/src/unchanged.txt")
+        )),
+        "unchanged file must not be fanned out: {outbox:?}"
+    );
+    assert!(outbox.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, basis, .. }
+        if path == &p("/src/modified.txt") && *basis == Some(file_node(&modified_before))
+    )));
+    assert!(outbox.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::Delete { path, basis, .. }
+        if path == &p("/src/deleted.txt") && *basis == file_node(&deleted_before)
+    )));
+    assert!(outbox.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::Delete { path, .. } if path == &p("/src/gone_dir")
+    )));
+    assert!(
+        !outbox.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/gone_dir/nested.txt")
+        )),
+        "child under a deleted directory must not emit a duplicate Delete: {outbox:?}"
+    );
+    assert!(outbox.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, basis: None, .. } if path == &p("/src/added_dir")
+    )));
+    assert!(outbox.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, basis: None, .. } if path == &p("/src/added.txt")
+    )));
+}
+
+#[test]
+fn directory_rename_remaps_descendants_without_rehashing_disk() {
+    use arborsync_core::master::recompute_index;
+
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("src", "/src")]))
+        .unwrap();
+    let _ = master.poll(ALICE);
+    let _ = master.poll(BACKUP);
+
+    let root = sandbox.central_root().to_path_buf();
+    sandbox.tree(&root).file("src/dir/nested/child.txt", b"secret-bytes");
+    master
+        .note_local(LocalEvent::Changed(p("/src/dir/nested/child.txt")))
+        .unwrap();
+    let _ = master.poll(ALICE);
+    let _ = master.poll(BACKUP);
+
+    let dir_meta = master.meta(&p("/src/dir")).unwrap().unwrap();
+    let nested_meta = master.meta(&p("/src/dir/nested")).unwrap().unwrap();
+    let child_meta = master.meta(&p("/src/dir/nested/child.txt")).unwrap().unwrap();
+
+    // Make child unreadable so any synchronous disk re-hash would skip/lose it.
+    let child_host = root.join("src/dir/nested/child.txt");
+    std::fs::set_permissions(&child_host, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // 1. Remote rename from Alice: /src/dir -> /src/moved
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::Rename {
+                checkout_id: "src".into(),
+                from: p("/src/dir"),
+                to: p("/src/moved"),
+                from_basis: file_node(&dir_meta),
+                to_new: dir_meta.clone(),
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::CasAccept { path, .. }) => assert_eq!(path, p("/src/moved")),
+        other => panic!("expected CasAccept, got {other:?}"),
+    }
+
+    assert_eq!(master.meta(&p("/src/dir")).unwrap(), None);
+    assert_eq!(master.meta(&p("/src/dir/nested")).unwrap(), None);
+    assert_eq!(master.meta(&p("/src/dir/nested/child.txt")).unwrap(), None);
+    assert_eq!(master.meta(&p("/src/moved")).unwrap(), Some(dir_meta));
+    assert_eq!(master.meta(&p("/src/moved/nested")).unwrap(), Some(nested_meta.clone()));
+    assert_eq!(
+        master.meta(&p("/src/moved/nested/child.txt")).unwrap(),
+        Some(child_meta.clone())
+    );
+    assert!(
+        !recompute_index(&master.storage_handle()).unwrap(),
+        "master DIR_NODES must be consistent after remote dir rename"
+    );
+    assert!(matches!(
+        &master.poll(BACKUP)[..],
+        [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/dir") && to == &p("/src/moved")
+    ));
+
+    // 2. Local rename on Master: /src/moved -> /src/local_moved
+    std::fs::rename(root.join("src/moved"), root.join("src/local_moved")).unwrap();
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/src/moved"),
+            to: p("/src/local_moved"),
+        })
+        .unwrap();
+    assert_eq!(master.meta(&p("/src/moved/nested/child.txt")).unwrap(), None);
+    assert_eq!(
+        master.meta(&p("/src/local_moved/nested")).unwrap(),
+        Some(nested_meta)
+    );
+    assert_eq!(
+        master.meta(&p("/src/local_moved/nested/child.txt")).unwrap(),
+        Some(child_meta)
+    );
+    assert!(
+        !recompute_index(&master.storage_handle()).unwrap(),
+        "master DIR_NODES must be consistent after local dir rename"
+    );
+    assert!(matches!(
+        &master.poll(BACKUP)[..],
+        [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/moved") && to == &p("/src/local_moved")
+    ));
+
+    let _ = std::fs::set_permissions(
+        root.join("src/local_moved/nested/child.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    );
+}

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
@@ -124,6 +124,58 @@ fn sync_parent_dir(path: &Path) -> Result<(), ApplyError> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
         _ => Ok(()),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DirSyncBatch {
+    dirs: BTreeSet<PathBuf>,
+}
+
+impl DirSyncBatch {
+    pub(crate) fn record_dir(&mut self, dir: &Path) {
+        if !dir.as_os_str().is_empty() {
+            self.dirs.insert(dir.to_path_buf());
+        }
+    }
+
+    pub(crate) fn record_parent(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            self.record_dir(parent);
+        }
+    }
+
+    pub(crate) fn sync_all(&mut self) -> Result<(), ApplyError> {
+        let dirs = std::mem::take(&mut self.dirs);
+        for dir in dirs {
+            match sync_dir(&dir) {
+                Ok(()) => {}
+                Err(ApplyError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sync_or_defer_dir(dir: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
+    match defer {
+        Some(batch) => {
+            batch.record_dir(dir);
+            Ok(())
+        }
+        None => sync_dir(dir),
+    }
+}
+
+fn sync_or_defer_parent(path: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
+    match defer {
+        Some(batch) => {
+            batch.record_parent(path);
+            Ok(())
+        }
+        None => sync_parent_dir(path),
     }
 }
 
@@ -403,34 +455,42 @@ impl VerifiedContent {
 
     /// The rename is the publish point.
     pub fn publish(mut self, target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
-        publish_tmp_file(&self.tmp, target, meta)?;
+        publish_tmp_file(&self.tmp, target, meta, None)?;
         self.tmp.clear();
         Ok(())
     }
 }
 
-fn publish_tmp_file(tmp: &Path, target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
+fn publish_tmp_file(
+    tmp: &Path,
+    target: &Path,
+    meta: &FileMetadata,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<(), ApplyError> {
+    let mut defer = defer;
     if let Some(parent) = target.parent() {
-        create_dir_all_with_mode(parent, 0o755)?;
+        create_dir_all_with_mode(parent, 0o755, defer.as_deref_mut())?;
     }
     fs::set_permissions(tmp, Permissions::from_mode(meta.mode & 0o7777)).map_err(at(tmp))?;
     filetime::set_file_mtime(tmp, file_time(meta.mtime_ns)).map_err(at(tmp))?;
     fs::rename(tmp, target).map_err(at(target))?;
-    sync_parent_dir(target)
+    sync_or_defer_parent(target, defer)
 }
 
-/// Stage a copy of `source_host` into `.arborsync-tmp` and atomically publish it at `target`.
-pub(crate) fn copy_file_live(
+/// Stage a copy of `source_host` into `.arborsync-tmp` and atomically publish it at `target`,
+/// recording modified parent directories into `defer` for batched `fsync`.
+pub(crate) fn copy_file_live_deferred(
     root: &Path,
     source_host: &Path,
     target: &Path,
     meta: &FileMetadata,
+    defer: &mut DirSyncBatch,
 ) -> Result<(), ApplyError> {
     let mut src = open_nofollow_nonblock(source_host).map_err(at(source_host))?;
     let mut stage = BulkStage::create(root)?;
     io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
     stage.sync()?;
-    publish_tmp_file(&stage.tmp, target, meta)?;
+    publish_tmp_file(&stage.tmp, target, meta, Some(defer))?;
     stage.finished = true;
     Ok(())
 }
@@ -442,6 +502,27 @@ pub(crate) fn stage_symlink_target(
     target: &Path,
     meta: &FileMetadata,
 ) -> Result<(), ApplyError> {
+    stage_symlink_target_inner(root, link_target, target, meta, None)
+}
+
+pub(crate) fn stage_symlink_target_deferred(
+    root: &Path,
+    link_target: &OsStr,
+    target: &Path,
+    meta: &FileMetadata,
+    defer: &mut DirSyncBatch,
+) -> Result<(), ApplyError> {
+    stage_symlink_target_inner(root, link_target, target, meta, Some(defer))
+}
+
+fn stage_symlink_target_inner(
+    root: &Path,
+    link_target: &OsStr,
+    target: &Path,
+    meta: &FileMetadata,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<(), ApplyError> {
+    let mut defer = defer;
     let tmp = tmp_path(root)?;
     std::os::unix::fs::symlink(link_target, &tmp).map_err(at(&tmp))?;
     let mtime = file_time(meta.mtime_ns);
@@ -450,7 +531,7 @@ pub(crate) fn stage_symlink_target(
         return Err(at(&tmp)(err));
     }
     if let Some(parent) = target.parent() {
-        if let Err(err) = create_dir_all_with_mode(parent, 0o755) {
+        if let Err(err) = create_dir_all_with_mode(parent, 0o755, defer.as_deref_mut()) {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
@@ -459,7 +540,7 @@ pub(crate) fn stage_symlink_target(
         let _ = fs::remove_file(&tmp);
         return Err(at(target)(err));
     }
-    sync_parent_dir(target)
+    sync_or_defer_parent(target, defer)
 }
 
 /// Snapshot a regular file into `.arborsync-tmp` for delta reconstruction,
@@ -675,6 +756,25 @@ pub fn mkdir_live(
     path: &CanonicalPath,
     meta: &FileMetadata,
 ) -> Result<(), ApplyError> {
+    mkdir_live_inner(central_root, path, meta, None)
+}
+
+pub(crate) fn mkdir_live_deferred(
+    central_root: &Path,
+    path: &CanonicalPath,
+    meta: &FileMetadata,
+    defer: &mut DirSyncBatch,
+) -> Result<(), ApplyError> {
+    mkdir_live_inner(central_root, path, meta, Some(defer))
+}
+
+fn mkdir_live_inner(
+    central_root: &Path,
+    path: &CanonicalPath,
+    meta: &FileMetadata,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<(), ApplyError> {
+    let mut defer = defer;
     let dir = host_in_root(central_root, path)?;
     match fs::symlink_metadata(&dir) {
         Ok(md) if md.file_type().is_dir() => {}
@@ -683,7 +783,7 @@ pub fn mkdir_live(
                 return Err(ApplyError::EscapesRoot);
             }
             fs::remove_file(&dir).map_err(at(&dir))?;
-            sync_parent_dir(&dir)?;
+            sync_or_defer_parent(&dir, defer.as_deref_mut())?;
         }
         Ok(_) => {
             return Err(at(&dir)(io::Error::new(
@@ -694,14 +794,59 @@ pub fn mkdir_live(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(at(&dir)(err)),
     }
-    create_dir_all_with_mode(&dir, meta.mode & 0o7777)?;
+    create_dir_all_with_mode(&dir, meta.mode & 0o7777, defer)?;
     apply_mode_and_mtime(&dir, meta)
+}
+
+/// Update metadata (mode & mtime) in place without copying or re-hashing file bytes.
+/// Regular files are opened with `O_NOFOLLOW | O_NONBLOCK`, verified via `fstat`,
+/// and updated via `fchmod` + `futimens`. Symlinks update link times without following.
+pub fn apply_meta_live(
+    root: &Path,
+    path: &CanonicalPath,
+    meta: &FileMetadata,
+) -> Result<(), ApplyError> {
+    match meta.kind {
+        EntryKind::Dir => mkdir_live(root, path, meta),
+        EntryKind::File => {
+            let target = host_in_root(root, path)?;
+            let file = open_nofollow_nonblock(&target).map_err(|err| {
+                if matches!(err.raw_os_error(), Some(libc::ELOOP)) {
+                    ApplyError::EscapesRoot
+                } else {
+                    at(&target)(err)
+                }
+            })?;
+            file.set_permissions(Permissions::from_mode(meta.mode & 0o7777))
+                .map_err(at(&target))?;
+            filetime::set_file_handle_times(&file, None, Some(file_time(meta.mtime_ns)))
+                .map_err(at(&target))?;
+            Ok(())
+        }
+        EntryKind::Symlink => {
+            let target = host_in_root(root, path)?;
+            let md = fs::symlink_metadata(&target).map_err(at(&target))?;
+            if !md.file_type().is_symlink() {
+                return Err(at(&target)(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a symlink",
+                )));
+            }
+            let mtime = file_time(meta.mtime_ns);
+            filetime::set_symlink_file_times(&target, mtime, mtime).map_err(at(&target))
+        }
+    }
 }
 
 /// Create `dir` and any missing intermediate parents: intermediate parents are
 /// created with `0o755` (never with a restrictive leaf mode like `0o555`), and
 /// `dir` itself receives `mode` so umask does not win over an announced mode.
-fn create_dir_all_with_mode(dir: &Path, mode: u32) -> Result<(), ApplyError> {
+fn create_dir_all_with_mode(
+    dir: &Path,
+    mode: u32,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<(), ApplyError> {
+    let mut defer = defer;
     let mut missing = Vec::new();
     let mut cur = dir.to_path_buf();
     loop {
@@ -746,7 +891,7 @@ fn create_dir_all_with_mode(dir: &Path, mode: u32) -> Result<(), ApplyError> {
         }
         let dir_mode = if i == last_idx { mode } else { 0o755 };
         fs::set_permissions(created, Permissions::from_mode(dir_mode)).map_err(at(created))?;
-        sync_parent_dir(created)?;
+        sync_or_defer_parent(created, defer.as_deref_mut())?;
     }
     Ok(())
 }
@@ -760,7 +905,7 @@ pub fn rename_live(
     let from_host = host_in_root(root, from)?;
     let to_host = host_in_root(root, to)?;
     if let Some(parent) = to_host.parent() {
-        create_dir_all_with_mode(parent, 0o755)?;
+        create_dir_all_with_mode(parent, 0o755, None)?;
     }
     fs::rename(&from_host, &to_host).map_err(at(&to_host))?;
     sync_parent_dir(&to_host)?;
@@ -777,13 +922,29 @@ pub fn rename_live(
 }
 
 pub fn remove_live(central_root: &Path, path: &CanonicalPath) -> Result<(), ApplyError> {
+    remove_live_inner(central_root, path, None)
+}
+
+pub(crate) fn remove_live_deferred(
+    central_root: &Path,
+    path: &CanonicalPath,
+    defer: &mut DirSyncBatch,
+) -> Result<(), ApplyError> {
+    remove_live_inner(central_root, path, Some(defer))
+}
+
+fn remove_live_inner(
+    central_root: &Path,
+    path: &CanonicalPath,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<(), ApplyError> {
     if path.as_str() == "/" {
         remove_path_tree(central_root, true, false)?;
-        return sync_dir(central_root);
+        return sync_or_defer_dir(central_root, defer);
     }
     let host = host_in_root(central_root, path)?;
     remove_path_tree(&host, false, true)?;
-    sync_parent_dir(&host)
+    sync_or_defer_parent(&host, defer)
 }
 
 fn is_permission_denied(err: &ApplyError) -> bool {
@@ -949,7 +1110,7 @@ pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(),
     };
     let parent = sidecar.parent();
     if let Some(parent) = parent {
-        create_dir_all_with_mode(parent, 0o755)?;
+        create_dir_all_with_mode(parent, 0o755, None)?;
     }
     let tmp_dir = parent.unwrap_or_else(|| Path::new("."));
     let tmp_path = unique_sidecar_tmp(tmp_dir);

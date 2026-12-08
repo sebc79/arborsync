@@ -321,13 +321,14 @@ fn apply_disk(
     changes: &[RestoreChange],
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
 ) -> Result<(), RestoreError> {
+    let mut dirty_dirs = apply::DirSyncBatch::default();
     let mut deletes: Vec<&RestoreChange> = changes
         .iter()
         .filter(|change| change.action == RestoreAction::Delete)
         .collect();
     deletes.sort_by_key(|change| std::cmp::Reverse(change.path.depth()));
     for change in deletes {
-        apply::remove_live(central_root, &change.path)?;
+        apply::remove_live_deferred(central_root, &change.path, &mut dirty_dirs)?;
     }
 
     let mut writes: Vec<&RestoreChange> = changes
@@ -342,13 +343,21 @@ fn apply_disk(
                 change.path.as_str()
             )));
         };
-        install(central_root, source, prefix, &change.path, meta)?;
+        install(
+            central_root,
+            source,
+            prefix,
+            &change.path,
+            meta,
+            &mut dirty_dirs,
+        )?;
     }
     for (path, meta) in manifest {
         if meta.kind == EntryKind::Dir {
-            apply::mkdir_live(central_root, path, meta)?;
+            apply::mkdir_live_deferred(central_root, path, meta, &mut dirty_dirs)?;
         }
     }
+    dirty_dirs.sync_all()?;
     Ok(())
 }
 
@@ -358,20 +367,39 @@ fn install(
     prefix: &CanonicalPath,
     path: &CanonicalPath,
     meta: &FileMetadata,
+    dirty_dirs: &mut apply::DirSyncBatch,
 ) -> Result<(), RestoreError> {
     let host = confine_host(central_root, path)?;
-    if let Some(live) = meta::collect_from_path(&host).map_err(|err| io_at(&host, err))? {
-        if live.kind != meta.kind {
-            apply::remove_live(central_root, path)?;
+    match fs::symlink_metadata(&host) {
+        Ok(md) => {
+            let ft = md.file_type();
+            let same_kind = match meta.kind {
+                EntryKind::File => ft.is_file(),
+                EntryKind::Dir => ft.is_dir(),
+                EntryKind::Symlink => ft.is_symlink(),
+            };
+            if !same_kind {
+                apply::remove_live_deferred(central_root, path, dirty_dirs)?;
+            }
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_at(&host, err)),
     }
     let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match meta.kind {
-        EntryKind::Dir => apply::mkdir_live(central_root, path, meta)?,
-        EntryKind::File => apply::copy_file_live(central_root, &src_host, &host, meta)?,
+        EntryKind::Dir => apply::mkdir_live_deferred(central_root, path, meta, dirty_dirs)?,
+        EntryKind::File => {
+            apply::copy_file_live_deferred(central_root, &src_host, &host, meta, dirty_dirs)?
+        }
         EntryKind::Symlink => {
             let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
-            apply::stage_symlink_target(central_root, link_target.as_os_str(), &host, meta)?;
+            apply::stage_symlink_target_deferred(
+                central_root,
+                link_target.as_os_str(),
+                &host,
+                meta,
+                dirty_dirs,
+            )?;
         }
     }
     Ok(())
@@ -387,15 +415,22 @@ fn commit_manifest(
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
 ) -> Result<(), RestoreError> {
     let ck = CheckoutId::master();
-    let indexed = store.range_meta(&ck, prefix).map_err(index_err)?;
+    let indexed: BTreeMap<CanonicalPath, FileMetadata> = store
+        .range_meta(&ck, prefix)
+        .map_err(index_err)?
+        .into_iter()
+        .collect();
     let mut rows: Vec<(CanonicalPath, Option<FileMetadata>)> = Vec::new();
-    for (path, _) in indexed {
-        if manifest.contains_key(&path) || reserved_kept(prefix, &path) {
+    for path in indexed.keys() {
+        if manifest.contains_key(path) || reserved_kept(prefix, path) {
             continue;
         }
-        rows.push((path, None));
+        rows.push((path.clone(), None));
     }
     for (path, meta) in manifest {
+        if indexed.get(path) == Some(meta) {
+            continue;
+        }
         rows.push((path.clone(), Some(meta.clone())));
     }
     let changes: Vec<LeafChange<'_>> = rows
@@ -409,7 +444,7 @@ fn commit_manifest(
     if !changes.is_empty() {
         index::commit_leaves(store, &ck, changes).map_err(index_err)?;
     }
-    index::repair_dir_nodes(store, &ck, &CanonicalPath::root()).map_err(index_err)?;
+    index::repair_dir_nodes_with_ancestors(store, &ck, prefix).map_err(index_err)?;
     Ok(())
 }
 
@@ -756,5 +791,158 @@ mod tests {
             fs::read(central.join("src/backup/keep.txt")).unwrap(),
             b"precious-backup"
         );
+    }
+
+    #[test]
+    fn commit_manifest_skips_unchanged_rows_and_scopes_repair_to_prefix_ancestors() {
+        use crate::hash::{ContentHash, DirNode, FileNode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let ck = CheckoutId::master();
+
+        let dir_meta = FileMetadata::directory(1_700_000_000_000, 0o040755);
+        let unchanged = FileMetadata::file(
+            4,
+            1_700_000_000_000,
+            0o100644,
+            ContentHash::from_bytes([1; 32]),
+        );
+        let old_changed = FileMetadata::file(
+            4,
+            1_700_000_000_000,
+            0o100644,
+            ContentHash::from_bytes([2; 32]),
+        );
+        let new_changed = FileMetadata::file(
+            5,
+            1_700_000_000_001,
+            0o100644,
+            ContentHash::from_bytes([3; 32]),
+        );
+        let other_file = FileMetadata::file(
+            4,
+            1_700_000_000_000,
+            0o100644,
+            ContentHash::from_bytes([4; 32]),
+        );
+
+        let initial = [
+            (prefix("/src"), &dir_meta),
+            (prefix("/src/unchanged.txt"), &unchanged),
+            (prefix("/src/changed.txt"), &old_changed),
+            (prefix("/other"), &dir_meta),
+            (prefix("/other/stay.txt"), &other_file),
+        ];
+        index::commit_leaves(
+            &store,
+            &ck,
+            initial.iter().map(|(path, meta)| LeafChange {
+                path,
+                meta: Some(*meta),
+                last_synced: LastSynced::AdoptLeaf,
+            }),
+        )
+        .unwrap();
+
+        // Install sentinel values:
+        // 1. Custom last_synced on /src/unchanged.txt — overwritten only if commit_manifest fails to skip it.
+        // 2. Corrupt DIR_NODES on sibling /other — repaired only if repair_dir_nodes scans the whole tree.
+        let sentinel_node = FileNode::from_bytes([0xEE; 32]);
+        let sentinel_other_dir = DirNode::from_bytes([0xDD; 32]);
+        store
+            .write_batch(|batch| {
+                batch.put_last_synced(&ck, &prefix("/src/unchanged.txt"), sentinel_node, None)?;
+                batch.put_dir_node(&ck, &prefix("/other"), sentinel_other_dir)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut manifest = BTreeMap::new();
+        manifest.insert(prefix("/src"), dir_meta.clone());
+        manifest.insert(prefix("/src/unchanged.txt"), unchanged.clone());
+        manifest.insert(prefix("/src/changed.txt"), new_changed.clone());
+
+        commit_manifest(&store, &prefix("/src"), &manifest).unwrap();
+
+        assert_eq!(
+            store.get_last_synced(&ck, &prefix("/src/unchanged.txt")).unwrap(),
+            Some(sentinel_node),
+            "unchanged manifest rows must be skipped without rewriting DB"
+        );
+        assert_eq!(
+            store.get_meta(&ck, &prefix("/src/changed.txt")).unwrap(),
+            Some(new_changed.clone())
+        );
+        assert_eq!(
+            store.get_last_synced(&ck, &prefix("/src/changed.txt")).unwrap(),
+            Some(file_node(&new_changed))
+        );
+        assert_eq!(
+            store.get_dir_node(&ck, &prefix("/other")).unwrap(),
+            Some(sentinel_other_dir),
+            "repair_dir_nodes must be scoped to prefix and its ancestors, not unrelated siblings"
+        );
+        assert_eq!(
+            store.get_dir_node(&ck, &prefix("/src")).unwrap(),
+            Some(index::manifest_dir_node(&prefix("/src"), &manifest))
+        );
+    }
+
+    #[test]
+    fn install_replaces_existing_file_without_opening_or_rehashing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+
+        // Put an unreadable regular file AND a FIFO in central; install checks symlink_metadata
+        // rather than collect_from_path so it neither opens/hashes the old file nor blocks on FIFO.
+        let old_file = central.join("src/replace.txt");
+        fs::write(&old_file, b"old-unreadable").unwrap();
+        fs::set_permissions(&old_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let fifo_path = central.join("src/was_fifo.txt");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        fs::write(source.join("replace.txt"), b"fresh-bytes").unwrap();
+        fs::write(source.join("was_fifo.txt"), b"now-regular").unwrap();
+        let replace_meta = meta::collect_from_path(&source.join("replace.txt"))
+            .unwrap()
+            .unwrap();
+        let fifo_meta = meta::collect_from_path(&source.join("was_fifo.txt"))
+            .unwrap()
+            .unwrap();
+
+        let mut dirty_dirs = apply::DirSyncBatch::default();
+        install(
+            &central,
+            &source,
+            &prefix("/src"),
+            &prefix("/src/replace.txt"),
+            &replace_meta,
+            &mut dirty_dirs,
+        )
+        .unwrap();
+        install(
+            &central,
+            &source,
+            &prefix("/src"),
+            &prefix("/src/was_fifo.txt"),
+            &fifo_meta,
+            &mut dirty_dirs,
+        )
+        .unwrap();
+        dirty_dirs.sync_all().unwrap();
+
+        assert_eq!(fs::read(central.join("src/replace.txt")).unwrap(), b"fresh-bytes");
+        assert_eq!(fs::read(central.join("src/was_fifo.txt")).unwrap(), b"now-regular");
     }
 }

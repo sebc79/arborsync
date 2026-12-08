@@ -124,12 +124,8 @@ impl<C: ContentHook> Master<C> {
     ) -> Result<(), MasterError> {
         self.drop_pending_under(from);
         self.drop_pending_under(to);
-        self.write_index(from, None, index::LastSynced::AdoptLeaf)?;
         self.index_ancestors(to)?;
-        self.write_index(to, Some(to_new), index::LastSynced::AdoptLeaf)?;
-        if to_new.kind == EntryKind::Dir {
-            self.reindex_descendants(to, index::LastSynced::AdoptLeaf)?;
-        }
+        self.rename_index(from, to, to_new, index::LastSynced::AdoptLeaf)?;
 
         let mut keys: HashSet<InterestKey> = self.roster.interested(from).into_iter().collect();
         keys.extend(self.roster.interested(to));
@@ -199,24 +195,5 @@ impl<C: ContentHook> Master<C> {
         }
         self.commit_rename(&Origin::Local, &from, &to, &from_previous, &found)?;
         Ok(HashPlan::default())
-    }
-
-    fn reindex_descendants(
-        &mut self,
-        dir: &CanonicalPath,
-        last_synced: index::LastSynced,
-    ) -> Result<(), MasterError> {
-        let disk = self.walk_prefix(dir)?;
-        for (path, found) in disk {
-            if &path == dir {
-                continue;
-            }
-            let current = self.meta(&path)?;
-            if current.as_ref() == Some(&found) {
-                continue;
-            }
-            self.write_index(&path, Some(&found), last_synced)?;
-        }
-        Ok(())
     }
 }

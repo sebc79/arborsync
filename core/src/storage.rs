@@ -213,6 +213,14 @@ impl RedbStorage {
         self.begin_read()?.range_dir_nodes(ck, prefix)
     }
 
+    pub fn range_last_synced(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError> {
+        self.begin_read()?.range_last_synced(ck, prefix)
+    }
+
     pub fn begin_write(&self) -> Result<RedbWriteTxn, RedbStoreError> {
         Ok(RedbWriteTxn {
             txn: self.db.begin_write()?,
@@ -391,6 +399,14 @@ impl RedbReadTxn {
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, DirNode)>, RedbStoreError> {
         collect_prefix(self.dir_nodes_table()?, ck, prefix, decode_dir_node)
+    }
+
+    pub fn range_last_synced(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError> {
+        collect_prefix(self.last_synced_table()?, ck, prefix, LastSyncedRow::decode)
     }
 }
 

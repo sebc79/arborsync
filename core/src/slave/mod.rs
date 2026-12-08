@@ -6,7 +6,6 @@ mod rename;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -287,6 +286,11 @@ impl<C: ContentHook> Slave<C> {
             let ck = slave.checkout(&id)?.id.clone();
             if index::root_is_dirty(&slave.store, &ck).map_err(SlaveError::index)? {
                 slave.rescan(&id)?;
+                if index::repair_dir_nodes(&slave.store, &ck, &CanonicalPath::root())
+                    .map_err(SlaveError::index)?
+                {
+                    slave.dirs.remove(&ck);
+                }
             }
         }
         Ok(slave)
@@ -466,6 +470,26 @@ impl<C: ContentHook> Slave<C> {
             &self.store,
             ck,
             changes,
+            self.dirs.entry(ck.clone()).or_default(),
+        )
+        .map_err(SlaveError::index)
+    }
+
+    fn rename_index(
+        &mut self,
+        ck: &CheckoutId,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        to_new: &FileMetadata,
+        last_synced: index::LastSynced,
+    ) -> Result<(), SlaveError> {
+        index::rename_subtree_with(
+            &self.store,
+            ck,
+            from,
+            to,
+            to_new,
+            last_synced,
             self.dirs.entry(ck.clone()).or_default(),
         )
         .map_err(SlaveError::index)
@@ -855,17 +879,11 @@ impl<C: ContentHook> Slave<C> {
                 Ok(true) => {
                     let moved = self.meta(&checkout_id, &to)?;
                     let ck = self.checkout(&checkout_id)?.id.clone();
-                    self.write_index(&ck, &to, None, index::LastSynced::Keep)?;
                     if let Some(moved) = moved {
                         self.index_ancestors(&checkout_id, &from)?;
-                        self.write_index(&ck, &from, Some(&moved), index::LastSynced::Keep)?;
-                        if moved.kind == EntryKind::Dir {
-                            self.reindex_descendants(
-                                &checkout_id,
-                                &from,
-                                index::LastSynced::Keep,
-                            )?;
-                        }
+                        self.rename_index(&ck, &to, &from, &moved, index::LastSynced::Keep)?;
+                    } else {
+                        self.write_index(&ck, &to, None, index::LastSynced::Keep)?;
                     }
                 }
                 Ok(false) => {
@@ -1066,28 +1084,8 @@ impl<C: ContentHook> Slave<C> {
         new: &FileMetadata,
         _previous: Option<&FileMetadata>,
     ) -> Result<(), SlaveError> {
-        let host = self.host_for(checkout_id, path)?;
-        let file_bytes = match new.kind {
-            EntryKind::File => Some(fs::read(&host).map_err(SlaveError::io(&host))?),
-            _ => None,
-        };
-        let link_target = match new.kind {
-            EntryKind::Symlink => Some(fs::read_link(&host).map_err(SlaveError::io(&host))?),
-            _ => None,
-        };
         self.publish_to_checkout(checkout_id, path, new, false, |local, relative| {
-            match new.kind {
-                EntryKind::Dir => apply::mkdir_live(local, relative, new),
-                EntryKind::File => {
-                    apply::atomic_put(local, relative, new, file_bytes.as_ref().unwrap())
-                }
-                EntryKind::Symlink => apply::atomic_symlink(
-                    local,
-                    relative,
-                    new,
-                    link_target.as_ref().unwrap().as_os_str().as_bytes(),
-                ),
-            }
+            apply::apply_meta_live(local, relative, new)
         })
     }
 

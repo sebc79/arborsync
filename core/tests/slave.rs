@@ -2300,3 +2300,288 @@ fn deleting_checkout_central_preserves_checkout_dir_and_conflicts_sidecars() {
         "unsynced file under deleted checkout root must stay sidecared"
     );
 }
+
+#[test]
+fn apply_meta_updates_regular_file_in_place_preserving_inode_and_suppresses_echo() {
+    use std::os::unix::fs::MetadataExt;
+
+    let sandbox = SyncSandbox::new();
+    let payload = b"large-file-payload-stays-in-place";
+    let hash = hash_bytes(payload);
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash, payload.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let v1 = FileMetadata::file(payload.len() as u64, MTIME, 0o100644, hash);
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/data.bin"),
+            new: v1,
+            basis: None,
+        })
+        .unwrap();
+
+    let host = local.join("data.bin");
+    let orig_ino = std::fs::symlink_metadata(&host).unwrap().ino();
+
+    // Send an ApplyMetaOnly announce (mismatched basis=None, same content_hash, new mode & mtime).
+    let new_mtime = MTIME + 5_000_000_000;
+    let v2 = FileMetadata::file(payload.len() as u64, new_mtime, 0o100755, hash);
+    let reply = slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/data.bin"),
+            new: v2.clone(),
+            basis: None,
+        })
+        .unwrap();
+    match reply {
+        Reply::Send(msgs) => assert!(msgs.is_empty(), "ApplyMetaOnly should not pull bytes: {msgs:?}"),
+        other => panic!("expected empty Reply::Send, got {other:?}"),
+    }
+
+    let md = std::fs::symlink_metadata(&host).unwrap();
+    assert_eq!(
+        md.ino(),
+        orig_ino,
+        "apply_meta must update regular file in place without replacing inode"
+    );
+    assert_eq!(md.mode() & 0o7777, 0o755);
+    assert_eq!(
+        md.mtime() * 1_000_000_000 + md.mtime_nsec(),
+        new_mtime
+    );
+    assert_eq!(std::fs::read(&host).unwrap(), payload);
+    assert_eq!(slave.meta("src", &p("/src/data.bin")).unwrap(), Some(v2.clone()));
+    assert_eq!(
+        slave.last_synced("src", &p("/src/data.bin")).unwrap(),
+        Some(file_node(&v2))
+    );
+
+    // Watcher metadata echo must be suppressed without re-announcing.
+    assert!(
+        slave
+            .note_local("src", LocalEvent::Metadata(p("/src/data.bin")))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        slave
+            .note_local("src", LocalEvent::Changed(p("/src/data.bin")))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Symlink ApplyMetaOnly updates symlink mtime without following target.
+    let target = local.join("target.txt");
+    std::fs::write(&target, b"target").unwrap();
+    let target_mtime_before = std::fs::symlink_metadata(&target).unwrap().mtime();
+    let link_bytes = b"target.txt";
+    let link_hash = hash_bytes(link_bytes);
+    let mut bodies2 = MemoryContent::new();
+    bodies2.offer(link_hash, link_bytes.to_vec());
+    let mut slave2 = alice_slave(&sandbox, bodies2);
+    let local2 = slave2.checkout_local("src").unwrap().to_path_buf();
+    std::fs::write(local2.join("target.txt"), b"target").unwrap();
+    let link_v1 = FileMetadata::symlink(link_bytes.len() as u64, MTIME, 0o120777, link_hash);
+    slave2
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/alias"),
+            new: link_v1,
+            basis: None,
+        })
+        .unwrap();
+    let link_v2 = FileMetadata::symlink(link_bytes.len() as u64, new_mtime, 0o120777, link_hash);
+    slave2
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/alias"),
+            new: link_v2.clone(),
+            basis: None,
+        })
+        .unwrap();
+    let link_md = std::fs::symlink_metadata(local2.join("alias")).unwrap();
+    assert!(link_md.file_type().is_symlink());
+    assert_eq!(
+        link_md.mtime() * 1_000_000_000 + link_md.mtime_nsec(),
+        new_mtime
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&target).unwrap().mtime(),
+        target_mtime_before
+    );
+    assert_eq!(
+        slave2.last_synced("src", &p("/src/alias")).unwrap(),
+        Some(file_node(&link_v2))
+    );
+}
+
+#[test]
+fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
+    use arborsync_core::merkle::{DirChild, dir_node};
+    use arborsync_core::path::EntryName;
+    use arborsync_core::storage::CheckoutId;
+
+    let sandbox = SyncSandbox::new();
+    let child_bytes = b"nested-synced-file";
+    let child_hash = hash_bytes(child_bytes);
+    let mut bodies = MemoryContent::new();
+    bodies.offer(child_hash, child_bytes.to_vec());
+
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let cfg_path = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER)],
+    );
+    let store = mem_store();
+    let ck = CheckoutId::new("src");
+    let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone(), bodies).unwrap();
+
+    let dir_meta = FileMetadata::directory(MTIME, 0o040755);
+    let nested_meta = FileMetadata::directory(MTIME, 0o040755);
+    let child_meta = FileMetadata::file(child_bytes.len() as u64, MTIME, 0o100644, child_hash);
+    for (path, meta) in [
+        ("/src/dir", dir_meta.clone()),
+        ("/src/dir/nested", nested_meta.clone()),
+        ("/src/dir/nested/file.txt", child_meta.clone()),
+    ] {
+        slave
+            .handle(ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p(path),
+                new: meta,
+                basis: None,
+            })
+            .unwrap();
+    }
+
+    // Make child unreadable so any attempt to re-hash from disk during rename would fail/skip it.
+    let child_host = local.join("dir/nested/file.txt");
+    std::fs::set_permissions(&child_host, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // 1. Incoming remote directory rename: /src/dir -> /src/moved
+    slave
+        .handle(ProtocolMessage::Rename {
+            checkout_id: "src".into(),
+            from: p("/src/dir"),
+            to: p("/src/moved"),
+            from_basis: file_node(&dir_meta),
+            to_new: dir_meta.clone(),
+        })
+        .unwrap();
+
+    assert_eq!(slave.meta("src", &p("/src/dir")).unwrap(), None);
+    assert_eq!(slave.meta("src", &p("/src/dir/nested")).unwrap(), None);
+    assert_eq!(slave.meta("src", &p("/src/dir/nested/file.txt")).unwrap(), None);
+    assert_eq!(slave.last_synced("src", &p("/src/dir")).unwrap(), None);
+    assert_eq!(slave.last_synced("src", &p("/src/dir/nested")).unwrap(), None);
+    assert_eq!(
+        slave.last_synced("src", &p("/src/dir/nested/file.txt")).unwrap(),
+        None
+    );
+
+    assert_eq!(slave.meta("src", &p("/src/moved")).unwrap(), Some(dir_meta.clone()));
+    assert_eq!(
+        slave.meta("src", &p("/src/moved/nested")).unwrap(),
+        Some(nested_meta.clone())
+    );
+    assert_eq!(
+        slave.meta("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        Some(child_meta.clone())
+    );
+    assert_eq!(
+        slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        Some(file_node(&child_meta))
+    );
+    let expected_nested_node = dir_node(&[DirChild::File {
+        name: EntryName::parse("file.txt").unwrap(),
+        node: file_node(&child_meta),
+    }]);
+    let expected_dir_node = dir_node(&[DirChild::Directory {
+        name: EntryName::parse("nested").unwrap(),
+        node: expected_nested_node,
+    }]);
+    assert_eq!(store.get_dir_node(&ck, &p("/src/dir")).unwrap(), None);
+    assert_eq!(store.get_dir_node(&ck, &p("/src/dir/nested")).unwrap(), None);
+    assert_eq!(
+        store.get_dir_node(&ck, &p("/src/moved/nested")).unwrap(),
+        Some(expected_nested_node)
+    );
+    assert_eq!(
+        store.get_dir_node(&ck, &p("/src/moved")).unwrap(),
+        Some(expected_dir_node)
+    );
+
+    // 2. Local directory rename: /src/moved -> /src/local_moved
+    std::fs::rename(local.join("moved"), local.join("local_moved")).unwrap();
+    let out = slave
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/moved"),
+                to: p("/src/local_moved"),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(&out[..], [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/moved") && to == &p("/src/local_moved")),
+        "expected single Rename message, got {out:?}"
+    );
+    // Descendant last_synced moved immediately (no orphan at /src/moved/...), while /src/moved keeps its own until CasAccept.
+    assert_eq!(
+        slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        None
+    );
+    assert_eq!(
+        slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(),
+        Some(file_node(&child_meta))
+    );
+    assert_eq!(
+        slave.meta("src", &p("/src/local_moved/nested/file.txt")).unwrap(),
+        Some(child_meta.clone())
+    );
+    assert_eq!(store.get_dir_node(&ck, &p("/src/moved")).unwrap(), None);
+    assert_eq!(
+        store.get_dir_node(&ck, &p("/src/local_moved")).unwrap(),
+        Some(expected_dir_node)
+    );
+
+    // 3. CasReject on `to` undoes the directory rename back to /src/moved, restoring descendants and last_synced.
+    let winner_meta = FileMetadata::directory(MTIME + 1, 0o040755);
+    slave
+        .handle(ProtocolMessage::CasReject {
+            checkout_id: "src".into(),
+            path: p("/src/local_moved"),
+            current: Some(winner_meta),
+        })
+        .unwrap();
+    assert_eq!(
+        slave.meta("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        Some(child_meta.clone())
+    );
+    assert_eq!(
+        slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        Some(file_node(&child_meta))
+    );
+    assert_eq!(
+        slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(),
+        None
+    );
+    assert_eq!(
+        store.get_dir_node(&ck, &p("/src/moved")).unwrap(),
+        Some(expected_dir_node)
+    );
+
+    let _ = std::fs::set_permissions(
+        local.join("moved/nested/file.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    );
+}

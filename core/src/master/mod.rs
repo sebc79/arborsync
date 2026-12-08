@@ -1209,6 +1209,25 @@ impl<C: ContentHook> Master<C> {
         .map_err(MasterError::index)
     }
 
+    fn rename_index(
+        &mut self,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        to_new: &FileMetadata,
+        last_synced: index::LastSynced,
+    ) -> Result<(), MasterError> {
+        index::rename_subtree_with(
+            &self.store,
+            &CheckoutId::master(),
+            from,
+            to,
+            to_new,
+            last_synced,
+            &mut self.dirs,
+        )
+        .map_err(MasterError::index)
+    }
+
     fn fanout(&mut self, origin: &Origin, path: &CanonicalPath, payload: &Fanout) {
         for key in self.roster.interested(path) {
             if origin.committed(&key) {

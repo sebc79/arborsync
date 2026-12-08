@@ -120,12 +120,8 @@ impl<C: ContentHook> Slave<C> {
             return Err(err.into());
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
         self.index_ancestors(checkout_id, &to)?;
-        self.write_index(&ck, &to, Some(&to_new), index::LastSynced::AdoptLeaf)?;
-        if to_new.kind == EntryKind::Dir {
-            self.reindex_descendants(checkout_id, &to, index::LastSynced::AdoptLeaf)?;
-        }
+        self.rename_index(&ck, &from, &to, &to_new, index::LastSynced::AdoptLeaf)?;
         Ok(())
     }
 
@@ -190,12 +186,8 @@ impl<C: ContentHook> Slave<C> {
         }
 
         let ck = self.checkout(checkout_id)?.id.clone();
-        self.write_index(&ck, &from, None, index::LastSynced::Keep)?;
         self.index_ancestors(checkout_id, &to)?;
-        self.write_index(&ck, &to, Some(&found), index::LastSynced::Keep)?;
-        if found.kind == EntryKind::Dir {
-            self.reindex_descendants(checkout_id, &to, index::LastSynced::Keep)?;
-        }
+        self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
         self.pending_renames.insert(
             (checkout_id.into(), from.clone()),
             to.clone(),
@@ -208,25 +200,6 @@ impl<C: ContentHook> Slave<C> {
             from_basis,
             to_new: found,
         }]))
-    }
-
-    pub(super) fn reindex_descendants(
-        &mut self,
-        checkout_id: &str,
-        dir: &CanonicalPath,
-        last_synced: index::LastSynced,
-    ) -> Result<(), SlaveError> {
-        let central = self.checkout(checkout_id)?.central.clone();
-        let relative = strip_central(&central, dir)?;
-        let disk = self.walk_from(checkout_id, relative)?;
-        let ck = self.checkout(checkout_id)?.id.clone();
-        for (path, found) in disk {
-            if &path == dir {
-                continue;
-            }
-            self.write_index(&ck, &path, Some(&found), last_synced)?;
-        }
-        Ok(())
     }
 
     pub(super) fn clear_pending_rename(&mut self, checkout_id: &str, path: &CanonicalPath) {

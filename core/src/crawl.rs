@@ -14,8 +14,13 @@ use crate::protocol::ProtocolMessage;
 use crate::storage::CheckoutId;
 
 pub(crate) enum Walked {
-    Ready(CanonicalPath, FileMetadata),
+    Ready(CanonicalPath, FileMetadata, Option<FileMetadata>),
     Needs(HashNeed),
+}
+
+pub(crate) struct RescanEntry {
+    pub meta: FileMetadata,
+    pub expected: Option<FileMetadata>,
 }
 
 pub(crate) const STEP_BUDGET: usize = 64;
@@ -42,7 +47,7 @@ pub(crate) struct RescanWalk {
     pending: Vec<CanonicalPath>,
     open: Option<OpenDir>,
     inflight_stat: usize,
-    pub found: BTreeMap<CanonicalPath, FileMetadata>,
+    pub found: BTreeMap<CanonicalPath, RescanEntry>,
     pub awaiting_hash: HashSet<CanonicalPath>,
 }
 
@@ -194,6 +199,7 @@ impl RescanWalk {
         central: CanonicalPath,
         start_rel: CanonicalPath,
         start_meta: Option<FileMetadata>,
+        start_previous: Option<FileMetadata>,
     ) -> Result<Self, crate::path::PathError> {
         let mut found = BTreeMap::new();
         let mut pending = Vec::new();
@@ -203,7 +209,13 @@ impl RescanWalk {
             } else {
                 join_central(&central, start_rel.as_str().trim_start_matches('/'))?
             };
-            found.insert(start_path, meta);
+            found.insert(
+                start_path,
+                RescanEntry {
+                    meta,
+                    expected: start_previous,
+                },
+            );
             pending.push(start_rel);
         }
         Ok(Self {
@@ -301,8 +313,14 @@ impl RescanWalk {
                 if meta.kind == EntryKind::Dir {
                     self.pending.push(stat.rel_child);
                 }
-                self.found.insert(stat.child.clone(), meta.clone());
-                Ok(Some(Walked::Ready(stat.child, meta)))
+                self.found.insert(
+                    stat.child.clone(),
+                    RescanEntry {
+                        meta: meta.clone(),
+                        expected: stat.prior.clone(),
+                    },
+                );
+                Ok(Some(Walked::Ready(stat.child, meta, stat.prior)))
             }
             Inspected::NeedHash(host) => {
                 self.awaiting_hash.insert(stat.child.clone());

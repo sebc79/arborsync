@@ -227,10 +227,14 @@ impl<C: ContentHook> Master<C> {
     }
 
     fn apply_survey(&mut self, walk: &CentralWalk) -> Result<(), MasterError> {
-        let indexed = self
-            .store
-            .range_meta(&CheckoutId::master(), &CanonicalPath::root())
-            .map_err(MasterError::index)?;
+        let indexed: BTreeMap<CanonicalPath, FileMetadata> = {
+            let read_txn = self.store.begin_read().map_err(MasterError::index)?;
+            read_txn
+                .range_meta(&CheckoutId::master(), &CanonicalPath::root())
+                .map_err(MasterError::index)?
+                .into_iter()
+                .collect()
+        };
         let hashing: HashSet<_> = walk
             .needs
             .iter()
@@ -239,48 +243,99 @@ impl<C: ContentHook> Master<C> {
                 HashKey::Checkout { .. } => None,
             })
             .collect();
-        for (path, previous) in indexed {
-            if self.inside_wipe(&path) || walk.ready.contains_key(&path) || hashing.contains(&path)
+
+        let mut staged: Vec<StagedLocal> = Vec::new();
+        let mut removed_dirs: HashSet<CanonicalPath> = HashSet::new();
+        let ancestor_removed = |path: &CanonicalPath, removed: &HashSet<CanonicalPath>| {
+            !removed.is_empty() && path.ancestors().any(|anc| removed.contains(&anc))
+        };
+
+        for (path, previous) in &indexed {
+            if self.inside_wipe(path)
+                || walk.ready.contains_key(path)
+                || hashing.contains(path)
+                || ancestor_removed(path, &removed_dirs)
             {
                 continue;
             }
-            let host = canonical_to_host(&self.central_root, &path);
+            let host = canonical_to_host(&self.central_root, path);
             if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Gone {
                 continue;
             }
-            if self.meta(&path)?.is_none() {
-                continue;
+            if previous.kind == EntryKind::Dir {
+                removed_dirs.insert(path.clone());
             }
-            self.commit(&Origin::Local, &path, None, Some(&previous))?;
+            staged.push(StagedLocal {
+                path: path.clone(),
+                new: None,
+                previous: Some(previous.clone()),
+            });
         }
+
         for (path, found) in &walk.ready {
             if self.inside_wipe(path) {
                 continue;
             }
+            let current = indexed.get(path);
+            if current == Some(found) {
+                continue;
+            }
             let host = canonical_to_host(&self.central_root, path);
-            match meta::probe_presence(&host).map_err(MasterError::io(&host))? {
-                PathPresence::Gone => {
-                    if let Some(previous) = self.meta(path)? {
-                        self.commit(&Origin::Local, path, None, Some(&previous))?;
+            match meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))? {
+                Inspected::Absent => {
+                    if let Some(previous) = current {
+                        if !ancestor_removed(path, &removed_dirs) {
+                            if previous.kind == EntryKind::Dir {
+                                removed_dirs.insert(path.clone());
+                            }
+                            staged.push(StagedLocal {
+                                path: path.clone(),
+                                new: None,
+                                previous: Some(previous.clone()),
+                            });
+                        }
                     }
-                    continue;
                 }
-                PathPresence::Unreadable => continue,
-                PathPresence::Here => {}
+                Inspected::Ready(live) if &live == found => {
+                    staged.push(StagedLocal {
+                        path: path.clone(),
+                        new: Some(live),
+                        previous: current.cloned(),
+                    });
+                }
+                Inspected::Ready(_) | Inspected::NeedHash(_) | Inspected::Skipped => {}
             }
-            let Inspected::Ready(live) =
-                meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))?
-            else {
-                continue;
+        }
+
+        if staged.is_empty() {
+            return Ok(());
+        }
+        for row in &staged {
+            if row.new.is_none() {
+                self.drop_pending_under(&row.path);
+            }
+        }
+        let changes: Vec<index::LeafChange<'_>> = staged
+            .iter()
+            .map(|row| index::LeafChange {
+                path: &row.path,
+                meta: row.new.as_ref(),
+                last_synced: index::LastSynced::AdoptLeaf,
+            })
+            .collect();
+        self.write_indexes(changes)?;
+        for row in staged {
+            let payload = match (row.new, row.previous) {
+                (Some(new), previous) => Fanout::Announce {
+                    new,
+                    basis: previous.as_ref().map(file_node),
+                },
+                (None, Some(previous)) => Fanout::Remove {
+                    basis: file_node(&previous),
+                },
+                (None, None) => continue,
             };
-            if &live != found {
-                continue;
-            }
-            let current = self.meta(path)?;
-            if current.as_ref() == Some(&live) {
-                continue;
-            }
-            self.commit(&Origin::Local, path, Some(&live), current.as_ref())?;
+            self.fanout(&Origin::Local, &row.path, &payload);
         }
         Ok(())
     }
@@ -293,9 +348,6 @@ impl<C: ContentHook> Master<C> {
             return Ok(false);
         }
         let host = canonical_to_host(&self.central_root, path);
-        if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Here {
-            return Ok(false);
-        }
         match meta::inspect_for_hash(&host, need.previous.as_ref())
             .map_err(MasterError::io(&host))?
         {
@@ -406,42 +458,6 @@ impl<C: ContentHook> Master<C> {
             return Ok(());
         };
         self.commit(&Origin::Local, path, None, Some(&previous))
-    }
-
-    pub(super) fn walk_prefix(
-        &self,
-        start: &CanonicalPath,
-    ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, MasterError> {
-        let mut found = BTreeMap::new();
-        let start_prev = self.meta(start)?;
-        let start_host = canonical_to_host(&self.central_root, start);
-        if let Some(root) = meta::collect_for_rescan(&start_host, start_prev.as_ref())
-            .map_err(MasterError::io(&start_host))?
-        {
-            found.insert(start.clone(), root);
-        }
-        crate::crawl::walk_children(
-            &self.central_root,
-            &CanonicalPath::root(),
-            start,
-            true,
-            false,
-            true,
-            |p, err| MasterError::io(p)(err),
-            MasterError::from,
-            |child, host_child| {
-                let previous = self.meta(&child)?;
-                let Some(meta) = meta::collect_for_rescan(&host_child, previous.as_ref())
-                    .map_err(MasterError::io(&host_child))?
-                else {
-                    return Ok(false);
-                };
-                let is_dir = meta.kind == EntryKind::Dir;
-                found.insert(child, meta);
-                Ok(is_dir)
-            },
-        )?;
-        Ok(found)
     }
 }
 

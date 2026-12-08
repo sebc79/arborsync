@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::apply::ContentHook;
+use crate::crawl::RescanEntry;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
@@ -76,28 +77,47 @@ impl<C: ContentHook> Slave<C> {
             let HashKey::Checkout { id, path } = done.key else {
                 continue;
             };
-            self.finish_rescan_hash(&id, &path, &done.outcome);
             match done.outcome {
                 HashOutcome::File(found) => {
-                    if self.meta(&id, &path)?.as_ref() == Some(&found) {
+                    let current = self.meta(&id, &path)?;
+                    if current.as_ref() == Some(&found) {
+                        self.finish_rescan_hash(&id, &path, Some((found, current)));
                         continue;
                     }
-                    let current = self.meta(&id, &path)?;
                     if current.as_ref() != done.previous.as_ref() {
+                        self.finish_rescan_hash(&id, &path, None);
                         let plan = self.note_changed(&id, path)?;
                         self.pending_hash.extend(plan.hash);
                         out.extend(plan.send);
                         continue;
                     }
-                    if let Some(row) = self.stage_announce(&id, path, found)? {
+                    if let Some(row) = self.stage_announce(&id, path.clone(), found.clone())? {
+                        let expected = if row.dirty {
+                            Some(found.clone())
+                        } else {
+                            current
+                        };
+                        self.finish_rescan_hash(&id, &path, Some((found, expected)));
                         staged.push(row);
+                    } else {
+                        self.finish_rescan_hash(&id, &path, Some((found, current)));
                     }
                 }
                 HashOutcome::Absent => {
-                    out.extend(self.note_removed(&id, &path)?);
+                    self.finish_rescan_hash(&id, &path, None);
+                    if self.meta(&id, &path)?.as_ref() == done.previous.as_ref() {
+                        out.extend(self.note_removed(&id, &path)?);
+                    } else {
+                        let plan = self.note_changed(&id, path)?;
+                        self.pending_hash.extend(plan.hash);
+                        out.extend(plan.send);
+                    }
                 }
-                HashOutcome::Skipped => {}
+                HashOutcome::Skipped => {
+                    self.finish_rescan_hash(&id, &path, None);
+                }
                 HashOutcome::Io(kind) => {
+                    self.finish_rescan_hash(&id, &path, None);
                     log::warn!("hash {}: {kind}", path.as_str());
                 }
             }
@@ -145,7 +165,7 @@ impl<C: ContentHook> Slave<C> {
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
-        outcome: &HashOutcome,
+        entry: Option<(FileMetadata, Option<FileMetadata>)>,
     ) {
         let Some(walk) = self.crawl.front_rescan_mut() else {
             return;
@@ -154,8 +174,9 @@ impl<C: ContentHook> Slave<C> {
             return;
         }
         walk.awaiting_hash.remove(path);
-        if let HashOutcome::File(found) = outcome {
-            walk.found.insert(path.clone(), found.clone());
+        if let Some((meta, expected)) = entry {
+            walk.found
+                .insert(path.clone(), RescanEntry { meta, expected });
         }
     }
 
