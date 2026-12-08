@@ -236,8 +236,6 @@ pub struct Slave<C: ContentHook> {
     pending_hash: Vec<HashNeed>,
     dirs: HashMap<CheckoutId, index::DirChildren>,
     status: StatusLedger,
-    cas_since_dir_list: HashMap<String, u64>,
-    dir_list_sent: HashMap<(String, CanonicalPath, Option<EntryName>), u64>,
     subscribed: bool,
     served: PeerView,
     served_tx: Option<tokio::sync::watch::Sender<PeerView>>,
@@ -275,8 +273,6 @@ impl<C: ContentHook> Slave<C> {
             pending_hash: Vec::new(),
             dirs: HashMap::new(),
             status: StatusLedger::default(),
-            cas_since_dir_list: HashMap::new(),
-            dir_list_sent: HashMap::new(),
             subscribed: false,
             served: PeerView::Waiting,
             served_tx: None,
@@ -1248,10 +1244,6 @@ impl<C: ContentHook> Slave<C> {
         };
         self.write_last_synced(checkout_id, path, node, content)?;
         self.clear_pending_rename(checkout_id, path);
-        *self
-            .cas_since_dir_list
-            .entry(checkout_id.to_string())
-            .or_insert(0) += 1;
         Ok(())
     }
 
@@ -1857,36 +1849,7 @@ impl<C: ContentHook> Slave<C> {
             return Ok(Reply::Send(Vec::new()));
         }
         let path = if central.covers(&path) { path } else { central };
-        Ok(Reply::Send(vec![self.dir_list_request(
-            checkout_id,
-            path,
-            None,
-        )]))
-    }
-
-    fn cas_epoch(&self, checkout_id: &str) -> u64 {
-        self.cas_since_dir_list
-            .get(checkout_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    fn dir_list_request(
-        &mut self,
-        checkout_id: &str,
-        path: CanonicalPath,
-        after: Option<EntryName>,
-    ) -> ProtocolMessage {
-        let epoch = self.cas_epoch(checkout_id);
-        self.dir_list_sent.insert(
-            (checkout_id.to_string(), path.clone(), after.clone()),
-            epoch,
-        );
-        ProtocolMessage::DirListRequest {
-            checkout_id: checkout_id.into(),
-            path,
-            after,
-        }
+        Ok(Reply::Send(vec![dir_list_request(checkout_id, path)]))
     }
 
     fn on_dir_list(
@@ -1914,17 +1877,12 @@ impl<C: ContentHook> Slave<C> {
                 .or_insert((None, Some(child.clone())));
         }
 
-        let list_epoch = self
-            .dir_list_sent
-            .remove(&(checkout_id.clone(), path.clone(), after.clone()))
-            .unwrap_or(0);
         self.crawl.push_page(DirListPage::from_merge(
             checkout_id,
             path,
             after,
             more,
             page_end,
-            list_epoch,
             by_name,
         ));
         let plan = self.step_crawl(STEP_BUDGET)?;
@@ -2057,7 +2015,7 @@ impl<C: ContentHook> Slave<C> {
     }
 
     fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
-        let (checkout_id, parent, batch, next, list_epoch) = {
+        let (checkout_id, parent, batch, next) = {
             let Some(page) = self.crawl.front_page_mut() else {
                 return Ok(HashPlan::default());
             };
@@ -2066,7 +2024,6 @@ impl<C: ContentHook> Slave<C> {
             let after = page.after.clone();
             let more = page.more;
             let page_end = page.page_end.clone();
-            let list_epoch = page.list_epoch;
             let mut batch = Vec::new();
             let mut used = 0;
             while used < budget {
@@ -2095,7 +2052,7 @@ impl<C: ContentHook> Slave<C> {
             } else {
                 None
             };
-            (checkout_id, parent, batch, next, list_epoch)
+            (checkout_id, parent, batch, next)
         };
         self.crawl.pop_page_if_empty();
         let mut plan = HashPlan::default();
@@ -2106,17 +2063,10 @@ impl<C: ContentHook> Slave<C> {
                 &entry,
                 slave_child.as_ref(),
                 master_child.as_ref(),
-                list_epoch,
             )?);
         }
-        if let Some(ProtocolMessage::DirListRequest {
-            checkout_id,
-            path,
-            after,
-        }) = next
-        {
-            plan.send
-                .push(self.dir_list_request(&checkout_id, path, after));
+        if let Some(next) = next {
+            plan.send.push(next);
         }
         Ok(plan)
     }
@@ -2128,7 +2078,6 @@ impl<C: ContentHook> Slave<C> {
         entry: &str,
         slave_child: Option<&DirChild>,
         master_child: Option<&DirChild>,
-        list_epoch: u64,
     ) -> Result<HashPlan, SlaveError> {
         let child_path = join_central(path, entry)?;
         let last_synced = self.last_synced(checkout_id, &child_path)?;
@@ -2144,10 +2093,7 @@ impl<C: ContentHook> Slave<C> {
             local_file,
         ) {
             WalkAction::Matched => {}
-            WalkAction::Recurse => {
-                plan.send
-                    .push(self.dir_list_request(checkout_id, child_path, None))
-            }
+            WalkAction::Recurse => plan.send.push(dir_list_request(checkout_id, child_path)),
             WalkAction::Pull => {
                 if self.crawl.rescanning(checkout_id)
                     && self.rescan_path_unindexed_or_dirty(
@@ -2176,8 +2122,7 @@ impl<C: ContentHook> Slave<C> {
                         Instant::now(),
                     );
                 }
-                plan.send
-                    .push(self.dir_list_request(checkout_id, child_path.clone(), None));
+                plan.send.push(dir_list_request(checkout_id, child_path));
             }
             WalkAction::AnnounceCreate | WalkAction::AnnounceCas => {
                 if master_child.is_none() && last_synced.is_some() && local_file == last_synced {
@@ -2188,22 +2133,14 @@ impl<C: ContentHook> Slave<C> {
                     .as_ref()
                     .is_some_and(|meta| meta.kind == EntryKind::Dir);
                 if walk_dir {
-                    plan.append(self.note_changed(checkout_id, child_path.clone())?);
-                    plan.send
-                        .push(self.dir_list_request(checkout_id, child_path.clone(), None));
+                    plan.append(self.note_path(checkout_id, child_path.clone(), false, false)?);
+                    plan.send.push(dir_list_request(checkout_id, child_path));
                 } else {
                     plan.append(self.note_changed(checkout_id, child_path)?);
                 }
             }
             WalkAction::DropLocal => {
                 self.drop_local(checkout_id, &child_path, local_meta.as_ref())?;
-            }
-            WalkAction::AnnounceDelete => {
-                if self.cas_epoch(checkout_id) > list_epoch || self.crawl.rescanning(checkout_id) {
-                    return Ok(plan);
-                }
-                plan.send
-                    .extend(self.reconcile_delete(checkout_id, &child_path)?);
             }
         }
         Ok(plan)
@@ -2800,6 +2737,14 @@ fn reject_resolved_locals(locals: &HashMap<String, PathBuf>) -> Result<(), Slave
         }
     }
     Ok(())
+}
+
+fn dir_list_request(checkout_id: &str, path: CanonicalPath) -> ProtocolMessage {
+    ProtocolMessage::DirListRequest {
+        checkout_id: checkout_id.into(),
+        path,
+        after: None,
+    }
 }
 
 fn is_reserved(central: &CanonicalPath, path: &CanonicalPath) -> bool {

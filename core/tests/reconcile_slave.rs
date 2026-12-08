@@ -600,6 +600,46 @@ fn dir_list_slave_only_nested_dir_announces_the_nested_file() {
 }
 
 #[test]
+fn dir_list_slave_only_nested_dir_does_not_duplicate_announces() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    sandbox.tree(&local).file("a/b/c/leaf.txt", b"leaf");
+    slave.rescan("src").unwrap();
+
+    let mut queue = std::collections::VecDeque::from([p("/src")]);
+    let mut announced = Vec::new();
+    while let Some(dir) = queue.pop_front() {
+        let reply = slave
+            .handle(ProtocolMessage::DirListResponse {
+                checkout_id: "src".into(),
+                path: dir,
+                after: None,
+                entries: vec![],
+                more: false,
+            })
+            .unwrap();
+        for msg in send_and_drain(&mut slave, reply) {
+            match msg {
+                ProtocolMessage::FileAnnounce { path, .. } => announced.push(path),
+                ProtocolMessage::DirListRequest { path, .. } => queue.push_back(path),
+                other => panic!("unexpected message during nested walk: {other:?}"),
+            }
+        }
+    }
+
+    assert_eq!(
+        announced,
+        vec![
+            p("/src/a"),
+            p("/src/a/b"),
+            p("/src/a/b/c"),
+            p("/src/a/b/c/leaf.txt"),
+        ]
+    );
+}
+
+#[test]
 fn dir_list_slave_only_with_last_synced_equal_local_announces() {
     let sandbox = SyncSandbox::new();
     let hello = b"hello";

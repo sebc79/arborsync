@@ -8,7 +8,6 @@ pub enum WalkAction {
     Recurse,
     Pull,
     AnnounceCreate,
-    AnnounceDelete,
     AnnounceCas,
     /// Slave-only under a restore epoch. Steady reconcile still announces that path.
     DropLocal,

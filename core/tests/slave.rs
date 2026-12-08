@@ -15,7 +15,7 @@ use arborsync_core::slave::{
     decide_master_won_delete,
 };
 use arborsync_core::test_support::{
-    MASTER_PIN as MASTER, MTIME, SyncSandbox, alice_slave, mem_store, name, p,
+    MASTER_PIN as MASTER, MTIME, SyncSandbox, alice_slave, mem_store, p,
 };
 
 fn file(byte: u8) -> FileMetadata {
@@ -1433,130 +1433,6 @@ fn cas_reject_adopts_a_winner_of_a_different_kind() {
         slave.meta("src", &p("/src/hello.txt")).unwrap(),
         Some(winner)
     );
-}
-
-#[test]
-fn cas_accept_during_dir_list_walk_skips_stale_delete() {
-    let sandbox = SyncSandbox::new();
-    let hello = b"hello";
-    let hash = hash_bytes(hello);
-    let mut bodies = MemoryContent::new();
-    bodies.offer(hash, hello.to_vec());
-    let mut slave = alice_slave(&sandbox, bodies);
-    let new = FileMetadata::file(hello.len() as u64, MTIME, 0o100644, hash);
-    match slave
-        .handle(ProtocolMessage::FileAnnounce {
-            checkout_id: "src".into(),
-            path: p("/src/zzz.txt"),
-            new: new.clone(),
-            basis: None,
-        })
-        .unwrap()
-    {
-        Reply::Send(msgs) => assert!(msgs.is_empty()),
-        other => panic!("expected empty Send, got {other:?}"),
-    }
-    assert_eq!(
-        slave.last_synced("src", &p("/src/zzz.txt")).unwrap(),
-        Some(file_node(&new))
-    );
-
-    let fillers: Vec<_> = (0..64)
-        .map(|i| arborsync_core::merkle::DirChild::File {
-            name: name(&format!("a{i:02}")),
-            node: file_node(&FileMetadata::file(
-                1,
-                MTIME,
-                0o100644,
-                ContentHash::from_bytes([i as u8; 32]),
-            )),
-        })
-        .collect();
-    match slave
-        .handle(ProtocolMessage::DirListResponse {
-            checkout_id: "src".into(),
-            path: p("/src"),
-            after: None,
-            entries: fillers,
-            more: false,
-        })
-        .unwrap()
-    {
-        Reply::Send(_) => {}
-        other => panic!("expected Send, got {other:?}"),
-    }
-
-    slave
-        .handle(ProtocolMessage::CasAccept {
-            checkout_id: "src".into(),
-            path: p("/src/zzz.txt"),
-            file_node: Some(file_node(&new)),
-        })
-        .unwrap();
-
-    let rest = slave.crawl_step().unwrap();
-    assert!(
-        !rest.iter().any(|msg| {
-            matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/zzz.txt"))
-        }),
-        "CasAccept during the walk must keep deletes_stale live; got {rest:?}"
-    );
-}
-
-#[test]
-fn a_later_dir_list_request_does_not_refresh_an_older_page() {
-    let sandbox = SyncSandbox::new();
-    let local = sandbox.add_checkout("dev-alice", "src");
-    std::fs::create_dir(local.join("d")).unwrap();
-    std::fs::write(local.join("z.txt"), b"hello").unwrap();
-    let cfg_path = sandbox.write_slave_config(
-        "dev-alice",
-        vec![CheckoutConfig {
-            id: "src".into(),
-            central: "/src".into(),
-            local: local.to_string_lossy().into_owned(),
-        }],
-        vec![format_hex_key(&MASTER)],
-    );
-    let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let mut slave = Slave::open(cfg, mem_store(), MemoryContent::new()).unwrap();
-    slave.rescan("src").unwrap();
-    let node = file_node(&slave.meta("src", &p("/src/z.txt")).unwrap().unwrap());
-    slave
-        .handle(ProtocolMessage::CasAccept {
-            checkout_id: "src".into(),
-            path: p("/src/z.txt"),
-            file_node: Some(node),
-        })
-        .unwrap();
-
-    let reply = slave
-        .handle(ProtocolMessage::DirListResponse {
-            checkout_id: "src".into(),
-            path: p("/src"),
-            after: None,
-            entries: vec![arborsync_core::merkle::DirChild::Directory {
-                name: name("d"),
-                node: arborsync_core::hash::DirNode::from_bytes([9; 32]),
-            }],
-            more: false,
-        })
-        .unwrap();
-    let Reply::Send(msgs) = reply else {
-        panic!("expected Send");
-    };
-    assert!(
-        msgs.iter()
-            .any(|msg| matches!(msg, ProtocolMessage::DirListRequest { path, .. } if path == &p("/src/d"))),
-        "nested listing should be requested, got {msgs:?}"
-    );
-    assert!(
-        !msgs
-            .iter()
-            .any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
-        "stale page must not delete z.txt after a nested request, got {msgs:?}"
-    );
-    assert!(local.join("z.txt").is_file());
 }
 
 #[test]
