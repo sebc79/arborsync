@@ -577,9 +577,10 @@ fn path_dump_shows_a_master_file_on_disk_and_in_the_index() {
     assert!(dumped.contains("index=file "), "{dumped}");
     assert!(dumped.contains("disk_index=match\n"), "{dumped}");
 
+    let expected_host = host.canonicalize().unwrap();
     let by_canonical = path_stdout(&config, "/src/hello.txt");
     assert!(
-        by_canonical.contains(&format!("host={}\n", host.display())),
+        by_canonical.contains(&format!("host={}\n", expected_host.display())),
         "{by_canonical}"
     );
 
@@ -646,10 +647,11 @@ fn path_dump_shows_a_slave_checkout_file() {
     assert!(dumped.contains("central=/src/hello.txt\n"), "{dumped}");
     assert!(dumped.contains("disk_index=match\n"), "{dumped}");
 
+    let expected_host = host.canonicalize().unwrap();
     let by_canonical = path_stdout(&config, "/src/hello.txt");
     assert!(by_canonical.contains("checkout=src\n"), "{by_canonical}");
     assert!(
-        by_canonical.contains(&format!("host={}\n", host.display())),
+        by_canonical.contains(&format!("host={}\n", expected_host.display())),
         "{by_canonical}"
     );
 }
