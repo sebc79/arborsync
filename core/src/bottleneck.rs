@@ -32,22 +32,20 @@ pub enum Stage {
     Unobserved = 10,
 }
 
-const STAGES: [(Stage, &str); 10] = [
-    (Stage::Hashing, "hashing"),
-    (Stage::Uplink, "uplink"),
-    (Stage::OriginBytes, "origin_bytes"),
-    (Stage::FulfillRead, "fulfill_read"),
-    (Stage::FulfillParked, "fulfill_parked"),
-    (Stage::ApplyWrite, "apply_write"),
-    (Stage::Fanout, "fanout"),
-    (Stage::FanoutDropped, "fanout_dropped"),
-    (Stage::Reconcile, "reconcile"),
-    (Stage::Unobserved, "unobserved"),
-];
-
 impl Stage {
     pub fn as_str(self) -> &'static str {
-        STAGES[self as usize - 1].1
+        match self {
+            Self::Hashing => "hashing",
+            Self::Uplink => "uplink",
+            Self::OriginBytes => "origin_bytes",
+            Self::FulfillRead => "fulfill_read",
+            Self::FulfillParked => "fulfill_parked",
+            Self::ApplyWrite => "apply_write",
+            Self::Fanout => "fanout",
+            Self::FanoutDropped => "fanout_dropped",
+            Self::Reconcile => "reconcile",
+            Self::Unobserved => "unobserved",
+        }
     }
 
     fn code(self) -> u8 {
@@ -55,9 +53,19 @@ impl Stage {
     }
 
     fn from_code(code: u8) -> Option<Self> {
-        code.checked_sub(1)
-            .and_then(|idx| STAGES.get(idx as usize))
-            .map(|(stage, _)| *stage)
+        match code {
+            1 => Some(Self::Hashing),
+            2 => Some(Self::Uplink),
+            3 => Some(Self::OriginBytes),
+            4 => Some(Self::FulfillRead),
+            5 => Some(Self::FulfillParked),
+            6 => Some(Self::ApplyWrite),
+            7 => Some(Self::Fanout),
+            8 => Some(Self::FanoutDropped),
+            9 => Some(Self::Reconcile),
+            10 => Some(Self::Unobserved),
+            _ => None,
+        }
     }
 
     fn refines(self, coarse: Stage) -> bool {
@@ -78,6 +86,7 @@ impl Stage {
 pub struct Wait {
     pub stage: Stage,
     pub since: Instant,
+    pub base_age: Duration,
     pub depth: usize,
     pub peer: Option<String>,
     pub source: Source,
@@ -103,10 +112,21 @@ impl Wait {
         Self {
             stage,
             since,
+            base_age: Duration::ZERO,
             depth,
             peer: None,
             source: Source::Local,
         }
+    }
+
+    pub fn with_base_age(mut self, base_age: Duration) -> Self {
+        self.base_age = base_age;
+        self
+    }
+
+    pub fn age_at(&self, now: Instant) -> Duration {
+        self.base_age
+            .saturating_add(now.saturating_duration_since(self.since))
     }
 
     pub fn about(mut self, peer: &str) -> Self {
@@ -329,18 +349,19 @@ pub fn verdict(candidates: &[Wait], now: Instant) -> Bottleneck {
             .any(|other| wait.peer == other.peer && wait.stage.shadowed_by(other.stage))
     };
 
-    let Some(winner) = oldest(candidates.iter().filter(|wait| !shadowed(wait))) else {
+    let Some(winner) = oldest(candidates.iter().filter(|wait| !shadowed(wait)), now) else {
         return Bottleneck::None;
     };
     let refined = oldest(
         candidates
             .iter()
             .filter(|wait| wait.peer == winner.peer && wait.stage.refines(winner.stage)),
+        now,
     );
     let chosen = refined.unwrap_or(winner);
     Bottleneck::At {
         stage: chosen.stage,
-        age: now.saturating_duration_since(chosen.since),
+        age: chosen.age_at(now),
         depth: chosen.depth,
         peer: chosen.peer,
         source: chosen.source,
@@ -404,14 +425,13 @@ impl Gauge {
         })
     }
 
-    /// Rebase this age onto the receiver clock. `None` when the peer reported no bottleneck.
+    /// Rebase this age onto the receiver clock without subtracting from `Instant`.
+    /// `None` when the peer reported no bottleneck.
     pub fn wait(&self, peer: &str, received: Instant, now: Instant) -> Option<Wait> {
         let stage = self.stage?;
-        let since = received
-            .checked_sub(Duration::from_millis(self.age_ms.into()))
-            .unwrap_or(received);
         Some(
-            Wait::new(stage, since, self.depth as usize)
+            Wait::new(stage, received, self.depth as usize)
+                .with_base_age(Duration::from_millis(self.age_ms.into()))
                 .about(peer)
                 .via(Source::Gauge {
                     received: now.saturating_duration_since(received),
@@ -442,9 +462,15 @@ impl Hint {
     }
 }
 
-fn oldest<'a>(waits: impl Iterator<Item = &'a Wait>) -> Option<Wait> {
+fn oldest<'a>(waits: impl Iterator<Item = &'a Wait>, now: Instant) -> Option<Wait> {
     waits
-        .min_by(|a, b| (a.since, &a.peer).cmp(&(b.since, &b.peer)))
+        .min_by(|a, b| {
+            (std::cmp::Reverse(a.age_at(now)), &a.peer, a.stage.code()).cmp(&(
+                std::cmp::Reverse(b.age_at(now)),
+                &b.peer,
+                b.stage.code(),
+            ))
+        })
         .cloned()
 }
 
@@ -836,5 +862,75 @@ mod tests {
             assert_ne!(stage.code(), 0, "{}", stage.as_str());
             assert_eq!(Stage::from_code(stage.code()), Some(stage));
         }
+    }
+
+    #[test]
+    fn gauge_age_larger_than_uptime_does_not_collapse_to_zero() {
+        let now = Instant::now();
+        let gauge = Gauge {
+            seq: 9,
+            stage: Some(Stage::FulfillParked),
+            age_ms: u32::MAX,
+            depth: 7,
+            parked: 7,
+            sending: 1,
+            pending: 0,
+        };
+        let wait = gauge
+            .wait("dev-alice", now, now)
+            .expect("staged gauge produces a wait");
+        // Must not subtract age_ms from Instant (which can underflow boot time and collapse to 0s).
+        assert_eq!(wait.since, now);
+        let expected_age = Duration::from_millis(u32::MAX as u64);
+        assert_eq!(wait.age_at(now), expected_age);
+
+        let later = now + Duration::from_secs(2);
+        let wait_later = gauge.wait("dev-alice", now, later).unwrap();
+        assert_eq!(
+            verdict(&[wait_later], later),
+            Bottleneck::At {
+                stage: Stage::FulfillParked,
+                age: expected_age + Duration::from_secs(2),
+                depth: 7,
+                peer: Some("dev-alice".into()),
+                source: Source::Gauge {
+                    received: Duration::from_secs(2),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn equal_age_tie_breaking_is_deterministic_by_stage_code() {
+        let now = Instant::now();
+        let since = ago(now, 10);
+        let fanout = Wait::new(Stage::Fanout, since, 4).about("dev-alice");
+        let uplink = Wait::new(Stage::Uplink, since, 2).about("dev-alice");
+
+        let ab = verdict(&[fanout.clone(), uplink.clone()], now);
+        let ba = verdict(&[uplink, fanout], now);
+        assert_eq!(ab, ba);
+        assert!(
+            matches!(ab, Bottleneck::At { stage: Stage::Uplink, .. }),
+            "lower stage.code() must win tie: {ab:?}"
+        );
+
+        // Also test equal age between a local wait and a gauge wait with different `since`.
+        let local_fanout = Wait::new(Stage::Fanout, ago(now, 43), 1).about("dev-alice");
+        let gauge_uplink = Gauge {
+            seq: 1,
+            stage: Some(Stage::Uplink),
+            age_ms: 41_000,
+            depth: 2,
+            parked: 0,
+            sending: 0,
+            pending: 0,
+        }
+        .wait("dev-alice", ago(now, 2), now)
+        .unwrap();
+        let lg = verdict(&[local_fanout.clone(), gauge_uplink.clone()], now);
+        let gl = verdict(&[gauge_uplink, local_fanout], now);
+        assert_eq!(lg, gl);
+        assert!(matches!(lg, Bottleneck::At { stage: Stage::Uplink, .. }));
     }
 }

@@ -6,51 +6,70 @@ use arborsync_core::keys::format_hex_key;
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{self, EntryKind, FileMetadata};
 use arborsync_core::path::{
-    CanonicalPath, canonical_to_host, host_to_canonical, local_to_canonical, strip_central,
+    CanonicalPath, canonical_to_host, host_to_canonical, local_to_canonical,
+    resolve_existing_ancestor, strip_central,
 };
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::{LoadedMaster, LoadedSlave};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigRole {
+    Master,
+    Slave,
+}
+
+fn detect_config_role(text: &str) -> anyhow::Result<ConfigRole> {
+    let table: toml::Table = toml::from_str(text).context("parse TOML config")?;
+    let is_master = table.contains_key("central_root");
+    let is_slave = table.contains_key("slave_id");
+    match (is_master, is_slave) {
+        (true, false) => Ok(ConfigRole::Master),
+        (false, true) => Ok(ConfigRole::Slave),
+        (true, true) => anyhow::bail!("config contains both central_root and slave_id"),
+        (false, false) => anyhow::bail!("config is neither a master nor a slave config"),
+    }
+}
 
 pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
     let config_path = config.unwrap_or_else(|| PathBuf::from(crate::DEFAULT_MASTER_CONFIG));
     let text = fs::read_to_string(&config_path)
         .with_context(|| format!("read {}", config_path.display()))?;
+    let role_kind = detect_config_role(&text)
+        .with_context(|| format!("inspect {}", config_path.display()))?;
     let (role, root_key, root_val, db_path, checkout_label, checkout, central, host) =
-        if text.contains("central_root") {
-            let cfg = LoadedMaster::load(&config_path)
-                .with_context(|| format!("load {}", config_path.display()))?;
-            let root = existing_root(cfg.central_root());
-            let (central, host) = master_path(&root, &path)?;
-            (
-                "master",
-                "central_root",
-                root,
-                cfg.db_path().to_path_buf(),
-                "-".to_string(),
-                CheckoutId::master(),
-                central,
-                host,
-            )
-        } else if text.contains("slave_id") {
-            let cfg = LoadedSlave::load(&config_path)
-                .with_context(|| format!("load {}", config_path.display()))?;
-            let (checkout, central, host, local) = slave_path(&cfg, &path)?;
-            let label = checkout.as_str().to_string();
-            (
-                "slave",
-                "local",
-                local,
-                cfg.db_path().to_path_buf(),
-                label,
-                checkout,
-                central,
-                host,
-            )
-        } else {
-            anyhow::bail!(
-                "{} is neither a master nor a slave config",
-                config_path.display()
-            );
+        match role_kind {
+            ConfigRole::Master => {
+                let cfg = LoadedMaster::load(&config_path)
+                    .with_context(|| format!("load {}", config_path.display()))?;
+                let root = existing_root(cfg.central_root());
+                let (central, host) = master_path(&root, &path)?;
+                (
+                    "master",
+                    "central_root",
+                    root,
+                    cfg.db_path().to_path_buf(),
+                    "-".to_string(),
+                    CheckoutId::master(),
+                    central,
+                    host,
+                )
+            }
+            ConfigRole::Slave => {
+                let cfg = LoadedSlave::load(&config_path)
+                    .with_context(|| format!("load {}", config_path.display()))?;
+                let (checkout, central, host, local) = slave_path(&cfg, &path)?;
+                let label = checkout.as_str().to_string();
+                (
+                    "slave",
+                    "local",
+                    local,
+                    cfg.db_path().to_path_buf(),
+                    label,
+                    checkout,
+                    central,
+                    host,
+                )
+            }
         };
     let snap = snapshot(&db_path)?;
     println!("role={role}");
@@ -62,17 +81,10 @@ pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
 }
 
 struct Snapshot {
+    // Declared before `_copy` so redb closes the file handle before TempPath unlinks it.
     store: RedbStorage,
     label: &'static str,
-    copy: Option<PathBuf>,
-}
-
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        if let Some(path) = self.copy.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
+    _copy: Option<tempfile::TempPath>,
 }
 
 fn snapshot(db: &Path) -> anyhow::Result<Snapshot> {
@@ -80,18 +92,25 @@ fn snapshot(db: &Path) -> anyhow::Result<Snapshot> {
         Ok(store) => Ok(Snapshot {
             store,
             label: "live",
-            copy: None,
+            _copy: None,
         }),
         Err(err) if err.is_index_locked() => {
-            let copy =
-                std::env::temp_dir().join(format!("arborsync-path-{}.redb", std::process::id()));
-            fs::copy(db, &copy).with_context(|| format!("copy locked index {}", db.display()))?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix("arborsync-path-")
+                .suffix(".redb")
+                .tempfile()
+                .context("create temporary index snapshot")?;
+            let mut src = fs::File::open(db)
+                .with_context(|| format!("open locked index {}", db.display()))?;
+            std::io::copy(&mut src, tmp.as_file_mut())
+                .with_context(|| format!("copy locked index {}", db.display()))?;
+            let copy = tmp.into_temp_path();
             let store = RedbStorage::open_existing(&copy)
                 .with_context(|| format!("open copy of {}", db.display()))?;
             Ok(Snapshot {
                 store,
                 label: "copy",
-                copy: Some(copy),
+                _copy: Some(copy),
             })
         }
         Err(err) => Err(err).with_context(|| format!("open index {}", db.display())),
@@ -276,7 +295,7 @@ fn canonical_arg(arg: &Path) -> anyhow::Result<CanonicalPath> {
 }
 
 fn existing_root(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    resolve_existing_ancestor(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn normalize_host(path: &Path) -> anyhow::Result<PathBuf> {
@@ -287,20 +306,83 @@ fn normalize_host(path: &Path) -> anyhow::Result<PathBuf> {
             .context("current directory")?
             .join(path)
     };
-    if abs.exists() {
-        return abs
-            .canonicalize()
-            .with_context(|| format!("canonicalize {}", abs.display()));
-    }
-    let mut out = PathBuf::new();
+    let mut lexical = PathBuf::new();
     for component in abs.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                lexical.pop();
             }
-            other => out.push(other.as_os_str()),
+            other => lexical.push(other.as_os_str()),
         }
     }
-    Ok(out)
+    let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name()) else {
+        return Ok(lexical);
+    };
+    let resolved_parent =
+        resolve_existing_ancestor(parent).unwrap_or_else(|_| parent.to_path_buf());
+    Ok(resolved_parent.join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_role_detection_ignores_comments_and_string_values() {
+        let slave_with_comment = r#"
+# central_root = "/srv/sync"
+slave_id = "central_root"
+master_addr = "127.0.0.1:4433"
+"#;
+        assert_eq!(
+            detect_config_role(slave_with_comment).unwrap(),
+            ConfigRole::Slave
+        );
+
+        let master_with_comment = r#"
+# slave_id = "dev-alice"
+central_root = "/srv/sync"
+listen_addr = "0.0.0.0:4433"
+"#;
+        assert_eq!(
+            detect_config_role(master_with_comment).unwrap(),
+            ConfigRole::Master
+        );
+
+        assert!(detect_config_role("log_level = \"info\"\n").is_err());
+        assert!(
+            detect_config_role("central_root = \"/srv\"\nslave_id = \"a\"\n").is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_host_preserves_leaf_symlink_and_resolves_parent_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_dir = fs::canonicalize(dir.path()).unwrap();
+        let target = dir.path().join("real.txt");
+        fs::write(&target, b"hello").unwrap();
+
+        let link = dir.path().join("leaf-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            normalize_host(&link).unwrap(),
+            canonical_dir.join("leaf-link"),
+            "leaf symlink must not be followed"
+        );
+
+        let dangling = dir.path().join("dangling-link");
+        std::os::unix::fs::symlink("/no/such/target/anywhere", &dangling).unwrap();
+        assert_eq!(
+            normalize_host(&dangling).unwrap(),
+            canonical_dir.join("dangling-link")
+        );
+
+        let missing = dir.path().join("missing-sub").join("file.txt");
+        assert_eq!(
+            normalize_host(&missing).unwrap(),
+            canonical_dir.join("missing-sub").join("file.txt")
+        );
+    }
 }

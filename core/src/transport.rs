@@ -88,18 +88,31 @@ pub enum TransportError {
     Closed,
 }
 
+const DEFAULT_MAX_TRACKED_IPS: usize = 4096;
+const ATTEMPT_PRUNE_EVERY: usize = 256;
+
 pub struct AttemptLimiter {
     window: Duration,
     max: u32,
+    max_tracked_ips: usize,
     hits: HashMap<IpAddr, Vec<Instant>>,
+    last_prune: Option<Instant>,
+    ops_since_prune: usize,
 }
 
 impl AttemptLimiter {
     pub fn new(max_per_window: u32) -> Self {
+        Self::with_cap(max_per_window, DEFAULT_MAX_TRACKED_IPS)
+    }
+
+    pub fn with_cap(max_per_window: u32, max_tracked_ips: usize) -> Self {
         Self {
             window: Duration::from_secs(60),
             max: max_per_window,
+            max_tracked_ips,
             hits: HashMap::new(),
+            last_prune: None,
+            ops_since_prune: 0,
         }
     }
 
@@ -108,27 +121,72 @@ impl AttemptLimiter {
     }
 
     pub fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
-        self.prune(now);
         if self.max == 0 {
             return false;
         }
-        let hits = self.hits.entry(ip).or_default();
-        if hits.len() as u32 >= self.max {
+        self.maybe_prune_all(now);
+        self.prune_ip(ip, now);
+        if let Some(hits) = self.hits.get_mut(&ip) {
+            if hits.len() as u32 >= self.max {
+                return false;
+            }
+            hits.push(now);
+            return true;
+        }
+        if self.max_tracked_ips == 0 {
             return false;
         }
-        hits.push(now);
+        if self.hits.len() >= self.max_tracked_ips {
+            self.prune_all(now);
+            if self.hits.len() >= self.max_tracked_ips {
+                if let Some(evict) = self
+                    .hits
+                    .iter()
+                    .min_by_key(|(_, times)| times.last().copied())
+                    .map(|(&addr, _)| addr)
+                {
+                    self.hits.remove(&evict);
+                }
+            }
+        }
+        self.hits.insert(ip, vec![now]);
         true
     }
 
-    fn prune(&mut self, now: Instant) {
+    fn prune_ip(&mut self, ip: IpAddr, now: Instant) {
+        if let Some(hits) = self.hits.get_mut(&ip) {
+            hits.retain(|t| now.saturating_duration_since(*t) < self.window);
+            if hits.is_empty() {
+                self.hits.remove(&ip);
+            }
+        }
+    }
+
+    fn maybe_prune_all(&mut self, now: Instant) {
+        self.ops_since_prune += 1;
+        let time_due = self
+            .last_prune
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.window);
+        if time_due || self.ops_since_prune >= ATTEMPT_PRUNE_EVERY {
+            self.prune_all(now);
+        }
+    }
+
+    fn prune_all(&mut self, now: Instant) {
+        self.last_prune = Some(now);
+        self.ops_since_prune = 0;
         self.hits.retain(|_, hits| {
-            hits.retain(|t| now.duration_since(*t) < self.window);
+            hits.retain(|t| now.saturating_duration_since(*t) < self.window);
             !hits.is_empty()
         });
     }
 
     pub fn limited(&mut self, ip: IpAddr, now: Instant) -> bool {
-        self.prune(now);
+        if self.max == 0 {
+            return true;
+        }
+        self.maybe_prune_all(now);
+        self.prune_ip(ip, now);
         self.hits
             .get(&ip)
             .is_some_and(|hits| hits.len() as u32 >= self.max)
@@ -677,6 +735,62 @@ mod attempt_limiter_tests {
         assert!(!limiter.hits.contains_key(&idle));
         assert_eq!(limiter.hits.len(), 1);
         assert!(!limiter.limited(idle, later));
+    }
+
+    #[test]
+    fn zero_max_always_limits_and_denies() {
+        let mut limiter = AttemptLimiter::new(0);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let t0 = Instant::now();
+        assert!(limiter.limited(ip, t0));
+        assert!(!limiter.allow(ip, t0));
+        assert!(limiter.hits.is_empty());
+
+        limiter.set_max(2);
+        assert!(!limiter.limited(ip, t0));
+        assert!(limiter.allow(ip, t0));
+        limiter.set_max(0);
+        assert!(limiter.limited(ip, t0));
+    }
+
+    #[test]
+    fn ip_table_stays_bounded_at_cap_and_evicts_expired_first() {
+        let cap = 4;
+        let mut limiter = AttemptLimiter::with_cap(5, cap);
+        let t0 = Instant::now();
+
+        let expired_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let expired_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        assert!(limiter.allow(expired_a, t0));
+        assert!(limiter.allow(expired_b, t0));
+
+        let t_mid = t0 + Duration::from_secs(40);
+        let active_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let active_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
+        assert!(limiter.allow(active_a, t_mid));
+        assert!(limiter.allow(active_b, t_mid));
+        assert_eq!(limiter.hits.len(), cap);
+
+        // At t0 + 61s, expired_a and expired_b have left the window while active_a/b remain.
+        let t_later = t0 + Duration::from_secs(61);
+        let newcomer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        assert!(limiter.allow(newcomer, t_later));
+        assert!(!limiter.hits.contains_key(&expired_a));
+        assert!(!limiter.hits.contains_key(&expired_b));
+        assert!(limiter.hits.contains_key(&active_a));
+        assert!(limiter.hits.contains_key(&active_b));
+        assert!(limiter.hits.contains_key(&newcomer));
+
+        // Flooding many distinct active IPs within the same window never exceeds cap.
+        for octet in 10u8..60u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 1, octet));
+            assert!(limiter.allow(ip, t_later + Duration::from_millis(u64::from(octet))));
+            assert!(
+                limiter.hits.len() <= cap,
+                "tracked IPs {} exceeded cap {cap}",
+                limiter.hits.len()
+            );
+        }
     }
 
     #[test]

@@ -27,9 +27,8 @@ redb = "2"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", features = ["serde"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 
 [package]
@@ -53,8 +52,6 @@ log.workspace = true
 notify.workspace = true
 notify-debouncer-full.workspace = true
 quinn.workspace = true
-tokio.workspace = true
-
-[dev-dependencies]
-arborsync-core.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true

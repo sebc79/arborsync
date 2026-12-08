@@ -192,17 +192,23 @@ struct Heard {
     at: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ErrorRun {
+    generation: u64,
+    error: LastError,
+}
+
 #[derive(Clone, Default)]
 struct SampleMark {
     flow: Flow,
-    error: Option<LastError>,
+    error: Option<ErrorRun>,
 }
 
 impl SampleMark {
     fn take_delta(
         &mut self,
         cur_flow: &Flow,
-        cur_err: &Option<LastError>,
+        cur_err: &Option<ErrorRun>,
     ) -> (Flow, Option<LastError>) {
         let flow = flow_since(cur_flow, &self.flow);
         let err = error_since(cur_err, &self.error);
@@ -215,7 +221,8 @@ impl SampleMark {
 #[derive(Default)]
 pub struct StatusLedger {
     aggregate: Flow,
-    last_error: Option<LastError>,
+    last_error: Option<ErrorRun>,
+    next_error_gen: u64,
     by_slave: HashMap<String, PeerAcc>,
     gauges: HashMap<String, Heard>,
     log_mark: SampleMark,
@@ -291,7 +298,7 @@ impl StatusLedger {
 
     pub fn error(&mut self, slave: Option<&str>, reason: impl Into<String>) {
         let reason = sanitize_reason(&reason.into());
-        bump_error(&mut self.last_error, &reason);
+        bump_error_run(&mut self.last_error, &mut self.next_error_gen, &reason);
         if let Some(id) = slave {
             if let Some(acc) = self.by_slave.get_mut(id) {
                 bump_error(&mut acc.last_error, &reason);
@@ -346,7 +353,7 @@ impl StatusLedger {
         let now = Instant::now();
         let stale_after = gauge_window(status_interval_seconds);
         let flow = std::mem::take(&mut self.aggregate);
-        let last_error = self.last_error.take();
+        let last_error = self.last_error.take().map(|run| run.error);
         self.log_mark = SampleMark::default();
         self.report_mark = SampleMark::default();
         let mut accs = std::mem::take(&mut self.by_slave);
@@ -555,18 +562,18 @@ fn flow_since(current: &Flow, mark: &Flow) -> Flow {
     )
 }
 
-fn error_since(current: &Option<LastError>, mark: &Option<LastError>) -> Option<LastError> {
+fn error_since(current: &Option<ErrorRun>, mark: &Option<ErrorRun>) -> Option<LastError> {
     match (current, mark) {
         (None, _) => None,
-        (Some(cur), None) => Some(cur.clone()),
-        (Some(cur), Some(prev)) if cur.reason == prev.reason => {
-            let count = cur.count.saturating_sub(prev.count);
+        (Some(cur), None) => Some(cur.error.clone()),
+        (Some(cur), Some(prev)) if cur.generation == prev.generation => {
+            let count = cur.error.count.saturating_sub(prev.error.count);
             (count > 0).then(|| LastError {
-                reason: cur.reason.clone(),
+                reason: cur.error.reason.clone(),
                 count,
             })
         }
-        (Some(cur), Some(_)) => Some(cur.clone()),
+        (Some(cur), Some(_)) => Some(cur.error.clone()),
     }
 }
 
@@ -599,6 +606,22 @@ fn error_reason(msg: &ProtocolMessage) -> Option<String> {
         ProtocolMessage::Error { code, message } => Some(format!("error:{code}:{message}")),
         ProtocolMessage::Disconnect { reason } => Some(format!("disconnect:{reason}")),
         _ => None,
+    }
+}
+
+fn bump_error_run(slot: &mut Option<ErrorRun>, next_gen: &mut u64, reason: &str) {
+    match slot {
+        Some(existing) if existing.error.reason == reason => existing.error.count += 1,
+        _ => {
+            *next_gen = next_gen.wrapping_add(1);
+            *slot = Some(ErrorRun {
+                generation: *next_gen,
+                error: LastError {
+                    reason: reason.to_string(),
+                    count: 1,
+                },
+            });
+        }
     }
 }
 
@@ -673,4 +696,74 @@ fn status_tail(flow: &Flow, queues: &Queues, master: bool, error: &Option<LastEr
     }
     let _ = write!(s, "last_error={}", display_error(error));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alternating_errors_a_b_a_are_never_dropped() {
+        let mut ledger = StatusLedger::default();
+
+        // First window: A happens twice.
+        ledger.error(None, "err_a");
+        ledger.error(None, "err_a");
+        let s1 = ledger.take_slave(true, Queues::default(), &[]);
+        assert_eq!(
+            s1.last_error,
+            Some(LastError {
+                reason: "err_a".into(),
+                count: 2,
+            })
+        );
+        let (_, r1) = ledger.report_delta();
+        assert_eq!(r1, 2);
+
+        // No new errors -> neither log nor report sees an error.
+        let s_idle = ledger.take_slave(true, Queues::default(), &[]);
+        assert_eq!(s_idle.last_error, None);
+        let (_, r_idle) = ledger.report_delta();
+        assert_eq!(r_idle, 0);
+
+        // Second window: B then A (even with lower count than previous A!).
+        ledger.error(None, "err_b");
+        ledger.error(None, "err_a");
+        let s2 = ledger.take_slave(true, Queues::default(), &[]);
+        assert_eq!(
+            s2.last_error,
+            Some(LastError {
+                reason: "err_a".into(),
+                count: 1,
+            })
+        );
+        assert_eq!(s2.health, Health::Failed);
+        let (_, r2) = ledger.report_delta();
+        assert_eq!(r2, 1);
+
+        // Third window: A continues in the same run -> reports delta of 1, not 2.
+        ledger.error(None, "err_a");
+        let s3 = ledger.take_slave(true, Queues::default(), &[]);
+        assert_eq!(
+            s3.last_error,
+            Some(LastError {
+                reason: "err_a".into(),
+                count: 1,
+            })
+        );
+
+        // Fourth window: B -> A with count == 1 matching the previous count == 1.
+        ledger.error(None, "err_b");
+        ledger.error(None, "err_a");
+        let s4 = ledger.take_slave(true, Queues::default(), &[]);
+        assert_eq!(
+            s4.last_error,
+            Some(LastError {
+                reason: "err_a".into(),
+                count: 1,
+            })
+        );
+        let s5 = ledger.take_slave(true, Queues::default(), &[]);
+        assert_eq!(s5.last_error, None);
+    }
 }

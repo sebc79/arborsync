@@ -103,16 +103,29 @@ fn main() -> anyhow::Result<()> {
     cli.run()
 }
 
+pub(crate) fn has_env_log_override() -> bool {
+    std::env::var_os("ARBORSYNC_LOG_LEVEL").is_some()
+        || std::env::var("RUST_LOG").is_ok_and(|value| !value.is_empty())
+}
+
 fn init_logger() {
-    let mut builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     if let Ok(level) = std::env::var("ARBORSYNC_LOG_LEVEL") {
+        let mut builder = env_logger::Builder::new();
         builder.parse_filters(&level);
-    } else {
-        builder.filter_level(log::LevelFilter::Trace);
+        let _ = builder.try_init();
+        return;
     }
+    if std::env::var("RUST_LOG").is_ok_and(|value| !value.is_empty()) {
+        let mut builder =
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+        let _ = builder.try_init();
+        return;
+    }
+    let mut builder = env_logger::Builder::new();
+    builder
+        .filter_level(log::LevelFilter::Warn)
+        .filter_module("arborsync", log::LevelFilter::Trace)
+        .filter_module("arborsync_core", log::LevelFilter::Trace);
     let _ = builder.try_init();
-    if std::env::var_os("ARBORSYNC_LOG_LEVEL").is_none() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
+    log::set_max_level(log::LevelFilter::Info);
 }

@@ -18,6 +18,10 @@ use crate::protocol::{
 use crate::status::{Flow, Health, Queues, classify};
 
 const REPORT_PERIOD: Duration = Duration::from_secs(5);
+const PEER_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PEER_CLIENTS: usize = 32;
 
 pub fn report_period() -> Duration {
     REPORT_PERIOD
@@ -135,6 +139,7 @@ pub enum PeerError {
 
 pub fn query_peers(socket: &Path) -> Result<PeerView, PeerError> {
     let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(PEER_READ_TIMEOUT))?;
     let mut len_buf = [0u8; 4];
     read_exact(&mut stream, &mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -155,36 +160,77 @@ fn read_exact(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), PeerError> 
     }
 }
 
+fn bind_unix_socket_with_mode(
+    socket: &Path,
+    mode: u32,
+) -> io::Result<std::os::unix::net::UnixListener> {
+    if let Ok(meta) = fs::symlink_metadata(socket) {
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", socket.display()),
+            ));
+        }
+    }
+    let parent = match socket.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let tmp_dir = tempfile::Builder::new().prefix(".ps").tempdir_in(parent)?;
+    let tmp_sock = tmp_dir.path().join("s");
+    match std::os::unix::net::UnixListener::bind(&tmp_sock) {
+        Ok(listener) => {
+            fs::set_permissions(&tmp_sock, fs::Permissions::from_mode(mode))?;
+            fs::rename(&tmp_sock, socket)?;
+            Ok(listener)
+        }
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            if let Ok(meta) = fs::symlink_metadata(socket) {
+                if meta.file_type().is_socket() {
+                    fs::remove_file(socket)?;
+                }
+            }
+            let listener = std::os::unix::net::UnixListener::bind(socket)?;
+            fs::set_permissions(socket, fs::Permissions::from_mode(mode))?;
+            Ok(listener)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn serve_peers(
     socket: PathBuf,
     mode: u32,
     rx: tokio::sync::watch::Receiver<PeerView>,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
-    if let Ok(meta) = fs::symlink_metadata(&socket) {
-        if meta.file_type().is_socket() {
-            fs::remove_file(&socket)?;
-        }
-    }
-    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
-    let mut perms = fs::metadata(&socket)?.permissions();
-    perms.set_mode(mode & 0o777);
-    fs::set_permissions(&socket, perms)?;
+    let listener = bind_unix_socket_with_mode(&socket, mode & 0o777)?;
     listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(listener)?;
+    let client_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PEER_CLIENTS));
     Ok(tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((mut stream, _)) => {
+                    let Ok(permit) = client_sem.clone().try_acquire_owned() else {
+                        log::warn!("peer socket client limit reached; dropping connection");
+                        continue;
+                    };
                     let view = rx.borrow().clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Ok(bytes) = encode_snapshot(&view) {
-                            let _ = stream.write_all(&bytes).await;
+                            if tokio::time::timeout(PEER_WRITE_TIMEOUT, stream.write_all(&bytes))
+                                .await
+                                .is_err()
+                            {
+                                log::warn!("peer socket write timed out");
+                            }
                         }
                     });
                 }
                 Err(err) => {
                     log::warn!("peer socket accept: {err}");
-                    break;
+                    tokio::time::sleep(PEER_ACCEPT_BACKOFF).await;
                 }
             }
         }
@@ -601,5 +647,48 @@ mod tests {
         assert_eq!(current, view);
         drop(tx);
         serve.abort();
+    }
+
+    #[test]
+    fn bind_unix_socket_sets_mode_replaces_stale_socket_and_refuses_non_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("peers.sock");
+
+        let listener = bind_unix_socket_with_mode(&sock, 0o600).unwrap();
+        let meta = fs::symlink_metadata(&sock).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // Temporary bind directory must be cleaned up immediately.
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("peers.sock")]);
+        drop(listener);
+
+        // Stale socket is atomically replaced with new mode.
+        let listener2 = bind_unix_socket_with_mode(&sock, 0o640).unwrap();
+        let meta2 = fs::symlink_metadata(&sock).unwrap();
+        assert!(meta2.file_type().is_socket());
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o640);
+        drop(listener2);
+
+        // Existing regular file is refused, never clobbered.
+        let reg = dir.path().join("regular.txt");
+        fs::write(&reg, b"keep").unwrap();
+        assert_eq!(
+            bind_unix_socket_with_mode(&reg, 0o600).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&reg).unwrap(), b"keep");
+
+        // Existing symlink is refused, never followed or clobbered.
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert_eq!(
+            bind_unix_socket_with_mode(&link, 0o600).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     }
 }

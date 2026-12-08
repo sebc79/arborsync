@@ -42,6 +42,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_QUEUED_LOCAL_EVENTS: usize = 4096;
 const MAX_INBOUND_BULK: usize = 16;
 const MAX_SIGNATURES: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 enum Work {
@@ -620,15 +621,26 @@ async fn session(
         anyhow::bail!("{reason}");
     }
 
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let (mut send, mut recv) = tokio::select! {
         biased;
         _ = shutdown.recv() => {
             conn_guard.reason = b"shutdown";
             return Ok(SessionExit::Shutdown);
         }
-        opened = transport::open_control(&conn) => opened?,
+        opened = tokio::time::timeout_at(handshake_deadline, transport::open_control(&conn)) => {
+            match opened {
+                Ok(res) => res?,
+                Err(_) => anyhow::bail!("open control stream timed out"),
+            }
+        }
     };
-    transport::write_frame(&mut send, &SessionFrame::File(subscribe)).await?;
+    tokio::time::timeout_at(
+        handshake_deadline,
+        transport::write_frame(&mut send, &SessionFrame::File(subscribe)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("write Subscribe timed out"))??;
     let (urgent_tx, mut urgent_rx) = unbounded_channel::<ProtocolMessage>();
     let (walk_tx, mut walk_rx) = unbounded_channel::<ProtocolMessage>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
@@ -687,7 +699,13 @@ async fn session(
                 conn_guard.reason = b"shutdown";
                 return Ok(SessionExit::Shutdown);
             }
-            frame = transport::read_frame(&mut recv) => frame,
+            Some(err) = write_err_rx.recv() => return Err(err.into()),
+            frame = tokio::time::timeout_at(handshake_deadline, transport::read_frame(&mut recv)) => {
+                match frame {
+                    Ok(frame) => frame,
+                    Err(_) => anyhow::bail!("initial SubscribeAck timed out"),
+                }
+            }
         };
         if let Some(msg) = handle_session_frame(frame, slave)? {
             break msg;

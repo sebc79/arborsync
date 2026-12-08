@@ -61,7 +61,7 @@ impl ReloadTrigger {
 }
 
 pub fn apply_file_log_level(level: &str) {
-    if std::env::var_os("ARBORSYNC_LOG_LEVEL").is_some() {
+    if crate::has_env_log_override() {
         return;
     }
     if let Some(filter) = arborsync_core::log_level_filter(level) {

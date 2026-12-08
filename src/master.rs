@@ -33,6 +33,8 @@ const OUTBOX_BACKPRESSURE: usize = 32;
 const MAX_INBOUND_BULK: usize = 16;
 const MAX_OUTBOUND_BULK: usize = 16;
 const MAX_SIGNATURES: usize = 16;
+const MAX_PREAUTH_ACCEPTS: usize = 64;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 type SharedMaster = Arc<Mutex<Master<WholeFileLater>>>;
 
@@ -221,6 +223,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
     let limiter = Arc::new(Mutex::new(AttemptLimiter::new(max_attempts)));
     let sessions = Arc::new(Mutex::new(SessionTable::default()));
+    let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_ACCEPTS));
     let mut reload = ReloadTrigger::new(config_path.clone())?;
     let status_every = master.lock().expect("master").status_interval_seconds();
     let mut status_clock = crate::status::Clock::new(status_every);
@@ -234,11 +237,24 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                 let Some(incoming) = incoming else {
                     break;
                 };
+                let ip = incoming.remote_address().ip();
+                if limiter.lock().expect("limiter").limited(ip, Instant::now()) {
+                    incoming.ignore();
+                    continue;
+                }
+                let Ok(preauth_permit) = preauth_sem.clone().try_acquire_owned() else {
+                    log::warn!("pre-auth accept limit reached; ignoring {ip}");
+                    incoming.ignore();
+                    continue;
+                };
                 let master = master.clone();
                 let limiter = limiter.clone();
                 let sessions = sessions.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = accept_session(incoming, master.clone(), limiter, sessions).await {
+                    if let Err(err) =
+                        accept_session(incoming, preauth_permit, master.clone(), limiter, sessions)
+                            .await
+                    {
                         log::warn!("{err:#}");
                         master
                             .lock()
@@ -335,6 +351,7 @@ fn emit_master_status(master: &SharedMaster) {
 
 async fn accept_session(
     incoming: Incoming,
+    preauth_permit: tokio::sync::OwnedSemaphorePermit,
     master: SharedMaster,
     limiter: Arc<Mutex<AttemptLimiter>>,
     sessions: Arc<Mutex<SessionTable>>,
@@ -344,8 +361,40 @@ async fn accept_session(
         incoming.ignore();
         return Ok(());
     }
-    let conn = incoming.await.context("handshake")?;
-    let peer = transport::peer_static_key(&conn).context("peer static key")?;
+    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
+            if allowed {
+                log::warn!("handshake failed from {ip}: {err}");
+            } else {
+                log::warn!("rate-limited handshake failure from {ip}: {err}");
+            }
+            return Ok(());
+        }
+        Err(_) => {
+            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
+            if allowed {
+                log::warn!("handshake timed out from {ip}");
+            } else {
+                log::warn!("rate-limited handshake timeout from {ip}");
+            }
+            return Ok(());
+        }
+    };
+    let peer = match transport::peer_static_key(&conn) {
+        Ok(peer) => peer,
+        Err(err) => {
+            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
+            if allowed {
+                log::warn!("missing static key from {ip}: {err}");
+            } else {
+                log::warn!("rate-limited missing static key from {ip}");
+            }
+            conn.close(0u32.into(), b"missing static key");
+            return Ok(());
+        }
+    };
     let slave_id = master
         .lock()
         .expect("master")
@@ -380,7 +429,30 @@ async fn accept_session(
         )
     };
 
-    let (mut send, mut recv) = transport::accept_control(&conn).await?;
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let (mut send, mut recv) = loop {
+        if *stop_rx.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return Ok(());
+                }
+            }
+            res = tokio::time::timeout_at(handshake_deadline, transport::accept_control(&conn)) => {
+                match res {
+                    Ok(Ok(streams)) => break streams,
+                    Ok(Err(err)) => return Err(err.into()),
+                    Err(_) => {
+                        conn.close(0u32.into(), b"handshake timeout");
+                        anyhow::bail!("control stream accept timed out for {slave_id}");
+                    }
+                }
+            }
+        }
+    };
     let (write_tx, mut write_rx) = unbounded_channel::<Vec<ProtocolMessage>>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
     let directory_notify = Arc::new(Notify::new());
@@ -452,7 +524,54 @@ async fn accept_session(
         sig_sem: &sig_sem,
         stop_rx: stop_rx.clone(),
     };
-    let mut generation = 0u64;
+    let mut generation = loop {
+        if *stop_rx.borrow() {
+            return Ok(());
+        }
+        let frame = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            Some(err) = write_err_rx.recv() => return Err(err.into()),
+            res = tokio::time::timeout_at(handshake_deadline, transport::read_frame(&mut recv)) => {
+                match res {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        conn.close(0u32.into(), b"subscribe timeout");
+                        anyhow::bail!("initial Subscribe timed out for {slave_id}");
+                    }
+                }
+            }
+        };
+        match frame {
+            Ok(SessionFrame::File(msg)) => {
+                if !matches!(msg, ProtocolMessage::Subscribe { .. }) {
+                    conn.close(0u32.into(), b"expected subscribe");
+                    anyhow::bail!("expected Subscribe from {slave_id}");
+                }
+                if drive.drive_control(&mut parked, msg).await? {
+                    return Ok(());
+                }
+                break master
+                    .lock()
+                    .expect("master")
+                    .session_generation(&peer)
+                    .unwrap_or(0);
+            }
+            Ok(SessionFrame::Report { .. }) | Ok(SessionFrame::Directory(_)) => {
+                log::warn!("master ignored pre-subscribe peer frame from {slave_id}");
+            }
+            Err(err) if crate::is_bad_peer(&err) => {
+                log::warn!("skipped peer frame: {err}");
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    drop(preauth_permit);
     loop {
         if *stop_rx.borrow() {
             break;
