@@ -1,0 +1,160 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
+use crate::apply::ContentHook;
+use crate::hash::SubtreeRoot;
+use crate::index;
+use crate::keys::format_hex_key;
+use crate::meta::EntryKind;
+use crate::path::{CanonicalPath, EntryName};
+use crate::peers::PeerName;
+use crate::protocol::{CheckoutAck, CheckoutRef, ProtocolMessage, RestoreEpoch, page_dir_list};
+use crate::storage::CheckoutId;
+
+use super::roster::{CheckoutName, SlaveId};
+use super::{Master, MasterError, Reply};
+
+impl<C: ContentHook> Master<C> {
+    pub(super) fn on_subscribe(
+        &mut self,
+        peer: [u8; 32],
+        slave_id: String,
+        checkouts: Vec<CheckoutRef>,
+    ) -> Result<Reply, MasterError> {
+        let Some(acl) = self.cfg.acl_for_public_key(&peer) else {
+            return Ok(Reply::Send(reject_all(&checkouts, "unknown static key")));
+        };
+        if checkouts.len() > self.cfg.max_checkouts_per_slave() as usize {
+            return Ok(Reply::Send(reject_all(&checkouts, "too many checkouts")));
+        }
+
+        let mut live: HashMap<CheckoutName, CanonicalPath> = HashMap::new();
+        let mut denied = Vec::new();
+        for checkout in &checkouts {
+            if !acl.allows_central(&checkout.central) {
+                denied.push(checkout.central.clone());
+                continue;
+            }
+            if live
+                .insert(CheckoutName::new(&checkout.id), checkout.central.clone())
+                .is_some()
+            {
+                return Ok(Reply::Send(reject_all(
+                    &checkouts,
+                    &format!("duplicate checkout id {}", checkout.id),
+                )));
+            }
+        }
+        if !denied.is_empty() {
+            return Ok(Reply::Send(ProtocolMessage::SubscribeReject {
+                reason: "central is outside allowed_prefixes".into(),
+                denied_centrals: denied,
+            }));
+        }
+
+        let slave = SlaveId::new(slave_id);
+        let notify = self.pending_notifies.remove(&peer);
+        let installed = self.roster.install(peer, slave.clone(), live, notify);
+        self.drop_pending(peer);
+        if let Some(displaced) = installed.displaced_peer {
+            self.drop_pending(displaced);
+            log::info!(
+                "slave {} replaced its session; {} is no longer live",
+                slave.as_str(),
+                format_hex_key(&displaced)
+            );
+        }
+        if let Some(dropped) = installed.dropped_slave {
+            if let Some(name) = PeerName::parse(dropped.as_str()) {
+                self.board.note_disconnect(&name);
+            }
+        }
+        if let Some(name) = PeerName::parse(slave.as_str()) {
+            if let Some(generation) = self.roster.generation(&peer) {
+                self.board.note_session(&name, generation, Instant::now());
+            }
+        }
+        self.publish_peers(Instant::now());
+        let mut acks = Vec::with_capacity(checkouts.len());
+        for checkout in checkouts {
+            acks.push(CheckoutAck {
+                master_root: index::subtree_root(
+                    &self.store,
+                    &CheckoutId::master(),
+                    &checkout.central,
+                )
+                .map_err(MasterError::index)?,
+                id: checkout.id,
+                central: checkout.central,
+            });
+        }
+        let ack = ProtocolMessage::SubscribeAck { checkouts: acks };
+        let epochs = self
+            .store
+            .restore_epochs()
+            .map_err(MasterError::index)?
+            .into_iter()
+            .map(|(prefix, generation)| RestoreEpoch { prefix, generation })
+            .collect::<Vec<_>>();
+        if epochs.is_empty() {
+            Ok(Reply::Send(ack))
+        } else {
+            Ok(Reply::SendMany(vec![
+                ProtocolMessage::RestoreEpochs { epochs },
+                ack,
+            ]))
+        }
+    }
+
+    pub(super) fn on_root_report(
+        &self,
+        peer: [u8; 32],
+        checkout_id: String,
+        path: CanonicalPath,
+        root: SubtreeRoot,
+    ) -> Result<ProtocolMessage, MasterError> {
+        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, false) {
+            return Ok(msg);
+        }
+        let master_root = index::subtree_root(&self.store, &CheckoutId::master(), &path)
+            .map_err(MasterError::index)?;
+        Ok(ProtocolMessage::RootAck {
+            checkout_id,
+            path,
+            matched: root == master_root,
+            master_root,
+        })
+    }
+
+    pub(super) fn on_dir_list(
+        &self,
+        peer: [u8; 32],
+        checkout_id: String,
+        path: CanonicalPath,
+        after: Option<EntryName>,
+    ) -> Result<ProtocolMessage, MasterError> {
+        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
+            return Ok(msg);
+        }
+        match self.meta(&path)? {
+            Some(meta) if meta.kind != EntryKind::Dir => Ok(ProtocolMessage::FileAnnounce {
+                checkout_id,
+                path,
+                new: meta,
+                basis: None,
+            }),
+            _ => {
+                let entries = index::list_children(&self.store, &CheckoutId::master(), &path)
+                    .map_err(MasterError::index)?;
+                Ok(page_dir_list(checkout_id, path, after, entries))
+            }
+        }
+    }
+}
+
+fn reject_all(checkouts: &[CheckoutRef], reason: &str) -> ProtocolMessage {
+    ProtocolMessage::SubscribeReject {
+        reason: reason.into(),
+        denied_centrals: checkouts.iter().map(|c| c.central.clone()).collect(),
+    }
+}

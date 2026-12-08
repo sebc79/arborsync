@@ -1,0 +1,708 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::time::Instant;
+
+use crate::apply::{self, ContentHook};
+use crate::crawl::{DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
+use crate::hashing::{HashKey, HashOutcome, HashPlan};
+use crate::index;
+use crate::merkle::{DirChild, file_node};
+use crate::meta::{self, EntryKind, FileMetadata, Inspected};
+use crate::path::{CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central};
+use crate::protocol::{ProtocolMessage, RestoreEpoch};
+use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
+use crate::storage::CheckoutId;
+
+use super::{Reply, Slave, SlaveError};
+
+impl<C: ContentHook> Slave<C> {
+    pub fn crawl_pending(&self) -> bool {
+        self.crawl.pending()
+    }
+
+    /// Leftover dir-list pages must not enqueue more asks while a fulfill is
+    /// in flight. Rescan hashing can still step; those announces are not pages.
+    pub fn should_step_crawl(&self, serving: bool) -> bool {
+        self.crawl.runnable() && !(serving && self.crawl.has_pages())
+    }
+
+    pub fn crawl_step(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let plan = self.step_crawl(STEP_BUDGET)?;
+        self.pending_hash.extend(plan.hash);
+        for msg in &plan.send {
+            self.status.outbound(None, msg);
+        }
+        Ok(plan.send)
+    }
+
+    pub fn crawl_has_pages(&self) -> bool {
+        self.crawl.has_pages()
+    }
+
+    pub fn rescan_wants_stat(&self) -> bool {
+        self.crawl
+            .front_rescan()
+            .is_some_and(RescanWalk::wants_stat)
+    }
+
+    pub fn take_rescan_stats(&mut self) -> Result<Vec<RescanStat>, SlaveError> {
+        let Some(walk) = self.crawl.front_rescan_mut() else {
+            return Ok(Vec::new());
+        };
+        let ck = walk.ck.clone();
+        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+        walk.take_unstated(STEP_BUDGET, |path| read_txn.get_meta(&ck, path))
+            .map_err(into_slave_walk_err)
+    }
+
+    pub fn apply_rescan_stats(
+        &mut self,
+        done: Vec<RescanStated>,
+    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        if self.crawl.front_rescan().is_none() {
+            return Ok(Vec::new());
+        }
+        let front_id = self
+            .crawl
+            .front_rescan()
+            .expect("front checked")
+            .checkout_id
+            .clone();
+        let mut plan = HashPlan::default();
+        let mut first_err: Option<SlaveError> = None;
+        for stated in done {
+            let outcome = {
+                let Some(walk) = self.crawl.front_rescan_mut() else {
+                    break;
+                };
+                if stated.checkout_id() != walk.checkout_id {
+                    None
+                } else {
+                    Some(walk.apply_stated(stated))
+                }
+            };
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            match outcome {
+                Ok(Some(row)) => {
+                    if first_err.is_none() {
+                        match self.absorb_walked(&front_id, std::iter::once(row)) {
+                            Ok(part) => plan.append(part),
+                            Err(err) => first_err = Some(err),
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(into_slave_walk_err(err));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if let Some(walk) = self.crawl.take_finished_rescan() {
+            plan.send.extend(self.commit_rescan(walk)?);
+            self.status.rescan(None);
+        }
+        self.pending_hash.extend(plan.hash);
+        for msg in &plan.send {
+            self.status.outbound(None, msg);
+        }
+        Ok(plan.send)
+    }
+
+    pub fn request_rescan(&mut self, checkout_id: &str) -> Result<(), SlaveError> {
+        self.start_rescan(checkout_id)
+    }
+
+    pub fn finish_crawl(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let mut out = Vec::new();
+        while self.crawl.pending() {
+            let plan = self.step_crawl(usize::MAX)?;
+            for msg in &plan.send {
+                self.status.outbound(None, msg);
+            }
+            out.extend(plan.send);
+            out.extend(self.drain_hash_jobs(plan.hash)?);
+        }
+        Ok(out)
+    }
+
+    pub fn rescan(&mut self, checkout_id: &str) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        self.start_rescan(checkout_id)?;
+        let mut out = Vec::new();
+        while self.crawl.has_rescan() {
+            let plan = self.step_crawl(usize::MAX)?;
+            out.extend(plan.send);
+            out.extend(self.drain_hash_jobs(plan.hash)?);
+        }
+        for msg in &out {
+            self.status.outbound(None, msg);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn on_subscribe_reject(
+        &mut self,
+        reason: String,
+        denied_centrals: Vec<CanonicalPath>,
+    ) -> Result<Reply, SlaveError> {
+        for central in denied_centrals {
+            log::warn!("subscribe rejected {}: {reason}", central.as_str());
+            self.denied_centrals.insert(central);
+        }
+        if self
+            .cfg
+            .checkouts()
+            .iter()
+            .any(|checkout| !self.denied_centrals.contains(checkout.central()))
+        {
+            Ok(Reply::Send(vec![self.subscribe_message()]))
+        } else {
+            Ok(Reply::Hangup { reason })
+        }
+    }
+
+    pub(super) fn on_subscribe_ack(&mut self) -> Result<Reply, SlaveError> {
+        self.subscribed = true;
+        self.pending.clear();
+        self.pending_pulls.clear();
+        self.pending_renames.clear();
+        let ids = self.sorted_checkout_ids();
+        for id in &ids {
+            let (ck, central) = self.checkout_id_central(id)?;
+            // A parent hash can still match the master after a child was indexed.
+            // The listing then never opens that parent, so a slave-only file stays
+            // put until this rescan finishes. Rewrite those hashes before the report.
+            index::repair_dir_nodes(&self.store, &ck, &central).map_err(SlaveError::index)?;
+            self.dirs.remove(&ck);
+            self.start_rescan(id)?;
+        }
+        let plan = self.step_crawl(STEP_BUDGET)?;
+        self.pending_hash.extend(plan.hash);
+        let mut out = plan.send;
+        if self.crawl.has_rescan() {
+            let mut reports = self.root_reports_for(&ids)?;
+            reports.extend(out);
+            out = reports;
+        }
+        Ok(Reply::Send(out))
+    }
+
+    fn root_reports_for(&self, ids: &[String]) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (ck, central) = self.checkout_id_central(id)?;
+            out.push(self.root_report(id, &ck, &central)?);
+            out.extend(self.epoch_reports(id, &central, &ck)?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn on_restore_epochs(
+        &mut self,
+        epochs: Vec<RestoreEpoch>,
+    ) -> Result<Reply, SlaveError> {
+        let ids = self.sorted_checkout_ids();
+        for id in &ids {
+            let (ck, central) = self.checkout_id_central(id)?;
+            let mut kept = Vec::new();
+            for epoch in &epochs {
+                if !central.covers(&epoch.prefix) && !epoch.prefix.covers(&central) {
+                    continue;
+                }
+                let stored = self
+                    .store
+                    .applied_epoch(&ck, &epoch.prefix)
+                    .map_err(SlaveError::index)?;
+                if stored.is_none_or(|generation| epoch.generation > generation) {
+                    kept.push(epoch.clone());
+                }
+            }
+            self.checkout_mut(id)?.unapplied_epochs = kept;
+        }
+        if !self.subscribed {
+            return Ok(Reply::Send(Vec::new()));
+        }
+        let mut out = Vec::new();
+        for id in &ids {
+            let (ck, central, unapplied) = {
+                let checkout = self.checkout(id)?;
+                (
+                    checkout.id.clone(),
+                    checkout.central.clone(),
+                    checkout.unapplied_epochs.clone(),
+                )
+            };
+            let mut reported = HashSet::new();
+            for epoch in &unapplied {
+                let report_path = if central.covers(&epoch.prefix) {
+                    &epoch.prefix
+                } else {
+                    &central
+                };
+                if reported.insert(report_path.clone()) {
+                    out.push(self.root_report(id, &ck, report_path)?);
+                }
+            }
+        }
+        Ok(Reply::Send(out))
+    }
+
+    fn epoch_reports(
+        &self,
+        checkout_id: &str,
+        central: &CanonicalPath,
+        ck: &CheckoutId,
+    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let mut out = Vec::new();
+        let Some(checkout) = self.checkouts.get(checkout_id) else {
+            return Ok(out);
+        };
+        for epoch in &checkout.unapplied_epochs {
+            if epoch.prefix == *central || !central.covers(&epoch.prefix) {
+                continue;
+            }
+            out.push(self.root_report(checkout_id, ck, &epoch.prefix)?);
+        }
+        Ok(out)
+    }
+
+    fn root_report(
+        &self,
+        checkout_id: &str,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<ProtocolMessage, SlaveError> {
+        Ok(ProtocolMessage::RootReport {
+            root: index::subtree_root(&self.store, ck, path).map_err(SlaveError::index)?,
+            path: path.clone(),
+            checkout_id: checkout_id.into(),
+        })
+    }
+
+    fn authority_for(&self, checkout_id: &str, path: &CanonicalPath) -> TreeAuthority {
+        if self.checkouts.get(checkout_id).is_some_and(|checkout| {
+            checkout
+                .unapplied_epochs
+                .iter()
+                .any(|epoch| epoch.prefix.covers(path))
+        }) {
+            TreeAuthority::Restore
+        } else {
+            TreeAuthority::Steady
+        }
+    }
+
+    pub(super) fn on_root_ack(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+        matched: bool,
+    ) -> Result<Reply, SlaveError> {
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        if matched {
+            let completed = {
+                let checkout = self.checkout_mut(checkout_id)?;
+                let mut done = Vec::new();
+                checkout.unapplied_epochs.retain(|epoch| {
+                    let covered = path.covers(&epoch.prefix)
+                        || (path == central && epoch.prefix.covers(&central));
+                    if covered {
+                        done.push(epoch.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                done
+            };
+            for epoch in completed {
+                self.store
+                    .put_applied_epoch(&ck, &epoch.prefix, epoch.generation)
+                    .map_err(SlaveError::index)?;
+            }
+            return Ok(Reply::Send(Vec::new()));
+        }
+        let path = if central.covers(&path) { path } else { central };
+        Ok(Reply::Send(vec![dir_list_request(checkout_id, path)]))
+    }
+
+    pub(super) fn on_dir_list(
+        &mut self,
+        checkout_id: String,
+        path: CanonicalPath,
+        after: Option<EntryName>,
+        entries: Vec<DirChild>,
+        more: bool,
+    ) -> Result<Reply, SlaveError> {
+        self.pending_pulls
+            .remove(&(checkout_id.clone(), path.clone()));
+        let ck = self.checkout(&checkout_id)?.id.clone();
+        let local = index::list_children(&self.store, &ck, &path).map_err(SlaveError::index)?;
+        let page_end = entries
+            .last()
+            .map(|child| child.name().as_str().to_string());
+
+        let mut by_name: BTreeMap<String, (Option<DirChild>, Option<DirChild>)> = BTreeMap::new();
+        for child in local {
+            by_name.insert(child.name().as_str().to_string(), (Some(child), None));
+        }
+        for child in &entries {
+            by_name
+                .entry(child.name().as_str().to_string())
+                .and_modify(|pair| pair.1 = Some(child.clone()))
+                .or_insert((None, Some(child.clone())));
+        }
+
+        self.crawl.push_page(DirListPage::from_merge(
+            checkout_id,
+            path,
+            after,
+            more,
+            page_end,
+            by_name,
+        ));
+        let plan = self.step_crawl(STEP_BUDGET)?;
+        self.pending_hash.extend(plan.hash);
+        Ok(Reply::Send(plan.send))
+    }
+
+    fn ensure_local_dir(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<(), SlaveError> {
+        let (local, relative) = self.checkout_target(checkout_id, path)?;
+        let host = confine_host(&local, &relative)?;
+        fs::create_dir_all(&host).map_err(SlaveError::io(&host))?;
+        let found = meta::collect_from_path(&host)
+            .map_err(SlaveError::io(&host))?
+            .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
+        apply::mkdir_live(&local, &relative, &found)?;
+        let ck = self.checkout(checkout_id)?.id.clone();
+        if self.meta(checkout_id, path)?.is_none() {
+            self.index_ancestors(checkout_id, path)?;
+            self.write_index(&ck, path, Some(&found), index::LastSynced::Keep)?;
+        }
+        Ok(())
+    }
+
+    fn start_rescan(&mut self, checkout_id: &str) -> Result<(), SlaveError> {
+        if self.crawl.rescanning(checkout_id) {
+            return Ok(());
+        }
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let previous = self
+            .store
+            .get_meta(&ck, &central)
+            .map_err(SlaveError::index)?;
+        let root =
+            meta::collect_for_rescan(&local, previous.as_ref()).map_err(SlaveError::io(&local))?;
+        self.crawl.push_rescan(RescanWalk::begin(
+            checkout_id.into(),
+            ck,
+            local,
+            central,
+            CanonicalPath::root(),
+            root,
+        )?);
+        Ok(())
+    }
+
+    fn step_crawl(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
+        if self.crawl.has_pages() {
+            return self.step_dir_list(budget);
+        }
+        self.step_rescan(budget)
+    }
+
+    fn step_rescan(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
+        let Some(walk) = self.crawl.front_rescan_mut() else {
+            return Ok(HashPlan::default());
+        };
+        let ck = walk.ck.clone();
+        let checkout_id = walk.checkout_id.clone();
+        let newly = {
+            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+            walk.collect(budget, |path| read_txn.get_meta(&ck, path))
+                .map_err(into_slave_walk_err)?
+        };
+        let mut plan = self.absorb_walked(&checkout_id, newly)?;
+        let Some(walk) = self.crawl.take_finished_rescan() else {
+            return Ok(plan);
+        };
+        plan.send.extend(self.commit_rescan(walk)?);
+        self.status.rescan(None);
+        Ok(plan)
+    }
+
+    fn absorb_walked(
+        &mut self,
+        checkout_id: &str,
+        newly: impl IntoIterator<Item = Walked>,
+    ) -> Result<HashPlan, SlaveError> {
+        let mut plan = HashPlan::default();
+        for row in newly {
+            match row {
+                Walked::Ready(path, found) => {
+                    plan.send
+                        .extend(self.announce_new_to_index(checkout_id, path, found)?);
+                }
+                Walked::Needs(need) => plan.append(self.enqueue_hash(need)),
+            }
+        }
+        Ok(plan)
+    }
+
+    fn commit_rescan(&mut self, walk: RescanWalk) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let indexed: BTreeMap<_, _> = self
+            .store
+            .range_meta(&walk.ck, &walk.central)
+            .map_err(SlaveError::index)?
+            .into_iter()
+            .collect();
+        let mut changes = Vec::new();
+        for path in indexed.keys() {
+            if walk.found.contains_key(path) {
+                continue;
+            }
+            let relative = strip_central(&walk.central, path)?;
+            let host = canonical_to_host(&walk.local, &relative);
+            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                continue;
+            }
+            changes.push(index::LeafChange {
+                path,
+                meta: None,
+                last_synced: index::LastSynced::Keep,
+            });
+        }
+        for (path, found) in &walk.found {
+            if indexed.get(path) == Some(found) {
+                continue;
+            }
+            changes.push(index::LeafChange {
+                path,
+                meta: Some(found),
+                last_synced: index::LastSynced::Keep,
+            });
+        }
+        index::commit_leaves(&self.store, &walk.ck, changes).map_err(SlaveError::index)?;
+        index::repair_dir_nodes(&self.store, &walk.ck, &walk.central).map_err(SlaveError::index)?;
+        self.dirs.remove(&walk.ck);
+        self.root_reports_for(&[walk.checkout_id])
+    }
+
+    fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
+        let (checkout_id, parent, batch, next) = {
+            let Some(page) = self.crawl.front_page_mut() else {
+                return Ok(HashPlan::default());
+            };
+            let checkout_id = page.checkout_id.clone();
+            let parent = page.path.clone();
+            let after = page.after.clone();
+            let more = page.more;
+            let page_end = page.page_end.clone();
+            let mut batch = Vec::new();
+            let mut used = 0;
+            while used < budget {
+                let Some((entry, (slave_child, master_child))) = page.remaining.pop_front() else {
+                    break;
+                };
+                if after
+                    .as_ref()
+                    .is_some_and(|cursor| entry.as_str() <= cursor.as_str())
+                {
+                    continue;
+                }
+                if more
+                    && page_end
+                        .as_ref()
+                        .is_none_or(|end| entry.as_str() > end.as_str() && master_child.is_none())
+                {
+                    continue;
+                }
+                used += 1;
+                batch.push((entry, slave_child, master_child));
+            }
+            let finished = page.remaining.is_empty();
+            let next = if finished {
+                page.next_page_request()
+            } else {
+                None
+            };
+            (checkout_id, parent, batch, next)
+        };
+        self.crawl.pop_page_if_empty();
+        let mut plan = HashPlan::default();
+        for (entry, slave_child, master_child) in batch {
+            plan.append(self.apply_dir_child(
+                &checkout_id,
+                &parent,
+                &entry,
+                slave_child.as_ref(),
+                master_child.as_ref(),
+            )?);
+        }
+        if let Some(next) = next {
+            plan.send.push(next);
+        }
+        Ok(plan)
+    }
+
+    fn apply_dir_child(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        entry: &str,
+        slave_child: Option<&DirChild>,
+        master_child: Option<&DirChild>,
+    ) -> Result<HashPlan, SlaveError> {
+        let child_path = join_central(path, entry)?;
+        let last_synced = self.last_synced(checkout_id, &child_path)?;
+        let local_meta = self.meta(checkout_id, &child_path)?;
+        let local_file = local_meta.as_ref().map(file_node);
+        let authority = self.authority_for(checkout_id, &child_path);
+        let mut plan = HashPlan::default();
+        match decide_under(
+            authority,
+            slave_child,
+            master_child,
+            last_synced,
+            local_file,
+        ) {
+            WalkAction::Matched => {}
+            WalkAction::Recurse => plan.send.push(dir_list_request(checkout_id, child_path)),
+            WalkAction::Pull => {
+                if self.crawl.rescanning(checkout_id)
+                    && self.rescan_path_unindexed_or_dirty(
+                        checkout_id,
+                        &child_path,
+                        local_meta.as_ref(),
+                    )?
+                {
+                    return Ok(plan);
+                }
+                if authority == TreeAuthority::Restore {
+                    self.sidecar_diverged(checkout_id, &child_path)?;
+                }
+                let master_dir = matches!(master_child, Some(DirChild::Directory { .. }));
+                let slave_dir = matches!(slave_child, Some(DirChild::Directory { .. }));
+                if slave_child.is_some() && master_dir != slave_dir {
+                    self.sidecar_diverged(checkout_id, &child_path)?;
+                    self.remove_path(checkout_id, &child_path, local_meta.as_ref())?;
+                }
+                if master_dir {
+                    self.ensure_local_dir(checkout_id, &child_path)?;
+                } else {
+                    self.pending_pulls.insert(
+                        (checkout_id.into(), child_path.clone()),
+                        (),
+                        Instant::now(),
+                    );
+                }
+                plan.send.push(dir_list_request(checkout_id, child_path));
+            }
+            WalkAction::AnnounceCreate | WalkAction::AnnounceCas => {
+                if master_child.is_none() && last_synced.is_some() && local_file == last_synced {
+                    self.write_last_synced(checkout_id, &child_path, None, None)?;
+                    self.checkout_mut(checkout_id)?.inflight.disarm(&child_path);
+                }
+                let walk_dir = local_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.kind == EntryKind::Dir);
+                if walk_dir {
+                    plan.append(self.note_path(checkout_id, child_path.clone(), false, false)?);
+                    plan.send.push(dir_list_request(checkout_id, child_path));
+                } else {
+                    plan.append(self.note_changed(checkout_id, child_path)?);
+                }
+            }
+            WalkAction::DropLocal => {
+                self.drop_local(checkout_id, &child_path, local_meta.as_ref())?;
+            }
+        }
+        Ok(plan)
+    }
+
+    fn rescan_path_unindexed_or_dirty(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        indexed: Option<&FileMetadata>,
+    ) -> Result<bool, SlaveError> {
+        let host = self.host_for(checkout_id, path)?;
+        match meta::inspect_for_hash(&host, indexed).map_err(SlaveError::io(&host))? {
+            Inspected::Absent => Ok(false),
+            Inspected::NeedHash(_) | Inspected::Skipped => Ok(true),
+            Inspected::Ready(live) => Ok(indexed != Some(&live)),
+        }
+    }
+
+    pub(super) fn walk_from(
+        &self,
+        checkout_id: &str,
+        start_rel: CanonicalPath,
+    ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, SlaveError> {
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let start_path = if start_rel.as_str() == "/" {
+            central.clone()
+        } else {
+            join_central(&central, start_rel.as_str().trim_start_matches('/'))?
+        };
+        let host = canonical_to_host(&local, &start_rel);
+        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+        let previous = read_txn
+            .get_meta(&ck, &start_path)
+            .map_err(SlaveError::index)?;
+        let start_meta =
+            meta::collect_for_rescan(&host, previous.as_ref()).map_err(SlaveError::io(&host))?;
+        let mut walk = RescanWalk::begin(
+            checkout_id.into(),
+            ck.clone(),
+            local,
+            central,
+            start_rel,
+            start_meta,
+        )?;
+        let rows = walk
+            .collect(usize::MAX, |path| read_txn.get_meta(&ck, path))
+            .map_err(into_slave_walk_err)?;
+        drop(read_txn);
+        for row in rows {
+            if let Walked::Needs(need) = row {
+                let key = need.key.clone();
+                if let HashOutcome::File(found) = need.run().outcome {
+                    let HashKey::Checkout { path, .. } = key else {
+                        continue;
+                    };
+                    walk.found.insert(path, found);
+                }
+            }
+        }
+        Ok(walk.found)
+    }
+}
+
+fn into_slave_walk_err<E: std::error::Error + Send + Sync + 'static>(
+    err: WalkError<E>,
+) -> SlaveError {
+    match err {
+        WalkError::Io { path, source } => SlaveError::Io { path, source },
+        WalkError::Index(err) => SlaveError::index(err),
+        WalkError::Path(err) => err.into(),
+    }
+}
+
+fn dir_list_request(checkout_id: &str, path: CanonicalPath) -> ProtocolMessage {
+    ProtocolMessage::DirListRequest {
+        checkout_id: checkout_id.into(),
+        path,
+        after: None,
+    }
+}

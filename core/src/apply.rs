@@ -26,6 +26,8 @@ pub enum ApplyError {
     },
     #[error("staged bytes do not hash to the announced content hash")]
     ContentMismatch,
+    #[error("staged byte length {got} does not match announced size {want}")]
+    SizeMismatch { got: u64, want: u64 },
     #[error("path leaves the checkout root")]
     EscapesRoot,
 }
@@ -78,6 +80,13 @@ fn open_nofollow_nonblock(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+fn hash_file_with_len(host: &Path) -> io::Result<(ContentHash, u64)> {
+    let mut file = open_nofollow_nonblock(host)?;
+    let mut hasher = blake3::Hasher::new();
+    let len = io::copy(&mut file, &mut hasher)?;
+    Ok((ContentHash::from_bytes(*hasher.finalize().as_bytes()), len))
 }
 
 fn sync_dir(dir: &Path) -> Result<(), ApplyError> {
@@ -137,6 +146,7 @@ pub enum ApplyBulkOutcome<K> {
     Failed {
         key: K,
         path: CanonicalPath,
+        want_hash: ContentHash,
     },
 }
 
@@ -207,6 +217,7 @@ impl<K> ApplyBulkJob<K> {
             Err(_) => ApplyBulkOutcome::Failed {
                 key: self.key,
                 path: self.path,
+                want_hash,
             },
         }
     }
@@ -260,6 +271,7 @@ impl ContentHook for WholeFileLater {
 #[must_use]
 pub struct VerifiedContent {
     tmp: PathBuf,
+    len: u64,
 }
 
 /// Chunk writer for `{root}/.arborsync-tmp`. Drop removes the file unless
@@ -324,12 +336,14 @@ impl BulkStage {
 
     pub fn finish(mut self, want: ContentHash) -> Result<VerifiedContent, ApplyError> {
         self.sync()?;
-        if hash_file(&self.tmp).map_err(at(&self.tmp))? != want {
+        let (hash, len) = hash_file_with_len(&self.tmp).map_err(at(&self.tmp))?;
+        if hash != want {
             return Err(ApplyError::ContentMismatch);
         }
         self.finished = true;
         Ok(VerifiedContent {
             tmp: self.tmp.clone(),
+            len,
         })
     }
 }
@@ -343,6 +357,14 @@ impl Drop for VerifiedContent {
 }
 
 impl VerifiedContent {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn read_bytes(&self) -> Result<Vec<u8>, ApplyError> {
         fs::read(&self.tmp).map_err(at(&self.tmp))
     }
@@ -472,9 +494,23 @@ fn install_live(
     match (new.kind, bytes) {
         (EntryKind::Dir, _) => mkdir_live(root, path, new),
         (EntryKind::File, LiveBytes::Slice(body)) => atomic_put(root, path, new, body),
-        (EntryKind::File, LiveBytes::Verified(verified)) => verified.publish(&target, new),
+        (EntryKind::File, LiveBytes::Verified(verified)) => {
+            if verified.len() != new.size {
+                return Err(ApplyError::SizeMismatch {
+                    got: verified.len(),
+                    want: new.size,
+                });
+            }
+            verified.publish(&target, new)
+        }
         (EntryKind::Symlink, LiveBytes::Slice(body)) => atomic_symlink(root, path, new, body),
         (EntryKind::Symlink, LiveBytes::Verified(verified)) => {
+            if verified.len() != new.size {
+                return Err(ApplyError::SizeMismatch {
+                    got: verified.len(),
+                    want: new.size,
+                });
+            }
             let body = verified.read_bytes()?;
             drop(verified);
             atomic_symlink(root, path, new, &body)
@@ -522,6 +558,12 @@ pub fn atomic_put(
     meta: &FileMetadata,
     bytes: &[u8],
 ) -> Result<(), ApplyError> {
+    if bytes.len() as u64 != meta.size {
+        return Err(ApplyError::SizeMismatch {
+            got: bytes.len() as u64,
+            want: meta.size,
+        });
+    }
     let target = host_in_root(central_root, path)?;
     let mut stage = BulkStage::create(central_root)?;
     stage.write_all(bytes).map_err(at(stage.path()))?;
@@ -534,6 +576,12 @@ pub fn atomic_symlink(
     meta: &FileMetadata,
     target_bytes: &[u8],
 ) -> Result<(), ApplyError> {
+    if target_bytes.len() as u64 != meta.size {
+        return Err(ApplyError::SizeMismatch {
+            got: target_bytes.len() as u64,
+            want: meta.size,
+        });
+    }
     if hash_bytes(target_bytes) != meta.content_hash {
         return Err(ApplyError::ContentMismatch);
     }

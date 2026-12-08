@@ -104,6 +104,11 @@ impl FileMetadata {
             EntryKind::File | EntryKind::Symlink => self.content_hash,
         }
     }
+
+    /// Directories must always carry zero size and `ContentHash::ZERO` (`doc/spec.md` §6).
+    pub fn is_valid(&self) -> bool {
+        self.kind != EntryKind::Dir || (self.size == 0 && self.content_hash == ContentHash::ZERO)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

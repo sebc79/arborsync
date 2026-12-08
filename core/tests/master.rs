@@ -1796,20 +1796,23 @@ fn disconnect_drops_that_peers_pending_and_keeps_the_other() {
     }
 
     master.disconnect(ALICE);
-    match master
-        .apply_bulk(
-            ALICE,
-            arborsync_core::protocol::BulkHeader {
-                checkout_id: "src".into(),
-                path: p("/src/alice.txt"),
-                want_hash: hash,
-                encoding: arborsync_core::protocol::BulkEncoding::Whole,
-                size: hello.len() as u64,
-            },
-            hello,
-        )
-        .unwrap()
-    {
+    let alice_header = arborsync_core::protocol::BulkHeader {
+        checkout_id: "src".into(),
+        path: p("/src/alice.txt"),
+        want_hash: hash,
+        encoding: arborsync_core::protocol::BulkEncoding::Whole,
+        size: hello.len() as u64,
+    };
+    match master.apply_bulk(ALICE, alice_header.clone(), hello).unwrap() {
+        Reply::Send(ProtocolMessage::Error { code, .. }) => {
+            assert_eq!(code, "not_subscribed")
+        }
+        other => panic!("expected not_subscribed, got {other:?}"),
+    }
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    match master.apply_bulk(ALICE, alice_header, hello).unwrap() {
         Reply::Send(ProtocolMessage::Error { code, .. }) => {
             assert_eq!(code, "unknown_transfer")
         }
