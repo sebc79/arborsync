@@ -186,3 +186,16 @@ pub fn fulfill_from_host(
         transfer::FulfillOutcome::Control(msg) => Ok(Reply::Send(vec![msg])),
     }
 }
+
+/// Prepare a streaming bulk send from `host` without buffering a whole regular
+/// file into RAM.
+pub fn prepare_fulfill_from_host(
+    checkout_id: String,
+    path: CanonicalPath,
+    want_hash: ContentHash,
+    signature: &[u8],
+    host: &Path,
+) -> Result<transfer::PreparedFulfill, SlaveError> {
+    transfer::prepare_fulfill_host(checkout_id, path, want_hash, signature, host)
+        .map_err(SlaveError::io(host))
+}

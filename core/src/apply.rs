@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
@@ -67,7 +67,7 @@ impl Drop for TempFile {
 
 /// Open a regular file read-only without following symlinks and without
 /// blocking on FIFOs. Verifies via `fstat` that the opened fd is a regular file.
-fn open_nofollow_nonblock(path: &Path) -> io::Result<File> {
+pub(crate) fn open_nofollow_nonblock(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -158,7 +158,10 @@ impl<K> ApplyBulkJob<K> {
         host: &Path,
         kind_changed: bool,
     ) -> Result<Self, ApplyError> {
-        let basis_tmp = if header.encoding == BulkEncoding::Whole || kind_changed {
+        let basis_tmp = if header.encoding == BulkEncoding::Whole
+            || kind_changed
+            || header.size > crate::transfer::MAX_DELTA_BYTES
+        {
             None
         } else {
             snapshot_basis(host, &stage_root)?.map(TempFile)
@@ -193,6 +196,20 @@ impl<K> ApplyBulkJob<K> {
             &body,
             self.want_hash,
         );
+        self.outcome_from(staged)
+    }
+
+    pub fn complete_delta_stage(self, mut delta_stage: BulkStage) -> ApplyBulkOutcome<K> {
+        let staged = (|| -> Result<VerifiedContent, ApplyError> {
+            delta_stage.close_nosync()?;
+            stage_delta_file(
+                &self.stage_root,
+                self.basis_tmp.as_ref().map(|t| t.0.as_path()),
+                delta_stage.path(),
+                self.want_hash,
+            )
+        })();
+        drop(delta_stage);
         self.outcome_from(staged)
     }
 
@@ -327,6 +344,21 @@ impl BulkStage {
         &self.tmp
     }
 
+    pub(crate) fn take_file(&mut self) -> Option<File> {
+        self.file.take()
+    }
+
+    pub(crate) fn put_file(&mut self, file: File) {
+        self.file = Some(file);
+    }
+
+    fn close_nosync(&mut self) -> Result<(), ApplyError> {
+        if let Some(mut file) = self.file.take() {
+            file.flush().map_err(at(&self.tmp))?;
+        }
+        Ok(())
+    }
+
     fn sync(&mut self) -> Result<(), ApplyError> {
         if let Some(file) = self.file.take() {
             file.sync_all().map_err(at(&self.tmp))?;
@@ -430,8 +462,11 @@ pub(crate) fn stage_symlink_target(
     sync_parent_dir(target)
 }
 
-/// Copy a regular file into `.arborsync-tmp` with a small buffer, so a delta
-/// basis is not held in RAM. `None` when the path is missing or not a file.
+/// Snapshot a regular file into `.arborsync-tmp` for delta reconstruction,
+/// preferring an O(1) hard link (safe because live updates always publish via
+/// atomic rename rather than in-place mutation) with a buffered copy fallback.
+/// Never fsyncs because this is a transient local basis snapshot.
+/// Returns `None` when the path is missing or not a regular file.
 pub fn snapshot_basis(host: &Path, stage_root: &Path) -> Result<Option<PathBuf>, ApplyError> {
     let mut src = match open_nofollow_nonblock(host) {
         Ok(file) => file,
@@ -447,9 +482,20 @@ pub fn snapshot_basis(host: &Path, stage_root: &Path) -> Result<Option<PathBuf>,
         }
         Err(err) => return Err(at(host)(err)),
     };
+    let src_md = src.metadata().map_err(at(host))?;
+    let link_tmp = tmp_path(stage_root)?;
+    if fs::hard_link(host, &link_tmp).is_ok() {
+        let same_inode = fs::symlink_metadata(&link_tmp).is_ok_and(|md| {
+            md.file_type().is_file() && md.dev() == src_md.dev() && md.ino() == src_md.ino()
+        });
+        if same_inode {
+            return Ok(Some(link_tmp));
+        }
+        let _ = fs::remove_file(&link_tmp);
+    }
     let mut stage = BulkStage::create(stage_root)?;
     io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
-    stage.sync()?;
+    stage.close_nosync()?;
     stage.finished = true;
     Ok(Some(stage.tmp.clone()))
 }
@@ -461,8 +507,43 @@ pub fn stage_delta(
     want: ContentHash,
 ) -> Result<VerifiedContent, ApplyError> {
     let mut stage = BulkStage::create(stage_root)?;
-    let basis_file = basis.map(|p| File::open(p).map_err(at(p))).transpose()?;
+    let basis_file = basis
+        .map(|p| open_nofollow_nonblock(p).map_err(at(p)))
+        .transpose()?;
     crate::transfer::patch_into(basis_file, delta, &mut stage).map_err(|err| ApplyError::Io {
+        path: stage.path().to_path_buf(),
+        source: io::Error::other(err.to_string()),
+    })?;
+    stage.finish(want)
+}
+
+pub fn stage_delta_file(
+    stage_root: &Path,
+    basis: Option<&Path>,
+    delta_path: &Path,
+    want: ContentHash,
+) -> Result<VerifiedContent, ApplyError> {
+    let delta_file = open_nofollow_nonblock(delta_path).map_err(at(delta_path))?;
+    let delta_len = delta_file.metadata().map_err(at(delta_path))?.len();
+    if delta_len > crate::transfer::MAX_DELTA_BYTES {
+        return Err(ApplyError::Io {
+            path: delta_path.to_path_buf(),
+            source: io::Error::other(format!(
+                "delta size {delta_len} exceeds limit {}",
+                crate::transfer::MAX_DELTA_BYTES
+            )),
+        });
+    }
+    let mut stage = BulkStage::create(stage_root)?;
+    let basis_file = basis
+        .map(|p| open_nofollow_nonblock(p).map_err(at(p)))
+        .transpose()?;
+    crate::transfer::patch_into_reader(
+        basis_file,
+        io::BufReader::new(delta_file),
+        &mut stage,
+    )
+    .map_err(|err| ApplyError::Io {
         path: stage.path().to_path_buf(),
         source: io::Error::other(err.to_string()),
     })?;
@@ -892,37 +973,6 @@ pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(),
     sync_parent_dir(sidecar)
 }
 
-pub fn try_read_file_or_link(host: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::symlink_metadata(host) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-        Ok(md) if md.file_type().is_symlink() => match fs::read_link(host) {
-            Ok(target) => Ok(Some(target.as_os_str().as_bytes().to_vec())),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        },
-        Ok(md) if md.file_type().is_file() => match open_nofollow_nonblock(host) {
-            Ok(mut file) => {
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
-                Ok(Some(buf))
-            }
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || err.kind() == io::ErrorKind::InvalidInput
-                    || matches!(
-                        err.raw_os_error(),
-                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
-                    ) =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        },
-        Ok(_) => Ok(None),
-    }
-}
-
 pub(crate) fn prepare_root(configured: &Path) -> Result<PathBuf, ApplyError> {
     fs::create_dir_all(configured).map_err(at(configured))?;
     let root = fs::canonicalize(configured).map_err(at(configured))?;
@@ -1196,7 +1246,8 @@ mod tests {
                 .success()
         );
         // Must not hang on FIFO.
-        assert_eq!(try_read_file_or_link(&fifo).unwrap(), None);
+        assert!(open_nofollow_nonblock(&fifo).is_err());
+        assert_eq!(snapshot_basis(&fifo, base.path()).unwrap(), None);
         let sidecar = base.path().join("conflicts/pipe--0000000000000000");
         assert!(write_sidecar(&fifo, &sidecar, EntryKind::File).is_err());
 
@@ -1220,5 +1271,42 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_basis_preserves_original_bytes_after_live_file_is_replaced_by_rename() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        let v1 = b"original-basis-bytes-v1";
+        let v1_meta = FileMetadata::file(v1.len() as u64, 1_700_000_000, 0o100644, hash_bytes(v1));
+        let path = CanonicalPath::parse("/doc.txt").unwrap();
+        atomic_put(&root, &path, &v1_meta, v1).unwrap();
+
+        let host = root.join("doc.txt");
+        let basis_path = snapshot_basis(&host, &root)
+            .unwrap()
+            .expect("regular file produces a basis snapshot");
+        // Verify O(1) hard-link shares inode on same filesystem.
+        assert_eq!(
+            fs::symlink_metadata(&basis_path).unwrap().ino(),
+            fs::symlink_metadata(&host).unwrap().ino()
+        );
+
+        // Replace live file atomically via rename (atomic_put).
+        let v2 = b"completely-different-replacement-v2";
+        let v2_meta = FileMetadata::file(v2.len() as u64, 1_700_000_001, 0o100600, hash_bytes(v2));
+        atomic_put(&root, &path, &v2_meta, v2).unwrap();
+
+        // Live path has v2, while basis snapshot still has untouched v1 bytes.
+        assert_eq!(fs::read(&host).unwrap(), v2);
+        assert_eq!(fs::read(&basis_path).unwrap(), v1);
+        fs::remove_file(&basis_path).unwrap();
+
+        // Symlink must not be snapshotted as a basis.
+        let link = root.join("sym.txt");
+        symlink(&host, &link).unwrap();
+        assert_eq!(snapshot_basis(&link, &root).unwrap(), None);
     }
 }

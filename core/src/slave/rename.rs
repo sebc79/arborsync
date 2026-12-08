@@ -11,7 +11,7 @@ use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, confine_host, strip_central};
 use crate::protocol::ProtocolMessage;
 
-use super::{RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved};
+use super::{HandlePlan, RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved};
 
 impl<C: ContentHook> Slave<C> {
     pub(super) fn on_rename(
@@ -21,26 +21,26 @@ impl<C: ContentHook> Slave<C> {
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
-    ) -> Result<Reply, SlaveError> {
+    ) -> Result<HandlePlan, SlaveError> {
         if self.reserved_inbound(&checkout_id, &from)?
             || self.reserved_inbound(&checkout_id, &to)?
         {
-            return Ok(Reply::Send(Vec::new()));
+            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
         }
         let central = self.checkout(&checkout_id)?.central.clone();
         if from == central || to == central {
-            return Ok(Reply::Send(Vec::new()));
+            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
         }
         self.clear_pending_under(&checkout_id, &from);
         self.clear_pending_under(&checkout_id, &to);
         if !to_new.is_valid() {
-            return Ok(Reply::Send(vec![ProtocolMessage::error(
+            return Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
                 "invalid_metadata",
                 format!(
                     "{}: directory must have zero size and zero hash",
                     to.as_str()
                 ),
-            )]));
+            )])));
         }
         let from_local = self.meta(&checkout_id, &from)?;
         let to_local = self.meta(&checkout_id, &to)?;
@@ -60,7 +60,7 @@ impl<C: ContentHook> Slave<C> {
                     Some(file_node(&to_new)),
                     Some(to_new.content_hash),
                 )?;
-                Ok(Reply::Send(Vec::new()))
+                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
             }
             RenameAction::CreateAtTo => {
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
@@ -83,7 +83,7 @@ impl<C: ContentHook> Slave<C> {
                 });
                 if can_move_local {
                     self.apply_rename(&checkout_id, from, to, to_new)?;
-                    Ok(Reply::Send(Vec::new()))
+                    Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
                 } else {
                     self.remove_path(&checkout_id, &from, from_local.as_ref())?;
                     self.apply_new(&checkout_id, to, to_new)
@@ -92,7 +92,7 @@ impl<C: ContentHook> Slave<C> {
             RenameAction::Apply => {
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
                 self.apply_rename(&checkout_id, from, to, to_new)?;
-                Ok(Reply::Send(Vec::new()))
+                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
             }
         }
     }

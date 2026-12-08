@@ -10,7 +10,7 @@ use crate::transfer;
 
 use super::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillPlan, Master, MasterError, PendingKey,
-    Reply,
+    PreparedFulfill, Reply, SignatureJob,
 };
 
 impl FulfillPlan {
@@ -29,6 +29,22 @@ impl FulfillPlan {
                 transfer::FulfillOutcome::Bulk(xfer) => Ok(Reply::Bulk(xfer)),
                 transfer::FulfillOutcome::Control(msg) => Ok(Reply::Send(msg)),
             },
+        }
+    }
+
+    /// Prepare a streaming bulk send without loading a whole regular file into
+    /// RAM. Intended to run on a blocking thread off the engine mutex.
+    pub fn prepare_stream(self) -> Result<PreparedFulfill, MasterError> {
+        match self {
+            Self::Send(msg) => Ok(PreparedFulfill::Control(msg)),
+            Self::BulkHost {
+                host,
+                checkout_id,
+                path,
+                want_hash,
+                signature,
+            } => transfer::prepare_fulfill_host(checkout_id, path, want_hash, &signature, &host)
+                .map_err(MasterError::io(&host)),
         }
     }
 }
@@ -234,14 +250,9 @@ impl<C: ContentHook> Master<C> {
             .retain(|(_, _, pending_path), _| !prefix.covers(pending_path));
     }
 
-    /// Re-send `SignatureRequest`s when this peer's gauge is fresh, idle, and
-    /// the origin-bytes row is older than one status interval.
-    ///
-    /// A finished bulk does not clear `pending` until apply. The slave drops a
-    /// second ask only while that ask is parked or in flight, so a row that
-    /// outlives the send stays stuck unless the master asks again. A gauge that
-    /// still names fulfill work, or no gauge at all, is left alone.
-    pub fn reask_idle(&mut self, peer: [u8; 32], now: Instant) -> Vec<ProtocolMessage> {
+    /// Plan off-lock `SignatureRequest` re-asks when this peer's gauge is fresh,
+    /// idle, and the origin-bytes row is older than one status interval.
+    pub fn plan_reask_idle(&mut self, peer: [u8; 32], now: Instant) -> Vec<SignatureJob> {
         let Some(slave) = self.live_slave_id(&peer) else {
             return Vec::new();
         };
@@ -265,7 +276,7 @@ impl<C: ContentHook> Master<C> {
                 })
             })
             .collect();
-        let mut out = Vec::with_capacity(due.len());
+        let mut jobs = Vec::with_capacity(due.len());
         for key in due {
             let Some(row) = self.pending.get_mut(&key) else {
                 continue;
@@ -280,24 +291,43 @@ impl<C: ContentHook> Master<C> {
                 .previous
                 .as_ref()
                 .is_some_and(|live| live.kind != kind);
-            let live = if skip_live {
-                None
-            } else {
-                let host = canonical_to_host(&self.central_root, &path);
-                apply::try_read_file_or_link(&host).unwrap_or_else(|err| {
-                    log::warn!("reask {}: {err}", path.as_str());
-                    None
-                })
-            };
-            let msg =
-                transfer::signature_request(checkout_id, path, want_hash, kind, live.as_deref());
-            self.status.outbound(Some(&slave), &msg);
-            out.push(msg);
+            let host = canonical_to_host(&self.central_root, &path);
+            self.status.outbound(
+                Some(&slave),
+                &ProtocolMessage::SignatureRequest {
+                    checkout_id: checkout_id.clone(),
+                    path: path.clone(),
+                    want_hash,
+                    signature: Vec::new(),
+                },
+            );
+            jobs.push(SignatureJob {
+                checkout_id,
+                path,
+                want_hash,
+                kind,
+                host,
+                skip_live,
+            });
         }
-        if !out.is_empty() {
-            log::warn!("reask idle origin_bytes slave={slave} count={}", out.len());
+        if !jobs.is_empty() {
+            log::warn!("reask idle origin_bytes slave={slave} count={}", jobs.len());
         }
-        out
+        jobs
+    }
+
+    /// Re-send `SignatureRequest`s when this peer's gauge is fresh, idle, and
+    /// the origin-bytes row is older than one status interval.
+    ///
+    /// A finished bulk does not clear `pending` until apply. The slave drops a
+    /// second ask only while that ask is parked or in flight, so a row that
+    /// outlives the send stays stuck unless the master asks again. A gauge that
+    /// still names fulfill work, or no gauge at all, is left alone.
+    pub fn reask_idle(&mut self, peer: [u8; 32], now: Instant) -> Vec<ProtocolMessage> {
+        self.plan_reask_idle(peer, now)
+            .into_iter()
+            .map(SignatureJob::build)
+            .collect()
     }
 
     pub fn plan_fulfill(
@@ -318,6 +348,21 @@ impl<C: ContentHook> Master<C> {
                 signature: signature.clone(),
             },
         );
+        let plan = self.plan_fulfill_inner(peer, checkout_id, path, want_hash, signature)?;
+        if let FulfillPlan::Send(msg) = &plan {
+            self.status.outbound(slave.as_deref(), msg);
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn plan_fulfill_inner(
+        &mut self,
+        peer: [u8; 32],
+        checkout_id: String,
+        path: CanonicalPath,
+        want_hash: ContentHash,
+        signature: Vec<u8>,
+    ) -> Result<FulfillPlan, MasterError> {
         if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
             return Ok(FulfillPlan::Send(msg));
         }

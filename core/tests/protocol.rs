@@ -3,8 +3,8 @@ use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{CanonicalPath, EntryName};
 use arborsync_core::protocol::{
     BulkEncoding, BulkHeader, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE,
-    PROTOCOL_VERSION, ProtocolMessage, decode_bulk, decode_control, encode_bulk,
-    encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
+    PROTOCOL_VERSION, ProtocolMessage, decode_bulk, decode_bulk_header, decode_control,
+    encode_bulk, encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
 };
 use arborsync_core::test_support::{name, p};
 
@@ -428,4 +428,25 @@ fn bulk_chunks_reassemble_to_the_original_bytes() {
     assert_eq!(got, body);
     assert_eq!(consumed, frame.len());
     assert!(frame.len() > 4 + body.len());
+}
+
+#[test]
+fn decode_bulk_header_rejects_trailing_bytes_inside_length_prefix() {
+    let header = BulkHeader {
+        path: p("/src/hello.txt"),
+        checkout_id: "src".into(),
+        want_hash: ContentHash::from_bytes([7; 32]),
+        encoding: BulkEncoding::Whole,
+        size: 5,
+    };
+    let mut payload =
+        bincode::serde::encode_to_vec(&header, bincode::config::standard()).expect("header");
+    payload.extend_from_slice(&[0xDE, 0xAD]);
+    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    assert_eq!(
+        decode_bulk_header(&frame).unwrap_err(),
+        FrameError::TrailingBytes
+    );
+    assert_eq!(decode_bulk(&frame).unwrap_err(), FrameError::TrailingBytes);
 }

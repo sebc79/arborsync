@@ -73,7 +73,7 @@ async fn xx_accept_exposes_the_peer_static_key() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
 
     let incoming = tokio::spawn(async move {
         let connecting = server.accept().await.expect("accept");
@@ -122,7 +122,7 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
@@ -170,7 +170,7 @@ async fn quic_bulk_roundtrip_two_megabytes() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
@@ -207,7 +207,7 @@ async fn quic_bulk_two_megabytes_after_control_open() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
@@ -265,7 +265,7 @@ async fn quic_bulk_survives_a_50ms_select_tick() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
@@ -328,7 +328,7 @@ async fn quic_control_survives_select_cancel_mid_frame() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
@@ -386,7 +386,7 @@ async fn quic_datagram_roundtrip_carries_a_gauge() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
     let incoming = tokio::spawn(async move {
         let connecting = server.accept().await.expect("accept");
         connecting.await.expect("handshake")
@@ -411,7 +411,7 @@ async fn a_frame_too_large_for_the_path_is_refused_without_an_error() {
 
     let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
     let addr = server.local_addr().unwrap();
-    let client = client_endpoint(&slave_secret).unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
     let incoming = tokio::spawn(async move {
         let connecting = server.accept().await.expect("accept");
         connecting.await.expect("handshake")
@@ -421,4 +421,255 @@ async fn a_frame_too_large_for_the_path_is_refused_without_an_error() {
 
     let oversized = vec![0u8; 64 * 1024];
     assert!(!transport::send_datagram(&client_conn, &oversized));
+}
+
+#[tokio::test]
+async fn quic_bulk_rejects_trailing_bytes_in_header_and_after_body() {
+    use arborsync_core::protocol::FrameError;
+    use arborsync_core::transport::TransportError;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_key(dir.path(), "master.key");
+    write_key(dir.path(), "slave.key");
+    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
+    let slave_secret = arborsync_core::read_static_key(dir.path().join("slave.key")).unwrap();
+
+    let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
+    let addr = server.local_addr().unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.expect("accept").await.expect("hs");
+        let r1 = transport::accept_bulk(&conn).await;
+        let r2 = transport::accept_bulk(&conn).await;
+        (r1, r2)
+    });
+
+    let conn = connect(&client, addr).await.unwrap();
+    let header = BulkHeader {
+        path: p("/src/trail.txt"),
+        checkout_id: "src".into(),
+        want_hash: hash_bytes(b"hello"),
+        encoding: BulkEncoding::Whole,
+        size: 5,
+    };
+
+    // Stream 1: trailing bytes inside the bulk header length prefix.
+    {
+        let mut payload =
+            bincode::serde::encode_to_vec(&header, bincode::config::standard()).unwrap();
+        payload.push(0x99);
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        send.write_all(&payload).await.unwrap();
+        send.finish().unwrap();
+    }
+
+    // Stream 2: valid header + exact 5-byte chunk + unexpected trailing byte before FIN.
+    {
+        let payload = bincode::serde::encode_to_vec(&header, bincode::config::standard()).unwrap();
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        send.write_all(&payload).await.unwrap();
+        send.write_all(&5u32.to_be_bytes()).await.unwrap();
+        send.write_all(b"hello").await.unwrap();
+        send.write_all(&[0xFF]).await.unwrap();
+        send.finish().unwrap();
+    }
+
+    let (r1, r2) = server_task.await.unwrap();
+    assert!(
+        matches!(r1, Err(TransportError::Frame(FrameError::TrailingBytes))),
+        "expected TrailingBytes for header, got {r1:?}"
+    );
+    assert!(
+        matches!(r2, Err(TransportError::Frame(FrameError::TrailingBytes))),
+        "expected TrailingBytes after body, got {r2:?}"
+    );
+}
+
+#[tokio::test]
+async fn quic_write_bulk_stream_from_file_matches_original_bytes_and_hash() {
+    use arborsync_core::transfer::{BulkSource, PreparedFulfill, prepare_fulfill_host};
+
+    let dir = tempfile::tempdir().unwrap();
+    write_key(dir.path(), "master.key");
+    write_key(dir.path(), "slave.key");
+    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
+    let slave_secret = arborsync_core::read_static_key(dir.path().join("slave.key")).unwrap();
+
+    // Multi-chunk regular file (> 256 KiB streaming chunk size).
+    let file_path = dir.path().join("stream.bin");
+    let body: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file_path, &body).unwrap();
+    let want_hash = hash_bytes(&body);
+
+    let prepared = match prepare_fulfill_host(
+        "src".into(),
+        p("/src/stream.bin"),
+        want_hash,
+        &[],
+        &file_path,
+    )
+    .unwrap()
+    {
+        PreparedFulfill::Bulk(prepared) => prepared,
+        PreparedFulfill::Control(other) => panic!("expected Bulk, got {other:?}"),
+    };
+    assert_eq!(prepared.header.encoding, BulkEncoding::Whole);
+    assert!(matches!(prepared.body, BulkSource::File(_)));
+
+    let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
+    let addr = server.local_addr().unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.expect("accept").await.expect("hs");
+        transport::accept_bulk(&conn).await.expect("accept bulk")
+    });
+
+    let conn = connect(&client, addr).await.unwrap();
+    transport::write_bulk_stream(&conn, prepared)
+        .await
+        .expect("write_bulk_stream");
+    let (header, got) = server_task.await.unwrap();
+    assert_eq!(header.encoding, BulkEncoding::Whole);
+    assert_eq!(header.size, body.len() as u64);
+    assert_eq!(got, body);
+    assert_eq!(hash_bytes(&got), want_hash);
+}
+
+#[tokio::test]
+async fn quic_receive_bulk_outcome_rejects_oversized_delta_and_stages_valid_delta() {
+    use arborsync_core::master::ApplyBulkPlan;
+    use arborsync_core::protocol::FrameError;
+    use arborsync_core::test_support::{ALICE, MTIME, alice_master, subscribe};
+    use arborsync_core::transfer::{MAX_DELTA_BYTES, MIN_DELTA_BASIS, fulfill};
+    use arborsync_core::transport::TransportError;
+
+    let sandbox = SyncSandbox::new();
+    let dir = sandbox.path();
+    write_key(dir, "master.key");
+    write_key(dir, "slave.key");
+    let master_secret = arborsync_core::read_static_key(dir.join("master.key")).unwrap();
+    let slave_secret = arborsync_core::read_static_key(dir.join("slave.key")).unwrap();
+
+    let mut master = alice_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+
+    // Commit a basis file first.
+    let basis = vec![b'a'; (MIN_DELTA_BASIS as usize) * 2];
+    let basis_hash = hash_bytes(&basis);
+    let basis_meta = FileMetadata::file(basis.len() as u64, MTIME, 0o100644, basis_hash);
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/delta.bin"),
+                new: basis_meta.clone(),
+                basis: None,
+            },
+        )
+        .unwrap();
+    let basis_xfer = fulfill("src", p("/src/delta.bin"), basis_hash, &basis, &[]).unwrap();
+    master
+        .apply_bulk(ALICE, basis_xfer.header, &basis_xfer.body)
+        .unwrap();
+
+    // Announce modified file so master asks with a signature.
+    let mut next = basis.clone();
+    next[16] = b'Z';
+    let next_hash = hash_bytes(&next);
+    let next_meta = FileMetadata::file(next.len() as u64, MTIME + 1, 0o100644, next_hash);
+    let sig = match master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/delta.bin"),
+                new: next_meta,
+                basis: Some(arborsync_core::merkle::file_node(&basis_meta)),
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::SignatureRequest { signature, .. }) => signature,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let valid_delta = fulfill("src", p("/src/delta.bin"), next_hash, &next, &sig).unwrap();
+    assert_eq!(valid_delta.header.encoding, BulkEncoding::Delta);
+
+    // Oversized delta header must be rejected before allocating/reading body.
+    let huge_header = BulkHeader {
+        path: p("/src/delta.bin"),
+        checkout_id: "src".into(),
+        want_hash: next_hash,
+        encoding: BulkEncoding::Delta,
+        size: MAX_DELTA_BYTES + 1,
+    };
+    let ApplyBulkPlan::Reconstruct(huge_job) = master
+        .prepare_apply_bulk(ALICE, huge_header.clone())
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for oversized delta");
+    };
+    let ApplyBulkPlan::Reconstruct(valid_job) = master
+        .prepare_apply_bulk(ALICE, valid_delta.header.clone())
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for valid delta");
+    };
+
+    let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
+    let addr = server.local_addr().unwrap();
+    let client = client_endpoint(addr, &slave_secret).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server.accept().await.expect("accept").await.expect("hs");
+        let mut r1 = conn.accept_uni().await.unwrap();
+        let h1 = transport::read_bulk_header(&mut r1).await.unwrap();
+        let res1 = transport::receive_bulk_outcome(&mut r1, h1.size, huge_job).await;
+
+        let mut r2 = conn.accept_uni().await.unwrap();
+        let h2 = transport::read_bulk_header(&mut r2).await.unwrap();
+        let res2 = transport::receive_bulk_outcome(&mut r2, h2.size, valid_job).await;
+        (res1, res2)
+    });
+
+    let conn = connect(&client, addr).await.unwrap();
+    // Send only the oversized header (receiver rejects immediately without reading body).
+    {
+        let payload =
+            bincode::serde::encode_to_vec(&huge_header, bincode::config::standard()).unwrap();
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        send.write_all(&payload).await.unwrap();
+        send.finish().unwrap();
+    }
+    // Send valid delta.
+    transport::write_bulk(&conn, &valid_delta).await.unwrap();
+
+    let (res1, res2) = server_task.await.unwrap();
+    assert!(
+        matches!(res1, Err(TransportError::Frame(FrameError::BulkTooLarge))),
+        "oversized delta must be rejected with BulkTooLarge"
+    );
+    let outcome = res2.expect("valid delta staged and patched cleanly");
+    match master.finish_apply_bulk(ALICE, outcome).unwrap() {
+        Reply::Send(ProtocolMessage::CasAccept { .. }) => {}
+        other => panic!("expected CasAccept, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/delta.bin")).unwrap(),
+        next
+    );
 }

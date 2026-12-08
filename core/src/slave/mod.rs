@@ -29,12 +29,12 @@ use crate::peers::{self, PeerView, QueueDepth};
 use crate::protocol::{CheckoutRef, ProtocolMessage, RestoreEpoch};
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage};
-use crate::transfer::{self, BulkTransfer};
+use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
 pub use crate::apply::{ApplyError, ContentBytes, ContentHook, MemoryContent, WholeFileLater};
 pub use crate::crawl::{RescanStat, RescanStated};
-pub use bulk::fulfill_from_host;
+pub use bulk::{fulfill_from_host, prepare_fulfill_from_host};
 
 pub fn serve_peers(
     socket: PathBuf,
@@ -58,6 +58,11 @@ pub enum Reply {
     Send(Vec<ProtocolMessage>),
     Hangup { reason: String },
     Bulk(BulkTransfer),
+}
+
+pub enum HandlePlan {
+    Reply(Reply),
+    Signature(SignatureJob),
 }
 
 pub type ApplyBulkPlan = apply::ApplyBulkPlan<(String, CanonicalPath), Reply>;
@@ -548,33 +553,68 @@ impl<C: ContentHook> Slave<C> {
     }
 
     pub fn handle(&mut self, msg: ProtocolMessage) -> Result<Reply, SlaveError> {
-        self.status.inbound(None, &msg);
-        let reply = self.handle_message(msg)?;
-        self.record_reply(&reply);
-        Ok(reply)
+        match self.handle_plan(msg)? {
+            HandlePlan::Reply(reply) => Ok(reply),
+            HandlePlan::Signature(job) => {
+                let host = job.host.clone();
+                let msg = job.try_build().map_err(SlaveError::io(&host))?;
+                Ok(Reply::Send(vec![msg]))
+            }
+        }
     }
 
-    fn handle_message(&mut self, msg: ProtocolMessage) -> Result<Reply, SlaveError> {
+    /// Handle an inbound control message under the mutex, deferring Copia
+    /// signature generation to an off-lock [`SignatureJob`] when a live basis
+    /// may exist.
+    pub fn handle_plan(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
+        self.status.inbound(None, &msg);
+        let plan = self.handle_message(msg)?;
+        match &plan {
+            HandlePlan::Reply(reply) => self.record_reply(reply),
+            HandlePlan::Signature(job) => {
+                self.status.outbound(
+                    None,
+                    &ProtocolMessage::SignatureRequest {
+                        checkout_id: job.checkout_id.clone(),
+                        path: job.path.clone(),
+                        want_hash: job.want_hash,
+                        signature: Vec::new(),
+                    },
+                );
+            }
+        }
+        Ok(plan)
+    }
+
+    fn handle_message(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
         match msg {
-            ProtocolMessage::SubscribeAck { .. } => self.on_subscribe_ack(),
-            ProtocolMessage::RestoreEpochs { epochs } => self.on_restore_epochs(epochs),
+            ProtocolMessage::SubscribeAck { .. } => Ok(HandlePlan::Reply(self.on_subscribe_ack()?)),
+            ProtocolMessage::RestoreEpochs { epochs } => {
+                Ok(HandlePlan::Reply(self.on_restore_epochs(epochs)?))
+            }
             ProtocolMessage::SubscribeReject {
                 reason,
                 denied_centrals,
-            } => self.on_subscribe_reject(reason, denied_centrals),
+            } => Ok(HandlePlan::Reply(
+                self.on_subscribe_reject(reason, denied_centrals)?,
+            )),
             ProtocolMessage::RootAck {
                 checkout_id,
                 path,
                 matched,
                 ..
-            } => self.on_root_ack(&checkout_id, path, matched),
+            } => Ok(HandlePlan::Reply(
+                self.on_root_ack(&checkout_id, path, matched)?,
+            )),
             ProtocolMessage::DirListResponse {
                 checkout_id,
                 path,
                 after,
                 entries,
                 more,
-            } => self.on_dir_list(checkout_id, path, after, entries, more),
+            } => Ok(HandlePlan::Reply(
+                self.on_dir_list(checkout_id, path, after, entries, more)?,
+            )),
             ProtocolMessage::FileAnnounce {
                 checkout_id,
                 path,
@@ -585,7 +625,7 @@ impl<C: ContentHook> Slave<C> {
                 checkout_id,
                 path,
                 basis,
-            } => self.on_delete(checkout_id, path, basis),
+            } => Ok(HandlePlan::Reply(self.on_delete(checkout_id, path, basis)?)),
             ProtocolMessage::Rename {
                 checkout_id,
                 from,
@@ -599,7 +639,7 @@ impl<C: ContentHook> Slave<C> {
                 file_node,
             } => {
                 self.on_cas_accept(&checkout_id, &path, file_node)?;
-                Ok(Reply::Send(Vec::new()))
+                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
             }
             ProtocolMessage::CasReject {
                 checkout_id,
@@ -611,7 +651,7 @@ impl<C: ContentHook> Slave<C> {
                 self.pending.clear();
                 self.pending_pulls.clear();
                 self.pending_renames.clear();
-                Ok(Reply::Hangup { reason })
+                Ok(HandlePlan::Reply(Reply::Hangup { reason }))
             }
             ProtocolMessage::Error { code, message } => {
                 if matches!(code.as_str(), "missing_hash" | "wiping") {
@@ -620,18 +660,23 @@ impl<C: ContentHook> Slave<C> {
                     }
                 }
                 self.status.error(None, format!("error:{code}:{message}"));
-                Ok(Reply::Send(Vec::new()))
+                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
             }
             ProtocolMessage::SignatureRequest {
                 checkout_id,
                 path,
                 want_hash,
                 signature,
-            } => self.on_signature_request(checkout_id, path, want_hash, signature),
-            other => Ok(Reply::Send(vec![ProtocolMessage::error(
+            } => Ok(HandlePlan::Reply(self.on_signature_request(
+                checkout_id,
+                path,
+                want_hash,
+                signature,
+            )?)),
+            other => Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
                 "unsupported",
                 format!("{other:?}"),
-            )])),
+            )]))),
         }
     }
 
@@ -674,9 +719,9 @@ impl<C: ContentHook> Slave<C> {
         path: CanonicalPath,
         new: FileMetadata,
         basis: Option<FileNode>,
-    ) -> Result<Reply, SlaveError> {
+    ) -> Result<HandlePlan, SlaveError> {
         if self.reserved_inbound(&checkout_id, &path)? {
-            return Ok(Reply::Send(Vec::new()));
+            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
         }
         let was_pending_pull = self
             .pending_pulls
@@ -684,13 +729,13 @@ impl<C: ContentHook> Slave<C> {
             .is_some();
         if !new.is_valid() {
             self.pending.remove(&(checkout_id.clone(), path.clone()));
-            return Ok(Reply::Send(vec![ProtocolMessage::error(
+            return Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
                 "invalid_metadata",
                 format!(
                     "{}: directory must have zero size and zero hash",
                     path.as_str()
                 ),
-            )]));
+            )])));
         }
         let indexed = self.meta(&checkout_id, &path)?;
         let current = self
@@ -710,12 +755,12 @@ impl<C: ContentHook> Slave<C> {
                     Some(file_node(&new)),
                     Some(new.content_hash),
                 )?;
-                Ok(Reply::Send(Vec::new()))
+                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
             }
             ReplicaAction::ApplyMetaOnly => {
                 self.pending.remove(&(checkout_id.clone(), path.clone()));
                 self.apply_meta(&checkout_id, &path, &new, current.as_ref())?;
-                Ok(Reply::Send(Vec::new()))
+                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
             }
             ReplicaAction::SidecarThenApply => {
                 self.sidecar_local(&checkout_id, &path, current.as_ref(), new.content_hash)?;
@@ -786,15 +831,15 @@ impl<C: ContentHook> Slave<C> {
         checkout_id: String,
         path: CanonicalPath,
         current: Option<FileMetadata>,
-    ) -> Result<Reply, SlaveError> {
+    ) -> Result<HandlePlan, SlaveError> {
         if current.as_ref().is_some_and(|winner| !winner.is_valid()) {
-            return Ok(Reply::Send(vec![ProtocolMessage::error(
+            return Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
                 "invalid_metadata",
                 format!(
                     "{}: directory must have zero size and zero hash",
                     path.as_str()
                 ),
-            )]));
+            )])));
         }
         if let Some((from, to)) = self.take_pending_rename(&checkout_id, &path) {
             match self.undo_rename_disk(&checkout_id, &from, &to) {
@@ -840,7 +885,7 @@ impl<C: ContentHook> Slave<C> {
                                 &to,
                                 self.meta(&checkout_id, &to)?.as_ref(),
                             )?;
-                            Ok(Reply::Send(Vec::new()))
+                            Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
                         }
                         Some(winner) => self.apply_new(&checkout_id, to, winner),
                     };
@@ -862,7 +907,7 @@ impl<C: ContentHook> Slave<C> {
                     self.sidecar_dir_contents(&checkout_id, &path)?;
                 }
                 self.remove_path(&checkout_id, &path, local.as_ref())?;
-                Ok(Reply::Send(Vec::new()))
+                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
             }
             Some(winner) => self.apply_new(&checkout_id, path, winner),
         }
@@ -873,10 +918,12 @@ impl<C: ContentHook> Slave<C> {
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
-    ) -> Result<Reply, SlaveError> {
+    ) -> Result<HandlePlan, SlaveError> {
         let previous = self.meta(checkout_id, &path)?;
         match new.kind {
-            EntryKind::Dir => self.finish_apply(checkout_id, path, new, &[]),
+            EntryKind::Dir => Ok(HandlePlan::Reply(
+                self.finish_apply(checkout_id, path, new, &[])?,
+            )),
             EntryKind::File | EntryKind::Symlink => match self.bodies.fetch(new.content_hash) {
                 ContentBytes::AskSender => {
                     let accepted_content = self
@@ -886,26 +933,38 @@ impl<C: ContentHook> Slave<C> {
                         });
                     let host = self.host_for(checkout_id, &path)?;
                     let skip_live = previous.as_ref().is_some_and(|live| live.kind != new.kind);
-                    let msg = transfer::signature_request_for_host(
-                        checkout_id,
-                        path.clone(),
-                        new.content_hash,
-                        new.kind,
-                        &host,
-                        skip_live,
-                    )
-                    .map_err(SlaveError::io(&host))?;
+                    let want_hash = new.content_hash;
+                    let kind = new.kind;
                     self.pending.track(
                         (checkout_id.to_string(), path.clone()),
                         checkout_id.into(),
-                        path,
+                        path.clone(),
                         new,
                         SlavePendingMeta { accepted_content },
                         Instant::now(),
                     );
-                    Ok(Reply::Send(vec![msg]))
+                    if skip_live || kind != EntryKind::File {
+                        return Ok(HandlePlan::Reply(Reply::Send(vec![
+                            ProtocolMessage::SignatureRequest {
+                                checkout_id: checkout_id.into(),
+                                path,
+                                want_hash,
+                                signature: Vec::new(),
+                            },
+                        ])));
+                    }
+                    Ok(HandlePlan::Signature(SignatureJob {
+                        checkout_id: checkout_id.into(),
+                        path,
+                        want_hash,
+                        kind,
+                        host,
+                        skip_live,
+                    }))
                 }
-                ContentBytes::Whole(body) => self.finish_apply(checkout_id, path, new, &body),
+                ContentBytes::Whole(body) => Ok(HandlePlan::Reply(
+                    self.finish_apply(checkout_id, path, new, &body)?,
+                )),
             },
         }
     }

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::net::ToSocketAddrs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,24 +15,29 @@ use arborsync_core::path::local_to_canonical;
 use arborsync_core::peers::{PeerView, report_period};
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
-    ApplyBulkPlan, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, WholeFileLater,
-    fulfill_from_host, serve_peers,
+    ApplyBulkPlan, HandlePlan, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError,
+    WholeFileLater, prepare_fulfill_from_host, serve_peers,
 };
 use arborsync_core::status::SlaveStatus;
+use arborsync_core::transfer::PreparedFulfill;
 use arborsync_core::transport::{
-    self, SessionFrame, TransportError, client_endpoint, connect, copy_bulk_body, read_bulk_header,
-    stream_err,
+    self, SessionFrame, TransportError, client_endpoint, connect, copy_bulk_body_async,
+    read_bulk_header,
 };
 use arborsync_core::tune::FulfillAdmission;
 use arborsync_core::{CanonicalPath, LoadedSlave, ReloadError, SlaveReload};
-use quinn::Connection;
+use quinn::{Connection, Endpoint};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinSet;
 
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 
 type SharedSlave = Arc<Mutex<Slave<WholeFileLater>>>;
 
 const HASH_DONE_BATCH: usize = 64;
+const MAX_INBOUND_BULK: usize = 16;
+const MAX_SIGNATURES: usize = 16;
 
 enum Work {
     Local { checkout: String, event: LocalEvent },
@@ -308,14 +313,15 @@ async fn session(
         let mut guard = slave.lock().expect("slave");
         (guard.master_addr().to_string(), guard.subscribe())
     };
-    let addr = addr_text
-        .to_socket_addrs()
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_text)
+        .await
         .with_context(|| format!("resolve {addr_text}"))?
-        .next()
-        .with_context(|| format!("no address for {addr_text}"))?;
+        .collect();
+    if addrs.is_empty() {
+        anyhow::bail!("no address for {addr_text}");
+    }
 
-    let endpoint = client_endpoint(secret)?;
-    let conn = connect(&endpoint, addr).await?;
+    let (_endpoint, conn) = connect_any(&addrs, secret).await?;
     let peer = transport::peer_static_key(&conn)?;
     if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
         anyhow::bail!("{reason}");
@@ -395,6 +401,8 @@ async fn session(
     let mut report_clock = tokio::time::interval(report_period());
     report_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut report_seq = 0u64;
+    let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
+    let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     loop {
         let status_every = slave.lock().expect("slave").status_interval_seconds();
         let work_depth = work.len();
@@ -405,26 +413,54 @@ async fn session(
                     offer_pending_hashes(slave, &mut hasher);
                 }
             }
-            incoming = conn.accept_uni() => {
-                let mut recv = incoming.map_err(stream_err)?;
-                let header = read_bulk_header(&mut recv).await?;
-                let plan = {
-                    let mut guard = slave.lock().expect("slave");
-                    guard.begin_apply_bulk(header.size);
-                    guard.prepare_apply_bulk(header.clone())?
-                };
-                let reply = match plan {
-                    ApplyBulkPlan::Done(reply) => {
-                        copy_bulk_body(&mut recv, header.size, &mut std::io::sink()).await?;
-                        reply
-                    }
-                    ApplyBulkPlan::Reconstruct(job) => {
-                        let outcome =
-                            transport::receive_bulk_outcome(&mut recv, header.size, job).await?;
-                        slave.lock().expect("slave").finish_apply_bulk(outcome)?
-                    }
-                };
-                slave.lock().expect("slave").end_apply_bulk(&reply);
+            incoming = transport::accept_bulk_with_permit(&conn, &inbound_bulk_sem) => {
+                let (mut recv, permit) = incoming?;
+                let slave_bg = slave.clone();
+                bulk_in.spawn(async move {
+                    let _permit = permit;
+                    let header = read_bulk_header(&mut recv).await?;
+                    let slave_prep = slave_bg.clone();
+                    let header_for_prep = header.clone();
+                    let plan = tokio::task::spawn_blocking(move || {
+                        let mut guard = slave_prep.lock().expect("slave");
+                        guard.begin_apply_bulk(header_for_prep.size);
+                        guard.prepare_apply_bulk(header_for_prep)
+                    })
+                    .await
+                    .map_err(|err| anyhow::anyhow!("slave prepare bulk join: {err}"))??;
+                    let reply = match plan {
+                        ApplyBulkPlan::Done(reply) => {
+                            copy_bulk_body_async(&mut recv, header.size, &mut tokio::io::sink())
+                                .await?;
+                            let slave_end = slave_bg.clone();
+                            tokio::task::spawn_blocking(move || {
+                                slave_end.lock().expect("slave").end_apply_bulk(&reply);
+                                reply
+                            })
+                            .await
+                            .map_err(|err| anyhow::anyhow!("slave end bulk join: {err}"))?
+                        }
+                        ApplyBulkPlan::Reconstruct(job) => {
+                            let outcome =
+                                transport::receive_bulk_outcome(&mut recv, header.size, job)
+                                    .await?;
+                            let slave_fin = slave_bg.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let mut guard = slave_fin.lock().expect("slave");
+                                let reply = guard.finish_apply_bulk(outcome)?;
+                                guard.end_apply_bulk(&reply);
+                                Ok::<_, SlaveError>(reply)
+                            })
+                            .await
+                            .map_err(|err| anyhow::anyhow!("slave finish bulk join: {err}"))??
+                        }
+                    };
+                    Ok(reply)
+                });
+            }
+            Some(joined) = bulk_in.join_next(), if !bulk_in.is_empty() => {
+                let reply = joined
+                    .map_err(|err| anyhow::anyhow!("slave bulk task join: {err}"))??;
                 outbound.push_reply(&conn, reply)?;
             }
             Some(result) = bulk_rx.recv() => {
@@ -514,6 +550,29 @@ async fn session(
             }
         }
     }
+}
+
+async fn connect_any(
+    addrs: &[SocketAddr],
+    secret: &[u8; 32],
+) -> anyhow::Result<(Endpoint, Connection)> {
+    let mut last_err = None;
+    for &addr in addrs {
+        let endpoint = match client_endpoint(addr, secret) {
+            Ok(endpoint) => endpoint,
+            Err(err) => {
+                last_err = Some(anyhow::Error::new(err).context(format!("bind for {addr}")));
+                continue;
+            }
+        };
+        match connect(&endpoint, addr).await {
+            Ok(conn) => return Ok((endpoint, conn)),
+            Err(err) => {
+                last_err = Some(anyhow::Error::new(err).context(format!("connect {addr}")));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no address to connect")))
 }
 
 fn handle_session_frame(
@@ -706,6 +765,7 @@ struct Outbound {
     parked: Waiting<AskKey, ParkedAsk>,
     sending: Waiting<AskKey, IsLarge>,
     bulk_tx: UnboundedSender<BulkDone>,
+    sig_sem: Arc<Semaphore>,
     gauge_seq: u32,
 }
 
@@ -721,6 +781,7 @@ impl Outbound {
             parked: Waiting::new(Stage::FulfillParked),
             sending: Waiting::new(Stage::FulfillRead),
             bulk_tx,
+            sig_sem: Arc::new(Semaphore::new(MAX_SIGNATURES)),
             gauge_seq: 0,
         }
     }
@@ -768,8 +829,25 @@ impl Outbound {
             }
             return self.start_ask(slave, conn, msg, size);
         }
-        let reply = slave.lock().expect("slave").handle(msg)?;
-        self.push_reply(conn, reply)
+        match slave.lock().expect("slave").handle_plan(msg)? {
+            HandlePlan::Reply(reply) => self.push_reply(conn, reply),
+            HandlePlan::Signature(job) => {
+                let tx = self.urgent_tx.clone();
+                let sem = self.sig_sem.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    match tokio::task::spawn_blocking(move || job.build()).await {
+                        Ok(msg) => {
+                            let _ = tx.send(msg);
+                        }
+                        Err(err) => log::warn!("slave signature join: {err}"),
+                    }
+                });
+                Ok(())
+            }
+        }
     }
 
     fn enqueue(&mut self, msgs: Vec<ProtocolMessage>) -> anyhow::Result<()> {
@@ -842,22 +920,21 @@ impl Outbound {
         let status = slave.clone();
         tokio::spawn(async move {
             let reply = tokio::task::spawn_blocking(move || {
-                fulfill_from_host(checkout_id, path, want_hash, &signature, &host)
+                prepare_fulfill_from_host(checkout_id, path, want_hash, &signature, &host)
             })
             .await;
             let (result, control) = match reply {
-                Ok(Ok(Reply::Bulk(xfer))) => {
-                    let bytes = xfer.body.len() as u64;
+                Ok(Ok(PreparedFulfill::Bulk(prepared))) => {
+                    let bytes = prepared.header.size;
                     status.lock().expect("slave").note_bulk_out(bytes);
                     (
-                        transport::write_bulk(&conn, &xfer)
+                        transport::write_bulk_stream(&conn, prepared)
                             .await
                             .map_err(|err| anyhow::anyhow!("{err:#}")),
                         Vec::new(),
                     )
                 }
-                Ok(Ok(Reply::Send(control))) => (Ok(()), control),
-                Ok(Ok(Reply::Hangup { reason })) => (Err(anyhow::anyhow!("{reason}")), Vec::new()),
+                Ok(Ok(PreparedFulfill::Control(msg))) => (Ok(()), vec![msg]),
                 Ok(Err(err)) => (Err(anyhow::anyhow!("{err}")), Vec::new()),
                 Err(err) => (Err(anyhow::anyhow!("{err}")), Vec::new()),
             };

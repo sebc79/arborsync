@@ -9,24 +9,29 @@ use arborsync_core::ReloadError;
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::master::{
-    ApplyBulkPlan, ContentHook, FulfillPlan, Master, PreparedDelete, Reply, WholeFileLater,
-    reclaim_tree, survey_central,
+    AnnouncePlan, ApplyBulkPlan, ContentHook, FulfillPlan, Master, MasterError, PreparedDelete,
+    Reply, WholeFileLater, reclaim_tree, survey_central,
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::peers::report_period;
 use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::transfer::{PreparedFulfill, SignatureJob};
 use arborsync_core::transport::{
-    self, AttemptLimiter, SessionFrame, TransportError, copy_bulk_body, listen, read_bulk_header,
-    stream_err,
+    self, AttemptLimiter, SessionFrame, TransportError, copy_bulk_body_async, listen,
+    read_bulk_header,
 };
 use arborsync_core::LoadedMaster;
 use quinn::Incoming;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::JoinSet;
 
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 
 const OUTBOX_BACKPRESSURE: usize = 32;
+const MAX_INBOUND_BULK: usize = 16;
+const MAX_OUTBOUND_BULK: usize = 16;
+const MAX_SIGNATURES: usize = 16;
 
 type SharedMaster = Arc<Mutex<Master<WholeFileLater>>>;
 
@@ -331,6 +336,10 @@ async fn accept_session(
     });
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let wipe_ready = Arc::new(Notify::new());
+    let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
+    let outbound_bulk_sem = Arc::new(Semaphore::new(MAX_OUTBOUND_BULK));
+    let sig_sem = Arc::new(Semaphore::new(MAX_SIGNATURES));
+    let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     let mut parked: VecDeque<ProtocolMessage> = VecDeque::new();
     let drive = SessionDrive {
         master: &master,
@@ -341,6 +350,8 @@ async fn accept_session(
         limiter: &limiter,
         ip,
         wipe_ready: &wipe_ready,
+        outbound_bulk_sem: &outbound_bulk_sem,
+        sig_sem: &sig_sem,
     };
     let session = async {
         let mut generation = 0u64;
@@ -389,32 +400,57 @@ async fn accept_session(
                         Err(err) => return Err(err.into()),
                     }
                 }
-                incoming = conn.accept_uni() => {
-                    let mut recv = incoming.map_err(stream_err)?;
-                    let header = read_bulk_header(&mut recv).await?;
-                    let plan = {
-                        let mut guard = master.lock().expect("master");
-                        guard.begin_apply_bulk(peer, header.size);
-                        guard.prepare_apply_bulk(peer, header.clone())?
-                    };
-                    let reply = match plan {
-                        ApplyBulkPlan::Done(reply) => {
-                            copy_bulk_body(&mut recv, header.size, &mut std::io::sink()).await?;
-                            reply
-                        }
-                        ApplyBulkPlan::Reconstruct(job) => {
-                            let outcome =
-                                transport::receive_bulk_outcome(&mut recv, header.size, job).await?;
-                            master
-                                .lock()
-                                .expect("master")
-                                .finish_apply_bulk(peer, outcome)?
-                        }
-                    };
-                    master
-                        .lock()
-                        .expect("master")
-                        .end_apply_bulk(peer, &reply);
+                incoming = transport::accept_bulk_with_permit(&conn, &inbound_bulk_sem) => {
+                    let (mut recv, permit) = incoming?;
+                    let master_bg = master.clone();
+                    bulk_in.spawn(async move {
+                        let _permit = permit;
+                        let header = read_bulk_header(&mut recv).await?;
+                        let master_prep = master_bg.clone();
+                        let header_for_prep = header.clone();
+                        let plan = tokio::task::spawn_blocking(move || {
+                            let mut guard = master_prep.lock().expect("master");
+                            guard.begin_apply_bulk(peer, header_for_prep.size);
+                            guard.prepare_apply_bulk(peer, header_for_prep)
+                        })
+                        .await
+                        .map_err(|err| anyhow::anyhow!("master prepare bulk join: {err}"))??;
+                        let reply = match plan {
+                            ApplyBulkPlan::Done(reply) => {
+                                copy_bulk_body_async(&mut recv, header.size, &mut tokio::io::sink())
+                                    .await?;
+                                let master_end = master_bg.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    master_end
+                                        .lock()
+                                        .expect("master")
+                                        .end_apply_bulk(peer, &reply);
+                                    reply
+                                })
+                                .await
+                                .map_err(|err| anyhow::anyhow!("master end bulk join: {err}"))?
+                            }
+                            ApplyBulkPlan::Reconstruct(job) => {
+                                let outcome =
+                                    transport::receive_bulk_outcome(&mut recv, header.size, job)
+                                        .await?;
+                                let master_fin = master_bg.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let mut guard = master_fin.lock().expect("master");
+                                    let reply = guard.finish_apply_bulk(peer, outcome)?;
+                                    guard.end_apply_bulk(peer, &reply);
+                                    Ok::<_, MasterError>(reply)
+                                })
+                                .await
+                                .map_err(|err| anyhow::anyhow!("master finish bulk join: {err}"))??
+                            }
+                        };
+                        Ok(reply)
+                    });
+                }
+                Some(joined) = bulk_in.join_next(), if !bulk_in.is_empty() => {
+                    let reply = joined
+                        .map_err(|err| anyhow::anyhow!("master bulk task join: {err}"))??;
                     if drive.dispatch(reply)? {
                         break;
                     }
@@ -425,8 +461,26 @@ async fn accept_session(
                 Some(err) = write_err_rx.recv() => return Err(err.into()),
                 _ = wipe_ready.notified() => {}
                 _ = tick.tick() => {
-                    let asks = master.lock().expect("master").reask_idle(peer, Instant::now());
-                    enqueue_control(&write_tx, asks)?;
+                    let jobs = master.lock().expect("master").plan_reask_idle(peer, Instant::now());
+                    if !jobs.is_empty() {
+                        let write_tx = write_tx.clone();
+                        let sem = sig_sem.clone();
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            match tokio::task::spawn_blocking(move || {
+                                jobs.into_iter().map(SignatureJob::build).collect::<Vec<_>>()
+                            })
+                            .await
+                            {
+                                Ok(asks) => {
+                                    let _ = enqueue_control(&write_tx, asks);
+                                }
+                                Err(err) => log::warn!("master reask signature join: {err}"),
+                            }
+                        });
+                    }
                     flush_outbox(&master, peer, &write_tx)?;
                 }
             }
@@ -463,6 +517,19 @@ struct SessionDrive<'a> {
     limiter: &'a Mutex<AttemptLimiter>,
     ip: std::net::IpAddr,
     wipe_ready: &'a Arc<Notify>,
+    outbound_bulk_sem: &'a Arc<Semaphore>,
+    sig_sem: &'a Arc<Semaphore>,
+}
+
+struct FulfillGuard {
+    master: SharedMaster,
+    id: u64,
+}
+
+impl Drop for FulfillGuard {
+    fn drop(&mut self) {
+        self.master.lock().expect("master").end_fulfill(self.id);
+    }
 }
 
 fn control_waits(master: &SharedMaster, msg: &ProtocolMessage) -> bool {
@@ -504,6 +571,40 @@ impl SessionDrive<'_> {
             return Ok(false);
         }
         match msg {
+            ProtocolMessage::FileAnnounce {
+                checkout_id,
+                path,
+                new,
+                basis,
+            } => {
+                let plan = self.master.lock().expect("master").plan_announce(
+                    self.peer,
+                    checkout_id,
+                    path,
+                    new,
+                    basis,
+                )?;
+                match plan {
+                    AnnouncePlan::Reply(reply) => self.dispatch(reply),
+                    AnnouncePlan::Signature(job) => {
+                        let write_tx = self.write_tx.clone();
+                        let sem = self.sig_sem.clone();
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            match tokio::task::spawn_blocking(move || job.build()).await {
+                                Ok(msg) => {
+                                    let _ = enqueue_control(&write_tx, vec![msg]);
+                                }
+                                Err(err) => log::warn!("master signature join: {err}"),
+                            }
+                        });
+                        flush_outbox(self.master, self.peer, self.write_tx)?;
+                        Ok(false)
+                    }
+                }
+            }
             ProtocolMessage::SignatureRequest {
                 checkout_id,
                 path,
@@ -522,26 +623,33 @@ impl SessionDrive<'_> {
                     job @ FulfillPlan::BulkHost { .. } => {
                         let conn = self.conn.clone();
                         let write_tx = self.write_tx.clone();
+                        let master = self.master.clone();
+                        let peer = self.peer;
+                        let sem = self.outbound_bulk_sem.clone();
+                        let fulfill_id = master.lock().expect("master").begin_fulfill(peer);
                         tokio::spawn(async move {
-                            match tokio::task::spawn_blocking(move || job.run()).await {
-                                Ok(Ok(Reply::Bulk(xfer))) => {
-                                    if let Err(err) = transport::write_bulk(&conn, &xfer).await {
+                            let _guard = FulfillGuard {
+                                master: master.clone(),
+                                id: fulfill_id,
+                            };
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            match tokio::task::spawn_blocking(move || job.prepare_stream()).await {
+                                Ok(Ok(PreparedFulfill::Bulk(prepared))) => {
+                                    let bytes = prepared.header.size;
+                                    master.lock().expect("master").note_bulk_out(peer, bytes);
+                                    if let Err(err) =
+                                        transport::write_bulk_stream(&conn, prepared).await
+                                    {
                                         log::warn!("master bulk send: {err:#}");
                                     }
                                 }
-                                Ok(Ok(Reply::Send(out))) => {
+                                Ok(Ok(PreparedFulfill::Control(out))) => {
+                                    master.lock().expect("master").note_outbound(peer, &out);
                                     if let Err(err) = enqueue_control(&write_tx, vec![out]) {
                                         log::warn!("master fulfill: {err:#}");
                                     }
-                                }
-                                Ok(Ok(Reply::SendMany(msgs))) => {
-                                    if let Err(err) = enqueue_control(&write_tx, msgs) {
-                                        log::warn!("master fulfill: {err:#}");
-                                    }
-                                }
-                                Ok(Ok(Reply::Quiet)) => {}
-                                Ok(Ok(Reply::Hangup { reason, .. })) => {
-                                    log::warn!("master fulfill hangup: {reason}");
                                 }
                                 Ok(Err(err)) => log::warn!("master fulfill: {err}"),
                                 Err(err) => log::warn!("master fulfill join: {err}"),
@@ -636,7 +744,11 @@ impl SessionDrive<'_> {
             }
             Reply::Bulk(xfer) => {
                 let conn = self.conn.clone();
+                let sem = self.outbound_bulk_sem.clone();
                 tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
                     if let Err(err) = transport::write_bulk(&conn, &xfer).await {
                         log::warn!("master bulk send: {err:#}");
                     }

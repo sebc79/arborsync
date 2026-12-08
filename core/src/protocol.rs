@@ -25,7 +25,7 @@ pub enum FrameError {
     Truncated,
     #[error("unsupported envelope version {0}")]
     UnsupportedVersion(u16),
-    #[error("trailing bytes inside control frame")]
+    #[error("trailing bytes inside frame")]
     TrailingBytes,
     #[error("bincode error: {0}")]
     Bincode(String),
@@ -366,10 +366,19 @@ pub fn decode_bulk(buf: &[u8]) -> Result<(BulkHeader, Vec<u8>, usize), FrameErro
     Ok((header, body, header_end + consumed))
 }
 
-pub(crate) fn decode_bulk_header(buf: &[u8]) -> Result<(BulkHeader, usize), FrameError> {
+pub fn decode_bulk_header(buf: &[u8]) -> Result<(BulkHeader, usize), FrameError> {
     let (payload, header_end) = split_frame(buf)?;
-    let (header, _): (BulkHeader, usize) = decode_wire(payload).map_err(FrameError::Bincode)?;
+    let header = decode_bulk_header_payload(payload)?;
     Ok((header, header_end))
+}
+
+pub(crate) fn decode_bulk_header_payload(payload: &[u8]) -> Result<BulkHeader, FrameError> {
+    let (header, consumed): (BulkHeader, usize) =
+        decode_wire(payload).map_err(FrameError::Bincode)?;
+    if consumed != payload.len() {
+        return Err(FrameError::TrailingBytes);
+    }
+    Ok(header)
 }
 
 pub(crate) fn chunk_len(raw: u32) -> Result<usize, FrameError> {

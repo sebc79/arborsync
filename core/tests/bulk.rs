@@ -1386,3 +1386,99 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
     assert_eq!(queues(&mut slave).pending, 0);
     assert_eq!(queues(&mut slave).pending_pulls, 0);
 }
+
+#[test]
+fn ask_kind_falls_back_to_whole_above_max_delta_basis() {
+    use arborsync_core::transfer::{AskKind, MAX_DELTA_BASIS};
+
+    assert_eq!(ask_kind(EntryKind::File, Some(MAX_DELTA_BASIS)), AskKind::Delta);
+    assert_eq!(
+        ask_kind(EntryKind::File, Some(MAX_DELTA_BASIS + 1)),
+        AskKind::Whole
+    );
+}
+
+#[test]
+fn fulfill_falls_back_to_whole_when_delta_is_not_smaller_than_source() {
+    use arborsync_core::transfer::{BulkSource, PreparedFulfill, prepare_fulfill_host};
+    use std::io::Read;
+
+    let basis = vec![b'a'; 8 * 1024];
+    // Completely different source bytes so every block misses -> delta is larger than whole.
+    let source: Vec<u8> = (0..(8 * 1024)).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+    let hash = hash_bytes(&source);
+    let sig = signature_bytes(&basis).unwrap();
+    let raw_delta = delta_bytes(&source, &sig).unwrap();
+    assert!(
+        raw_delta.len() >= source.len(),
+        "test fixture delta must be at least as large as whole source"
+    );
+
+    let xfer = fulfill("src", p("/src/diff.bin"), hash, &source, &sig).unwrap();
+    assert_eq!(xfer.header.encoding, BulkEncoding::Whole);
+    assert_eq!(xfer.header.size, source.len() as u64);
+    assert_eq!(xfer.body, source);
+
+    // Same fallback on the streaming host path, producing BulkSource::File with identical bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("diff.bin");
+    std::fs::write(&host, &source).unwrap();
+    let prepared = match prepare_fulfill_host("src".into(), p("/src/diff.bin"), hash, &sig, &host)
+        .unwrap()
+    {
+        PreparedFulfill::Bulk(prepared) => prepared,
+        PreparedFulfill::Control(other) => panic!("expected Bulk, got {other:?}"),
+    };
+    assert_eq!(prepared.header.encoding, BulkEncoding::Whole);
+    assert_eq!(prepared.header.size, source.len() as u64);
+    match prepared.body {
+        BulkSource::File(mut file) => {
+            let mut got = Vec::new();
+            file.read_to_end(&mut got).unwrap();
+            assert_eq!(got, source);
+            assert_eq!(hash_bytes(&got), hash);
+        }
+        BulkSource::Bytes(_) => panic!("expected streaming BulkSource::File for Whole"),
+    }
+}
+
+#[test]
+fn patch_into_rejects_delta_exceeding_max_delta_bytes() {
+    use arborsync_core::transfer::{MAX_DELTA_BYTES, TransferError, patch_into};
+
+    let oversized = vec![0u8; (MAX_DELTA_BYTES as usize) + 1];
+    let mut out = Vec::new();
+    let err = patch_into::<std::io::Cursor<&[u8]>, _>(None, &oversized, &mut out).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TransferError::DeltaTooLarge { got, max } if got == MAX_DELTA_BYTES + 1 && max == MAX_DELTA_BYTES
+        ),
+        "expected DeltaTooLarge, got {err:?}"
+    );
+}
+
+#[test]
+fn master_fulfill_metrics_and_bottleneck_gauge_are_recorded() {
+    use arborsync_core::bottleneck::Bottleneck;
+
+    let sandbox = SyncSandbox::new();
+    let mut master = alice_master(&sandbox);
+    master.handle(ALICE, subscribe()).unwrap();
+    let _ = master.take_status();
+
+    let id = master.begin_fulfill(ALICE);
+    master.note_bulk_out(ALICE, 4096);
+    let status = master.take_status();
+    assert_eq!(status.flow.bulk_out, 1);
+    assert_eq!(status.flow.bytes_out, 4096);
+    assert!(
+        matches!(status.bottleneck, Bottleneck::At { stage, .. } if stage == arborsync_core::bottleneck::Stage::FulfillRead),
+        "expected FulfillRead bottleneck while fulfilling, got {:?}",
+        status.bottleneck
+    );
+
+    master.end_fulfill(id);
+    let idle = master.take_status();
+    assert_eq!(idle.bottleneck, Bottleneck::None);
+}

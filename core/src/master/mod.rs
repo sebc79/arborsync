@@ -33,7 +33,7 @@ use crate::peers::{self, Pace, PeerName, PeerView, QueueDepth};
 use crate::protocol::ProtocolMessage;
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage};
-use crate::transfer::{self, BulkTransfer};
+use crate::transfer::{BulkTransfer, PreparedFulfill, SignatureJob};
 use crate::tune::Tune;
 use crate::watch::LocalEvent;
 
@@ -85,6 +85,11 @@ pub enum FulfillPlan {
         signature: Vec<u8>,
     },
     Send(ProtocolMessage),
+}
+
+pub enum AnnouncePlan {
+    Reply(Reply),
+    Signature(SignatureJob),
 }
 
 type PendingKey = ([u8; 32], String, CanonicalPath);
@@ -247,6 +252,8 @@ pub struct Master<C: ContentHook> {
     inflight: Inflight,
     bodies: C,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
+    fulfilling: Waiting<u64, [u8; 32]>,
+    next_fulfill_id: u64,
     hashing: Waiting<HashKey, ()>,
     dirs: index::DirChildren,
     status: StatusLedger,
@@ -268,6 +275,8 @@ impl<C: ContentHook> Master<C> {
             inflight: Inflight::new(debounce),
             bodies,
             pending: BulkApplyTracker::new(),
+            fulfilling: Waiting::new(Stage::FulfillRead),
+            next_fulfill_id: 0,
             hashing: Waiting::new(Stage::Hashing),
             dirs: index::DirChildren::default(),
             status: StatusLedger::default(),
@@ -388,7 +397,7 @@ impl<C: ContentHook> Master<C> {
                 want_hash,
                 signature,
             } => self
-                .plan_fulfill(peer, checkout_id, path, want_hash, signature)?
+                .plan_fulfill_inner(peer, checkout_id, path, want_hash, signature)?
                 .run(),
             ProtocolMessage::RootReport {
                 checkout_id,
@@ -497,6 +506,7 @@ impl<C: ContentHook> Master<C> {
             .map(|(id, session)| {
                 let oldest = self.pending.oldest_where(|key, _| key.0 == session.peer);
                 let pending = oldest.as_ref().map_or(0, |wait| wait.depth);
+                let fulfilling = self.fulfilling.oldest_where(|_, p| *p == session.peer);
                 PeerLive {
                     slave_id: id.as_str().to_string(),
                     checkouts: session.checkouts.len(),
@@ -506,7 +516,7 @@ impl<C: ContentHook> Master<C> {
                         writable: session.writable,
                         ..Queues::default()
                     },
-                    waits: [oldest, session.outbox.oldest()]
+                    waits: [oldest, session.outbox.oldest(), fulfilling]
                         .into_iter()
                         .flatten()
                         .map(|wait| wait.about(id.as_str()))
@@ -523,6 +533,27 @@ impl<C: ContentHook> Master<C> {
 
     pub fn note_status_error(&mut self, slave: Option<&str>, reason: impl Into<String>) {
         self.status.error(slave, reason);
+    }
+
+    pub fn note_bulk_out(&mut self, peer: [u8; 32], bytes: u64) {
+        let slave = self.status_slave(&peer);
+        self.status.bulk_out(slave.as_deref(), bytes);
+    }
+
+    pub fn note_outbound(&mut self, peer: [u8; 32], msg: &ProtocolMessage) {
+        let slave = self.status_slave(&peer);
+        self.status.outbound(slave.as_deref(), msg);
+    }
+
+    pub fn begin_fulfill(&mut self, peer: [u8; 32]) -> u64 {
+        let id = self.next_fulfill_id;
+        self.next_fulfill_id = self.next_fulfill_id.wrapping_add(1);
+        self.fulfilling.insert(id, peer, Instant::now());
+        id
+    }
+
+    pub fn end_fulfill(&mut self, id: u64) {
+        self.fulfilling.remove(&id);
     }
 
     fn status_slave(&self, peer: &[u8; 32]) -> Option<String> {
@@ -694,6 +725,52 @@ impl<C: ContentHook> Master<C> {
             .is_empty())
     }
 
+    /// Handle `FileAnnounce` under the mutex, deferring Copia signature
+    /// generation to an off-lock [`SignatureJob`] when a live basis exists.
+    pub fn plan_announce(
+        &mut self,
+        peer: [u8; 32],
+        checkout_id: String,
+        path: CanonicalPath,
+        new: FileMetadata,
+        basis: Option<FileNode>,
+    ) -> Result<AnnouncePlan, MasterError> {
+        let slave = self.status_slave(&peer);
+        self.status.inbound(
+            slave.as_deref(),
+            &ProtocolMessage::FileAnnounce {
+                checkout_id: checkout_id.clone(),
+                path: path.clone(),
+                new: new.clone(),
+                basis,
+            },
+        );
+        if self.cfg.acl_for_public_key(&peer).is_none() {
+            let reply = Reply::Hangup {
+                reason: "unknown static key".into(),
+                rate_limit: true,
+            };
+            self.record_reply(slave.as_deref(), &reply);
+            return Ok(AnnouncePlan::Reply(reply));
+        }
+        let plan = self.on_announce_plan(peer, checkout_id, path, new, basis)?;
+        match &plan {
+            AnnouncePlan::Reply(reply) => self.record_reply(slave.as_deref(), reply),
+            AnnouncePlan::Signature(job) => {
+                self.status.outbound(
+                    slave.as_deref(),
+                    &ProtocolMessage::SignatureRequest {
+                        checkout_id: job.checkout_id.clone(),
+                        path: job.path.clone(),
+                        want_hash: job.want_hash,
+                        signature: Vec::new(),
+                    },
+                );
+            }
+        }
+        Ok(plan)
+    }
+
     fn on_announce(
         &mut self,
         peer: [u8; 32],
@@ -702,34 +779,55 @@ impl<C: ContentHook> Master<C> {
         new: FileMetadata,
         basis: Option<FileNode>,
     ) -> Result<ProtocolMessage, MasterError> {
+        match self.on_announce_plan(peer, checkout_id, path, new, basis)? {
+            AnnouncePlan::Reply(Reply::Send(msg)) => Ok(msg),
+            AnnouncePlan::Reply(_) => unreachable!("on_announce_plan only produces Reply::Send"),
+            AnnouncePlan::Signature(job) => {
+                let host = job.host.clone();
+                job.try_build().map_err(MasterError::io(&host))
+            }
+        }
+    }
+
+    fn on_announce_plan(
+        &mut self,
+        peer: [u8; 32],
+        checkout_id: String,
+        path: CanonicalPath,
+        new: FileMetadata,
+        basis: Option<FileNode>,
+    ) -> Result<AnnouncePlan, MasterError> {
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
             Ok(pair) => pair,
-            Err(msg) => return Ok(msg),
+            Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
         };
         if path.as_str() == "/" && new.kind != EntryKind::Dir {
-            return Ok(ProtocolMessage::error(
+            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
                 "invalid_root",
                 "cannot delete or replace root /",
-            ));
+            ))));
         }
         if !new.is_valid() {
-            return Ok(ProtocolMessage::error(
+            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
                 "invalid_metadata",
                 format!(
                     "{}: directory must have zero size and zero hash",
                     path.as_str()
                 ),
-            ));
+            ))));
         }
         if self.overlaps_wipe(&path) {
-            return Ok(ProtocolMessage::error("wiping", path.as_str()));
+            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
+                "wiping",
+                path.as_str(),
+            ))));
         }
 
         let current = self.meta(&path)?;
         if let Some(reject) =
             self.check_cas_replace(&checkout_id, &path, current.as_ref(), basis, new.kind)?
         {
-            return Ok(reject);
+            return Ok(AnnouncePlan::Reply(Reply::Send(reject)));
         }
 
         match new.kind {
@@ -744,19 +842,12 @@ impl<C: ContentHook> Master<C> {
                 ContentBytes::AskSender => {
                     let host = canonical_to_host(&self.central_root, &path);
                     let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
-                    let msg = transfer::signature_request_for_host(
-                        checkout_id.clone(),
-                        path.clone(),
-                        new.content_hash,
-                        new.kind,
-                        &host,
-                        skip_live,
-                    )
-                    .map_err(MasterError::io(&host))?;
+                    let want_hash = new.content_hash;
+                    let kind = new.kind;
                     self.pending.track(
                         (peer, checkout_id.clone(), path.clone()),
-                        checkout_id,
-                        path,
+                        checkout_id.clone(),
+                        path.clone(),
                         new,
                         MasterPendingMeta {
                             basis,
@@ -768,7 +859,24 @@ impl<C: ContentHook> Master<C> {
                         },
                         Instant::now(),
                     );
-                    return Ok(msg);
+                    if skip_live || kind != EntryKind::File {
+                        return Ok(AnnouncePlan::Reply(Reply::Send(
+                            ProtocolMessage::SignatureRequest {
+                                checkout_id,
+                                path,
+                                want_hash,
+                                signature: Vec::new(),
+                            },
+                        )));
+                    }
+                    return Ok(AnnouncePlan::Signature(SignatureJob {
+                        checkout_id,
+                        path,
+                        want_hash,
+                        kind,
+                        host,
+                        skip_live,
+                    }));
                 }
                 ContentBytes::Whole(body) => {
                     self.pending
@@ -786,11 +894,13 @@ impl<C: ContentHook> Master<C> {
             checkout,
         };
         self.commit(&origin, &path, Some(&new), current.as_ref())?;
-        Ok(ProtocolMessage::CasAccept {
-            checkout_id,
-            path,
-            file_node: Some(committed),
-        })
+        Ok(AnnouncePlan::Reply(Reply::Send(
+            ProtocolMessage::CasAccept {
+                checkout_id,
+                path,
+                file_node: Some(committed),
+            },
+        )))
     }
 
     fn on_delete(
