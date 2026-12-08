@@ -1,9 +1,7 @@
-use std::collections::{HashSet, VecDeque};
-use std::convert::Infallible;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +33,7 @@ use tokio::task::JoinSet;
 
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
+use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
 
 type SharedSlave = Arc<Mutex<Slave<WholeFileLater>>>;
 
@@ -50,9 +49,134 @@ enum Work {
     Rescan { checkout: String },
 }
 
-enum WatchStop {
-    Restart,
-    Removed,
+enum SessionExit {
+    Shutdown,
+}
+
+struct PeerSocketGuard {
+    socket: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PeerSocketGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if let Ok(meta) = std::fs::symlink_metadata(&self.socket) {
+                if meta.file_type().is_socket() {
+                    let _ = std::fs::remove_file(&self.socket);
+                }
+            }
+        }
+    }
+}
+
+struct WatcherEntry {
+    handle: WatchHandle,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct CheckoutWatchers {
+    entries: HashMap<String, WatcherEntry>,
+}
+
+impl CheckoutWatchers {
+    fn spawn_many(
+        &mut self,
+        ids: impl IntoIterator<Item = String>,
+        slave: &SharedSlave,
+        work_tx: &WorkSender,
+    ) {
+        let watched = slave.lock().expect("slave").watched_checkouts();
+        for id in ids {
+            let Some((_, local, central)) = watched.iter().find(|(cid, ..)| cid == &id) else {
+                continue;
+            };
+            self.stop_ids(std::iter::once(id.as_str()));
+            let (handle, mut control) = watch_channel();
+            let local = local.clone();
+            let central = central.clone();
+            let slave = slave.clone();
+            let work_tx = work_tx.clone();
+            let checkout_id = id.clone();
+            let thread = std::thread::spawn(move || {
+                let mut rescan_on_arm = false;
+                loop {
+                    let (debounce, rescan_every) = {
+                        let guard = slave.lock().expect("slave");
+                        (
+                            Duration::from_millis(guard.watcher_debounce_ms()),
+                            Duration::from_secs(guard.rescan_interval_seconds()),
+                        )
+                    };
+                    match watch_checkout(
+                        &checkout_id,
+                        &local,
+                        &central,
+                        debounce,
+                        rescan_every,
+                        rescan_on_arm,
+                        &work_tx,
+                        &mut control,
+                    ) {
+                        Ok(WatchCommand::Stop) => return,
+                        Ok(WatchCommand::Restart) => {
+                            rescan_on_arm = true;
+                        }
+                        Err(err) => {
+                            if work_tx.is_closed() {
+                                return;
+                            }
+                            log::warn!("watch {checkout_id} stopped: {err}");
+                            if control.wait_backoff(Duration::from_secs(1))
+                                == Some(WatchCommand::Stop)
+                            {
+                                return;
+                            }
+                            rescan_on_arm = true;
+                        }
+                    }
+                }
+            });
+            self.entries.insert(id, WatcherEntry { handle, thread });
+        }
+    }
+
+    fn stop_ids<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        let mut stopped = Vec::new();
+        for id in ids {
+            if let Some(entry) = self.entries.remove(id) {
+                entry.handle.stop();
+                stopped.push((id.to_owned(), entry.thread));
+            }
+        }
+        for (id, thread) in stopped {
+            if let Err(err) = thread.join() {
+                log::warn!("checkout watcher {id} panicked: {err:?}");
+            }
+        }
+    }
+
+    fn restart_all(&self) {
+        for entry in self.entries.values() {
+            entry.handle.restart();
+        }
+    }
+
+    fn stop_all(&mut self) {
+        let entries: Vec<(String, WatcherEntry)> = self.entries.drain().collect();
+        for (_, entry) in &entries {
+            entry.handle.stop();
+        }
+        for (id, entry) in entries {
+            if let Err(err) = entry.thread.join() {
+                log::warn!("checkout watcher {id} panicked: {err:?}");
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -160,6 +284,10 @@ impl WorkSender {
         self.notify.notify_one();
         Ok(())
     }
+
+    fn is_closed(&self) -> bool {
+        self.buf.lock().expect("work buffer").receiver_dropped
+    }
 }
 
 struct WorkReceiver {
@@ -251,12 +379,15 @@ impl ReconnectBackoff {
 }
 
 struct SessionConnGuard {
+    endpoint: Endpoint,
     conn: Connection,
+    reason: &'static [u8],
 }
 
 impl Drop for SessionConnGuard {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"session_end");
+        self.conn.close(0u32.into(), self.reason);
+        self.endpoint.close(0u32.into(), self.reason);
     }
 }
 
@@ -308,18 +439,23 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
     let store = crate::open_db(cfg.db_path(), "cache")?;
 
+    let mut shutdown = crate::Shutdown::install();
     let slave = Arc::new(Mutex::new(Slave::open(cfg, store, WholeFileLater)?));
-    {
+    let _peer_socket = {
         let guard = slave.lock().expect("slave");
         let socket = guard.peer_socket().to_path_buf();
         let mode = guard.peer_socket_mode();
         drop(guard);
         let (peer_tx, peer_rx) = tokio::sync::watch::channel(PeerView::Waiting);
         slave.lock().expect("slave").bind_served_peers(peer_tx);
-        if let Err(err) = serve_peers(socket.clone(), mode, peer_rx) {
-            log::warn!("peer socket {}: {err}", socket.display());
+        match serve_peers(socket.clone(), mode, peer_rx) {
+            Ok(task) => Some(PeerSocketGuard { socket, task }),
+            Err(err) => {
+                log::warn!("peer socket {}: {err}", socket.display());
+                None
+            }
         }
-    }
+    };
     let watched = {
         let guard = slave.lock().expect("slave");
         log::info!(
@@ -331,30 +467,37 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         guard.watched_checkouts()
     };
 
-    let watch_gen = Arc::new(AtomicU64::new(0));
     let (work_tx, mut work_rx) = work_channel(MAX_QUEUED_LOCAL_EVENTS);
-    spawn_checkout_watchers(
+    let mut watchers = CheckoutWatchers::default();
+    watchers.spawn_many(
         watched.into_iter().map(|(id, _, _)| id),
         &slave,
         &work_tx,
-        &watch_gen,
     );
 
     let mut reload = ReloadTrigger::new(config_path.clone())?;
 
     let mut backoff = ReconnectBackoff::new();
-    loop {
-        let Err(err) = session(
+    'outer: loop {
+        if shutdown.is_triggered() {
+            break;
+        }
+        let err = match session(
             &secret,
             &slave,
             &mut work_rx,
             &mut reload,
             &config_path,
             &work_tx,
-            &watch_gen,
+            &mut watchers,
             &mut backoff,
+            &mut shutdown,
         )
-        .await;
+        .await
+        {
+            Ok(SessionExit::Shutdown) => break,
+            Err(err) => err,
+        };
         work_rx.set_offline(true);
         log::warn!("{err:#}");
         {
@@ -364,33 +507,40 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             guard.note_status_error(None, format!("{err:#}"));
         }
         let delay = backoff.next_delay();
-        let deadline = std::time::Instant::now() + delay;
-        let mut status_clock = crate::status::Clock::new();
+        let reconnect_sleep = tokio::time::sleep(delay);
+        tokio::pin!(reconnect_sleep);
+        let status_every = slave.lock().expect("slave").status_interval_seconds();
+        let mut status_clock = crate::status::Clock::new(status_every);
         loop {
-            let remain = deadline.saturating_duration_since(std::time::Instant::now());
-            if remain.is_zero() {
-                break;
-            }
-            let status_every = slave.lock().expect("slave").status_interval_seconds();
             tokio::select! {
-                _ = tokio::time::sleep(remain) => break,
-                _ = status_clock.wait(status_every) => {
+                _ = shutdown.recv() => break 'outer,
+                _ = &mut reconnect_sleep => break,
+                _ = status_clock.tick() => {
                     let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len()));
                 }
                 _ = reload.next() => {
-                    reload_slave_from_disk(&config_path, &slave, &work_tx, &watch_gen);
+                    if let Some(plan) =
+                        reload_slave_from_disk(&config_path, &slave, &work_tx, &mut watchers)
+                    {
+                        status_clock.set_interval(plan.status_interval_seconds);
+                    }
                     break;
                 }
             }
         }
     }
+
+    watchers.stop_all();
+    reload.stop();
+    drop(_peer_socket);
+    Ok(())
 }
 
 fn reload_slave_from_disk(
     path: &Path,
     slave: &SharedSlave,
     work_tx: &WorkSender,
-    watch_gen: &Arc<AtomicU64>,
+    watchers: &mut CheckoutWatchers,
 ) -> Option<SlaveReload> {
     let next = match LoadedSlave::load(path) {
         Ok(cfg) => cfg,
@@ -407,13 +557,14 @@ fn reload_slave_from_disk(
     match guard.reload(next) {
         Ok(plan) => {
             apply_file_log_level(&plan.log_level);
-            if plan.watcher_debounce_ms != old_debounce
-                || plan.rescan_interval_seconds != old_rescan
-            {
-                watch_gen.fetch_add(1, Ordering::Relaxed);
-            }
+            let watcher_timing_changed = plan.watcher_debounce_ms != old_debounce
+                || plan.rescan_interval_seconds != old_rescan;
             drop(guard);
-            spawn_checkout_watchers(plan.added.iter().cloned(), slave, work_tx, watch_gen);
+            watchers.stop_ids(plan.removed.iter().map(String::as_str));
+            if watcher_timing_changed {
+                watchers.restart_all();
+            }
+            watchers.spawn_many(plan.added.iter().cloned(), slave, work_tx);
             Some(plan)
         }
         Err(SlaveError::Reload(ReloadError::RestartRequired { fields })) => {
@@ -427,62 +578,6 @@ fn reload_slave_from_disk(
     }
 }
 
-fn spawn_checkout_watchers(
-    ids: impl IntoIterator<Item = String>,
-    slave: &SharedSlave,
-    work_tx: &WorkSender,
-    watch_gen: &Arc<AtomicU64>,
-) {
-    let watched = slave.lock().expect("slave").watched_checkouts();
-    for id in ids {
-        let Some((_, local, central)) = watched.iter().find(|(cid, ..)| cid == &id) else {
-            continue;
-        };
-        let local = local.clone();
-        let central = central.clone();
-        let slave = slave.clone();
-        let work_tx = work_tx.clone();
-        let watch_gen = watch_gen.clone();
-        std::thread::spawn(move || {
-            loop {
-                let (debounce, rescan_every, start_gen) = {
-                    let guard = slave.lock().expect("slave");
-                    (
-                        Duration::from_millis(guard.watcher_debounce_ms()),
-                        Duration::from_secs(guard.rescan_interval_seconds()),
-                        watch_gen.load(Ordering::Relaxed),
-                    )
-                };
-                match watch_checkout(
-                    &id,
-                    &local,
-                    &central,
-                    debounce,
-                    rescan_every,
-                    &work_tx,
-                    &slave,
-                    &watch_gen,
-                    start_gen,
-                ) {
-                    Ok(WatchStop::Removed) => return,
-                    Ok(WatchStop::Restart) => {
-                        let _ = work_tx.send(Work::Rescan {
-                            checkout: id.clone(),
-                        });
-                    }
-                    Err(err) => {
-                        log::warn!("watch {id} stopped: {err}");
-                        let _ = work_tx.send(Work::Rescan {
-                            checkout: id.clone(),
-                        });
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            }
-        });
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn session(
     secret: &[u8; 32],
@@ -491,29 +586,48 @@ async fn session(
     reload: &mut ReloadTrigger,
     config_path: &Path,
     work_tx: &WorkSender,
-    watch_gen: &Arc<AtomicU64>,
+    watchers: &mut CheckoutWatchers,
     backoff: &mut ReconnectBackoff,
-) -> Result<Infallible, anyhow::Error> {
+    shutdown: &mut crate::Shutdown,
+) -> anyhow::Result<SessionExit> {
     let (addr_text, subscribe) = {
         let mut guard = slave.lock().expect("slave");
         (guard.master_addr().to_string(), guard.subscribe())
     };
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_text)
-        .await
-        .with_context(|| format!("resolve {addr_text}"))?
-        .collect();
+    let addrs: Vec<SocketAddr> = tokio::select! {
+        biased;
+        _ = shutdown.recv() => return Ok(SessionExit::Shutdown),
+        looked = tokio::net::lookup_host(&addr_text) => {
+            looked.with_context(|| format!("resolve {addr_text}"))?.collect()
+        }
+    };
     if addrs.is_empty() {
         anyhow::bail!("no address for {addr_text}");
     }
 
-    let (_endpoint, conn) = connect_any(&addrs, secret).await?;
-    let _conn_guard = SessionConnGuard { conn: conn.clone() };
+    let (endpoint, conn) = tokio::select! {
+        biased;
+        _ = shutdown.recv() => return Ok(SessionExit::Shutdown),
+        connected = connect_any(&addrs, secret) => connected?,
+    };
+    let mut conn_guard = SessionConnGuard {
+        endpoint: endpoint.clone(),
+        conn: conn.clone(),
+        reason: b"session_end",
+    };
     let peer = transport::peer_static_key(&conn)?;
     if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
         anyhow::bail!("{reason}");
     }
 
-    let (mut send, mut recv) = transport::open_control(&conn).await?;
+    let (mut send, mut recv) = tokio::select! {
+        biased;
+        _ = shutdown.recv() => {
+            conn_guard.reason = b"shutdown";
+            return Ok(SessionExit::Shutdown);
+        }
+        opened = transport::open_control(&conn) => opened?,
+    };
     transport::write_frame(&mut send, &SessionFrame::File(subscribe)).await?;
     let (urgent_tx, mut urgent_rx) = unbounded_channel::<ProtocolMessage>();
     let (walk_tx, mut walk_rx) = unbounded_channel::<ProtocolMessage>();
@@ -567,7 +681,15 @@ async fn session(
         .expect("slave")
         .set_served_peers(PeerView::Waiting);
     let ack = loop {
-        if let Some(msg) = handle_session_frame(transport::read_frame(&mut recv).await, slave)? {
+        let frame = tokio::select! {
+            biased;
+            _ = shutdown.recv() => {
+                conn_guard.reason = b"shutdown";
+                return Ok(SessionExit::Shutdown);
+            }
+            frame = transport::read_frame(&mut recv) => frame,
+        };
+        if let Some(msg) = handle_session_frame(frame, slave)? {
             break msg;
         }
     };
@@ -590,17 +712,24 @@ async fn session(
     )?;
     log::info!("connected to {addr_text}");
 
-    let mut status_clock = crate::status::Clock::new();
+    let status_every = slave.lock().expect("slave").status_interval_seconds();
+    let mut status_clock = crate::status::Clock::new(status_every);
     let mut report_clock = tokio::time::interval(report_period());
     report_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut report_seq = 0u64;
     let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     loop {
-        let status_every = slave.lock().expect("slave").status_interval_seconds();
         let work_depth = work.len();
         let stat_busy = active_stat_gen.is_some();
         tokio::select! {
+            _ = shutdown.recv() => {
+                conn_guard.reason = b"shutdown";
+                conn.close(0u32.into(), b"shutdown");
+                endpoint.close(0u32.into(), b"shutdown");
+                let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
+                return Ok(SessionExit::Shutdown);
+            }
             frame = transport::read_frame(&mut recv) => {
                 if let Some(msg) = handle_session_frame(frame, slave)? {
                     let is_ack = matches!(msg, ProtocolMessage::SubscribeAck { .. });
@@ -747,14 +876,15 @@ async fn session(
                     config_path,
                     slave,
                     work_tx,
-                    watch_gen,
+                    watchers,
                     peer,
-                    &outbound.walk_tx,
+                    &outbound.urgent_tx,
+                    &mut status_clock,
                 )? {
                     active_stat_gen = None;
                 }
             }
-            _ = status_clock.wait(status_every) => {
+            _ = status_clock.tick() => {
                 let link = LinkState {
                     connected: true,
                     waits: outbound.waits(),
@@ -956,20 +1086,22 @@ fn apply_live_slave_reload(
     config_path: &Path,
     slave: &SharedSlave,
     work_tx: &WorkSender,
-    watch_gen: &Arc<AtomicU64>,
+    watchers: &mut CheckoutWatchers,
     peer: [u8; 32],
-    write_tx: &UnboundedSender<ProtocolMessage>,
+    urgent_tx: &UnboundedSender<ProtocolMessage>,
+    status_clock: &mut crate::status::Clock,
 ) -> anyhow::Result<bool> {
-    let Some(plan) = reload_slave_from_disk(config_path, slave, work_tx, watch_gen) else {
+    let Some(plan) = reload_slave_from_disk(config_path, slave, work_tx, watchers) else {
         return Ok(false);
     };
+    status_clock.set_interval(plan.status_interval_seconds);
     if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
         anyhow::bail!("{reason}");
     }
     if plan.resubscribe {
         log::info!("resubscribe after reload");
         let subscribe = slave.lock().expect("slave").subscribe();
-        write_tx
+        urgent_tx
             .send(subscribe)
             .map_err(|_| anyhow::anyhow!("control writer closed"))?;
     }
@@ -1252,27 +1384,18 @@ fn watch_checkout(
     central: &CanonicalPath,
     debounce: Duration,
     rescan_every: Duration,
+    rescan_on_arm: bool,
     tx: &WorkSender,
-    slave: &SharedSlave,
-    watch_gen: &AtomicU64,
-    start_gen: u64,
-) -> anyhow::Result<WatchStop> {
+    control: &mut WatchControl,
+) -> anyhow::Result<WatchCommand> {
     let label = format!("watch {checkout}");
-    let stopped = crate::watch::run_watch_loop(
+    crate::watch::run_watch_loop(
         local,
         debounce,
         rescan_every,
-        false,
+        rescan_on_arm,
         &label,
-        || {
-            if !still_this_checkout(slave, checkout, local, central) {
-                Some(WatchStop::Removed)
-            } else if watch_gen.load(Ordering::Relaxed) != start_gen {
-                Some(WatchStop::Restart)
-            } else {
-                None
-            }
-        },
+        control,
         |host| local_to_canonical(local, central, host).ok(),
         |event| {
             tx.send(Work::Local {
@@ -1286,20 +1409,6 @@ fn watch_checkout(
                 checkout: checkout.into(),
             })
             .context("session dropped")
-        },
-    )?;
-    Ok(stopped.unwrap_or(WatchStop::Restart))
-}
-
-fn still_this_checkout(
-    slave: &SharedSlave,
-    checkout: &str,
-    local: &Path,
-    central: &CanonicalPath,
-) -> bool {
-    slave.lock().expect("slave").watched_checkouts().iter().any(
-        |(id, watched_local, watched_central)| {
-            id == checkout && watched_local == local && watched_central == central
         },
     )
 }

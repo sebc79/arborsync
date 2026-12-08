@@ -37,7 +37,7 @@ use crate::transfer::{BulkTransfer, PreparedFulfill, SignatureJob};
 use crate::tune::Tune;
 use crate::watch::LocalEvent;
 
-use roster::{NotSubscribed, Roster, Session};
+use roster::{NotSubscribed, Roster, Session, SessionNotifies};
 
 pub use crate::apply::{
     ApplyError, BulkStage, ContentBytes, ContentHook, MemoryContent, VerifiedContent,
@@ -258,8 +258,9 @@ pub struct Master<C: ContentHook> {
     dirs: index::DirChildren,
     status: StatusLedger,
     wipes: WipeSet,
+    wipe_ready: Arc<Notify>,
     board: peers::PeerBoard,
-    pending_notifies: HashMap<[u8; 32], Arc<Notify>>,
+    pending_notifies: HashMap<u64, SessionNotifies>,
 }
 
 impl<C: ContentHook> Master<C> {
@@ -281,6 +282,7 @@ impl<C: ContentHook> Master<C> {
             dirs: index::DirChildren::default(),
             status: StatusLedger::default(),
             wipes: WipeSet { paths: Vec::new() },
+            wipe_ready: Arc::new(Notify::new()),
             board: peers::PeerBoard::default(),
             pending_notifies: HashMap::new(),
         };
@@ -304,15 +306,34 @@ impl<C: ContentHook> Master<C> {
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<Reply, MasterError> {
+        self.handle_with_session(None, peer, msg)
+    }
+
+    pub fn handle_session(
+        &mut self,
+        session_id: u64,
+        peer: [u8; 32],
+        msg: ProtocolMessage,
+    ) -> Result<Reply, MasterError> {
+        self.handle_with_session(Some(session_id), peer, msg)
+    }
+
+    fn handle_with_session(
+        &mut self,
+        session_id: Option<u64>,
+        peer: [u8; 32],
+        msg: ProtocolMessage,
+    ) -> Result<Reply, MasterError> {
         let slave = self.status_slave(&peer);
         self.status.inbound(slave.as_deref(), &msg);
-        let reply = self.handle_message(peer, msg)?;
+        let reply = self.handle_message(session_id, peer, msg)?;
         self.record_reply(slave.as_deref(), &reply);
         Ok(reply)
     }
 
     fn handle_message(
         &mut self,
+        session_id: Option<u64>,
         peer: [u8; 32],
         msg: ProtocolMessage,
     ) -> Result<Reply, MasterError> {
@@ -335,7 +356,7 @@ impl<C: ContentHook> Master<C> {
                         });
                     }
                 }
-                self.on_subscribe(peer, slave_id, checkouts)
+                self.on_subscribe(session_id, peer, slave_id, checkouts)
             }
             ProtocolMessage::FileAnnounce {
                 checkout_id,
@@ -374,7 +395,10 @@ impl<C: ContentHook> Master<C> {
                 to_new,
             )?)),
             ProtocolMessage::Disconnect { .. } => {
-                self.disconnect(peer);
+                match session_id {
+                    Some(id) => self.detach_session(id, peer),
+                    None => self.disconnect(peer),
+                }
                 Ok(Reply::Hangup {
                     reason: "peer disconnect".into(),
                     rate_limit: false,
@@ -455,6 +479,21 @@ impl<C: ContentHook> Master<C> {
         self.publish_peers(Instant::now());
     }
 
+    /// Detach a session by its unique connection `session_id`.
+    ///
+    /// Always drops any pending pre-subscribe notifies armed for `session_id`,
+    /// and only disconnects `peer` (and drops its pending transfers) if
+    /// `session_id` is still the live session owning `peer` in the roster.
+    /// An older replaced session finishing after a newer session has already
+    /// subscribed will leave the newer session's roster entry, pending
+    /// transfers, and notifies intact.
+    pub fn detach_session(&mut self, session_id: u64, peer: [u8; 32]) {
+        self.pending_notifies.remove(&session_id);
+        if self.roster.session_id(&peer) == Some(session_id) {
+            self.disconnect(peer);
+        }
+    }
+
     /// The id of a peer that has subscribed, which is the only peer a gauge can
     /// belong to. Unlike `status_slave`, an ACL row alone is not enough.
     fn live_slave_id(&self, peer: &[u8; 32]) -> Option<String> {
@@ -496,6 +535,13 @@ impl<C: ContentHook> Master<C> {
 
     pub fn status_interval_seconds(&self) -> u64 {
         self.cfg.status_interval_seconds()
+    }
+
+    pub fn reask_interval(&self) -> Duration {
+        match self.cfg.status_interval_seconds() {
+            0 => Duration::from_secs(5),
+            seconds => Duration::from_secs(seconds),
+        }
     }
 
     pub fn take_status(&mut self) -> MasterStatus {
@@ -639,8 +685,22 @@ impl<C: ContentHook> Master<C> {
         Ok(plan)
     }
 
-    pub fn arm_directory_notify(&mut self, peer: [u8; 32], notify: Arc<Notify>) {
-        self.pending_notifies.insert(peer, notify);
+    pub fn arm_session_notifies(
+        &mut self,
+        session_id: u64,
+        directory: Arc<Notify>,
+        outbox: Arc<Notify>,
+    ) {
+        self.pending_notifies
+            .insert(session_id, SessionNotifies { directory, outbox });
+    }
+
+    pub fn pending_notify_count(&self) -> usize {
+        self.pending_notifies.len()
+    }
+
+    pub fn wipe_ready(&self) -> Arc<Notify> {
+        Arc::clone(&self.wipe_ready)
     }
 
     pub fn session_generation(&self, peer: &[u8; 32]) -> Option<u64> {
@@ -969,6 +1029,7 @@ impl<C: ContentHook> Master<C> {
                 self.wipes.start(path.clone());
                 if let Err(err) = self.commit(&origin, &path, None, Some(&previous)) {
                     self.wipes.finish(&path);
+                    self.wipe_ready.notify_waiters();
                     return Err(err);
                 }
                 self.record_reply(slave.as_deref(), &Reply::Send(accept.clone()));
@@ -983,6 +1044,7 @@ impl<C: ContentHook> Master<C> {
 
     pub fn finish_wipe(&mut self, path: &CanonicalPath) {
         self.wipes.finish(path);
+        self.wipe_ready.notify_waiters();
     }
 
     pub fn overlaps_wipe(&self, path: &CanonicalPath) -> bool {

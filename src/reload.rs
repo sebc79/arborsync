@@ -14,24 +14,48 @@ const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub struct ReloadTrigger {
     hangup: Signal,
     cfg_rx: UnboundedReceiver<()>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl ReloadTrigger {
     pub fn new(path: PathBuf) -> anyhow::Result<Self> {
-        Ok(Self::new_with_handle(path)?.0)
+        let (mut trigger, handle) = Self::new_with_handle(path)?;
+        trigger.handle = Some(handle);
+        Ok(trigger)
     }
 
     fn new_with_handle(path: PathBuf) -> anyhow::Result<(Self, JoinHandle<()>)> {
         let hangup = signal(SignalKind::hangup())?;
         let (cfg_tx, cfg_rx) = unbounded_channel();
         let handle = spawn_config_watch(path, cfg_tx);
-        Ok((Self { hangup, cfg_rx }, handle))
+        Ok((
+            Self {
+                hangup,
+                cfg_rx,
+                handle: None,
+            },
+            handle,
+        ))
     }
 
     pub async fn next(&mut self) {
         tokio::select! {
             _ = self.hangup.recv() => {}
             Some(()) = self.cfg_rx.recv() => {}
+        }
+    }
+
+    pub fn stop(self) {
+        let Self {
+            hangup: _,
+            cfg_rx,
+            handle,
+        } = self;
+        drop(cfg_rx);
+        if let Some(handle) = handle {
+            if let Err(err) = handle.join() {
+                log::warn!("config reload watch thread panicked: {err:?}");
+            }
         }
     }
 }

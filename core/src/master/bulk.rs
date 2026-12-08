@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::apply::{self, ContentHook};
 use crate::bulk_tracker::FinishDecision;
@@ -260,10 +260,7 @@ impl<C: ContentHook> Master<C> {
         if !self.status.peer_idle_fulfill(&slave, now, interval) {
             return Vec::new();
         }
-        let gap = match interval {
-            0 => Duration::from_secs(5),
-            seconds => Duration::from_secs(seconds),
-        };
+        let gap = self.reask_interval();
         let due: Vec<PendingKey> = self
             .pending
             .keys()

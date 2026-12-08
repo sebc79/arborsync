@@ -1,6 +1,7 @@
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use arborsync_core::CanonicalPath;
@@ -9,49 +10,207 @@ use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, new_debouncer};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchCommand {
+    Stop,
+    Restart,
+}
+
+enum WatchSignal {
+    Events {
+        generation: u64,
+        result: DebounceEventResult,
+    },
+    Command(WatchCommand),
+}
+
+struct WatchHandleInner {
+    tx: mpsc::Sender<WatchSignal>,
+}
+
+impl Drop for WatchHandleInner {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WatchSignal::Command(WatchCommand::Stop));
+    }
+}
+
+/// Wakeable control handle for a [`run_watch_loop`] worker thread.
+///
+/// Dropping the last handle automatically sends [`WatchCommand::Stop`].
+#[derive(Clone)]
+pub struct WatchHandle {
+    inner: Arc<WatchHandleInner>,
+}
+
+impl WatchHandle {
+    pub fn stop(&self) {
+        let _ = self.inner.tx.send(WatchSignal::Command(WatchCommand::Stop));
+    }
+
+    pub fn restart(&self) {
+        let _ = self
+            .inner
+            .tx
+            .send(WatchSignal::Command(WatchCommand::Restart));
+    }
+}
+
+pub struct WatchControl {
+    tx: mpsc::Sender<WatchSignal>,
+    rx: mpsc::Receiver<WatchSignal>,
+    generation: u64,
+}
+
+impl WatchControl {
+    pub fn wait_backoff(&mut self, delay: Duration) -> Option<WatchCommand> {
+        let deadline = Instant::now() + delay;
+        loop {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                return None;
+            }
+            match self.rx.recv_timeout(remain) {
+                Ok(WatchSignal::Command(cmd)) => return Some(cmd),
+                Ok(WatchSignal::Events { .. }) => continue,
+                Err(RecvTimeoutError::Timeout) => return None,
+                Err(RecvTimeoutError::Disconnected) => return Some(WatchCommand::Stop),
+            }
+        }
+    }
+
+    fn drain_pending_command(&mut self) -> Option<WatchCommand> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(WatchSignal::Command(cmd)) => return Some(cmd),
+                Ok(WatchSignal::Events { .. }) => continue,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return Some(WatchCommand::Stop),
+            }
+        }
+    }
+}
+
+pub fn watch_channel() -> (WatchHandle, WatchControl) {
+    let (tx, rx) = mpsc::channel();
+    let handle = WatchHandle {
+        inner: Arc::new(WatchHandleInner { tx: tx.clone() }),
+    };
+    let control = WatchControl {
+        tx,
+        rx,
+        generation: 0,
+    };
+    (handle, control)
+}
+
+fn next_error_backoff(prev: Duration) -> Duration {
+    const INITIAL: Duration = Duration::from_millis(200);
+    const MAX: Duration = Duration::from_secs(10);
+    if prev.is_zero() {
+        INITIAL
+    } else {
+        prev.saturating_mul(2).min(MAX)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn run_watch_loop<S>(
+pub fn run_watch_loop(
     root: &Path,
     debounce: Duration,
     rescan_every: Duration,
     rescan_on_arm: bool,
     err_label: &str,
-    mut check_stop: impl FnMut() -> Option<S>,
-    mut map_path: impl FnMut(&Path) -> Option<CanonicalPath>,
-    mut on_event: impl FnMut(LocalEvent) -> anyhow::Result<()>,
+    control: &mut WatchControl,
+    map_path: impl FnMut(&Path) -> Option<CanonicalPath>,
+    on_event: impl FnMut(LocalEvent) -> anyhow::Result<()>,
     mut on_rescan: impl FnMut() -> anyhow::Result<()>,
-) -> anyhow::Result<Option<S>> {
-    if let Some(stop) = check_stop() {
-        return Ok(Some(stop));
+) -> anyhow::Result<WatchCommand> {
+    if let Some(cmd) = control.drain_pending_command() {
+        return Ok(cmd);
     }
-    let (tx, rx) = mpsc::channel::<DebounceEventResult>();
-    let mut debouncer = new_debouncer(debounce, None, tx)?;
+    control.generation = control.generation.wrapping_add(1);
+    let current_gen = control.generation;
+    let event_tx = control.tx.clone();
+    let mut debouncer = new_debouncer(debounce, None, move |result: DebounceEventResult| {
+        let _ = event_tx.send(WatchSignal::Events {
+            generation: current_gen,
+            result,
+        });
+    })?;
     debouncer
         .watch(root, RecursiveMode::Recursive)
         .with_context(|| format!("watch {}", root.display()))?;
     if rescan_on_arm {
         on_rescan()?;
     }
+    run_signal_loop(
+        control,
+        current_gen,
+        rescan_every,
+        err_label,
+        map_path,
+        on_event,
+        on_rescan,
+    )
+}
+
+fn run_signal_loop(
+    control: &mut WatchControl,
+    current_gen: u64,
+    rescan_every: Duration,
+    err_label: &str,
+    mut map_path: impl FnMut(&Path) -> Option<CanonicalPath>,
+    mut on_event: impl FnMut(LocalEvent) -> anyhow::Result<()>,
+    mut on_rescan: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<WatchCommand> {
+    let mut next_rescan = Instant::now() + rescan_every;
+    let mut error_backoff = Duration::ZERO;
     loop {
-        if let Some(stop) = check_stop() {
-            return Ok(Some(stop));
+        let now = Instant::now();
+        if now >= next_rescan {
+            on_rescan()?;
+            next_rescan = Instant::now() + rescan_every;
+            continue;
         }
-        match rx.recv_timeout(rescan_every) {
-            Ok(Ok(events)) => {
-                let (need_rescan, mapped) = classify(events);
-                if need_rescan {
-                    on_rescan()?;
+        let wait = next_rescan.saturating_duration_since(now);
+        match control.rx.recv_timeout(wait) {
+            Ok(WatchSignal::Command(cmd)) => return Ok(cmd),
+            Ok(WatchSignal::Events { generation, result }) => {
+                if generation != current_gen {
+                    continue;
                 }
-                for event in to_local_events(mapped, &mut map_path) {
-                    on_event(event)?;
+                match result {
+                    Ok(events) => {
+                        error_backoff = Duration::ZERO;
+                        let (need_rescan, mapped) = classify(events);
+                        if need_rescan {
+                            on_rescan()?;
+                            next_rescan = Instant::now() + rescan_every;
+                        }
+                        for event in to_local_events(mapped, &mut map_path) {
+                            on_event(event)?;
+                        }
+                        if Instant::now() >= next_rescan {
+                            on_rescan()?;
+                            next_rescan = Instant::now() + rescan_every;
+                        }
+                    }
+                    Err(errs) => {
+                        log::warn!("{err_label}: {errs:?}");
+                        on_rescan()?;
+                        next_rescan = Instant::now() + rescan_every;
+                        error_backoff = next_error_backoff(error_backoff);
+                        if let Some(cmd) = control.wait_backoff(error_backoff) {
+                            return Ok(cmd);
+                        }
+                    }
                 }
             }
-            Ok(Err(errs)) => {
-                log::warn!("{err_label}: {errs:?}");
+            Err(RecvTimeoutError::Timeout) => {
                 on_rescan()?;
+                next_rescan = Instant::now() + rescan_every;
             }
-            Err(RecvTimeoutError::Timeout) => on_rescan()?,
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Ok(WatchCommand::Stop),
         }
     }
 }
@@ -266,6 +425,126 @@ mod tests {
             announced,
             Some(hash_bytes(b"notify-hello")),
             "notify + note_local should FileAnnounce /src/hello.txt"
+        );
+    }
+
+    #[test]
+    fn watch_handle_stop_wakes_loop_promptly_below_long_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (handle, mut control) = super::watch_channel();
+
+        let thread = std::thread::spawn(move || {
+            super::run_watch_loop(
+                &root,
+                Duration::from_millis(50),
+                Duration::from_secs(3600),
+                false,
+                "test watch",
+                &mut control,
+                |_| None,
+                |_| Ok(()),
+                || Ok(()),
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        handle.stop();
+        let exit = thread.join().unwrap().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(exit, super::WatchCommand::Stop);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "WatchHandle::stop took {elapsed:?}, expected prompt wakeup well below 3600s rescan_every"
+        );
+    }
+
+    #[test]
+    fn fixed_rescan_deadline_fires_despite_continuous_events() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use notify_debouncer_full::DebouncedEvent;
+
+        let (handle, mut control) = super::watch_channel();
+        let event_tx = control.tx.clone();
+        let keep_sending = Arc::new(AtomicBool::new(true));
+        let keep_sending_bg = Arc::clone(&keep_sending);
+
+        // Continuously feed events every 15ms while rescan_every is 100ms.
+        // Without a fixed deadline, recv_timeout would reset on every event and starve rescans.
+        let producer = std::thread::spawn(move || {
+            while keep_sending_bg.load(Ordering::Relaxed) {
+                let ev = DebouncedEvent::new(
+                    event(
+                        EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                        &["/root/busy.txt"],
+                    ),
+                    Instant::now(),
+                );
+                if event_tx
+                    .send(super::WatchSignal::Events {
+                        generation: 1,
+                        result: Ok(vec![ev]),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let rescans = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(AtomicUsize::new(0));
+        let rescans_loop = Arc::clone(&rescans);
+        let events_loop = Arc::clone(&events);
+        let stop_handle = handle.clone();
+
+        let started = Instant::now();
+        let exit = super::run_signal_loop(
+            &mut control,
+            1,
+            Duration::from_millis(100),
+            "test watch",
+            |path| {
+                path.strip_prefix("/root")
+                    .ok()
+                    .and_then(|rel| arborsync_core::CanonicalPath::parse(&format!("/{}", rel.display())).ok())
+            },
+            |_| {
+                events_loop.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            || {
+                if rescans_loop.fetch_add(1, Ordering::Relaxed) + 1 >= 2 {
+                    stop_handle.stop();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        keep_sending.store(false, Ordering::Relaxed);
+        producer.join().unwrap();
+
+        assert_eq!(exit, super::WatchCommand::Stop);
+        assert!(
+            rescans.load(Ordering::Relaxed) >= 2,
+            "expected at least 2 periodic rescans under steady events, got {}",
+            rescans.load(Ordering::Relaxed)
+        );
+        assert!(
+            events.load(Ordering::Relaxed) >= 3,
+            "expected steady events to be processed alongside rescans, got {}",
+            events.load(Ordering::Relaxed)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "periodic rescans took too long ({:?}) under steady event stream",
+            started.elapsed()
         );
     }
 }

@@ -17,6 +17,7 @@ use super::{Master, MasterError, Reply};
 impl<C: ContentHook> Master<C> {
     pub(super) fn on_subscribe(
         &mut self,
+        session_id: Option<u64>,
         peer: [u8; 32],
         slave_id: String,
         checkouts: Vec<CheckoutRef>,
@@ -53,8 +54,10 @@ impl<C: ContentHook> Master<C> {
         }
 
         let slave = SlaveId::new(slave_id);
-        let notify = self.pending_notifies.remove(&peer);
-        let installed = self.roster.install(peer, slave.clone(), live, notify);
+        let notifies = session_id.and_then(|id| self.pending_notifies.remove(&id));
+        let installed = self
+            .roster
+            .install(peer, slave.clone(), live, session_id, notifies);
         self.drop_pending(peer);
         if let Some(displaced) = installed.displaced_peer {
             self.drop_pending(displaced);

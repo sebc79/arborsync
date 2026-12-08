@@ -41,6 +41,62 @@ pub(crate) fn is_bad_peer(err: &TransportError) -> bool {
     matches!(err, TransportError::Frame(FrameError::BadPeer))
 }
 
+pub(crate) struct Shutdown {
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Shutdown {
+    pub(crate) fn install() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        #[cfg(unix)]
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(sig) => Some(sig),
+                Err(err) => {
+                    log::warn!("SIGTERM signal handler failed: {err}");
+                    None
+                }
+            };
+        tokio::spawn(async move {
+            let ctrl_c = async {
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    log::warn!("SIGINT signal handler failed: {err}");
+                    std::future::pending::<()>().await;
+                }
+            };
+            #[cfg(unix)]
+            let terminate = async {
+                match sigterm.as_mut() {
+                    Some(sig) => {
+                        sig.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            #[cfg(not(unix))]
+            let terminate = std::future::pending::<()>();
+
+            tokio::select! {
+                _ = ctrl_c => log::info!("received SIGINT, shutting down"),
+                _ = terminate => log::info!("received SIGTERM, shutting down"),
+            }
+            let _ = tx.send(true);
+        });
+        Self { rx }
+    }
+
+    pub(crate) fn is_triggered(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub(crate) async fn recv(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.changed().await;
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     init_logger();

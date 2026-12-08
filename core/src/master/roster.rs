@@ -60,8 +60,14 @@ impl Origin {
     }
 }
 
+pub(super) struct SessionNotifies {
+    pub(super) directory: Arc<Notify>,
+    pub(super) outbox: Arc<Notify>,
+}
+
 pub(super) struct LiveSlave {
     pub(super) peer: [u8; 32],
+    pub(super) session_id: Option<u64>,
     pub(super) checkouts: HashMap<CheckoutName, CanonicalPath>,
     pub(super) outbox: Waiting<u64, ProtocolMessage>,
     pub(super) next_seq: u64,
@@ -70,6 +76,7 @@ pub(super) struct LiveSlave {
     pub(super) directory: Option<PeerView>,
     pub(super) published: Option<PeerView>,
     pub(super) directory_notify: Arc<Notify>,
+    pub(super) outbox_notify: Arc<Notify>,
 }
 
 pub(super) struct Installed {
@@ -91,7 +98,8 @@ impl Roster {
         peer: [u8; 32],
         slave: SlaveId,
         checkouts: HashMap<CheckoutName, CanonicalPath>,
-        notify: Option<Arc<Notify>>,
+        session_id: Option<u64>,
+        notifies: Option<SessionNotifies>,
     ) -> Installed {
         let dropped_slave = self.by_peer.get(&peer).cloned().filter(|id| id != &slave);
         let mut generation = self
@@ -107,7 +115,11 @@ impl Roster {
         let reused = self
             .by_slave
             .get(&slave)
-            .map(|live| Arc::clone(&live.directory_notify));
+            .filter(|live| live.session_id == session_id)
+            .map(|live| SessionNotifies {
+                directory: Arc::clone(&live.directory_notify),
+                outbox: Arc::clone(&live.outbox_notify),
+            });
         let displaced_peer = self
             .by_slave
             .get(&slave)
@@ -126,12 +138,19 @@ impl Roster {
                     checkout: checkout.clone(),
                 });
         }
-        let directory_notify = notify.or(reused).unwrap_or_else(|| Arc::new(Notify::new()));
+        let SessionNotifies {
+            directory: directory_notify,
+            outbox: outbox_notify,
+        } = notifies.or(reused).unwrap_or_else(|| SessionNotifies {
+            directory: Arc::new(Notify::new()),
+            outbox: Arc::new(Notify::new()),
+        });
         self.by_peer.insert(peer, slave.clone());
         self.by_slave.insert(
             slave,
             LiveSlave {
                 peer,
+                session_id,
                 checkouts,
                 outbox: Waiting::new(Stage::Fanout),
                 next_seq: 0,
@@ -140,6 +159,7 @@ impl Roster {
                 directory: None,
                 published: None,
                 directory_notify,
+                outbox_notify,
             },
         );
         Installed {
@@ -225,6 +245,7 @@ impl Roster {
         if live.writable {
             live.outbox.insert(live.next_seq, msg, Instant::now());
             live.next_seq += 1;
+            live.outbox_notify.notify_one();
         }
     }
 
@@ -279,6 +300,11 @@ impl Roster {
     pub(super) fn generation(&self, peer: &[u8; 32]) -> Option<u64> {
         let slave = self.by_peer.get(peer)?;
         Some(self.by_slave.get(slave)?.generation)
+    }
+
+    pub(super) fn session_id(&self, peer: &[u8; 32]) -> Option<u64> {
+        let slave = self.by_peer.get(peer)?;
+        self.by_slave.get(slave)?.session_id
     }
 
     pub(super) fn take_directory(&mut self, peer: &[u8; 32]) -> Option<PeerView> {
