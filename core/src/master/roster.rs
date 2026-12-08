@@ -239,6 +239,16 @@ impl Roster {
         out
     }
 
+    pub(super) fn interested_under(&self, prefix: &CanonicalPath) -> Vec<InterestKey> {
+        let mut out = Vec::new();
+        for (central, keys) in &self.by_central {
+            if prefix.covers(central) {
+                out.extend(keys.iter().cloned());
+            }
+        }
+        out
+    }
+
     pub(super) fn push(&mut self, key: &InterestKey, msg: ProtocolMessage) {
         let Some(live) = self.by_slave.get_mut(&key.slave) else {
             return;
@@ -252,24 +262,6 @@ impl Roster {
 
     pub(super) fn central_of(&self, key: &InterestKey) -> Option<&CanonicalPath> {
         self.by_slave.get(&key.slave)?.checkouts.get(&key.checkout)
-    }
-
-    pub(super) fn push_peer_checkout(
-        &mut self,
-        peer: &[u8; 32],
-        checkout: &CheckoutName,
-        msg: ProtocolMessage,
-    ) {
-        let Some(slave) = self.by_peer.get(peer).cloned() else {
-            return;
-        };
-        self.push(
-            &InterestKey {
-                slave,
-                checkout: checkout.clone(),
-            },
-            msg,
-        );
     }
 
     pub(super) fn take_outbox(&mut self, peer: &[u8; 32]) -> Vec<ProtocolMessage> {

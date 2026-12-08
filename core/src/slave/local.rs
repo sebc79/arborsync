@@ -9,6 +9,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
+use crate::reconcile::TreeAuthority;
 use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
@@ -77,6 +78,9 @@ impl<C: ContentHook> Slave<C> {
             let HashKey::Checkout { id, path } = done.key else {
                 continue;
             };
+            if !self.checkouts.contains_key(&id) {
+                continue;
+            }
             match done.outcome {
                 HashOutcome::File(found) => {
                     let current = self.meta(&id, &path)?;
@@ -105,7 +109,10 @@ impl<C: ContentHook> Slave<C> {
                 }
                 HashOutcome::Absent => {
                     self.finish_rescan_hash(&id, &path, None);
-                    if self.meta(&id, &path)?.as_ref() == done.previous.as_ref() {
+                    let host = self.host_for(&id, &path)?;
+                    let present = meta::still_present(&host).map_err(SlaveError::io(&host))?;
+                    let current = self.meta(&id, &path)?;
+                    if !present && current.as_ref() == done.previous.as_ref() {
                         out.extend(self.note_removed(&id, &path)?);
                     } else {
                         let plan = self.note_changed(&id, path)?;
@@ -359,6 +366,7 @@ impl<C: ContentHook> Slave<C> {
         }
         Ok(staged
             .into_iter()
+            .filter(|row| self.authority_for(&row.checkout_id, &row.path) == TreeAuthority::Steady)
             .map(|row| ProtocolMessage::FileAnnounce {
                 checkout_id: row.checkout_id,
                 path: row.path,
@@ -377,9 +385,11 @@ impl<C: ContentHook> Slave<C> {
         if is_reserved(&central, path) {
             return Ok(Vec::new());
         }
-        if self.checkout_mut(checkout_id)?.inflight.is_armed(path) {
+        let host = self.host_for(checkout_id, path)?;
+        if meta::still_present(&host).map_err(SlaveError::io(&host))? {
             return Ok(Vec::new());
         }
+        self.checkout_mut(checkout_id)?.inflight.disarm(path);
         self.reconcile_delete(checkout_id, path)
     }
 
@@ -404,6 +414,9 @@ impl<C: ContentHook> Slave<C> {
         };
         let mut msgs = Vec::with_capacity(entries.len());
         for (entry_path, entry_meta) in entries {
+            if self.overlaps_unapplied_epoch(checkout_id, &entry_path) {
+                continue;
+            }
             let basis = self
                 .last_synced(checkout_id, &entry_path)?
                 .unwrap_or_else(|| file_node(&entry_meta));

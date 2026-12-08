@@ -107,10 +107,19 @@ impl<C: ContentHook> Master<C> {
                     if path.as_str() == "/" || path.has_reserved_root_name() {
                         continue;
                     }
+                    let current = self.meta(&path)?;
+                    let host = canonical_to_host(&self.central_root, &path);
+                    let present = meta::still_present(&host).map_err(MasterError::io(&host))?;
+                    if present || current.as_ref() != done.previous.as_ref() {
+                        if recheck_seen.insert(path.clone()) {
+                            recheck.push(path);
+                        }
+                        continue;
+                    }
                     if self.inflight.is_armed(&path) {
                         continue;
                     }
-                    let Some(previous) = self.meta(&path)? else {
+                    let Some(previous) = current else {
                         continue;
                     };
                     staged_paths.insert(path.clone());
@@ -356,7 +365,7 @@ impl<C: ContentHook> Master<C> {
         }
     }
 
-    fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
+    pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
         if path.has_reserved_root_name() {
             return Ok(HashPlan::default());
         }
@@ -392,7 +401,10 @@ impl<C: ContentHook> Master<C> {
         }
     }
 
-    fn plan_existing_children(&mut self, dir: &CanonicalPath) -> Result<HashPlan, MasterError> {
+    pub(super) fn plan_existing_children(
+        &mut self,
+        dir: &CanonicalPath,
+    ) -> Result<HashPlan, MasterError> {
         let mut plan = HashPlan::default();
         let root = self.central_root.clone();
         crate::crawl::walk_children(

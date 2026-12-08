@@ -13,7 +13,7 @@ use crate::protocol::{ProtocolMessage, RestoreEpoch};
 use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
 
-use super::{Reply, Slave, SlaveError};
+use super::{Reply, Slave, SlaveError, is_reserved};
 
 impl<C: ContentHook> Slave<C> {
     pub fn crawl_pending(&self) -> bool {
@@ -194,8 +194,12 @@ impl<C: ContentHook> Slave<C> {
         let plan = self.step_crawl(STEP_BUDGET)?;
         self.pending_hash.extend(plan.hash);
         let mut out = plan.send;
-        if self.crawl.has_rescan() {
-            let mut reports = self.root_reports_for(&ids)?;
+        let still_rescanning: Vec<String> = ids
+            .into_iter()
+            .filter(|id| self.crawl.rescanning(id))
+            .collect();
+        if !still_rescanning.is_empty() {
+            let mut reports = self.root_reports_for(&still_rescanning)?;
             reports.extend(out);
             out = reports;
         }
@@ -294,7 +298,7 @@ impl<C: ContentHook> Slave<C> {
         })
     }
 
-    fn authority_for(&self, checkout_id: &str, path: &CanonicalPath) -> TreeAuthority {
+    pub(super) fn authority_for(&self, checkout_id: &str, path: &CanonicalPath) -> TreeAuthority {
         if self.checkouts.get(checkout_id).is_some_and(|checkout| {
             checkout
                 .unapplied_epochs
@@ -307,6 +311,19 @@ impl<C: ContentHook> Slave<C> {
         }
     }
 
+    pub(super) fn overlaps_unapplied_epoch(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> bool {
+        self.checkouts.get(checkout_id).is_some_and(|checkout| {
+            checkout
+                .unapplied_epochs
+                .iter()
+                .any(|epoch| epoch.prefix.covers(path) || path.covers(&epoch.prefix))
+        })
+    }
+
     pub(super) fn on_root_ack(
         &mut self,
         checkout_id: &str,
@@ -315,6 +332,9 @@ impl<C: ContentHook> Slave<C> {
     ) -> Result<Reply, SlaveError> {
         let (ck, central) = self.checkout_id_central(checkout_id)?;
         if matched {
+            if self.crawl.rescanning(checkout_id) {
+                return Ok(Reply::Send(Vec::new()));
+            }
             let completed = {
                 let checkout = self.checkout_mut(checkout_id)?;
                 let mut done = Vec::new();
@@ -626,6 +646,10 @@ impl<C: ContentHook> Slave<C> {
         master_child: Option<&DirChild>,
     ) -> Result<HashPlan, SlaveError> {
         let child_path = join_central(path, entry)?;
+        let central = self.checkout(checkout_id)?.central.clone();
+        if is_reserved(&central, &child_path) {
+            return Ok(HashPlan::default());
+        }
         let last_synced = self.last_synced(checkout_id, &child_path)?;
         let local_meta = self.meta(checkout_id, &child_path)?;
         let local_file = local_meta.as_ref().map(file_node);

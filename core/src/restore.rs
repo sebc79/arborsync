@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -220,8 +221,8 @@ pub fn restore_prefix(
             .put_restore_mark(prefix, RestoreMark::Replacing { generation })
             .map_err(index_err)?;
     }
-    apply_disk(central_root, source, prefix, &changes, &manifest)?;
-    commit_manifest(store, prefix, &manifest)?;
+    let committed = apply_disk(central_root, source, prefix, &changes, &manifest)?;
+    commit_manifest(store, central_root, prefix, &committed)?;
     let dir_node = store
         .get_dir_node(&CheckoutId::master(), prefix)
         .map_err(index_err)?
@@ -314,13 +315,91 @@ fn collect_tree(
     Ok(out)
 }
 
+struct WidenGuard {
+    restored: Vec<(PathBuf, u32)>,
+}
+
+impl WidenGuard {
+    fn new() -> Self {
+        Self {
+            restored: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, path: PathBuf, orig_mode: u32) {
+        self.restored.push((path, orig_mode));
+    }
+
+    fn disarm(&mut self) {
+        self.restored.clear();
+    }
+}
+
+impl Drop for WidenGuard {
+    fn drop(&mut self) {
+        for (path, orig_mode) in self.restored.drain(..).rev() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig_mode));
+        }
+    }
+}
+
+fn widen_readonly_dirs(
+    central_root: &Path,
+    prefix: &CanonicalPath,
+    changes: &[RestoreChange],
+    manifest: &BTreeMap<CanonicalPath, FileMetadata>,
+) -> Result<WidenGuard, RestoreError> {
+    let mut dirs: BTreeSet<CanonicalPath> = BTreeSet::new();
+    dirs.insert(prefix.clone());
+    for change in changes {
+        dirs.insert(change.path.clone());
+        for anc in change.path.ancestors() {
+            if prefix.covers(&anc) {
+                dirs.insert(anc);
+            }
+        }
+    }
+    for (path, meta) in manifest {
+        if meta.kind == EntryKind::Dir {
+            dirs.insert(path.clone());
+        }
+        for anc in path.ancestors() {
+            if prefix.covers(&anc) {
+                dirs.insert(anc);
+            }
+        }
+    }
+    let mut ordered: Vec<CanonicalPath> = dirs.into_iter().collect();
+    ordered.sort_by(|a, b| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
+
+    let mut guard = WidenGuard::new();
+    for dir in ordered {
+        let host = confine_host(central_root, &dir)?;
+        match fs::symlink_metadata(&host) {
+            Ok(md) if md.file_type().is_dir() => {
+                let mode = md.mode() & 0o7777;
+                if (mode & 0o700) != 0o700 {
+                    fs::set_permissions(&host, fs::Permissions::from_mode(mode | 0o700))
+                        .map_err(|err| io_at(&host, err))?;
+                    guard.record(host, mode);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_at(&host, err)),
+        }
+    }
+    Ok(guard)
+}
+
 fn apply_disk(
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
     changes: &[RestoreChange],
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
-) -> Result<(), RestoreError> {
+) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
+    let mut widen_guard = widen_readonly_dirs(central_root, prefix, changes, manifest)?;
     let mut dirty_dirs = apply::DirSyncBatch::default();
     let mut deletes: Vec<&RestoreChange> = changes
         .iter()
@@ -352,13 +431,31 @@ fn apply_disk(
             &mut dirty_dirs,
         )?;
     }
+    dirty_dirs.sync_all()?;
+
+    let mut committed = BTreeMap::new();
     for (path, meta) in manifest {
-        if meta.kind == EntryKind::Dir {
-            apply::mkdir_live_deferred(central_root, path, meta, &mut dirty_dirs)?;
+        if meta.kind != EntryKind::Dir {
+            let host = confine_host(central_root, path)?;
+            let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
+            committed.insert(path.clone(), live);
         }
     }
+
+    let mut dirs: Vec<(&CanonicalPath, &FileMetadata)> = manifest
+        .iter()
+        .filter(|(_, meta)| meta.kind == EntryKind::Dir)
+        .collect();
+    dirs.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
+    for (path, meta) in dirs {
+        apply::mkdir_live_deferred(central_root, path, meta, &mut dirty_dirs)?;
+        let host = confine_host(central_root, path)?;
+        let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
+        committed.insert(path.clone(), live);
+    }
+    widen_guard.disarm();
     dirty_dirs.sync_all()?;
-    Ok(())
+    Ok(committed)
 }
 
 fn install(
@@ -387,7 +484,11 @@ fn install(
     }
     let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match meta.kind {
-        EntryKind::Dir => apply::mkdir_live_deferred(central_root, path, meta, dirty_dirs)?,
+        EntryKind::Dir => {
+            let mut writable = meta.clone();
+            writable.mode = (meta.mode & 0o7777) | 0o700;
+            apply::mkdir_live_deferred(central_root, path, &writable, dirty_dirs)?;
+        }
         EntryKind::File => {
             apply::copy_file_live_deferred(central_root, &src_host, &host, meta, dirty_dirs)?
         }
@@ -411,6 +512,7 @@ fn reserved_kept(prefix: &CanonicalPath, path: &CanonicalPath) -> bool {
 
 fn commit_manifest(
     store: &RedbStorage,
+    central_root: &Path,
     prefix: &CanonicalPath,
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
 ) -> Result<(), RestoreError> {
@@ -421,6 +523,18 @@ fn commit_manifest(
         .into_iter()
         .collect();
     let mut rows: Vec<(CanonicalPath, Option<FileMetadata>)> = Vec::new();
+    let mut ancestors: Vec<CanonicalPath> = prefix.ancestors().collect();
+    ancestors.reverse();
+    for dir in ancestors {
+        if store.get_meta(&ck, &dir).map_err(index_err)?.is_some() {
+            continue;
+        }
+        let host = canonical_to_host(central_root, &dir);
+        let found = meta::collect_from_path(&host)
+            .map_err(|err| io_at(&host, err))?
+            .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
+        rows.push((dir, Some(found)));
+    }
     for path in indexed.keys() {
         if manifest.contains_key(path) || reserved_kept(prefix, path) {
             continue;
@@ -863,7 +977,7 @@ mod tests {
         manifest.insert(prefix("/src/unchanged.txt"), unchanged.clone());
         manifest.insert(prefix("/src/changed.txt"), new_changed.clone());
 
-        commit_manifest(&store, &prefix("/src"), &manifest).unwrap();
+        commit_manifest(&store, tmp.path(), &prefix("/src"), &manifest).unwrap();
 
         assert_eq!(
             store.get_last_synced(&ck, &prefix("/src/unchanged.txt")).unwrap(),
@@ -944,5 +1058,127 @@ mod tests {
 
         assert_eq!(fs::read(central.join("src/replace.txt")).unwrap(), b"fresh-bytes");
         assert_eq!(fs::read(central.join("src/was_fifo.txt")).unwrap(), b"now-regular");
+    }
+
+    #[test]
+    fn nested_prefix_restore_commits_ancestor_meta_and_updates_root_dir_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&central).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("leaf.txt"), b"nested-payload").unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let outcome = restore_prefix(&store, &central, &source, &prefix("/a/b")).unwrap();
+        assert_eq!(outcome.generation, 1);
+
+        let ck = CheckoutId::master();
+        assert!(
+            store.get_meta(&ck, &prefix("/")).unwrap().is_some(),
+            "root META must be committed for nested restore"
+        );
+        assert!(
+            store.get_meta(&ck, &prefix("/a")).unwrap().is_some(),
+            "intermediate ancestor /a META must be committed for nested restore"
+        );
+        assert!(store.get_meta(&ck, &prefix("/a/b")).unwrap().is_some());
+        assert!(store.get_meta(&ck, &prefix("/a/b/leaf.txt")).unwrap().is_some());
+        assert_ne!(
+            store.get_dir_node(&ck, &prefix("/")).unwrap(),
+            Some(crate::merkle::empty_dir_node()),
+            "DIR_NODES[\"/\"] must not remain empty_dir_node() after nested restore"
+        );
+        assert!(
+            !index::repair_dir_nodes(&store, &ck, &prefix("/")).unwrap(),
+            "all ancestor DIR_NODES must be consistent after nested restore"
+        );
+    }
+
+    #[test]
+    fn restore_handles_readonly_0555_dirs_on_create_update_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&central).unwrap();
+        fs::create_dir_all(source.join("ro/sub")).unwrap();
+        fs::write(source.join("ro/sub/file.txt"), b"v1").unwrap();
+        fs::set_permissions(source.join("ro/sub/file.txt"), fs::Permissions::from_mode(0o444))
+            .unwrap();
+        fs::set_permissions(source.join("ro/sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(source.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let first = restore_prefix(&store, &central, &source, &prefix("/src")).unwrap();
+        assert_eq!(first.generation, 1);
+        assert_eq!(fs::read(central.join("src/ro/sub/file.txt")).unwrap(), b"v1");
+        assert_eq!(
+            fs::symlink_metadata(central.join("src/ro")).unwrap().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::symlink_metadata(central.join("src/ro/sub")).unwrap().mode() & 0o777,
+            0o555
+        );
+
+        // Post-apply disk metadata committed to store must match disk without re-hashing.
+        let walk = crate::master::survey_central(&central, &store).unwrap();
+        assert!(
+            walk.needs.is_empty(),
+            "post-restore survey should need zero re-hashes: {:?}",
+            walk.needs.len()
+        );
+
+        // Plant an extra file inside existing 0o555 dir in central, and update source's file.
+        fs::set_permissions(central.join("src/ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(central.join("src/ro/sub"), fs::Permissions::from_mode(0o755))
+            .unwrap();
+        fs::write(central.join("src/ro/sub/extra.txt"), b"stale").unwrap();
+        fs::set_permissions(central.join("src/ro/sub"), fs::Permissions::from_mode(0o555))
+            .unwrap();
+        fs::set_permissions(central.join("src/ro"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        fs::set_permissions(source.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(source.join("ro/sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(source.join("ro/sub/file.txt"), fs::Permissions::from_mode(0o644))
+            .unwrap();
+        fs::write(source.join("ro/sub/file.txt"), b"v2-updated").unwrap();
+        fs::write(source.join("ro/sub/added.txt"), b"added").unwrap();
+        fs::set_permissions(source.join("ro/sub/file.txt"), fs::Permissions::from_mode(0o444))
+            .unwrap();
+        fs::set_permissions(source.join("ro/sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(source.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Restoring over existing 0o555 directories must delete extra.txt, replace file.txt,
+        // add added.txt, and restore 0o555 modes bottom-up.
+        let second = restore_prefix(&store, &central, &source, &prefix("/src")).unwrap();
+        assert_eq!(second.generation, 2);
+        assert!(!central.join("src/ro/sub/extra.txt").exists());
+        assert_eq!(
+            fs::read(central.join("src/ro/sub/file.txt")).unwrap(),
+            b"v2-updated"
+        );
+        assert_eq!(
+            fs::read(central.join("src/ro/sub/added.txt")).unwrap(),
+            b"added"
+        );
+        assert_eq!(
+            fs::symlink_metadata(central.join("src/ro")).unwrap().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::symlink_metadata(central.join("src/ro/sub")).unwrap().mode() & 0o777,
+            0o555
+        );
+
+        // Restore writable perms so tempdir cleanup succeeds cleanly.
+        for path in [
+            source.join("ro"),
+            source.join("ro/sub"),
+            central.join("src/ro"),
+            central.join("src/ro/sub"),
+        ] {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        }
     }
 }

@@ -45,6 +45,9 @@ impl<C: ContentHook> Slave<C> {
     }
 
     pub fn prepare_apply_bulk(&mut self, header: BulkHeader) -> Result<ApplyBulkPlan, SlaveError> {
+        if !self.checkouts.contains_key(&header.checkout_id) {
+            return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
+        }
         let key = (header.checkout_id.clone(), header.path.clone());
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
@@ -86,6 +89,9 @@ impl<C: ContentHook> Slave<C> {
         path: &CanonicalPath,
         want_hash: ContentHash,
     ) -> Result<Reply, SlaveError> {
+        if !self.checkouts.contains_key(checkout_id) {
+            return Ok(Reply::Send(Vec::new()));
+        }
         let host = self.host_for(checkout_id, path)?;
         if apply::content_matches(&host, want_hash).map_err(SlaveError::io(&host))? {
             return Ok(Reply::Send(Vec::new()));

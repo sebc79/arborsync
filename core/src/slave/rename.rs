@@ -31,6 +31,12 @@ impl<C: ContentHook> Slave<C> {
         if from == central || to == central {
             return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
         }
+        if from.covers(&to) || to.covers(&from) {
+            return Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
+                "invalid_rename",
+                format!("cannot rename {} to {}", from.as_str(), to.as_str()),
+            )])));
+        }
         self.clear_pending_under(&checkout_id, &from);
         self.clear_pending_under(&checkout_id, &to);
         if !to_new.is_valid() {
@@ -42,9 +48,19 @@ impl<C: ContentHook> Slave<C> {
                 ),
             )])));
         }
-        let from_local = self.meta(&checkout_id, &from)?;
-        let to_local = self.meta(&checkout_id, &to)?;
+        let from_indexed = self.meta(&checkout_id, &from)?;
+        let from_live = self.live_meta(&checkout_id, &from, from_indexed.as_ref())?;
+        let from_local = from_live.clone().or(from_indexed);
+        let to_indexed = self.meta(&checkout_id, &to)?;
+        let to_local = self
+            .live_meta(&checkout_id, &to, to_indexed.as_ref())?
+            .or(to_indexed);
         let last_synced_from = self.last_synced(&checkout_id, &from)?;
+        let can_move_local = from_live.as_ref().is_some_and(|local| {
+            local.kind == to_new.kind
+                && (local.kind == EntryKind::Dir
+                    || (local.content_hash == to_new.content_hash && local.size == to_new.size))
+        });
         match decide_rename(
             from_local.as_ref(),
             to_local.as_ref(),
@@ -75,25 +91,57 @@ impl<C: ContentHook> Slave<C> {
                     to_new.content_hash,
                 )?;
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
-                let can_move_local = from_local.as_ref().is_some_and(|local| {
-                    local.kind == to_new.kind
-                        && (local.kind == EntryKind::Dir
-                            || (local.content_hash == to_new.content_hash
-                                && local.size == to_new.size))
-                });
-                if can_move_local {
-                    self.apply_rename(&checkout_id, from, to, to_new)?;
-                    Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
-                } else {
-                    self.remove_path(&checkout_id, &from, from_local.as_ref())?;
-                    self.apply_new(&checkout_id, to, to_new)
-                }
+                self.finish_rename_move(
+                    &checkout_id,
+                    from,
+                    to,
+                    from_local.as_ref(),
+                    to_local.as_ref(),
+                    to_new,
+                    can_move_local,
+                )
             }
             RenameAction::Apply => {
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
-                self.apply_rename(&checkout_id, from, to, to_new)?;
-                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+                self.finish_rename_move(
+                    &checkout_id,
+                    from,
+                    to,
+                    from_local.as_ref(),
+                    to_local.as_ref(),
+                    to_new,
+                    can_move_local,
+                )
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_rename_move(
+        &mut self,
+        checkout_id: &str,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_local: Option<&FileMetadata>,
+        to_local: Option<&FileMetadata>,
+        to_new: FileMetadata,
+        can_move_local: bool,
+    ) -> Result<HandlePlan, SlaveError> {
+        if can_move_local {
+            if to_local.is_some_and(|local| local.kind == EntryKind::Dir)
+                && to_new.kind != EntryKind::Dir
+            {
+                self.sidecar_dir_contents(checkout_id, &to)?;
+                self.remove_path(checkout_id, &to, to_local)?;
+            }
+            self.apply_rename(checkout_id, from, to, to_new)?;
+            Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+        } else {
+            if from_local.is_some_and(|local| local.kind == EntryKind::Dir) {
+                self.sidecar_dir_contents(checkout_id, &from)?;
+            }
+            self.remove_path(checkout_id, &from, from_local)?;
+            self.apply_new(checkout_id, to, to_new)
         }
     }
 
@@ -142,6 +190,17 @@ impl<C: ContentHook> Slave<C> {
         }
         if to_reserved {
             return Ok(HashPlan::send(self.note_removed(checkout_id, &from)?));
+        }
+        if from == to || from.covers(&to) || to.covers(&from) {
+            return self.note_changed(checkout_id, to);
+        }
+        if self.overlaps_unapplied_epoch(checkout_id, &from)
+            || self.overlaps_unapplied_epoch(checkout_id, &to)
+        {
+            self.checkout_mut(checkout_id)?.inflight.disarm(&from);
+            let mut plan = HashPlan::send(self.reconcile_delete(checkout_id, &from)?);
+            plan.append(self.note_changed(checkout_id, to)?);
+            return Ok(plan);
         }
 
         let host = self.host_for(checkout_id, &to)?;

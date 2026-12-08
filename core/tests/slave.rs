@@ -2375,16 +2375,18 @@ fn apply_meta_updates_regular_file_in_place_preserving_inode_and_suppresses_echo
     );
 
     // Symlink ApplyMetaOnly updates symlink mtime without following target.
-    let target = local.join("target.txt");
-    std::fs::write(&target, b"target").unwrap();
-    let target_mtime_before = std::fs::symlink_metadata(&target).unwrap().mtime();
     let link_bytes = b"target.txt";
     let link_hash = hash_bytes(link_bytes);
     let mut bodies2 = MemoryContent::new();
     bodies2.offer(link_hash, link_bytes.to_vec());
     let mut slave2 = alice_slave(&sandbox, bodies2);
     let local2 = slave2.checkout_local("src").unwrap().to_path_buf();
-    std::fs::write(local2.join("target.txt"), b"target").unwrap();
+    let target = local2.join("target.txt");
+    std::fs::write(&target, b"target").unwrap();
+    let fixed_target_mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+    filetime::set_file_mtime(&target, fixed_target_mtime).unwrap();
+    let target_mtime_before = std::fs::symlink_metadata(&target).unwrap().mtime();
+    assert_eq!(target_mtime_before, 1_600_000_000);
     let link_v1 = FileMetadata::symlink(link_bytes.len() as u64, MTIME, 0o120777, link_hash);
     slave2
         .handle(ProtocolMessage::FileAnnounce {
@@ -2584,4 +2586,335 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
         local.join("moved/nested/file.txt"),
         std::fs::Permissions::from_mode(0o644),
     );
+}
+
+#[test]
+fn slave_on_rename_rejects_self_descendant_and_checks_live_meta_and_can_move_local() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"version-one";
+    let v2 = b"version-two-from-master";
+    let h1 = hash_bytes(v1);
+    let h2 = hash_bytes(v2);
+    let mut bodies = MemoryContent::new();
+    bodies.offer(h1, v1.to_vec());
+    bodies.offer(h2, v2.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    // 1. Self-descendant rename must be rejected with invalid_rename.
+    let dir_meta = FileMetadata::directory(MTIME, 0o040755);
+    match slave
+        .handle(ProtocolMessage::Rename {
+            checkout_id: "src".into(),
+            from: p("/src/dir"),
+            to: p("/src/dir/sub"),
+            from_basis: file_node(&dir_meta),
+            to_new: dir_meta,
+        })
+        .unwrap()
+    {
+        Reply::Send(msgs) => match &msgs[..] {
+            [ProtocolMessage::Error { code, .. }] => assert_eq!(code, "invalid_rename"),
+            other => panic!("expected invalid_rename error, got {other:?}"),
+        },
+        other => panic!("expected Send(invalid_rename), got {other:?}"),
+    }
+
+    // 2. Apply arm with `last_synced == from_local` (v1) while master renamed v2 -> to:
+    //    can_move_local is false, so slave must remove `from` and install v2 (not rename v1 bytes!).
+    let m1 = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, h1);
+    let m2 = FileMetadata::file(v2.len() as u64, MTIME + 1, 0o100644, h2);
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            new: m1.clone(),
+            basis: None,
+        })
+        .unwrap();
+    slave
+        .handle(ProtocolMessage::Rename {
+            checkout_id: "src".into(),
+            from: p("/src/a.txt"),
+            to: p("/src/b.txt"),
+            from_basis: file_node(&m2),
+            to_new: m2.clone(),
+        })
+        .unwrap();
+    assert!(!local.join("a.txt").exists());
+    assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), v2);
+    assert_eq!(slave.meta("src", &p("/src/b.txt")).unwrap(), Some(m2));
+
+    // 3. Unindexed local edit on `from` before Rename arrives:
+    //    `live_meta` detects the edit, sidecars it, removes `from`, and applies master's `to_new`.
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/c.txt"),
+            new: m1.clone(),
+            basis: None,
+        })
+        .unwrap();
+    let local_edit = b"unindexed-local-edit";
+    std::fs::write(local.join("c.txt"), local_edit).unwrap();
+    slave
+        .handle(ProtocolMessage::Rename {
+            checkout_id: "src".into(),
+            from: p("/src/c.txt"),
+            to: p("/src/d.txt"),
+            from_basis: file_node(&m1),
+            to_new: m1.clone(),
+        })
+        .unwrap();
+    assert!(!local.join("c.txt").exists());
+    assert_eq!(std::fs::read(local.join("d.txt")).unwrap(), v1);
+    let sidecar = conflict_sidecar_path(&local, &p("/src/c.txt"), &hash_bytes(local_edit));
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        local_edit,
+        "unindexed local edit on `from` must be sidecared instead of silently renamed"
+    );
+}
+
+#[test]
+fn cas_reject_on_rename_from_with_failed_undo_targets_from_not_to() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    sandbox.tree(&local).file("locked/old.txt", b"loser");
+    let created = slave
+        .note_local("src", LocalEvent::Changed(p("/src/locked/old.txt")))
+        .unwrap();
+    let ProtocolMessage::FileAnnounce { new, .. } = &created[0] else {
+        panic!("expected FileAnnounce, got {created:?}");
+    };
+    slave
+        .handle(ProtocolMessage::CasAccept {
+            checkout_id: "src".into(),
+            path: p("/src/locked/old.txt"),
+            file_node: Some(file_node(new)),
+        })
+        .unwrap();
+
+    std::fs::rename(local.join("locked/old.txt"), local.join("new.txt")).unwrap();
+    slave
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/locked/old.txt"),
+                to: p("/src/new.txt"),
+            },
+        )
+        .unwrap();
+    std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let winner = FileMetadata::file(6, MTIME + 5, 0o100644, hash_bytes(b"winner"));
+    let reply = slave
+        .handle(ProtocolMessage::CasReject {
+            checkout_id: "src".into(),
+            path: p("/src/locked/old.txt"),
+            current: Some(winner.clone()),
+        })
+        .unwrap();
+    std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // `to` must be sidecared and cleared, and the winner pull must target `from` (NOT `to`).
+    assert!(!local.join("new.txt").exists());
+    let sidecar = conflict_sidecar_path(&local, &p("/src/new.txt"), &hash_bytes(b"loser"));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"loser");
+    match reply {
+        Reply::Send(msgs) => match &msgs[..] {
+            [
+                ProtocolMessage::SignatureRequest {
+                    path, want_hash, ..
+                },
+            ] => {
+                assert_eq!(path, &p("/src/locked/old.txt"));
+                assert_eq!(*want_hash, winner.content_hash);
+            }
+            other => panic!("expected SignatureRequest for `from`, got {other:?}"),
+        },
+        other => panic!("expected Reply::Send, got {other:?}"),
+    }
+}
+
+#[test]
+fn slave_note_removed_does_not_swallow_genuine_delete_while_inflight_armed() {
+    let sandbox = SyncSandbox::new();
+    let payload = b"freshly-applied";
+    let hash = hash_bytes(payload);
+    let mut bodies = MemoryContent::new();
+    bodies.offer(hash, payload.to_vec());
+    let mut slave = alice_slave(&sandbox, bodies);
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+
+    let meta = FileMetadata::file(payload.len() as u64, MTIME, 0o100644, hash);
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/fresh.txt"),
+            new: meta.clone(),
+            basis: None,
+        })
+        .unwrap();
+
+    // Immediately delete the file while inflight is still armed.
+    std::fs::remove_file(local.join("fresh.txt")).unwrap();
+    let out = slave
+        .note_local("src", LocalEvent::Removed(p("/src/fresh.txt")))
+        .unwrap();
+    assert!(
+        matches!(&out[..], [ProtocolMessage::Delete { path, basis, .. }]
+            if path == &p("/src/fresh.txt") && *basis == file_node(&meta)),
+        "genuine delete after apply must emit Delete instead of being swallowed by inflight: {out:?}"
+    );
+    assert_eq!(slave.meta("src", &p("/src/fresh.txt")).unwrap(), None);
+}
+
+#[test]
+fn slave_hash_outcome_absent_does_not_delete_concurrently_recreated_file() {
+    use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
+
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    sandbox.tree(&local).file("f.txt", b"v1");
+    let _ = slave
+        .note_local("src", LocalEvent::Changed(p("/src/f.txt")))
+        .unwrap();
+    let v1_meta = slave.meta("src", &p("/src/f.txt")).unwrap().unwrap();
+
+    // Recreate file with new content before stale HashOutcome::Absent arrives.
+    std::fs::write(local.join("f.txt"), b"v2-recreated").unwrap();
+    let out = slave
+        .commit_hashed(HashDone {
+            key: HashKey::Checkout {
+                id: "src".into(),
+                path: p("/src/f.txt"),
+            },
+            previous: Some(v1_meta),
+            outcome: HashOutcome::Absent,
+        })
+        .unwrap();
+    assert!(
+        !out.iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
+        "must not emit Delete when file is still present on disk: {out:?}"
+    );
+    let follow = slave.drain_hashes().unwrap();
+    assert!(follow.iter().any(|msg| matches!(
+        msg,
+        ProtocolMessage::FileAnnounce { path, new, .. }
+            if path == &p("/src/f.txt") && new.content_hash == hash_bytes(b"v2-recreated")
+    )));
+}
+
+#[test]
+fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
+    use arborsync_core::protocol::{BulkEncoding, BulkHeader};
+
+    let sandbox = SyncSandbox::new();
+    let src_dir = sandbox.add_checkout("dev-alice", "src");
+    let docs_dir = sandbox.add_checkout("dev-alice", "docs");
+    let cfg_path = sandbox.write_slave_config(
+        "dev-alice",
+        vec![
+            CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: src_dir.to_string_lossy().into_owned(),
+            },
+            CheckoutConfig {
+                id: "docs".into(),
+                central: "/docs".into(),
+                local: docs_dir.to_string_lossy().into_owned(),
+            },
+        ],
+        vec![format_hex_key(&MASTER)],
+    );
+    let mut slave = Slave::open(
+        LoadedSlave::load(&cfg_path).unwrap(),
+        mem_store(),
+        MemoryContent::new(),
+    )
+    .unwrap();
+
+    sandbox.tree(&src_dir).file("a.txt", b"from-src");
+    sandbox.tree(&docs_dir).file("b.txt", b"from-docs");
+    let mut needs = slave
+        .plan_local("src", LocalEvent::Changed(p("/src/a.txt")))
+        .unwrap()
+        .hash;
+    needs.extend(
+        slave
+            .plan_local("docs", LocalEvent::Changed(p("/docs/b.txt")))
+            .unwrap()
+            .hash,
+    );
+    assert_eq!(needs.len(), 2);
+
+    // Hot-remove `src` via reload while hashes for both checkouts are in flight.
+    let next_cfg = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "docs".into(),
+            central: "/docs".into(),
+            local: docs_dir.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER)],
+    );
+    let plan = slave.reload(LoadedSlave::load(&next_cfg).unwrap()).unwrap();
+    assert_eq!(plan.removed, vec!["src".to_string()]);
+
+    // Committing the mixed batch must skip `src` and still commit `docs`.
+    let dones: Vec<_> = needs.into_iter().map(|n| n.run()).collect();
+    let out = slave.commit_hashed_batch(dones).unwrap();
+    assert!(matches!(
+        &out[..],
+        [ProtocolMessage::FileAnnounce { checkout_id, path, .. }]
+            if checkout_id == "docs" && path == &p("/docs/b.txt")
+    ));
+
+    // Late inbound wire messages and bulk for the removed checkout are silently ignored.
+    let stale_meta = FileMetadata::file(4, MTIME, 0o100644, hash_bytes(b"late"));
+    for msg in [
+        ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/late.txt"),
+            new: stale_meta.clone(),
+            basis: None,
+        },
+        ProtocolMessage::Delete {
+            checkout_id: "src".into(),
+            path: p("/src/late.txt"),
+            basis: file_node(&stale_meta),
+        },
+        ProtocolMessage::RootAck {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            matched: true,
+            master_root: arborsync_core::merkle::empty_dir_node().into(),
+        },
+    ] {
+        match slave.handle(msg).unwrap() {
+            Reply::Send(msgs) => assert!(msgs.is_empty()),
+            other => panic!("expected empty Reply::Send for removed checkout, got {other:?}"),
+        }
+    }
+    match slave
+        .apply_bulk(
+            BulkHeader {
+                checkout_id: "src".into(),
+                path: p("/src/late.txt"),
+                want_hash: stale_meta.content_hash,
+                encoding: BulkEncoding::Whole,
+                size: 4,
+            },
+            b"late",
+        )
+        .unwrap()
+    {
+        Reply::Send(msgs) => assert!(msgs.is_empty()),
+        other => panic!("expected empty Reply::Send for removed checkout bulk, got {other:?}"),
+    }
 }

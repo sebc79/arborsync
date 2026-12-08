@@ -627,6 +627,13 @@ impl<C: ContentHook> Slave<C> {
     }
 
     fn handle_message(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
+        match self.handle_message_inner(msg) {
+            Err(SlaveError::UnknownCheckout(_)) => Ok(HandlePlan::Reply(Reply::Send(Vec::new()))),
+            other => other,
+        }
+    }
+
+    fn handle_message_inner(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
         match msg {
             ProtocolMessage::SubscribeAck { .. } => Ok(HandlePlan::Reply(self.on_subscribe_ack()?)),
             ProtocolMessage::RestoreEpochs { epochs } => {
@@ -903,23 +910,23 @@ impl<C: ContentHook> Slave<C> {
                     }
                 }
                 Err(_) => {
-                    let local_to = self.meta(&checkout_id, &to)?;
-                    let incoming = current
-                        .as_ref()
-                        .map(|winner| winner.content_hash)
-                        .unwrap_or(ContentHash::ZERO);
-                    self.sidecar_local(&checkout_id, &to, local_to.as_ref(), incoming)?;
-                    return match current {
-                        None => {
-                            self.remove_path(
+                    if path != to {
+                        let local_to = self.meta(&checkout_id, &to)?;
+                        if local_to
+                            .as_ref()
+                            .is_some_and(|meta| meta.kind == EntryKind::Dir)
+                        {
+                            self.sidecar_dir_contents(&checkout_id, &to)?;
+                        } else {
+                            self.sidecar_local(
                                 &checkout_id,
                                 &to,
-                                self.meta(&checkout_id, &to)?.as_ref(),
+                                local_to.as_ref(),
+                                ContentHash::ZERO,
                             )?;
-                            Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
                         }
-                        Some(winner) => self.apply_new(&checkout_id, to, winner),
-                    };
+                        self.remove_path(&checkout_id, &to, local_to.as_ref())?;
+                    }
                 }
             }
         }

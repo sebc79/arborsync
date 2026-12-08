@@ -822,29 +822,39 @@ fn same_window_rename_is_one_message_and_moves_central() {
     assert_eq!(from_basis, file_node(&new));
     assert_eq!(to_new.content_hash, hash_bytes(b"moved"));
 
-    match master_msg(
-        master
-            .handle(
-                ALICE,
-                ProtocolMessage::Rename {
-                    checkout_id,
-                    from: from.clone(),
-                    to: to.clone(),
-                    from_basis,
-                    to_new: to_new.clone(),
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::Rename {
+                checkout_id,
+                from: from.clone(),
+                to: to.clone(),
+                from_basis,
+                to_new: to_new.clone(),
+            },
+        )
+        .unwrap()
+    {
+        arborsync_core::master::Reply::SendMany(msgs) => match &msgs[..] {
+            [
+                ProtocolMessage::CasAccept {
+                    path: from_path,
+                    file_node: None,
+                    ..
                 },
-            )
-            .unwrap(),
-    ) {
-        ProtocolMessage::CasAccept {
-            path,
-            file_node: node,
-            ..
-        } => {
-            assert_eq!(path, p("/src/new.txt"));
-            assert_eq!(node, Some(file_node(&to_new)));
-        }
-        other => panic!("expected CasAccept on to, got {other:?}"),
+                ProtocolMessage::CasAccept {
+                    path: to_path,
+                    file_node: to_node,
+                    ..
+                },
+            ] => {
+                assert_eq!(from_path, &p("/src/old.txt"));
+                assert_eq!(to_path, &p("/src/new.txt"));
+                assert_eq!(*to_node, Some(file_node(&to_new)));
+            }
+            other => panic!("expected [CasAccept(from), CasAccept(to)], got {other:?}"),
+        },
+        other => panic!("expected SendMany CasAccept, got {other:?}"),
     }
     assert!(sandbox.central_root().join("src/new.txt").exists());
     assert!(!sandbox.central_root().join("src/old.txt").exists());

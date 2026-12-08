@@ -1043,34 +1043,32 @@ fn handle_rename_moves_the_file_accepts_both_paths_and_fans_out() {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::CasAccept {
-            path,
-            file_node: node,
-            ..
-        }) => {
-            assert_eq!(path, p("/src/new.txt"));
-            assert_eq!(node, Some(file_node(&from_meta)));
-        }
-        other => panic!("expected CasAccept on to, got {other:?}"),
+        Reply::SendMany(msgs) => match &msgs[..] {
+            [
+                ProtocolMessage::CasAccept {
+                    path: from_path,
+                    file_node: from_node,
+                    ..
+                },
+                ProtocolMessage::CasAccept {
+                    path: to_path,
+                    file_node: to_node,
+                    ..
+                },
+            ] => {
+                assert_eq!(from_path, &p("/src/old.txt"));
+                assert_eq!(*from_node, None);
+                assert_eq!(to_path, &p("/src/new.txt"));
+                assert_eq!(*to_node, Some(file_node(&from_meta)));
+            }
+            other => panic!("expected [CasAccept(from), CasAccept(to)], got {other:?}"),
+        },
+        other => panic!("expected Reply::SendMany, got {other:?}"),
     }
 
     assert!(sandbox.central_root().join("src/new.txt").exists());
     assert!(!sandbox.central_root().join("src/old.txt").exists());
-
-    let alice = master.poll(ALICE);
-    match &alice[..] {
-        [
-            ProtocolMessage::CasAccept {
-                path,
-                file_node: node,
-                ..
-            },
-        ] => {
-            assert_eq!(path, &p("/src/old.txt"));
-            assert_eq!(*node, None);
-        }
-        other => panic!("expected CasAccept on from, got {other:?}"),
-    }
+    assert!(master.poll(ALICE).is_empty());
 
     let backup = master.poll(BACKUP);
     match &backup[..] {
@@ -2228,15 +2226,26 @@ fn directory_rename_reindexes_only_that_subtree() {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::CasAccept {
-            path,
-            file_node: node,
-            ..
-        }) => {
-            assert_eq!(path, p("/src/moved"));
-            assert_eq!(node, Some(file_node(&dir_meta)));
-        }
-        other => panic!("expected CasAccept, got {other:?}"),
+        Reply::SendMany(msgs) => match &msgs[..] {
+            [
+                ProtocolMessage::CasAccept {
+                    path: from_path,
+                    file_node: None,
+                    ..
+                },
+                ProtocolMessage::CasAccept {
+                    path: to_path,
+                    file_node: to_node,
+                    ..
+                },
+            ] => {
+                assert_eq!(from_path, &p("/src/dir"));
+                assert_eq!(to_path, &p("/src/moved"));
+                assert_eq!(*to_node, Some(file_node(&dir_meta)));
+            }
+            other => panic!("expected [CasAccept(from), CasAccept(to)], got {other:?}"),
+        },
+        other => panic!("expected SendMany CasAccept, got {other:?}"),
     }
 
     assert!(master.meta(&p("/src/moved/child.txt")).unwrap().is_some());
@@ -3153,8 +3162,25 @@ fn directory_rename_remaps_descendants_without_rehashing_disk() {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::CasAccept { path, .. }) => assert_eq!(path, p("/src/moved")),
-        other => panic!("expected CasAccept, got {other:?}"),
+        Reply::SendMany(msgs) => match &msgs[..] {
+            [
+                ProtocolMessage::CasAccept {
+                    path: from_path,
+                    file_node: None,
+                    ..
+                },
+                ProtocolMessage::CasAccept {
+                    path: to_path,
+                    file_node: Some(_),
+                    ..
+                },
+            ] => {
+                assert_eq!(from_path, &p("/src/dir"));
+                assert_eq!(to_path, &p("/src/moved"));
+            }
+            other => panic!("expected [CasAccept(from), CasAccept(to)], got {other:?}"),
+        },
+        other => panic!("expected SendMany CasAccept, got {other:?}"),
     }
 
     assert_eq!(master.meta(&p("/src/dir")).unwrap(), None);
@@ -3205,4 +3231,335 @@ fn directory_rename_remaps_descendants_without_rehashing_disk() {
         root.join("src/local_moved/nested/child.txt"),
         std::fs::Permissions::from_mode(0o644),
     );
+}
+
+#[test]
+fn handle_rename_rejects_self_descendant_and_returns_send_many_even_when_unwritable() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    sandbox
+        .tree(&sandbox.central_root())
+        .file("src/dir/a.txt", b"hello");
+    master.rescan().unwrap();
+    let _ = master.poll(ALICE);
+    let dir_meta = master.meta(&p("/src/dir")).unwrap().unwrap();
+    let file_meta = master.meta(&p("/src/dir/a.txt")).unwrap().unwrap();
+
+    // Self-descendant (/src/dir -> /src/dir/sub) and self-same (/src/dir -> /src/dir) must error.
+    for (from, to) in [
+        (p("/src/dir"), p("/src/dir/sub")),
+        (p("/src/dir"), p("/src/dir")),
+        (p("/src/dir/a.txt"), p("/src/dir")),
+    ] {
+        match master
+            .handle(
+                ALICE,
+                ProtocolMessage::Rename {
+                    checkout_id: "src".into(),
+                    from,
+                    to,
+                    from_basis: file_node(&dir_meta),
+                    to_new: dir_meta.clone(),
+                },
+            )
+            .unwrap()
+        {
+            Reply::Send(ProtocolMessage::Error { code, .. }) => {
+                assert_eq!(code, "invalid_rename");
+            }
+            other => panic!("expected invalid_rename error, got {other:?}"),
+        }
+    }
+
+    // Even when ALICE's outbox is unwritable, both CasAccept(from) and CasAccept(to)
+    // must be returned directly on the reply path via Reply::SendMany.
+    master.set_writable(ALICE, false);
+    match master
+        .handle(
+            ALICE,
+            ProtocolMessage::Rename {
+                checkout_id: "src".into(),
+                from: p("/src/dir/a.txt"),
+                to: p("/src/dir/b.txt"),
+                from_basis: file_node(&file_meta),
+                to_new: file_meta.clone(),
+            },
+        )
+        .unwrap()
+    {
+        Reply::SendMany(msgs) => match &msgs[..] {
+            [
+                ProtocolMessage::CasAccept {
+                    path: from_path,
+                    file_node: None,
+                    ..
+                },
+                ProtocolMessage::CasAccept {
+                    path: to_path,
+                    file_node: Some(node),
+                    ..
+                },
+            ] => {
+                assert_eq!(from_path, &p("/src/dir/a.txt"));
+                assert_eq!(to_path, &p("/src/dir/b.txt"));
+                assert_eq!(*node, file_node(&file_meta));
+            }
+            other => panic!("expected [CasAccept(from), CasAccept(to)], got {other:?}"),
+        },
+        other => panic!("expected Reply::SendMany, got {other:?}"),
+    }
+    assert!(master.poll(ALICE).is_empty());
+}
+
+#[test]
+fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+    let root = sandbox.central_root();
+
+    // 1. Rename with content mismatch falls back to Delete + FileAnnounce (no Rename).
+    sandbox.tree(&root).file("src/a.txt", b"v1");
+    master
+        .note_local(LocalEvent::Changed(p("/src/a.txt")))
+        .unwrap();
+    let _ = master.poll(BACKUP);
+
+    std::fs::rename(root.join("src/a.txt"), root.join("src/b.txt")).unwrap();
+    std::fs::write(root.join("src/b.txt"), b"v2-modified").unwrap();
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/src/a.txt"),
+            to: p("/src/b.txt"),
+        })
+        .unwrap();
+    let out = master.poll(BACKUP);
+    assert!(
+        !out.iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Rename { .. })),
+        "content-mismatched rename must not emit Rename: {out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/a.txt")))
+    );
+    assert!(out.iter().any(|msg| matches!(
+        msg,
+        ProtocolMessage::FileAnnounce { path, new, .. }
+            if path == &p("/src/b.txt") && new.content_hash == hash_bytes(b"v2-modified")
+    )));
+
+    // 2. Moves crossing reserved root paths: from reserved -> announce; to reserved -> delete.
+    sandbox.tree(&root).file(".arborsync-tmp/staged.txt", b"staged");
+    std::fs::rename(
+        root.join(".arborsync-tmp/staged.txt"),
+        root.join("src/live.txt"),
+    )
+    .unwrap();
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/.arborsync-tmp/staged.txt"),
+            to: p("/src/live.txt"),
+        })
+        .unwrap();
+    let out = master.poll(BACKUP);
+    assert!(out.iter().any(|msg| matches!(
+        msg,
+        ProtocolMessage::FileAnnounce { path, new, .. }
+            if path == &p("/src/live.txt") && new.content_hash == hash_bytes(b"staged")
+    )));
+
+    std::fs::create_dir_all(root.join(".arborsync-conflicts")).unwrap();
+    std::fs::rename(
+        root.join("src/live.txt"),
+        root.join(".arborsync-conflicts/live.txt"),
+    )
+    .unwrap();
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/src/live.txt"),
+            to: p("/.arborsync-conflicts/live.txt"),
+        })
+        .unwrap();
+    let out = master.poll(BACKUP);
+    assert!(
+        out.iter()
+            .any(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/live.txt")))
+    );
+    assert_eq!(master.meta(&p("/src/live.txt")).unwrap(), None);
+
+    // 3. Unindexed directory rename (`from_previous == None`) walks and indexes descendants.
+    sandbox
+        .tree(&root)
+        .file("src/imported/sub/leaf.txt", b"leaf-data");
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/src/never_indexed"),
+            to: p("/src/imported"),
+        })
+        .unwrap();
+    assert!(master.meta(&p("/src/imported")).unwrap().is_some());
+    assert!(master.meta(&p("/src/imported/sub")).unwrap().is_some());
+    assert_eq!(
+        master
+            .meta(&p("/src/imported/sub/leaf.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"leaf-data")
+    );
+    let out = master.poll(BACKUP);
+    assert!(out.iter().any(|msg| matches!(
+        msg,
+        ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/imported/sub/leaf.txt")
+    )));
+}
+
+#[test]
+fn cross_checkout_dir_rename_fans_out_descendants_on_enter_and_deletes_on_leave() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+    let root = sandbox.central_root();
+
+    // Seed /outside/tree/sub/a.txt on central and index it.
+    sandbox.tree(&root).file("outside/tree/sub/a.txt", b"alpha");
+    master.rescan().unwrap();
+    let _ = master.poll(ALICE);
+    let _ = master.poll(BACKUP);
+
+    // Move /outside/tree -> /src/tree (enters ALICE's /src checkout).
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::rename(root.join("outside/tree"), root.join("src/tree")).unwrap();
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/outside/tree"),
+            to: p("/src/tree"),
+        })
+        .unwrap();
+
+    let alice_in = master.poll(ALICE);
+    let announced_paths: Vec<_> = alice_in
+        .iter()
+        .filter_map(|msg| match msg {
+            ProtocolMessage::FileAnnounce { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        announced_paths,
+        vec![p("/src/tree"), p("/src/tree/sub"), p("/src/tree/sub/a.txt")],
+        "entering a sub-prefix checkout must announce dir and all descendants top-down: {alice_in:?}"
+    );
+    assert!(matches!(
+        &master.poll(BACKUP)[..],
+        [ProtocolMessage::Rename { from, to, .. }]
+            if from == &p("/outside/tree") && to == &p("/src/tree")
+    ));
+
+    // Move /src/tree -> /archive/tree (leaves ALICE's /src checkout).
+    std::fs::create_dir_all(root.join("archive")).unwrap();
+    std::fs::rename(root.join("src/tree"), root.join("archive/tree")).unwrap();
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/src/tree"),
+            to: p("/archive/tree"),
+        })
+        .unwrap();
+
+    let alice_out = master.poll(ALICE);
+    let deleted_paths: Vec<_> = alice_out
+        .iter()
+        .filter_map(|msg| match msg {
+            ProtocolMessage::Delete { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted_paths,
+        vec![p("/src/tree/sub/a.txt"), p("/src/tree/sub"), p("/src/tree")],
+        "leaving a sub-prefix checkout must emit bottom-up deletes: {alice_out:?}"
+    );
+    assert!(matches!(
+        &master.poll(BACKUP)[..],
+        [ProtocolMessage::Rename { from, to, .. }]
+            if from == &p("/src/tree") && to == &p("/archive/tree")
+    ));
+}
+
+#[test]
+fn master_hash_outcome_absent_verifies_disk_presence_and_previous_match() {
+    use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
+
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+    let root = sandbox.central_root();
+
+    sandbox.tree(&root).file("src/f.txt", b"v1");
+    master
+        .note_local(LocalEvent::Changed(p("/src/f.txt")))
+        .unwrap();
+    let _ = master.poll(BACKUP);
+    let v1_meta = master.meta(&p("/src/f.txt")).unwrap().unwrap();
+
+    // 1. Concurrent recreate on disk: file exists with new bytes, stale HashOutcome::Absent arrives.
+    std::fs::write(root.join("src/f.txt"), b"recreated").unwrap();
+    let plan = master
+        .commit_hashed(HashDone {
+            key: HashKey::Central(p("/src/f.txt")),
+            previous: Some(v1_meta.clone()),
+            outcome: HashOutcome::Absent,
+        })
+        .unwrap();
+    assert!(
+        master.meta(&p("/src/f.txt")).unwrap().is_some(),
+        "must not delete row when file is still present on disk"
+    );
+    assert!(
+        master.poll(BACKUP).is_empty(),
+        "must not fan out Delete when file is still present"
+    );
+    assert_eq!(
+        plan.hash.len(),
+        1,
+        "recheck should schedule hashing the recreated file"
+    );
+    let dones: Vec<_> = plan.hash.into_iter().map(|n| n.run()).collect();
+    master.commit_hashed_batch(dones).unwrap();
+    assert_eq!(
+        master.meta(&p("/src/f.txt")).unwrap().unwrap().content_hash,
+        hash_bytes(b"recreated")
+    );
+    let _ = master.poll(BACKUP);
+
+    // 2. Concurrent newer index update: stale HashOutcome::Absent with old `previous = v1_meta`
+    //    must not delete the newer v2 row even if disk is momentarily absent.
+    let v2_meta = master.meta(&p("/src/f.txt")).unwrap().unwrap();
+    assert_ne!(v1_meta, v2_meta);
+    let _plan = master
+        .commit_hashed(HashDone {
+            key: HashKey::Central(p("/src/f.txt")),
+            previous: Some(v1_meta),
+            outcome: HashOutcome::Absent,
+        })
+        .unwrap();
+    assert_eq!(
+        master.meta(&p("/src/f.txt")).unwrap(),
+        Some(v2_meta),
+        "stale HashOutcome::Absent must not delete a newer index row"
+    );
+    assert!(master.poll(BACKUP).is_empty());
 }

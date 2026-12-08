@@ -386,6 +386,29 @@ pub fn inspect_for_hash(
     Ok(Inspected::NeedHash(host.to_path_buf()))
 }
 
+pub(crate) fn refresh_disk_meta(
+    host: &Path,
+    expected: &FileMetadata,
+) -> Result<FileMetadata, io::Error> {
+    let md = fs::symlink_metadata(host)?;
+    let disk_mtime_ns = mtime_ns(&md);
+    Ok(match expected.kind {
+        EntryKind::Dir => FileMetadata::directory(disk_mtime_ns, md.mode()),
+        EntryKind::File => FileMetadata::file(
+            expected.size,
+            disk_mtime_ns,
+            md.mode(),
+            expected.content_hash,
+        ),
+        EntryKind::Symlink => FileMetadata::symlink(
+            expected.size,
+            disk_mtime_ns,
+            SYMLINK_MODE,
+            expected.content_hash,
+        ),
+    })
+}
+
 /// Like [`collect_for_rescan`], preserving whether a missing result was
 /// `NotFound` (`Absent`) or `PermissionDenied`/special (`Skipped`).
 pub fn collect_for_rescan_status(

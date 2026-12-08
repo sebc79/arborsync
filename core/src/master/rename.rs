@@ -8,9 +8,10 @@ use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::protocol::ProtocolMessage;
+use crate::storage::CheckoutId;
 
 use super::roster::{InterestKey, Origin};
-use super::{CasDecision, Fanout, Master, MasterError, decide_cas, path_is_reserved};
+use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
 
 impl<C: ContentHook> Master<C> {
     pub(super) fn on_rename(
@@ -21,39 +22,48 @@ impl<C: ContentHook> Master<C> {
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
-    ) -> Result<ProtocolMessage, MasterError> {
+    ) -> Result<Reply, MasterError> {
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &from, false) {
             Ok(pair) => pair,
-            Err(msg) => return Ok(msg),
+            Err(msg) => return Ok(Reply::Send(msg)),
         };
         if !session.central.covers(&to) {
-            return Ok(ProtocolMessage::error(
+            return Ok(Reply::Send(ProtocolMessage::error(
                 "outside_central",
                 format!("{} is not under the subscribed central", to.as_str()),
-            ));
+            )));
         }
         if self.overlaps_wipe(&from) || self.overlaps_wipe(&to) {
-            return Ok(ProtocolMessage::error("wiping", from.as_str()));
+            return Ok(Reply::Send(ProtocolMessage::error("wiping", from.as_str())));
         }
         for p in [&from, &to] {
             if path_is_reserved(&session.central, p) {
-                return Ok(ProtocolMessage::error("reserved_name", p.as_str()));
+                return Ok(Reply::Send(ProtocolMessage::error(
+                    "reserved_name",
+                    p.as_str(),
+                )));
             }
         }
         if from.as_str() == "/" || to.as_str() == "/" {
-            return Ok(ProtocolMessage::error(
+            return Ok(Reply::Send(ProtocolMessage::error(
                 "invalid_root",
                 "cannot delete or replace root /",
-            ));
+            )));
+        }
+        if from.covers(&to) || to.covers(&from) {
+            return Ok(Reply::Send(ProtocolMessage::error(
+                "invalid_rename",
+                format!("cannot rename {} to {}", from.as_str(), to.as_str()),
+            )));
         }
         if !to_new.is_valid() {
-            return Ok(ProtocolMessage::error(
+            return Ok(Reply::Send(ProtocolMessage::error(
                 "invalid_metadata",
                 format!(
                     "{}: directory must have zero size and zero hash",
                     to.as_str()
                 ),
-            ));
+            )));
         }
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &from);
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &to);
@@ -63,20 +73,20 @@ impl<C: ContentHook> Master<C> {
         if let CasDecision::Reject { current } =
             decide_cas(current_to.as_ref(), None, Some(to_new.kind))
         {
-            return Ok(ProtocolMessage::CasReject {
+            return Ok(Reply::Send(ProtocolMessage::CasReject {
                 checkout_id,
                 path: to,
                 current,
-            });
+            }));
         }
         if let CasDecision::Reject { current } =
             decide_cas(current_from.as_ref(), Some(from_basis), None)
         {
-            return Ok(ProtocolMessage::CasReject {
+            return Ok(Reply::Send(ProtocolMessage::CasReject {
                 checkout_id,
                 path: from,
                 current,
-            });
+            }));
         }
         let from_previous = current_from.expect("from CAS accepted a live path");
         let content_matches = to_new.kind == from_previous.kind
@@ -84,34 +94,31 @@ impl<C: ContentHook> Master<C> {
                 || (to_new.content_hash == from_previous.content_hash
                     && to_new.size == from_previous.size));
         if !content_matches {
-            return Ok(ProtocolMessage::CasReject {
+            return Ok(Reply::Send(ProtocolMessage::CasReject {
                 checkout_id,
                 path: from,
                 current: Some(from_previous),
-            });
+            }));
         }
 
         apply::rename_live(&self.central_root, &from, &to, &to_new)?;
         self.inflight.arm(to.clone(), to_new.inflight_hash());
         let origin = Origin::Slave {
             slave: session.slave,
-            checkout: checkout.clone(),
+            checkout,
         };
         self.commit_rename(&origin, &from, &to, &from_previous, &to_new)?;
-        self.roster.push_peer_checkout(
-            &peer,
-            &checkout,
-            ProtocolMessage::CasAccept {
-                checkout_id: checkout_id.clone(),
-                path: from,
-                file_node: None,
-            },
-        );
-        Ok(ProtocolMessage::CasAccept {
+        let accept_from = ProtocolMessage::CasAccept {
+            checkout_id: checkout_id.clone(),
+            path: from,
+            file_node: None,
+        };
+        let accept_to = ProtocolMessage::CasAccept {
             checkout_id,
             path: to,
             file_node: Some(file_node(&to_new)),
-        })
+        };
+        Ok(Reply::SendMany(vec![accept_from, accept_to]))
     }
 
     pub(super) fn commit_rename(
@@ -124,11 +131,59 @@ impl<C: ContentHook> Master<C> {
     ) -> Result<(), MasterError> {
         self.drop_pending_under(from);
         self.drop_pending_under(to);
-        self.index_ancestors(to)?;
-        self.rename_index(from, to, to_new, index::LastSynced::AdoptLeaf)?;
 
         let mut keys: HashSet<InterestKey> = self.roster.interested(from).into_iter().collect();
         keys.extend(self.roster.interested(to));
+        if from_previous.kind == EntryKind::Dir {
+            keys.extend(self.roster.interested_under(from));
+        }
+        if to_new.kind == EntryKind::Dir {
+            keys.extend(self.roster.interested_under(to));
+        }
+
+        let need_from_tree = from_previous.kind == EntryKind::Dir
+            && keys.iter().any(|key| {
+                !origin.committed(key)
+                    && self.roster.central_of(key).is_some_and(|central| {
+                        let covers_from = central.covers(from);
+                        let covers_to = central.covers(to);
+                        (covers_from && !covers_to) || from.covers(central)
+                    })
+            });
+        let from_entries = if need_from_tree {
+            let mut entries = self
+                .store
+                .range_meta(&CheckoutId::master(), from)
+                .map_err(MasterError::index)?;
+            entries.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
+            entries
+        } else {
+            Vec::new()
+        };
+
+        self.index_ancestors(to)?;
+        self.rename_index(from, to, to_new, index::LastSynced::AdoptLeaf)?;
+
+        let need_to_tree = to_new.kind == EntryKind::Dir
+            && keys.iter().any(|key| {
+                !origin.committed(key)
+                    && self.roster.central_of(key).is_some_and(|central| {
+                        let covers_from = central.covers(from);
+                        let covers_to = central.covers(to);
+                        (!covers_from && covers_to) || to.covers(central)
+                    })
+            });
+        let to_entries = if need_to_tree {
+            let mut entries = self
+                .store
+                .range_meta(&CheckoutId::master(), to)
+                .map_err(MasterError::index)?;
+            entries.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
+            entries
+        } else {
+            Vec::new()
+        };
+
         for key in keys {
             if origin.committed(&key) {
                 continue;
@@ -139,25 +194,73 @@ impl<C: ContentHook> Master<C> {
             let checkout_id = key.checkout.as_str().to_string();
             let covers_from = central.covers(from);
             let covers_to = central.covers(to);
-            let payload = match (covers_from, covers_to) {
-                (true, true) => Fanout::Rename {
+            let from_covers_central =
+                from_previous.kind == EntryKind::Dir && from.covers(&central);
+            let to_covers_central = to_new.kind == EntryKind::Dir && to.covers(&central);
+
+            if covers_from && covers_to && from != &central && to != &central {
+                let payload = Fanout::Rename {
                     from: from.clone(),
                     to: to.clone(),
                     from_basis: file_node(from_previous),
                     to_new: to_new.clone(),
-                },
-                (true, false) => Fanout::Remove {
-                    basis: file_node(from_previous),
-                },
-                (false, true) => Fanout::Announce {
-                    new: to_new.clone(),
-                    basis: None,
-                },
-                (false, false) => continue,
-            };
-            let path = if covers_from { from } else { to };
-            self.roster
-                .push(&key, payload.to_message(checkout_id, path));
+                };
+                self.roster
+                    .push(&key, payload.to_message(checkout_id, from));
+            } else if (covers_from && !covers_to) || from_covers_central {
+                if from_previous.kind == EntryKind::Dir {
+                    for (entry_path, entry_meta) in &from_entries {
+                        if central.covers(entry_path)
+                            && entry_path != &central
+                            && !path_is_reserved(&central, entry_path)
+                        {
+                            self.roster.push(
+                                &key,
+                                ProtocolMessage::Delete {
+                                    checkout_id: checkout_id.clone(),
+                                    path: entry_path.clone(),
+                                    basis: file_node(entry_meta),
+                                },
+                            );
+                        }
+                    }
+                } else if from != &central && !path_is_reserved(&central, from) {
+                    self.roster.push(
+                        &key,
+                        ProtocolMessage::Delete {
+                            checkout_id,
+                            path: from.clone(),
+                            basis: file_node(from_previous),
+                        },
+                    );
+                }
+            } else if (!covers_from && covers_to) || to_covers_central {
+                if to_new.kind == EntryKind::Dir {
+                    for (entry_path, entry_meta) in &to_entries {
+                        if central.covers(entry_path) && !path_is_reserved(&central, entry_path) {
+                            self.roster.push(
+                                &key,
+                                ProtocolMessage::FileAnnounce {
+                                    checkout_id: checkout_id.clone(),
+                                    path: entry_path.clone(),
+                                    new: entry_meta.clone(),
+                                    basis: None,
+                                },
+                            );
+                        }
+                    }
+                } else if !path_is_reserved(&central, to) {
+                    self.roster.push(
+                        &key,
+                        ProtocolMessage::FileAnnounce {
+                            checkout_id,
+                            path: to.clone(),
+                            new: to_new.clone(),
+                            basis: None,
+                        },
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -167,12 +270,27 @@ impl<C: ContentHook> Master<C> {
         from: CanonicalPath,
         to: CanonicalPath,
     ) -> Result<HashPlan, MasterError> {
-        if from.has_reserved_root_name() || to.has_reserved_root_name() {
+        let from_reserved = from.has_reserved_root_name();
+        let to_reserved = to.has_reserved_root_name();
+        if from_reserved && to_reserved {
             return Ok(HashPlan::default());
         }
-        let host_to = canonical_to_host(&self.central_root, &to);
+        if from_reserved {
+            return self.note_changed(to);
+        }
+        if to_reserved {
+            self.note_removed(&from)?;
+            return Ok(HashPlan::default());
+        }
+        if from == to || from.covers(&to) || to.covers(&from) {
+            return self.note_changed(to);
+        }
         let from_previous = self.meta(&from)?;
-        let found = match meta::collect_for_rescan_status(&host_to, from_previous.as_ref())
+        let Some(from_previous) = from_previous else {
+            return self.note_changed(to);
+        };
+        let host_to = canonical_to_host(&self.central_root, &to);
+        let found = match meta::collect_for_rescan_status(&host_to, Some(&from_previous))
             .map_err(MasterError::io(&host_to))?
         {
             meta::Collected::Present(found) => found,
@@ -185,12 +303,18 @@ impl<C: ContentHook> Master<C> {
         if self.inflight.consume_if_echo(&to, &found.content_hash) {
             return Ok(HashPlan::default());
         }
-        let Some(from_previous) = from_previous else {
-            self.note_present(to, found)?;
-            return Ok(HashPlan::default());
-        };
-        let current_to = self.meta(&to)?;
-        if current_to.as_ref() == Some(&found) && self.meta(&from)?.is_none() {
+        let same_content = found.kind == from_previous.kind
+            && (found.kind == EntryKind::Dir
+                || (found.content_hash == from_previous.content_hash
+                    && found.size == from_previous.size));
+        if !same_content {
+            self.inflight.disarm(&from);
+            self.note_removed(&from)?;
+            let walk = found.kind == EntryKind::Dir;
+            self.note_present(to.clone(), found)?;
+            if walk {
+                return self.plan_existing_children(&to);
+            }
             return Ok(HashPlan::default());
         }
         self.commit_rename(&Origin::Local, &from, &to, &from_previous, &found)?;

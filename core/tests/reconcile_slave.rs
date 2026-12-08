@@ -2083,3 +2083,259 @@ fn slave_on_dir_list_cursor_pagination_reconciles_each_page_window_and_local_tai
         ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/a_local_only.txt")
     )));
 }
+
+#[test]
+fn restore_authority_blocks_announces_and_defers_epoch_seal_until_rescan_finishes() {
+    let sandbox = SyncSandbox::new();
+    let v1 = b"restored-v1";
+    let h1 = hash_bytes(v1);
+    let mut bodies = MemoryContent::new();
+    bodies.offer(h1, v1.to_vec());
+    let store = mem_store();
+    let src_dir = sandbox.add_checkout("dev-alice", "src");
+    let cfg_path = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: src_dir.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone(), bodies).unwrap();
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    let ck = CheckoutId::new("src");
+
+    let v1_meta = FileMetadata::file(v1.len() as u64, MTIME, 0o100644, h1);
+    slave
+        .handle(ProtocolMessage::FileAnnounce {
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            new: v1_meta.clone(),
+            basis: None,
+        })
+        .unwrap();
+
+    // Offline local changes while disconnected: edit a.txt and create offline.txt.
+    std::fs::write(local.join("a.txt"), b"offline-edit-v2").unwrap();
+    std::fs::write(local.join("offline.txt"), b"offline-only").unwrap();
+
+    // Reconnect: receive RestoreEpochs [/src @ gen 1] then SubscribeAck.
+    let _ = slave.subscribe();
+    let _ = slave
+        .handle(ProtocolMessage::RestoreEpochs {
+            epochs: vec![RestoreEpoch {
+                prefix: p("/src"),
+                generation: 1,
+            }],
+        })
+        .unwrap();
+    let ack_reply = slave
+        .handle(ProtocolMessage::SubscribeAck {
+            checkouts: vec![CheckoutAck {
+                id: "src".into(),
+                central: p("/src"),
+                master_root: empty_dir_node().into(),
+            }],
+        })
+        .unwrap();
+    let ack_msgs = send(ack_reply);
+    assert!(
+        !ack_msgs.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { .. }
+                | ProtocolMessage::Delete { .. }
+                | ProtocolMessage::Rename { .. }
+        )),
+        "rescan under Restore authority must not emit FileAnnounce/Delete/Rename: {ack_msgs:?}"
+    );
+
+    // Rescan is still awaiting hash jobs for offline edits!
+    // An early RootAck(matched: true) MUST NOT seal put_applied_epoch while rescanning.
+    let jobs = slave.take_hash_jobs();
+    assert!(!jobs.is_empty(), "expected pending rescan hash jobs");
+    let _ = slave
+        .handle(ProtocolMessage::RootAck {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            matched: true,
+            master_root: empty_dir_node().into(),
+        })
+        .unwrap();
+    assert_eq!(
+        store.applied_epoch(&ck, &p("/src")).unwrap(),
+        None,
+        "on_root_ack must not seal applied_epoch while rescan is still in progress"
+    );
+
+    // Local watch events under Restore authority must also not emit announces/deletes/renames.
+    std::fs::write(local.join("watch_edit.txt"), b"watch").unwrap();
+    let local_out = slave
+        .note_local("src", LocalEvent::Changed(p("/src/watch_edit.txt")))
+        .unwrap();
+    assert!(
+        local_out.is_empty(),
+        "local Changed under Restore must not emit FileAnnounce: {local_out:?}"
+    );
+    std::fs::rename(local.join("watch_edit.txt"), local.join("watch_moved.txt")).unwrap();
+    let ren_out = slave
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/watch_edit.txt"),
+                to: p("/src/watch_moved.txt"),
+            },
+        )
+        .unwrap();
+    assert!(
+        ren_out.is_empty(),
+        "local Renamed under Restore must not emit Rename/Delete/Announce: {ren_out:?}"
+    );
+    std::fs::remove_file(local.join("watch_moved.txt")).unwrap();
+    let del_out = slave
+        .note_local("src", LocalEvent::Removed(p("/src/watch_moved.txt")))
+        .unwrap();
+    assert!(
+        del_out.is_empty(),
+        "local Removed under Restore must not emit Delete: {del_out:?}"
+    );
+
+    // Complete rescan hashes and crawl: still zero FileAnnounces emitted!
+    let dones: Vec<_> = jobs.into_iter().map(|n| n.run()).collect();
+    let hash_out = slave.commit_hashed_batch(dones).unwrap();
+    assert!(
+        hash_out.is_empty(),
+        "rescan hash completions under Restore must not emit FileAnnounce: {hash_out:?}"
+    );
+    let crawl_out = slave.finish_crawl().unwrap();
+    assert!(
+        !crawl_out
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })),
+        "finish_crawl under Restore must not emit FileAnnounce: {crawl_out:?}"
+    );
+    assert!(
+        crawl_out
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src"))
+    );
+
+    // Once rescan is complete, RootAck(matched: true) seals the epoch.
+    let _ = slave
+        .handle(ProtocolMessage::RootAck {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            matched: true,
+            master_root: empty_dir_node().into(),
+        })
+        .unwrap();
+    assert_eq!(store.applied_epoch(&ck, &p("/src")).unwrap(), Some(1));
+}
+
+#[test]
+fn multi_checkout_subscribe_ack_emits_no_duplicate_root_reports() {
+    let sandbox = SyncSandbox::new();
+    let dir_a = sandbox.add_checkout("dev-alice", "a");
+    let dir_b = sandbox.add_checkout("dev-alice", "b");
+    // `a` is empty (finishes rescan inside step_crawl), `b` has a file needing hash (stays rescanning).
+    sandbox.tree(&dir_b).file("pending.txt", b"needs-hash");
+
+    let cfg_path = sandbox.write_slave_config(
+        "dev-alice",
+        vec![
+            CheckoutConfig {
+                id: "a".into(),
+                central: "/a".into(),
+                local: dir_a.to_string_lossy().into_owned(),
+            },
+            CheckoutConfig {
+                id: "b".into(),
+                central: "/b".into(),
+                local: dir_b.to_string_lossy().into_owned(),
+            },
+        ],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let mut slave = Slave::open(
+        LoadedSlave::load(&cfg_path).unwrap(),
+        mem_store(),
+        MemoryContent::new(),
+    )
+    .unwrap();
+    let _ = slave.subscribe();
+    let reply = slave
+        .handle(ProtocolMessage::SubscribeAck {
+            checkouts: vec![
+                CheckoutAck {
+                    id: "a".into(),
+                    central: p("/a"),
+                    master_root: empty_dir_node().into(),
+                },
+                CheckoutAck {
+                    id: "b".into(),
+                    central: p("/b"),
+                    master_root: empty_dir_node().into(),
+                },
+            ],
+        })
+        .unwrap();
+    let msgs = send(reply);
+    let count_a = msgs
+        .iter()
+        .filter(|m| matches!(m, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "a"))
+        .count();
+    let count_b = msgs
+        .iter()
+        .filter(|m| matches!(m, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "b"))
+        .count();
+    assert_eq!(count_a, 1, "checkout `a` must emit exactly one RootReport: {msgs:?}");
+    assert_eq!(count_b, 1, "checkout `b` must emit exactly one RootReport: {msgs:?}");
+}
+
+#[test]
+fn apply_dir_child_skips_reserved_names_on_non_root_checkout() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+
+    let real_meta = FileMetadata::file(4, MTIME, 0o100644, hash_bytes(b"real"));
+    let reply = slave
+        .handle(ProtocolMessage::DirListResponse {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            after: None,
+            entries: vec![
+                DirChild::Directory {
+                    name: name(".arborsync-conflicts"),
+                    node: empty_dir_node(),
+                },
+                DirChild::Directory {
+                    name: name(".arborsync-tmp"),
+                    node: empty_dir_node(),
+                },
+                DirChild::File {
+                    name: name("real.txt"),
+                    node: file_node(&real_meta),
+                },
+            ],
+            more: false,
+        })
+        .unwrap();
+    let out = send_and_drain(&mut slave, reply);
+    let requested: Vec<_> = out
+        .iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::DirListRequest { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        requested,
+        vec![p("/src/real.txt")],
+        "reserved names at checkout root must be skipped during reconcile: {out:?}"
+    );
+    assert_eq!(slave.meta("src", &p("/src/.arborsync-tmp")).unwrap(), None);
+    assert_eq!(
+        slave.meta("src", &p("/src/.arborsync-conflicts")).unwrap(),
+        None
+    );
+}

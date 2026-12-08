@@ -386,14 +386,7 @@ impl<C: ContentHook> Master<C> {
                 to,
                 from_basis,
                 to_new,
-            } => Ok(Reply::Send(self.on_rename(
-                peer,
-                checkout_id,
-                from,
-                to,
-                from_basis,
-                to_new,
-            )?)),
+            } => self.on_rename(peer, checkout_id, from, to, from_basis, to_new),
             ProtocolMessage::Disconnect { .. } => {
                 match session_id {
                     Some(id) => self.detach_session(id, peer),
