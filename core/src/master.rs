@@ -2353,7 +2353,11 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
     let mut ready = BTreeMap::new();
     let mut needs = Vec::new();
     let root_path = CanonicalPath::root();
-    let root_prev = master_meta(store, &root_path)?;
+    let ck = CheckoutId::master();
+    let read_txn = store.begin_read().map_err(MasterError::index)?;
+    let root_prev = read_txn
+        .get_meta(&ck, &root_path)
+        .map_err(MasterError::index)?;
     match meta::inspect_for_hash(root, root_prev.as_ref()).map_err(MasterError::io(root))? {
         Inspected::Ready(found) => {
             ready.insert(root_path.clone(), found);
@@ -2375,7 +2379,9 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         |p, err| MasterError::io(p)(err),
         MasterError::from,
         |child, host_child| {
-            let previous = master_meta(store, &child)?;
+            let previous = read_txn
+                .get_meta(&ck, &child)
+                .map_err(MasterError::index)?;
             match meta::inspect_for_hash(&host_child, previous.as_ref())
                 .map_err(MasterError::io(&host_child))?
             {
@@ -2397,15 +2403,6 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         },
     )?;
     Ok(CentralWalk { ready, needs })
-}
-
-fn master_meta(
-    store: &RedbStorage,
-    path: &CanonicalPath,
-) -> Result<Option<FileMetadata>, MasterError> {
-    store
-        .get_meta(&CheckoutId::master(), path)
-        .map_err(MasterError::index)
 }
 
 pub fn reclaim_tree(root: &Path, path: &CanonicalPath) -> Result<(), MasterError> {
@@ -2474,12 +2471,13 @@ mod tests {
             name: EntryName::parse("src").unwrap(),
             node: stale,
         }]);
-        let mut batch = store.begin_write().unwrap();
-        batch.put_dir_node(&ck, &src, stale).unwrap();
-        batch
-            .put_dir_node(&ck, &CanonicalPath::root(), root)
+        store
+            .write_batch(|batch| {
+                batch.put_dir_node(&ck, &src, stale)?;
+                batch.put_dir_node(&ck, &CanonicalPath::root(), root)?;
+                Ok(())
+            })
             .unwrap();
-        batch.commit().unwrap();
         assert!(!index::root_is_dirty(&store, &ck).unwrap());
 
         let cfg_path = sandbox.write_master_config(vec![SlaveAcl {

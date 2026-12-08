@@ -1562,13 +1562,9 @@ fn open_rescans_when_checkout_root_is_dirty() {
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
     let store = mem_store();
     let ck = CheckoutId::new("src");
-    {
-        let mut batch = store.begin_write().unwrap();
-        batch
-            .put_dir_node(&ck, &p("/"), DirNode::from_bytes([0xAB; 32]))
-            .unwrap();
-        batch.commit().unwrap();
-    }
+    store
+        .write_batch(|batch| batch.put_dir_node(&ck, &p("/"), DirNode::from_bytes([0xAB; 32])))
+        .unwrap();
     let slave = Slave::open(cfg, store, MemoryContent::new()).unwrap();
     let found = slave.meta("src", &p("/src/hello.txt")).unwrap();
     assert!(

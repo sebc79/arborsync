@@ -1202,21 +1202,18 @@ fn subscribe_ack_repairs_a_stale_parent_before_listing() {
         node: stale_src,
     }]);
     let store = mem_store();
-    {
-        let mut batch = store.begin_write().unwrap();
-        batch
-            .put_meta(&ck, &p("/"), &FileMetadata::directory(0, 0o040755))
-            .unwrap();
-        batch.put_meta(&ck, &p("/src"), &src_meta).unwrap();
-        batch.put_meta(&ck, &p("/src/mid"), &mid_meta).unwrap();
-        batch
-            .put_meta(&ck, &p("/src/mid/brief.md"), &brief_meta)
-            .unwrap();
-        batch.put_dir_node(&ck, &p("/src/mid"), empty).unwrap();
-        batch.put_dir_node(&ck, &p("/src"), stale_src).unwrap();
-        batch.put_dir_node(&ck, &p("/"), stale_root).unwrap();
-        batch.commit().unwrap();
-    }
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &p("/"), &FileMetadata::directory(0, 0o040755))?;
+            batch.put_meta(&ck, &p("/src"), &src_meta)?;
+            batch.put_meta(&ck, &p("/src/mid"), &mid_meta)?;
+            batch.put_meta(&ck, &p("/src/mid/brief.md"), &brief_meta)?;
+            batch.put_dir_node(&ck, &p("/src/mid"), empty)?;
+            batch.put_dir_node(&ck, &p("/src"), stale_src)?;
+            batch.put_dir_node(&ck, &p("/"), stale_root)?;
+            Ok(())
+        })
+        .unwrap();
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
         vec![CheckoutConfig {

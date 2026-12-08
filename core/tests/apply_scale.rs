@@ -93,12 +93,15 @@ fn measure_range_scan(n: usize) {
     let store = RedbStorage::open(&sandbox.master_db()).unwrap();
     let ck = CheckoutId::master();
     let meta = FileMetadata::file(1, MTIME, 0o100644, ContentHash::from_bytes([1; 32]));
-    let mut batch = store.begin_write().unwrap();
-    for i in 0..n {
-        let path = CanonicalPath::parse(&format!("/src/f{i:05}")).unwrap();
-        batch.put_meta(&ck, &path, &meta).unwrap();
-    }
-    batch.commit().unwrap();
+    store
+        .write_batch(|batch| {
+            for i in 0..n {
+                let path = CanonicalPath::parse(&format!("/src/f{i:05}")).unwrap();
+                batch.put_meta(&ck, &path, &meta)?;
+            }
+            Ok(())
+        })
+        .unwrap();
 
     let once = Instant::now();
     let under_src = store
@@ -122,14 +125,17 @@ fn measure_early_prefix_vs_later_siblings(later: usize) {
     let meta = FileMetadata::file(1, MTIME, 0o100644, ContentHash::from_bytes([1; 32]));
     let early_a = CanonicalPath::parse("/aaa/d00/f00.txt").unwrap();
     let early_b = CanonicalPath::parse("/aaa/d00/f01.txt").unwrap();
-    let mut batch = store.begin_write().unwrap();
-    batch.put_meta(&ck, &early_a, &meta).unwrap();
-    batch.put_meta(&ck, &early_b, &meta).unwrap();
-    for i in 0..later {
-        let path = CanonicalPath::parse(&format!("/zzz/f{i:05}")).unwrap();
-        batch.put_meta(&ck, &path, &meta).unwrap();
-    }
-    batch.commit().unwrap();
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &early_a, &meta)?;
+            batch.put_meta(&ck, &early_b, &meta)?;
+            for i in 0..later {
+                let path = CanonicalPath::parse(&format!("/zzz/f{i:05}")).unwrap();
+                batch.put_meta(&ck, &path, &meta)?;
+            }
+            Ok(())
+        })
+        .unwrap();
 
     let prefix = CanonicalPath::parse("/aaa/d00").unwrap();
     let started = Instant::now();

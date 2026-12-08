@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -5,7 +6,7 @@ use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::meta::FileMetadata;
-use crate::path::{CanonicalPath, join_central};
+use crate::path::{CanonicalPath, EntryName, join_central};
 
 /// Layout of a stored `meta` value. Bumped when the row encoding changes.
 const META_SCHEMA_VERSION: u16 = 1;
@@ -34,7 +35,7 @@ fn decode_meta(bytes: &[u8]) -> Result<FileMetadata, RedbStoreError> {
 
 /// Master uses the empty string. Slaves pass the checkout’s stable id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CheckoutId(pub String);
+pub struct CheckoutId(String);
 
 impl CheckoutId {
     pub fn master() -> Self {
@@ -42,7 +43,12 @@ impl CheckoutId {
     }
 
     pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
+        let id = id.into();
+        assert!(
+            !id.bytes().any(|b| b == 0 || b == 1),
+            "checkout id must not contain NUL (0x00) or SOH (0x01)"
+        );
+        Self(id)
     }
 
     pub fn as_str(&self) -> &str {
@@ -140,12 +146,16 @@ impl RedbStorage {
         Ok(())
     }
 
+    pub fn begin_read(&self) -> Result<RedbReadTxn, RedbStoreError> {
+        Ok(RedbReadTxn::new(self.db.begin_read()?))
+    }
+
     pub fn get_meta(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<Option<FileMetadata>, RedbStoreError> {
-        get_row(&self.db, META, ck, path, decode_meta)
+        self.begin_read()?.get_meta(ck, path)
     }
 
     pub fn get_dir_node(
@@ -153,7 +163,7 @@ impl RedbStorage {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<Option<DirNode>, RedbStoreError> {
-        get_row(&self.db, DIR_NODES, ck, path, decode_dir_node)
+        self.begin_read()?.get_dir_node(ck, path)
     }
 
     pub fn get_last_synced(
@@ -161,7 +171,10 @@ impl RedbStorage {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<Option<FileNode>, RedbStoreError> {
-        Ok(get_row(&self.db, LAST_SYNCED, ck, path, LastSyncedRow::decode)?.map(|row| row.node))
+        Ok(self
+            .begin_read()?
+            .get_last_synced_row(ck, path)?
+            .map(|row| row.node))
     }
 
     pub fn get_last_synced_content(
@@ -169,10 +182,10 @@ impl RedbStorage {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<Option<ContentHash>, RedbStoreError> {
-        Ok(
-            get_row(&self.db, LAST_SYNCED, ck, path, LastSyncedRow::decode)?
-                .and_then(|row| row.content_hash),
-        )
+        Ok(self
+            .begin_read()?
+            .get_last_synced_row(ck, path)?
+            .and_then(|row| row.content_hash))
     }
 
     pub fn range_meta(
@@ -180,7 +193,7 @@ impl RedbStorage {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        collect_range(&self.db, META, ck, prefix, false, decode_meta)
+        self.begin_read()?.range_meta(ck, prefix)
     }
 
     /// Direct children of `dir` only (one path component past `dir`), seeking past subtrees.
@@ -189,7 +202,7 @@ impl RedbStorage {
         ck: &CheckoutId,
         dir: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        collect_range(&self.db, META, ck, dir, true, decode_meta)
+        self.begin_read()?.range_meta_children(ck, dir, None)
     }
 
     pub fn range_dir_nodes(
@@ -197,13 +210,28 @@ impl RedbStorage {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, DirNode)>, RedbStoreError> {
-        collect_range(&self.db, DIR_NODES, ck, prefix, false, decode_dir_node)
+        self.begin_read()?.range_dir_nodes(ck, prefix)
     }
 
-    pub fn begin_write(&self) -> Result<RedbWriteBatch, RedbStoreError> {
-        Ok(RedbWriteBatch {
+    pub fn begin_write(&self) -> Result<RedbWriteTxn, RedbStoreError> {
+        Ok(RedbWriteTxn {
             txn: self.db.begin_write()?,
         })
+    }
+
+    /// Execute a write batch inside a single write transaction, reusing open table handles
+    /// across all writes and closing them before committing.
+    pub fn write_batch<T>(
+        &self,
+        f: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
+    ) -> Result<T, RedbStoreError> {
+        let mut txn = self.begin_write()?;
+        let out = {
+            let mut batch = txn.batch();
+            f(&mut batch)?
+        };
+        txn.commit()?;
+        Ok(out)
     }
 
     pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
@@ -226,20 +254,6 @@ impl RedbStorage {
             .collect())
     }
 
-    pub fn put_restore_epoch(
-        &self,
-        prefix: &CanonicalPath,
-        generation: u64,
-    ) -> Result<(), RedbStoreError> {
-        self.put_restore_mark(
-            prefix,
-            RestoreMark::Sealed {
-                generation,
-                dir_node: DirNode::ZERO,
-            },
-        )
-    }
-
     pub fn restore_mark(&self, prefix: &CanonicalPath) -> Result<Option<RestoreMark>, RedbStoreError> {
         let txn = self.db.begin_read()?;
         let rows = txn.open_table(RESTORE_EPOCHS)?;
@@ -254,8 +268,9 @@ impl RedbStorage {
         mark: RestoreMark,
     ) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
+        let encoded = encode_mark(&mark);
         txn.open_table(RESTORE_EPOCHS)?
-            .insert(prefix.as_str().as_bytes(), encode_mark(&mark).as_slice())?;
+            .insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
         txn.commit()?;
         Ok(())
     }
@@ -272,7 +287,9 @@ impl RedbStorage {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<Option<u64>, RedbStoreError> {
-        get_row(&self.db, APPLIED_EPOCHS, ck, prefix, decode_epoch)
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(APPLIED_EPOCHS)?;
+        get_row_from_table(&table, ck, prefix, decode_epoch)
     }
 
     pub fn put_applied_epoch(
@@ -282,28 +299,184 @@ impl RedbStorage {
         generation: u64,
     ) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
-        put_row(&txn, APPLIED_EPOCHS, ck, prefix, &generation.to_le_bytes())?;
+        {
+            let mut table = txn.open_table(APPLIED_EPOCHS)?;
+            put_row(&mut table, ck, prefix, &generation.to_le_bytes())?;
+        }
         txn.commit()?;
         Ok(())
     }
 }
 
-pub struct RedbWriteBatch {
+/// Consistent read snapshot backed by a single redb read transaction with cached table handles.
+pub struct RedbReadTxn {
+    txn: redb::ReadTransaction,
+    meta: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    dir_nodes: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    last_synced: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+}
+
+impl RedbReadTxn {
+    fn new(txn: redb::ReadTransaction) -> Self {
+        Self {
+            txn,
+            meta: OnceCell::new(),
+            dir_nodes: OnceCell::new(),
+            last_synced: OnceCell::new(),
+        }
+    }
+
+    fn meta_table(&self) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+        open_cached_read_table(&self.txn, &self.meta, META)
+    }
+
+    fn dir_nodes_table(
+        &self,
+    ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+        open_cached_read_table(&self.txn, &self.dir_nodes, DIR_NODES)
+    }
+
+    fn last_synced_table(
+        &self,
+    ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+        open_cached_read_table(&self.txn, &self.last_synced, LAST_SYNCED)
+    }
+
+    pub fn get_meta(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<FileMetadata>, RedbStoreError> {
+        get_row_from_table(self.meta_table()?, ck, path, decode_meta)
+    }
+
+    pub fn get_dir_node(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<DirNode>, RedbStoreError> {
+        get_row_from_table(self.dir_nodes_table()?, ck, path, decode_dir_node)
+    }
+
+    pub fn get_last_synced_row(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<LastSyncedRow>, RedbStoreError> {
+        get_row_from_table(self.last_synced_table()?, ck, path, LastSyncedRow::decode)
+    }
+
+    pub fn range_meta(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
+        collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
+    }
+
+    /// Direct children of `dir` only (one path component past `dir`), seeking past subtrees.
+    /// When `after` is `Some(name)`, starts directly after `name` without scanning prior rows.
+    pub fn range_meta_children(
+        &self,
+        ck: &CheckoutId,
+        dir: &CanonicalPath,
+        after: Option<&EntryName>,
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
+        collect_direct_children(self.meta_table()?, ck, dir, after, decode_meta)
+    }
+
+    pub fn range_dir_nodes(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, DirNode)>, RedbStoreError> {
+        collect_prefix(self.dir_nodes_table()?, ck, prefix, decode_dir_node)
+    }
+}
+
+fn open_cached_read_table<'a>(
+    txn: &redb::ReadTransaction,
+    slot: &'a OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    def: TableDefinition<&'static [u8], &'static [u8]>,
+) -> Result<&'a redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+    if let Some(table) = slot.get() {
+        return Ok(table);
+    }
+    let table = txn.open_table(def)?;
+    Ok(slot.get_or_init(|| table))
+}
+
+pub struct RedbWriteTxn {
     txn: redb::WriteTransaction,
 }
 
-impl RedbWriteBatch {
+impl RedbWriteTxn {
+    pub fn batch(&mut self) -> RedbWriteBatch<'_> {
+        RedbWriteBatch::new(&self.txn)
+    }
+
+    pub fn commit(self) -> Result<(), RedbStoreError> {
+        self.txn.commit()?;
+        Ok(())
+    }
+}
+
+pub struct RedbWriteBatch<'txn> {
+    txn: &'txn redb::WriteTransaction,
+    meta: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    dir_nodes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+}
+
+impl<'txn> RedbWriteBatch<'txn> {
+    fn new(txn: &'txn redb::WriteTransaction) -> Self {
+        Self {
+            txn,
+            meta: None,
+            dir_nodes: None,
+            last_synced: None,
+        }
+    }
+
+    fn meta_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.meta.is_none() {
+            self.meta = Some(self.txn.open_table(META)?);
+        }
+        Ok(self.meta.as_mut().expect("meta table opened"))
+    }
+
+    fn dir_nodes_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.dir_nodes.is_none() {
+            self.dir_nodes = Some(self.txn.open_table(DIR_NODES)?);
+        }
+        Ok(self.dir_nodes.as_mut().expect("dir_nodes table opened"))
+    }
+
+    fn last_synced_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.last_synced.is_none() {
+            self.last_synced = Some(self.txn.open_table(LAST_SYNCED)?);
+        }
+        Ok(self.last_synced.as_mut().expect("last_synced table opened"))
+    }
+
     pub fn put_meta(
         &mut self,
         ck: &CheckoutId,
         path: &CanonicalPath,
         meta: &FileMetadata,
     ) -> Result<(), RedbStoreError> {
-        put_row(&self.txn, META, ck, path, &encode_meta(meta)?)
+        let encoded = encode_meta(meta)?;
+        put_row(self.meta_table()?, ck, path, &encoded)
     }
 
     pub fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError> {
-        remove_key(&self.txn, META, ck, path)
+        remove_key(self.meta_table()?, ck, path)
     }
 
     pub fn del_meta_prefix(
@@ -311,7 +484,7 @@ impl RedbWriteBatch {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        delete_interest_prefix(&self.txn, META, ck, prefix)
+        delete_interest_prefix(self.meta_table()?, ck, prefix)
     }
 
     pub fn put_dir_node(
@@ -320,7 +493,7 @@ impl RedbWriteBatch {
         path: &CanonicalPath,
         node: DirNode,
     ) -> Result<(), RedbStoreError> {
-        put_row(&self.txn, DIR_NODES, ck, path, node.as_bytes())
+        put_row(self.dir_nodes_table()?, ck, path, node.as_bytes())
     }
 
     pub fn del_dir_node(
@@ -328,7 +501,7 @@ impl RedbWriteBatch {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        remove_key(&self.txn, DIR_NODES, ck, path)
+        remove_key(self.dir_nodes_table()?, ck, path)
     }
 
     pub fn del_dir_prefix(
@@ -336,7 +509,7 @@ impl RedbWriteBatch {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        delete_interest_prefix(&self.txn, DIR_NODES, ck, prefix)
+        delete_interest_prefix(self.dir_nodes_table()?, ck, prefix)
     }
 
     pub fn put_last_synced(
@@ -351,7 +524,7 @@ impl RedbWriteBatch {
             content_hash,
         }
         .encode();
-        put_row(&self.txn, LAST_SYNCED, ck, path, &value)
+        put_row(self.last_synced_table()?, ck, path, value.as_slice())
     }
 
     pub fn del_last_synced(
@@ -359,7 +532,7 @@ impl RedbWriteBatch {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        remove_key(&self.txn, LAST_SYNCED, ck, path)
+        remove_key(self.last_synced_table()?, ck, path)
     }
 
     pub fn del_last_synced_prefix(
@@ -367,7 +540,7 @@ impl RedbWriteBatch {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        delete_interest_prefix(&self.txn, LAST_SYNCED, ck, prefix)
+        delete_interest_prefix(self.last_synced_table()?, ck, prefix)
     }
 
     /// Drop everything at or below `prefix` from all three tables.
@@ -391,11 +564,6 @@ impl RedbWriteBatch {
         self.del_dir_node(ck, path)?;
         self.del_last_synced(ck, path)
     }
-
-    pub fn commit(self) -> Result<(), RedbStoreError> {
-        self.txn.commit()?;
-        Ok(())
-    }
 }
 
 fn list_marks(db: &Database) -> Result<Vec<(CanonicalPath, RestoreMark)>, RedbStoreError> {
@@ -414,21 +582,33 @@ fn list_marks(db: &Database) -> Result<Vec<(CanonicalPath, RestoreMark)>, RedbSt
     Ok(out)
 }
 
-fn encode_mark(mark: &RestoreMark) -> Vec<u8> {
+struct EncodedMark {
+    buf: [u8; 41],
+    len: usize,
+}
+
+impl EncodedMark {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+fn encode_mark(mark: &RestoreMark) -> EncodedMark {
+    let mut buf = [0u8; 41];
     match *mark {
         RestoreMark::Replacing { generation } => {
-            let mut out = vec![1];
-            out.extend_from_slice(&generation.to_le_bytes());
-            out
+            buf[0] = 1;
+            buf[1..9].copy_from_slice(&generation.to_le_bytes());
+            EncodedMark { buf, len: 9 }
         }
         RestoreMark::Sealed {
             generation,
             dir_node,
         } => {
-            let mut out = vec![2];
-            out.extend_from_slice(&generation.to_le_bytes());
-            out.extend_from_slice(dir_node.as_bytes());
-            out
+            buf[0] = 2;
+            buf[1..9].copy_from_slice(&generation.to_le_bytes());
+            buf[9..41].copy_from_slice(dir_node.as_bytes());
+            EncodedMark { buf, len: 41 }
         }
     }
 }
@@ -465,18 +645,34 @@ fn decode_dir_node(bytes: &[u8]) -> Result<DirNode, RedbStoreError> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LastSyncedRow {
-    node: FileNode,
-    content_hash: Option<ContentHash>,
+pub struct LastSyncedRow {
+    pub node: FileNode,
+    pub content_hash: Option<ContentHash>,
+}
+
+struct EncodedLastSynced {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl EncodedLastSynced {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
 }
 
 impl LastSyncedRow {
-    fn encode(self) -> Vec<u8> {
-        let mut out = self.node.as_bytes().to_vec();
-        if let Some(hash) = self.content_hash {
-            out.extend_from_slice(hash.as_bytes());
-        }
-        out
+    fn encode(self) -> EncodedLastSynced {
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(self.node.as_bytes());
+        let len = match self.content_hash {
+            Some(hash) => {
+                buf[32..64].copy_from_slice(hash.as_bytes());
+                64
+            }
+            None => 32,
+        };
+        EncodedLastSynced { buf, len }
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, RedbStoreError> {
@@ -543,15 +739,15 @@ fn increment_key(key: &mut Vec<u8>) {
     key.push(0);
 }
 
-fn get_row<T>(
-    db: &Database,
-    table_def: TableDefinition<&[u8], &[u8]>,
+fn get_row_from_table<T, R>(
+    table: &R,
     ck: &CheckoutId,
     path: &CanonicalPath,
     decode: fn(&[u8]) -> Result<T, RedbStoreError>,
-) -> Result<Option<T>, RedbStoreError> {
-    let txn = db.begin_read()?;
-    let table = txn.open_table(table_def)?;
+) -> Result<Option<T>, RedbStoreError>
+where
+    R: ReadableTable<&'static [u8], &'static [u8]>,
+{
     let key = storage_key(ck, path);
     table
         .get(key.as_slice())?
@@ -560,49 +756,60 @@ fn get_row<T>(
 }
 
 fn put_row(
-    txn: &redb::WriteTransaction,
-    table_def: TableDefinition<&[u8], &[u8]>,
+    table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     ck: &CheckoutId,
     path: &CanonicalPath,
     value: &[u8],
 ) -> Result<(), RedbStoreError> {
     let key = storage_key(ck, path);
-    txn.open_table(table_def)?
-        .insert(key.as_slice(), value)?;
+    table.insert(key.as_slice(), value)?;
     Ok(())
 }
 
 fn remove_key(
-    txn: &redb::WriteTransaction,
-    table_def: TableDefinition<&[u8], &[u8]>,
+    table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     ck: &CheckoutId,
     path: &CanonicalPath,
 ) -> Result<(), RedbStoreError> {
     let key = storage_key(ck, path);
-    txn.open_table(table_def)?.remove(key.as_slice())?;
+    table.remove(key.as_slice())?;
     Ok(())
 }
 
-fn collect_range<T>(
-    db: &Database,
-    table_def: TableDefinition<&[u8], &[u8]>,
+fn collect_prefix<T, R>(
+    table: &R,
     ck: &CheckoutId,
     prefix: &CanonicalPath,
-    direct_children_only: bool,
     decode: fn(&[u8]) -> Result<T, RedbStoreError>,
-) -> Result<Vec<(CanonicalPath, T)>, RedbStoreError> {
-    let txn = db.begin_read()?;
-    let table = txn.open_table(table_def)?;
+) -> Result<Vec<(CanonicalPath, T)>, RedbStoreError>
+where
+    R: ReadableTable<&'static [u8], &'static [u8]>,
+{
     let mut out = Vec::new();
     let mut push = |path, value: &[u8]| {
         out.push((path, decode(value)?));
         Ok(())
     };
-    if direct_children_only {
-        for_each_direct_child(&table, ck, prefix, &mut push)?;
-    } else {
-        for_each_in_prefix(&table, ck, prefix, &mut push)?;
-    }
+    for_each_in_prefix(table, ck, prefix, &mut push)?;
+    Ok(out)
+}
+
+fn collect_direct_children<T, R>(
+    table: &R,
+    ck: &CheckoutId,
+    dir: &CanonicalPath,
+    after: Option<&EntryName>,
+    decode: fn(&[u8]) -> Result<T, RedbStoreError>,
+) -> Result<Vec<(CanonicalPath, T)>, RedbStoreError>
+where
+    R: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let mut out = Vec::new();
+    let mut push = |path, value: &[u8]| {
+        out.push((path, decode(value)?));
+        Ok(())
+    };
+    for_each_direct_child(table, ck, dir, after, &mut push)?;
     Ok(out)
 }
 
@@ -635,17 +842,27 @@ where
 }
 
 /// Walk only direct children of `dir`, skipping subtrees once inside them.
+/// When `after` is `Some(name)`, starts strictly after `dir/<name>` without scanning prior rows.
 fn for_each_direct_child<T>(
     table: &T,
     ck: &CheckoutId,
     dir: &CanonicalPath,
+    after: Option<&EntryName>,
     mut visit: impl FnMut(CanonicalPath, &[u8]) -> Result<(), RedbStoreError>,
 ) -> Result<(), RedbStoreError>
 where
     T: ReadableTable<&'static [u8], &'static [u8]>,
 {
     let (range_start, range_end) = descendant_range(ck, dir);
-    let mut cursor = if dir.as_str() == "/" {
+    let mut cursor = if let Some(after) = after {
+        let mut key = storage_key(ck, dir);
+        if dir.as_str() != "/" {
+            key.push(b'/');
+        }
+        key.extend_from_slice(after.as_str().as_bytes());
+        key.push(0);
+        key
+    } else if dir.as_str() == "/" {
         let mut after_root = storage_key(ck, dir);
         after_root.push(0);
         after_root
@@ -713,19 +930,15 @@ fn take_direct_child_range_steps() -> usize {
 }
 
 fn delete_interest_prefix(
-    txn: &redb::WriteTransaction,
-    table_def: TableDefinition<&[u8], &[u8]>,
+    table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     ck: &CheckoutId,
     prefix: &CanonicalPath,
 ) -> Result<(), RedbStoreError> {
-    let mut table = txn.open_table(table_def)?;
     if prefix.as_str() != "/" {
         table.remove(storage_key(ck, prefix).as_slice())?;
     }
     let (start, end) = descendant_range(ck, prefix);
-    table.retain_in(start.as_slice()..end.as_slice(), |key, _| {
-        !path_from_key(ck, key).is_some_and(|path| prefix.covers(&path))
-    })?;
+    table.retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
     Ok(())
 }
 
@@ -786,24 +999,17 @@ mod prefix_keys {
     fn range_meta_children_returns_only_direct_children() {
         let (_dir, store) = open_tmp();
         let ck = CheckoutId::master();
-        let mut batch = store.begin_write().unwrap();
-        batch
-            .put_meta(&ck, &p("/src"), &FileMetadata::directory(0, 0o040755))
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &p("/src"), &FileMetadata::directory(0, 0o040755))?;
+                batch.put_meta(&ck, &p("/src/a"), &FileMetadata::directory(0, 0o040755))?;
+                batch.put_meta(&ck, &p("/src/a/nested.txt"), &meta(1))?;
+                batch.put_meta(&ck, &p("/src/a/deeper/file.txt"), &meta(2))?;
+                batch.put_meta(&ck, &p("/src/b.txt"), &meta(3))?;
+                batch.put_meta(&ck, &p("/other"), &FileMetadata::directory(0, 0o040755))?;
+                Ok(())
+            })
             .unwrap();
-        batch
-            .put_meta(&ck, &p("/src/a"), &FileMetadata::directory(0, 0o040755))
-            .unwrap();
-        batch
-            .put_meta(&ck, &p("/src/a/nested.txt"), &meta(1))
-            .unwrap();
-        batch
-            .put_meta(&ck, &p("/src/a/deeper/file.txt"), &meta(2))
-            .unwrap();
-        batch.put_meta(&ck, &p("/src/b.txt"), &meta(3)).unwrap();
-        batch
-            .put_meta(&ck, &p("/other"), &FileMetadata::directory(0, 0o040755))
-            .unwrap();
-        batch.commit().unwrap();
 
         let kids = store.range_meta_children(&ck, &p("/src")).unwrap();
         assert_eq!(
@@ -818,22 +1024,19 @@ mod prefix_keys {
     fn range_meta_children_seeks_past_grandchild_keys() {
         let (_dir, store) = open_tmp();
         let ck = CheckoutId::master();
-        let mut batch = store.begin_write().unwrap();
-        batch
-            .put_meta(&ck, &p("/wide"), &FileMetadata::directory(0, 0o040755))
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &p("/wide"), &FileMetadata::directory(0, 0o040755))?;
+                for i in 0..8 {
+                    let child = p(&format!("/wide/c{i:02}"));
+                    batch.put_meta(&ck, &child, &FileMetadata::directory(0, 0o040755))?;
+                    for j in 0..200 {
+                        batch.put_meta(&ck, &p(&format!("/wide/c{i:02}/f{j:03}")), &meta(1))?;
+                    }
+                }
+                Ok(())
+            })
             .unwrap();
-        for i in 0..8 {
-            let child = p(&format!("/wide/c{i:02}"));
-            batch
-                .put_meta(&ck, &child, &FileMetadata::directory(0, 0o040755))
-                .unwrap();
-            for j in 0..200 {
-                batch
-                    .put_meta(&ck, &p(&format!("/wide/c{i:02}/f{j:03}")), &meta(1))
-                    .unwrap();
-            }
-        }
-        batch.commit().unwrap();
 
         let _ = take_direct_child_range_steps();
         let kids = store.range_meta_children(&ck, &p("/wide")).unwrap();
@@ -849,26 +1052,29 @@ mod prefix_keys {
     fn range_meta_children_keeps_a_sibling_that_extends_a_shorter_name() {
         let (_dir, store) = open_tmp();
         let ck = CheckoutId::master();
-        let mut batch = store.begin_write().unwrap();
-        for path in [
-            "/course",
-            "/course/pages",
-            "/course/pages/index.md",
-            "/course/pages-v2",
-            "/course/pages-v2/brief.md",
-            "/course/ice",
-            "/course/ice-car",
-            "/course/readme",
-            "/course/readme.md",
-        ] {
-            let meta = if path.ends_with(".md") {
-                meta(1)
-            } else {
-                FileMetadata::directory(0, 0o040755)
-            };
-            batch.put_meta(&ck, &p(path), &meta).unwrap();
-        }
-        batch.commit().unwrap();
+        store
+            .write_batch(|batch| {
+                for path in [
+                    "/course",
+                    "/course/pages",
+                    "/course/pages/index.md",
+                    "/course/pages-v2",
+                    "/course/pages-v2/brief.md",
+                    "/course/ice",
+                    "/course/ice-car",
+                    "/course/readme",
+                    "/course/readme.md",
+                ] {
+                    let meta = if path.ends_with(".md") {
+                        meta(1)
+                    } else {
+                        FileMetadata::directory(0, 0o040755)
+                    };
+                    batch.put_meta(&ck, &p(path), &meta)?;
+                }
+                Ok(())
+            })
+            .unwrap();
 
         let kids = store.range_meta_children(&ck, &p("/course")).unwrap();
         assert_eq!(
@@ -884,6 +1090,139 @@ mod prefix_keys {
                 "/course/readme.md",
             ]
         );
+    }
+
+    #[test]
+    fn range_meta_children_after_cursor_paginates_without_scanning_prior_rows() {
+        let (_dir, store) = open_tmp();
+        let ck = CheckoutId::master();
+        store
+            .write_batch(|batch| {
+                for path in [
+                    "/course",
+                    "/course/ice",
+                    "/course/ice/deep.txt",
+                    "/course/ice-car",
+                    "/course/pages",
+                    "/course/pages/index.md",
+                    "/course/pages/nested/more.md",
+                    "/course/pages-v2",
+                    "/course/pages-v2/brief.md",
+                    "/course/pages_extra.md",
+                    "/course/readme",
+                    "/course/readme.md",
+                ] {
+                    let m = if path.ends_with(".md") || path.ends_with(".txt") {
+                        meta(1)
+                    } else {
+                        FileMetadata::directory(0, 0o040755)
+                    };
+                    batch.put_meta(&ck, &p(path), &m)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let txn = store.begin_read().unwrap();
+        let after_pages = EntryName::parse("pages").unwrap();
+        let kids = txn
+            .range_meta_children(&ck, &p("/course"), Some(&after_pages))
+            .unwrap();
+        assert_eq!(
+            kids.iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/course/pages-v2",
+                "/course/pages_extra.md",
+                "/course/readme",
+                "/course/readme.md",
+            ]
+        );
+
+        let after_readme = EntryName::parse("readme").unwrap();
+        let tail = txn
+            .range_meta_children(&ck, &p("/course"), Some(&after_readme))
+            .unwrap();
+        assert_eq!(
+            tail.iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["/course/readme.md"]
+        );
+
+        let after_end = EntryName::parse("zzz").unwrap();
+        assert!(
+            txn.range_meta_children(&ck, &p("/course"), Some(&after_end))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Also test cursor pagination at root `/`.
+        let root_after = EntryName::parse("course").unwrap();
+        assert!(
+            txn.range_meta_children(&ck, &p("/"), Some(&root_after))
+                .unwrap()
+                .is_empty()
+        );
+        let root_before = EntryName::parse("aaa").unwrap();
+        let root_kids = txn
+            .range_meta_children(&ck, &p("/"), Some(&root_before))
+            .unwrap();
+        assert_eq!(
+            root_kids
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["/course"]
+        );
+
+        // Verify starting after a late cursor does not scan prior siblings or their subtrees.
+        drop(txn);
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &p("/big"), &FileMetadata::directory(0, 0o040755))?;
+                for i in 0..50 {
+                    batch.put_meta(
+                        &ck,
+                        &p(&format!("/big/d{i:03}")),
+                        &FileMetadata::directory(0, 0o040755),
+                    )?;
+                    for j in 0..20 {
+                        batch.put_meta(&ck, &p(&format!("/big/d{i:03}/f{j:02}")), &meta(1))?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let txn = store.begin_read().unwrap();
+        let _ = take_direct_child_range_steps();
+        let after_48 = EntryName::parse("d048").unwrap();
+        let last = txn
+            .range_meta_children(&ck, &p("/big"), Some(&after_48))
+            .unwrap();
+        let steps = take_direct_child_range_steps();
+        assert_eq!(
+            last.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+            ["/big/d049"]
+        );
+        assert!(
+            steps <= 4,
+            "cursor pagination after d048 touched {steps} range steps; expected direct seek"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "NUL (0x00) or SOH (0x01)")]
+    fn checkout_id_rejects_nul_byte() {
+        let _ = CheckoutId::new("bad\0id");
+    }
+
+    #[test]
+    #[should_panic(expected = "NUL (0x00) or SOH (0x01)")]
+    fn checkout_id_rejects_soh_byte() {
+        let _ = CheckoutId::new("bad\x01id");
     }
 
     #[test]

@@ -1,9 +1,11 @@
 use arborsync_core::LoadedMaster;
 use arborsync_core::LocalEvent;
+use arborsync_core::hash::DirNode;
 use arborsync_core::master::{Master, MemoryContent, Reply};
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, hash_bytes};
 use arborsync_core::protocol::{ProtocolMessage, RestoreEpoch};
+use arborsync_core::storage::RestoreMark;
 use arborsync_core::test_support::{
     self, ALICE, SyncSandbox, master_send as send, mem_store, name, p, slave_acl,
 };
@@ -181,7 +183,15 @@ fn dir_list_request_on_a_file_returns_file_announce() {
 fn subscribe_with_a_stored_epoch_sends_epochs_before_ack() {
     let sandbox = SyncSandbox::new();
     let store = mem_store();
-    store.put_restore_epoch(&p("/src"), 4).unwrap();
+    store
+        .put_restore_mark(
+            &p("/src"),
+            RestoreMark::Sealed {
+                generation: 4,
+                dir_node: DirNode::ZERO,
+            },
+        )
+        .unwrap();
     let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
     let mut master = Master::open(
         LoadedMaster::load(&cfg_path).unwrap(),

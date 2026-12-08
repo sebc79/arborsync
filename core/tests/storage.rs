@@ -21,20 +21,22 @@ fn write_is_invisible_until_commit() {
     let (_dir, store) = open_tmp();
     let ck = CheckoutId::master();
 
-    let mut batch = store.begin_write().unwrap();
-    batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)).unwrap();
-    drop(batch);
+    let mut txn = store.begin_write().unwrap();
+    {
+        let mut batch = txn.batch();
+        batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)).unwrap();
+    }
+    drop(txn);
     assert!(store.get_meta(&ck, &p("/src/foo.rs")).unwrap().is_none());
 
-    let mut batch = store.begin_write().unwrap();
-    batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)).unwrap();
-    batch
-        .put_dir_node(&ck, &p("/src"), DirNode::from_bytes([9; 32]))
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1))?;
+            batch.put_dir_node(&ck, &p("/src"), DirNode::from_bytes([9; 32]))?;
+            batch.put_last_synced(&ck, &p("/src/foo.rs"), FileNode::from_bytes([8; 32]), None)?;
+            Ok(())
+        })
         .unwrap();
-    batch
-        .put_last_synced(&ck, &p("/src/foo.rs"), FileNode::from_bytes([8; 32]), None)
-        .unwrap();
-    batch.commit().unwrap();
 
     assert_eq!(
         store.get_meta(&ck, &p("/src/foo.rs")).unwrap(),
@@ -62,11 +64,9 @@ fn last_synced_row_keeps_the_content_hash() {
     let ck = CheckoutId::master();
     let node = FileNode::from_bytes([8; 32]);
     let hash = ContentHash::from_bytes([3; 32]);
-    let mut batch = store.begin_write().unwrap();
-    batch
-        .put_last_synced(&ck, &p("/src/foo.rs"), node, Some(hash))
+    store
+        .write_batch(|batch| batch.put_last_synced(&ck, &p("/src/foo.rs"), node, Some(hash)))
         .unwrap();
-    batch.commit().unwrap();
     assert_eq!(
         store.get_last_synced(&ck, &p("/src/foo.rs")).unwrap(),
         Some(node)
@@ -84,21 +84,16 @@ fn range_follows_interest_and_isolates_checkouts() {
     let (_dir, store) = open_tmp();
     let master = CheckoutId::master();
     let src = CheckoutId::new("src");
-    let mut batch = store.begin_write().unwrap();
-    batch
-        .put_meta(&master, &p("/src/foo.rs"), &meta(1))
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&master, &p("/src/foo.rs"), &meta(1))?;
+            batch.put_meta(&master, &p("/src2/bar.rs"), &meta(2))?;
+            batch.put_meta(&src, &p("/src/foo.rs"), &meta(3))?;
+            batch.put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))?;
+            batch.put_dir_node(&master, &p("/src2"), DirNode::from_bytes([7; 32]))?;
+            Ok(())
+        })
         .unwrap();
-    batch
-        .put_meta(&master, &p("/src2/bar.rs"), &meta(2))
-        .unwrap();
-    batch.put_meta(&src, &p("/src/foo.rs"), &meta(3)).unwrap();
-    batch
-        .put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))
-        .unwrap();
-    batch
-        .put_dir_node(&master, &p("/src2"), DirNode::from_bytes([7; 32]))
-        .unwrap();
-    batch.commit().unwrap();
 
     let under_src = store.range_meta(&master, &p("/src")).unwrap();
     assert_eq!(under_src.len(), 1);
@@ -125,18 +120,15 @@ fn range_follows_interest_and_isolates_checkouts() {
 fn range_and_prefix_delete_keep_descendants_past_sorting_siblings() {
     let (_dir, store) = open_tmp();
     let master = CheckoutId::master();
-    let mut batch = store.begin_write().unwrap();
-    batch.put_meta(&master, &p("/src.foo"), &meta(4)).unwrap();
-    batch
-        .put_meta(&master, &p("/src/foo.rs"), &meta(5))
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&master, &p("/src.foo"), &meta(4))?;
+            batch.put_meta(&master, &p("/src/foo.rs"), &meta(5))?;
+            batch.put_dir_node(&master, &p("/src"), DirNode::from_bytes([6; 32]))?;
+            batch.put_dir_node(&master, &p("/src.foo"), DirNode::from_bytes([7; 32]))?;
+            Ok(())
+        })
         .unwrap();
-    batch
-        .put_dir_node(&master, &p("/src"), DirNode::from_bytes([6; 32]))
-        .unwrap();
-    batch
-        .put_dir_node(&master, &p("/src.foo"), DirNode::from_bytes([7; 32]))
-        .unwrap();
-    batch.commit().unwrap();
 
     let under_src = store.range_meta(&master, &p("/src")).unwrap();
     assert_eq!(
@@ -149,10 +141,13 @@ fn range_and_prefix_delete_keep_descendants_past_sorting_siblings() {
     let dirs = store.range_dir_nodes(&master, &p("/src")).unwrap();
     assert_eq!(dirs, vec![(p("/src"), DirNode::from_bytes([6; 32]))]);
 
-    let mut batch = store.begin_write().unwrap();
-    batch.del_meta_prefix(&master, &p("/src")).unwrap();
-    batch.del_dir_prefix(&master, &p("/src")).unwrap();
-    batch.commit().unwrap();
+    store
+        .write_batch(|batch| {
+            batch.del_meta_prefix(&master, &p("/src"))?;
+            batch.del_dir_prefix(&master, &p("/src"))?;
+            Ok(())
+        })
+        .unwrap();
 
     assert!(
         store
@@ -175,19 +170,16 @@ fn range_and_prefix_delete_keep_descendants_past_sorting_siblings() {
 fn range_meta_of_an_early_dir_returns_only_that_subtree() {
     let (_dir, store) = open_tmp();
     let ck = CheckoutId::master();
-    let mut batch = store.begin_write().unwrap();
-    batch
-        .put_meta(&ck, &p("/aaa/d00/f00.txt"), &meta(1))
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &p("/aaa/d00/f00.txt"), &meta(1))?;
+            batch.put_meta(&ck, &p("/aaa/d00/f01.txt"), &meta(2))?;
+            for i in 0..512 {
+                batch.put_meta(&ck, &p(&format!("/zzz/f{i:05}")), &meta(3))?;
+            }
+            Ok(())
+        })
         .unwrap();
-    batch
-        .put_meta(&ck, &p("/aaa/d00/f01.txt"), &meta(2))
-        .unwrap();
-    for i in 0..512 {
-        batch
-            .put_meta(&ck, &p(&format!("/zzz/f{i:05}")), &meta(3))
-            .unwrap();
-    }
-    batch.commit().unwrap();
 
     let under = store.range_meta(&ck, &p("/aaa/d00")).unwrap();
     assert_eq!(
@@ -203,34 +195,30 @@ fn range_meta_of_an_early_dir_returns_only_that_subtree() {
 fn prefix_delete_and_checkout_delete() {
     let (_dir, store) = open_tmp();
     let master = CheckoutId::master();
-    let mut batch = store.begin_write().unwrap();
-    batch
-        .put_meta(&master, &p("/src/foo.rs"), &meta(1))
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&master, &p("/src/foo.rs"), &meta(1))?;
+            batch.put_meta(&master, &p("/src2/bar.rs"), &meta(2))?;
+            batch.put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))?;
+            batch.put_dir_node(&master, &p("/src2"), DirNode::from_bytes([7; 32]))?;
+            batch.put_last_synced(
+                &master,
+                &p("/src/foo.rs"),
+                FileNode::from_bytes([8; 32]),
+                None,
+            )?;
+            Ok(())
+        })
         .unwrap();
-    batch
-        .put_meta(&master, &p("/src2/bar.rs"), &meta(2))
-        .unwrap();
-    batch
-        .put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))
-        .unwrap();
-    batch
-        .put_dir_node(&master, &p("/src2"), DirNode::from_bytes([7; 32]))
-        .unwrap();
-    batch
-        .put_last_synced(
-            &master,
-            &p("/src/foo.rs"),
-            FileNode::from_bytes([8; 32]),
-            None,
-        )
-        .unwrap();
-    batch.commit().unwrap();
 
-    let mut batch = store.begin_write().unwrap();
-    batch.del_meta_prefix(&master, &p("/src")).unwrap();
-    batch.del_dir_prefix(&master, &p("/src")).unwrap();
-    batch.del_last_synced(&master, &p("/src/foo.rs")).unwrap();
-    batch.commit().unwrap();
+    store
+        .write_batch(|batch| {
+            batch.del_meta_prefix(&master, &p("/src"))?;
+            batch.del_dir_prefix(&master, &p("/src"))?;
+            batch.del_last_synced(&master, &p("/src/foo.rs"))?;
+            Ok(())
+        })
+        .unwrap();
 
     assert!(
         store
@@ -265,40 +253,31 @@ fn prefix_delete_and_checkout_delete() {
 fn purge_prefix_clears_all_three_tables_and_spares_the_sibling() {
     let (_dir, store) = open_tmp();
     let master = CheckoutId::master();
-    let mut batch = store.begin_write().unwrap();
-    batch
-        .put_meta(&master, &p("/src/foo.rs"), &meta(1))
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&master, &p("/src/foo.rs"), &meta(1))?;
+            batch.put_meta(&master, &p("/src2/bar.rs"), &meta(2))?;
+            batch.put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))?;
+            batch.put_dir_node(&master, &p("/src2"), DirNode::from_bytes([7; 32]))?;
+            batch.put_last_synced(
+                &master,
+                &p("/src/foo.rs"),
+                FileNode::from_bytes([8; 32]),
+                None,
+            )?;
+            batch.put_last_synced(
+                &master,
+                &p("/src2/bar.rs"),
+                FileNode::from_bytes([6; 32]),
+                None,
+            )?;
+            Ok(())
+        })
         .unwrap();
-    batch
-        .put_meta(&master, &p("/src2/bar.rs"), &meta(2))
-        .unwrap();
-    batch
-        .put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))
-        .unwrap();
-    batch
-        .put_dir_node(&master, &p("/src2"), DirNode::from_bytes([7; 32]))
-        .unwrap();
-    batch
-        .put_last_synced(
-            &master,
-            &p("/src/foo.rs"),
-            FileNode::from_bytes([8; 32]),
-            None,
-        )
-        .unwrap();
-    batch
-        .put_last_synced(
-            &master,
-            &p("/src2/bar.rs"),
-            FileNode::from_bytes([6; 32]),
-            None,
-        )
-        .unwrap();
-    batch.commit().unwrap();
 
-    let mut batch = store.begin_write().unwrap();
-    batch.purge_prefix(&master, &p("/src")).unwrap();
-    batch.commit().unwrap();
+    store
+        .write_batch(|batch| batch.purge_prefix(&master, &p("/src")))
+        .unwrap();
 
     assert!(
         store
@@ -332,22 +311,19 @@ fn purge_prefix_clears_all_three_tables_and_spares_the_sibling() {
 fn del_entry_clears_one_path_from_all_three_tables() {
     let (_dir, store) = open_tmp();
     let master = CheckoutId::master();
-    let mut batch = store.begin_write().unwrap();
-    batch.put_meta(&master, &p("/src"), &meta(1)).unwrap();
-    batch
-        .put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&master, &p("/src"), &meta(1))?;
+            batch.put_dir_node(&master, &p("/src"), DirNode::from_bytes([9; 32]))?;
+            batch.put_last_synced(&master, &p("/src"), FileNode::from_bytes([8; 32]), None)?;
+            batch.put_meta(&master, &p("/src/foo.rs"), &meta(2))?;
+            Ok(())
+        })
         .unwrap();
-    batch
-        .put_last_synced(&master, &p("/src"), FileNode::from_bytes([8; 32]), None)
-        .unwrap();
-    batch
-        .put_meta(&master, &p("/src/foo.rs"), &meta(2))
-        .unwrap();
-    batch.commit().unwrap();
 
-    let mut batch = store.begin_write().unwrap();
-    batch.del_entry(&master, &p("/src")).unwrap();
-    batch.commit().unwrap();
+    store
+        .write_batch(|batch| batch.del_entry(&master, &p("/src")))
+        .unwrap();
 
     assert!(store.get_meta(&master, &p("/src")).unwrap().is_none());
     assert!(store.get_dir_node(&master, &p("/src")).unwrap().is_none());
@@ -370,9 +346,9 @@ fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
     let ck = CheckoutId::master();
     {
         let store = RedbStorage::open(&path).unwrap();
-        let mut batch = store.begin_write().unwrap();
-        batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)).unwrap();
-        batch.commit().unwrap();
+        store
+            .write_batch(|batch| batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)))
+            .unwrap();
     }
 
     let db = Database::open(&path).unwrap();
@@ -405,12 +381,13 @@ fn reopen_sees_committed_rows() {
 
     {
         let store = RedbStorage::open(&path).unwrap();
-        let mut batch = store.begin_write().unwrap();
-        batch.put_meta(&ck, &p("/"), &meta).unwrap();
-        batch
-            .put_dir_node(&ck, &p("/"), DirNode::from_bytes([4; 32]))
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &p("/"), &meta)?;
+                batch.put_dir_node(&ck, &p("/"), DirNode::from_bytes([4; 32]))?;
+                Ok(())
+            })
             .unwrap();
-        batch.commit().unwrap();
     }
 
     let store = RedbStorage::open(&path).unwrap();
@@ -444,4 +421,54 @@ fn applied_epochs_are_isolated_per_checkout_and_cleared_on_delete_checkout() {
     store.delete_checkout(&src).unwrap();
     assert_eq!(store.applied_epoch(&src, &p("/src")).unwrap(), None);
     assert_eq!(store.applied_epoch(&bak, &p("/src")).unwrap(), Some(2));
+}
+
+#[test]
+fn read_txn_sees_consistent_snapshot_and_last_synced_row() {
+    let (_dir, store) = open_tmp();
+    let ck = CheckoutId::master();
+    let node = FileNode::from_bytes([5; 32]);
+    let hash = ContentHash::from_bytes([6; 32]);
+    let dir_hash = DirNode::from_bytes([7; 32]);
+
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &p("/src/a.txt"), &meta(1))?;
+            batch.put_dir_node(&ck, &p("/src"), dir_hash)?;
+            batch.put_last_synced(&ck, &p("/src/a.txt"), node, Some(hash))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let snap = store.begin_read().unwrap();
+
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &p("/src/a.txt"), &meta(9))?;
+            batch.put_meta(&ck, &p("/src/b.txt"), &meta(2))?;
+            batch.put_dir_node(&ck, &p("/src"), DirNode::from_bytes([8; 32]))?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(snap.get_meta(&ck, &p("/src/a.txt")).unwrap(), Some(meta(1)));
+    assert_eq!(snap.get_meta(&ck, &p("/src/b.txt")).unwrap(), None);
+    assert_eq!(snap.get_dir_node(&ck, &p("/src")).unwrap(), Some(dir_hash));
+    let row = snap
+        .get_last_synced_row(&ck, &p("/src/a.txt"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.node, node);
+    assert_eq!(row.content_hash, Some(hash));
+
+    drop(snap);
+    let fresh = store.begin_read().unwrap();
+    assert_eq!(
+        fresh.get_meta(&ck, &p("/src/a.txt")).unwrap(),
+        Some(meta(9))
+    );
+    assert_eq!(
+        fresh.get_meta(&ck, &p("/src/b.txt")).unwrap(),
+        Some(meta(2))
+    );
 }

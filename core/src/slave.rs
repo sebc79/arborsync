@@ -486,7 +486,8 @@ impl<C: ContentHook> Slave<C> {
             return Ok(Vec::new());
         };
         let ck = walk.ck.clone();
-        walk.take_unstated(STEP_BUDGET, |path| self.store.get_meta(&ck, path))
+        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+        walk.take_unstated(STEP_BUDGET, |path| read_txn.get_meta(&ck, path))
             .map_err(into_slave_walk_err)
     }
 
@@ -1671,16 +1672,12 @@ impl<C: ContentHook> Slave<C> {
         content_hash: Option<ContentHash>,
     ) -> Result<(), SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
-        let mut batch = self.store.begin_write().map_err(SlaveError::index)?;
-        match node {
-            Some(node) => batch
-                .put_last_synced(&ck, path, node, content_hash)
-                .map_err(SlaveError::index)?,
-            None => batch
-                .del_last_synced(&ck, path)
-                .map_err(SlaveError::index)?,
-        }
-        batch.commit().map_err(SlaveError::index)
+        self.store
+            .write_batch(|batch| match node {
+                Some(node) => batch.put_last_synced(&ck, path, node, content_hash),
+                None => batch.del_last_synced(&ck, path),
+            })
+            .map_err(SlaveError::index)
     }
 
     fn on_subscribe_reject(
@@ -1945,9 +1942,11 @@ impl<C: ContentHook> Slave<C> {
         };
         let ck = walk.ck.clone();
         let checkout_id = walk.checkout_id.clone();
-        let newly = walk
-            .collect(budget, |path| self.store.get_meta(&ck, path))
-            .map_err(into_slave_walk_err)?;
+        let newly = {
+            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+            walk.collect(budget, |path| read_txn.get_meta(&ck, path))
+                .map_err(into_slave_walk_err)?
+        };
         let mut plan = self.absorb_walked(&checkout_id, newly)?;
         let Some(walk) = self.crawl.take_finished_rescan() else {
             return Ok(plan);
@@ -2172,8 +2171,8 @@ impl<C: ContentHook> Slave<C> {
             join_central(&central, start_rel.as_str().trim_start_matches('/'))?
         };
         let host = canonical_to_host(&local, &start_rel);
-        let previous = self
-            .store
+        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+        let previous = read_txn
             .get_meta(&ck, &start_path)
             .map_err(SlaveError::index)?;
         let start_meta =
@@ -2187,8 +2186,9 @@ impl<C: ContentHook> Slave<C> {
             start_meta,
         )?;
         let rows = walk
-            .collect(usize::MAX, |path| self.store.get_meta(&ck, path))
+            .collect(usize::MAX, |path| read_txn.get_meta(&ck, path))
             .map_err(into_slave_walk_err)?;
+        drop(read_txn);
         for row in rows {
             if let Walked::Needs(need) = row {
                 let key = need.key.clone();

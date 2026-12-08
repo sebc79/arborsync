@@ -104,18 +104,20 @@ fn print_record(
     central: &CanonicalPath,
     host: &Path,
 ) -> anyhow::Result<()> {
-    let indexed = store
+    let read_txn = store
+        .begin_read()
+        .with_context(|| format!("begin read {}", central.as_str()))?;
+    let indexed = read_txn
         .get_meta(checkout, central)
         .with_context(|| format!("read meta {}", central.as_str()))?;
-    let dir_node = store
+    let dir_node = read_txn
         .get_dir_node(checkout, central)
         .with_context(|| format!("read dir node {}", central.as_str()))?;
-    let last_synced = store
-        .get_last_synced(checkout, central)
+    let last_row = read_txn
+        .get_last_synced_row(checkout, central)
         .with_context(|| format!("read last_synced {}", central.as_str()))?;
-    let last_content = store
-        .get_last_synced_content(checkout, central)
-        .with_context(|| format!("read last_synced content {}", central.as_str()))?;
+    let last_synced = last_row.map(|row| row.node);
+    let last_content = last_row.and_then(|row| row.content_hash);
     let disk = read_disk(host)?;
 
     println!("central={}", central.as_str());
