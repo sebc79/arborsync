@@ -5,7 +5,7 @@ Normative source: `spec.md` §11 and §12.
 ## Stack
 
 - **QUIC (default, `transport = "quic"`):** QUIC (RFC 9000) via `quinn` 0.11 over UDP, with Noise handshake via `quinn-hyphae` 0.1 (`Noise_XX_25519_ChaChaPoly_BLAKE2s`).
-- **TCP (`transport = "tcp"`):** TCP (`TCP_NODELAY`) with the same `Noise_XX_25519_ChaChaPoly_BLAKE2s` handshake via `hyphae-handshake` (domain-separated prologue `arborsync-tcp-v1` + `arborsync-v1`), followed by ChaCha20-Poly1305 encrypted records carrying a credit-based stream multiplexer (one bidirectional control stream, concurrent unidirectional bulk streams with per-stream flow control, best-effort datagrams, and 10 s keep-alive `Ping`/`Pong` with a 30 s idle timeout).
+- **TCP (`transport = "tcp"`):** TCP (`TCP_NODELAY`) with the same `Noise_XX_25519_ChaChaPoly_BLAKE2s` handshake via `hyphae-handshake` (domain-separated prologue `arborsync-tcp-v1` + `arborsync-v1`), followed by ChaCha20-Poly1305 encrypted records carrying a credit-based stream multiplexer (one bidirectional control stream, concurrent unidirectional bulk streams with per-stream and stream-count flow control, best-effort datagrams, and 10 s keep-alive `Ping`/`Pong` with a 30 s idle timeout).
 - Persisted X25519 **static keys** on both sides (`arborsync keygen`). Both transports use the exact same key files, pins, ACLs, and wire frames.
 
 **Not in this crate, not in v1:** Noise PSK modifier, a 32-byte cluster `psk` field, QUIC 0-RTT, ALPN (hyphae does not implement ALPN; version is the first Noise payload / preamble: ASCII `arborsync-v1`). Mutating messages are sent only after the handshake completes.

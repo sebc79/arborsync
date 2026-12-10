@@ -54,6 +54,7 @@ const FRAME_PING: u8 = 8;
 const FRAME_PONG: u8 = 9;
 const FRAME_GOAWAY: u8 = 10;
 const FRAME_STOP_SENDING: u8 = 11;
+const FRAME_STREAM_CREDITS: u8 = 12;
 
 /// High-bit tagged so TCP `stable_id()` values never collide with Quinn's low
 /// sequential connection IDs.
@@ -538,6 +539,8 @@ struct MuxState {
 
     next_local_uni_id: u32,
     last_peer_uni_id: u32,
+    outbound_uni_credits: usize,
+    pending_uni_credits_out: u32,
     pending_accept_uni: VecDeque<u32>,
 
     inbound: HashMap<u32, InboundStream>,
@@ -562,6 +565,8 @@ impl MuxState {
             pending_accept_control: false,
             next_local_uni_id: if initiator { 1 } else { 2 },
             last_peer_uni_id: 0,
+            outbound_uni_credits: MAX_INBOUND_UNI_STREAMS,
+            pending_uni_credits_out: 0,
             pending_accept_uni: VecDeque::new(),
             inbound: HashMap::new(),
             outbound: HashMap::new(),
@@ -689,6 +694,7 @@ struct MuxInner {
     writer_notify: Notify,
     control_notify: Notify,
     incoming_uni_notify: Notify,
+    uni_credit_notify: Notify,
     datagram_notify: Notify,
     close_notify: Notify,
 }
@@ -752,6 +758,7 @@ impl MuxInner {
         self.writer_notify.notify_waiters();
         self.control_notify.notify_waiters();
         self.incoming_uni_notify.notify_waiters();
+        self.uni_credit_notify.notify_waiters();
         self.datagram_notify.notify_waiters();
         self.close_notify.notify_waiters();
     }
@@ -772,6 +779,11 @@ impl MuxInner {
         }
         if let Some(token) = state.pending_pong.take() {
             return WriterAction::Frame(FRAME_PONG, 0, token.to_be_bytes().to_vec());
+        }
+        if state.pending_uni_credits_out > 0 {
+            let inc = state.pending_uni_credits_out;
+            state.pending_uni_credits_out = 0;
+            return WriterAction::Frame(FRAME_STREAM_CREDITS, 0, inc.to_be_bytes().to_vec());
         }
         if let Some((ft, sid, payload)) = state.urgent_frames.pop_front() {
             return WriterAction::Frame(ft, sid, payload);
@@ -805,6 +817,7 @@ impl MuxInner {
         let mut wake_writer = false;
         let mut wake_control = false;
         let mut wake_uni = false;
+        let mut wake_uni_credit = false;
         let mut wake_dgram = false;
         let mut fail_msg: Option<String> = None;
 
@@ -904,10 +917,34 @@ impl MuxInner {
                     if !payload.is_empty() {
                         fail_msg = Some("non-empty StopSending frame".into());
                     } else if let Some(stream) = state.outbound.get_mut(&stream_id) {
-                        stream.peer_reset = true;
-                        stream.chunks.clear();
-                        stream.pending_bytes = 0;
-                        stream.wake_all();
+                        if stream.open_frame.is_none() {
+                            stream.peer_reset = true;
+                            stream.chunks.clear();
+                            stream.pending_bytes = 0;
+                            stream.wake_all();
+                        }
+                    }
+                }
+                FRAME_STREAM_CREDITS => {
+                    if stream_id != 0 || payload.len() != 4 {
+                        fail_msg = Some("malformed StreamCredits frame".into());
+                    } else {
+                        let inc =
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                as usize;
+                        if inc == 0 {
+                            fail_msg = Some("zero StreamCredits increment".into());
+                        } else {
+                            match state.outbound_uni_credits.checked_add(inc) {
+                                Some(next) if next <= MAX_INBOUND_UNI_STREAMS => {
+                                    state.outbound_uni_credits = next;
+                                    wake_uni_credit = true;
+                                }
+                                _ => {
+                                    fail_msg = Some("StreamCredits overflow".into());
+                                }
+                            }
+                        }
                     }
                 }
                 FRAME_WINDOW_UPDATE => {
@@ -986,6 +1023,9 @@ impl MuxInner {
         }
         if wake_uni {
             self.incoming_uni_notify.notify_one();
+        }
+        if wake_uni_credit {
+            self.uni_credit_notify.notify_waiters();
         }
         if wake_dgram {
             self.datagram_notify.notify_one();
@@ -1139,6 +1179,7 @@ impl TcpConnection {
             writer_notify: Notify::new(),
             control_notify: Notify::new(),
             incoming_uni_notify: Notify::new(),
+            uni_credit_notify: Notify::new(),
             datagram_notify: Notify::new(),
             close_notify: Notify::new(),
         });
@@ -1236,21 +1277,34 @@ impl TcpConnection {
     }
 
     pub async fn open_uni(&self) -> Result<TcpSendStream, TransportError> {
-        let id = {
-            let mut state = self.inner.state.lock().expect("mux state");
-            if state.closed {
-                return Err(closed_transport_err(&state));
+        let id = loop {
+            let notified = self.inner.uni_credit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.inner.state.lock().expect("mux state");
+                if state.closed {
+                    return Err(closed_transport_err(&state));
+                }
+                if state.outbound_uni_credits > 0 {
+                    let id = state.next_local_uni_id;
+                    state.next_local_uni_id = id.checked_add(2).ok_or_else(|| {
+                        TransportError::Stream("stream id space exhausted".into())
+                    })?;
+                    state.outbound_uni_credits -= 1;
+                    state.outbound.insert(
+                        id,
+                        OutboundStream::new(
+                            Some(FRAME_OPEN_UNI),
+                            BULK_STREAM_WINDOW,
+                            BULK_SEND_BUF_CAP,
+                        ),
+                    );
+                    state.schedule_outbound(id);
+                    break id;
+                }
             }
-            let id = state.next_local_uni_id;
-            state.next_local_uni_id = id
-                .checked_add(2)
-                .ok_or_else(|| TransportError::Stream("stream id space exhausted".into()))?;
-            state.outbound.insert(
-                id,
-                OutboundStream::new(Some(FRAME_OPEN_UNI), BULK_STREAM_WINDOW, BULK_SEND_BUF_CAP),
-            );
-            state.schedule_outbound(id);
-            id
+            notified.await;
         };
         self.inner.writer_notify.notify_one();
         Ok(TcpSendStream::new(id, Arc::clone(&self.inner)))
@@ -1359,22 +1413,39 @@ impl TcpSendStream {
     }
 
     pub fn reset(&mut self) -> Result<(), TransportError> {
-        let notify = {
+        let mut notify_writer = false;
+        let mut wake_uni_credit = false;
+        {
             let mut state = self.inner.state.lock().expect("mux state");
             if state.closed {
                 return Ok(());
             }
-            let Some(stream) = state.outbound.get_mut(&self.id) else {
+            let unsent_uni = self.id != 0
+                && state
+                    .outbound
+                    .get(&self.id)
+                    .is_some_and(|s| s.open_frame.is_some());
+            if unsent_uni {
+                if let Some(mut s) = state.outbound.remove(&self.id) {
+                    s.wake_all();
+                }
+                state.outbound_uni_credits += 1;
+                wake_uni_credit = true;
+            } else if let Some(stream) = state.outbound.get_mut(&self.id) {
+                stream.reset_requested = true;
+                stream.chunks.clear();
+                stream.pending_bytes = 0;
+                stream.wake_all();
+                notify_writer = state.schedule_outbound(self.id);
+            } else {
                 return Ok(());
-            };
-            stream.reset_requested = true;
-            stream.chunks.clear();
-            stream.pending_bytes = 0;
-            stream.wake_all();
-            state.schedule_outbound(self.id)
-        };
-        if notify {
+            }
+        }
+        if notify_writer {
             self.inner.writer_notify.notify_one();
+        }
+        if wake_uni_credit {
+            self.inner.uni_credit_notify.notify_waiters();
         }
         Ok(())
     }
@@ -1382,13 +1453,27 @@ impl TcpSendStream {
 
 impl Drop for TcpSendStream {
     fn drop(&mut self) {
-        let notify = {
+        let mut notify_writer = false;
+        let mut wake_uni_credit = false;
+        {
             let mut state = self.inner.state.lock().expect("mux state");
             if !state.closed {
-                if let Some(stream) = state.outbound.get_mut(&self.id) {
+                let unsent_uni = self.id != 0
+                    && state.outbound.get(&self.id).is_some_and(|s| {
+                        !s.peer_reset
+                            && !s.fin_requested
+                            && !s.reset_requested
+                            && s.open_frame.is_some()
+                    });
+                if unsent_uni {
+                    if let Some(mut s) = state.outbound.remove(&self.id) {
+                        s.wake_all();
+                    }
+                    state.outbound_uni_credits += 1;
+                    wake_uni_credit = true;
+                } else if let Some(stream) = state.outbound.get_mut(&self.id) {
                     if stream.peer_reset {
                         state.outbound.remove(&self.id);
-                        false
                     } else if !stream.fin_requested && !stream.reset_requested {
                         if self.id == 0 {
                             stream.fin_requested = true;
@@ -1397,19 +1482,16 @@ impl Drop for TcpSendStream {
                             stream.chunks.clear();
                             stream.pending_bytes = 0;
                         }
-                        state.schedule_outbound(self.id)
-                    } else {
-                        false
+                        notify_writer = state.schedule_outbound(self.id);
                     }
-                } else {
-                    false
                 }
-            } else {
-                false
             }
-        };
-        if notify {
+        }
+        if notify_writer {
             self.inner.writer_notify.notify_one();
+        }
+        if wake_uni_credit {
+            self.inner.uni_credit_notify.notify_waiters();
         }
         self.inner.release_handle();
     }
@@ -1533,11 +1615,20 @@ impl Drop for TcpRecvStream {
         let notify = {
             let mut state = self.inner.state.lock().expect("mux state");
             if let Some(stream) = state.inbound.remove(&self.id) {
-                if !stream.fin && !stream.reset && !state.closed {
-                    state
-                        .urgent_frames
-                        .push_back((FRAME_STOP_SENDING, self.id, Vec::new()));
-                    true
+                if !state.closed {
+                    let mut wake = false;
+                    if self.id != 0 {
+                        state.pending_uni_credits_out =
+                            state.pending_uni_credits_out.saturating_add(1);
+                        wake = true;
+                    }
+                    if !stream.fin && !stream.reset {
+                        state
+                            .urgent_frames
+                            .push_back((FRAME_STOP_SENDING, self.id, Vec::new()));
+                        wake = true;
+                    }
+                    wake
                 } else {
                     false
                 }
@@ -1728,5 +1819,120 @@ mod tests {
             server_res.is_err(),
             "tampered AEAD ciphertext must fail decryption"
         );
+    }
+
+    #[tokio::test]
+    async fn tcp_reset_before_open_sent_does_not_leak_uni_stream_credits() {
+        // Construct a MuxInner without spawning a writer task so `open_frame`
+        // deterministically stays `Some(FRAME_OPEN_UNI)` until reset/drop.
+        let inner = Arc::new(MuxInner {
+            initiator: true,
+            peer_key: [0x55u8; 32],
+            started: Instant::now(),
+            last_recv_ms: AtomicU64::new(0),
+            handles: AtomicUsize::new(1),
+            state: Mutex::new(MuxState::new(true)),
+            writer_notify: Notify::new(),
+            control_notify: Notify::new(),
+            incoming_uni_notify: Notify::new(),
+            uni_credit_notify: Notify::new(),
+            datagram_notify: Notify::new(),
+            close_notify: Notify::new(),
+        });
+        let conn = TcpConnection {
+            stable_id: next_tcp_stable_id(),
+            inner: Arc::clone(&inner),
+        };
+
+        for i in 0..(MAX_INBOUND_UNI_STREAMS + 64) {
+            let mut send = tokio::time::timeout(Duration::from_secs(1), conn.open_uni())
+                .await
+                .expect("open_uni must not stall when unsent streams are cancelled")
+                .expect("open_uni");
+            if i % 2 == 0 {
+                // Second reset + drop must not double-credit.
+                send.reset().expect("first reset");
+                send.reset().expect("second reset");
+                drop(send);
+            } else {
+                // Dropping without finish before OpenUni is sent must also restore credit.
+                drop(send);
+            }
+        }
+
+        {
+            let state = inner.state.lock().expect("mux state");
+            assert_eq!(state.outbound_uni_credits, MAX_INBOUND_UNI_STREAMS);
+            assert!(state.outbound.is_empty());
+        }
+
+        // Premature StopSending from a peer for an unsent uni stream must be ignored
+        // so dropping the stream still restores its credit.
+        let send = conn.open_uni().await.expect("open_uni");
+        let stream_id = send.id;
+        assert!(inner.handle_incoming_frame(FRAME_STOP_SENDING, stream_id, Vec::new()));
+        drop(send);
+        {
+            let state = inner.state.lock().expect("mux state");
+            assert_eq!(state.outbound_uni_credits, MAX_INBOUND_UNI_STREAMS);
+        }
+
+        // Malformed StreamCredits (zero or exceeding MAX_INBOUND_UNI_STREAMS) closes the mux.
+        assert!(!inner.handle_incoming_frame(FRAME_STREAM_CREDITS, 0, 1u32.to_be_bytes().to_vec()));
+        {
+            let state = inner.state.lock().expect("mux state");
+            assert!(state.closed);
+            assert_eq!(state.closed_err.as_deref(), Some("StreamCredits overflow"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_raw_peer_exceeding_max_inbound_uni_streams_is_still_disconnected() {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let listener = TcpListener::from_std(std_listener).unwrap();
+
+        let server_secret = [0x66u8; 32];
+        let client_secret = [0x77u8; 32];
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hs = run_noise_xx(&mut stream, &server_secret, false)
+                .await
+                .unwrap();
+            let conn = TcpConnection::spawn(stream, hs, false, None);
+            // Never accept or drop inbound uni streams; wait for the connection
+            // to be torn down when the raw peer violates MAX_INBOUND_UNI_STREAMS.
+            conn.accept_bi().await
+        });
+
+        let mut client_stream = TcpStream::connect(addr).await.unwrap();
+        let hs = run_noise_xx(&mut client_stream, &client_secret, true)
+            .await
+            .unwrap();
+        let (_, mut w) = client_stream.into_split();
+        let mut cipher = RecordCipher::new(hs.crypto, hs.send_key);
+        for i in 0..=MAX_INBOUND_UNI_STREAMS {
+            let stream_id = (i as u32) * 2 + 1;
+            let _ = cipher
+                .write_frame(&mut w, FRAME_OPEN_UNI, stream_id, &[])
+                .await;
+        }
+
+        let server_res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server should reject excess inbound streams promptly")
+            .unwrap();
+        match server_res {
+            Err(TransportError::Stream(msg)) => {
+                assert!(
+                    msg.contains("too many concurrent inbound streams"),
+                    "unexpected close reason: {msg}"
+                );
+            }
+            Err(other) => panic!("expected Stream error, got: {other:?}"),
+            Ok(_) => panic!("server unexpectedly accepted control stream"),
+        }
     }
 }

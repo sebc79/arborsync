@@ -1649,3 +1649,185 @@ async fn dual_listener_accepts_both_quic_and_tcp_clients_concurrently() {
     }
     assert!(saw_quic && saw_tcp);
 }
+
+#[tokio::test]
+async fn tcp_burst_over_256_small_bulks_with_slow_receiver_and_large_stream_never_disconnects() {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_key(dir.path(), "master.key");
+    write_key(dir.path(), "slave.key");
+    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
+    let slave_secret = arborsync_core::read_static_key(dir.path().join("slave.key")).unwrap();
+
+    let server = listen_with(
+        TransportKind::Tcp,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &master_secret,
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let client = client_endpoint_with(TransportKind::Tcp, addr, &slave_secret).unwrap();
+
+    let server_accept =
+        tokio::spawn(async move { server.accept().await.expect("accept").await.expect("hs") });
+    let client_conn = connect(&client, addr).await.unwrap();
+    let server_conn = server_accept.await.unwrap();
+
+    let small_count = 600usize;
+    let total_streams = small_count + 1;
+    let large_body = vec![0xab; 2 << 20];
+    let large_hash = hash_bytes(&large_body);
+
+    // Slow receiver with bounded concurrency (like master's MAX_INBOUND_BULK = 16 + disk fsync).
+    let s_conn = server_conn.clone();
+    let recv_task = tokio::spawn(async move {
+        let sem = Arc::new(Semaphore::new(16));
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..total_streams {
+            let (mut recv, permit) = transport::accept_bulk_with_permit(&s_conn, &sem)
+                .await
+                .expect("accept_bulk_with_permit must not fail under small-file burst");
+            set.spawn(async move {
+                let _permit = permit;
+                let (hdr, body) = transport::read_bulk(&mut recv)
+                    .await
+                    .expect("read_bulk must succeed");
+                assert_eq!(hash_bytes(&body), hdr.want_hash);
+                if hdr.size < 4096 {
+                    // Simulate disk fsync latency so sender outpaces receiver past 256 streams.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                (hdr.path, hdr.size)
+            });
+        }
+        let mut received = 0usize;
+        let mut saw_large = false;
+        while let Some(res) = set.join_next().await {
+            let (path, size) = res.unwrap();
+            received += 1;
+            if path == p("/src/large.sqlite") {
+                assert_eq!(size, 2 << 20);
+                saw_large = true;
+            }
+        }
+        assert_eq!(received, total_streams);
+        assert!(saw_large);
+    });
+
+    // Large stream running concurrently with a 600-file burst (4 concurrent senders, like slave's default inflight = 4).
+    let c_large = client_conn.clone();
+    let large_task = tokio::spawn(async move {
+        let xfer = BulkTransfer {
+            header: BulkHeader {
+                path: p("/src/large.sqlite"),
+                checkout_id: "src".into(),
+                want_hash: large_hash,
+                encoding: BulkEncoding::Whole,
+                size: large_body.len() as u64,
+            },
+            body: large_body,
+        };
+        transport::write_bulk(&c_large, &xfer)
+            .await
+            .expect("large bulk must finish without disconnect");
+    });
+
+    let c_small = client_conn.clone();
+    let small_task = tokio::spawn(async move {
+        let sem = Arc::new(Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..small_count {
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            let conn = c_small.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                let body = format!("tiny-file-{i:04}").into_bytes();
+                let xfer = BulkTransfer {
+                    header: BulkHeader {
+                        path: p(&format!("/src/f{i:04}.txt")),
+                        checkout_id: "src".into(),
+                        want_hash: hash_bytes(&body),
+                        encoding: BulkEncoding::Whole,
+                        size: body.len() as u64,
+                    },
+                    body,
+                };
+                transport::write_bulk(&conn, &xfer)
+                    .await
+                    .unwrap_or_else(|err| panic!("small bulk {i} failed: {err}"));
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(recv_task, large_task, small_task).unwrap();
+    })
+    .await
+    .expect("burst of 600 small files + 2 MiB file timed out");
+}
+
+#[tokio::test]
+async fn tcp_open_uni_backpressure_is_cancel_safe_and_unblocks_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    write_key(dir.path(), "master.key");
+    write_key(dir.path(), "slave.key");
+    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
+    let slave_secret = arborsync_core::read_static_key(dir.path().join("slave.key")).unwrap();
+
+    let server = listen_with(
+        TransportKind::Tcp,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &master_secret,
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let client = client_endpoint_with(TransportKind::Tcp, addr, &slave_secret).unwrap();
+
+    let server_accept =
+        tokio::spawn(async move { server.accept().await.expect("accept").await.expect("hs") });
+    let client_conn = connect(&client, addr).await.unwrap();
+    let server_conn = server_accept.await.unwrap();
+
+    // Exhaust all 256 initial stream credits without the receiver draining any streams.
+    let mut held_sends = Vec::with_capacity(256);
+    for _ in 0..256 {
+        let mut s = client_conn.open_uni().await.unwrap();
+        s.finish().unwrap();
+        held_sends.push(s);
+    }
+
+    // Stream #257 must block (backpressure) rather than causing the server to kill the connection.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), client_conn.open_uni())
+            .await
+            .is_err(),
+        "open_uni #257 should wait for receiver stream credits"
+    );
+
+    // Accepting and dropping ONE stream on the server must replenish 1 credit and allow #257!
+    let one = server_conn.accept_uni().await.unwrap();
+    drop(one);
+
+    let mut s257 = tokio::time::timeout(Duration::from_secs(5), client_conn.open_uni())
+        .await
+        .expect("open_uni #257 should wake after server drops 1 stream")
+        .expect("open_uni #257 should succeed");
+    s257.finish().unwrap();
+
+    // Now credits are 0 again: a waiting open_uni must unblock promptly when connection closes.
+    let c_wait = client_conn.clone();
+    let waiter = tokio::spawn(async move { c_wait.open_uni().await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    server_conn.close(b"shutdown");
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiting open_uni did not unblock on close")
+        .unwrap();
+    assert!(wait_res.is_err());
+}
