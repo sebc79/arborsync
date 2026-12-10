@@ -6,7 +6,8 @@ use filetime::FileTime;
 use tempfile::TempDir;
 
 use crate::config::{
-    CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, SlaveAcl, SlaveConfig, TransportKind,
+    CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, MasterTransport, SlaveAcl,
+    SlaveConfig, TransportKind,
 };
 use crate::hash::{DirNode, FileNode};
 use crate::keys::format_hex_key;
@@ -296,7 +297,7 @@ impl SyncSandbox {
         let cfg = MasterConfig {
             central_root: self.central_root().to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
-            transport: TransportKind::Quic,
+            transport: MasterTransport::Both,
             master_key_path: self
                 .path()
                 .join("master/master.key")

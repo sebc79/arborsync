@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use arborsync_core::LoadedMaster;
 use arborsync_core::bottleneck::{Gauge, Stage};
-use arborsync_core::config::{SlaveAcl, TransportKind};
+use arborsync_core::config::{MasterTransport, SlaveAcl, TransportKind};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::keys::{format_hex_key, public_from_secret, write_static_key};
 use arborsync_core::master::{Master, MemoryContent, Reply};
@@ -1505,4 +1505,147 @@ async fn tcp_handshake_rejects_non_noise_bytes_and_close_unblocks_waiters() {
         .expect("accept_uni did not unblock on close")
         .unwrap();
     assert!(uni_res.is_err());
+}
+
+#[tokio::test]
+async fn dual_listener_accepts_both_quic_and_tcp_clients_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let master_pub = write_key(dir.path(), "master.key");
+    let quic_pub = write_key(dir.path(), "quic.key");
+    let tcp_pub = write_key(dir.path(), "tcp.key");
+    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
+    let quic_secret = arborsync_core::read_static_key(dir.path().join("quic.key")).unwrap();
+    let tcp_secret = arborsync_core::read_static_key(dir.path().join("tcp.key")).unwrap();
+
+    let server = listen_with(
+        MasterTransport::Both,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &master_secret,
+    )
+    .unwrap();
+    assert_eq!(server.mode(), MasterTransport::Both);
+    let addr = server.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let incoming = server.accept().await.expect("accept");
+            set.spawn(async move {
+                let conn = incoming.await.expect("handshake");
+                let kind = conn.kind();
+                let peer = transport::peer_static_key(&conn).unwrap();
+                let (mut send, mut recv) = transport::accept_control(&conn).await.unwrap();
+                let msg = read_file(&mut recv).await;
+                transport::write_frame(
+                    &mut send,
+                    &SessionFrame::File(ProtocolMessage::Disconnect {
+                        reason: format!("ack-{kind}"),
+                    }),
+                )
+                .await
+                .unwrap();
+                let (hdr, body) = transport::accept_bulk(&conn).await.unwrap();
+                (kind, peer, msg, hdr, body, conn)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(res) = set.join_next().await {
+            results.push(res.unwrap());
+        }
+        server.close(b"done");
+        for (_, _, _, _, _, conn) in &results {
+            conn.close(b"done");
+        }
+        tokio::time::timeout(Duration::from_secs(5), server.wait_idle())
+            .await
+            .expect("dual wait_idle timed out");
+        results
+    });
+
+    let quic_ep = client_endpoint_with(TransportKind::Quic, addr, &quic_secret).unwrap();
+    let tcp_ep = client_endpoint_with(TransportKind::Tcp, addr, &tcp_secret).unwrap();
+
+    let (quic_conn, tcp_conn) = tokio::try_join!(connect(&quic_ep, addr), connect(&tcp_ep, addr))
+        .expect("both quic and tcp connect to dual listener");
+    assert_eq!(transport::peer_static_key(&quic_conn).unwrap(), master_pub);
+    assert_eq!(transport::peer_static_key(&tcp_conn).unwrap(), master_pub);
+    assert_ne!(quic_conn.stable_id(), tcp_conn.stable_id());
+
+    let drive_client = |conn: transport::Connection, label: &'static str, payload: Vec<u8>| async move {
+        let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
+        transport::write_frame(
+            &mut send,
+            &SessionFrame::File(ProtocolMessage::Disconnect {
+                reason: label.into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let ack = read_file(&mut recv).await;
+        let xfer = BulkTransfer {
+            header: BulkHeader {
+                path: p(&format!("/src/{label}.bin")),
+                checkout_id: "src".into(),
+                want_hash: hash_bytes(&payload),
+                encoding: BulkEncoding::Whole,
+                size: payload.len() as u64,
+            },
+            body: payload,
+        };
+        transport::write_bulk(&conn, &xfer).await.unwrap();
+        ack
+    };
+
+    let quic_body = vec![0x11; 512 * 1024];
+    let tcp_body = vec![0x22; 512 * 1024];
+    let (quic_ack, tcp_ack) = tokio::join!(
+        drive_client(quic_conn.clone(), "quic-client", quic_body.clone()),
+        drive_client(tcp_conn.clone(), "tcp-client", tcp_body.clone()),
+    );
+    assert_eq!(
+        quic_ack,
+        ProtocolMessage::Disconnect {
+            reason: "ack-quic".into()
+        }
+    );
+    assert_eq!(
+        tcp_ack,
+        ProtocolMessage::Disconnect {
+            reason: "ack-tcp".into()
+        }
+    );
+
+    let results = server_task.await.unwrap();
+    assert_eq!(results.len(), 2);
+    let mut saw_quic = false;
+    let mut saw_tcp = false;
+    for (kind, peer, msg, hdr, body, _) in results {
+        match kind {
+            TransportKind::Quic => {
+                saw_quic = true;
+                assert_eq!(peer, quic_pub);
+                assert_eq!(
+                    msg,
+                    ProtocolMessage::Disconnect {
+                        reason: "quic-client".into()
+                    }
+                );
+                assert_eq!(hdr.size, quic_body.len() as u64);
+                assert_eq!(body, quic_body);
+            }
+            TransportKind::Tcp => {
+                saw_tcp = true;
+                assert_eq!(peer, tcp_pub);
+                assert_eq!(
+                    msg,
+                    ProtocolMessage::Disconnect {
+                        reason: "tcp-client".into()
+                    }
+                );
+                assert_eq!(hdr.size, tcp_body.len() as u64);
+                assert_eq!(body, tcp_body);
+            }
+        }
+    }
+    assert!(saw_quic && saw_tcp);
 }

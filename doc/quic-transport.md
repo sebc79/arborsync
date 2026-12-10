@@ -14,9 +14,9 @@ Workspace pin is `quinn-hyphae = "0.1.0-beta.0"`. Quinn is `default-features = f
 
 ## Endpoints
 
-**Master:** `transport::listen_with` binds UDP (`transport = "quic"`, default) or TCP (`transport = "tcp"`) on `listen_addr` (default `0.0.0.0:8443`) using the master static key. One task per accepted connection.
+**Master:** `transport::listen_with` binds both UDP and TCP (`transport = "both"`, default) on `listen_addr` (default `0.0.0.0:8443`), or only one protocol when set to `"quic"` or `"tcp"`, using the master static key. A single master serves mixed QUIC/UDP and TCP slaves simultaneously on the same port. One task per accepted connection.
 
-**Slave:** `transport::client_endpoint_with` connects to `master_addr` over the configured `transport` (`"quic"` or `"tcp"`), presenting the slave static key. Both sides must configure the same `transport`.
+**Slave:** `transport::client_endpoint_with` connects to `master_addr` over its configured `transport` (`"quic"`, default, or `"tcp"`), presenting the slave static key. Each slave chooses its transport independently when the master uses `"both"`.
 
 After XX:
 

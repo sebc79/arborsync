@@ -31,6 +31,34 @@ impl fmt::Display for TransportKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MasterTransport {
+    #[default]
+    Both,
+    Quic,
+    Tcp,
+}
+
+impl From<TransportKind> for MasterTransport {
+    fn from(kind: TransportKind) -> Self {
+        match kind {
+            TransportKind::Quic => Self::Quic,
+            TransportKind::Tcp => Self::Tcp,
+        }
+    }
+}
+
+impl fmt::Display for MasterTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Both => f.write_str("both"),
+            Self::Quic => f.write_str("quic"),
+            Self::Tcp => f.write_str("tcp"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SlaveAcl {
     pub id: String,
@@ -43,7 +71,7 @@ pub struct MasterConfig {
     pub central_root: String,
     pub listen_addr: String,
     #[serde(default)]
-    pub transport: TransportKind,
+    pub transport: MasterTransport,
     pub master_key_path: String,
     pub db_path: String,
     #[serde(default = "default_log_level")]
@@ -265,7 +293,7 @@ pub struct LoadedMaster {
     slaves: Vec<LoadedAcl>,
     by_key: HashMap<[u8; 32], usize>,
     listen_addr: SocketAddr,
-    transport: TransportKind,
+    transport: MasterTransport,
     central_root: PathBuf,
     master_key_path: PathBuf,
     db_path: PathBuf,
@@ -402,7 +430,7 @@ impl LoadedMaster {
     getters! {
         pub fn slaves(&self) -> &[LoadedAcl] { &self.slaves }
         pub fn listen_addr(&self) -> SocketAddr { self.listen_addr }
-        pub fn transport(&self) -> TransportKind { self.transport }
+        pub fn transport(&self) -> MasterTransport { self.transport }
         pub fn central_root(&self) -> &Path { &self.central_root }
         pub fn master_key_path(&self) -> &Path { &self.master_key_path }
         pub fn db_path(&self) -> &Path { &self.db_path }

@@ -10,7 +10,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig, TransportKind};
+use arborsync_core::config::{
+    CheckoutConfig, MasterConfig, MasterTransport, SlaveAcl, SlaveConfig, TransportKind,
+};
 use arborsync_core::meta::hash_bytes;
 use arborsync_core::tune::TuneSpec;
 
@@ -372,7 +374,7 @@ impl World {
         let master_cfg = MasterConfig {
             central_root: central_root.to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
-            transport: TransportKind::Quic,
+            transport: MasterTransport::Both,
             master_key_path: master_key.to_string_lossy().into_owned(),
             db_path: master_db.to_string_lossy().into_owned(),
             log_level: "info".into(),

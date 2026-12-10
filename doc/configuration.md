@@ -31,7 +31,7 @@ arborsync path [--config PATH] PATH
 ```toml
 central_root = "/central"
 listen_addr = "0.0.0.0:8443"
-transport = "quic"                    # quic (default) | tcp
+transport = "both"                    # both (default) | quic | tcp
 master_key_path = "/etc/arborsync/master.key"
 db_path = "/var/lib/arborsync/index.redb"
 log_level = "info"                    # error | warn | info | debug | trace
@@ -120,7 +120,7 @@ Both knobs apply on SIGHUP. Hash admission and leftover `kick` read `Loaded*` af
 
 ## Validation
 
-- TOML types and ranges (`watcher_debounce_ms` in 200–500, `status_interval_seconds` in 0–3600, `log_level` enum, `transport` enum `"quic"` or `"tcp"`, ports, `tune.hashing.workers` in 1–256 or `"nproc"`, `tune.fulfill_parked.inflight` in 1–64).
+- TOML types and ranges (`watcher_debounce_ms` in 200–500, `status_interval_seconds` in 0–3600, `log_level` enum, `transport` enum `"both"` / `"quic"` / `"tcp"` on master and `"quic"` / `"tcp"` on slave, ports, `tune.hashing.workers` in 1–256 or `"nproc"`, `tune.fulfill_parked.inflight` in 1–64).
 - Keys: each `hex:` value decodes to exactly 32 bytes. Secret key files are 32 raw bytes or the same `hex:` form.
 - Prefixes: absolute, normalized, no `..`.
 - Slave `slave_id` is a non-empty UTF-8 string matching `[A-Za-z0-9._:-]+`.
@@ -170,7 +170,7 @@ Write the static key on the host, not in the Nix store:
 arborsync keygen --out /var/lib/arborsync/master.key
 ```
 
-Point `master_key_path` and `db_path` at paths the `arborsync` user can write. `StateDirectory=arborsync` creates `/var/lib/arborsync`. The unit does not create `/central` and does not run `keygen`. Open the UDP (or TCP, when `transport = "tcp"`) port in `listen_addr` yourself.
+Point `master_key_path` and `db_path` at paths the `arborsync` user can write. `StateDirectory=arborsync` creates `/var/lib/arborsync`. The unit does not create `/central` and does not run `keygen`. Open the UDP and/or TCP port in `listen_addr` matching your master `transport` setting yourself.
 
 ## Examples
 
@@ -179,7 +179,7 @@ Minimal master (accept a full-replica slave):
 ```toml
 central_root = "/central"
 listen_addr = "0.0.0.0:8443"
-transport = "quic"                    # quic (default) | tcp
+transport = "both"                    # both (default) | quic | tcp
 master_key_path = "/etc/arborsync/master.key"
 db_path = "/var/lib/arborsync/index.redb"
 

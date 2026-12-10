@@ -14,7 +14,7 @@ use quinn_hyphae::helper::{hyphae_client_endpoint, hyphae_server_endpoint};
 use quinn_hyphae::{HandshakeBuilder, HyphaePeerIdentity, RustCryptoBackend};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::config::TransportKind;
+use crate::config::{MasterTransport, TransportKind};
 use crate::peers;
 use crate::protocol::{
     self, BulkHeader, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE, ProtocolMessage,
@@ -97,13 +97,18 @@ pub enum TransportError {
 pub enum Listener {
     Quic(Endpoint),
     Tcp(tcp::TcpListenerEndpoint),
+    Dual {
+        quic: Endpoint,
+        tcp: tcp::TcpListenerEndpoint,
+    },
 }
 
 impl Listener {
-    pub fn kind(&self) -> TransportKind {
+    pub fn mode(&self) -> MasterTransport {
         match self {
-            Self::Quic(_) => TransportKind::Quic,
-            Self::Tcp(_) => TransportKind::Tcp,
+            Self::Quic(_) => MasterTransport::Quic,
+            Self::Tcp(_) => MasterTransport::Tcp,
+            Self::Dual { .. } => MasterTransport::Both,
         }
     }
 
@@ -111,6 +116,7 @@ impl Listener {
         match self {
             Self::Quic(ep) => ep.local_addr(),
             Self::Tcp(ep) => ep.local_addr(),
+            Self::Dual { tcp, .. } => tcp.local_addr(),
         }
     }
 
@@ -118,6 +124,12 @@ impl Listener {
         match self {
             Self::Quic(ep) => ep.accept().await.map(|inc| Incoming::Quic(Box::new(inc))),
             Self::Tcp(ep) => ep.accept().await.map(Incoming::Tcp),
+            Self::Dual { quic, tcp } => {
+                tokio::select! {
+                    inc = quic.accept() => inc.map(|i| Incoming::Quic(Box::new(i))),
+                    inc = tcp.accept() => inc.map(Incoming::Tcp),
+                }
+            }
         }
     }
 
@@ -125,6 +137,10 @@ impl Listener {
         match self {
             Self::Quic(ep) => ep.close(0u32.into(), reason),
             Self::Tcp(ep) => ep.close(reason),
+            Self::Dual { quic, tcp } => {
+                quic.close(0u32.into(), reason);
+                tcp.close(reason);
+            }
         }
     }
 
@@ -132,6 +148,9 @@ impl Listener {
         match self {
             Self::Quic(ep) => ep.wait_idle().await,
             Self::Tcp(ep) => ep.wait_idle().await,
+            Self::Dual { quic, tcp } => {
+                tokio::join!(quic.wait_idle(), tcp.wait_idle());
+            }
         }
     }
 }
@@ -479,14 +498,43 @@ impl AttemptLimiter {
     }
 }
 
+fn bind_dual(addr: SocketAddr, secret: &[u8; 32]) -> Result<Listener, TransportError> {
+    if addr.port() != 0 {
+        let tcp = tcp::TcpListenerEndpoint::bind(addr, secret)?;
+        let quic = build_quic_endpoint(addr, secret, true)?;
+        return Ok(Listener::Dual { quic, tcp });
+    }
+    const MAX_PORT_TRIES: usize = 16;
+    let mut last_err = None;
+    for _ in 0..MAX_PORT_TRIES {
+        let tcp = tcp::TcpListenerEndpoint::bind(addr, secret)?;
+        let bound = tcp.local_addr()?;
+        match build_quic_endpoint(bound, secret, true) {
+            Ok(quic) => return Ok(Listener::Dual { quic, tcp }),
+            Err(TransportError::Bind(err)) if err.kind() == io::ErrorKind::AddrInUse => {
+                last_err = Some(TransportError::Bind(err));
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        TransportError::Bind(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "could not bind matching TCP and UDP ephemeral port",
+        ))
+    }))
+}
+
 pub fn listen_with(
-    kind: TransportKind,
+    mode: impl Into<MasterTransport>,
     addr: SocketAddr,
     secret: &[u8; 32],
 ) -> Result<Listener, TransportError> {
-    match kind {
-        TransportKind::Quic => Ok(Listener::Quic(build_quic_endpoint(addr, secret, true)?)),
-        TransportKind::Tcp => Ok(Listener::Tcp(tcp::TcpListenerEndpoint::bind(addr, secret)?)),
+    match mode.into() {
+        MasterTransport::Quic => Ok(Listener::Quic(build_quic_endpoint(addr, secret, true)?)),
+        MasterTransport::Tcp => Ok(Listener::Tcp(tcp::TcpListenerEndpoint::bind(addr, secret)?)),
+        MasterTransport::Both => bind_dual(addr, secret),
     }
 }
 

@@ -5,7 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig, TransportKind};
+use arborsync_core::config::{
+    CheckoutConfig, MasterConfig, MasterTransport, SlaveAcl, SlaveConfig, TransportKind,
+};
 use arborsync_core::test_support::SyncSandbox;
 use arborsync_core::tune::TuneSpec;
 
@@ -169,7 +171,7 @@ impl DaemonPair {
         let master_cfg = MasterConfig {
             central_root: sandbox.central_root().to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
-            transport,
+            transport: transport.into(),
             master_key_path: master_key.to_string_lossy().into_owned(),
             db_path: sandbox.master_db().to_string_lossy().into_owned(),
             log_level: "info".into(),
@@ -473,4 +475,185 @@ fn tcp_leftover_overlap_pulls_master_copy() {
         || pair.log_tails(),
     );
     pair.kill_both();
+}
+
+#[test]
+fn mixed_quic_and_tcp_slaves_sync_through_one_master() {
+    let sandbox = SyncSandbox::new();
+    let alice_local = sandbox.add_checkout("dev-alice", "src");
+    let bob_local = sandbox.add_checkout("dev-bob", "src");
+    let master_key = sandbox.path().join("master/master.key");
+    let alice_key = sandbox.slave_root("dev-alice").join("slave.key");
+    let bob_key = sandbox.slave_root("dev-bob").join("slave.key");
+    let master_pub = keygen(&master_key);
+    let alice_pub = keygen(&alice_key);
+    let bob_pub = keygen(&bob_key);
+
+    fs::create_dir_all(sandbox.central_root().join("src")).expect("central src");
+
+    let master_cfg = MasterConfig {
+        central_root: sandbox.central_root().to_string_lossy().into_owned(),
+        listen_addr: "127.0.0.1:0".into(),
+        transport: MasterTransport::Both,
+        master_key_path: master_key.to_string_lossy().into_owned(),
+        db_path: sandbox.master_db().to_string_lossy().into_owned(),
+        log_level: "info".into(),
+        watcher_debounce_ms: 200,
+        rescan_interval_seconds: 3600,
+        status_interval_seconds: 0,
+        max_checkouts_per_slave: 100,
+        max_connections: 100,
+        max_connection_attempts_per_minute: 60,
+        control_socket: None,
+        control_socket_mode: None,
+        slaves: vec![
+            SlaveAcl {
+                id: "dev-alice".into(),
+                public_keys: vec![alice_pub],
+                allowed_prefixes: vec!["/src".into()],
+            },
+            SlaveAcl {
+                id: "dev-bob".into(),
+                public_keys: vec![bob_pub],
+                allowed_prefixes: vec!["/src".into()],
+            },
+        ],
+        tune: TuneSpec::default(),
+    };
+    let master_cfg_path = sandbox.master_config_path();
+    write_toml(&master_cfg_path, &master_cfg.to_toml().expect("master toml"));
+
+    let master_log = sandbox.path().join("master.log");
+    let alice_log = sandbox.path().join("alice.log");
+    let bob_log = sandbox.path().join("bob.log");
+
+    let mut master = KillOnDrop::new(spawn_logged(
+        &["master", "--config", master_cfg_path.to_str().expect("utf8")],
+        &master_log,
+    ));
+    let master_text = wait_log(
+        master.inner(),
+        &master_log,
+        "listening on ",
+        Duration::from_secs(10),
+    );
+    let master_addr = listen_addr(&master_text);
+
+    let make_slave_cfg = |id: &str, transport: TransportKind, key: &Path, local: &Path| {
+        let cfg = SlaveConfig {
+            slave_id: id.into(),
+            master_addr: master_addr.clone(),
+            transport,
+            slave_key_path: key.to_string_lossy().into_owned(),
+            master_public_keys: vec![master_pub.clone()],
+            db_path: sandbox.slave_db(id).to_string_lossy().into_owned(),
+            log_level: "info".into(),
+            max_checkouts_per_slave: 100,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 3600,
+            status_interval_seconds: 0,
+            peer_socket: None,
+            peer_socket_mode: None,
+            control_socket: None,
+            control_socket_mode: None,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: local.to_string_lossy().into_owned(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        let path = sandbox.slave_root(id).join("slave.toml");
+        write_toml(&path, &cfg.to_toml().expect("slave toml"));
+        path
+    };
+
+    let alice_cfg_path = make_slave_cfg("dev-alice", TransportKind::Quic, &alice_key, &alice_local);
+    let bob_cfg_path = make_slave_cfg("dev-bob", TransportKind::Tcp, &bob_key, &bob_local);
+
+    let mut alice = KillOnDrop::new(spawn_logged(
+        &["slave", "--config", alice_cfg_path.to_str().expect("utf8")],
+        &alice_log,
+    ));
+    let mut bob = KillOnDrop::new(spawn_logged(
+        &["slave", "--config", bob_cfg_path.to_str().expect("utf8")],
+        &bob_log,
+    ));
+    wait_log(alice.inner(), &alice_log, "connected to ", Duration::from_secs(10));
+    wait_log(bob.inner(), &bob_log, "connected to ", Duration::from_secs(10));
+
+    let logs = || {
+        format!(
+            "master:\n{}\nalice (quic):\n{}\nbob (tcp):\n{}",
+            fs::read_to_string(&master_log).unwrap_or_default(),
+            fs::read_to_string(&alice_log).unwrap_or_default(),
+            fs::read_to_string(&bob_log).unwrap_or_default(),
+        )
+    };
+
+    // 1. QUIC slave -> master -> TCP slave.
+    fs::write(alice_local.join("from-quic.txt"), b"hello-from-quic").unwrap();
+    wait_bytes(
+        &bob_local.join("from-quic.txt"),
+        b"hello-from-quic",
+        Duration::from_secs(20),
+        logs,
+    );
+
+    // 2. TCP slave -> master -> QUIC slave.
+    fs::write(bob_local.join("from-tcp.txt"), b"hello-from-tcp").unwrap();
+    wait_bytes(
+        &alice_local.join("from-tcp.txt"),
+        b"hello-from-tcp",
+        Duration::from_secs(20),
+        logs,
+    );
+
+    // 3. Master -> both QUIC and TCP slaves.
+    fs::write(sandbox.central_root().join("src/from-master.txt"), b"hello-from-master").unwrap();
+    wait_bytes(
+        &alice_local.join("from-master.txt"),
+        b"hello-from-master",
+        Duration::from_secs(20),
+        logs,
+    );
+    wait_bytes(
+        &bob_local.join("from-master.txt"),
+        b"hello-from-master",
+        Duration::from_secs(20),
+        logs,
+    );
+
+    // 4. Switch alice from QUIC to TCP against the same running master without restarting master.
+    drop(alice);
+    let alice_tcp_cfg_path =
+        make_slave_cfg("dev-alice", TransportKind::Tcp, &alice_key, &alice_local);
+    let alice_tcp_log = sandbox.path().join("alice-tcp.log");
+    let mut alice_tcp = KillOnDrop::new(spawn_logged(
+        &[
+            "slave",
+            "--config",
+            alice_tcp_cfg_path.to_str().expect("utf8"),
+        ],
+        &alice_tcp_log,
+    ));
+    wait_log(
+        alice_tcp.inner(),
+        &alice_tcp_log,
+        "connected to ",
+        Duration::from_secs(10),
+    );
+    fs::write(alice_local.join("after-switch.txt"), b"now-over-tcp").unwrap();
+    wait_bytes(
+        &bob_local.join("after-switch.txt"),
+        b"now-over-tcp",
+        Duration::from_secs(20),
+        || {
+            format!(
+                "{}\nalice (after switch to tcp):\n{}",
+                logs(),
+                fs::read_to_string(&alice_tcp_log).unwrap_or_default(),
+            )
+        },
+    );
 }

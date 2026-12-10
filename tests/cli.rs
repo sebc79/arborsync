@@ -5,7 +5,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig, TransportKind};
+use arborsync_core::config::{
+    CheckoutConfig, MasterConfig, MasterTransport, SlaveAcl, SlaveConfig, TransportKind,
+};
 use arborsync_core::test_support::SyncSandbox;
 use arborsync_core::tune::TuneSpec;
 
@@ -414,7 +416,7 @@ impl ConnectedPair {
         let master_cfg = MasterConfig {
             central_root: sandbox.central_root().to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
-            transport,
+            transport: MasterTransport::Both,
             master_key_path: master_key.to_string_lossy().into_owned(),
             db_path: sandbox.master_db().to_string_lossy().into_owned(),
             log_level: "info".into(),

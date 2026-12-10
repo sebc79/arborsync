@@ -594,7 +594,7 @@ impl<C: ContentHook> Master<C> {
         &self.central_root
     }
 
-    pub fn transport(&self) -> crate::config::TransportKind {
+    pub fn transport(&self) -> crate::config::MasterTransport {
         self.cfg.transport()
     }
 

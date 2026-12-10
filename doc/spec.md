@@ -54,7 +54,7 @@ Config is TOML only.
 - **Local paths on one slave must not overlap** (neither `/a` and `/a/b` nor identical paths). **Central prefixes on one slave may overlap** (e.g. `/src` → `/opt/src` and `/` → `/backup/central` on the same host).
 - Each checkout has its own index (metadata, directory hashes, last-synced hashes), updated by that checkout’s watcher and rescan.
 - Bidirectional: a change in any checkout CAS-applies on the master, then fans out to every other interested checkout (including another checkout on the originating slave).
-- Transport: QUIC/UDP (`transport = "quic"`, default) or TCP (`transport = "tcp"`), both authenticated with Noise `XX` and persisted X25519 static keys. Master authorizes the peer key against a slave ACL and restricts that slave to configured central prefixes.
+- Transport: QUIC/UDP and/or TCP, both authenticated with Noise `XX` and persisted X25519 static keys. By default (`transport = "both"`), the master listens on both UDP and TCP on `listen_addr` and serves mixed QUIC/UDP and TCP slaves concurrently; each slave selects `transport = "quic"` (default) or `transport = "tcp"`. Master authorizes the peer key against a slave ACL and restricts that slave to configured central prefixes.
 - Metadata: Unix mode (type + perms + setuid/setgid/sticky), mtime, size. Ignore UID/GID.
 - Conflicts: CAS on content hash. Live path always converges to the CAS winner. The loser’s bytes are written under a reserved, unsynced sidecar. mtime is preserved metadata, never an arbiter.
 - Daemonized, Rust-only, no extra processes.
@@ -67,7 +67,7 @@ Config is TOML only.
 
 - Watches `central_root`.
 - Maintains the global path-Merkle index (no checkout prefix).
-- Listens on a QUIC/UDP or TCP endpoint (`transport = "quic"` | `"tcp"`).
+- Listens on UDP and/or TCP (`transport = "both"` default, or `"quic"` / `"tcp"`).
 - Authenticates slaves by static public key; enforces prefix ACL.
 - Accepts `Subscribe` (checkout id + central prefix only; local paths stay on the slave).
 - On local change or accepted slave CAS: write the tree, recompute affected directory hashes, push to interested checkouts. Do not queue payloads for disconnected slaves.
@@ -431,9 +431,9 @@ A co-located client reads one snapshot from the slave's unix socket and then the
 
 ### 12. Transport
 
-- Transports: `transport = "quic"` (default, UDP via `quinn` 0.11 + `quinn-hyphae` 0.1) or `transport = "tcp"` (TCP with `hyphae-handshake` Noise XX + encrypted credit-based stream multiplexer). The hyphae **PSK modifier and QUIC 0-RTT are not implemented** — do not specify them.
+- Transports: master defaults to `transport = "both"` (binding both UDP and TCP on `listen_addr` so QUIC/UDP and TCP slaves connect concurrently on the same port), and can also be restricted to `"quic"` or `"tcp"`. Slaves select `transport = "quic"` (default, UDP via `quinn` 0.11 + `quinn-hyphae` 0.1) or `transport = "tcp"` (TCP with `hyphae-handshake` Noise XX + encrypted credit-based stream multiplexer). The hyphae **PSK modifier and QUIC 0-RTT are not implemented** — do not specify them.
 - Pattern: `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
-- Listen: UDP (`quic`) or TCP (`tcp`), default `0.0.0.0:8443`.
+- Listen: UDP and TCP (`both`, default), UDP only (`quic`), or TCP only (`tcp`), default `0.0.0.0:8443`.
 - Slave verifies master static key; master maps slave static key → ACL.
 - Unknown keys and `slave_id` mismatches are disconnects, rate-limited per source IP. A checkout `central` outside `allowed_prefixes` is `SubscribeReject` (not a disconnect and not a rate-limit hit).
 - Reconnect: exponential backoff, then `Subscribe` + reconcile. No 0-RTT, no replay of announces. The new session gets a new peer-report generation, so a late report from the previous task does not land on the new card. The directory for that slave goes back to `Waiting` until the master sends one.
@@ -490,7 +490,7 @@ A metadata change and its ancestor `DirNode` updates and `last_synced` write com
 ```toml
 central_root = "/central"
 listen_addr = "0.0.0.0:8443"
-transport = "quic"              # quic (default) | tcp
+transport = "both"              # both (default) | quic | tcp
 master_key_path = "/etc/arborsync/master.key"
 db_path = "/var/lib/arborsync/index.redb"
 log_level = "info"
