@@ -49,6 +49,10 @@ impl<C: ContentHook> Slave<C> {
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
         let key = (header.checkout_id.clone(), header.path.clone());
+        if self.is_inbound_blocked(&header.checkout_id, &header.path) {
+            self.pending.remove(&key);
+            return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
+        }
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
                 &header.checkout_id,
@@ -110,12 +114,18 @@ impl<C: ContentHook> Slave<C> {
         accepted_content: Option<ContentHash>,
         verified: apply::VerifiedContent,
     ) -> Result<Reply, SlaveError> {
+        if self.is_inbound_blocked(checkout_id, &path) {
+            return Ok(Reply::Send(Vec::new()));
+        }
         let previous = self.meta(checkout_id, &path)?;
         let live_now = self.live_meta(checkout_id, &path, previous.as_ref())?;
         if let Some(live) = &live_now {
             if live.kind == EntryKind::Dir && new.kind != EntryKind::Dir {
                 self.sidecar_dir_contents(checkout_id, &path)?;
-            } else if live.kind != EntryKind::Dir && live.content_hash != new.content_hash {
+            } else if live.kind != EntryKind::Dir
+                && live.content_hash != new.content_hash
+                && !self.suppress_sidecar(checkout_id, &path)
+            {
                 let agreed = self.last_synced_content(checkout_id, &path)?;
                 if accepted_content != Some(live.content_hash) && agreed != Some(live.content_hash)
                 {
@@ -135,7 +145,8 @@ impl<C: ContentHook> Slave<C> {
         self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
             apply::install_verified(local, relative, &new, previous.as_ref(), verified)
         })?;
-        Ok(Reply::Send(Vec::new()))
+        self.clear_convergence_cache(checkout_id);
+        Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
     }
 
     pub(super) fn on_signature_request(

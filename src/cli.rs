@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 
 use arborsync_core::path::CanonicalPath;
 
-use crate::{keygen, master, path_dump, recompute, restore, slave};
+use crate::{keygen, master, path_dump, recompute, recover, restore, slave};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -61,6 +61,11 @@ pub enum Command {
         /// Host path under the central root or a checkout, or a canonical path
         path: PathBuf,
     },
+    /// Online recovery from an authoritative slave and epoch fencing management
+    Recover {
+        #[command(subcommand)]
+        action: recover::RecoverAction,
+    },
 }
 
 impl Cli {
@@ -77,6 +82,7 @@ impl Cli {
             } => restore::run(resolve_config(config), source, prefix, pretend),
             Command::Recompute { config } => recompute::run(resolve_config(config)),
             Command::Path { config, path } => path_dump::run(resolve_config(config), path),
+            Command::Recover { action } => recover::run(action),
         }
     }
 }

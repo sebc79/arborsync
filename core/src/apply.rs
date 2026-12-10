@@ -556,6 +556,37 @@ impl VerifiedContent {
     }
 }
 
+struct WidenParentGuard {
+    dir: PathBuf,
+    orig_mode: u32,
+}
+
+impl WidenParentGuard {
+    fn widen_if_needed(dir: &Path) -> Result<Option<Self>, ApplyError> {
+        let md = match fs::symlink_metadata(dir) {
+            Ok(md) if md.file_type().is_dir() => md,
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(at(dir)(err)),
+        };
+        let orig = md.mode() & 0o7777;
+        if (orig & 0o700) == 0o700 {
+            return Ok(None);
+        }
+        let orig = make_dir_owner_rwx(dir)?;
+        Ok(Some(Self {
+            dir: dir.to_path_buf(),
+            orig_mode: orig,
+        }))
+    }
+}
+
+impl Drop for WidenParentGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.dir, Permissions::from_mode(self.orig_mode));
+    }
+}
+
 fn publish_tmp_file(
     tmp: &Path,
     target: &Path,
@@ -566,6 +597,10 @@ fn publish_tmp_file(
     if let Some(parent) = target.parent() {
         create_dir_all_with_mode(parent, 0o755, defer.as_deref_mut())?;
     }
+    let _widen = match target.parent() {
+        Some(parent) => WidenParentGuard::widen_if_needed(parent)?,
+        None => None,
+    };
     fs::set_permissions(tmp, Permissions::from_mode(meta.mode & 0o7777)).map_err(at(tmp))?;
     filetime::set_file_mtime(tmp, file_time(meta.mtime_ns)).map_err(at(tmp))?;
     fs::rename(tmp, target).map_err(at(target))?;
@@ -631,6 +666,16 @@ fn stage_symlink_target_inner(
             return Err(err);
         }
     }
+    let _widen = match target.parent() {
+        Some(parent) => match WidenParentGuard::widen_if_needed(parent) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        },
+        None => None,
+    };
     if let Err(err) = fs::rename(&tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(at(target)(err));
@@ -974,6 +1019,12 @@ fn create_dir_all_with_mode(
         return Ok(());
     }
     let last_idx = missing.len() - 1;
+    let _widen_existing = missing
+        .last()
+        .and_then(|first| first.parent())
+        .map(WidenParentGuard::widen_if_needed)
+        .transpose()?
+        .flatten();
     for (i, created) in missing.iter().rev().enumerate() {
         match fs::create_dir(created) {
             Ok(()) => {}
@@ -1040,6 +1091,11 @@ fn remove_live_inner(
         return sync_or_defer_dir(central_root, defer);
     }
     let host = host_in_root(central_root, path)?;
+    let _widen_parent = host
+        .parent()
+        .map(WidenParentGuard::widen_if_needed)
+        .transpose()?
+        .flatten();
     remove_path_tree(&host, false, true)?;
     sync_or_defer_parent(&host, defer)
 }
@@ -1645,5 +1701,46 @@ mod tests {
             fs::read_link(root.join("link")).unwrap().as_os_str().as_bytes(),
             target
         );
+    }
+
+    #[test]
+    fn write_replace_and_remove_succeed_inside_readonly_0555_parent_and_restore_mode() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let ro_dir = root.join("ro");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
+
+        let body1 = b"first";
+        let meta1 = FileMetadata::file(body1.len() as u64, 1_700_000_000, 0o100644, hash_bytes(body1));
+        replace_live(
+            &root,
+            &CanonicalPath::parse("/ro/a.txt").unwrap(),
+            &meta1,
+            body1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs::read(ro_dir.join("a.txt")).unwrap(), body1);
+        assert_eq!(fs::symlink_metadata(&ro_dir).unwrap().mode() & 0o777, 0o555);
+
+        let body2 = b"second-bytes";
+        let meta2 = FileMetadata::file(body2.len() as u64, 1_700_000_001, 0o100644, hash_bytes(body2));
+        replace_live(
+            &root,
+            &CanonicalPath::parse("/ro/a.txt").unwrap(),
+            &meta2,
+            body2,
+            Some(&meta1),
+        )
+        .unwrap();
+        assert_eq!(fs::read(ro_dir.join("a.txt")).unwrap(), body2);
+        assert_eq!(fs::symlink_metadata(&ro_dir).unwrap().mode() & 0o777, 0o555);
+
+        remove_live(&root, &CanonicalPath::parse("/ro/a.txt").unwrap()).unwrap();
+        assert!(!ro_dir.join("a.txt").exists());
+        assert_eq!(fs::symlink_metadata(&ro_dir).unwrap().mode() & 0o777, 0o555);
+
+        fs::set_permissions(&ro_dir, Permissions::from_mode(0o755)).unwrap();
     }
 }

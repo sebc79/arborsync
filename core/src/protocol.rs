@@ -4,6 +4,9 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::merkle::DirChild;
 use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, EntryName};
+use crate::recovery::{
+    CheckoutEpochReport, ClearedEpoch, EpochId, PreviewChange, RecoveryClaim, RecoveryEntry,
+};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// First Noise payload / preamble. Hyphae has no ALPN.
@@ -172,6 +175,53 @@ pub enum ProtocolMessage {
     },
     RestoreEpochs {
         epochs: Vec<RestoreEpoch>,
+    },
+    /// Master -> Slave: active recoveries, sealed epochs, aborts, or dry-run preview requests.
+    /// Appended after `RestoreEpochs` so discriminants 0..=15 stay valid.
+    RecoveryState {
+        entries: Vec<RecoveryEntry>,
+    },
+    /// Slave -> Master: applied epoch inventory and any armed recovery-source claims.
+    EpochReport {
+        checkouts: Vec<CheckoutEpochReport>,
+        claims: Vec<RecoveryClaim>,
+    },
+    /// Authoritative slave -> Master: create or force-replace a path under an active recovery.
+    RecoveryPush {
+        checkout_id: String,
+        epoch_id: EpochId,
+        path: CanonicalPath,
+        new: FileMetadata,
+    },
+    /// Authoritative slave -> Master: force-delete a path (optionally recursively) under recovery.
+    RecoveryDelete {
+        checkout_id: String,
+        epoch_id: EpochId,
+        path: CanonicalPath,
+        recursive: bool,
+    },
+    /// Slave -> Master: exact subtree root + existence + rescan completion for recovery/epoch checks.
+    RecoveryRootReport {
+        checkout_id: String,
+        epoch_id: EpochId,
+        path: CanonicalPath,
+        root: Option<SubtreeRoot>,
+        rescan_complete: bool,
+    },
+    /// Master -> Slave: explicit server confirmation that listed sealed epochs are cleared.
+    EpochCleared {
+        checkout_id: String,
+        epochs: Vec<ClearedEpoch>,
+    },
+    /// Authoritative slave -> Master: result of a read-only dry-run recovery preview.
+    RecoveryPreviewResult {
+        checkout_id: String,
+        preview_id: EpochId,
+        prefix: CanonicalPath,
+        creates: u64,
+        replaces: u64,
+        deletes: u64,
+        sample: Vec<PreviewChange>,
     },
 }
 

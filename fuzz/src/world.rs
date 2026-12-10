@@ -381,6 +381,8 @@ impl World {
             max_checkouts_per_slave: 100,
             max_connections: 100,
             max_connection_attempts_per_minute: 60,
+            control_socket: None,
+            control_socket_mode: None,
             slaves: acls,
             tune: TuneSpec::default(),
         };
@@ -821,6 +823,8 @@ impl World {
             status_interval_seconds: 1,
             peer_socket: Some(draft.peer_socket.to_string_lossy().into_owned()),
             peer_socket_mode: Some("660".into()),
+            control_socket: None,
+            control_socket_mode: None,
             checkouts: vec![CheckoutConfig {
                 id: "src".into(),
                 central: draft.central.clone(),

@@ -33,6 +33,9 @@ impl<C: ContentHook> Master<C> {
                 format!("{} is not under the subscribed central", to.as_str()),
             )));
         }
+        if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&from, &to]) {
+            return Ok(Reply::Send(msg));
+        }
         if self.overlaps_wipe(&from) || self.overlaps_wipe(&to) {
             return Ok(Reply::Send(ProtocolMessage::error("wiping", from.as_str())));
         }

@@ -160,7 +160,7 @@ fn read_exact(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), PeerError> 
     }
 }
 
-fn bind_unix_socket_with_mode(
+pub(crate) fn bind_unix_socket_with_mode(
     socket: &Path,
     mode: u32,
 ) -> io::Result<std::os::unix::net::UnixListener> {

@@ -1,49 +1,114 @@
-# Restore a prefix from a directory
+# Recovery and Restore
 
-Use this when the central tree has the wrong bytes and you have a directory that is the tree you want. That directory is the prefix. Extract an archive yourself before you start. `arborsync restore` does not open tar files.
+There are two ways to replace a central prefix from an authoritative copy:
 
-`--prefix /` is the whole central tree. A path outside the prefix stays on disk and in the index.
+1. **Online recovery (`arborsync recover`)** — recommended when a slave already holds the authoritative checkout and central or other slaves have drifted. Runs over QUIC with no master downtime, no TOML edits, two-key mutual consent, dry-run preview, automatic sealing, live propagation to followers, and server-side epoch fencing against stale or newly added slaves.
+2. **Offline directory restore (`arborsync restore`)** — for cold restores from a local backup archive on the master host while the master is stopped. Seals the same monotonic epoch table so stale slaves are fenced on reconnect.
 
-After the first restore, every slave has to run this version. A slave binary that does not know `RestoreEpochs` logs a bad frame and disconnects. It does not put the deleted files back.
+---
 
-## Stop the daemons
+## Online recovery from an authoritative slave (`arborsync recover`)
 
-Stop the master. If a slave is older than this version, stop it too. Slaves on this version can stay up. They converge after the master starts again.
+### How it protects your data
 
-## Extract the archive
+- **Authoritative slave shield:** Once `arborsync recover push` runs on the authoritative slave, that checkout immediately refuses all central mutations (`FileAnnounce`, `Delete`, `Rename`, `CasReject`, bulk apply, and legacy `RestoreEpochs`) overlapping the prefix. The shield is persisted in `cache.redb` and survives disconnects, reconnects, reloads, and restarts until recovery seals or you run `arborsync recover cancel`.
+- **Two-key consent (either order):** Neither side mutates anything until both the slave (`recover push`) and the master (`recover start`) agree on `(slave_id, checkout_id, prefix, token)`.
+- **Exclusive writer on master:** While recovery is active on `prefix`, master rejects steady-state writes (`FileAnnounce`, `Delete`, `Rename`, and in-flight bulks) from every other slave/checkout overlapping `prefix` (`recovery_in_progress`), and pauses central's own local watcher/rescan on `prefix`. Unrelated prefixes continue syncing normally.
+- **Live propagation + Merkle convergence:** Accepted recovery pushes and deletes fan out to connected followers immediately. When the authoritative slave proves Merkle convergence (fresh rescan complete, zero pending bulks/wipes, optional subtree root equal to central), master seals the epoch and broadcasts `Sealed` on a priority lane that is never dropped by fan-out backpressure.
+- **Server-enforced epoch fencing:** Every sealed epoch has a random 128-bit `epoch_id` and monotonic `seq`. Until a slave proves Merkle convergence on that epoch, master rejects its writes with `epoch_unapplied` — blocking offline stale slaves (including ABA CAS races), old binaries that do not send `EpochReport`, VM snapshot rollbacks, and copied `cache.redb` files via dual verification (`slave_epochs` on master + `applied_recovery` on slave).
+- **Quarantine for brand-new non-empty checkouts:** A newly added checkout with no sync history under the recovered prefix behaves safely:
+  - Empty local directory → automatically pulls central's recovered tree and unlocks.
+  - Non-empty local directory → **quarantined** (neither central nor local disk is touched) until you run `arborsync recover adopt-central` (pull central, saving local files to `.arborsync-conflicts/` unless `--no-sidecar`) or `arborsync recover push` (declare it authoritative instead).
 
-If the good tree is in an archive, extract it to a directory. The next command reads that directory.
+### Standard procedure
 
-## Run restore
+#### 1. Arm the authoritative slave (works live or while stopped)
 
+```bash
+arborsync recover push --checkout src
+# Optional: restrict to a sub-prefix or pick an explicit token:
+# arborsync recover push --checkout src --prefix /src/app --token rec-1234abcd
 ```
+
+The command immediately shields the checkout against central changes and prints a confirmation token and the exact `recover start` command to run on the master.
+
+#### 2. (Optional) Dry-run preview on master
+
+```bash
+arborsync recover start \
+  --slave dev-alice --checkout src --prefix /src --token rec-xxxxxxxx --dry-run
+```
+
+Walks the Merkle difference read-only and prints create/replace/delete counts and a sample of affected paths without modifying central or any slave.
+
+#### 3. Start recovery on master (and wait for convergence)
+
+```bash
+arborsync recover start \
+  --slave dev-alice --checkout src --prefix /src --token rec-xxxxxxxx \
+  --wait --include-connected-slaves
+```
+
+- Omit `--wait` to return immediately and monitor with `arborsync recover status` or `arborsync recover wait --prefix /src --include-connected-slaves`.
+- Pass `--hold` to pause at `phase=converged` so you can inspect central before sealing manually with `arborsync recover finish --prefix /src`.
+- You may also run `recover start` on master **before** running `recover push` on the slave; master locks `prefix` against all other slaves and waits at `waiting-for-source` until the authoritative slave arms with the matching token.
+
+#### 4. Monitor status and per-slave epochs
+
+```bash
+arborsync recover status                # auto-detects master.toml or slave.toml
+arborsync recover epochs                # master: all active/sealed epochs and per-slave state
+```
+
+Both commands talk to the daemon's local Unix `control_socket` (`control.sock` beside `db_path`, mode `0600`) and fall back to reading a snapshot of `db_path` when the daemon is stopped. Active recoveries, fences, and quarantines also appear as `recovery=...` on the periodic `status` log line.
+
+#### 5. Resolve a quarantined brand-new checkout
+
+If `arborsync recover status` shows a newly added checkout as `quarantined`:
+
+```bash
+# Discard/sidecar its local files and adopt central's recovered tree:
+arborsync recover adopt-central --checkout src
+# (Pass --no-sidecar to skip copying local conflicts to .arborsync-conflicts/)
+```
+
+#### 6. Abort or cancel
+
+```bash
+# On master:
+arborsync recover abort --prefix /src                 # succeeds cleanly if 0 writes landed
+arborsync recover abort --prefix /src --seal-partial  # seal central's current partial tree
+arborsync recover abort --prefix /src --resume-steady # release lock and resume 3-way CAS
+
+# On the authoritative slave (after abort, the slave stays shielded until explicitly cancelled):
+arborsync recover cancel --checkout src
+```
+
+If an older offline `arborsync restore` was interrupted mid-copy, `arborsync recover abort --prefix /src` also clears the stuck `Replacing` mark while master is stopped.
+
+---
+
+## Offline restore from a directory (`arborsync restore`)
+
+Use this when the master is stopped and you have a local directory or extracted backup archive on the master host. `arborsync restore` does not open tar files.
+
+`--prefix /` is the whole central tree. Paths outside the prefix stay untouched on disk and in the index.
+
+### Stop the master and run restore
+
+```bash
 arborsync restore --config /etc/arborsync/master.toml --source /tmp/good-src --prefix /src
 ```
 
-`--source` is the directory that becomes `--prefix`. A file `source/foo` is written to `{prefix}/foo`. Omit `--prefix` to restore `/`.
+- `--source` is the directory that becomes `--prefix` (`source/foo` → `{prefix}/foo`). Omit `--prefix` to restore `/`.
+- The command prints the prefix, generation, and copy/replace/delete counts, and seals an epoch in both `restore_epochs` and `recovery_epochs` so reconnecting slaves are fenced server-side until they converge.
+- If the master is still running, the command fails and tells you to stop the master.
+- If interrupted mid-copy, re-run `arborsync restore` (keeps the same generation) or run `arborsync recover abort --prefix /src` to clear the interrupted mark.
 
-The command prints the prefix, the generation, and how many paths it copied, replaced, and deleted. A second run of the same tree prints that the prefix already matches.
+### Preview what a slave would pull (`--pretend`)
 
-If the master is still running, the command fails and tells you to stop the master.
-
-If the command stops while files are still copying, run it again before you start the master. The retry keeps the generation it already chose. The master does not start while that prefix is still replacing.
-
-## See what a slave would pull
-
-```
+```bash
 arborsync restore --config /etc/arborsync/master.toml --source /tmp/good-src --prefix /src --pretend
 ```
 
-`--pretend` writes nothing. It does not need the master to be stopped.
-
-The lines are the paths a slave would take from central if its checkout were `--source` and `last_synced` matched those files. `replace /src/foo` is a file or symlink whose `FileNode` differs. `delete /src/old` is a path only on central. A file that exists only in `--source` is not listed. That slave would upload it.
-
-No lines means that slave would only push and would pull nothing. You do not need `restore` for this prefix.
-
-## Start the master
-
-Start the master with the same config as before.
-
-## What you should see
-
-Slaves drop extra files under the prefix, replace changed bytes, and pull missing files. A slave binary that does not know `RestoreEpochs` logs a bad frame and disconnects. Upgrade it and start it again.
+`--pretend` writes nothing and does not require stopping the master. It lists paths a slave holding `--source` would pull (`replace` or `delete`) if connected without restoring. No output means that slave would only push.

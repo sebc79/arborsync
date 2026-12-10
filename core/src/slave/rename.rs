@@ -11,6 +11,7 @@ use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, confine_host, strip_central};
 use crate::protocol::ProtocolMessage;
 
+use super::recovery::OutboundMode;
 use super::{HandlePlan, RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved};
 
 impl<C: ContentHook> Slave<C> {
@@ -24,6 +25,11 @@ impl<C: ContentHook> Slave<C> {
     ) -> Result<HandlePlan, SlaveError> {
         if self.reserved_inbound(&checkout_id, &from)?
             || self.reserved_inbound(&checkout_id, &to)?
+        {
+            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
+        }
+        if self.is_inbound_blocked(&checkout_id, &from)
+            || self.is_inbound_blocked(&checkout_id, &to)
         {
             return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
         }
@@ -76,7 +82,10 @@ impl<C: ContentHook> Slave<C> {
                     Some(file_node(&to_new)),
                     Some(to_new.content_hash),
                 )?;
-                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+                self.clear_convergence_cache(&checkout_id);
+                Ok(HandlePlan::Reply(Reply::Send(
+                    self.maybe_emit_convergence_reports()?,
+                )))
             }
             RenameAction::CreateAtTo => {
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash)?;
@@ -135,7 +144,10 @@ impl<C: ContentHook> Slave<C> {
                 self.remove_path(checkout_id, &to, to_local)?;
             }
             self.apply_rename(checkout_id, from, to, to_new)?;
-            Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+            self.clear_convergence_cache(checkout_id);
+            Ok(HandlePlan::Reply(Reply::Send(
+                self.maybe_emit_convergence_reports()?,
+            )))
         } else {
             if from_local.is_some_and(|local| local.kind == EntryKind::Dir) {
                 self.sidecar_dir_contents(checkout_id, &from)?;
@@ -168,7 +180,7 @@ impl<C: ContentHook> Slave<C> {
             return Err(err.into());
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        self.index_ancestors(checkout_id, &to)?;
+        self.index_ancestors(checkout_id, &to, index::LastSynced::AdoptLeaf)?;
         self.rename_index(&ck, &from, &to, &to_new, index::LastSynced::AdoptLeaf)?;
         Ok(())
     }
@@ -194,8 +206,8 @@ impl<C: ContentHook> Slave<C> {
         if from == to || from.covers(&to) || to.covers(&from) {
             return self.note_changed(checkout_id, to);
         }
-        if self.overlaps_unapplied_epoch(checkout_id, &from)
-            || self.overlaps_unapplied_epoch(checkout_id, &to)
+        if self.outbound_mode(checkout_id, &from) != OutboundMode::Steady
+            || self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
         {
             self.checkout_mut(checkout_id)?.inflight.disarm(&from);
             let mut plan = HashPlan::send(self.reconcile_delete(checkout_id, &from)?);
@@ -245,7 +257,7 @@ impl<C: ContentHook> Slave<C> {
         }
 
         let ck = self.checkout(checkout_id)?.id.clone();
-        self.index_ancestors(checkout_id, &to)?;
+        self.index_ancestors(checkout_id, &to, index::LastSynced::Keep)?;
         self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
         self.pending_renames.insert(
             (checkout_id.into(), from.clone()),

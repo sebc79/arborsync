@@ -27,7 +27,7 @@ struct StagedLocal {
 
 impl<C: ContentHook> Master<C> {
     pub fn plan_local(&mut self, event: LocalEvent) -> Result<HashPlan, MasterError> {
-        if self.event_inside_wipe(&event) {
+        if self.event_inside_wipe(&event) || self.event_under_active_recovery(&event) {
             self.status.local(None);
             return Ok(HashPlan::default());
         }
@@ -72,7 +72,7 @@ impl<C: ContentHook> Master<C> {
             let HashKey::Central(path) = done.key else {
                 continue;
             };
-            if self.inside_wipe(&path) {
+            if self.inside_wipe(&path) || self.path_under_active_recovery(&path) {
                 continue;
             }
             if staged_paths.contains(&path) {
@@ -138,7 +138,7 @@ impl<C: ContentHook> Master<C> {
 
         self.commit_staged_local(staged)?;
         for path in recheck {
-            if !self.inside_wipe(&path) {
+            if !self.inside_wipe(&path) && !self.path_under_active_recovery(&path) {
                 plan.append(self.note_changed(path)?);
             }
         }
@@ -261,6 +261,7 @@ impl<C: ContentHook> Master<C> {
 
         for (path, previous) in &indexed {
             if self.inside_wipe(path)
+                || self.path_under_active_recovery(path)
                 || walk.ready.contains_key(path)
                 || hashing.contains(path)
                 || ancestor_removed(path, &removed_dirs)
@@ -282,7 +283,7 @@ impl<C: ContentHook> Master<C> {
         }
 
         for (path, found) in &walk.ready {
-            if self.inside_wipe(path) {
+            if self.inside_wipe(path) || self.path_under_active_recovery(path) {
                 continue;
             }
             let current = indexed.get(path);
@@ -353,7 +354,7 @@ impl<C: ContentHook> Master<C> {
         let HashKey::Central(path) = &need.key else {
             return Ok(true);
         };
-        if self.inside_wipe(path) {
+        if self.inside_wipe(path) || self.path_under_active_recovery(path) {
             return Ok(false);
         }
         let host = canonical_to_host(&self.central_root, path);
@@ -365,8 +366,19 @@ impl<C: ContentHook> Master<C> {
         }
     }
 
+    fn event_under_active_recovery(&self, event: &LocalEvent) -> bool {
+        match event {
+            LocalEvent::Changed(path) | LocalEvent::Metadata(path) | LocalEvent::Removed(path) => {
+                self.path_under_active_recovery(path)
+            }
+            LocalEvent::Renamed { from, to } => {
+                self.path_under_active_recovery(from) || self.path_under_active_recovery(to)
+            }
+        }
+    }
+
     pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
-        if path.has_reserved_root_name() {
+        if path.has_reserved_root_name() || self.path_under_active_recovery(&path) {
             return Ok(HashPlan::default());
         }
         let host = canonical_to_host(&self.central_root, &path);

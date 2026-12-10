@@ -95,9 +95,11 @@ impl<C: ContentHook> Master<C> {
         peer: [u8; 32],
         header: BulkHeader,
     ) -> Result<ApplyBulkPlan, MasterError> {
-        if let Err(msg) = self.check_session_path(&peer, &header.checkout_id, &header.path, true) {
-            return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
-        }
+        let (session, checkout) =
+            match self.check_session_path(&peer, &header.checkout_id, &header.path, true) {
+                Ok(pair) => pair,
+                Err(msg) => return Ok(ApplyBulkPlan::Done(Reply::Send(msg))),
+            };
         let key = (peer, header.checkout_id.clone(), header.path.clone());
         if self.overlaps_wipe(&header.path) {
             self.pending.remove(&key);
@@ -107,22 +109,40 @@ impl<C: ContentHook> Master<C> {
             ))));
         }
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
+            if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&header.path]) {
+                return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
+            }
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
                 &header.checkout_id,
                 &header.path,
                 header.want_hash,
             )?));
         };
+        let recovery_epoch = entry.extra.recovery_epoch.clone();
+        let entry_kind = entry.new.kind;
         let kind_changed = entry
             .extra
             .previous
             .as_ref()
-            .is_some_and(|prev| prev.kind != entry.new.kind);
+            .is_some_and(|prev| prev.kind != entry_kind);
+        if let Some((_, epoch_id)) = recovery_epoch {
+            if let Err(msg) =
+                self.check_recovery_source_write(&session.slave, &checkout, epoch_id, &header.path)
+            {
+                self.pending.remove(&key);
+                return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
+            }
+        } else if let Some(msg) =
+            self.check_steady_write(&session.slave, &checkout, &[&header.path])
+        {
+            self.pending.remove(&key);
+            return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
+        }
         let host = canonical_to_host(&self.central_root, &header.path);
         let job = ApplyBulkJob::prepare(
             key,
             &header,
-            entry.new.kind,
+            entry_kind,
             self.central_root.clone(),
             &host,
             kind_changed,
@@ -139,9 +159,10 @@ impl<C: ContentHook> Master<C> {
             ApplyBulkOutcome::Ready { key, .. } => (key.0, key.1.clone(), key.2.clone()),
             ApplyBulkOutcome::Failed { key, .. } => (key.0, key.1.clone(), key.2.clone()),
         };
-        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
-            return Ok(Reply::Send(msg));
-        }
+        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
+            Ok(pair) => pair,
+            Err(msg) => return Ok(Reply::Send(msg)),
+        };
         if self.overlaps_wipe(&path) {
             self.pending.remove(&(key_peer, checkout_id, path.clone()));
             return Ok(Reply::Send(ProtocolMessage::error("wiping", path.as_str())));
@@ -159,15 +180,36 @@ impl<C: ContentHook> Master<C> {
         }
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
+                let recovery_prefix =
+                    if let Some((ref prefix, epoch_id)) = entry.extra.recovery_epoch {
+                        if let Err(msg) = self.check_recovery_source_write(
+                            &session.slave,
+                            &checkout,
+                            epoch_id,
+                            &entry.path,
+                        ) {
+                            return Ok(Reply::Send(msg));
+                        }
+                        Some(prefix.clone())
+                    } else {
+                        if let Some(msg) =
+                            self.check_steady_write(&session.slave, &checkout, &[&entry.path])
+                        {
+                            return Ok(Reply::Send(msg));
+                        }
+                        None
+                    };
                 let live = self.meta(&entry.path)?;
-                if let Some(reject) = self.check_cas_replace(
-                    &entry.checkout_id,
-                    &entry.path,
-                    live.as_ref(),
-                    entry.extra.basis,
-                    entry.new.kind,
-                )? {
-                    return Ok(Reply::Send(reject));
+                if recovery_prefix.is_none() {
+                    if let Some(reject) = self.check_cas_replace(
+                        &entry.checkout_id,
+                        &entry.path,
+                        live.as_ref(),
+                        entry.extra.basis,
+                        entry.new.kind,
+                    )? {
+                        return Ok(Reply::Send(reject));
+                    }
                 }
                 self.publish_with(&entry.path, &entry.new, |root| {
                     apply::install_verified(
@@ -184,6 +226,9 @@ impl<C: ContentHook> Master<C> {
                     Some(&entry.new),
                     live.as_ref(),
                 )?;
+                if let Some(prefix) = recovery_prefix {
+                    self.bump_recovery_writes(&prefix)?;
+                }
                 Ok(Reply::Send(ProtocolMessage::CasAccept {
                     checkout_id: entry.checkout_id,
                     path: entry.path,

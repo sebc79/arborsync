@@ -9,6 +9,7 @@ mod inflight;
 
 pub mod bottleneck;
 pub mod config;
+pub mod control;
 pub mod hash;
 pub mod hashing;
 pub mod keys;
@@ -19,6 +20,7 @@ pub mod path;
 pub mod peers;
 pub mod protocol;
 pub mod reconcile;
+pub mod recovery;
 pub mod restore;
 pub mod slave;
 pub mod status;

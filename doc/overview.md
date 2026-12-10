@@ -140,8 +140,9 @@ Tightening `allowed_prefixes` drops those checkouts from interest and leaves the
 | Stat, hash, skip devices | `core/src/meta.rs` |
 | One-batch leaf plus ancestors | `core/src/index.rs` |
 | redb tables | `core/src/storage.rs` |
-| CAS, fan-out, roster | `core/src/master.rs` |
-| Announce, apply, walk | `core/src/slave.rs` |
+| CAS, fan-out, roster, recovery | `core/src/master/` |
+| Announce, apply, walk, recovery | `core/src/slave/` |
+| Recovery types & local control socket | `core/src/recovery.rs`, `core/src/control.rs` |
 | Walk table only | `core/src/reconcile.rs` |
 | Tmp, rename, sidecar | `core/src/apply.rs` |
 | `copia` signature and patch | `core/src/transfer.rs` |
@@ -177,5 +178,5 @@ A directory create that lands while children are already on disk walks those chi
 | Fan-out and reconcile triggers | [`pushing-updates.md`](pushing-updates.md) |
 | Frames, XX, streams | [`quic-transport.md`](quic-transport.md) |
 | TOML, reload, env | [`configuration.md`](configuration.md) |
-| Restore a prefix | [`restoring.md`](restoring.md) |
+| Recover or restore a prefix | [`restoring.md`](restoring.md) |
 | Run a private campaign | [`fuzzing.md`](fuzzing.md) |

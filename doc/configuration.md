@@ -15,6 +15,8 @@ Normative source: `spec.md` §14. TOML only. No YAML, no templating, no include 
 arborsync master [--config PATH]
 arborsync slave  [--config PATH]
 arborsync keygen [--out PATH]
+arborsync restore [--config PATH] --source DIR [--prefix /] [--pretend]
+arborsync recover <push|cancel|adopt-central|start|finish|abort|status|wait|epochs>
 arborsync recompute [--config PATH]
 arborsync path [--config PATH] PATH
 ```
@@ -38,6 +40,8 @@ status_interval_seconds = 5           # 0 disables, max 3600
 max_checkouts_per_slave = 100
 max_connections = 100
 max_connection_attempts_per_minute = 60
+# control_socket = "/var/lib/arborsync/control.sock"
+# control_socket_mode = "600"         # octal. Omitted means 600 (owner-only).
 
 # [tune.hashing]
 # workers = "nproc"                 # or 1–256. Omit the table for this default.
@@ -72,6 +76,8 @@ rescan_interval_seconds = 60          # at least 1
 status_interval_seconds = 5           # 0 disables, max 3600
 # peer_socket = "/var/cache/arborsync/peers.sock"
 # peer_socket_mode = "660"              # octal. Omitted means 660. Not a metrics port.
+# control_socket = "/var/cache/arborsync/control.sock"
+# control_socket_mode = "600"           # octal. Omitted means 600 (owner-only).
 
 # [tune.hashing]
 # workers = "nproc"                   # or 1–256. Omit the table for this default.
@@ -89,6 +95,8 @@ A `/` checkout on `dev-alice` is rejected (her ACL is `/src` and `/docs`). Full-
 Required: `slave_id`, `master_addr`, `slave_key_path`, `master_public_keys`, `checkouts` (may be empty: the process idles until the config watch adds some).
 
 `peer_socket` is optional. Omitted, the slave binds `peers.sock` beside `db_path`. `peer_socket_mode` is an octal string. Omitted, the mode is `0660`, so the slave's group can connect. `600` is owner-only. A client needs write permission on the socket. A leftover socket at that path is removed before bind. Bind failure is logged and sync continues. The socket is not a metrics port. Changing the path or the mode requires a restart.
+
+`control_socket` is optional on both master and slave. Omitted, each daemon binds `control.sock` beside its `db_path`. `control_socket_mode` is an octal string defaulting to `0600` (owner-only). `arborsync recover` uses this local Unix socket to control live recoveries without editing TOML or restarting daemons. Changing `control_socket` or `control_socket_mode` requires a restart.
 
 `local` paths are created if missing (`0o755`) and canonicalized at `Slave::open`. Parse checks tilde-expanded paths and `canonicalize`s a local that already exists. `Slave::open` and checkout-add reload reject `LocalOverlap` on the resolved paths. `id` unique. `central` absolute canonical (see `subscriptions.md`).
 
@@ -120,7 +128,7 @@ Both knobs apply on SIGHUP. Hash admission and leftover `kick` read `Loaded*` af
 
 **Applied live:** `log_level`, `max_connection_attempts_per_minute`, `max_connections` (affects new accepts), `[[slaves]]` (add/remove rows, change `allowed_prefixes`, add rotation keys), slave `master_public_keys`, slave `checkouts` (add/remove per `spec.md` §3), debounce, rescan, and status intervals (the next window uses the new value), `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`. Watcher restart is only for debounce or rescan. A status interval change is read on the next tick. A worker or inflight change is read on the next hash admission or leftover `kick`.
 
-**Requires restart:** `listen_addr`, `db_path`, `central_root`, `master_addr`, `*_key_path`, slave `slave_id`, slave `peer_socket`, and slave `peer_socket_mode`.
+**Requires restart:** `listen_addr`, `db_path`, `central_root`, `master_addr`, `*_key_path`, `control_socket`, `control_socket_mode`, slave `slave_id`, slave `peer_socket`, and slave `peer_socket_mode`.
 
 SIGHUP reloads this file. It does not start reconcile.
 

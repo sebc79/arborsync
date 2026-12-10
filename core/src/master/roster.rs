@@ -69,6 +69,7 @@ pub(super) struct LiveSlave {
     pub(super) peer: [u8; 32],
     pub(super) session_id: Option<u64>,
     pub(super) checkouts: HashMap<CheckoutName, CanonicalPath>,
+    pub(super) priority: Vec<ProtocolMessage>,
     pub(super) outbox: Waiting<u64, ProtocolMessage>,
     pub(super) next_seq: u64,
     pub(super) writable: bool,
@@ -152,6 +153,7 @@ impl Roster {
                 peer,
                 session_id,
                 checkouts,
+                priority: Vec::new(),
                 outbox: Waiting::new(Stage::Fanout),
                 next_seq: 0,
                 writable: true,
@@ -218,6 +220,10 @@ impl Roster {
         self.by_peer.get(peer)
     }
 
+    pub(super) fn peer_of(&self, slave: &SlaveId) -> Option<[u8; 32]> {
+        self.by_slave.get(slave).map(|live| live.peer)
+    }
+
     pub(super) fn checkout_central(
         &self,
         peer: &[u8; 32],
@@ -260,6 +266,27 @@ impl Roster {
         }
     }
 
+    /// Enqueue a high-priority recovery control frame that is never dropped by
+    /// fan-out backpressure (`set_writable(false)`).
+    pub(super) fn push_priority(&mut self, slave: &SlaveId, msg: ProtocolMessage) {
+        let Some(live) = self.by_slave.get_mut(slave) else {
+            return;
+        };
+        live.priority.push(msg);
+        live.directory_notify.notify_one();
+        live.outbox_notify.notify_one();
+    }
+
+    pub(super) fn take_priority(&mut self, peer: &[u8; 32]) -> Vec<ProtocolMessage> {
+        let Some(slave) = self.by_peer.get(peer).cloned() else {
+            return Vec::new();
+        };
+        match self.by_slave.get_mut(&slave) {
+            Some(live) => std::mem::take(&mut live.priority),
+            None => Vec::new(),
+        }
+    }
+
     pub(super) fn central_of(&self, key: &InterestKey) -> Option<&CanonicalPath> {
         self.by_slave.get(&key.slave)?.checkouts.get(&key.checkout)
     }
@@ -269,7 +296,11 @@ impl Roster {
             return Vec::new();
         };
         match self.by_slave.get_mut(&slave) {
-            Some(live) => live.outbox.drain_ordered(),
+            Some(live) => {
+                let mut msgs = std::mem::take(&mut live.priority);
+                msgs.extend(live.outbox.drain_ordered());
+                msgs
+            }
             None => Vec::new(),
         }
     }

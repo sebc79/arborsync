@@ -1,0 +1,290 @@
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+
+use crate::path::CanonicalPath;
+use crate::peers::bind_unix_socket_with_mode;
+use crate::recovery::{
+    AbortPolicy, MasterRecoveryView, RecoveryPreview, SlaveCheckoutRecoveryView, SourceRecovery,
+};
+
+const CONTROL_MAGIC: &[u8; 4] = b"asc1";
+const MAX_CONTROL_PAYLOAD: usize = 8 * 1024 * 1024;
+const MAX_CONTROL_CLIENTS: usize = 32;
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error("control frame malformed")]
+    BadFrame,
+    #[error("control socket closed before response")]
+    Closed,
+}
+
+impl ControlError {
+    /// True when the daemon is not running (socket missing or connection refused).
+    pub fn is_offline(&self) -> bool {
+        match self {
+            Self::Io(err) => matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ),
+            Self::BadFrame | Self::Closed => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MasterControlReq {
+    StartRecovery {
+        prefix: CanonicalPath,
+        source_slave: String,
+        source_checkout: String,
+        token: Option<String>,
+        hold: bool,
+        replace: bool,
+    },
+    PreviewRecovery {
+        prefix: CanonicalPath,
+        source_slave: String,
+        source_checkout: String,
+        token: Option<String>,
+    },
+    FinishRecovery {
+        prefix: CanonicalPath,
+    },
+    AbortRecovery {
+        prefix: CanonicalPath,
+        policy: AbortPolicy,
+    },
+    RecoveryStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MasterControlResp {
+    Started {
+        view: MasterRecoveryView,
+        source_already_armed: bool,
+    },
+    Preview(RecoveryPreview),
+    Finished(MasterRecoveryView),
+    Aborted(String),
+    Status(Vec<MasterRecoveryView>),
+    Error(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SlaveControlReq {
+    ArmPush {
+        checkout_id: String,
+        prefix: Option<CanonicalPath>,
+        token: Option<String>,
+    },
+    CancelPush {
+        checkout_id: String,
+    },
+    AdoptCentral {
+        checkout_id: String,
+        prefix: Option<CanonicalPath>,
+        sidecar: bool,
+    },
+    RecoveryStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SlaveControlResp {
+    Armed(SourceRecovery),
+    Cancelled(bool),
+    Adopted(usize),
+    Status(Vec<SlaveCheckoutRecoveryView>),
+    Error(String),
+}
+
+fn bincode_cfg() -> impl bincode::config::Config {
+    bincode::config::standard()
+        .with_fixed_int_encoding()
+        .with_limit::<MAX_CONTROL_PAYLOAD>()
+}
+
+fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, ControlError> {
+    let body = bincode::serde::encode_to_vec(value, bincode_cfg())
+        .map_err(|_| ControlError::BadFrame)?;
+    let total = CONTROL_MAGIC.len() + body.len();
+    if total > MAX_CONTROL_PAYLOAD {
+        return Err(ControlError::BadFrame);
+    }
+    let mut out = Vec::with_capacity(4 + total);
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.extend_from_slice(CONTROL_MAGIC);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ControlError> {
+    let body = payload
+        .strip_prefix(CONTROL_MAGIC)
+        .ok_or(ControlError::BadFrame)?;
+    let (value, used) = bincode::serde::decode_from_slice(body, bincode_cfg())
+        .map_err(|_| ControlError::BadFrame)?;
+    if used != body.len() {
+        return Err(ControlError::BadFrame);
+    }
+    Ok(value)
+}
+
+fn send_sync<Req: Serialize, Resp: DeserializeOwned>(
+    socket: &Path,
+    req: &Req,
+    timeout: Duration,
+) -> Result<Resp, ControlError> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let frame = encode_frame(req)?;
+    stream.write_all(&frame)?;
+    stream.flush()?;
+
+    let mut len_buf = [0u8; 4];
+    read_exact_sync(&mut stream, &mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_CONTROL_PAYLOAD || len < CONTROL_MAGIC.len() {
+        return Err(ControlError::BadFrame);
+    }
+    let mut payload = vec![0u8; len];
+    read_exact_sync(&mut stream, &mut payload)?;
+    decode_payload(&payload)
+}
+
+fn read_exact_sync(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), ControlError> {
+    match stream.read_exact(buf) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Err(ControlError::Closed),
+        Err(err) => Err(ControlError::Io(err)),
+    }
+}
+
+pub fn send_master_control(
+    socket: &Path,
+    req: &MasterControlReq,
+    timeout: Duration,
+) -> Result<MasterControlResp, ControlError> {
+    send_sync(socket, req, timeout)
+}
+
+pub fn send_slave_control(
+    socket: &Path,
+    req: &SlaveControlReq,
+    timeout: Duration,
+) -> Result<SlaveControlResp, ControlError> {
+    send_sync(socket, req, timeout)
+}
+
+/// Listen on `socket` with `mode` permissions and serve framed bincode
+/// request/response calls asynchronously.
+pub fn serve_control<Req, Resp, F, Fut>(
+    socket: PathBuf,
+    mode: u32,
+    handler: F,
+) -> io::Result<tokio::task::JoinHandle<()>>
+where
+    Req: DeserializeOwned + Send + 'static,
+    Resp: Serialize + Send + 'static,
+    F: Fn(Req) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Resp> + Send + 'static,
+{
+    if let Some(parent) = socket.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let listener = bind_unix_socket_with_mode(&socket, mode & 0o777)?;
+    listener.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(listener)?;
+    let client_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CLIENTS));
+    let handler = Arc::new(handler);
+    Ok(tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((mut stream, _)) => {
+                    let Ok(permit) = client_sem.clone().try_acquire_owned() else {
+                        log::warn!("control socket client limit reached; dropping connection");
+                        continue;
+                    };
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let req = match read_req_async::<Req>(&mut stream).await {
+                            Ok(req) => req,
+                            Err(err) => {
+                                log::warn!("control socket read: {err}");
+                                return;
+                            }
+                        };
+                        let resp = handler(req).await;
+                        match encode_frame(&resp) {
+                            Ok(bytes) => {
+                                if tokio::time::timeout(
+                                    SERVER_WRITE_TIMEOUT,
+                                    stream.write_all(&bytes),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    log::warn!("control socket write timed out");
+                                }
+                            }
+                            Err(err) => log::warn!("control socket encode: {err}"),
+                        }
+                    });
+                }
+                Err(err) => {
+                    log::warn!("control socket accept: {err}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
+            }
+        }
+    }))
+}
+
+async fn read_req_async<Req: DeserializeOwned>(
+    stream: &mut tokio::net::UnixStream,
+) -> Result<Req, ControlError> {
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(SERVER_READ_TIMEOUT, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| ControlError::Closed)?
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                ControlError::Closed
+            } else {
+                ControlError::Io(err)
+            }
+        })?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_CONTROL_PAYLOAD || len < CONTROL_MAGIC.len() {
+        return Err(ControlError::BadFrame);
+    }
+    let mut payload = vec![0u8; len];
+    tokio::time::timeout(SERVER_READ_TIMEOUT, stream.read_exact(&mut payload))
+        .await
+        .map_err(|_| ControlError::Closed)?
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                ControlError::Closed
+            } else {
+                ControlError::Io(err)
+            }
+        })?;
+    decode_payload(&payload)
+}

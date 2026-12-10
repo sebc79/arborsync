@@ -9,10 +9,10 @@ use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
-use crate::reconcile::TreeAuthority;
 use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
+use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
 impl<C: ContentHook> Slave<C> {
@@ -130,6 +130,7 @@ impl<C: ContentHook> Slave<C> {
             }
         }
         out.extend(self.commit_staged(staged)?);
+        out.extend(self.maybe_emit_convergence_reports()?);
         Ok(out)
     }
 
@@ -325,7 +326,11 @@ impl<C: ContentHook> Slave<C> {
             return Ok(None);
         }
         let last_synced = self.last_synced(checkout_id, &path)?;
-        if last_synced == Some(file_node(&found)) {
+        let is_recovery_push = matches!(
+            self.outbound_mode(checkout_id, &path),
+            OutboundMode::RecoveryPush(_)
+        );
+        if !is_recovery_push && last_synced == Some(file_node(&found)) {
             return Ok(None);
         }
         let dirty = self.meta(checkout_id, &path)?.as_ref() != Some(&found);
@@ -345,7 +350,7 @@ impl<C: ContentHook> Slave<C> {
         staged: Vec<StagedAnnounce>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         for row in staged.iter().filter(|row| row.dirty) {
-            self.index_ancestors(&row.checkout_id, &row.path)?;
+            self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
         }
         let mut by_ck: HashMap<CheckoutId, Vec<usize>> = HashMap::new();
         for (i, row) in staged.iter().enumerate() {
@@ -364,16 +369,28 @@ impl<C: ContentHook> Slave<C> {
                 .collect();
             self.write_indexes(&ck, changes)?;
         }
-        Ok(staged
-            .into_iter()
-            .filter(|row| self.authority_for(&row.checkout_id, &row.path) == TreeAuthority::Steady)
-            .map(|row| ProtocolMessage::FileAnnounce {
-                checkout_id: row.checkout_id,
-                path: row.path,
-                new: row.found,
-                basis: row.last_synced,
-            })
-            .collect())
+        let mut out = Vec::new();
+        for row in staged {
+            match self.outbound_mode(&row.checkout_id, &row.path) {
+                OutboundMode::Steady => out.push(ProtocolMessage::FileAnnounce {
+                    checkout_id: row.checkout_id,
+                    path: row.path,
+                    new: row.found,
+                    basis: row.last_synced,
+                }),
+                OutboundMode::RecoveryPush(epoch_id) => {
+                    self.note_recovery_op_started(&row.checkout_id, row.path.clone());
+                    out.push(ProtocolMessage::RecoveryPush {
+                        checkout_id: row.checkout_id,
+                        epoch_id,
+                        path: row.path,
+                        new: row.found,
+                    });
+                }
+                OutboundMode::Suppress => {}
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn note_removed(
@@ -402,6 +419,27 @@ impl<C: ContentHook> Slave<C> {
             return Ok(Vec::new());
         };
         let ck = self.checkout(checkout_id)?.id.clone();
+        match self.outbound_mode(checkout_id, path) {
+            OutboundMode::RecoveryPush(epoch_id) => {
+                let recursive = previous.kind == EntryKind::Dir;
+                self.write_index(&ck, path, None, index::LastSynced::Keep)?;
+                if self.source_rescan_ready(checkout_id) {
+                    self.note_recovery_op_started(checkout_id, path.clone());
+                    return Ok(vec![ProtocolMessage::RecoveryDelete {
+                        checkout_id: checkout_id.into(),
+                        epoch_id,
+                        path: path.clone(),
+                        recursive,
+                    }]);
+                }
+                return Ok(Vec::new());
+            }
+            OutboundMode::Suppress => {
+                self.write_index(&ck, path, None, index::LastSynced::Keep)?;
+                return Ok(Vec::new());
+            }
+            OutboundMode::Steady => {}
+        }
         let entries = if previous.kind == EntryKind::Dir {
             let mut entries = self
                 .store
@@ -414,7 +452,7 @@ impl<C: ContentHook> Slave<C> {
         };
         let mut msgs = Vec::with_capacity(entries.len());
         for (entry_path, entry_meta) in entries {
-            if self.overlaps_unapplied_epoch(checkout_id, &entry_path) {
+            if self.outbound_mode(checkout_id, &entry_path) != OutboundMode::Steady {
                 continue;
             }
             let basis = self

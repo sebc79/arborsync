@@ -11,12 +11,18 @@ pub enum WalkAction {
     AnnounceCas,
     /// Slave-only under a restore epoch. Steady reconcile still announces that path.
     DropLocal,
+    /// Authoritative source slave pushes its version (create or force-replace on master).
+    AuthoritativePush,
+    /// Authoritative source slave instructs master to delete a master-only path.
+    AuthoritativeDelete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeAuthority {
     Steady,
     Restore,
+    /// Authoritative slave recovery source: refuses central changes and pushes its own state.
+    PushSource,
 }
 
 pub fn decide_under(
@@ -26,14 +32,23 @@ pub fn decide_under(
     last_synced: Option<FileNode>,
     local_node: Option<FileNode>,
 ) -> WalkAction {
-    if authority == TreeAuthority::Steady {
-        return decide_child(slave, master, last_synced, local_node);
-    }
-    match (child_key(slave), child_key(master)) {
-        (Some(_), None) => WalkAction::DropLocal,
-        (Some((EntryKind::Dir, lh)), Some((EntryKind::Dir, rh))) if lh != rh => WalkAction::Recurse,
-        (Some(l), Some(r)) if l != r => WalkAction::Pull,
-        _ => decide_child(slave, master, last_synced, local_node),
+    match authority {
+        TreeAuthority::Steady => decide_child(slave, master, last_synced, local_node),
+        TreeAuthority::Restore => match (child_key(slave), child_key(master)) {
+            (Some(_), None) => WalkAction::DropLocal,
+            (Some((EntryKind::Dir, lh)), Some((EntryKind::Dir, rh))) if lh != rh => {
+                WalkAction::Recurse
+            }
+            (Some(l), Some(r)) if l != r => WalkAction::Pull,
+            _ => decide_child(slave, master, last_synced, local_node),
+        },
+        TreeAuthority::PushSource => match (child_key(slave), child_key(master)) {
+            (None, None) => WalkAction::Matched,
+            (Some(l), Some(r)) if l == r => WalkAction::Matched,
+            (Some((EntryKind::Dir, _)), Some((EntryKind::Dir, _))) => WalkAction::Recurse,
+            (Some(_), None) | (Some(_), Some(_)) => WalkAction::AuthoritativePush,
+            (None, Some(_)) => WalkAction::AuthoritativeDelete,
+        },
     }
 }
 

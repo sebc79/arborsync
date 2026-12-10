@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use arborsync_core::ReloadError;
+use arborsync_core::control::{self, MasterControlReq, MasterControlResp};
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::master::{
     AnnouncePlan, ApplyBulkPlan, ContentHook, FulfillPlan, Master, MasterError, PreparedDelete,
-    Reply, WholeFileLater, reclaim_tree, survey_central,
+    Reply, StartRecoveryRequest, WholeFileLater, reclaim_tree, survey_central,
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::peers::report_period;
@@ -35,8 +36,29 @@ const MAX_OUTBOUND_BULK: usize = 16;
 const MAX_SIGNATURES: usize = 16;
 const MAX_PREAUTH_ACCEPTS: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 type SharedMaster = Arc<Mutex<Master<WholeFileLater>>>;
+
+struct ControlSocketGuard {
+    socket: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ControlSocketGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if let Ok(meta) = std::fs::symlink_metadata(&self.socket) {
+                if meta.file_type().is_socket() {
+                    let _ = std::fs::remove_file(&self.socket);
+                }
+            }
+        }
+    }
+}
 
 struct SessionEntry {
     slave_id: String,
@@ -165,6 +187,22 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let max_attempts = cfg.max_connection_attempts_per_minute();
 
     let master = Arc::new(Mutex::new(Master::open(cfg, store, WholeFileLater)?));
+    let _control_socket = {
+        let guard = master.lock().expect("master");
+        let socket = guard.control_socket().to_path_buf();
+        let mode = guard.control_socket_mode();
+        drop(guard);
+        let ctrl_master = Arc::clone(&master);
+        match control::serve_control(socket.clone(), mode, move |req| {
+            handle_master_control(Arc::clone(&ctrl_master), req)
+        }) {
+            Ok(task) => Some(ControlSocketGuard { socket, task }),
+            Err(err) => {
+                log::warn!("control socket {}: {err}", socket.display());
+                None
+            }
+        }
+    };
     {
         let guard = master.lock().expect("master");
         log::info!(
@@ -284,6 +322,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
     watch_handle.stop();
     reload.stop();
+    drop(_control_socket);
     sessions.lock().expect("sessions").close_all(b"shutdown");
     endpoint.close(0u32.into(), b"shutdown");
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
@@ -292,6 +331,85 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), hash_pump).await;
     Ok(())
+}
+
+async fn handle_master_control(
+    master: SharedMaster,
+    req: MasterControlReq,
+) -> MasterControlResp {
+    match req {
+        MasterControlReq::StartRecovery {
+            prefix,
+            source_slave,
+            source_checkout,
+            token,
+            hold,
+            replace,
+        } => {
+            let res = master.lock().expect("master").start_recovery(StartRecoveryRequest {
+                prefix,
+                source_slave,
+                source_checkout,
+                token,
+                hold,
+                replace,
+            });
+            match res {
+                Ok(outcome) => MasterControlResp::Started {
+                    view: outcome.view,
+                    source_already_armed: outcome.source_already_armed,
+                },
+                Err(err) => MasterControlResp::Error(err.to_string()),
+            }
+        }
+        MasterControlReq::PreviewRecovery {
+            prefix,
+            source_slave,
+            source_checkout,
+            token,
+        } => {
+            let preview_id = match master.lock().expect("master").request_recovery_preview(
+                prefix,
+                source_slave,
+                source_checkout,
+                token,
+            ) {
+                Ok(id) => id,
+                Err(err) => return MasterControlResp::Error(err.to_string()),
+            };
+            let deadline = tokio::time::Instant::now() + PREVIEW_TIMEOUT;
+            loop {
+                if let Some(preview) = master
+                    .lock()
+                    .expect("master")
+                    .take_recovery_preview(preview_id)
+                {
+                    return MasterControlResp::Preview(preview);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return MasterControlResp::Error(
+                        "timed out waiting for preview from source slave".into(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        MasterControlReq::FinishRecovery { prefix } => {
+            match master.lock().expect("master").finish_recovery(&prefix) {
+                Ok(view) => MasterControlResp::Finished(view),
+                Err(err) => MasterControlResp::Error(err.to_string()),
+            }
+        }
+        MasterControlReq::AbortRecovery { prefix, policy } => {
+            match master.lock().expect("master").abort_recovery(&prefix, policy) {
+                Ok(msg) => MasterControlResp::Aborted(msg),
+                Err(err) => MasterControlResp::Error(err.to_string()),
+            }
+        }
+        MasterControlReq::RecoveryStatus => {
+            MasterControlResp::Status(master.lock().expect("master").recovery_status())
+        }
+    }
 }
 
 fn reload_master_from_disk(
@@ -747,9 +865,10 @@ impl Drop for FulfillGuard {
 fn control_waits(master: &SharedMaster, msg: &ProtocolMessage) -> bool {
     let guard = master.lock().expect("master");
     match msg {
-        ProtocolMessage::FileAnnounce { path, .. } | ProtocolMessage::Delete { path, .. } => {
-            guard.overlaps_wipe(path)
-        }
+        ProtocolMessage::FileAnnounce { path, .. }
+        | ProtocolMessage::Delete { path, .. }
+        | ProtocolMessage::RecoveryPush { path, .. }
+        | ProtocolMessage::RecoveryDelete { path, .. } => guard.overlaps_wipe(path),
         ProtocolMessage::Rename { from, to, .. } => {
             guard.overlaps_wipe(from) || guard.overlaps_wipe(to)
         }
@@ -896,6 +1015,119 @@ impl SessionDrive<'_> {
                         });
                         Ok(false)
                     }
+                    PreparedDelete::LaterRecovery {
+                        checkout_id,
+                        epoch_id,
+                        path,
+                        recursive,
+                    } => {
+                        parked.push_back(ProtocolMessage::RecoveryDelete {
+                            checkout_id,
+                            epoch_id,
+                            path,
+                            recursive,
+                        });
+                        Ok(false)
+                    }
+                    PreparedDelete::Reply(out) => self.dispatch(Reply::Send(out)),
+                    PreparedDelete::Reclaim { reply, root, path } => {
+                        let hangup = self.dispatch(Reply::Send(reply))?;
+                        let master = self.master.clone();
+                        let logged = path.clone();
+                        tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(move || reclaim_tree(&root, &path))
+                                .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.as_str()),
+                                Err(err) => log::warn!("reclaim {}: {err}", logged.as_str()),
+                            }
+                            master.lock().expect("master").finish_wipe(&logged);
+                        });
+                        Ok(hangup)
+                    }
+                }
+            }
+            ProtocolMessage::RecoveryPush {
+                checkout_id,
+                epoch_id,
+                path,
+                new,
+            } => {
+                let plan = {
+                    let mut guard = self.master.lock().expect("master");
+                    if *self.stop_rx.borrow() {
+                        return Ok(true);
+                    }
+                    guard.plan_recovery_push(self.peer, checkout_id, epoch_id, path, new)?
+                };
+                match plan {
+                    AnnouncePlan::Reply(reply) => self.dispatch(reply),
+                    AnnouncePlan::Signature(job) => {
+                        let write_tx = self.write_tx.clone();
+                        let sem = self.sig_sem.clone();
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            match tokio::task::spawn_blocking(move || job.build()).await {
+                                Ok(msg) => {
+                                    let _ = enqueue_control(&write_tx, vec![msg]);
+                                }
+                                Err(err) => log::warn!("master recovery signature join: {err}"),
+                            }
+                        });
+                        flush_outbox(self.master, self.peer, self.write_tx)?;
+                        Ok(false)
+                    }
+                }
+            }
+            ProtocolMessage::RecoveryDelete {
+                checkout_id,
+                epoch_id,
+                path,
+                recursive,
+            } => {
+                let prepared = {
+                    let mut guard = self.master.lock().expect("master");
+                    if *self.stop_rx.borrow() {
+                        return Ok(true);
+                    }
+                    guard.prepare_recovery_delete(
+                        self.peer,
+                        checkout_id,
+                        epoch_id,
+                        path,
+                        recursive,
+                    )?
+                };
+                match prepared {
+                    PreparedDelete::Later {
+                        checkout_id,
+                        path,
+                        basis,
+                    } => {
+                        parked.push_back(ProtocolMessage::Delete {
+                            checkout_id,
+                            path,
+                            basis,
+                        });
+                        Ok(false)
+                    }
+                    PreparedDelete::LaterRecovery {
+                        checkout_id,
+                        epoch_id,
+                        path,
+                        recursive,
+                    } => {
+                        parked.push_back(ProtocolMessage::RecoveryDelete {
+                            checkout_id,
+                            epoch_id,
+                            path,
+                            recursive,
+                        });
+                        Ok(false)
+                    }
                     PreparedDelete::Reply(out) => self.dispatch(Reply::Send(out)),
                     PreparedDelete::Reclaim { reply, root, path } => {
                         let hangup = self.dispatch(Reply::Send(reply))?;
@@ -981,9 +1213,15 @@ async fn write_directory(
     master: &SharedMaster,
     peer: [u8; 32],
 ) -> Result<(), TransportError> {
-    let view = master.lock().expect("master").poll_peer_directory(peer);
+    let (view, priority) = {
+        let mut guard = master.lock().expect("master");
+        (guard.poll_peer_directory(peer), guard.poll_priority(peer))
+    };
     if let Some(view) = view {
         transport::write_frame(send, &SessionFrame::Directory(view)).await?;
+    }
+    for msg in priority {
+        transport::write_frame(send, &SessionFrame::File(msg)).await?;
     }
     Ok(())
 }

@@ -421,6 +421,59 @@ pub fn subtree_root(
     }
 }
 
+/// Like [`subtree_root`], but returns `None` when `path` is absent from the index
+/// instead of conflating absence with an existing empty directory.
+pub fn subtree_root_opt(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    path: &CanonicalPath,
+) -> Result<Option<SubtreeRoot>, RedbStoreError> {
+    let txn = store.begin_read()?;
+    let Some(meta) = txn.get_meta(ck, path)? else {
+        if path.as_str() == "/" {
+            return Ok(Some(
+                txn.get_dir_node(ck, path)?
+                    .unwrap_or_else(empty_dir_node)
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    };
+    if meta.kind == EntryKind::Dir {
+        Ok(Some(
+            txn.get_dir_node(ck, path)?
+                .unwrap_or_else(empty_dir_node)
+                .into(),
+        ))
+    } else {
+        Ok(Some(file_node(&meta).into()))
+    }
+}
+
+/// Compare a follower checkout's reported subtree root against master's.
+///
+/// For paths strictly below `central`, absence (`None`) and an empty directory
+/// (`Some(empty_dir_node)`) are distinct so a deleted empty subdirectory cannot
+/// silently pass convergence. For `path == central` (a checkout's own root,
+/// which always exists on disk on the slave), an empty checkout root matches an
+/// absent central prefix.
+pub fn roots_match_for_checkout(
+    central: &CanonicalPath,
+    path: &CanonicalPath,
+    slave_root: Option<SubtreeRoot>,
+    master_root: Option<SubtreeRoot>,
+) -> bool {
+    if slave_root == master_root {
+        return true;
+    }
+    if path == central && path.as_str() != "/" {
+        let empty = Some(SubtreeRoot::from(empty_dir_node()));
+        return (slave_root == empty && master_root.is_none())
+            || (slave_root.is_none() && master_root == empty);
+    }
+    false
+}
+
 pub fn root_is_dirty(store: &RedbStorage, ck: &CheckoutId) -> Result<bool, RedbStoreError> {
     let txn = store.begin_read()?;
     let root = CanonicalPath::root();

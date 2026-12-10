@@ -118,10 +118,14 @@ pub(crate) enum PathPresence {
     Unreadable,
 }
 
+fn is_absent_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR)
+}
+
 pub(crate) fn probe_presence(host: &Path) -> io::Result<PathPresence> {
     match fs::symlink_metadata(host) {
         Ok(_) => Ok(PathPresence::Here),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathPresence::Gone),
+        Err(err) if is_absent_err(&err) => Ok(PathPresence::Gone),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(PathPresence::Unreadable),
         Err(err) => Err(err),
     }
@@ -211,7 +215,7 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
         let md = match fs::symlink_metadata(host) {
             Ok(md) => md,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
+            Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok(Collected::Skipped);
@@ -325,7 +329,7 @@ pub fn inspect_for_hash(
 ) -> Result<Inspected, io::Error> {
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Inspected::Absent),
+        Err(err) if is_absent_err(&err) => return Ok(Inspected::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.display());
             return Ok(Inspected::Skipped);

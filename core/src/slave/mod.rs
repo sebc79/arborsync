@@ -1,6 +1,7 @@
 mod bulk;
 mod local;
 mod reconcile;
+mod recovery;
 mod rename;
 
 use std::collections::{HashMap, HashSet};
@@ -14,7 +15,7 @@ use crate::bottleneck::{Stage, Wait, Waiting};
 use crate::bulk_tracker::BulkApplyTracker;
 use crate::config::{ConfigError, LoadedSlave, ReloadError, SlaveReload};
 use crate::crawl::Crawl;
-use crate::hash::{ContentHash, FileNode};
+use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::hashing::{HashKey, HashNeed};
 use crate::index;
 use crate::inflight::Inflight;
@@ -26,6 +27,7 @@ use crate::path::{
 };
 use crate::peers::{self, PeerView, QueueDepth};
 use crate::protocol::{CheckoutRef, ProtocolMessage, RestoreEpoch};
+use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage};
 use crate::transfer::{BulkTransfer, SignatureJob};
@@ -88,6 +90,8 @@ pub enum SlaveError {
     Reload(#[from] ReloadError),
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error("{0}")]
+    InvalidRecovery(String),
 }
 
 impl SlaveError {
@@ -203,6 +207,15 @@ struct Checkout {
     local: PathBuf,
     inflight: Inflight,
     unapplied_epochs: Vec<RestoreEpoch>,
+    source_recovery: Option<SourceRecovery>,
+    active_source_epoch: Option<(EpochId, u64)>,
+    source_rescan_ready: bool,
+    pending_recovery_ops: HashSet<CanonicalPath>,
+    recovery_fences: Vec<RecoveryEntry>,
+    quarantined_prefixes: HashSet<CanonicalPath>,
+    no_sidecar_prefixes: HashSet<CanonicalPath>,
+    preview_walk: Option<recovery::ActivePreview>,
+    last_reported_convergence: HashMap<(CanonicalPath, EpochId), Option<SubtreeRoot>>,
 }
 
 struct SlavePendingMeta {
@@ -252,6 +265,9 @@ impl<C: ContentHook> Slave<C> {
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
             let local = apply::prepare_root(loaded.local())?;
+            let source_recovery = store
+                .source_recovery(loaded.id())
+                .map_err(SlaveError::index)?;
             checkouts.insert(
                 loaded.id().as_str().to_string(),
                 Checkout {
@@ -260,6 +276,15 @@ impl<C: ContentHook> Slave<C> {
                     local,
                     inflight: Inflight::new(debounce),
                     unapplied_epochs: Vec::new(),
+                    source_recovery,
+                    active_source_epoch: None,
+                    source_rescan_ready: false,
+                    pending_recovery_ops: HashSet::new(),
+                    recovery_fences: Vec::new(),
+                    quarantined_prefixes: HashSet::new(),
+                    no_sidecar_prefixes: HashSet::new(),
+                    preview_walk: None,
+                    last_reported_convergence: HashMap::new(),
                 },
             );
         }
@@ -319,6 +344,14 @@ impl<C: ContentHook> Slave<C> {
         self.pending_hash.clear();
         for checkout in self.checkouts.values_mut() {
             checkout.unapplied_epochs.clear();
+            checkout.active_source_epoch = None;
+            checkout.source_rescan_ready = false;
+            checkout.pending_recovery_ops.clear();
+            checkout.recovery_fences.clear();
+            checkout.quarantined_prefixes.clear();
+            checkout.no_sidecar_prefixes.clear();
+            checkout.preview_walk = None;
+            checkout.last_reported_convergence.clear();
         }
     }
 
@@ -396,7 +429,9 @@ impl<C: ContentHook> Slave<C> {
         .flatten()
         .collect();
         waits.extend(link.waits);
-        self.status.take_slave(link.connected, queues, &waits)
+        let mut status = self.status.take_slave(link.connected, queues, &waits);
+        status.recovery = self.active_recovery_summary();
+        status
     }
 
     fn queue_snapshot(&self, link: &LinkState) -> Queues {
@@ -446,6 +481,14 @@ impl<C: ContentHook> Slave<C> {
 
     pub fn peer_socket_mode(&self) -> u32 {
         self.cfg.peer_socket_mode()
+    }
+
+    pub fn control_socket(&self) -> &std::path::Path {
+        self.cfg.control_socket()
+    }
+
+    pub fn control_socket_mode(&self) -> u32 {
+        self.cfg.control_socket_mode()
     }
 
     fn write_index(
@@ -541,6 +584,10 @@ impl<C: ContentHook> Slave<C> {
             fs::create_dir_all(&configured).map_err(SlaveError::io(&configured))?;
             let local = fs::canonicalize(&configured).map_err(SlaveError::io(&configured))?;
             next_locals.insert(id.clone(), local.clone());
+            let source_recovery = self
+                .store
+                .source_recovery(loaded.id())
+                .map_err(SlaveError::index)?;
             added.push((
                 id.clone(),
                 Checkout {
@@ -549,6 +596,15 @@ impl<C: ContentHook> Slave<C> {
                     local,
                     inflight: Inflight::new(debounce),
                     unapplied_epochs: Vec::new(),
+                    source_recovery,
+                    active_source_epoch: None,
+                    source_rescan_ready: false,
+                    pending_recovery_ops: HashSet::new(),
+                    recovery_fences: Vec::new(),
+                    quarantined_prefixes: HashSet::new(),
+                    no_sidecar_prefixes: HashSet::new(),
+                    preview_walk: None,
+                    last_reported_convergence: HashMap::new(),
                 },
             ));
         }
@@ -639,6 +695,15 @@ impl<C: ContentHook> Slave<C> {
             ProtocolMessage::RestoreEpochs { epochs } => {
                 Ok(HandlePlan::Reply(self.on_restore_epochs(epochs)?))
             }
+            ProtocolMessage::RecoveryState { entries } => {
+                Ok(HandlePlan::Reply(self.on_recovery_state(entries)?))
+            }
+            ProtocolMessage::EpochCleared {
+                checkout_id,
+                epochs,
+            } => Ok(HandlePlan::Reply(
+                self.on_epoch_cleared(&checkout_id, epochs)?,
+            )),
             ProtocolMessage::SubscribeReject {
                 reason,
                 denied_centrals,
@@ -686,7 +751,9 @@ impl<C: ContentHook> Slave<C> {
                 file_node,
             } => {
                 self.on_cas_accept(&checkout_id, &path, file_node)?;
-                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+                Ok(HandlePlan::Reply(Reply::Send(
+                    self.maybe_emit_convergence_reports()?,
+                )))
             }
             ProtocolMessage::CasReject {
                 checkout_id,
@@ -701,10 +768,18 @@ impl<C: ContentHook> Slave<C> {
                 if matches!(code.as_str(), "missing_hash" | "wiping") {
                     if let Ok(path) = CanonicalPath::parse(&message) {
                         self.clear_pending_for_path(&path);
+                        self.clear_recovery_op_for_path(&path);
                     }
+                } else if matches!(code.as_str(), "recovery_in_progress" | "epoch_unapplied") {
+                    self.pending_renames.clear();
                 }
                 self.status.error(None, format!("error:{code}:{message}"));
-                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+                let out = if code == "wiping" {
+                    self.maybe_emit_convergence_reports()?
+                } else {
+                    Vec::new()
+                };
+                Ok(HandlePlan::Reply(Reply::Send(out)))
             }
             ProtocolMessage::SignatureRequest {
                 checkout_id,
@@ -767,6 +842,14 @@ impl<C: ContentHook> Slave<C> {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
         }
+        if let Some(msgs) = self.try_handle_preview_file_announce(&checkout_id, &path, &new)? {
+            return Ok(HandlePlan::Reply(Reply::Send(msgs)));
+        }
+        if self.is_inbound_blocked(&checkout_id, &path) {
+            self.pending_pulls
+                .remove(&(checkout_id.clone(), path.clone()));
+            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
+        }
         let was_pending_pull = self
             .pending_pulls
             .remove(&(checkout_id.clone(), path.clone()))
@@ -785,7 +868,9 @@ impl<C: ContentHook> Slave<C> {
         let current = self
             .live_meta(&checkout_id, &path, indexed.as_ref())?
             .or(indexed);
-        let effective_basis = if was_pending_pull && basis.is_none() {
+        let effective_basis = if (was_pending_pull || self.is_fenced_follower(&checkout_id, &path))
+            && basis.is_none()
+        {
             self.last_synced(&checkout_id, &path)?
         } else {
             basis
@@ -799,12 +884,18 @@ impl<C: ContentHook> Slave<C> {
                     Some(file_node(&new)),
                     Some(new.content_hash),
                 )?;
-                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+                self.clear_convergence_cache(&checkout_id);
+                Ok(HandlePlan::Reply(Reply::Send(
+                    self.maybe_emit_convergence_reports()?,
+                )))
             }
             ReplicaAction::ApplyMetaOnly => {
                 self.pending.remove(&(checkout_id.clone(), path.clone()));
                 self.apply_meta(&checkout_id, &path, &new, current.as_ref())?;
-                Ok(HandlePlan::Reply(Reply::Send(Vec::new())))
+                self.clear_convergence_cache(&checkout_id);
+                Ok(HandlePlan::Reply(Reply::Send(
+                    self.maybe_emit_convergence_reports()?,
+                )))
             }
             ReplicaAction::SidecarThenApply => {
                 self.sidecar_local(&checkout_id, &path, current.as_ref(), new.content_hash)?;
@@ -823,6 +914,9 @@ impl<C: ContentHook> Slave<C> {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(Reply::Send(Vec::new()));
         }
+        if self.is_inbound_blocked(&checkout_id, &path) {
+            return Ok(Reply::Send(Vec::new()));
+        }
         self.clear_pending_under(&checkout_id, &path);
         let indexed = self.meta(&checkout_id, &path)?;
         let current = self
@@ -833,12 +927,14 @@ impl<C: ContentHook> Slave<C> {
         match decide_master_won_delete(current.as_ref(), basis, last_synced, last_content) {
             DeleteAction::AlreadyGone => {
                 self.write_last_synced(&checkout_id, &path, None, None)?;
-                Ok(Reply::Send(Vec::new()))
+                self.clear_convergence_cache(&checkout_id);
+                Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
             }
             DeleteAction::SidecarThenRemove => {
                 self.sidecar_local(&checkout_id, &path, current.as_ref(), ContentHash::ZERO)?;
                 self.remove_path(&checkout_id, &path, current.as_ref())?;
-                Ok(Reply::Send(Vec::new()))
+                self.clear_convergence_cache(&checkout_id);
+                Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
             }
             DeleteAction::Remove => {
                 if current
@@ -848,7 +944,8 @@ impl<C: ContentHook> Slave<C> {
                     self.sidecar_dir_contents(&checkout_id, &path)?;
                 }
                 self.remove_path(&checkout_id, &path, current.as_ref())?;
-                Ok(Reply::Send(Vec::new()))
+                self.clear_convergence_cache(&checkout_id);
+                Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
             }
         }
     }
@@ -867,6 +964,7 @@ impl<C: ContentHook> Slave<C> {
         };
         self.write_last_synced(checkout_id, path, node, content)?;
         self.clear_pending_rename(checkout_id, path);
+        self.note_recovery_op_finished(checkout_id, path);
         Ok(())
     }
 
@@ -876,6 +974,10 @@ impl<C: ContentHook> Slave<C> {
         path: CanonicalPath,
         current: Option<FileMetadata>,
     ) -> Result<HandlePlan, SlaveError> {
+        if self.is_inbound_blocked(&checkout_id, &path) {
+            self.clear_pending_rename(&checkout_id, &path);
+            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
+        }
         if current.as_ref().is_some_and(|winner| !winner.is_valid()) {
             return Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
                 "invalid_metadata",
@@ -891,7 +993,7 @@ impl<C: ContentHook> Slave<C> {
                     let moved = self.meta(&checkout_id, &to)?;
                     let ck = self.checkout(&checkout_id)?.id.clone();
                     if let Some(moved) = moved {
-                        self.index_ancestors(&checkout_id, &from)?;
+                        self.index_ancestors(&checkout_id, &from, index::LastSynced::Keep)?;
                         self.rename_index(&ck, &to, &from, &moved, index::LastSynced::Keep)?;
                     } else {
                         self.write_index(&ck, &to, None, index::LastSynced::Keep)?;
@@ -904,7 +1006,7 @@ impl<C: ContentHook> Slave<C> {
                             meta::collect_from_path(&host).map_err(SlaveError::io(&host))?
                         {
                             let ck = self.checkout(&checkout_id)?.id.clone();
-                            self.index_ancestors(&checkout_id, &from)?;
+                            self.index_ancestors(&checkout_id, &from, index::LastSynced::Keep)?;
                             self.write_index(&ck, &from, Some(&live), index::LastSynced::Keep)?;
                         }
                     }
@@ -1026,7 +1128,8 @@ impl<C: ContentHook> Slave<C> {
         self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
             apply::replace_live(local, relative, &new, body, previous.as_ref())
         })?;
-        Ok(Reply::Send(Vec::new()))
+        self.clear_convergence_cache(checkout_id);
+        Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
     }
 
     fn publish_to_checkout(
@@ -1043,7 +1146,7 @@ impl<C: ContentHook> Slave<C> {
             .arm(path.clone(), new.inflight_hash());
         let outcome = (|| -> Result<(), SlaveError> {
             if index_ancestors {
-                self.index_ancestors(checkout_id, path)?;
+                self.index_ancestors(checkout_id, path, index::LastSynced::AdoptLeaf)?;
             }
             write(&local, &relative)?;
             Ok(())
@@ -1126,6 +1229,9 @@ impl<C: ContentHook> Slave<C> {
         path: &CanonicalPath,
         agreed: Option<ContentHash>,
     ) -> Result<(), SlaveError> {
+        if self.suppress_sidecar(checkout_id, path) {
+            return Ok(());
+        }
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let host = canonical_to_host(&local, &relative);
         let Some(live) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
@@ -1163,6 +1269,9 @@ impl<C: ContentHook> Slave<C> {
         previous: Option<&FileMetadata>,
         incoming: ContentHash,
     ) -> Result<(), SlaveError> {
+        if self.suppress_sidecar(checkout_id, path) {
+            return Ok(());
+        }
         let Some(previous) = previous else {
             return Ok(());
         };
@@ -1185,6 +1294,9 @@ impl<C: ContentHook> Slave<C> {
         checkout_id: &str,
         dir_path: &CanonicalPath,
     ) -> Result<(), SlaveError> {
+        if self.suppress_sidecar(checkout_id, dir_path) {
+            return Ok(());
+        }
         let (local, central) = {
             let checkout = self.checkout(checkout_id)?;
             (checkout.local.clone(), checkout.central.clone())
@@ -1236,6 +1348,7 @@ impl<C: ContentHook> Slave<C> {
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
+        last_synced: index::LastSynced,
     ) -> Result<(), SlaveError> {
         let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
         ancestors.reverse();
@@ -1258,7 +1371,7 @@ impl<C: ContentHook> Slave<C> {
             let Some(found) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
                 continue;
             };
-            self.write_index(&ck, &dir, Some(&found), index::LastSynced::AdoptLeaf)?;
+            self.write_index(&ck, &dir, Some(&found), last_synced)?;
         }
         Ok(())
     }

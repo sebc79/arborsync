@@ -11,6 +11,7 @@ use crate::index::{self, LastSynced, LeafChange};
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
+use crate::recovery::{EpochId, MasterRecoveryMark, SealedEpoch, unix_now};
 use crate::storage::{CheckoutId, RedbStorage, RestoreMark};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +237,25 @@ pub fn restore_prefix(
             },
         )
         .map_err(index_err)?;
+    let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), prefix)
+        .map_err(index_err)?;
+    let epoch_id = EpochId::random();
+    let sealed_at_unix = unix_now();
+    let allocated = store
+        .allocate_recovery_mark(prefix, |seq| {
+            MasterRecoveryMark::Sealed(SealedEpoch {
+                seq,
+                epoch_id,
+                sealed_root,
+                sealed_at_unix,
+            })
+        })
+        .map_err(index_err)?;
+    if let MasterRecoveryMark::Sealed(sealed) = allocated {
+        store
+            .seal_recovery_epoch(prefix, &sealed, None)
+            .map_err(index_err)?;
+    }
     Ok(RestoreOutcome {
         prefix: prefix.clone(),
         generation,

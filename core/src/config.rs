@@ -40,6 +40,12 @@ pub struct MasterConfig {
     pub max_connections: u32,
     #[serde(default = "default_max_attempts")]
     pub max_connection_attempts_per_minute: u32,
+    /// Unix socket for local admin/recovery commands. Omitted means `control.sock` beside `db_path`.
+    #[serde(default)]
+    pub control_socket: Option<String>,
+    /// Octal mode for `control_socket`. Omitted means `600`.
+    #[serde(default)]
+    pub control_socket_mode: Option<String>,
     #[serde(default)]
     pub slaves: Vec<SlaveAcl>,
     #[serde(default)]
@@ -76,6 +82,12 @@ pub struct SlaveConfig {
     /// Octal mode for `peer_socket`. Omitted means `660`.
     #[serde(default)]
     pub peer_socket_mode: Option<String>,
+    /// Unix socket for local admin/recovery commands. Omitted means `control.sock` beside `db_path`.
+    #[serde(default)]
+    pub control_socket: Option<String>,
+    /// Octal mode for `control_socket`. Omitted means `600`.
+    #[serde(default)]
+    pub control_socket_mode: Option<String>,
     #[serde(default)]
     pub checkouts: Vec<CheckoutConfig>,
     #[serde(default)]
@@ -241,6 +253,8 @@ pub struct LoadedMaster {
     max_checkouts_per_slave: u32,
     max_connections: u32,
     max_connection_attempts_per_minute: u32,
+    control_socket: PathBuf,
+    control_socket_mode: u32,
     tune: Tune,
 }
 
@@ -265,6 +279,8 @@ pub struct LoadedSlave {
     status_interval_seconds: u64,
     peer_socket: PathBuf,
     peer_socket_mode: u32,
+    control_socket: PathBuf,
+    control_socket_mode: u32,
     max_checkouts_per_slave: u32,
     tune: Tune,
 }
@@ -372,6 +388,8 @@ impl LoadedMaster {
         pub fn max_checkouts_per_slave(&self) -> u32 { self.max_checkouts_per_slave }
         pub fn max_connections(&self) -> u32 { self.max_connections }
         pub fn max_connection_attempts_per_minute(&self) -> u32 { self.max_connection_attempts_per_minute }
+        pub fn control_socket(&self) -> &Path { &self.control_socket }
+        pub fn control_socket_mode(&self) -> u32 { self.control_socket_mode }
         pub fn tune(&self) -> &Tune { &self.tune }
     }
 
@@ -389,6 +407,8 @@ impl LoadedMaster {
             ("db_path", self.db_path != next.db_path),
             ("central_root", self.central_root != next.central_root),
             ("master_key_path", self.master_key_path != next.master_key_path),
+            ("control_socket", self.control_socket != next.control_socket),
+            ("control_socket_mode", self.control_socket_mode != next.control_socket_mode),
         ])?;
 
         let next_ids: HashSet<&str> = next.slaves.iter().map(|acl| acl.id.as_str()).collect();
@@ -454,6 +474,8 @@ impl LoadedSlave {
         pub fn status_interval_seconds(&self) -> u64 { self.status_interval_seconds }
         pub fn peer_socket(&self) -> &Path { &self.peer_socket }
         pub fn peer_socket_mode(&self) -> u32 { self.peer_socket_mode }
+        pub fn control_socket(&self) -> &Path { &self.control_socket }
+        pub fn control_socket_mode(&self) -> u32 { self.control_socket_mode }
         pub fn max_checkouts_per_slave(&self) -> u32 { self.max_checkouts_per_slave }
         pub fn tune(&self) -> &Tune { &self.tune }
     }
@@ -476,6 +498,8 @@ impl LoadedSlave {
             ("slave_id", self.slave_id != next.slave_id),
             ("peer_socket", self.peer_socket != next.peer_socket),
             ("peer_socket_mode", self.peer_socket_mode != next.peer_socket_mode),
+            ("control_socket", self.control_socket != next.control_socket),
+            ("control_socket_mode", self.control_socket_mode != next.control_socket_mode),
         ])?;
 
         let diff_ids = |from: &[LoadedCheckout], against: &[LoadedCheckout]| {
@@ -576,6 +600,14 @@ fn project_master(config: MasterConfig) -> Result<LoadedMaster, ConfigError> {
     let central_root = expand_host_path("central_root", &config.central_root)?;
     let master_key_path = expand_host_path("master_key_path", &config.master_key_path)?;
     let db_path = expand_host_path("db_path", &config.db_path)?;
+    let control_socket = match config.control_socket {
+        Some(raw) => expand_host_path("control_socket", &raw)?,
+        None => db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join("control.sock"),
+    };
+    let control_socket_mode = check_socket_mode_default(config.control_socket_mode.as_deref(), 0o600)?;
     let tune = project_tune(config.tune, TuneRole::Master)?;
 
     let mut slaves = Vec::with_capacity(config.slaves.len());
@@ -622,6 +654,8 @@ fn project_master(config: MasterConfig) -> Result<LoadedMaster, ConfigError> {
         max_checkouts_per_slave: config.max_checkouts_per_slave,
         max_connections: config.max_connections,
         max_connection_attempts_per_minute: config.max_connection_attempts_per_minute,
+        control_socket,
+        control_socket_mode,
         tune,
     })
 }
@@ -642,7 +676,15 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
             .unwrap_or_else(|| Path::new("/"))
             .join("peers.sock"),
     };
-    let peer_socket_mode = check_socket_mode(config.peer_socket_mode.as_deref())?;
+    let peer_socket_mode = check_socket_mode_default(config.peer_socket_mode.as_deref(), 0o660)?;
+    let control_socket = match config.control_socket {
+        Some(raw) => expand_host_path("control_socket", &raw)?,
+        None => db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join("control.sock"),
+    };
+    let control_socket_mode = check_socket_mode_default(config.control_socket_mode.as_deref(), 0o600)?;
     validate_common(
         config.watcher_debounce_ms,
         config.rescan_interval_seconds,
@@ -705,6 +747,8 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
         status_interval_seconds: config.status_interval_seconds,
         peer_socket,
         peer_socket_mode,
+        control_socket,
+        control_socket_mode,
         max_checkouts_per_slave: config.max_checkouts_per_slave,
         tune,
     })
@@ -770,9 +814,9 @@ pub fn log_level_filter(level: &str) -> Option<log::LevelFilter> {
     }
 }
 
-fn check_socket_mode(raw: Option<&str>) -> Result<u32, ConfigError> {
+fn check_socket_mode_default(raw: Option<&str>, default: u32) -> Result<u32, ConfigError> {
     let Some(raw) = raw else {
-        return Ok(0o660);
+        return Ok(default);
     };
     let bad = || ConfigError::BadSocketMode {
         value: raw.to_string(),

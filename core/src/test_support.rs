@@ -307,6 +307,8 @@ impl SyncSandbox {
             max_checkouts_per_slave: 100,
             max_connections: 100,
             max_connection_attempts_per_minute: 60,
+            control_socket: None,
+            control_socket_mode: None,
             slaves,
             tune: TuneSpec::default(),
         };
@@ -334,6 +336,8 @@ impl SyncSandbox {
             status_interval_seconds: 0,
             peer_socket: None,
             peer_socket_mode: None,
+            control_socket: None,
+            control_socket_mode: None,
             checkouts,
             tune: TuneSpec::default(),
         };

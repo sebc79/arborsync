@@ -57,10 +57,11 @@ impl<C: ContentHook> Master<C> {
         }
 
         let slave = SlaveId::new(slave_id);
+        self.recovery.on_slave_disconnected(&slave);
         let notifies = session_id.and_then(|id| self.pending_notifies.remove(&id));
         let installed = self
             .roster
-            .install(peer, slave.clone(), live, session_id, notifies);
+            .install(peer, slave.clone(), live.clone(), session_id, notifies);
         self.drop_pending(peer);
         if let Some(displaced) = installed.displaced_peer {
             self.drop_pending(displaced);
@@ -71,6 +72,7 @@ impl<C: ContentHook> Master<C> {
             );
         }
         if let Some(dropped) = installed.dropped_slave {
+            self.recovery.on_slave_disconnected(&dropped);
             if let Some(name) = PeerName::parse(dropped.as_str()) {
                 self.board.note_disconnect(&name);
             }
@@ -95,20 +97,29 @@ impl<C: ContentHook> Master<C> {
             });
         }
         let ack = ProtocolMessage::SubscribeAck { checkouts: acks };
+        let recovery_entries = self.recovery_entries_for_slave(&slave, &live);
         let epochs = self
             .store
             .restore_epochs()
             .map_err(MasterError::index)?
             .into_iter()
+            .filter(|(prefix, _)| !self.recovery.marks.contains_key(prefix))
             .map(|(prefix, generation)| RestoreEpoch { prefix, generation })
             .collect::<Vec<_>>();
-        if epochs.is_empty() {
-            Ok(Reply::Send(ack))
+        let mut msgs = Vec::new();
+        if !recovery_entries.is_empty() {
+            msgs.push(ProtocolMessage::RecoveryState {
+                entries: recovery_entries,
+            });
+        }
+        if !epochs.is_empty() {
+            msgs.push(ProtocolMessage::RestoreEpochs { epochs });
+        }
+        msgs.push(ack);
+        if msgs.len() == 1 {
+            Ok(Reply::Send(msgs.pop().unwrap()))
         } else {
-            Ok(Reply::SendMany(vec![
-                ProtocolMessage::RestoreEpochs { epochs },
-                ack,
-            ]))
+            Ok(Reply::SendMany(msgs))
         }
     }
 

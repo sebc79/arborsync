@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use arborsync_core::LocalEvent;
 use arborsync_core::bottleneck::{Stage, Wait, Waiting};
+use arborsync_core::control::{self, SlaveControlReq, SlaveControlResp};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
@@ -36,6 +37,19 @@ use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
 
 type SharedSlave = Arc<Mutex<Slave<WholeFileLater>>>;
+type ControlOutboundSlot = Arc<Mutex<Option<UnboundedSender<Vec<ProtocolMessage>>>>>;
+
+struct ControlSlotGuard {
+    slot: ControlOutboundSlot,
+}
+
+impl Drop for ControlSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -457,6 +471,26 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             }
         }
     };
+    let control_out: ControlOutboundSlot = Arc::new(Mutex::new(None));
+    let _control_socket = {
+        let guard = slave.lock().expect("slave");
+        let socket = guard.control_socket().to_path_buf();
+        let mode = guard.control_socket_mode();
+        drop(guard);
+        let ctrl_slave = Arc::clone(&slave);
+        let ctrl_out = Arc::clone(&control_out);
+        match control::serve_control(socket.clone(), mode, move |req| {
+            let s = Arc::clone(&ctrl_slave);
+            let o = Arc::clone(&ctrl_out);
+            async move { handle_slave_control(&s, &o, req) }
+        }) {
+            Ok(task) => Some(PeerSocketGuard { socket, task }),
+            Err(err) => {
+                log::warn!("control socket {}: {err}", socket.display());
+                None
+            }
+        }
+    };
     let watched = {
         let guard = slave.lock().expect("slave");
         log::info!(
@@ -486,6 +520,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         let err = match session(
             &secret,
             &slave,
+            &control_out,
             &mut work_rx,
             &mut reload,
             &config_path,
@@ -533,8 +568,53 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
     watchers.stop_all();
     reload.stop();
+    drop(_control_socket);
     drop(_peer_socket);
     Ok(())
+}
+
+fn handle_slave_control(
+    slave: &SharedSlave,
+    control_out: &ControlOutboundSlot,
+    req: SlaveControlReq,
+) -> SlaveControlResp {
+    let mut guard = slave.lock().expect("slave");
+    let (resp, msgs) = match req {
+        SlaveControlReq::ArmPush {
+            checkout_id,
+            prefix,
+            token,
+        } => match guard.arm_source_recovery(&checkout_id, prefix, token) {
+            Ok((sr, msgs)) => (SlaveControlResp::Armed(sr), msgs),
+            Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+        },
+        SlaveControlReq::CancelPush { checkout_id } => {
+            match guard.cancel_source_recovery(&checkout_id) {
+                Ok((had, msgs)) => (SlaveControlResp::Cancelled(had), msgs),
+                Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+            }
+        }
+        SlaveControlReq::AdoptCentral {
+            checkout_id,
+            prefix,
+            sidecar,
+        } => match guard.adopt_central(&checkout_id, prefix, sidecar) {
+            Ok((count, msgs)) => (SlaveControlResp::Adopted(count), msgs),
+            Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+        },
+        SlaveControlReq::RecoveryStatus => {
+            (SlaveControlResp::Status(guard.recovery_status()), Vec::new())
+        }
+    };
+    drop(guard);
+    if !msgs.is_empty() {
+        if let Ok(slot) = control_out.lock() {
+            if let Some(tx) = slot.as_ref() {
+                let _ = tx.send(msgs);
+            }
+        }
+    }
+    resp
 }
 
 fn reload_slave_from_disk(
@@ -583,6 +663,7 @@ fn reload_slave_from_disk(
 async fn session(
     secret: &[u8; 32],
     slave: &SharedSlave,
+    control_out: &ControlOutboundSlot,
     work: &mut WorkReceiver,
     reload: &mut ReloadTrigger,
     config_path: &Path,
@@ -591,9 +672,13 @@ async fn session(
     backoff: &mut ReconnectBackoff,
     shutdown: &mut crate::Shutdown,
 ) -> anyhow::Result<SessionExit> {
-    let (addr_text, subscribe) = {
+    let (addr_text, subscribe, epoch_report) = {
         let mut guard = slave.lock().expect("slave");
-        (guard.master_addr().to_string(), guard.subscribe())
+        let addr = guard.master_addr().to_string();
+        let sub = guard.subscribe();
+        let report = guard.epoch_report();
+        guard.note_outbound(&report);
+        (addr, sub, report)
     };
     let addrs: Vec<SocketAddr> = tokio::select! {
         biased;
@@ -641,6 +726,12 @@ async fn session(
     )
     .await
     .map_err(|_| anyhow::anyhow!("write Subscribe timed out"))??;
+    tokio::time::timeout_at(
+        handshake_deadline,
+        transport::write_frame(&mut send, &SessionFrame::File(epoch_report)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("write EpochReport timed out"))??;
     let (urgent_tx, mut urgent_rx) = unbounded_channel::<ProtocolMessage>();
     let (walk_tx, mut walk_rx) = unbounded_channel::<ProtocolMessage>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
@@ -692,7 +783,7 @@ async fn session(
         .lock()
         .expect("slave")
         .set_served_peers(PeerView::Waiting);
-    let ack = loop {
+    loop {
         let frame = tokio::select! {
             biased;
             _ = shutdown.recv() => {
@@ -708,14 +799,31 @@ async fn session(
             }
         };
         if let Some(msg) = handle_session_frame(frame, slave)? {
-            break msg;
+            let is_ack = matches!(msg, ProtocolMessage::SubscribeAck { .. });
+            let is_reject = matches!(msg, ProtocolMessage::SubscribeReject { .. });
+            outbound.ingest(slave, &conn, msg)?;
+            if is_ack {
+                backoff.reset();
+                break;
+            }
+            if is_reject {
+                let report = {
+                    let mut guard = slave.lock().expect("slave");
+                    let r = guard.epoch_report();
+                    guard.note_outbound(&r);
+                    r
+                };
+                outbound.enqueue(vec![report])?;
+            }
         }
-    };
-    let ack_subscribed = matches!(ack, ProtocolMessage::SubscribeAck { .. });
-    outbound.ingest(slave, &conn, ack)?;
-    if ack_subscribed {
-        backoff.reset();
     }
+    let (ctrl_tx, mut ctrl_rx) = unbounded_channel::<Vec<ProtocolMessage>>();
+    {
+        *control_out.lock().expect("control_out") = Some(ctrl_tx);
+    }
+    let _control_slot_guard = ControlSlotGuard {
+        slot: Arc::clone(control_out),
+    };
     work.set_offline(false);
     offer_pending_hashes(slave, &mut hasher);
     let mut stat_gen = 0u64;
@@ -810,6 +918,18 @@ async fn session(
             }
             Some(result) = bulk_rx.recv() => {
                 outbound.on_bulk_done(slave, &conn, result)?;
+            }
+            Some(ctrl_msgs) = ctrl_rx.recv() => {
+                outbound.enqueue(ctrl_msgs)?;
+                offer_pending_hashes(slave, &mut hasher);
+                kick_crawl(
+                    slave,
+                    &mut outbound,
+                    &mut hasher,
+                    &mut stat_gen,
+                    &mut active_stat_gen,
+                    &stat_tx,
+                )?;
             }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
             Some(first) = hasher.next_done(), if hasher.has_inflight() => {
@@ -1131,9 +1251,18 @@ fn apply_live_slave_reload(
     }
     if plan.resubscribe {
         log::info!("resubscribe after reload");
-        let subscribe = slave.lock().expect("slave").subscribe();
+        let (subscribe, report) = {
+            let mut guard = slave.lock().expect("slave");
+            let sub = guard.subscribe();
+            let rep = guard.epoch_report();
+            guard.note_outbound(&rep);
+            (sub, rep)
+        };
         urgent_tx
             .send(subscribe)
+            .map_err(|_| anyhow::anyhow!("control writer closed"))?;
+        urgent_tx
+            .send(report)
             .map_err(|_| anyhow::anyhow!("control writer closed"))?;
     }
     Ok(plan.resubscribe)
@@ -1253,7 +1382,13 @@ impl Outbound {
 
     fn enqueue(&mut self, msgs: Vec<ProtocolMessage>) -> anyhow::Result<()> {
         for msg in msgs {
-            let tx = if matches!(msg, ProtocolMessage::SignatureRequest { .. }) {
+            let tx = if matches!(
+                msg,
+                ProtocolMessage::SignatureRequest { .. }
+                    | ProtocolMessage::EpochReport { .. }
+                    | ProtocolMessage::RecoveryRootReport { .. }
+                    | ProtocolMessage::RecoveryPreviewResult { .. }
+            ) {
                 &self.urgent_tx
             } else {
                 &self.walk_tx

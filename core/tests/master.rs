@@ -2289,9 +2289,8 @@ fn failed_publish_disarms_inflight() {
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
         .unwrap();
 
-    let parent = sandbox.central_root().join("src");
-    std::fs::create_dir_all(&parent).unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let blocker = sandbox.central_root().join("src/hello.txt");
+    std::fs::create_dir_all(&blocker).unwrap();
 
     let new = FileMetadata::file(hello.len() as u64, MTIME, 0o100644, hash);
     let err = master.handle(
@@ -2303,9 +2302,9 @@ fn failed_publish_disarms_inflight() {
             basis: None,
         },
     );
-    assert!(err.is_err(), "publish into a read-only parent must fail");
+    assert!(err.is_err(), "publish over an untracked directory must fail");
 
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir(&blocker).unwrap();
     sandbox
         .tree(&sandbox.central_root())
         .file("src/hello.txt", hello);

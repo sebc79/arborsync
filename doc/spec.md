@@ -22,6 +22,8 @@
 arborsync master [--config /etc/arborsync/master.toml]
 arborsync slave  [--config ~/.config/arborsync/slave.toml]
 arborsync keygen --out PATH
+arborsync restore [--config /etc/arborsync/master.toml] --source DIR [--prefix /] [--pretend]
+arborsync recover <push|cancel|adopt-central|start|finish|abort|status|wait|epochs>
 arborsync recompute [--config /etc/arborsync/master.toml]
 arborsync path [--config /etc/arborsync/master.toml] PATH
 ```
@@ -153,7 +155,7 @@ Handshake: Noise `XX_25519_ChaChaPoly_BLAKE2s` via `quinn-hyphae`. After XX, eac
 - Master key: add the new public key to every slave’s `master_public_keys` first, rotate the master key, then remove the old pin.
 
 **Reloadable** without restart: log level, rate limits, `max_connections` (new accepts only), `max_checkouts_per_slave` (enforced on the next `Subscribe`; live interest is not pruned), ACL rows (add/remove slaves, prefixes, extra public keys), slave `master_public_keys`, slave `checkouts` (add/remove per §3), watcher debounce, rescan interval, status interval, and `[tune]` knobs (`hashing.workers` on both roles; slave `fulfill_parked.inflight`).  
-**Not reloadable:** `listen_addr`, `db_path`, `central_root`, key *paths*, `master_addr`, slave `slave_id`, slave `peer_socket`, slave `peer_socket_mode`.
+**Not reloadable:** `listen_addr`, `db_path`, `central_root`, key *paths*, `control_socket`, `control_socket_mode`, `master_addr`, slave `slave_id`, slave `peer_socket`, slave `peer_socket_mode`.
 
 ---
 
@@ -389,6 +391,15 @@ pub enum ProtocolMessage {
     Error { code: String, message: String },
     Disconnect { reason: String },
     RestoreEpochs { epochs: Vec<RestoreEpoch> },
+
+    // Online recovery & server-enforced epoch fencing (appended after RestoreEpochs):
+    RecoveryState { entries: Vec<RecoveryEntry> },
+    EpochReport { checkouts: Vec<CheckoutEpochReport>, claims: Vec<RecoveryClaim> },
+    RecoveryPush { checkout_id: String, epoch_id: EpochId, path: String, new: FileMetadata },
+    RecoveryDelete { checkout_id: String, epoch_id: EpochId, path: String, recursive: bool },
+    RecoveryRootReport { checkout_id: String, epoch_id: EpochId, path: String, root: Option<SubtreeRoot>, rescan_complete: bool },
+    EpochCleared { checkout_id: String, epochs: Vec<ClearedEpoch> },
+    RecoveryPreviewResult { checkout_id: String, preview_id: EpochId, prefix: String, creates: u64, replaces: u64, deletes: u64, sample: Vec<PreviewChange> },
 }
 
 pub struct RestoreEpoch { pub prefix: String, pub generation: u64 }
@@ -404,7 +415,7 @@ pub struct BulkHeader {
 }
 ```
 
-`RestoreEpochs` is appended at the end of `ProtocolMessage`, so existing variant indexes stay valid. The master sends it only when a prefix is sealed, and it sends that message before `SubscribeAck`. An empty table stays a single `SubscribeAck`, so an older slave can still connect. After the first restore, an older slave cannot decode `RestoreEpochs` and the session drops. That slave does not announce the files the restore deleted.
+`RestoreEpochs` and the online recovery messages (`RecoveryState` through `RecoveryPreviewResult`) are appended after the base `ProtocolMessage` variants, so existing variant indexes stay valid. When the master has active or sealed recovery epochs overlapping a slave's checkouts, it sends `RecoveryState` before `SubscribeAck` (and keeps legacy `RestoreEpochs` for prefixes not yet represented in `recovery_epochs`). Slaves pipeline `EpochReport` immediately after `Subscribe`. Priority recovery control frames (`RecoveryState`, `EpochCleared`) bypass normal fan-out backpressure (`set_writable(false)`). An older slave that cannot decode `RecoveryState` or does not send `EpochReport` is fenced server-side (`epoch_unapplied`) and cannot push stale files.
 
 Paths in every message are canonical. `checkout_id` is required on slave-scoped messages so a slave with central overlap can route to the right local tree. Keep-alive is QUIC’s; no application `Heartbeat`.
 
@@ -471,7 +482,7 @@ pub trait WriteBatch {
 
 A metadata change and its ancestor `DirNode` updates and `last_synced` write commit in **one** batch. The earlier sketch with `get`/`put` outside `transaction()` is not the API.
 
-**Tables:** `meta` (ck, path) → `FileMetadata`; `dir_nodes` (ck, path) → `[u8;32]`; `last_synced` (ck, path) → 32-byte `FileNode`, or 64 bytes (`FileNode` || `content_hash`) when the agreed content hash is stored. Master `ck` is the empty string. `restore_epochs` maps a canonical prefix to a restore mark. `Replacing` stores the target generation and is written before the first central byte changes. `Sealed` stores that generation and the prefix `DirNode` after the index commit. A retry that finds `Replacing` keeps the generation. `Master::open` does not survey while any prefix is `Replacing`. `applied_epochs` maps a canonical prefix to a little-endian `u64` generation on the slave.
+**Tables:** `meta` (ck, path) → `FileMetadata`; `dir_nodes` (ck, path) → `[u8;32]`; `last_synced` (ck, path) → 32-byte `FileNode`, or 64 bytes (`FileNode` || `content_hash`) when the agreed content hash is stored. Master `ck` is the empty string. `restore_epochs` maps a canonical prefix to a legacy restore mark (`Replacing` / `Sealed`). `recovery_epochs` maps a canonical prefix to a `MasterRecoveryMark` (`Recovering` or `Sealed` with 128-bit `EpochId` and monotonic `seq`, plus `\0next_seq`). `slave_epochs` records server-side clearance `(slave_id, checkout_id, prefix) → SlaveEpochRecord` for dual verification. On the slave: `applied_epochs` stores legacy restore generations, `applied_recovery` stores `(ck, prefix) → AppliedEpochRecord`, and `source_recovery` stores persisted local push-only recovery shields (`ck → SourceRecovery`) that survive disconnects and restarts.
 
 ---
 
@@ -679,7 +690,8 @@ Items 1–7 below are in `arborsync-core` and the `master`, `slave`, and `keygen
 | ✅ | §9 / item 5 whole-file RAM | A whole-file body is written to `.arborsync-tmp` one chunk at a time. `StagedContent::verify` and `BulkStage::finish` hash that file with `hash_file`. A delta snapshots the basis to tmp and patches onto another tmp file. `read_bulk` still concatenates for the in-memory transport. |
 | ✅ | Reload path at the binary | `tests/cli.rs` sends SIGHUP after an ACL row is removed and waits for `acl reload closed` and `unknown static key from`. It rewrites the slave config and waits for `resubscribe after reload` from the config watch. |
 | ✅ | §11 peer directory query | Slave `peer_socket` (default `peers.sock` beside `db_path`, mode `0660` or `peer_socket_mode`, restart-required) serves one `PeerView` per connection. The master publishes a directory on the control stream. Pace stays the last report. Fresh is three report periods. Failed health is `stuck` on the report and `failed` on the status line. No metrics port. |
-| ✅ | `arborsync restore` | `arborsync restore --config PATH --source DIR [--prefix CANONICAL] [--pretend]` copies one prefix from a directory into the central tree while the master is stopped. `--prefix` defaults to `/`. The index commit is one batch, then `repair_dir_nodes` from `/`, then a `restore_epochs` row. `--pretend` writes nothing and prints each path a slave holding `--source` would pull (`replace` when the `FileNode` differs, `delete` when the path is only on central). No lines means that slave would only push. Slaves on this version apply `RestoreEpochs` before `SubscribeAck` and delete slave-only paths under an unapplied prefix instead of announcing them. A slave that cannot decode `RestoreEpochs` disconnects. See [`restoring.md`](restoring.md). |
+| ✅ | `arborsync restore` | `arborsync restore --config PATH --source DIR [--prefix CANONICAL] [--pretend]` copies one prefix from a directory into the central tree while the master is stopped. `--prefix` defaults to `/`. The index commit is one batch, then `repair_dir_nodes` from `/`, then seals both `restore_epochs` and `recovery_epochs`. `--pretend` writes nothing and prints each path a slave holding `--source` would pull. See [`restoring.md`](restoring.md). |
+| ✅ | `arborsync recover` | Online two-key authoritative slave recovery over QUIC + local Unix `control_socket` (`control.sock`, mode `0600`). Authoritative slave persists a push-only shield (`source_recovery`) that refuses all central mutations overlapping `prefix`, bypasses stale `last_synced`, pushes creates/replaces/recursive deletes under `TreeAuthority::PushSource`, and supports read-only `--dry-run` previews, `--hold` + `finish`, and clean/partial `abort`. Master rejects non-authoritative overlapping writes (`recovery_in_progress`), pauses central local watch/rescan on `prefix`, fans out live updates, auto-seals on 4-part Merkle convergence proof, and enforces server-side epoch fencing (`epoch_unapplied`) with dual verification (`slave_epochs` + `applied_recovery`) plus quarantine (`adopt-central`) for brand-new non-empty checkouts. See [`restoring.md`](restoring.md). |
 | ✅ | A new file inside a new directory reaches the peer | A watcher `Create` can name only the directory when the file was written under freeze or before the recursive watch was armed. `note_changed` on a ready directory walks children already on disk into the same `HashPlan` (`plan_existing_children` on master and slave). Seed 8 (`--steps 16 --slaves 1`) and the shrunk seed 6 artifact (`nested/z`) exit 0. See [`fuzzing.md`](fuzzing.md). |
 
 Review findings from tree `37f8671` are closed. |
@@ -698,4 +710,4 @@ Topic documents:
 | `pushing-updates.md` | §8–§10 (master push + fan-out) |
 | `quic-transport.md` | §11, §12 |
 | `configuration.md` | §14 |
-| `restoring.md` | How to restore one prefix while the master is stopped |
+| `restoring.md` | Online recovery (`arborsync recover`) and offline directory restore (`arborsync restore`) |

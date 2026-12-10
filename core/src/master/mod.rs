@@ -6,6 +6,7 @@
 mod bulk;
 mod local;
 mod reconcile;
+mod recovery;
 mod rename;
 mod roster;
 
@@ -31,6 +32,7 @@ use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
 use crate::peers::{self, Pace, PeerName, PeerView, QueueDepth};
 use crate::protocol::ProtocolMessage;
+use crate::recovery::EpochId;
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage};
 use crate::transfer::{BulkTransfer, PreparedFulfill, SignatureJob};
@@ -44,6 +46,7 @@ pub use crate::apply::{
     WholeFileLater,
 };
 pub use local::{CentralWalk, recompute_index, survey_central};
+pub use recovery::{RecoveryControlError, StartRecoveryOutcome, StartRecoveryRequest};
 pub use roster::{CheckoutName, Origin, SlaveId};
 
 #[derive(Debug)]
@@ -68,6 +71,12 @@ pub enum PreparedDelete {
         checkout_id: String,
         path: CanonicalPath,
         basis: FileNode,
+    },
+    LaterRecovery {
+        checkout_id: String,
+        epoch_id: EpochId,
+        path: CanonicalPath,
+        recursive: bool,
     },
     Reclaim {
         reply: ProtocolMessage,
@@ -208,6 +217,7 @@ struct MasterPendingMeta {
     basis: Option<FileNode>,
     origin: Origin,
     previous: Option<FileMetadata>,
+    recovery_epoch: Option<(CanonicalPath, EpochId)>,
 }
 
 struct WipeSet {
@@ -261,11 +271,13 @@ pub struct Master<C: ContentHook> {
     wipe_ready: Arc<Notify>,
     board: peers::PeerBoard,
     pending_notifies: HashMap<u64, SessionNotifies>,
+    recovery: recovery::RecoveryTracker,
 }
 
 impl<C: ContentHook> Master<C> {
     pub fn open(cfg: LoadedMaster, store: RedbStorage, bodies: C) -> Result<Self, MasterError> {
         let central_root = apply::prepare_root(cfg.central_root())?;
+        let recovery = recovery::RecoveryTracker::load(&store)?;
 
         let debounce = Duration::from_millis(cfg.watcher_debounce_ms());
         let mut master = Self {
@@ -285,6 +297,7 @@ impl<C: ContentHook> Master<C> {
             wipe_ready: Arc::new(Notify::new()),
             board: peers::PeerBoard::default(),
             pending_notifies: HashMap::new(),
+            recovery,
         };
         master.sync_board();
         let replacing = master
@@ -436,6 +449,65 @@ impl<C: ContentHook> Master<C> {
                 path,
                 after,
             )?)),
+            ProtocolMessage::EpochReport { checkouts, claims } => {
+                self.on_epoch_report(peer, checkouts, claims)
+            }
+            ProtocolMessage::RecoveryPush {
+                checkout_id,
+                epoch_id,
+                path,
+                new,
+            } => Ok(Reply::Send(self.on_recovery_push(
+                peer,
+                checkout_id,
+                epoch_id,
+                path,
+                new,
+            )?)),
+            ProtocolMessage::RecoveryDelete {
+                checkout_id,
+                epoch_id,
+                path,
+                recursive,
+            } => Ok(Reply::Send(self.on_recovery_delete(
+                peer,
+                checkout_id,
+                epoch_id,
+                path,
+                recursive,
+            )?)),
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id,
+                epoch_id,
+                path,
+                root,
+                rescan_complete,
+            } => self.on_recovery_root_report(
+                peer,
+                checkout_id,
+                epoch_id,
+                path,
+                root,
+                rescan_complete,
+            ),
+            ProtocolMessage::RecoveryPreviewResult {
+                checkout_id,
+                preview_id,
+                prefix,
+                creates,
+                replaces,
+                deletes,
+                sample,
+            } => self.on_recovery_preview_result(
+                peer,
+                checkout_id,
+                preview_id,
+                prefix,
+                creates,
+                replaces,
+                deletes,
+                sample,
+            ),
             other => Ok(Reply::Send(ProtocolMessage::error(
                 "unsupported",
                 format!("{other:?}"),
@@ -461,9 +533,10 @@ impl<C: ContentHook> Master<C> {
     }
 
     pub fn disconnect(&mut self, peer: [u8; 32]) {
-        if let Some(slave) = self.live_slave_id(&peer) {
-            self.status.forget_gauge(&slave);
-            if let Some(name) = PeerName::parse(&slave) {
+        if let Some(slave_id) = self.roster.slave_of(&peer).cloned() {
+            self.recovery.on_slave_disconnected(&slave_id);
+            self.status.forget_gauge(slave_id.as_str());
+            if let Some(name) = PeerName::parse(slave_id.as_str()) {
                 self.board.note_disconnect(&name);
             }
         }
@@ -500,6 +573,17 @@ impl<C: ContentHook> Master<C> {
         msgs
     }
 
+    /// Drain only high-priority recovery control frames (never dropped on
+    /// backpressure and delivered even while fan-out is paused).
+    pub fn poll_priority(&mut self, peer: [u8; 32]) -> Vec<ProtocolMessage> {
+        let msgs = self.roster.take_priority(&peer);
+        let slave = self.status_slave(&peer);
+        for msg in &msgs {
+            self.status.outbound(slave.as_deref(), msg);
+        }
+        msgs
+    }
+
     pub fn set_writable(&mut self, peer: [u8; 32], writable: bool) {
         let dropped = self.roster.set_writable(&peer, writable);
         let slave = self.status_slave(&peer);
@@ -508,6 +592,14 @@ impl<C: ContentHook> Master<C> {
 
     pub fn central_root(&self) -> &std::path::Path {
         &self.central_root
+    }
+
+    pub fn control_socket(&self) -> &std::path::Path {
+        self.cfg.control_socket()
+    }
+
+    pub fn control_socket_mode(&self) -> u32 {
+        self.cfg.control_socket_mode()
     }
 
     pub fn storage_handle(&self) -> RedbStorage {
@@ -563,11 +655,13 @@ impl<C: ContentHook> Master<C> {
                 }
             })
             .collect();
-        self.status.take_master(
+        let mut status = self.status.take_master(
             live,
             self.hashing.oldest().into_iter().collect(),
             self.cfg.status_interval_seconds(),
-        )
+        );
+        status.recovery = self.active_recovery_summary();
+        status
     }
 
     pub fn note_status_error(&mut self, slave: Option<&str>, reason: impl Into<String>) {
@@ -649,6 +743,7 @@ impl<C: ContentHook> Master<C> {
         let mut drop_peers = Vec::new();
         for (slave, peer, checkouts) in live {
             if self.authorize_peer(&peer).is_none() {
+                self.recovery.on_slave_disconnected(&slave);
                 self.status.forget_gauge(slave.as_str());
                 if let Some(name) = PeerName::parse(slave.as_str()) {
                     self.board.note_disconnect(&name);
@@ -665,6 +760,7 @@ impl<C: ContentHook> Master<C> {
                     .acl_for_id(slave.as_str())
                     .is_some_and(|acl| acl.allows_central(&central))
                 {
+                    self.recovery.on_checkout_dropped(&slave, &checkout);
                     self.roster.drop_checkout(&slave, &checkout);
                     self.drop_pending_checkout(peer, checkout.as_str());
                 }
@@ -855,6 +951,9 @@ impl<C: ContentHook> Master<C> {
             Ok(pair) => pair,
             Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
         };
+        if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&path]) {
+            return Ok(AnnouncePlan::Reply(Reply::Send(msg)));
+        }
         if path.as_str() == "/" && new.kind != EntryKind::Dir {
             return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
                 "invalid_root",
@@ -910,6 +1009,7 @@ impl<C: ContentHook> Master<C> {
                                 checkout,
                             },
                             previous: current,
+                            recovery_epoch: None,
                         },
                         Instant::now(),
                     );
@@ -1069,6 +1169,9 @@ impl<C: ContentHook> Master<C> {
             Ok(pair) => pair,
             Err(msg) => return Ok(DeleteClass::Reply(msg)),
         };
+        if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&path]) {
+            return Ok(DeleteClass::Reply(msg));
+        }
         if path.as_str() == "/" {
             return Ok(DeleteClass::Reply(ProtocolMessage::error(
                 "invalid_root",

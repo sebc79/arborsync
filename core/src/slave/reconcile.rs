@@ -130,13 +130,21 @@ impl<C: ContentHook> Slave<C> {
 
     pub fn finish_crawl(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = Vec::new();
-        while self.crawl.pending() {
-            let plan = self.step_crawl(usize::MAX)?;
-            for msg in &plan.send {
-                self.status.outbound(None, msg);
+        while self.crawl.pending() || !self.pending_hash.is_empty() {
+            let mut jobs = self.take_hash_jobs();
+            if self.crawl.pending() {
+                let plan = self.step_crawl(usize::MAX)?;
+                for msg in &plan.send {
+                    self.status.outbound(None, msg);
+                }
+                out.extend(plan.send);
+                jobs.extend(plan.hash);
             }
-            out.extend(plan.send);
-            out.extend(self.drain_hash_jobs(plan.hash)?);
+            if !jobs.is_empty() {
+                out.extend(self.drain_hash_jobs(jobs)?);
+            } else if !self.crawl.runnable() {
+                break;
+            }
         }
         Ok(out)
     }
@@ -203,6 +211,14 @@ impl<C: ContentHook> Slave<C> {
             reports.extend(out);
             out = reports;
         }
+        if self
+            .checkouts
+            .values()
+            .any(|ck| !ck.quarantined_prefixes.is_empty())
+        {
+            out.push(self.epoch_report());
+        }
+        out.extend(self.maybe_emit_convergence_reports()?);
         Ok(Reply::Send(out))
     }
 
@@ -210,7 +226,9 @@ impl<C: ContentHook> Slave<C> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let (ck, central) = self.checkout_id_central(id)?;
-            out.push(self.root_report(id, &ck, &central)?);
+            if !self.is_central_covered_by_recovery(id) {
+                out.push(self.root_report(id, &ck, &central)?);
+            }
             out.extend(self.epoch_reports(id, &central, &ck)?);
         }
         Ok(out)
@@ -226,6 +244,9 @@ impl<C: ContentHook> Slave<C> {
             let mut kept = Vec::new();
             for epoch in &epochs {
                 if !central.covers(&epoch.prefix) && !epoch.prefix.covers(&central) {
+                    continue;
+                }
+                if self.is_source_shielded(id, &epoch.prefix) {
                     continue;
                 }
                 let stored = self
@@ -285,7 +306,7 @@ impl<C: ContentHook> Slave<C> {
         Ok(out)
     }
 
-    fn root_report(
+    pub(super) fn root_report(
         &self,
         checkout_id: &str,
         ck: &CheckoutId,
@@ -299,11 +320,20 @@ impl<C: ContentHook> Slave<C> {
     }
 
     pub(super) fn authority_for(&self, checkout_id: &str, path: &CanonicalPath) -> TreeAuthority {
+        if self.active_source_for(checkout_id, path).is_some()
+            && self.source_rescan_ready(checkout_id)
+        {
+            return TreeAuthority::PushSource;
+        }
         if self.checkouts.get(checkout_id).is_some_and(|checkout| {
             checkout
                 .unapplied_epochs
                 .iter()
                 .any(|epoch| epoch.prefix.covers(path))
+                || checkout
+                    .recovery_fences
+                    .iter()
+                    .any(|fence| fence.prefix.covers(path))
         }) {
             TreeAuthority::Restore
         } else {
@@ -357,6 +387,9 @@ impl<C: ContentHook> Slave<C> {
             }
             return Ok(Reply::Send(Vec::new()));
         }
+        if let Some(msgs) = self.handle_recovery_root_ack_mismatch(checkout_id, &path)? {
+            return Ok(Reply::Send(msgs));
+        }
         let path = if central.covers(&path) { path } else { central };
         Ok(Reply::Send(vec![dir_list_request(checkout_id, path)]))
     }
@@ -369,8 +402,18 @@ impl<C: ContentHook> Slave<C> {
         entries: Vec<DirChild>,
         more: bool,
     ) -> Result<Reply, SlaveError> {
+        if let Some(msgs) = self.try_handle_preview_dir_list(
+            &checkout_id,
+            &path,
+            after.as_ref(),
+            &entries,
+            more,
+        )? {
+            return Ok(Reply::Send(msgs));
+        }
         self.pending_pulls
             .remove(&(checkout_id.clone(), path.clone()));
+        self.maybe_materialize_sealed_dir(&checkout_id, &path, entries.is_empty())?;
         let ck = self.checkout(&checkout_id)?.id.clone();
         let page_end = entries
             .last()
@@ -407,12 +450,13 @@ impl<C: ContentHook> Slave<C> {
             page_end,
             by_name,
         ));
-        let plan = self.step_crawl(STEP_BUDGET)?;
+        let mut plan = self.step_crawl(STEP_BUDGET)?;
         self.pending_hash.extend(plan.hash);
+        plan.send.extend(self.maybe_emit_convergence_reports()?);
         Ok(Reply::Send(plan.send))
     }
 
-    fn ensure_local_dir(
+    pub(super) fn ensure_local_dir(
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
@@ -426,13 +470,13 @@ impl<C: ContentHook> Slave<C> {
         apply::mkdir_live(&local, &relative, &found)?;
         let ck = self.checkout(checkout_id)?.id.clone();
         if self.meta(checkout_id, path)?.is_none() {
-            self.index_ancestors(checkout_id, path)?;
+            self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
             self.write_index(&ck, path, Some(&found), index::LastSynced::Keep)?;
         }
         Ok(())
     }
 
-    fn start_rescan(&mut self, checkout_id: &str) -> Result<(), SlaveError> {
+    pub(super) fn start_rescan(&mut self, checkout_id: &str) -> Result<(), SlaveError> {
         if self.crawl.rescanning(checkout_id) {
             return Ok(());
         }
@@ -455,7 +499,7 @@ impl<C: ContentHook> Slave<C> {
         Ok(())
     }
 
-    fn step_crawl(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
+    pub(super) fn step_crawl(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
         if self.crawl.has_pages() {
             return self.step_dir_list(budget);
         }
@@ -577,7 +621,10 @@ impl<C: ContentHook> Slave<C> {
                 .map_err(SlaveError::index)?;
             self.dirs.remove(&walk.ck);
         }
-        self.root_reports_for(&[walk.checkout_id])
+        let checkout_id = walk.checkout_id;
+        let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;
+        out.extend(self.on_rescan_committed(&checkout_id)?);
+        Ok(out)
     }
 
     fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
@@ -633,6 +680,8 @@ impl<C: ContentHook> Slave<C> {
         }
         if let Some(next) = next {
             plan.send.push(next);
+        } else if !self.crawl.has_pages() {
+            plan.send.extend(self.maybe_emit_convergence_reports()?);
         }
         Ok(plan)
     }
@@ -650,10 +699,18 @@ impl<C: ContentHook> Slave<C> {
         if is_reserved(&central, &child_path) {
             return Ok(HashPlan::default());
         }
+        if self.is_quarantined(checkout_id, &child_path) {
+            return Ok(HashPlan::default());
+        }
+        let authority = self.authority_for(checkout_id, &child_path);
+        if self.is_source_shielded(checkout_id, &child_path)
+            && authority != TreeAuthority::PushSource
+        {
+            return Ok(HashPlan::default());
+        }
         let last_synced = self.last_synced(checkout_id, &child_path)?;
         let local_meta = self.meta(checkout_id, &child_path)?;
         let local_file = local_meta.as_ref().map(file_node);
-        let authority = self.authority_for(checkout_id, &child_path);
         let mut plan = HashPlan::default();
         match decide_under(
             authority,
@@ -685,6 +742,7 @@ impl<C: ContentHook> Slave<C> {
                 }
                 if master_dir {
                     self.ensure_local_dir(checkout_id, &child_path)?;
+                    self.clear_convergence_cache(checkout_id);
                 } else {
                     self.pending_pulls.insert(
                         (checkout_id.into(), child_path.clone()),
@@ -711,6 +769,97 @@ impl<C: ContentHook> Slave<C> {
             }
             WalkAction::DropLocal => {
                 self.drop_local(checkout_id, &child_path, local_meta.as_ref())?;
+                self.clear_convergence_cache(checkout_id);
+            }
+            WalkAction::AuthoritativePush => {
+                let Some(epoch_id) = self.active_source_for(checkout_id, &child_path) else {
+                    return Ok(plan);
+                };
+                let host = self.host_for(checkout_id, &child_path)?;
+                match meta::inspect_for_hash(&host, local_meta.as_ref())
+                    .map_err(SlaveError::io(&host))?
+                {
+                    Inspected::Ready(found) => {
+                        if local_meta.as_ref() != Some(&found) {
+                            let ck = self.checkout(checkout_id)?.id.clone();
+                            self.index_ancestors(
+                                checkout_id,
+                                &child_path,
+                                index::LastSynced::Keep,
+                            )?;
+                            self.write_index(
+                                &ck,
+                                &child_path,
+                                Some(&found),
+                                index::LastSynced::Keep,
+                            )?;
+                        }
+                        if matches!(master_child, Some(DirChild::Directory { .. }))
+                            && found.kind != EntryKind::Dir
+                        {
+                            plan.send.push(ProtocolMessage::RecoveryDelete {
+                                checkout_id: checkout_id.into(),
+                                epoch_id,
+                                path: child_path.clone(),
+                                recursive: true,
+                            });
+                        }
+                        self.note_recovery_op_started(checkout_id, child_path.clone());
+                        let is_dir = found.kind == EntryKind::Dir;
+                        plan.send.push(ProtocolMessage::RecoveryPush {
+                            checkout_id: checkout_id.into(),
+                            epoch_id,
+                            path: child_path.clone(),
+                            new: found,
+                        });
+                        if is_dir {
+                            plan.send.push(dir_list_request(checkout_id, child_path));
+                        }
+                    }
+                    Inspected::NeedHash(host) => {
+                        plan.append(self.enqueue_hash(crate::hashing::HashNeed {
+                            key: HashKey::Checkout {
+                                id: checkout_id.into(),
+                                path: child_path,
+                            },
+                            host,
+                            previous: local_meta,
+                        }));
+                    }
+                    Inspected::Absent => {
+                        if local_meta.is_some() {
+                            let ck = self.checkout(checkout_id)?.id.clone();
+                            self.write_index(&ck, &child_path, None, index::LastSynced::Keep)?;
+                        }
+                        if master_child.is_some() {
+                            self.note_recovery_op_started(checkout_id, child_path.clone());
+                            plan.send.push(ProtocolMessage::RecoveryDelete {
+                                checkout_id: checkout_id.into(),
+                                epoch_id,
+                                path: child_path,
+                                recursive: matches!(master_child, Some(DirChild::Directory { .. })),
+                            });
+                        }
+                    }
+                    Inspected::Skipped => {}
+                }
+            }
+            WalkAction::AuthoritativeDelete => {
+                let Some(epoch_id) = self.active_source_for(checkout_id, &child_path) else {
+                    return Ok(plan);
+                };
+                let host = self.host_for(checkout_id, &child_path)?;
+                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                    plan.append(self.note_changed(checkout_id, child_path)?);
+                } else {
+                    self.note_recovery_op_started(checkout_id, child_path.clone());
+                    plan.send.push(ProtocolMessage::RecoveryDelete {
+                        checkout_id: checkout_id.into(),
+                        epoch_id,
+                        path: child_path,
+                        recursive: matches!(master_child, Some(DirChild::Directory { .. })),
+                    });
+                }
             }
         }
         Ok(plan)
