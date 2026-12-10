@@ -197,6 +197,7 @@ fn open_custom_slave(
     let slave_cfg = SlaveConfig {
         slave_id: slave_id.into(),
         master_addr: "127.0.0.1:4433".into(),
+        transport: arborsync_core::TransportKind::Quic,
         master_public_keys: vec![format_hex_key(&[0x01; 32])],
         slave_key_path: sandbox
             .slave_root(slave_id)

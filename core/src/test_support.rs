@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use filetime::FileTime;
 use tempfile::TempDir;
 
-use crate::config::{CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, SlaveAcl, SlaveConfig};
+use crate::config::{
+    CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, SlaveAcl, SlaveConfig, TransportKind,
+};
 use crate::hash::{DirNode, FileNode};
 use crate::keys::format_hex_key;
 use crate::master::{Master, MemoryContent, Reply as MasterReply};
@@ -294,6 +296,7 @@ impl SyncSandbox {
         let cfg = MasterConfig {
             central_root: self.central_root().to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
+            transport: TransportKind::Quic,
             master_key_path: self
                 .path()
                 .join("master/master.key")
@@ -326,6 +329,7 @@ impl SyncSandbox {
         let cfg = SlaveConfig {
             slave_id: slave_id.into(),
             master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
             slave_key_path: root.join("slave.key").to_string_lossy().into_owned(),
             master_public_keys,
             db_path: self.slave_db(slave_id).to_string_lossy().into_owned(),

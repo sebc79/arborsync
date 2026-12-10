@@ -594,6 +594,10 @@ impl<C: ContentHook> Master<C> {
         &self.central_root
     }
 
+    pub fn transport(&self) -> crate::config::TransportKind {
+        self.cfg.transport()
+    }
+
     pub fn control_socket(&self) -> &std::path::Path {
         self.cfg.control_socket()
     }

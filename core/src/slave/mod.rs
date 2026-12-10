@@ -398,6 +398,10 @@ impl<C: ContentHook> Slave<C> {
         self.cfg.master_addr()
     }
 
+    pub fn transport(&self) -> crate::config::TransportKind {
+        self.cfg.transport()
+    }
+
     pub fn watched_checkouts(&self) -> Vec<(String, PathBuf, CanonicalPath)> {
         self.checkouts
             .iter()

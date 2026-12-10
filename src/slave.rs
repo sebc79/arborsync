@@ -22,12 +22,11 @@ use arborsync_core::slave::{
 use arborsync_core::status::SlaveStatus;
 use arborsync_core::transfer::PreparedFulfill;
 use arborsync_core::transport::{
-    self, SessionFrame, TransportError, client_endpoint, connect, copy_bulk_body_async,
-    read_bulk_header,
+    self, ClientEndpoint, Connection, SessionFrame, TransportError, client_endpoint_with, connect,
+    copy_bulk_body_async, read_bulk_header,
 };
 use arborsync_core::tune::FulfillAdmission;
-use arborsync_core::{CanonicalPath, LoadedSlave, ReloadError, SlaveReload};
-use quinn::{Connection, Endpoint};
+use arborsync_core::{CanonicalPath, LoadedSlave, ReloadError, SlaveReload, TransportKind};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
@@ -394,15 +393,15 @@ impl ReconnectBackoff {
 }
 
 struct SessionConnGuard {
-    endpoint: Endpoint,
+    endpoint: ClientEndpoint,
     conn: Connection,
     reason: &'static [u8],
 }
 
 impl Drop for SessionConnGuard {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), self.reason);
-        self.endpoint.close(0u32.into(), self.reason);
+        self.conn.close(self.reason);
+        self.endpoint.close(self.reason);
     }
 }
 
@@ -498,6 +497,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             guard.tune().hashing_workers().get(),
             guard.tune().hashing_workers_spec()
         );
+        log::info!("slave transport {}", guard.transport());
         log::info!("slave {} ready", guard.slave_id());
         guard.watched_checkouts()
     };
@@ -672,13 +672,14 @@ async fn session(
     backoff: &mut ReconnectBackoff,
     shutdown: &mut crate::Shutdown,
 ) -> anyhow::Result<SessionExit> {
-    let (addr_text, subscribe, epoch_report) = {
+    let (addr_text, transport_kind, subscribe, epoch_report) = {
         let mut guard = slave.lock().expect("slave");
         let addr = guard.master_addr().to_string();
+        let kind = guard.transport();
         let sub = guard.subscribe();
         let report = guard.epoch_report();
         guard.note_outbound(&report);
-        (addr, sub, report)
+        (addr, kind, sub, report)
     };
     let addrs: Vec<SocketAddr> = tokio::select! {
         biased;
@@ -694,7 +695,7 @@ async fn session(
     let (endpoint, conn) = tokio::select! {
         biased;
         _ = shutdown.recv() => return Ok(SessionExit::Shutdown),
-        connected = connect_any(&addrs, secret) => connected?,
+        connected = connect_any(transport_kind, &addrs, secret) => connected?,
     };
     let mut conn_guard = SessionConnGuard {
         endpoint: endpoint.clone(),
@@ -851,8 +852,8 @@ async fn session(
         tokio::select! {
             _ = shutdown.recv() => {
                 conn_guard.reason = b"shutdown";
-                conn.close(0u32.into(), b"shutdown");
-                endpoint.close(0u32.into(), b"shutdown");
+                conn.close(b"shutdown");
+                endpoint.close(b"shutdown");
                 let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
                 return Ok(SessionExit::Shutdown);
             }
@@ -1062,12 +1063,13 @@ async fn session(
 }
 
 async fn connect_any(
+    kind: TransportKind,
     addrs: &[SocketAddr],
     secret: &[u8; 32],
-) -> anyhow::Result<(Endpoint, Connection)> {
+) -> anyhow::Result<(ClientEndpoint, Connection)> {
     let mut last_err = None;
     for &addr in addrs {
-        let endpoint = match client_endpoint(addr, secret) {
+        let endpoint = match client_endpoint_with(kind, addr, secret) {
             Ok(endpoint) => endpoint,
             Err(err) => {
                 last_err = Some(anyhow::Error::new(err).context(format!("bind for {addr}")));

@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig};
+use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig, TransportKind};
 use arborsync_core::test_support::SyncSandbox;
 use arborsync_core::tune::TuneSpec;
 
@@ -399,6 +399,10 @@ struct ConnectedPair {
 
 impl ConnectedPair {
     fn start() -> Self {
+        Self::start_with_transport(TransportKind::Quic)
+    }
+
+    fn start_with_transport(transport: TransportKind) -> Self {
         let sandbox = SyncSandbox::new();
         let local = sandbox.add_checkout("dev-alice", "src");
         let master_key = sandbox.path().join("master/master.key");
@@ -410,6 +414,7 @@ impl ConnectedPair {
         let master_cfg = MasterConfig {
             central_root: sandbox.central_root().to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
+            transport,
             master_key_path: master_key.to_string_lossy().into_owned(),
             db_path: sandbox.master_db().to_string_lossy().into_owned(),
             log_level: "info".into(),
@@ -452,6 +457,7 @@ impl ConnectedPair {
         let slave_cfg = SlaveConfig {
             slave_id: "dev-alice".into(),
             master_addr: listen_addr(&master_text),
+            transport,
             slave_key_path: slave_key.to_string_lossy().into_owned(),
             master_public_keys: vec![master_pub],
             db_path: sandbox.slave_db("dev-alice").to_string_lossy().into_owned(),
@@ -502,6 +508,29 @@ impl ConnectedPair {
 #[test]
 fn sighup_closes_a_slave_removed_from_the_acl() {
     let mut pair = ConnectedPair::start();
+    pair.master_cfg.slaves.clear();
+    write_toml(
+        &pair.master_cfg_path,
+        &pair.master_cfg.to_toml().expect("master toml"),
+    );
+    sighup(pair.master.inner());
+    wait_log(
+        pair.master.inner(),
+        &pair.master_log,
+        "acl reload closed dev-alice",
+        Duration::from_secs(10),
+    );
+    wait_log(
+        pair.master.inner(),
+        &pair.master_log,
+        "unknown static key from ",
+        Duration::from_secs(15),
+    );
+}
+
+#[test]
+fn tcp_sighup_closes_a_slave_removed_from_the_acl() {
+    let mut pair = ConnectedPair::start_with_transport(TransportKind::Tcp);
     pair.master_cfg.slaves.clear();
     write_toml(
         &pair.master_cfg_path,

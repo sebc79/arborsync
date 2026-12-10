@@ -11,7 +11,7 @@
 - path-Merkle indexing (mode, mtime, size, content hash);
 - rsync-style block deltas via `copia`;
 - filesystem watching plus periodic full metadata rescans;
-- mutually authenticated QUIC (Noise XX, per-slave static keys);
+- mutually authenticated QUIC/UDP or TCP (Noise XX, per-slave static keys);
 - prefix ACLs per slave;
 - Unix permissions preserved (no UID/GID);
 - compare-and-swap on content hash; the loser is kept, never overwritten.
@@ -37,7 +37,7 @@ Config is TOML only.
 - Multi-master, master-of-masters, sharded registries, or a networked SQL backend.
 - A second embedded database (`sled`) or `--db-backend` switch.
 - Shared cluster PSK as the authenticator; Noise PSK modifier; QUIC 0-RTT (mutating RPCs must not use 0-RTT even if a crate later grows it).
-- TCP fallback, UID/GID, xattrs, ACLs, BSD flags, hardlink preservation.
+- Automatic QUIC-to-TCP fallback, UID/GID, xattrs, ACLs, BSD flags, hardlink preservation.
 - Metrics HTTP port, config templating / include files, file-type push priority.
 - Rejecting updates by wall-clock age.
 
@@ -54,7 +54,7 @@ Config is TOML only.
 - **Local paths on one slave must not overlap** (neither `/a` and `/a/b` nor identical paths). **Central prefixes on one slave may overlap** (e.g. `/src` → `/opt/src` and `/` → `/backup/central` on the same host).
 - Each checkout has its own index (metadata, directory hashes, last-synced hashes), updated by that checkout’s watcher and rescan.
 - Bidirectional: a change in any checkout CAS-applies on the master, then fans out to every other interested checkout (including another checkout on the originating slave).
-- Transport: QUIC + Noise `XX` with persisted X25519 static keys. Master authorizes the peer key against a slave ACL and restricts that slave to configured central prefixes.
+- Transport: QUIC/UDP (`transport = "quic"`, default) or TCP (`transport = "tcp"`), both authenticated with Noise `XX` and persisted X25519 static keys. Master authorizes the peer key against a slave ACL and restricts that slave to configured central prefixes.
 - Metadata: Unix mode (type + perms + setuid/setgid/sticky), mtime, size. Ignore UID/GID.
 - Conflicts: CAS on content hash. Live path always converges to the CAS winner. The loser’s bytes are written under a reserved, unsynced sidecar. mtime is preserved metadata, never an arbiter.
 - Daemonized, Rust-only, no extra processes.
@@ -67,7 +67,7 @@ Config is TOML only.
 
 - Watches `central_root`.
 - Maintains the global path-Merkle index (no checkout prefix).
-- Listens on a QUIC/UDP endpoint.
+- Listens on a QUIC/UDP or TCP endpoint (`transport = "quic"` | `"tcp"`).
 - Authenticates slaves by static public key; enforces prefix ACL.
 - Accepts `Subscribe` (checkout id + central prefix only; local paths stay on the slave).
 - On local change or accepted slave CAS: write the tree, recompute affected directory hashes, push to interested checkouts. Do not queue payloads for disconnected slaves.
@@ -75,7 +75,7 @@ Config is TOML only.
 **Slave** (`arborsync slave`)
 
 - Reads TOML. Validates no local-path overlap before connecting.
-- One QUIC connection to the master. Identifies as `slave_id`, bound to its static key.
+- One QUIC or TCP connection to the master. Identifies as `slave_id`, bound to its static key.
 - Per-checkout watchers and indexes (keys prefixed by checkout id).
 - Translates canonical ↔ local using that checkout’s mapping.
 - Drives reconcile after subscribe, every rescan interval, and on reconnect.
@@ -155,7 +155,7 @@ Handshake: Noise `XX_25519_ChaChaPoly_BLAKE2s` via `quinn-hyphae`. After XX, eac
 - Master key: add the new public key to every slave’s `master_public_keys` first, rotate the master key, then remove the old pin.
 
 **Reloadable** without restart: log level, rate limits, `max_connections` (new accepts only), `max_checkouts_per_slave` (enforced on the next `Subscribe`; live interest is not pruned), ACL rows (add/remove slaves, prefixes, extra public keys), slave `master_public_keys`, slave `checkouts` (add/remove per §3), watcher debounce, rescan interval, status interval, and `[tune]` knobs (`hashing.workers` on both roles; slave `fulfill_parked.inflight`).  
-**Not reloadable:** `listen_addr`, `db_path`, `central_root`, key *paths*, `control_socket`, `control_socket_mode`, `master_addr`, slave `slave_id`, slave `peer_socket`, slave `peer_socket_mode`.
+**Not reloadable:** `listen_addr`, `transport`, `db_path`, `central_root`, key *paths*, `control_socket`, `control_socket_mode`, `master_addr`, slave `slave_id`, slave `peer_socket`, slave `peer_socket_mode`.
 
 ---
 
@@ -431,16 +431,13 @@ A co-located client reads one snapshot from the slave's unix socket and then the
 
 ### 12. Transport
 
-- Library: `quinn` 0.11 + `quinn-hyphae` 0.1 (Noise XX + static keys). The hyphae **PSK modifier and QUIC 0-RTT are not implemented** — do not specify them.
+- Transports: `transport = "quic"` (default, UDP via `quinn` 0.11 + `quinn-hyphae` 0.1) or `transport = "tcp"` (TCP with `hyphae-handshake` Noise XX + encrypted credit-based stream multiplexer). The hyphae **PSK modifier and QUIC 0-RTT are not implemented** — do not specify them.
 - Pattern: `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
-- Listen: UDP, default `0.0.0.0:8443`.
+- Listen: UDP (`quic`) or TCP (`tcp`), default `0.0.0.0:8443`.
 - Slave verifies master static key; master maps slave static key → ACL.
 - Unknown keys and `slave_id` mismatches are disconnects, rate-limited per source IP. A checkout `central` outside `allowed_prefixes` is `SubscribeReject` (not a disconnect and not a rate-limit hit).
 - Reconnect: exponential backoff, then `Subscribe` + reconcile. No 0-RTT, no replay of announces. The new session gets a new peer-report generation, so a late report from the previous task does not land on the new card. The directory for that slave goes back to `Waiting` until the master sends one.
-- `Transport` is a live session after handshake. It exposes the peer static key, one control stream pair, on-demand bulk transfers, best-effort datagrams, and `close`.
-- `impl Transport for quinn::Connection` is the QUIC path.
-- `MemoryTransport::pair` is the in-memory test impl. `pair_with_datagrams` is the opt-in path that carries gauges.
-- The v1 production path is QUIC only. There is no TCP path.
+- Both transports expose the same session surface in `arborsync_core::transport` (`Listener`, `Incoming`, `ClientEndpoint`, `Connection`, `SendStream`, `RecvStream`): peer static key, one bidirectional control stream, concurrent unidirectional bulk streams, best-effort datagrams, keep-alive (10 s ping / 30 s idle timeout), and `close`.
 
 ---
 
@@ -493,6 +490,7 @@ A metadata change and its ancestor `DirNode` updates and `last_synced` write com
 ```toml
 central_root = "/central"
 listen_addr = "0.0.0.0:8443"
+transport = "quic"              # quic (default) | tcp
 master_key_path = "/etc/arborsync/master.key"
 db_path = "/var/lib/arborsync/index.redb"
 log_level = "info"
@@ -522,6 +520,7 @@ allowed_prefixes = ["/"]
 ```toml
 slave_id = "dev-alice"
 master_addr = "master.example.com:8443"
+transport = "quic"              # quic (default) | tcp
 slave_key_path = "~/.config/arborsync/slave.key"
 master_public_keys = ["hex:32-byte-master-public"]
 db_path = "/var/cache/arborsync/cache.redb"

@@ -1,21 +1,27 @@
+mod tcp;
+
 use std::collections::HashMap;
+use std::future::IntoFuture;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use quinn::{Endpoint, TransportConfig, VarInt};
 use quinn_hyphae::helper::{hyphae_client_endpoint, hyphae_server_endpoint};
 use quinn_hyphae::{HandshakeBuilder, HyphaePeerIdentity, RustCryptoBackend};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+use crate::config::TransportKind;
 use crate::peers;
 use crate::protocol::{
     self, BulkHeader, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE, ProtocolMessage,
 };
 use crate::transfer::{BulkSource, BulkTransfer, MAX_DELTA_BYTES, PreparedBulk};
 
-/// Chunk size used when streaming a regular file over a QUIC bulk stream.
+/// Chunk size used when streaming a regular file over a bulk stream.
 const STREAM_BULK_CHUNK: usize = 256 * 1024;
 /// Buffer size used while copying incoming bulk chunks to a sink or stage file.
 const COPY_BUF_SIZE: usize = 64 * 1024;
@@ -28,8 +34,8 @@ pub use crate::peers::SessionFrame;
 
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
-const MAX_IDLE_MS: u32 = 30_000;
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
+pub(crate) const MAX_IDLE_MS: u32 = 30_000;
+pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 fn session_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
@@ -38,7 +44,7 @@ fn session_transport_config() -> Arc<TransportConfig> {
     Arc::new(cfg)
 }
 
-fn build_endpoint(
+fn build_quic_endpoint(
     addr: SocketAddr,
     secret: &[u8; 32],
     server: bool,
@@ -70,7 +76,7 @@ pub fn stream_err(err: impl std::error::Error) -> TransportError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error("udp bind: {0}")]
+    #[error("bind: {0}")]
     Bind(#[from] io::Error),
     #[error("hyphae: {0}")]
     Hyphae(String),
@@ -86,6 +92,286 @@ pub enum TransportError {
     Stream(String),
     #[error("session closed")]
     Closed,
+}
+
+pub enum Listener {
+    Quic(Endpoint),
+    Tcp(tcp::TcpListenerEndpoint),
+}
+
+impl Listener {
+    pub fn kind(&self) -> TransportKind {
+        match self {
+            Self::Quic(_) => TransportKind::Quic,
+            Self::Tcp(_) => TransportKind::Tcp,
+        }
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Quic(ep) => ep.local_addr(),
+            Self::Tcp(ep) => ep.local_addr(),
+        }
+    }
+
+    pub async fn accept(&self) -> Option<Incoming> {
+        match self {
+            Self::Quic(ep) => ep.accept().await.map(|inc| Incoming::Quic(Box::new(inc))),
+            Self::Tcp(ep) => ep.accept().await.map(Incoming::Tcp),
+        }
+    }
+
+    pub fn close(&self, reason: &[u8]) {
+        match self {
+            Self::Quic(ep) => ep.close(0u32.into(), reason),
+            Self::Tcp(ep) => ep.close(reason),
+        }
+    }
+
+    pub async fn wait_idle(&self) {
+        match self {
+            Self::Quic(ep) => ep.wait_idle().await,
+            Self::Tcp(ep) => ep.wait_idle().await,
+        }
+    }
+}
+
+pub enum Incoming {
+    Quic(Box<quinn::Incoming>),
+    Tcp(tcp::TcpIncoming),
+}
+
+impl Incoming {
+    pub fn remote_address(&self) -> SocketAddr {
+        match self {
+            Self::Quic(inc) => inc.remote_address(),
+            Self::Tcp(inc) => inc.remote_address(),
+        }
+    }
+
+    pub fn ignore(self) {
+        match self {
+            Self::Quic(inc) => inc.ignore(),
+            Self::Tcp(inc) => inc.ignore(),
+        }
+    }
+
+    pub async fn accept(self) -> Result<Connection, TransportError> {
+        match self {
+            Self::Quic(inc) => (*inc)
+                .await
+                .map(Connection::Quic)
+                .map_err(|err| TransportError::Connect(err.to_string())),
+            Self::Tcp(inc) => inc.accept().await.map(Connection::Tcp),
+        }
+    }
+}
+
+impl IntoFuture for Incoming {
+    type Output = Result<Connection, TransportError>;
+    type IntoFuture = Pin<Box<dyn std::future::Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.accept())
+    }
+}
+
+#[derive(Clone)]
+pub enum ClientEndpoint {
+    Quic(Endpoint),
+    Tcp(tcp::TcpClientEndpoint),
+}
+
+impl ClientEndpoint {
+    pub fn kind(&self) -> TransportKind {
+        match self {
+            Self::Quic(_) => TransportKind::Quic,
+            Self::Tcp(_) => TransportKind::Tcp,
+        }
+    }
+
+    pub fn close(&self, reason: &[u8]) {
+        match self {
+            Self::Quic(ep) => ep.close(0u32.into(), reason),
+            Self::Tcp(ep) => ep.close(reason),
+        }
+    }
+
+    pub async fn wait_idle(&self) {
+        match self {
+            Self::Quic(ep) => ep.wait_idle().await,
+            Self::Tcp(ep) => ep.wait_idle().await,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Connection {
+    Quic(quinn::Connection),
+    Tcp(tcp::TcpConnection),
+}
+
+impl Connection {
+    pub fn kind(&self) -> TransportKind {
+        match self {
+            Self::Quic(_) => TransportKind::Quic,
+            Self::Tcp(_) => TransportKind::Tcp,
+        }
+    }
+
+    pub fn stable_id(&self) -> u64 {
+        match self {
+            Self::Quic(conn) => conn.stable_id() as u64,
+            Self::Tcp(conn) => conn.stable_id(),
+        }
+    }
+
+    pub fn close(&self, reason: &[u8]) {
+        match self {
+            Self::Quic(conn) => conn.close(0u32.into(), reason),
+            Self::Tcp(conn) => conn.close(reason),
+        }
+    }
+
+    pub fn peer_static_key(&self) -> Result<[u8; 32], TransportError> {
+        match self {
+            Self::Quic(conn) => {
+                let identity = conn
+                    .peer_identity()
+                    .ok_or(TransportError::MissingIdentity)?
+                    .downcast::<HyphaePeerIdentity>()
+                    .map_err(|_| TransportError::MissingIdentity)?;
+                let raw = identity
+                    .remote_public
+                    .ok_or(TransportError::MissingIdentity)?;
+                <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| TransportError::BadPeerKey)
+            }
+            Self::Tcp(conn) => Ok(conn.peer_static_key()),
+        }
+    }
+
+    pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        match self {
+            Self::Quic(conn) => {
+                let (send, recv) = conn.open_bi().await.map_err(stream_err)?;
+                Ok((SendStream::Quic(send), RecvStream::Quic(recv)))
+            }
+            Self::Tcp(conn) => {
+                let (send, recv) = conn.open_bi().await?;
+                Ok((SendStream::Tcp(send), RecvStream::Tcp(recv)))
+            }
+        }
+    }
+
+    pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        match self {
+            Self::Quic(conn) => {
+                let (send, recv) = conn.accept_bi().await.map_err(stream_err)?;
+                Ok((SendStream::Quic(send), RecvStream::Quic(recv)))
+            }
+            Self::Tcp(conn) => {
+                let (send, recv) = conn.accept_bi().await?;
+                Ok((SendStream::Tcp(send), RecvStream::Tcp(recv)))
+            }
+        }
+    }
+
+    pub async fn open_uni(&self) -> Result<SendStream, TransportError> {
+        match self {
+            Self::Quic(conn) => conn
+                .open_uni()
+                .await
+                .map(SendStream::Quic)
+                .map_err(stream_err),
+            Self::Tcp(conn) => conn.open_uni().await.map(SendStream::Tcp),
+        }
+    }
+
+    pub async fn accept_uni(&self) -> Result<RecvStream, TransportError> {
+        match self {
+            Self::Quic(conn) => conn
+                .accept_uni()
+                .await
+                .map(RecvStream::Quic)
+                .map_err(stream_err),
+            Self::Tcp(conn) => conn.accept_uni().await.map(RecvStream::Tcp),
+        }
+    }
+}
+
+pub enum SendStream {
+    Quic(quinn::SendStream),
+    Tcp(tcp::TcpSendStream),
+}
+
+impl SendStream {
+    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
+        match self {
+            Self::Quic(send) => send.write_all(buf).await.map_err(stream_err),
+            Self::Tcp(send) => AsyncWriteExt::write_all(send, buf)
+                .await
+                .map_err(stream_err),
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        match self {
+            Self::Quic(send) => send.finish().map_err(stream_err),
+            Self::Tcp(send) => send.finish(),
+        }
+    }
+
+    pub fn reset(&mut self, code: u32) -> Result<(), TransportError> {
+        match self {
+            Self::Quic(send) => send.reset(code.into()).map_err(stream_err),
+            Self::Tcp(send) => send.reset(),
+        }
+    }
+}
+
+impl AsyncWrite for SendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Quic(send) => AsyncWrite::poll_write(Pin::new(send), cx, buf),
+            Self::Tcp(send) => AsyncWrite::poll_write(Pin::new(send), cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Quic(send) => AsyncWrite::poll_flush(Pin::new(send), cx),
+            Self::Tcp(send) => AsyncWrite::poll_flush(Pin::new(send), cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Quic(send) => AsyncWrite::poll_shutdown(Pin::new(send), cx),
+            Self::Tcp(send) => AsyncWrite::poll_shutdown(Pin::new(send), cx),
+        }
+    }
+}
+
+pub enum RecvStream {
+    Quic(quinn::RecvStream),
+    Tcp(tcp::TcpRecvStream),
+}
+
+impl AsyncRead for RecvStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Quic(recv) => Pin::new(recv).poll_read(cx, buf),
+            Self::Tcp(recv) => Pin::new(recv).poll_read(cx, buf),
+        }
+    }
 }
 
 const DEFAULT_MAX_TRACKED_IPS: usize = 4096;
@@ -193,8 +479,19 @@ impl AttemptLimiter {
     }
 }
 
-pub fn listen(addr: SocketAddr, secret: &[u8; 32]) -> Result<Endpoint, TransportError> {
-    build_endpoint(addr, secret, true)
+pub fn listen_with(
+    kind: TransportKind,
+    addr: SocketAddr,
+    secret: &[u8; 32],
+) -> Result<Listener, TransportError> {
+    match kind {
+        TransportKind::Quic => Ok(Listener::Quic(build_quic_endpoint(addr, secret, true)?)),
+        TransportKind::Tcp => Ok(Listener::Tcp(tcp::TcpListenerEndpoint::bind(addr, secret)?)),
+    }
+}
+
+pub fn listen(addr: SocketAddr, secret: &[u8; 32]) -> Result<Listener, TransportError> {
+    listen_with(TransportKind::Quic, addr, secret)
 }
 
 pub fn client_bind_addr(target: SocketAddr) -> SocketAddr {
@@ -204,39 +501,56 @@ pub fn client_bind_addr(target: SocketAddr) -> SocketAddr {
     }
 }
 
-pub fn client_endpoint(target: SocketAddr, secret: &[u8; 32]) -> Result<Endpoint, TransportError> {
-    build_endpoint(client_bind_addr(target), secret, false)
+pub fn client_endpoint_with(
+    kind: TransportKind,
+    target: SocketAddr,
+    secret: &[u8; 32],
+) -> Result<ClientEndpoint, TransportError> {
+    match kind {
+        TransportKind::Quic => Ok(ClientEndpoint::Quic(build_quic_endpoint(
+            client_bind_addr(target),
+            secret,
+            false,
+        )?)),
+        TransportKind::Tcp => Ok(ClientEndpoint::Tcp(tcp::TcpClientEndpoint::new(secret))),
+    }
 }
 
-pub async fn connect(endpoint: &Endpoint, addr: SocketAddr) -> Result<Connection, TransportError> {
-    endpoint
-        .connect(addr, "")
-        .map_err(|err| TransportError::Connect(err.to_string()))?
-        .await
-        .map_err(|err| TransportError::Connect(err.to_string()))
+pub fn client_endpoint(
+    target: SocketAddr,
+    secret: &[u8; 32],
+) -> Result<ClientEndpoint, TransportError> {
+    client_endpoint_with(TransportKind::Quic, target, secret)
+}
+
+pub async fn connect(
+    endpoint: &ClientEndpoint,
+    addr: SocketAddr,
+) -> Result<Connection, TransportError> {
+    match endpoint {
+        ClientEndpoint::Quic(ep) => ep
+            .connect(addr, "")
+            .map_err(|err| TransportError::Connect(err.to_string()))?
+            .await
+            .map(Connection::Quic)
+            .map_err(|err| TransportError::Connect(err.to_string())),
+        ClientEndpoint::Tcp(ep) => ep.connect(addr).await.map(Connection::Tcp),
+    }
 }
 
 pub fn peer_static_key(conn: &Connection) -> Result<[u8; 32], TransportError> {
-    let identity = conn
-        .peer_identity()
-        .ok_or(TransportError::MissingIdentity)?
-        .downcast::<HyphaePeerIdentity>()
-        .map_err(|_| TransportError::MissingIdentity)?;
-    let raw = identity
-        .remote_public
-        .ok_or(TransportError::MissingIdentity)?;
-    <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| TransportError::BadPeerKey)
+    conn.peer_static_key()
 }
 
 pub async fn open_control(conn: &Connection) -> Result<(SendStream, ControlReader), TransportError> {
-    let (send, recv) = conn.open_bi().await.map_err(stream_err)?;
+    let (send, recv) = conn.open_bi().await?;
     Ok((send, ControlReader::new(recv)))
 }
 
 pub async fn accept_control(
     conn: &Connection,
 ) -> Result<(SendStream, ControlReader), TransportError> {
-    let (send, recv) = conn.accept_bi().await.map_err(stream_err)?;
+    let (send, recv) = conn.accept_bi().await?;
     Ok((send, ControlReader::new(recv)))
 }
 
@@ -250,7 +564,7 @@ pub async fn write_frame(send: &mut SendStream, frame: &SessionFrame) -> Result<
             return Err(TransportError::Frame(err));
         }
     };
-    send.write_all(&bytes).await.map_err(stream_err)
+    send.write_all(&bytes).await
 }
 
 pub async fn read_frame(recv: &mut ControlReader) -> Result<SessionFrame, TransportError> {
@@ -265,32 +579,32 @@ pub async fn write_bulk(conn: &Connection, xfer: &BulkTransfer) -> Result<(), Tr
         }));
     }
     let header = protocol::bulk_header_frame(&xfer.header)?;
-    let mut send = conn.open_uni().await.map_err(stream_err)?;
-    send.write_all(&header).await.map_err(stream_err)?;
+    let mut send = conn.open_uni().await?;
+    send.write_all(&header).await?;
     for chunk in xfer.body.chunks(protocol::MAX_BULK_CHUNK) {
-        send.write_all(&(chunk.len() as u32).to_be_bytes())
-            .await
-            .map_err(stream_err)?;
-        send.write_all(chunk).await.map_err(stream_err)?;
+        send.write_all(&(chunk.len() as u32).to_be_bytes()).await?;
+        send.write_all(chunk).await?;
     }
-    send.finish().map_err(stream_err)?;
+    send.flush().await.map_err(stream_err)?;
+    send.finish()?;
     Ok(())
 }
 
 /// Stream a prepared bulk transfer (in-memory bytes or an open `File`) over a
-/// new unidirectional QUIC stream in bounded chunks.
+/// new unidirectional bulk stream in bounded chunks.
 pub async fn write_bulk_stream(
     conn: &Connection,
     prepared: PreparedBulk,
 ) -> Result<(), TransportError> {
-    let mut send = conn.open_uni().await.map_err(stream_err)?;
+    let mut send = conn.open_uni().await?;
     match write_bulk_stream_into(&mut send, prepared).await {
         Ok(()) => {
-            send.finish().map_err(stream_err)?;
+            send.flush().await.map_err(stream_err)?;
+            send.finish()?;
             Ok(())
         }
         Err(err) => {
-            let _ = send.reset(0u32.into());
+            let _ = send.reset(0);
             Err(err)
         }
     }
@@ -346,7 +660,7 @@ async fn write_bulk_stream_into<W: AsyncWrite + Unpin>(
 }
 
 pub async fn accept_bulk(conn: &Connection) -> Result<(BulkHeader, Vec<u8>), TransportError> {
-    let mut recv = conn.accept_uni().await.map_err(stream_err)?;
+    let mut recv = conn.accept_uni().await?;
     read_bulk(&mut recv).await
 }
 
@@ -362,24 +676,32 @@ pub async fn accept_bulk_with_permit(
         .acquire_owned()
         .await
         .map_err(|_| TransportError::Closed)?;
-    let recv = conn.accept_uni().await.map_err(stream_err)?;
+    let recv = conn.accept_uni().await?;
     Ok((recv, permit))
 }
 
 /// Diagnostics beside the session, never inside it. `false` means the peer
 /// cannot take this frame, which is a missing measurement and not an error.
 pub fn send_datagram(conn: &Connection, bytes: &[u8]) -> bool {
-    if conn.max_datagram_size().is_none_or(|max| max < bytes.len()) {
-        return false;
+    match conn {
+        Connection::Quic(conn) => {
+            if conn.max_datagram_size().is_none_or(|max| max < bytes.len()) {
+                return false;
+            }
+            conn.send_datagram(bytes.to_vec().into()).is_ok()
+        }
+        Connection::Tcp(conn) => conn.send_datagram(bytes),
     }
-    conn.send_datagram(bytes.to_vec().into()).is_ok()
 }
 
 /// Pends forever when datagrams fail or close, so a `select!` arm stays inert.
 pub async fn recv_datagram(conn: &Connection) -> Vec<u8> {
-    match conn.read_datagram().await {
-        Ok(frame) => frame.to_vec(),
-        Err(_) => std::future::pending().await,
+    match conn {
+        Connection::Quic(conn) => match conn.read_datagram().await {
+            Ok(frame) => frame.to_vec(),
+            Err(_) => std::future::pending().await,
+        },
+        Connection::Tcp(conn) => conn.recv_datagram().await,
     }
 }
 
@@ -810,12 +1132,10 @@ mod attempt_limiter_tests {
 
     #[tokio::test]
     async fn bulk_reader_rejects_trailing_bytes_in_header_and_after_body() {
+        use super::{TransportError, copy_bulk_body_sync_from, read_bulk_header_from};
         use crate::meta::hash_bytes;
         use crate::path::CanonicalPath;
         use crate::protocol::{BulkEncoding, BulkHeader, FrameError};
-        use super::{
-            TransportError, copy_bulk_body_sync_from, read_bulk_header_from,
-        };
 
         let header = BulkHeader {
             path: CanonicalPath::parse("/src/trail.txt").unwrap(),
@@ -857,6 +1177,10 @@ mod attempt_limiter_tests {
 
     #[tokio::test]
     async fn streaming_whole_send_and_delta_staging_roundtrip_without_sockets() {
+        use super::{
+            TransportError, copy_bulk_body_sync_from, read_bulk_header_from,
+            receive_bulk_outcome_from, write_bulk_stream_into,
+        };
         use crate::apply::{ApplyBulkJob, ApplyBulkOutcome};
         use crate::meta::hash_bytes;
         use crate::path::CanonicalPath;
@@ -864,10 +1188,6 @@ mod attempt_limiter_tests {
         use crate::transfer::{
             BulkSource, MAX_DELTA_BYTES, MIN_DELTA_BASIS, PreparedFulfill, fulfill,
             prepare_fulfill_host, signature_bytes,
-        };
-        use super::{
-            TransportError, copy_bulk_body_sync_from, read_bulk_header_from,
-            receive_bulk_outcome_from, write_bulk_stream_into,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -1002,9 +1322,9 @@ mod attempt_limiter_tests {
 
     #[tokio::test]
     async fn control_buffer_reads_multiple_frames_with_cursor_and_shrinks_after_large_frame() {
+        use super::{CONTROL_SHRINK_CAP, ControlBuffer};
         use crate::peers::{SessionFrame, decode_session, encode_session};
         use crate::protocol::ProtocolMessage;
-        use super::{CONTROL_SHRINK_CAP, ControlBuffer};
 
         // 1. Multiple small frames coalesced in a single buffer advance `pos` without shifting.
         let mut stream_bytes = Vec::new();
@@ -1024,7 +1344,10 @@ mod attempt_limiter_tests {
             let raw = reader.read_prefixed(&mut cursor).await.unwrap();
             assert_eq!(decode_session(&raw).unwrap(), *expected);
             if i + 1 < msgs.len() {
-                assert!(reader.pos > 0, "cursor should advance without draining on frame {i}");
+                assert!(
+                    reader.pos > 0,
+                    "cursor should advance without draining on frame {i}"
+                );
             }
         }
         assert_eq!(reader.pos, 0, "consumed buffer must reset cursor");

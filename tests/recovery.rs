@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig};
+use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig, TransportKind};
 use arborsync_core::test_support::SyncSandbox;
 use arborsync_core::tune::TuneSpec;
 
@@ -139,6 +139,7 @@ fn write_slave_config(
     let cfg = SlaveConfig {
         slave_id: slave_id.into(),
         master_addr: master_addr.into(),
+        transport: TransportKind::Quic,
         master_public_keys: vec![master_pub.into()],
         slave_key_path: slave_key.to_string_lossy().into_owned(),
         db_path: sandbox.slave_db(slave_id).to_string_lossy().into_owned(),
@@ -186,6 +187,7 @@ fn live_online_recovery_cli_dry_run_wait_propagation_and_fresh_quarantine() {
     let master_cfg = MasterConfig {
         central_root: sandbox.central_root().to_string_lossy().into_owned(),
         listen_addr: "127.0.0.1:0".into(),
+        transport: TransportKind::Quic,
         master_key_path: master_key.to_string_lossy().into_owned(),
         db_path: sandbox.master_db().to_string_lossy().into_owned(),
         log_level: "info".into(),

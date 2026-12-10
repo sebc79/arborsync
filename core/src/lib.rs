@@ -34,7 +34,7 @@ pub mod test_support;
 
 pub use config::{
     ConfigError, LoadedAcl, LoadedCheckout, LoadedMaster, LoadedSlave, MasterReload, ReloadError,
-    SlaveReload, log_level_filter,
+    SlaveReload, TransportKind, log_level_filter,
 };
 pub use hash::{ContentHash, DirNode, FileNode, SubtreeRoot};
 pub use hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};

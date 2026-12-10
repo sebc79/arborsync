@@ -31,6 +31,7 @@ arborsync path [--config PATH] PATH
 ```toml
 central_root = "/central"
 listen_addr = "0.0.0.0:8443"
+transport = "quic"                    # quic (default) | tcp
 master_key_path = "/etc/arborsync/master.key"
 db_path = "/var/lib/arborsync/index.redb"
 log_level = "info"                    # error | warn | info | debug | trace
@@ -66,6 +67,7 @@ Required: `central_root`, `listen_addr`, `master_key_path`, `db_path`, at least 
 ```toml
 slave_id = "dev-alice"
 master_addr = "master.example.com:8443"
+transport = "quic"                    # quic (default) | tcp
 slave_key_path = "~/.config/arborsync/slave.key"
 master_public_keys = ["hex:cdef…"]    # current master pin, plus previous during rotation
 db_path = "/var/cache/arborsync/cache.redb"
@@ -118,7 +120,7 @@ Both knobs apply on SIGHUP. Hash admission and leftover `kick` read `Loaded*` af
 
 ## Validation
 
-- TOML types and ranges (`watcher_debounce_ms` in 200–500, `status_interval_seconds` in 0–3600, `log_level` enum, ports, `tune.hashing.workers` in 1–256 or `"nproc"`, `tune.fulfill_parked.inflight` in 1–64).
+- TOML types and ranges (`watcher_debounce_ms` in 200–500, `status_interval_seconds` in 0–3600, `log_level` enum, `transport` enum `"quic"` or `"tcp"`, ports, `tune.hashing.workers` in 1–256 or `"nproc"`, `tune.fulfill_parked.inflight` in 1–64).
 - Keys: each `hex:` value decodes to exactly 32 bytes. Secret key files are 32 raw bytes or the same `hex:` form.
 - Prefixes: absolute, normalized, no `..`.
 - Slave `slave_id` is a non-empty UTF-8 string matching `[A-Za-z0-9._:-]+`.
@@ -128,7 +130,7 @@ Both knobs apply on SIGHUP. Hash admission and leftover `kick` read `Loaded*` af
 
 **Applied live:** `log_level`, `max_connection_attempts_per_minute`, `max_connections` (affects new accepts), `[[slaves]]` (add/remove rows, change `allowed_prefixes`, add rotation keys), slave `master_public_keys`, slave `checkouts` (add/remove per `spec.md` §3), debounce, rescan, and status intervals (the next window uses the new value), `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`. Watcher restart is only for debounce or rescan. A status interval change is read on the next tick. A worker or inflight change is read on the next hash admission or leftover `kick`.
 
-**Requires restart:** `listen_addr`, `db_path`, `central_root`, `master_addr`, `*_key_path`, `control_socket`, `control_socket_mode`, slave `slave_id`, slave `peer_socket`, and slave `peer_socket_mode`.
+**Requires restart:** `listen_addr`, `transport`, `db_path`, `central_root`, `master_addr`, `*_key_path`, `control_socket`, `control_socket_mode`, slave `slave_id`, slave `peer_socket`, and slave `peer_socket_mode`.
 
 SIGHUP reloads this file. It does not start reconcile.
 
@@ -168,7 +170,7 @@ Write the static key on the host, not in the Nix store:
 arborsync keygen --out /var/lib/arborsync/master.key
 ```
 
-Point `master_key_path` and `db_path` at paths the `arborsync` user can write. `StateDirectory=arborsync` creates `/var/lib/arborsync`. The unit does not create `/central` and does not run `keygen`. Open the UDP port in `listen_addr` yourself.
+Point `master_key_path` and `db_path` at paths the `arborsync` user can write. `StateDirectory=arborsync` creates `/var/lib/arborsync`. The unit does not create `/central` and does not run `keygen`. Open the UDP (or TCP, when `transport = "tcp"`) port in `listen_addr` yourself.
 
 ## Examples
 
@@ -177,6 +179,7 @@ Minimal master (accept a full-replica slave):
 ```toml
 central_root = "/central"
 listen_addr = "0.0.0.0:8443"
+transport = "quic"                    # quic (default) | tcp
 master_key_path = "/etc/arborsync/master.key"
 db_path = "/var/lib/arborsync/index.redb"
 
@@ -219,7 +222,7 @@ checkouts = [
 
 ## Struck from earlier drafts
 
-- `psk`, `transport`, `db_backend`, `sled`.
+- `psk`, `db_backend`, `sled`.
 - `allow_overlapping_mappings` (local overlap is always illegal; central overlap is always legal).
 - `conflict_resolution`, `conflict_file_template`, `max_conflict_files_per_dir`, `max_update_age_seconds`.
 - `metrics_enabled` / `metrics_bind_addr`.

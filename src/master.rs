@@ -17,11 +17,10 @@ use arborsync_core::peers::report_period;
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::transfer::{PreparedFulfill, SignatureJob};
 use arborsync_core::transport::{
-    self, AttemptLimiter, SessionFrame, TransportError, copy_bulk_body_async, listen,
-    read_bulk_header,
+    self, AttemptLimiter, Connection, Incoming, SendStream, SessionFrame, TransportError,
+    copy_bulk_body_async, listen_with, read_bulk_header,
 };
 use arborsync_core::LoadedMaster;
-use quinn::Incoming;
 use tokio::sync::{Notify, Semaphore};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
@@ -63,13 +62,13 @@ impl Drop for ControlSocketGuard {
 struct SessionEntry {
     slave_id: String,
     replaced: tokio::sync::watch::Sender<bool>,
-    conn: Option<quinn::Connection>,
+    conn: Option<Connection>,
 }
 
 impl SessionEntry {
     fn close(&self, reason: &[u8]) {
         if let Some(conn) = &self.conn {
-            conn.close(0u32.into(), reason);
+            conn.close(reason);
         }
         let _ = self.replaced.send(true);
     }
@@ -92,7 +91,7 @@ impl SessionTable {
         session_id: u64,
         slave_id: String,
         replaced: tokio::sync::watch::Sender<bool>,
-        conn: Option<quinn::Connection>,
+        conn: Option<Connection>,
     ) {
         self.by_id.insert(
             session_id,
@@ -184,6 +183,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
     let store = crate::open_db(cfg.db_path(), "index")?;
     let listen_addr = cfg.listen_addr();
+    let transport_kind = cfg.transport();
     let max_attempts = cfg.max_connection_attempts_per_minute();
 
     let master = Arc::new(Mutex::new(Master::open(cfg, store, WholeFileLater)?));
@@ -211,7 +211,8 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             guard.tune().hashing_workers_spec()
         );
     }
-    let endpoint = listen(listen_addr, &secret)?;
+    let endpoint = listen_with(transport_kind, listen_addr, &secret)?;
+    log::info!("master transport {transport_kind}");
     log::info!(
         "master watching {} and listening on {}",
         master.lock().expect("master").central_root().display(),
@@ -324,7 +325,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     reload.stop();
     drop(_control_socket);
     sessions.lock().expect("sessions").close_all(b"shutdown");
-    endpoint.close(0u32.into(), b"shutdown");
+    endpoint.close(b"shutdown");
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     if let Err(err) = watch_thread.join() {
         log::warn!("master watch thread panicked: {err:?}");
@@ -509,7 +510,7 @@ async fn accept_session(
             } else {
                 log::warn!("rate-limited missing static key from {ip}");
             }
-            conn.close(0u32.into(), b"missing static key");
+            conn.close(b"missing static key");
             return Ok(());
         }
     };
@@ -525,17 +526,17 @@ async fn accept_session(
         } else {
             log::warn!("rate-limited unknown key from {ip}");
         }
-        conn.close(0u32.into(), b"unknown static key");
+        conn.close(b"unknown static key");
         return Ok(());
     };
 
-    let session_id = conn.stable_id() as u64;
+    let session_id = conn.stable_id();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let _session_guard = {
         let max = master.lock().expect("master").max_connections() as usize;
         let mut live = sessions.lock().expect("sessions");
         if !live.can_admit(&slave_id, max) {
-            conn.close(0u32.into(), b"max connections");
+            conn.close(b"max connections");
             return Ok(());
         }
         live.register(session_id, slave_id.clone(), stop_tx, Some(conn.clone()));
@@ -564,7 +565,7 @@ async fn accept_session(
                     Ok(Ok(streams)) => break streams,
                     Ok(Err(err)) => return Err(err.into()),
                     Err(_) => {
-                        conn.close(0u32.into(), b"handshake timeout");
+                        conn.close(b"handshake timeout");
                         anyhow::bail!("control stream accept timed out for {slave_id}");
                     }
                 }
@@ -659,7 +660,7 @@ async fn accept_session(
                 match res {
                     Ok(frame) => frame,
                     Err(_) => {
-                        conn.close(0u32.into(), b"subscribe timeout");
+                        conn.close(b"subscribe timeout");
                         anyhow::bail!("initial Subscribe timed out for {slave_id}");
                     }
                 }
@@ -668,7 +669,7 @@ async fn accept_session(
         match frame {
             Ok(SessionFrame::File(msg)) => {
                 if !matches!(msg, ProtocolMessage::Subscribe { .. }) {
-                    conn.close(0u32.into(), b"expected subscribe");
+                    conn.close(b"expected subscribe");
                     anyhow::bail!("expected Subscribe from {slave_id}");
                 }
                 if drive.drive_control(&mut parked, msg).await? {
@@ -842,7 +843,7 @@ struct SessionDrive<'a> {
     session_id: u64,
     peer: [u8; 32],
     slave_id: &'a str,
-    conn: &'a quinn::Connection,
+    conn: &'a Connection,
     write_tx: &'a UnboundedSender<Vec<ProtocolMessage>>,
     limiter: &'a Mutex<AttemptLimiter>,
     ip: std::net::IpAddr,
@@ -1209,7 +1210,7 @@ impl SessionDrive<'_> {
 }
 
 async fn write_directory(
-    send: &mut quinn::SendStream,
+    send: &mut SendStream,
     master: &SharedMaster,
     peer: [u8; 32],
 ) -> Result<(), TransportError> {

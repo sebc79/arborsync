@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::net::SocketAddr;
@@ -13,6 +14,23 @@ use crate::path::{CanonicalPath, PathError, local_paths_overlap, resolve_existin
 use crate::storage::CheckoutId;
 use crate::tune::{Tune, TuneRole, TuneSpec, project_tune};
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportKind {
+    #[default]
+    Quic,
+    Tcp,
+}
+
+impl fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Quic => f.write_str("quic"),
+            Self::Tcp => f.write_str("tcp"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SlaveAcl {
     pub id: String,
@@ -24,6 +42,8 @@ pub struct SlaveAcl {
 pub struct MasterConfig {
     pub central_root: String,
     pub listen_addr: String,
+    #[serde(default)]
+    pub transport: TransportKind,
     pub master_key_path: String,
     pub db_path: String,
     #[serde(default = "default_log_level")]
@@ -63,6 +83,8 @@ pub struct CheckoutConfig {
 pub struct SlaveConfig {
     pub slave_id: String,
     pub master_addr: String,
+    #[serde(default)]
+    pub transport: TransportKind,
     pub slave_key_path: String,
     pub master_public_keys: Vec<String>,
     pub db_path: String,
@@ -243,6 +265,7 @@ pub struct LoadedMaster {
     slaves: Vec<LoadedAcl>,
     by_key: HashMap<[u8; 32], usize>,
     listen_addr: SocketAddr,
+    transport: TransportKind,
     central_root: PathBuf,
     master_key_path: PathBuf,
     db_path: PathBuf,
@@ -269,6 +292,7 @@ pub struct LoadedAcl {
 pub struct LoadedSlave {
     slave_id: String,
     master_addr: String,
+    transport: TransportKind,
     master_public_keys: Vec<[u8; 32]>,
     checkouts: Vec<LoadedCheckout>,
     slave_key_path: PathBuf,
@@ -378,6 +402,7 @@ impl LoadedMaster {
     getters! {
         pub fn slaves(&self) -> &[LoadedAcl] { &self.slaves }
         pub fn listen_addr(&self) -> SocketAddr { self.listen_addr }
+        pub fn transport(&self) -> TransportKind { self.transport }
         pub fn central_root(&self) -> &Path { &self.central_root }
         pub fn master_key_path(&self) -> &Path { &self.master_key_path }
         pub fn db_path(&self) -> &Path { &self.db_path }
@@ -404,6 +429,7 @@ impl LoadedMaster {
     pub fn plan_reload(&self, next: &Self) -> Result<MasterReload, ReloadError> {
         check_immutable(&[
             ("listen_addr", self.listen_addr != next.listen_addr),
+            ("transport", self.transport != next.transport),
             ("db_path", self.db_path != next.db_path),
             ("central_root", self.central_root != next.central_root),
             ("master_key_path", self.master_key_path != next.master_key_path),
@@ -464,6 +490,7 @@ impl LoadedSlave {
     getters! {
         pub fn slave_id(&self) -> &str { &self.slave_id }
         pub fn master_addr(&self) -> &str { &self.master_addr }
+        pub fn transport(&self) -> TransportKind { self.transport }
         pub fn pins_master(&self) -> &[[u8; 32]] { &self.master_public_keys }
         pub fn checkouts(&self) -> &[LoadedCheckout] { &self.checkouts }
         pub fn slave_key_path(&self) -> &Path { &self.slave_key_path }
@@ -493,6 +520,7 @@ impl LoadedSlave {
     pub fn plan_reload(&self, next: &Self) -> Result<SlaveReload, ReloadError> {
         check_immutable(&[
             ("master_addr", self.master_addr != next.master_addr),
+            ("transport", self.transport != next.transport),
             ("db_path", self.db_path != next.db_path),
             ("slave_key_path", self.slave_key_path != next.slave_key_path),
             ("slave_id", self.slave_id != next.slave_id),
@@ -644,6 +672,7 @@ fn project_master(config: MasterConfig) -> Result<LoadedMaster, ConfigError> {
         slaves,
         by_key,
         listen_addr,
+        transport: config.transport,
         central_root,
         master_key_path,
         db_path,
@@ -737,6 +766,7 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
     Ok(LoadedSlave {
         slave_id: config.slave_id,
         master_addr: config.master_addr,
+        transport: config.transport,
         master_public_keys,
         checkouts,
         slave_key_path,

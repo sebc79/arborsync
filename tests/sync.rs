@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig};
+use arborsync_core::config::{CheckoutConfig, MasterConfig, SlaveAcl, SlaveConfig, TransportKind};
 use arborsync_core::test_support::SyncSandbox;
 use arborsync_core::tune::TuneSpec;
 
@@ -136,14 +136,26 @@ struct DaemonPair {
 
 impl DaemonPair {
     fn start() -> Self {
-        Self::start_with_local(|_| {})
+        Self::start_with_transport(TransportKind::Quic, |_| {}, |_| {})
     }
 
     fn start_with_local(prefill: impl FnOnce(&Path)) -> Self {
-        Self::start_with_trees(|_| {}, prefill)
+        Self::start_with_transport(TransportKind::Quic, |_| {}, prefill)
     }
 
     fn start_with_trees(
+        prefill_central: impl FnOnce(&Path),
+        prefill_local: impl FnOnce(&Path),
+    ) -> Self {
+        Self::start_with_transport(TransportKind::Quic, prefill_central, prefill_local)
+    }
+
+    fn start_tcp() -> Self {
+        Self::start_with_transport(TransportKind::Tcp, |_| {}, |_| {})
+    }
+
+    fn start_with_transport(
+        transport: TransportKind,
         prefill_central: impl FnOnce(&Path),
         prefill_local: impl FnOnce(&Path),
     ) -> Self {
@@ -157,6 +169,7 @@ impl DaemonPair {
         let master_cfg = MasterConfig {
             central_root: sandbox.central_root().to_string_lossy().into_owned(),
             listen_addr: "127.0.0.1:0".into(),
+            transport,
             master_key_path: master_key.to_string_lossy().into_owned(),
             db_path: sandbox.master_db().to_string_lossy().into_owned(),
             log_level: "info".into(),
@@ -205,6 +218,7 @@ impl DaemonPair {
         let slave_cfg = SlaveConfig {
             slave_id: "dev-alice".into(),
             master_addr,
+            transport,
             slave_key_path: slave_key.to_string_lossy().into_owned(),
             master_public_keys: vec![master_pub],
             db_path: sandbox.slave_db("dev-alice").to_string_lossy().into_owned(),
@@ -373,6 +387,89 @@ fn master_write_after_connect_appears_on_slave() {
         &pair.local.join("from-master.txt"),
         b"from-master",
         Duration::from_secs(20),
+        || pair.log_tails(),
+    );
+    pair.kill_both();
+}
+
+#[test]
+fn tcp_slave_write_after_connect_appears_on_master() {
+    let mut pair = DaemonPair::start_tcp();
+    fs::write(pair.local.join("hello.txt"), b"from-slave-tcp").expect("write slave hello.txt");
+    wait_bytes(
+        &pair.central_root.join("src/hello.txt"),
+        b"from-slave-tcp",
+        Duration::from_secs(20),
+        || pair.log_tails(),
+    );
+    pair.kill_both();
+}
+
+#[test]
+fn tcp_master_write_after_connect_appears_on_slave() {
+    let mut pair = DaemonPair::start_tcp();
+    let dest = pair.central_root.join("src/from-master-tcp.txt");
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).expect("central src");
+    }
+    fs::write(&dest, b"from-master-tcp").expect("write master from-master-tcp.txt");
+    wait_bytes(
+        &pair.local.join("from-master-tcp.txt"),
+        b"from-master-tcp",
+        Duration::from_secs(20),
+        || pair.log_tails(),
+    );
+    pair.kill_both();
+}
+
+#[test]
+fn tcp_leftover_overlap_pulls_master_copy() {
+    let mut pair = DaemonPair::start_with_transport(
+        TransportKind::Tcp,
+        |central| {
+            let owned = central.join("owned");
+            fs::create_dir_all(&owned).expect("central owned");
+            for i in 0..16 {
+                fs::write(
+                    owned.join(format!("o{i:02}.txt")),
+                    format!("master-owned-{i:02}"),
+                )
+                .expect("central owned file");
+            }
+        },
+        |local| {
+            let owned = local.join("owned");
+            fs::create_dir_all(&owned).expect("local owned");
+            for i in 0..16 {
+                fs::write(
+                    owned.join(format!("o{i:02}.txt")),
+                    format!("slave-lost-{i:02}"),
+                )
+                .expect("local owned file");
+            }
+            for dir_n in 0..16 {
+                let dir = local.join(format!("d{dir_n:02}"));
+                fs::create_dir_all(&dir).expect("leftover dir");
+                for file_n in 0..16 {
+                    fs::write(
+                        dir.join(format!("f{file_n:02}.txt")),
+                        format!("d{dir_n:02}-f{file_n:02}"),
+                    )
+                    .expect("leftover file");
+                }
+            }
+        },
+    );
+    wait_bytes(
+        &pair.local.join("owned/o15.txt"),
+        b"master-owned-15",
+        Duration::from_secs(60),
+        || pair.log_tails(),
+    );
+    wait_bytes(
+        &pair.central_root.join("src/d15/f15.txt"),
+        b"d15-f15",
+        Duration::from_secs(60),
         || pair.log_tails(),
     );
     pair.kill_both();

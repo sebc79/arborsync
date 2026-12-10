@@ -2,7 +2,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
-use arborsync_core::config::{MasterReload, ReloadError, SlaveReload, log_level_filter};
+use arborsync_core::config::{
+    MasterReload, ReloadError, SlaveReload, TransportKind, log_level_filter,
+};
 use arborsync_core::path::PathError;
 use arborsync_core::test_support::p;
 use arborsync_core::{ConfigError, LoadedMaster, LoadedSlave, WorkerCountSpec};
@@ -877,5 +879,82 @@ fn check_master_addr_accepts_valid_and_rejects_malformed_addresses() {
             ),
             "expected BadMasterAddr for {bad}"
         );
+    }
+}
+
+#[test]
+fn omitted_transport_defaults_to_quic_and_accepts_explicit_quic_or_tcp() {
+    let master_default = LoadedMaster::parse(&valid_master()).unwrap();
+    assert_eq!(master_default.transport(), TransportKind::Quic);
+
+    let slave_default = LoadedSlave::parse(&slave_toml("checkouts = []")).unwrap();
+    assert_eq!(slave_default.transport(), TransportKind::Quic);
+
+    for (raw, expected) in [("quic", TransportKind::Quic), ("tcp", TransportKind::Tcp)] {
+        let master = valid_master().replace(
+            "watcher_debounce_ms = 200",
+            &format!("watcher_debounce_ms = 200\ntransport = \"{raw}\""),
+        );
+        assert_eq!(LoadedMaster::parse(&master).unwrap().transport(), expected);
+
+        let slave = slave_toml("checkouts = []").replace(
+            "watcher_debounce_ms = 200",
+            &format!("watcher_debounce_ms = 200\ntransport = \"{raw}\""),
+        );
+        assert_eq!(LoadedSlave::parse(&slave).unwrap().transport(), expected);
+    }
+}
+
+#[test]
+fn unknown_transport_is_rejected() {
+    for bad in ["udp", "sctp", "TCP", "QUIC", "both", ""] {
+        let master = valid_master().replace(
+            "watcher_debounce_ms = 200",
+            &format!("watcher_debounce_ms = 200\ntransport = \"{bad}\""),
+        );
+        assert!(
+            LoadedMaster::parse(&master).is_err(),
+            "master should reject transport={bad:?}"
+        );
+
+        let slave = slave_toml("checkouts = []").replace(
+            "watcher_debounce_ms = 200",
+            &format!("watcher_debounce_ms = 200\ntransport = \"{bad}\""),
+        );
+        assert!(
+            LoadedSlave::parse(&slave).is_err(),
+            "slave should reject transport={bad:?}"
+        );
+    }
+}
+
+#[test]
+fn master_and_slave_reload_rejects_transport_change() {
+    let master_tcp = valid_master().replace(
+        "watcher_debounce_ms = 200",
+        "watcher_debounce_ms = 200\ntransport = \"tcp\"",
+    );
+    match plan_master(&valid_master(), &master_tcp) {
+        Err(ReloadError::RestartRequired { fields }) => {
+            assert!(
+                fields.contains(&"transport".to_string()),
+                "transport missing from {fields:?}"
+            );
+        }
+        other => panic!("expected RestartRequired on master transport change, got {other:?}"),
+    }
+
+    let slave_tcp = slave_toml("checkouts = []").replace(
+        "watcher_debounce_ms = 200",
+        "watcher_debounce_ms = 200\ntransport = \"tcp\"",
+    );
+    match plan_slave(&slave_toml("checkouts = []"), &slave_tcp) {
+        Err(ReloadError::RestartRequired { fields }) => {
+            assert!(
+                fields.contains(&"transport".to_string()),
+                "transport missing from {fields:?}"
+            );
+        }
+        other => panic!("expected RestartRequired on slave transport change, got {other:?}"),
     }
 }

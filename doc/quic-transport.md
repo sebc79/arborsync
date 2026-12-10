@@ -1,12 +1,12 @@
-# QUIC Transport
+# Transport (QUIC / TCP)
 
 Normative source: `spec.md` §11 and §12.
 
 ## Stack
 
-- QUIC (RFC 9000) via `quinn` 0.11.
-- Noise handshake via `quinn-hyphae` 0.1: pattern `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
-- Persisted X25519 **static keys** on both sides. This is what XX actually authenticates.
+- **QUIC (default, `transport = "quic"`):** QUIC (RFC 9000) via `quinn` 0.11 over UDP, with Noise handshake via `quinn-hyphae` 0.1 (`Noise_XX_25519_ChaChaPoly_BLAKE2s`).
+- **TCP (`transport = "tcp"`):** TCP (`TCP_NODELAY`) with the same `Noise_XX_25519_ChaChaPoly_BLAKE2s` handshake via `hyphae-handshake` (domain-separated prologue `arborsync-tcp-v1` + `arborsync-v1`), followed by ChaCha20-Poly1305 encrypted records carrying a credit-based stream multiplexer (one bidirectional control stream, concurrent unidirectional bulk streams with per-stream flow control, best-effort datagrams, and 10 s keep-alive `Ping`/`Pong` with a 30 s idle timeout).
+- Persisted X25519 **static keys** on both sides (`arborsync keygen`). Both transports use the exact same key files, pins, ACLs, and wire frames.
 
 **Not in this crate, not in v1:** Noise PSK modifier, a 32-byte cluster `psk` field, QUIC 0-RTT, ALPN (hyphae does not implement ALPN; version is the first Noise payload / preamble: ASCII `arborsync-v1`). Mutating messages are sent only after the handshake completes.
 
@@ -14,9 +14,9 @@ Workspace pin is `quinn-hyphae = "0.1.0-beta.0"`. Quinn is `default-features = f
 
 ## Endpoints
 
-**Master:** `quinn::Endpoint` + hyphae `HandshakeBuilder` with the master static key. Bind UDP `listen_addr` (default `0.0.0.0:8443`). One task per accepted connection.
+**Master:** `transport::listen_with` binds UDP (`transport = "quic"`, default) or TCP (`transport = "tcp"`) on `listen_addr` (default `0.0.0.0:8443`) using the master static key. One task per accepted connection.
 
-**Slave:** client endpoint, connect to `master_addr`. Present the slave static key.
+**Slave:** `transport::client_endpoint_with` connects to `master_addr` over the configured `transport` (`"quic"` or `"tcp"`), presenting the slave static key. Both sides must configure the same `transport`.
 
 After XX:
 
@@ -126,7 +126,7 @@ Rotation procedures: `spec.md` §4.
 
 ## Struck from earlier drafts
 
-- `psk = "hex:…"`, `transport = "quic"|"tcp"`.
+- `psk = "hex:…"`.
 - 0-RTT resumption “with forward secrecy and replay protection.”
 - ALPN `arborsync-v1` as a QUIC-TLS feature.
 - Application heartbeats.
