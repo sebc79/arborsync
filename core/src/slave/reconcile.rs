@@ -3,17 +3,21 @@ use std::fs;
 use std::time::Instant;
 
 use crate::apply::{self, ContentHook};
-use crate::crawl::{DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked};
+use crate::crawl::{
+    DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked,
+};
 use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
-use crate::path::{CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central};
+use crate::path::{
+    CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
+};
 use crate::protocol::{ProtocolMessage, RestoreEpoch};
 use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
-use crate::watch::LocalEvent;
 
+use super::outbound::{DirtyMode, LockKind};
 use super::{Reply, Slave, SlaveError, is_reserved};
 
 impl<C: ContentHook> Slave<C> {
@@ -60,8 +64,17 @@ impl<C: ContentHook> Slave<C> {
         self.crawl.drop_rescan(checkout_id);
         self.hashing
             .retain(|key, _| !matches!(key, HashKey::Checkout { id, .. } if id == checkout_id));
-        self.pending_hash
-            .retain(|need| !matches!(&need.key, HashKey::Checkout { id, .. } if id == checkout_id));
+        let mut dropped = Vec::new();
+        self.pending_hash.retain(|need| match &need.key {
+            HashKey::Checkout { id, path } if id == checkout_id => {
+                dropped.push((id.clone(), path.clone()));
+                false
+            }
+            _ => true,
+        });
+        for (id, path) in dropped {
+            self.outbound.release_hashing(&id, &path);
+        }
     }
 
     pub fn apply_rescan_stats(
@@ -189,7 +202,7 @@ impl<C: ContentHook> Slave<C> {
         self.subscribed = true;
         self.pending.clear();
         self.pending_pulls.clear();
-        self.clear_all_pending_outbound();
+        self.outbound.clear_all();
         let ids = self.sorted_checkout_ids();
         for id in &ids {
             let (ck, central) = self.checkout_id_central(id)?;
@@ -342,11 +355,7 @@ impl<C: ContentHook> Slave<C> {
         }
     }
 
-    pub(super) fn overlaps_unapplied_epoch(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> bool {
+    pub(super) fn overlaps_unapplied_epoch(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
         self.checkouts.get(checkout_id).is_some_and(|checkout| {
             checkout
                 .unapplied_epochs
@@ -403,13 +412,9 @@ impl<C: ContentHook> Slave<C> {
         entries: Vec<DirChild>,
         more: bool,
     ) -> Result<Reply, SlaveError> {
-        if let Some(msgs) = self.try_handle_preview_dir_list(
-            &checkout_id,
-            &path,
-            after.as_ref(),
-            &entries,
-            more,
-        )? {
+        if let Some(msgs) =
+            self.try_handle_preview_dir_list(&checkout_id, &path, after.as_ref(), &entries, more)?
+        {
             return Ok(Reply::Send(msgs));
         }
         self.pending_pulls
@@ -551,10 +556,12 @@ impl<C: ContentHook> Slave<C> {
         for row in newly {
             match row {
                 Walked::Ready(path, found, previous) => {
-                    if self.defer_if_pending_rename_or_delete(
-                        checkout_id,
-                        &LocalEvent::Changed(path.clone()),
-                    ) {
+                    if self
+                        .outbound
+                        .has_subtree_rename_or_delete(checkout_id, &path)
+                    {
+                        self.outbound
+                            .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
                         if let Some(walk) = self.crawl.front_rescan_mut() {
                             if walk.checkout_id == checkout_id {
                                 walk.found.remove(&path);
@@ -586,10 +593,12 @@ impl<C: ContentHook> Slave<C> {
                 }
                 Walked::Needs(need) => {
                     if let HashKey::Checkout { id, path } = &need.key {
-                        if self.defer_if_pending_rename_or_delete(
-                            id,
-                            &LocalEvent::Changed(path.clone()),
-                        ) {
+                        if self.outbound.has_subtree_rename_or_delete(id, path)
+                            || (self.outbound.is_blocked(id, path, LockKind::Subtree)
+                                && !self.outbound.has_hashing(id, path))
+                        {
+                            self.outbound
+                                .mark_dirty(id, path.clone(), DirtyMode::CHANGED);
                             if let Some(walk) = self.crawl.front_rescan_mut() {
                                 if walk.checkout_id == checkout_id {
                                     walk.awaiting_hash.remove(path);
@@ -615,7 +624,9 @@ impl<C: ContentHook> Slave<C> {
         let mut changes = Vec::new();
         for path in indexed.keys() {
             if walk.found.contains_key(path)
-                || self.path_blocked_by_pending_rename_or_delete(&walk.checkout_id, path)
+                || self
+                    .outbound
+                    .has_subtree_rename_or_delete(&walk.checkout_id, path)
             {
                 continue;
             }
@@ -631,7 +642,10 @@ impl<C: ContentHook> Slave<C> {
             });
         }
         for (path, entry) in &walk.found {
-            if self.path_blocked_by_pending_rename_or_delete(&walk.checkout_id, path) {
+            if self
+                .outbound
+                .has_subtree_rename_or_delete(&walk.checkout_id, path)
+            {
                 continue;
             }
             let current = indexed.get(path);
@@ -732,7 +746,9 @@ impl<C: ContentHook> Slave<C> {
             return Ok(HashPlan::default());
         }
         if self.is_quarantined(checkout_id, &child_path)
-            || self.path_blocked_by_pending_rename_or_delete(checkout_id, &child_path)
+            || self
+                .outbound
+                .has_subtree_rename_or_delete(checkout_id, &child_path)
         {
             return Ok(HashPlan::default());
         }
@@ -795,10 +811,14 @@ impl<C: ContentHook> Slave<C> {
                     .as_ref()
                     .is_some_and(|meta| meta.kind == EntryKind::Dir);
                 if walk_dir {
-                    plan.append(self.note_path(checkout_id, child_path.clone(), false, false)?);
+                    plan.append(self.dispatch_path(
+                        checkout_id,
+                        child_path.clone(),
+                        DirtyMode::SINGLE_ENTRY,
+                    )?);
                     plan.send.push(dir_list_request(checkout_id, child_path));
                 } else {
-                    plan.append(self.note_changed(checkout_id, child_path)?);
+                    plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
                 }
             }
             WalkAction::DropLocal => {
@@ -884,7 +904,7 @@ impl<C: ContentHook> Slave<C> {
                 };
                 let host = self.host_for(checkout_id, &child_path)?;
                 if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                    plan.append(self.note_changed(checkout_id, child_path)?);
+                    plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
                 } else {
                     self.note_recovery_op_started(checkout_id, child_path.clone());
                     plan.send.push(ProtocolMessage::RecoveryDelete {

@@ -1163,7 +1163,10 @@ fn dir_rename_and_recreate_in_same_debounce_window_preserves_new_files() {
     .unwrap();
     std::fs::create_dir_all(local.join("frt/store-bin-head/release")).unwrap();
     std::fs::write(local.join("frt/store-bin-head/release/store"), new_store).unwrap();
-    tree.set_mtime_ns("frt/store-bin-head/release/store", MTIME - 2_880_000_000_000);
+    tree.set_mtime_ns(
+        "frt/store-bin-head/release/store",
+        MTIME - 2_880_000_000_000,
+    );
     std::fs::write(local.join("frt/store-bin-head/COMMIT"), new_commit).unwrap();
 
     let batch = [
@@ -1394,9 +1397,7 @@ fn dir_rename_and_recreate_survives_all_watcher_event_orderings() {
                     WatchEvent {
                         path: std::path::PathBuf::from("/src/frt/store-bin-head"),
                         kind: WatchKind::Rename {
-                            to: Some(std::path::PathBuf::from(
-                                "/src/frt/store-bin-head.20407070",
-                            )),
+                            to: Some(std::path::PathBuf::from("/src/frt/store-bin-head.20407070")),
                         },
                     },
                 ],
@@ -1433,7 +1434,10 @@ fn dir_rename_and_recreate_survives_all_watcher_event_orderings() {
         .unwrap();
         std::fs::create_dir_all(local.join("frt/store-bin-head/release")).unwrap();
         std::fs::write(local.join("frt/store-bin-head/release/store"), new_store).unwrap();
-        tree.set_mtime_ns("frt/store-bin-head/release/store", MTIME - 2_880_000_000_000);
+        tree.set_mtime_ns(
+            "frt/store-bin-head/release/store",
+            MTIME - 2_880_000_000_000,
+        );
         std::fs::write(local.join("frt/store-bin-head/COMMIT"), new_commit).unwrap();
 
         let mut outbound = Vec::new();
@@ -1441,7 +1445,10 @@ fn dir_rename_and_recreate_survives_all_watcher_event_orderings() {
             outbound.extend(slave.note_local("src", ev.clone()).unwrap());
         }
         let (rejects, errors) = drive_slave_master(&mut master, &mut slave, outbound);
-        assert!(rejects.is_empty(), "{label}: unexpected CasReject: {rejects:?}");
+        assert!(
+            rejects.is_empty(),
+            "{label}: unexpected CasReject: {rejects:?}"
+        );
         assert!(errors.is_empty(), "{label}: unexpected Error: {errors:?}");
 
         assert_eq!(
@@ -1665,7 +1672,10 @@ fn chained_dir_swap_mv_old_and_mv_new_in_same_window() {
     assert!(rejects.is_empty(), "chained swap CasReject: {rejects:?}");
     assert!(errors.is_empty(), "chained swap Error: {errors:?}");
 
-    assert_eq!(std::fs::read(local.join("head/COMMIT")).unwrap(), b"new-head");
+    assert_eq!(
+        std::fs::read(local.join("head/COMMIT")).unwrap(),
+        b"new-head"
+    );
     assert_eq!(
         std::fs::read(local.join("head.old/COMMIT")).unwrap(),
         b"old-head"
@@ -1739,5 +1749,316 @@ fn concurrent_remote_delete_during_rename_and_recreate_preserves_new_dir() {
     assert!(
         !conflict_sidecar_path(&local, &p("/src/head/COMMIT"), &hash_bytes(b"new-commit")).exists(),
         "must not sidecar newly created COMMIT"
+    );
+}
+
+#[test]
+fn file_edit_while_announce_in_flight_commits_v1_then_v2_without_cas_reject() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("note.txt", b"v0-initial");
+    let seed = slave
+        .note_local("src", LocalEvent::Changed(p("/src/note.txt")))
+        .unwrap();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+    assert!(rejects.is_empty(), "{rejects:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    tree.file("note.txt", b"v1-in-flight-content");
+    let v1_msgs = slave
+        .note_local("src", LocalEvent::Changed(p("/src/note.txt")))
+        .unwrap();
+    assert_eq!(v1_msgs.len(), 1);
+    let sig_req = match master
+        .handle(ALICE, v1_msgs.into_iter().next().unwrap())
+        .unwrap()
+    {
+        MasterReply::Send(msg) => msg,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let bulk = match slave.handle(sig_req).unwrap() {
+        SlaveReply::Bulk(xfer) => xfer,
+        other => panic!("expected Bulk, got {other:?}"),
+    };
+    let cas_accept_v1 = match master.apply_bulk(ALICE, bulk.header, &bulk.body).unwrap() {
+        MasterReply::Send(msg @ ProtocolMessage::CasAccept { .. }) => msg,
+        other => panic!("expected CasAccept for v1, got {other:?}"),
+    };
+
+    tree.file("note.txt", b"v2-rapid-followup-edit");
+    let premature = slave
+        .note_local("src", LocalEvent::Changed(p("/src/note.txt")))
+        .unwrap();
+    assert!(
+        premature.is_empty(),
+        "v2 edit must wait for v1's CasAccept instead of sending a stale basis: {premature:?}"
+    );
+
+    let mut follow = slave_msgs(slave.handle(cas_accept_v1).unwrap());
+    follow.extend(slave.drain_hashes().unwrap());
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, follow);
+    assert!(rejects.is_empty(), "unexpected CasReject: {rejects:?}");
+    assert!(errors.is_empty(), "unexpected Error: {errors:?}");
+
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/note.txt")).unwrap(),
+        b"v2-rapid-followup-edit"
+    );
+    assert_eq!(
+        std::fs::read(local.join("note.txt")).unwrap(),
+        b"v2-rapid-followup-edit"
+    );
+    assert_roots_converged(
+        &mut master,
+        &mut slave,
+        "file_edit_while_announce_in_flight",
+    );
+}
+
+#[test]
+fn file_edit_before_fulfill_aborts_missing_hash_and_announces_v2_cleanly() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("same.txt", b"aaaa");
+    let seed = slave
+        .note_local("src", LocalEvent::Changed(p("/src/same.txt")))
+        .unwrap();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+    assert!(rejects.is_empty(), "{rejects:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    tree.file("same.txt", b"bbbb");
+    let v1_mtime = MTIME + 50_000_000;
+    tree.set_mtime_ns("same.txt", v1_mtime);
+    let v1_msgs = slave
+        .note_local("src", LocalEvent::Changed(p("/src/same.txt")))
+        .unwrap();
+    assert_eq!(v1_msgs.len(), 1);
+
+    tree.file("same.txt", b"cccc");
+    tree.set_mtime_ns("same.txt", v1_mtime);
+
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, v1_msgs);
+    assert!(
+        rejects.is_empty(),
+        "missing_hash recovery must not cause CasReject: {rejects:?}"
+    );
+    assert_eq!(
+        errors.len(),
+        1,
+        "expected exactly one missing_hash abort for overwritten v1 before v2 succeeds: {errors:?}"
+    );
+    assert!(matches!(
+        &errors[0],
+        ProtocolMessage::Error { code, .. } if code == "missing_hash"
+    ));
+
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/same.txt")).unwrap(),
+        b"cccc"
+    );
+    assert_eq!(std::fs::read(local.join("same.txt")).unwrap(), b"cccc");
+    assert_roots_converged(&mut master, &mut slave, "file_edit_before_fulfill");
+}
+
+#[test]
+fn file_delete_while_announce_in_flight_waits_for_cas_accept_and_deletes_cleanly() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("ephemeral.txt", b"v1-short-lived");
+    let v1_msgs = slave
+        .note_local("src", LocalEvent::Changed(p("/src/ephemeral.txt")))
+        .unwrap();
+    assert_eq!(v1_msgs.len(), 1);
+
+    let sig_req = match master
+        .handle(ALICE, v1_msgs.into_iter().next().unwrap())
+        .unwrap()
+    {
+        MasterReply::Send(msg) => msg,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let bulk = match slave.handle(sig_req).unwrap() {
+        SlaveReply::Bulk(xfer) => xfer,
+        other => panic!("expected Bulk, got {other:?}"),
+    };
+    let cas_accept_v1 = match master.apply_bulk(ALICE, bulk.header, &bulk.body).unwrap() {
+        MasterReply::Send(msg @ ProtocolMessage::CasAccept { .. }) => msg,
+        other => panic!("expected CasAccept, got {other:?}"),
+    };
+
+    std::fs::remove_file(local.join("ephemeral.txt")).unwrap();
+    let premature = slave
+        .note_local("src", LocalEvent::Removed(p("/src/ephemeral.txt")))
+        .unwrap();
+    assert!(
+        premature.is_empty(),
+        "Delete must wait for in-flight Announce CasAccept: {premature:?}"
+    );
+
+    let follow = slave_msgs(slave.handle(cas_accept_v1).unwrap());
+    assert!(
+        matches!(&follow[..], [ProtocolMessage::Delete { path, .. }] if path == &p("/src/ephemeral.txt")),
+        "expected Delete once v1 CasAccept landed, got {follow:?}"
+    );
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, follow);
+    assert!(rejects.is_empty(), "unexpected CasReject: {rejects:?}");
+    assert!(errors.is_empty(), "unexpected Error: {errors:?}");
+
+    assert!(!sandbox.central_root().join("src/ephemeral.txt").exists());
+    assert!(!local.join("ephemeral.txt").exists());
+    assert_roots_converged(
+        &mut master,
+        &mut slave,
+        "file_delete_while_announce_in_flight",
+    );
+}
+
+#[test]
+fn file_rename_while_announce_in_flight_waits_for_cas_accept_and_renames_cleanly() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("draft.txt", b"draft-body");
+    let v1_msgs = slave
+        .note_local("src", LocalEvent::Changed(p("/src/draft.txt")))
+        .unwrap();
+    assert_eq!(v1_msgs.len(), 1);
+
+    let sig_req = match master
+        .handle(ALICE, v1_msgs.into_iter().next().unwrap())
+        .unwrap()
+    {
+        MasterReply::Send(msg) => msg,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let bulk = match slave.handle(sig_req).unwrap() {
+        SlaveReply::Bulk(xfer) => xfer,
+        other => panic!("expected Bulk, got {other:?}"),
+    };
+    let cas_accept_v1 = match master.apply_bulk(ALICE, bulk.header, &bulk.body).unwrap() {
+        MasterReply::Send(msg @ ProtocolMessage::CasAccept { .. }) => msg,
+        other => panic!("expected CasAccept, got {other:?}"),
+    };
+
+    std::fs::rename(local.join("draft.txt"), local.join("final.txt")).unwrap();
+    let premature = slave
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/draft.txt"),
+                to: p("/src/final.txt"),
+            },
+        )
+        .unwrap();
+    assert!(
+        premature.is_empty(),
+        "Rename must wait for in-flight Announce CasAccept: {premature:?}"
+    );
+
+    let follow = slave_msgs(slave.handle(cas_accept_v1).unwrap());
+    assert!(
+        matches!(
+            &follow[..],
+            [ProtocolMessage::Rename { from, to, .. }]
+                if from == &p("/src/draft.txt") && to == &p("/src/final.txt")
+        ),
+        "expected Rename once v1 CasAccept landed, got {follow:?}"
+    );
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, follow);
+    assert!(rejects.is_empty(), "unexpected CasReject: {rejects:?}");
+    assert!(errors.is_empty(), "unexpected Error: {errors:?}");
+
+    assert!(!sandbox.central_root().join("src/draft.txt").exists());
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/final.txt")).unwrap(),
+        b"draft-body"
+    );
+    assert_roots_converged(
+        &mut master,
+        &mut slave,
+        "file_rename_while_announce_in_flight",
+    );
+}
+
+#[test]
+fn plan_local_batch_handles_scrambled_dir_rename_and_recreate_atomically() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("frt/store-bin-head/COMMIT", b"old-commit\n");
+    tree.file("frt/store-bin-head/release/store", b"old-bin");
+    tree.set_mtime_ns("frt/store-bin-head", MTIME - 86_400_000_000_000);
+    tree.set_mtime_ns("frt/store-bin-head/release", MTIME - 86_400_000_000_000);
+
+    let seed = slave
+        .note_local("src", LocalEvent::Changed(p("/src/frt")))
+        .unwrap();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+    assert!(rejects.is_empty(), "{rejects:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    std::fs::rename(
+        local.join("frt/store-bin-head"),
+        local.join("frt/store-bin-head.old"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(local.join("frt/store-bin-head/release")).unwrap();
+    std::fs::write(local.join("frt/store-bin-head/release/store"), b"new-bin").unwrap();
+    std::fs::write(local.join("frt/store-bin-head/COMMIT"), b"new-commit\n").unwrap();
+
+    let first_wave = slave
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Changed(p("/src/frt/store-bin-head/COMMIT")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head/release/store")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head/release")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head")),
+                LocalEvent::Renamed {
+                    from: p("/src/frt/store-bin-head"),
+                    to: p("/src/frt/store-bin-head.old"),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            &first_wave[..],
+            [ProtocolMessage::Rename { from, to, .. }]
+                if from == &p("/src/frt/store-bin-head")
+                    && to == &p("/src/frt/store-bin-head.old")
+        ),
+        "first wave from scrambled batch must dispatch only the Rename: {first_wave:?}"
+    );
+
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, first_wave);
+    assert!(rejects.is_empty(), "unexpected CasReject: {rejects:?}");
+    assert!(errors.is_empty(), "unexpected Error: {errors:?}");
+
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/frt/store-bin-head/COMMIT")).unwrap(),
+        b"new-commit\n"
+    );
+    assert_eq!(
+        std::fs::read(
+            sandbox
+                .central_root()
+                .join("src/frt/store-bin-head/release/store")
+        )
+        .unwrap(),
+        b"new-bin"
+    );
+    assert_eq!(
+        std::fs::read(
+            sandbox
+                .central_root()
+                .join("src/frt/store-bin-head.old/COMMIT")
+        )
+        .unwrap(),
+        b"old-commit\n"
+    );
+    assert_roots_converged(
+        &mut master,
+        &mut slave,
+        "plan_local_batch_scrambled_dir_rename_and_recreate",
     );
 }

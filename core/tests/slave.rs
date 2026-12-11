@@ -581,10 +581,7 @@ fn reload_rejects_slave_id_change_and_keeps_checkouts() {
     assert_eq!(slave.checkout_local("src"), Some(src.as_path()));
 }
 
-fn backup_slave(
-    sandbox: &SyncSandbox,
-    bodies: MemoryContent,
-) -> Slave<MemoryContent> {
+fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<MemoryContent> {
     let overlap = sandbox.overlap_backup_slave();
     let cfg_path = sandbox.write_slave_config(
         "backup-1",
@@ -748,7 +745,10 @@ fn dir_create_indexes_a_file_already_under_it() {
         .note_local("src", LocalEvent::Changed(p("/src/dir")))
         .unwrap();
     assert_eq!(
-        slave.meta("src", &p("/src/dir")).unwrap().map(|meta| meta.kind),
+        slave
+            .meta("src", &p("/src/dir"))
+            .unwrap()
+            .map(|meta| meta.kind),
         Some(EntryKind::Dir)
     );
     let child = slave
@@ -1100,8 +1100,18 @@ fn unpaired_remove_and_change_still_delete_plus_announce() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let local = slave.checkout_local("src").unwrap().to_path_buf();
     sandbox.tree(&local).file("old.txt", b"moved");
-    slave
+    let created_old = slave
         .note_local("src", LocalEvent::Changed(p("/src/old.txt")))
+        .unwrap();
+    let ProtocolMessage::FileAnnounce { new, .. } = &created_old[0] else {
+        panic!("expected FileAnnounce, got {created_old:?}");
+    };
+    slave
+        .handle(ProtocolMessage::CasAccept {
+            checkout_id: "src".into(),
+            path: p("/src/old.txt"),
+            file_node: Some(file_node(new)),
+        })
         .unwrap();
     std::fs::rename(local.join("old.txt"), local.join("new.txt")).unwrap();
 
@@ -1138,6 +1148,13 @@ fn write_event_reuses_hash_when_only_mode_changes() {
     };
     let hash = new.content_hash;
     let mtime = new.mtime_ns;
+    slave
+        .handle(ProtocolMessage::CasAccept {
+            checkout_id: "src".into(),
+            path: p("/src/hello.txt"),
+            file_node: Some(file_node(new)),
+        })
+        .unwrap();
     std::fs::set_permissions(
         local.join("hello.txt"),
         std::fs::Permissions::from_mode(0o755),
@@ -1169,6 +1186,13 @@ fn metadata_chmod_announces_new_mode_and_keeps_the_content_hash() {
         panic!("expected FileAnnounce, got {created:?}");
     };
     let hash = new.content_hash;
+    slave
+        .handle(ProtocolMessage::CasAccept {
+            checkout_id: "src".into(),
+            path: p("/src/hello.txt"),
+            file_node: Some(file_node(new)),
+        })
+        .unwrap();
     std::fs::set_permissions(
         local.join("hello.txt"),
         std::fs::Permissions::from_mode(0o755),
@@ -1763,8 +1787,9 @@ fn local_rename_with_edit_falls_back_to_delete_and_announce() {
         "edited rename must not emit ProtocolMessage::Rename, got {out:?}"
     );
     assert!(
-        out.iter()
-            .any(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/a.txt"))),
+        out.iter().any(
+            |msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/a.txt"))
+        ),
         "expected Delete for /src/a.txt, got {out:?}"
     );
     assert!(
@@ -1910,12 +1935,7 @@ fn incoming_rename_create_at_to_sidecars_existing_destination() {
         .note_local("src", LocalEvent::Changed(p("/src/to.txt")))
         .unwrap();
 
-    let to_new = FileMetadata::file(
-        incoming.len() as u64,
-        MTIME,
-        0o100644,
-        hash_bytes(incoming),
-    );
+    let to_new = FileMetadata::file(incoming.len() as u64, MTIME, 0o100644, hash_bytes(incoming));
     slave
         .handle(ProtocolMessage::Rename {
             checkout_id: "src".into(),
@@ -1994,7 +2014,9 @@ fn unreadable_file_on_watch_event_does_not_emit_delete() {
     let local = slave.checkout_local("src").unwrap().to_path_buf();
 
     sandbox.tree(&local).file("secret.txt", b"top-secret");
-    sandbox.tree(&local).file("gated/inner.txt", b"inner-secret");
+    sandbox
+        .tree(&local)
+        .file("gated/inner.txt", b"inner-secret");
     slave.rescan("src").unwrap();
     for path in ["/src/secret.txt", "/src/gated/inner.txt"] {
         let m = slave.meta("src", &p(path)).unwrap().unwrap();
@@ -2216,8 +2238,7 @@ fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
         })
         .unwrap()
     {
-        Reply::Send(msgs)
-            if matches!(&msgs[..], [ProtocolMessage::SignatureRequest { .. }]) => {}
+        Reply::Send(msgs) if matches!(&msgs[..], [ProtocolMessage::SignatureRequest { .. }]) => {}
         other => panic!("expected SignatureRequest, got {other:?}"),
     }
 
@@ -2276,7 +2297,10 @@ fn deleting_checkout_central_preserves_checkout_dir_and_conflicts_sidecars() {
     std::fs::create_dir_all(prior_sidecar.parent().unwrap()).unwrap();
     std::fs::write(&prior_sidecar, b"historical-conflict").unwrap();
 
-    let src_meta = slave.meta("src", &p("/src")).unwrap().expect("/src indexed");
+    let src_meta = slave
+        .meta("src", &p("/src"))
+        .unwrap()
+        .expect("/src indexed");
     slave
         .handle(ProtocolMessage::Delete {
             checkout_id: "src".into(),
@@ -2285,7 +2309,10 @@ fn deleting_checkout_central_preserves_checkout_dir_and_conflicts_sidecars() {
         })
         .unwrap();
 
-    assert!(local.is_dir(), "checkout root directory must remain on disk");
+    assert!(
+        local.is_dir(),
+        "checkout root directory must remain on disk"
+    );
     assert!(!local.join("hello.txt").exists());
     assert!(!local.join("unsynced.txt").exists());
     assert_eq!(
@@ -2338,7 +2365,10 @@ fn apply_meta_updates_regular_file_in_place_preserving_inode_and_suppresses_echo
         })
         .unwrap();
     match reply {
-        Reply::Send(msgs) => assert!(msgs.is_empty(), "ApplyMetaOnly should not pull bytes: {msgs:?}"),
+        Reply::Send(msgs) => assert!(
+            msgs.is_empty(),
+            "ApplyMetaOnly should not pull bytes: {msgs:?}"
+        ),
         other => panic!("expected empty Reply::Send, got {other:?}"),
     }
 
@@ -2349,12 +2379,12 @@ fn apply_meta_updates_regular_file_in_place_preserving_inode_and_suppresses_echo
         "apply_meta must update regular file in place without replacing inode"
     );
     assert_eq!(md.mode() & 0o7777, 0o755);
-    assert_eq!(
-        md.mtime() * 1_000_000_000 + md.mtime_nsec(),
-        new_mtime
-    );
+    assert_eq!(md.mtime() * 1_000_000_000 + md.mtime_nsec(), new_mtime);
     assert_eq!(std::fs::read(&host).unwrap(), payload);
-    assert_eq!(slave.meta("src", &p("/src/data.bin")).unwrap(), Some(v2.clone()));
+    assert_eq!(
+        slave.meta("src", &p("/src/data.bin")).unwrap(),
+        Some(v2.clone())
+    );
     assert_eq!(
         slave.last_synced("src", &p("/src/data.bin")).unwrap(),
         Some(file_node(&v2))
@@ -2445,7 +2475,8 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
     );
     let store = mem_store();
     let ck = CheckoutId::new("src");
-    let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone(), bodies).unwrap();
+    let mut slave =
+        Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone(), bodies).unwrap();
 
     let dir_meta = FileMetadata::directory(MTIME, 0o040755);
     let nested_meta = FileMetadata::directory(MTIME, 0o040755);
@@ -2482,15 +2513,26 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
 
     assert_eq!(slave.meta("src", &p("/src/dir")).unwrap(), None);
     assert_eq!(slave.meta("src", &p("/src/dir/nested")).unwrap(), None);
-    assert_eq!(slave.meta("src", &p("/src/dir/nested/file.txt")).unwrap(), None);
-    assert_eq!(slave.last_synced("src", &p("/src/dir")).unwrap(), None);
-    assert_eq!(slave.last_synced("src", &p("/src/dir/nested")).unwrap(), None);
     assert_eq!(
-        slave.last_synced("src", &p("/src/dir/nested/file.txt")).unwrap(),
+        slave.meta("src", &p("/src/dir/nested/file.txt")).unwrap(),
+        None
+    );
+    assert_eq!(slave.last_synced("src", &p("/src/dir")).unwrap(), None);
+    assert_eq!(
+        slave.last_synced("src", &p("/src/dir/nested")).unwrap(),
+        None
+    );
+    assert_eq!(
+        slave
+            .last_synced("src", &p("/src/dir/nested/file.txt"))
+            .unwrap(),
         None
     );
 
-    assert_eq!(slave.meta("src", &p("/src/moved")).unwrap(), Some(dir_meta.clone()));
+    assert_eq!(
+        slave.meta("src", &p("/src/moved")).unwrap(),
+        Some(dir_meta.clone())
+    );
     assert_eq!(
         slave.meta("src", &p("/src/moved/nested")).unwrap(),
         Some(nested_meta.clone())
@@ -2500,7 +2542,9 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
         Some(child_meta.clone())
     );
     assert_eq!(
-        slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        slave
+            .last_synced("src", &p("/src/moved/nested/file.txt"))
+            .unwrap(),
         Some(file_node(&child_meta))
     );
     let expected_nested_node = dir_node(&[DirChild::File {
@@ -2512,7 +2556,10 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
         node: expected_nested_node,
     }]);
     assert_eq!(store.get_dir_node(&ck, &p("/src/dir")).unwrap(), None);
-    assert_eq!(store.get_dir_node(&ck, &p("/src/dir/nested")).unwrap(), None);
+    assert_eq!(
+        store.get_dir_node(&ck, &p("/src/dir/nested")).unwrap(),
+        None
+    );
     assert_eq!(
         store.get_dir_node(&ck, &p("/src/moved/nested")).unwrap(),
         Some(expected_nested_node)
@@ -2539,15 +2586,21 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
     );
     // Descendant last_synced moved immediately (no orphan at /src/moved/...), while /src/moved keeps its own until CasAccept.
     assert_eq!(
-        slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        slave
+            .last_synced("src", &p("/src/moved/nested/file.txt"))
+            .unwrap(),
         None
     );
     assert_eq!(
-        slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(),
+        slave
+            .last_synced("src", &p("/src/local_moved/nested/file.txt"))
+            .unwrap(),
         Some(file_node(&child_meta))
     );
     assert_eq!(
-        slave.meta("src", &p("/src/local_moved/nested/file.txt")).unwrap(),
+        slave
+            .meta("src", &p("/src/local_moved/nested/file.txt"))
+            .unwrap(),
         Some(child_meta.clone())
     );
     assert_eq!(store.get_dir_node(&ck, &p("/src/moved")).unwrap(), None);
@@ -2570,11 +2623,15 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
         Some(child_meta.clone())
     );
     assert_eq!(
-        slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(),
+        slave
+            .last_synced("src", &p("/src/moved/nested/file.txt"))
+            .unwrap(),
         Some(file_node(&child_meta))
     );
     assert_eq!(
-        slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(),
+        slave
+            .last_synced("src", &p("/src/local_moved/nested/file.txt"))
+            .unwrap(),
         None
     );
     assert_eq!(
@@ -2783,6 +2840,13 @@ fn slave_hash_outcome_absent_does_not_delete_concurrently_recreated_file() {
         .note_local("src", LocalEvent::Changed(p("/src/f.txt")))
         .unwrap();
     let v1_meta = slave.meta("src", &p("/src/f.txt")).unwrap().unwrap();
+    slave
+        .handle(ProtocolMessage::CasAccept {
+            checkout_id: "src".into(),
+            path: p("/src/f.txt"),
+            file_node: Some(file_node(&v1_meta)),
+        })
+        .unwrap();
 
     // Recreate file with new content before stale HashOutcome::Absent arrives.
     std::fs::write(local.join("f.txt"), b"v2-recreated").unwrap();
@@ -2964,9 +3028,9 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
     let first_b = first
         .iter()
         .find_map(|msg| match msg {
-            ProtocolMessage::FileAnnounce { path, new, basis, .. } if path == &p("/src/a/b") => {
-                Some((new.clone(), *basis))
-            }
+            ProtocolMessage::FileAnnounce {
+                path, new, basis, ..
+            } if path == &p("/src/a/b") => Some((new.clone(), *basis)),
             _ => None,
         })
         .expect("parent walk should announce /src/a/b");
@@ -2980,7 +3044,9 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
         "duplicate dir event while FileAnnounce is in flight must defer: {dup:?}"
     );
 
-    sandbox.tree(&local).set_mtime_ns("a/b", first_b.0.mtime_ns + 5_000_000_000);
+    sandbox
+        .tree(&local)
+        .set_mtime_ns("a/b", first_b.0.mtime_ns + 5_000_000_000);
     let bump = slave
         .note_local("src", LocalEvent::Changed(p("/src/a/b")))
         .unwrap();

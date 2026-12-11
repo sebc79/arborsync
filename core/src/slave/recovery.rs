@@ -140,7 +140,7 @@ impl<C: ContentHook> Slave<C> {
             .map_err(SlaveError::index)?;
 
         self.clear_pending_under(checkout_id, &prefix);
-        self.clear_pending_outbound_under(checkout_id, &prefix);
+        self.outbound.clear_under(checkout_id, &prefix);
 
         let checkout = self.checkout_mut(checkout_id)?;
         checkout.source_recovery = Some(sr.clone());
@@ -483,7 +483,8 @@ impl<C: ContentHook> Slave<C> {
                     }
                 }
                 WireRecoveryKind::Recovering {
-                    ref source_checkout, ..
+                    ref source_checkout,
+                    ..
                 } => {
                     for id in &ids {
                         let central = self.checkout(id)?.central.clone();
@@ -528,7 +529,7 @@ impl<C: ContentHook> Slave<C> {
                             checkout.active_source_epoch = None;
                             checkout.source_rescan_ready = false;
                         } else {
-                            self.clear_pending_outbound_under(id, &entry.prefix);
+                            self.outbound.clear_under(id, &entry.prefix);
                             let checkout = self.checkout_mut(id)?;
                             upsert_fence(&mut checkout.recovery_fences, entry.clone());
                             checkout.last_reported_convergence.clear();
@@ -607,7 +608,7 @@ impl<C: ContentHook> Slave<C> {
                             continue;
                         }
 
-                        self.clear_pending_outbound_under(id, &entry.prefix);
+                        self.outbound.clear_under(id, &entry.prefix);
                         let checkout = self.checkout_mut(id)?;
                         upsert_fence(&mut checkout.recovery_fences, entry.clone());
                         checkout.last_reported_convergence.clear();
@@ -758,12 +759,7 @@ impl<C: ContentHook> Slave<C> {
                     if !overwrite_all && existing.contains(path) {
                         continue;
                     }
-                    batch.put_last_synced(
-                        ck,
-                        path,
-                        file_node(meta),
-                        Some(meta.content_hash),
-                    )?;
+                    batch.put_last_synced(ck, path, file_node(meta), Some(meta.content_hash))?;
                 }
                 Ok(())
             })
@@ -1110,9 +1106,10 @@ impl<C: ContentHook> Slave<C> {
         new: &crate::meta::FileMetadata,
     ) -> Result<Option<Vec<ProtocolMessage>>, SlaveError> {
         let active = self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout.preview_walk.as_ref().is_some_and(|p| {
-                !p.waiting_for_rescan && p.in_flight_dirs > 0 && &p.prefix == path
-            })
+            checkout
+                .preview_walk
+                .as_ref()
+                .is_some_and(|p| !p.waiting_for_rescan && p.in_flight_dirs > 0 && &p.prefix == path)
         });
         if !active {
             return Ok(None);
@@ -1218,11 +1215,7 @@ impl<C: ContentHook> Slave<C> {
         }
 
         let sealed_absent = self.checkout(checkout_id)?.recovery_fences.iter().any(|e| {
-            e.prefix == *path
-                && matches!(
-                    e.kind,
-                    WireRecoveryKind::Sealed { sealed_root: None }
-                )
+            e.prefix == *path && matches!(e.kind, WireRecoveryKind::Sealed { sealed_root: None })
         });
         if sealed_absent && *path != central {
             if let Some(local_meta) = self.meta(checkout_id, path)? {

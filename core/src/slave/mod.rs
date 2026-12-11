@@ -1,5 +1,6 @@
 mod bulk;
 mod local;
+mod outbound;
 mod reconcile;
 mod recovery;
 mod rename;
@@ -27,12 +28,13 @@ use crate::path::{
 };
 use crate::peers::{self, PeerView, QueueDepth};
 use crate::protocol::{CheckoutRef, ProtocolMessage, RestoreEpoch};
-use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery, prefixes_overlap};
+use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
-use crate::watch::LocalEvent;
+
+use outbound::{DirtyMode, OutboundState, RejectedClaim};
 
 pub use crate::apply::{ApplyError, ContentBytes, ContentHook, MemoryContent, WholeFileLater};
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -60,19 +62,6 @@ pub enum Reply {
     Send(Vec<ProtocolMessage>),
     Hangup { reason: String },
     Bulk(BulkTransfer),
-}
-
-pub(super) struct PendingRename {
-    pub(super) to: CanonicalPath,
-    pub(super) from_accepted: bool,
-    pub(super) to_accepted: bool,
-    pub(super) deferred: Vec<LocalEvent>,
-}
-
-pub(super) fn push_unique_event(events: &mut Vec<LocalEvent>, event: LocalEvent) {
-    if !events.contains(&event) {
-        events.push(event);
-    }
 }
 
 pub enum HandlePlan {
@@ -264,9 +253,7 @@ pub struct Slave<C: ContentHook> {
     checkouts: HashMap<String, Checkout>,
     pending: BulkApplyTracker<(String, CanonicalPath), SlavePendingMeta>,
     pending_pulls: Waiting<(String, CanonicalPath), ()>,
-    pending_renames: Waiting<(String, CanonicalPath), PendingRename>,
-    pending_deletes: HashMap<(String, CanonicalPath), Vec<LocalEvent>>,
-    pending_dir_announces: HashMap<(String, CanonicalPath), Vec<LocalEvent>>,
+    outbound: OutboundState,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
     hashing: Waiting<HashKey, ()>,
@@ -315,9 +302,7 @@ impl<C: ContentHook> Slave<C> {
             checkouts,
             pending: BulkApplyTracker::new(),
             pending_pulls: Waiting::new(Stage::Reconcile),
-            pending_renames: Waiting::new(Stage::Reconcile),
-            pending_deletes: HashMap::new(),
-            pending_dir_announces: HashMap::new(),
+            outbound: OutboundState::new(),
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
             hashing: Waiting::new(Stage::Hashing),
@@ -359,7 +344,7 @@ impl<C: ContentHook> Slave<C> {
         self.subscribed = false;
         self.pending.clear();
         self.pending_pulls.clear();
-        self.clear_all_pending_outbound();
+        self.outbound.clear_all();
         self.crawl.clear();
         self.hashing.clear();
         self.pending_hash.clear();
@@ -447,7 +432,7 @@ impl<C: ContentHook> Slave<C> {
         let mut waits: Vec<Wait> = [
             self.pending.oldest(),
             self.pending_pulls.oldest(),
-            self.pending_renames.oldest(),
+            self.outbound.oldest_rename(),
             self.hashing.oldest(),
         ]
         .into_iter()
@@ -469,7 +454,7 @@ impl<C: ContentHook> Slave<C> {
         Queues {
             pending: self.pending.len(),
             pending_pulls: self.pending_pulls.len(),
-            pending_renames: self.pending_renames.len(),
+            pending_renames: self.outbound.rename_count(),
             parked: depth(Stage::FulfillParked),
             sending: depth(Stage::FulfillRead),
             work: link.work_depth,
@@ -647,12 +632,13 @@ impl<C: ContentHook> Slave<C> {
             }
             self.pending.retain(|(checkout, _), _| checkout != id);
             self.pending_pulls.retain(|(checkout, _), _| checkout != id);
-            self.retain_pending_outbound_not_checkout(id);
+            self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
             self.hashing
                 .retain(|key, _| !matches!(key, HashKey::Checkout { id: cid, .. } if cid == id));
-            self.pending_hash
-                .retain(|need| !matches!(&need.key, HashKey::Checkout { id: cid, .. } if cid == id));
+            self.pending_hash.retain(
+                |need| !matches!(&need.key, HashKey::Checkout { id: cid, .. } if cid == id),
+            );
         }
         for (id, checkout) in added {
             self.checkouts.insert(id, checkout);
@@ -743,18 +729,24 @@ impl<C: ContentHook> Slave<C> {
                 path,
                 matched,
                 ..
-            } => Ok(HandlePlan::Reply(
-                self.on_root_ack(&checkout_id, path, matched)?,
-            )),
+            } => Ok(HandlePlan::Reply(self.on_root_ack(
+                &checkout_id,
+                path,
+                matched,
+            )?)),
             ProtocolMessage::DirListResponse {
                 checkout_id,
                 path,
                 after,
                 entries,
                 more,
-            } => Ok(HandlePlan::Reply(
-                self.on_dir_list(checkout_id, path, after, entries, more)?,
-            )),
+            } => Ok(HandlePlan::Reply(self.on_dir_list(
+                checkout_id,
+                path,
+                after,
+                entries,
+                more,
+            )?)),
             ProtocolMessage::FileAnnounce {
                 checkout_id,
                 path,
@@ -765,7 +757,11 @@ impl<C: ContentHook> Slave<C> {
                 checkout_id,
                 path,
                 basis,
-            } => Ok(HandlePlan::Reply(self.on_delete(checkout_id, path, basis)?)),
+            } => Ok(HandlePlan::Reply(self.on_delete(
+                checkout_id,
+                path,
+                basis,
+            )?)),
             ProtocolMessage::Rename {
                 checkout_id,
                 from,
@@ -777,9 +773,11 @@ impl<C: ContentHook> Slave<C> {
                 checkout_id,
                 path,
                 file_node,
-            } => Ok(HandlePlan::Reply(Reply::Send(
-                self.on_cas_accept(&checkout_id, &path, file_node)?,
-            ))),
+            } => Ok(HandlePlan::Reply(Reply::Send(self.on_cas_accept(
+                &checkout_id,
+                &path,
+                file_node,
+            )?))),
             ProtocolMessage::CasReject {
                 checkout_id,
                 path,
@@ -790,25 +788,36 @@ impl<C: ContentHook> Slave<C> {
                 Ok(HandlePlan::Reply(Reply::Hangup { reason }))
             }
             ProtocolMessage::Error { code, message } => {
+                let mut should_pump = false;
                 if matches!(code.as_str(), "missing_hash" | "wiping") {
                     if let Ok(path) = CanonicalPath::parse(&message) {
                         self.clear_pending_for_path(&path);
                         self.clear_recovery_op_for_path(&path);
                         if code == "wiping" {
-                            self.clear_pending_outbound_for_path(&path);
+                            self.outbound.clear_claims_for_path(&path);
+                        } else {
+                            should_pump = true;
                         }
                     }
+                } else if code == "unknown_transfer" {
+                    if let Ok(path) = CanonicalPath::parse(&message) {
+                        self.outbound.clear_claims_for_path(&path);
+                        should_pump = true;
+                    }
                 } else if matches!(code.as_str(), "recovery_in_progress" | "epoch_unapplied") {
-                    self.clear_all_pending_outbound();
+                    self.outbound.clear_all();
                 } else if code == "invalid_rename" {
-                    self.pending_renames.clear();
+                    self.outbound.clear_renames();
                 }
                 self.status.error(None, format!("error:{code}:{message}"));
-                let out = if code == "wiping" {
-                    self.maybe_emit_convergence_reports()?
+                let mut out = if should_pump {
+                    self.pump_outbound_to_pending()?
                 } else {
                     Vec::new()
                 };
+                if code == "wiping" {
+                    out.extend(self.maybe_emit_convergence_reports()?);
+                }
                 Ok(HandlePlan::Reply(Reply::Send(out)))
             }
             ProtocolMessage::SignatureRequest {
@@ -822,10 +831,9 @@ impl<C: ContentHook> Slave<C> {
                 want_hash,
                 signature,
             )?)),
-            other => Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
-                "unsupported",
-                format!("{other:?}"),
-            )]))),
+            other => Ok(HandlePlan::Reply(Reply::Send(vec![
+                ProtocolMessage::error("unsupported", format!("{other:?}")),
+            ]))),
         }
     }
 
@@ -886,13 +894,15 @@ impl<C: ContentHook> Slave<C> {
             .is_some();
         if !new.is_valid() {
             self.pending.remove(&(checkout_id.clone(), path.clone()));
-            return Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
-                "invalid_metadata",
-                format!(
-                    "{}: directory must have zero size and zero hash",
-                    path.as_str()
+            return Ok(HandlePlan::Reply(Reply::Send(vec![
+                ProtocolMessage::error(
+                    "invalid_metadata",
+                    format!(
+                        "{}: directory must have zero size and zero hash",
+                        path.as_str()
+                    ),
                 ),
-            )])));
+            ])));
         }
         let indexed = self.meta(&checkout_id, &path)?;
         let current = self
@@ -905,9 +915,12 @@ impl<C: ContentHook> Slave<C> {
         } else {
             basis
         };
+        let keep_strict_descendants = new.kind == EntryKind::Dir;
         match decide_incoming(current.as_ref(), effective_basis, &new) {
             ReplicaAction::NoopRefresh => {
                 self.pending.remove(&(checkout_id.clone(), path.clone()));
+                self.outbound
+                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 self.write_last_synced(
                     &checkout_id,
                     &path,
@@ -915,23 +928,31 @@ impl<C: ContentHook> Slave<C> {
                     Some(new.content_hash),
                 )?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(HandlePlan::Reply(Reply::Send(
-                    self.maybe_emit_convergence_reports()?,
-                )))
+                let mut out = self.pump_outbound_to_pending()?;
+                out.extend(self.maybe_emit_convergence_reports()?);
+                Ok(HandlePlan::Reply(Reply::Send(out)))
             }
             ReplicaAction::ApplyMetaOnly => {
                 self.pending.remove(&(checkout_id.clone(), path.clone()));
+                self.outbound
+                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 self.apply_meta(&checkout_id, &path, &new, current.as_ref())?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(HandlePlan::Reply(Reply::Send(
-                    self.maybe_emit_convergence_reports()?,
-                )))
+                let mut out = self.pump_outbound_to_pending()?;
+                out.extend(self.maybe_emit_convergence_reports()?);
+                Ok(HandlePlan::Reply(Reply::Send(out)))
             }
             ReplicaAction::SidecarThenApply => {
                 self.sidecar_local(&checkout_id, &path, current.as_ref(), new.content_hash)?;
+                self.outbound
+                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 self.apply_new(&checkout_id, path, new)
             }
-            ReplicaAction::Apply => self.apply_new(&checkout_id, path, new),
+            ReplicaAction::Apply => {
+                self.outbound
+                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                self.apply_new(&checkout_id, path, new)
+            }
         }
     }
 
@@ -948,6 +969,8 @@ impl<C: ContentHook> Slave<C> {
             return Ok(Reply::Send(Vec::new()));
         }
         self.clear_pending_under(&checkout_id, &path);
+        self.outbound
+            .clear_dirty_for_path(&checkout_id, &path, false);
         let indexed = self.meta(&checkout_id, &path)?;
         let current = self
             .live_meta(&checkout_id, &path, indexed.as_ref())?
@@ -958,13 +981,11 @@ impl<C: ContentHook> Slave<C> {
             DeleteAction::AlreadyGone => {
                 self.write_last_synced(&checkout_id, &path, None, None)?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
             }
             DeleteAction::SidecarThenRemove => {
                 self.sidecar_local(&checkout_id, &path, current.as_ref(), ContentHash::ZERO)?;
                 self.remove_path(&checkout_id, &path, current.as_ref())?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
             }
             DeleteAction::Remove => {
                 if current
@@ -975,9 +996,11 @@ impl<C: ContentHook> Slave<C> {
                 }
                 self.remove_path(&checkout_id, &path, current.as_ref())?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
             }
         }
+        let mut out = self.pump_outbound_to_pending()?;
+        out.extend(self.maybe_emit_convergence_reports()?);
+        Ok(Reply::Send(out))
     }
 
     fn on_cas_accept(
@@ -993,26 +1016,10 @@ impl<C: ContentHook> Slave<C> {
             None => None,
         };
         self.write_last_synced(checkout_id, path, node, content)?;
-        let mut deferred = self.complete_pending_rename(checkout_id, path, node.is_some());
-        if node.is_none() {
-            if let Some(events) = self
-                .pending_deletes
-                .remove(&(checkout_id.to_string(), path.clone()))
-            {
-                for ev in events {
-                    push_unique_event(&mut deferred, ev);
-                }
-            }
-        } else if let Some(events) = self
-            .pending_dir_announces
-            .remove(&(checkout_id.to_string(), path.clone()))
-        {
-            for ev in events {
-                push_unique_event(&mut deferred, ev);
-            }
-        }
+        self.outbound
+            .on_cas_accept(checkout_id, path, node.is_some());
         self.note_recovery_op_finished(checkout_id, path);
-        let mut out = self.replay_deferred(checkout_id, deferred)?;
+        let mut out = self.pump_outbound_to_pending()?;
         out.extend(self.maybe_emit_convergence_reports()?);
         Ok(out)
     }
@@ -1024,101 +1031,87 @@ impl<C: ContentHook> Slave<C> {
         current: Option<FileMetadata>,
     ) -> Result<HandlePlan, SlaveError> {
         if self.is_inbound_blocked(&checkout_id, &path) {
-            self.drop_pending_outbound_match(&checkout_id, &path);
+            let _ = self.outbound.on_cas_reject(&checkout_id, &path);
             return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
         }
         if current.as_ref().is_some_and(|winner| !winner.is_valid()) {
-            return Ok(HandlePlan::Reply(Reply::Send(vec![ProtocolMessage::error(
-                "invalid_metadata",
-                format!(
-                    "{}: directory must have zero size and zero hash",
-                    path.as_str()
+            return Ok(HandlePlan::Reply(Reply::Send(vec![
+                ProtocolMessage::error(
+                    "invalid_metadata",
+                    format!(
+                        "{}: directory must have zero size and zero hash",
+                        path.as_str()
+                    ),
                 ),
-            )])));
+            ])));
         }
-        let mut deferred = Vec::new();
-        let mut rename_from_recreated_on_master_absent = false;
-        if let Some((from, to, rename_deferred)) = self.take_pending_rename(&checkout_id, &path) {
-            deferred.extend(rename_deferred);
-            match self.undo_rename_disk(&checkout_id, &from, &to) {
-                Ok(true) => {
-                    let moved = self.meta(&checkout_id, &to)?;
-                    let ck = self.checkout(&checkout_id)?.id.clone();
-                    if let Some(moved) = moved {
-                        self.index_ancestors(&checkout_id, &from, index::LastSynced::Keep)?;
-                        self.rename_index(&ck, &to, &from, &moved, index::LastSynced::Keep)?;
-                    } else {
-                        self.write_index(&ck, &to, None, index::LastSynced::Keep)?;
-                    }
-                }
-                Ok(false) => {
-                    if path == from {
-                        let host = self.host_for(&checkout_id, &from)?;
-                        let has_recreate = deferred.iter().any(|ev| event_recreates_under(ev, &from));
-                        if current.is_none()
-                            && has_recreate
-                            && meta::still_present(&host).map_err(SlaveError::io(&host))?
-                        {
-                            rename_from_recreated_on_master_absent = true;
-                        } else if let Some(live) =
-                            meta::collect_from_path(&host).map_err(SlaveError::io(&host))?
-                        {
-                            let ck = self.checkout(&checkout_id)?.id.clone();
-                            self.index_ancestors(&checkout_id, &from, index::LastSynced::Keep)?;
-                            self.write_index(&ck, &from, Some(&live), index::LastSynced::Keep)?;
-                        }
-                    }
-                }
-                Err(_) => {
-                    if path != to {
-                        let local_to = self.meta(&checkout_id, &to)?;
-                        if local_to
-                            .as_ref()
-                            .is_some_and(|meta| meta.kind == EntryKind::Dir)
-                        {
-                            self.sidecar_dir_contents(&checkout_id, &to)?;
+        let rejected = self.outbound.on_cas_reject(&checkout_id, &path);
+        let mut preserve_recreated = false;
+        match &rejected {
+            RejectedClaim::Rename { from, to } => {
+                match self.undo_rename_disk(&checkout_id, from, to) {
+                    Ok(true) => {
+                        let moved = self.meta(&checkout_id, to)?;
+                        let ck = self.checkout(&checkout_id)?.id.clone();
+                        if let Some(moved) = moved {
+                            self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
+                            self.rename_index(&ck, to, from, &moved, index::LastSynced::Keep)?;
                         } else {
-                            self.sidecar_local(
-                                &checkout_id,
-                                &to,
-                                local_to.as_ref(),
-                                ContentHash::ZERO,
-                            )?;
+                            self.write_index(&ck, to, None, index::LastSynced::Keep)?;
                         }
-                        self.remove_path(&checkout_id, &to, local_to.as_ref())?;
+                    }
+                    Ok(false) => {
+                        if path == *from {
+                            let host = self.host_for(&checkout_id, from)?;
+                            if current.is_none()
+                                && meta::still_present(&host).map_err(SlaveError::io(&host))?
+                            {
+                                preserve_recreated = true;
+                            } else if let Some(live) =
+                                meta::collect_from_path(&host).map_err(SlaveError::io(&host))?
+                            {
+                                let ck = self.checkout(&checkout_id)?.id.clone();
+                                self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
+                                self.write_index(&ck, from, Some(&live), index::LastSynced::Keep)?;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if path != *to {
+                            let local_to = self.meta(&checkout_id, to)?;
+                            if local_to
+                                .as_ref()
+                                .is_some_and(|meta| meta.kind == EntryKind::Dir)
+                            {
+                                self.sidecar_dir_contents(&checkout_id, to)?;
+                            } else {
+                                self.sidecar_local(
+                                    &checkout_id,
+                                    to,
+                                    local_to.as_ref(),
+                                    ContentHash::ZERO,
+                                )?;
+                            }
+                            self.remove_path(&checkout_id, to, local_to.as_ref())?;
+                        }
                     }
                 }
             }
-        }
-        let mut delete_recreated_on_master_absent = false;
-        if let Some(del_deferred) = self
-            .pending_deletes
-            .remove(&(checkout_id.clone(), path.clone()))
-        {
-            let has_recreate = del_deferred
-                .iter()
-                .any(|ev| event_recreates_under(ev, &path));
-            if current.is_none() && has_recreate {
-                let host = self.host_for(&checkout_id, &path)?;
-                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                    delete_recreated_on_master_absent = true;
+            RejectedClaim::Delete => {
+                if current.is_none() {
+                    let host = self.host_for(&checkout_id, &path)?;
+                    if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                        preserve_recreated = true;
+                    }
                 }
             }
-            for ev in del_deferred {
-                push_unique_event(&mut deferred, ev);
-            }
+            RejectedClaim::Announce | RejectedClaim::None => {}
         }
-        if let Some(dir_deferred) = self
-            .pending_dir_announces
-            .remove(&(checkout_id.clone(), path.clone()))
-        {
-            for ev in dir_deferred {
-                push_unique_event(&mut deferred, ev);
-            }
-        }
-        if rename_from_recreated_on_master_absent || delete_recreated_on_master_absent {
+        if preserve_recreated {
             self.write_last_synced(&checkout_id, &path, None, None)?;
-            let out = self.replay_deferred(&checkout_id, deferred)?;
+            self.outbound
+                .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+            let out = self.pump_outbound_to_pending()?;
             return Ok(HandlePlan::Reply(Reply::Send(out)));
         }
         let indexed = self.meta(&checkout_id, &path)?;
@@ -1133,10 +1126,8 @@ impl<C: ContentHook> Slave<C> {
         let keep_strict_descendants = current
             .as_ref()
             .is_some_and(|winner| winner.kind == EntryKind::Dir);
-        let remaining_deferred: Vec<LocalEvent> = deferred
-            .into_iter()
-            .filter(|ev| !event_superseded_by_reject(ev, &path, keep_strict_descendants))
-            .collect();
+        self.outbound
+            .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
         let plan = match current {
             None => {
                 if local
@@ -1150,17 +1141,17 @@ impl<C: ContentHook> Slave<C> {
             }
             Some(winner) => self.apply_new(&checkout_id, path, winner)?,
         };
-        if remaining_deferred.is_empty() {
+        let pumped = self.pump_outbound_to_pending()?;
+        if pumped.is_empty() {
             return Ok(plan);
         }
-        let replayed = self.replay_deferred(&checkout_id, remaining_deferred)?;
         Ok(match plan {
             HandlePlan::Reply(Reply::Send(mut msgs)) => {
-                msgs.extend(replayed);
+                msgs.extend(pumped);
                 HandlePlan::Reply(Reply::Send(msgs))
             }
             HandlePlan::Signature { job, mut also_send } => {
-                also_send.extend(replayed);
+                also_send.extend(pumped);
                 HandlePlan::Signature { job, also_send }
             }
             other => other,
@@ -1175,9 +1166,12 @@ impl<C: ContentHook> Slave<C> {
     ) -> Result<HandlePlan, SlaveError> {
         let previous = self.meta(checkout_id, &path)?;
         match new.kind {
-            EntryKind::Dir => Ok(HandlePlan::Reply(
-                self.finish_apply(checkout_id, path, new, &[])?,
-            )),
+            EntryKind::Dir => Ok(HandlePlan::Reply(self.finish_apply(
+                checkout_id,
+                path,
+                new,
+                &[],
+            )?)),
             EntryKind::File | EntryKind::Symlink => match self.bodies.fetch(new.content_hash) {
                 ContentBytes::AskSender => {
                     let accepted_content = self
@@ -1219,9 +1213,12 @@ impl<C: ContentHook> Slave<C> {
                         also_send: Vec::new(),
                     })
                 }
-                ContentBytes::Whole(body) => Ok(HandlePlan::Reply(
-                    self.finish_apply(checkout_id, path, new, &body)?,
-                )),
+                ContentBytes::Whole(body) => Ok(HandlePlan::Reply(self.finish_apply(
+                    checkout_id,
+                    path,
+                    new,
+                    &body,
+                )?)),
             },
         }
     }
@@ -1233,7 +1230,8 @@ impl<C: ContentHook> Slave<C> {
         new: FileMetadata,
         body: &[u8],
     ) -> Result<Reply, SlaveError> {
-        self.pending.remove(&(checkout_id.to_string(), path.clone()));
+        self.pending
+            .remove(&(checkout_id.to_string(), path.clone()));
         let previous = self.meta(checkout_id, &path)?;
         if previous
             .as_ref()
@@ -1246,7 +1244,9 @@ impl<C: ContentHook> Slave<C> {
             apply::replace_live(local, relative, &new, body, previous.as_ref())
         })?;
         self.clear_convergence_cache(checkout_id);
-        Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
+        let mut out = self.pump_outbound_to_pending()?;
+        out.extend(self.maybe_emit_convergence_reports()?);
+        Ok(Reply::Send(out))
     }
 
     fn publish_to_checkout(
@@ -1288,11 +1288,7 @@ impl<C: ContentHook> Slave<C> {
         self.status.bulk_out(None, bytes);
     }
 
-    fn host_for(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Result<PathBuf, SlaveError> {
+    fn host_for(&self, checkout_id: &str, path: &CanonicalPath) -> Result<PathBuf, SlaveError> {
         let checkout = self.checkout(checkout_id)?;
         let relative = strip_central(&checkout.central, path)?;
         Ok(canonical_to_host(&checkout.local, &relative))
@@ -1505,7 +1501,10 @@ impl<C: ContentHook> Slave<C> {
         path: &CanonicalPath,
     ) -> Result<(PathBuf, CanonicalPath), SlaveError> {
         let checkout = self.checkout(checkout_id)?;
-        Ok((checkout.local.clone(), strip_central(&checkout.central, path)?))
+        Ok((
+            checkout.local.clone(),
+            strip_central(&checkout.central, path)?,
+        ))
     }
 
     fn checkout_id_central(
@@ -1547,186 +1546,6 @@ impl<C: ContentHook> Slave<C> {
     ) -> Result<bool, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
         Ok(is_reserved(&central, path))
-    }
-
-    pub(super) fn clear_all_pending_outbound(&mut self) {
-        self.pending_renames.clear();
-        self.pending_deletes.clear();
-        self.pending_dir_announces.clear();
-    }
-
-    pub(super) fn retain_pending_outbound_not_checkout(&mut self, checkout_id: &str) {
-        self.pending_renames
-            .retain(|(checkout, _), _| checkout != checkout_id);
-        self.pending_deletes
-            .retain(|(checkout, _), _| checkout != checkout_id);
-        self.pending_dir_announces
-            .retain(|(checkout, _), _| checkout != checkout_id);
-    }
-
-    pub(super) fn clear_pending_outbound_under(
-        &mut self,
-        checkout_id: &str,
-        prefix: &CanonicalPath,
-    ) {
-        self.pending_renames.retain(|(cid, from), entry| {
-            !(cid == checkout_id
-                && (prefixes_overlap(prefix, from) || prefixes_overlap(prefix, &entry.to)))
-        });
-        self.pending_deletes
-            .retain(|(cid, path), _| !(cid == checkout_id && prefixes_overlap(prefix, path)));
-        self.pending_dir_announces
-            .retain(|(cid, path), _| !(cid == checkout_id && prefixes_overlap(prefix, path)));
-    }
-
-    pub(super) fn clear_pending_outbound_for_path(&mut self, path: &CanonicalPath) {
-        self.pending_renames
-            .retain(|(_, from), entry| !(from == path || &entry.to == path));
-        self.pending_deletes.retain(|(_, p), _| p != path);
-        self.pending_dir_announces.retain(|(_, p), _| p != path);
-    }
-
-    pub(super) fn drop_pending_outbound_match(
-        &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) {
-        let _ = self.take_pending_rename(checkout_id, path);
-        self.pending_deletes
-            .remove(&(checkout_id.to_string(), path.clone()));
-        self.pending_dir_announces
-            .remove(&(checkout_id.to_string(), path.clone()));
-    }
-
-    pub(super) fn defer_if_pending_outbound(
-        &mut self,
-        checkout_id: &str,
-        event: &LocalEvent,
-    ) -> bool {
-        if self.defer_if_pending_rename_or_delete(checkout_id, event) {
-            return true;
-        }
-        if let Some(key) = self
-            .pending_dir_announces
-            .keys()
-            .find(|(ck, dir_path)| ck == checkout_id && event_overlaps_dir_announce(event, dir_path))
-            .cloned()
-        {
-            if let Some(deferred) = self.pending_dir_announces.get_mut(&key) {
-                push_unique_event(deferred, event.clone());
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(super) fn defer_if_pending_rename_or_delete(
-        &mut self,
-        checkout_id: &str,
-        event: &LocalEvent,
-    ) -> bool {
-        if let Some(key) = self
-            .pending_renames
-            .oldest_key_where(|(ck, from), entry| {
-                ck == checkout_id && event_overlaps_rename(event, from, &entry.to)
-            })
-            .cloned()
-        {
-            if let Some(entry) = self.pending_renames.get_mut(&key) {
-                push_unique_event(&mut entry.deferred, event.clone());
-                return true;
-            }
-        }
-        if let Some(key) = self
-            .pending_deletes
-            .keys()
-            .find(|(ck, del_path)| ck == checkout_id && event_overlaps_delete(event, del_path))
-            .cloned()
-        {
-            if let Some(deferred) = self.pending_deletes.get_mut(&key) {
-                push_unique_event(deferred, event.clone());
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(super) fn path_blocked_by_pending_rename_or_delete(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> bool {
-        self.pending_renames
-            .oldest_key_where(|(ck, from), entry| {
-                ck == checkout_id && (from.covers(path) || entry.to.covers(path))
-            })
-            .is_some()
-            || self
-                .pending_deletes
-                .keys()
-                .any(|(ck, del)| ck == checkout_id && del.covers(path))
-    }
-}
-
-fn event_overlaps_rename(event: &LocalEvent, from: &CanonicalPath, to: &CanonicalPath) -> bool {
-    match event {
-        LocalEvent::Changed(p) | LocalEvent::Metadata(p) => from.covers(p) || to.covers(p),
-        LocalEvent::Removed(p) => prefixes_overlap(p, from) || prefixes_overlap(p, to),
-        LocalEvent::Renamed {
-            from: ev_from,
-            to: ev_to,
-        } => {
-            prefixes_overlap(ev_from, from)
-                || prefixes_overlap(ev_from, to)
-                || prefixes_overlap(ev_to, from)
-                || prefixes_overlap(ev_to, to)
-        }
-    }
-}
-
-fn event_overlaps_delete(event: &LocalEvent, del_path: &CanonicalPath) -> bool {
-    match event {
-        LocalEvent::Changed(p) | LocalEvent::Metadata(p) => del_path.covers(p),
-        LocalEvent::Removed(p) => prefixes_overlap(p, del_path),
-        LocalEvent::Renamed { from, to } => {
-            prefixes_overlap(from, del_path) || prefixes_overlap(to, del_path)
-        }
-    }
-}
-
-fn event_overlaps_dir_announce(event: &LocalEvent, dir_path: &CanonicalPath) -> bool {
-    match event {
-        LocalEvent::Changed(p) | LocalEvent::Metadata(p) => p == dir_path,
-        LocalEvent::Removed(p) => p.covers(dir_path),
-        LocalEvent::Renamed { from, to } => {
-            prefixes_overlap(from, dir_path) || prefixes_overlap(to, dir_path)
-        }
-    }
-}
-
-fn event_recreates_under(event: &LocalEvent, prefix: &CanonicalPath) -> bool {
-    match event {
-        LocalEvent::Changed(p) | LocalEvent::Metadata(p) => prefix.covers(p),
-        LocalEvent::Renamed { to, .. } => prefix.covers(to),
-        LocalEvent::Removed(_) => false,
-    }
-}
-
-fn event_superseded_by_reject(
-    event: &LocalEvent,
-    rejected_path: &CanonicalPath,
-    keep_strict_descendants: bool,
-) -> bool {
-    let blocked = |p: &CanonicalPath| {
-        if keep_strict_descendants {
-            p == rejected_path
-        } else {
-            rejected_path.covers(p)
-        }
-    };
-    match event {
-        LocalEvent::Changed(p) | LocalEvent::Metadata(p) | LocalEvent::Removed(p) => blocked(p),
-        LocalEvent::Renamed { from, to } => blocked(from) || blocked(to),
     }
 }
 

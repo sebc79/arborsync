@@ -122,7 +122,7 @@ pub fn run_watch_loop(
     err_label: &str,
     control: &mut WatchControl,
     map_path: impl FnMut(&Path) -> Option<CanonicalPath>,
-    on_event: impl FnMut(LocalEvent) -> anyhow::Result<()>,
+    on_events: impl FnMut(Vec<LocalEvent>) -> anyhow::Result<()>,
     mut on_rescan: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<WatchCommand> {
     if let Some(cmd) = control.drain_pending_command() {
@@ -149,7 +149,7 @@ pub fn run_watch_loop(
         rescan_every,
         err_label,
         map_path,
-        on_event,
+        on_events,
         on_rescan,
     )
 }
@@ -160,7 +160,7 @@ fn run_signal_loop(
     rescan_every: Duration,
     err_label: &str,
     mut map_path: impl FnMut(&Path) -> Option<CanonicalPath>,
-    mut on_event: impl FnMut(LocalEvent) -> anyhow::Result<()>,
+    mut on_events: impl FnMut(Vec<LocalEvent>) -> anyhow::Result<()>,
     mut on_rescan: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<WatchCommand> {
     let mut next_rescan = Instant::now() + rescan_every;
@@ -187,8 +187,9 @@ fn run_signal_loop(
                             on_rescan()?;
                             next_rescan = Instant::now() + rescan_every;
                         }
-                        for event in to_local_events(mapped, &mut map_path) {
-                            on_event(event)?;
+                        let batch = to_local_events(mapped, &mut map_path);
+                        if !batch.is_empty() {
+                            on_events(batch)?;
                         }
                         if Instant::now() >= next_rescan {
                             on_rescan()?;
@@ -514,8 +515,8 @@ mod tests {
                     .ok()
                     .and_then(|rel| arborsync_core::CanonicalPath::parse(&format!("/{}", rel.display())).ok())
             },
-            |_| {
-                events_loop.fetch_add(1, Ordering::Relaxed);
+            |batch| {
+                events_loop.fetch_add(batch.len(), Ordering::Relaxed);
                 Ok(())
             },
             || {

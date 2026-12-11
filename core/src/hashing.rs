@@ -55,7 +55,7 @@ impl HashPlan {
 
 impl HashNeed {
     pub fn run(self) -> HashDone {
-        let outcome = match meta::collect_for_rescan_status(&self.host, self.previous.as_ref()) {
+        let outcome = match meta::collect_from_path_status(&self.host) {
             Ok(meta::Collected::Present(meta)) => HashOutcome::File(meta),
             Ok(meta::Collected::Absent) => HashOutcome::Absent,
             Ok(meta::Collected::Skipped) => HashOutcome::Skipped,

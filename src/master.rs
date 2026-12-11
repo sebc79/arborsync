@@ -1280,9 +1280,15 @@ fn watch_central(
         "watch error, rescanning",
         control,
         |host| host_to_canonical(&root, host).ok(),
-        |event| {
-            let plan = master.lock().expect("master").plan_local(event)?;
-            submit_master_hashes(hash_tx, plan.hash);
+        |events| {
+            let mut hash = Vec::new();
+            {
+                let mut guard = master.lock().expect("master");
+                for event in events {
+                    hash.extend(guard.plan_local(event)?.hash);
+                }
+            }
+            submit_master_hashes(hash_tx, hash);
             Ok(())
         },
         || {

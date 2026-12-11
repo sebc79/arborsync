@@ -81,9 +81,7 @@ impl<C: ContentHook> Slave<C> {
             FinishDecision::CheckLive { key, want_hash } => {
                 self.accept_if_live_matches(&key.0, &key.1, want_hash)
             }
-            FinishDecision::Retry(msg) | FinishDecision::Error(msg) => {
-                Ok(Reply::Send(vec![msg]))
-            }
+            FinishDecision::Retry(msg) | FinishDecision::Error(msg) => Ok(Reply::Send(vec![msg])),
         }
     }
 
@@ -145,8 +143,12 @@ impl<C: ContentHook> Slave<C> {
         self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
             apply::install_verified(local, relative, &new, previous.as_ref(), verified)
         })?;
+        self.outbound
+            .clear_dirty_for_path(checkout_id, &path, new.kind == EntryKind::Dir);
         self.clear_convergence_cache(checkout_id);
-        Ok(Reply::Send(self.maybe_emit_convergence_reports()?))
+        let mut out = self.pump_outbound_to_pending()?;
+        out.extend(self.maybe_emit_convergence_reports()?);
+        Ok(Reply::Send(out))
     }
 
     pub(super) fn on_signature_request(
@@ -157,7 +159,28 @@ impl<C: ContentHook> Slave<C> {
         signature: Vec<u8>,
     ) -> Result<Reply, SlaveError> {
         let host = self.host_for(&checkout_id, &path)?;
-        fulfill_from_host(checkout_id, path, want_hash, &signature, &host)
+        match fulfill_from_host(
+            checkout_id.clone(),
+            path.clone(),
+            want_hash,
+            &signature,
+            &host,
+        )? {
+            Reply::Send(mut msgs) => {
+                let aborted = msgs.iter().any(|msg| {
+                    matches!(msg, ProtocolMessage::Error { code, .. } if code == "missing_hash")
+                });
+                if aborted {
+                    msgs.extend(self.on_outbound_fulfill_aborted_inner(
+                        &checkout_id,
+                        &path,
+                        want_hash,
+                    )?);
+                }
+                Ok(Reply::Send(msgs))
+            }
+            other => Ok(other),
+        }
     }
 
     pub fn bulk_host(

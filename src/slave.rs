@@ -59,8 +59,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 enum Work {
-    Local { checkout: String, event: LocalEvent },
-    Rescan { checkout: String },
+    LocalBatch {
+        checkout: String,
+        events: Vec<LocalEvent>,
+    },
+    Rescan {
+        checkout: String,
+    },
 }
 
 enum SessionExit {
@@ -226,7 +231,7 @@ impl WorkBuffer {
         }
         if self.offline {
             let checkout = match work {
-                Work::Local { checkout, .. } | Work::Rescan { checkout } => checkout,
+                Work::LocalBatch { checkout, .. } | Work::Rescan { checkout } => checkout,
             };
             self.rescans.insert(checkout);
             return Ok(());
@@ -236,27 +241,52 @@ impl WorkBuffer {
                 self.locals.retain(|(c, _)| c != &checkout);
                 self.rescans.insert(checkout);
             }
-            Work::Local { checkout, event } => {
-                if self.rescans.contains(&checkout) {
-                    return Ok(());
-                }
-                if self.locals.len() >= self.max_locals {
-                    self.locals.retain(|(c, _)| c != &checkout);
-                    self.rescans.insert(checkout);
-                    if self.locals.len() >= self.max_locals {
-                        self.coalesce_all_to_rescans();
-                    }
-                    return Ok(());
-                }
-                self.locals.push_back((checkout, event));
+            Work::LocalBatch { checkout, events } => {
+                return self.push_batch(&checkout, events);
             }
         }
         Ok(())
     }
 
+    fn push_batch(&mut self, checkout: &str, events: Vec<LocalEvent>) -> Result<(), WorkClosed> {
+        if self.receiver_dropped {
+            return Err(WorkClosed);
+        }
+        if events.is_empty() {
+            return Ok(());
+        }
+        if self.offline {
+            self.rescans.insert(checkout.into());
+            return Ok(());
+        }
+        if self.rescans.contains(checkout) {
+            return Ok(());
+        }
+        if self.locals.len().saturating_add(events.len()) > self.max_locals {
+            self.locals.retain(|(c, _)| c != checkout);
+            self.rescans.insert(checkout.into());
+            if self.locals.len() >= self.max_locals {
+                self.coalesce_all_to_rescans();
+            }
+            return Ok(());
+        }
+        for event in events {
+            self.locals.push_back((checkout.into(), event));
+        }
+        Ok(())
+    }
+
     fn pop_next(&mut self) -> Option<Work> {
-        if let Some((checkout, event)) = self.locals.pop_front() {
-            return Some(Work::Local { checkout, event });
+        if let Some((checkout, first)) = self.locals.pop_front() {
+            let mut events = vec![first];
+            while self
+                .locals
+                .front()
+                .is_some_and(|(next_ck, _)| next_ck == &checkout)
+            {
+                events.push(self.locals.pop_front().expect("checked front").1);
+            }
+            return Some(Work::LocalBatch { checkout, events });
         }
         let checkout = self.rescans.iter().next().cloned()?;
         self.rescans.remove(&checkout);
@@ -295,6 +325,15 @@ impl Drop for WorkSender {
 impl WorkSender {
     fn send(&self, work: Work) -> Result<(), WorkClosed> {
         self.buf.lock().expect("work buffer").push(work)?;
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    fn send_batch(&self, checkout: &str, events: Vec<LocalEvent>) -> Result<(), WorkClosed> {
+        self.buf
+            .lock()
+            .expect("work buffer")
+            .push_batch(checkout, events)?;
         self.notify.notify_one();
         Ok(())
     }
@@ -916,9 +955,11 @@ async fn session(
                 let reply = joined
                     .map_err(|err| anyhow::anyhow!("slave bulk task join: {err}"))??;
                 outbound.push_reply(&conn, reply)?;
+                offer_pending_hashes(slave, &mut hasher);
             }
             Some(result) = bulk_rx.recv() => {
                 outbound.on_bulk_done(slave, &conn, result)?;
+                offer_pending_hashes(slave, &mut hasher);
             }
             Some(ctrl_msgs) = ctrl_rx.recv() => {
                 outbound.enqueue(ctrl_msgs)?;
@@ -990,13 +1031,13 @@ async fn session(
                     anyhow::bail!("watch channel closed");
                 };
                 match work {
-                    Work::Local { checkout, event } => {
+                    Work::LocalBatch { checkout, events } => {
                         let planned = {
                             let mut guard = slave.lock().expect("slave");
                             if !guard.has_checkout(&checkout) {
                                 continue;
                             }
-                            guard.plan_local(&checkout, event)
+                            guard.plan_local_batch(&checkout, events)
                         };
                         match planned {
                             Ok(plan) => {
@@ -1499,10 +1540,25 @@ impl Outbound {
     ) -> anyhow::Result<()> {
         self.sending.remove(&done.key);
         done.result?;
-        for msg in &done.control {
-            slave.lock().expect("slave").note_outbound(msg);
+        let aborted = done.control.iter().any(|msg| {
+            matches!(msg, ProtocolMessage::Error { code, .. } if code == "missing_hash")
+        });
+        let mut control = done.control;
+        {
+            let mut guard = slave.lock().expect("slave");
+            for msg in &control {
+                guard.note_outbound(msg);
+            }
+            if aborted {
+                let (ref checkout_id, ref path, want_hash) = done.key;
+                control.extend(guard.on_outbound_fulfill_aborted(
+                    checkout_id,
+                    path,
+                    want_hash,
+                )?);
+            }
         }
-        self.enqueue(done.control)?;
+        self.enqueue(control)?;
         self.kick(slave, conn)
     }
 
@@ -1571,13 +1627,7 @@ fn watch_checkout(
         &label,
         control,
         |host| local_to_canonical(local, central, host).ok(),
-        |event| {
-            tx.send(Work::Local {
-                checkout: checkout.into(),
-                event,
-            })
-            .context("session dropped")
-        },
+        |events| tx.send_batch(checkout, events).context("session dropped"),
         || {
             tx.send(Work::Rescan {
                 checkout: checkout.into(),
@@ -1652,21 +1702,21 @@ mod tests {
 
         // Channel starts offline: hundreds of events coalesce into one rescan per checkout.
         for i in 0..200 {
-            tx.send(Work::Local {
-                checkout: "src".into(),
-                event: LocalEvent::Changed(
+            tx.send_batch(
+                "src",
+                vec![LocalEvent::Changed(
                     CanonicalPath::parse(&format!("/src/f{i}.txt")).unwrap(),
-                ),
-            })
+                )],
+            )
             .unwrap();
         }
         for i in 0..50 {
-            tx.send(Work::Local {
-                checkout: "docs".into(),
-                event: LocalEvent::Changed(
+            tx.send_batch(
+                "docs",
+                vec![LocalEvent::Changed(
                     CanonicalPath::parse(&format!("/docs/d{i}.txt")).unwrap(),
-                ),
-            })
+                )],
+            )
             .unwrap();
         }
         assert_eq!(rx.len(), 2);
@@ -1687,14 +1737,35 @@ mod tests {
         );
         assert_eq!(rx.len(), 0);
 
+        tx.send_batch(
+            "src",
+            vec![
+                LocalEvent::Changed(CanonicalPath::parse("/src/one.txt").unwrap()),
+                LocalEvent::Renamed {
+                    from: CanonicalPath::parse("/src/old").unwrap(),
+                    to: CanonicalPath::parse("/src/new").unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(rx.len(), 2);
+        match rx.recv().await.unwrap() {
+            Work::LocalBatch { checkout, events } => {
+                assert_eq!(checkout, "src");
+                assert_eq!(events.len(), 2);
+            }
+            other => panic!("expected LocalBatch, got {other:?}"),
+        }
+        assert_eq!(rx.len(), 0);
+
         // Online overflow above max_locals (4) folds into Work::Rescan instead of growing unboundedly.
         for i in 0..25 {
-            tx.send(Work::Local {
-                checkout: "src".into(),
-                event: LocalEvent::Changed(
+            tx.send_batch(
+                "src",
+                vec![LocalEvent::Changed(
                     CanonicalPath::parse(&format!("/src/live{i}.txt")).unwrap(),
-                ),
-            })
+                )],
+            )
             .unwrap();
         }
         assert_eq!(rx.len(), 1);
@@ -1704,15 +1775,13 @@ mod tests {
         }
 
         // Going back offline folds queued online locals into rescans immediately.
-        tx.send(Work::Local {
-            checkout: "src".into(),
-            event: LocalEvent::Changed(CanonicalPath::parse("/src/a.txt").unwrap()),
-        })
-        .unwrap();
-        tx.send(Work::Local {
-            checkout: "src".into(),
-            event: LocalEvent::Changed(CanonicalPath::parse("/src/b.txt").unwrap()),
-        })
+        tx.send_batch(
+            "src",
+            vec![
+                LocalEvent::Changed(CanonicalPath::parse("/src/a.txt").unwrap()),
+                LocalEvent::Changed(CanonicalPath::parse("/src/b.txt").unwrap()),
+            ],
+        )
         .unwrap();
         assert_eq!(rx.len(), 2);
         rx.set_offline(true);
