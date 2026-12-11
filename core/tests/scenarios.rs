@@ -1019,3 +1019,725 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
     );
     assert!(!conflict_sidecar_path(&backup_src, &path, &new.content_hash).exists());
 }
+
+fn drive_slave_master(
+    master: &mut arborsync_core::master::Master<arborsync_core::master::WholeFileLater>,
+    slave: &mut arborsync_core::slave::Slave<arborsync_core::slave::WholeFileLater>,
+    initial_from_slave: Vec<ProtocolMessage>,
+) -> (Vec<ProtocolMessage>, Vec<ProtocolMessage>) {
+    use std::collections::VecDeque;
+
+    let mut to_master: VecDeque<ProtocolMessage> = initial_from_slave.into();
+    let mut to_slave: VecDeque<ProtocolMessage> = VecDeque::new();
+    let mut seen_cas_rejects = Vec::new();
+    let mut seen_errors = Vec::new();
+
+    loop {
+        let mut progressed = false;
+        while let Some(msg) = to_master.pop_front() {
+            progressed = true;
+            if matches!(&msg, ProtocolMessage::Error { .. }) {
+                seen_errors.push(msg.clone());
+            }
+            match master.handle(ALICE, msg).unwrap() {
+                MasterReply::Send(reply) => to_slave.push_back(reply),
+                MasterReply::SendMany(replies) => to_slave.extend(replies),
+                MasterReply::Quiet => {}
+                MasterReply::Bulk(xfer) => {
+                    match slave.apply_bulk(xfer.header, &xfer.body).unwrap() {
+                        SlaveReply::Send(msgs) => to_master.extend(msgs),
+                        other => panic!("unexpected slave bulk reply: {other:?}"),
+                    }
+                }
+                MasterReply::Hangup { reason, .. } => panic!("unexpected master hangup: {reason}"),
+            }
+        }
+        while let Some(msg) = to_slave.pop_front() {
+            progressed = true;
+            if matches!(&msg, ProtocolMessage::CasReject { .. }) {
+                seen_cas_rejects.push(msg.clone());
+            }
+            if matches!(&msg, ProtocolMessage::Error { .. }) {
+                seen_errors.push(msg.clone());
+            }
+            match slave.handle(msg).unwrap() {
+                SlaveReply::Send(msgs) => to_master.extend(msgs),
+                SlaveReply::Bulk(xfer) => {
+                    match master.apply_bulk(ALICE, xfer.header, &xfer.body).unwrap() {
+                        MasterReply::Send(reply) => to_slave.push_back(reply),
+                        MasterReply::SendMany(replies) => to_slave.extend(replies),
+                        MasterReply::Quiet => {}
+                        other => panic!("unexpected master bulk reply: {other:?}"),
+                    }
+                }
+                SlaveReply::Hangup { reason } => panic!("unexpected slave hangup: {reason}"),
+            }
+            let hashed = slave.drain_hashes().unwrap();
+            to_master.extend(hashed);
+        }
+        if !progressed {
+            break;
+        }
+    }
+    (seen_cas_rejects, seen_errors)
+}
+
+#[test]
+fn dir_rename_and_recreate_in_same_debounce_window_preserves_new_files() {
+    use arborsync_core::config::{CheckoutConfig, LoadedMaster, LoadedSlave, SlaveAcl};
+    use arborsync_core::keys::format_hex_key;
+    use arborsync_core::master::{Master, WholeFileLater as MasterLater};
+    use arborsync_core::slave::{Slave, WholeFileLater as SlaveLater};
+    use arborsync_core::test_support::{MASTER_PIN, mem_store};
+
+    let sandbox = SyncSandbox::new();
+    let master_cfg = sandbox.write_master_config(vec![SlaveAcl {
+        id: "dev-alice".into(),
+        public_keys: vec![format_hex_key(&ALICE)],
+        allowed_prefixes: vec!["/src".into()],
+    }]);
+    let mut master = Master::open(
+        LoadedMaster::load(&master_cfg).unwrap(),
+        mem_store(),
+        MasterLater,
+    )
+    .unwrap();
+
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let slave_cfg = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let mut slave = Slave::open(
+        LoadedSlave::load(&slave_cfg).unwrap(),
+        mem_store(),
+        SlaveLater,
+    )
+    .unwrap();
+
+    let sub = slave.subscribe();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, vec![sub]);
+    assert!(rejects.is_empty(), "initial subscribe rejects: {rejects:?}");
+    assert!(errors.is_empty(), "initial subscribe errors: {errors:?}");
+
+    let old_commit = b"204070704bac788cbdf56ca0a1272f786fecf12a\n";
+    let old_store = b"old-release-store-binary-bytes";
+    let tree = sandbox.tree(&local);
+    tree.file("frt/store-bin-head/COMMIT", old_commit);
+    tree.file("frt/store-bin-head/release/store", old_store);
+    let old_mtime = MTIME - 86_400_000_000_000;
+    tree.set_mtime_ns("frt/store-bin-head", old_mtime);
+    tree.set_mtime_ns("frt/store-bin-head/release", old_mtime);
+
+    let init_msgs = slave
+        .note_local("src", LocalEvent::Changed(p("/src/frt")))
+        .unwrap();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, init_msgs);
+    assert!(rejects.is_empty(), "seed rejects: {rejects:?}");
+    assert!(errors.is_empty(), "seed errors: {errors:?}");
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/frt/store-bin-head/COMMIT")).unwrap(),
+        old_commit
+    );
+    assert_eq!(
+        std::fs::read(
+            sandbox
+                .central_root()
+                .join("src/frt/store-bin-head/release/store")
+        )
+        .unwrap(),
+        old_store
+    );
+
+    let new_commit = b"4e3df9042c7ba4aa2bd39be16a54b71c3bf0cfa3\n";
+    let new_store = b"new-release-store-binary-bytes-v2";
+    std::fs::rename(
+        local.join("frt/store-bin-head"),
+        local.join("frt/store-bin-head.20407070"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(local.join("frt/store-bin-head/release")).unwrap();
+    std::fs::write(local.join("frt/store-bin-head/release/store"), new_store).unwrap();
+    tree.set_mtime_ns("frt/store-bin-head/release/store", MTIME - 2_880_000_000_000);
+    std::fs::write(local.join("frt/store-bin-head/COMMIT"), new_commit).unwrap();
+
+    let batch = [
+        LocalEvent::Renamed {
+            from: p("/src/frt/store-bin-head"),
+            to: p("/src/frt/store-bin-head.20407070"),
+        },
+        LocalEvent::Changed(p("/src/frt/store-bin-head")),
+        LocalEvent::Changed(p("/src/frt/store-bin-head/release")),
+        LocalEvent::Changed(p("/src/frt/store-bin-head/release/store")),
+        LocalEvent::Metadata(p("/src/frt/store-bin-head/release/store")),
+        LocalEvent::Changed(p("/src/frt/store-bin-head/COMMIT")),
+    ];
+    let mut outbound = Vec::new();
+    for ev in batch {
+        outbound.extend(slave.note_local("src", ev).unwrap());
+    }
+
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, outbound);
+    assert!(
+        rejects.is_empty(),
+        "directory rename+recreate must not trigger CasReject: {rejects:?}"
+    );
+    assert!(
+        errors.is_empty(),
+        "directory rename+recreate must not trigger Error (e.g. missing_hash): {errors:?}"
+    );
+
+    assert_eq!(
+        std::fs::read(local.join("frt/store-bin-head/COMMIT")).unwrap(),
+        new_commit
+    );
+    assert_eq!(
+        std::fs::read(local.join("frt/store-bin-head/release/store")).unwrap(),
+        new_store
+    );
+    assert_eq!(
+        std::fs::read(local.join("frt/store-bin-head.20407070/COMMIT")).unwrap(),
+        old_commit
+    );
+    assert_eq!(
+        std::fs::read(local.join("frt/store-bin-head.20407070/release/store")).unwrap(),
+        old_store
+    );
+    assert!(
+        !conflict_sidecar_path(
+            &local,
+            &p("/src/frt/store-bin-head/COMMIT"),
+            &hash_bytes(new_commit)
+        )
+        .exists(),
+        "must not sidecar newly created COMMIT"
+    );
+    assert!(
+        !conflict_sidecar_path(
+            &local,
+            &p("/src/frt/store-bin-head/release/store"),
+            &hash_bytes(new_store)
+        )
+        .exists(),
+        "must not sidecar newly created release/store"
+    );
+
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/frt/store-bin-head/COMMIT")).unwrap(),
+        new_commit
+    );
+    assert_eq!(
+        std::fs::read(
+            sandbox
+                .central_root()
+                .join("src/frt/store-bin-head/release/store")
+        )
+        .unwrap(),
+        new_store
+    );
+    assert_eq!(
+        std::fs::read(
+            sandbox
+                .central_root()
+                .join("src/frt/store-bin-head.20407070/COMMIT")
+        )
+        .unwrap(),
+        old_commit
+    );
+    assert_eq!(
+        std::fs::read(
+            sandbox
+                .central_root()
+                .join("src/frt/store-bin-head.20407070/release/store")
+        )
+        .unwrap(),
+        old_store
+    );
+}
+
+fn setup_whole_file_pair() -> (
+    SyncSandbox,
+    arborsync_core::master::Master<arborsync_core::master::WholeFileLater>,
+    arborsync_core::slave::Slave<arborsync_core::slave::WholeFileLater>,
+    std::path::PathBuf,
+) {
+    use arborsync_core::config::{CheckoutConfig, LoadedMaster, LoadedSlave, SlaveAcl};
+    use arborsync_core::keys::format_hex_key;
+    use arborsync_core::master::{Master, WholeFileLater as MasterLater};
+    use arborsync_core::slave::{Slave, WholeFileLater as SlaveLater};
+    use arborsync_core::test_support::{MASTER_PIN, mem_store};
+
+    let sandbox = SyncSandbox::new();
+    let master_cfg = sandbox.write_master_config(vec![SlaveAcl {
+        id: "dev-alice".into(),
+        public_keys: vec![format_hex_key(&ALICE)],
+        allowed_prefixes: vec!["/src".into()],
+    }]);
+    let mut master = Master::open(
+        LoadedMaster::load(&master_cfg).unwrap(),
+        mem_store(),
+        MasterLater,
+    )
+    .unwrap();
+
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let slave_cfg = sandbox.write_slave_config(
+        "dev-alice",
+        vec![CheckoutConfig {
+            id: "src".into(),
+            central: "/src".into(),
+            local: local.to_string_lossy().into_owned(),
+        }],
+        vec![format_hex_key(&MASTER_PIN)],
+    );
+    let mut slave = Slave::open(
+        LoadedSlave::load(&slave_cfg).unwrap(),
+        mem_store(),
+        SlaveLater,
+    )
+    .unwrap();
+
+    let sub = slave.subscribe();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, vec![sub]);
+    assert!(rejects.is_empty(), "subscribe rejects: {rejects:?}");
+    assert!(errors.is_empty(), "subscribe errors: {errors:?}");
+    (sandbox, master, slave, local)
+}
+
+fn assert_roots_converged(
+    master: &mut arborsync_core::master::Master<arborsync_core::master::WholeFileLater>,
+    slave: &mut arborsync_core::slave::Slave<arborsync_core::slave::WholeFileLater>,
+    label: &str,
+) {
+    let report = slave
+        .rescan("src")
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+        .expect("rescan emits RootReport");
+    match master.handle(ALICE, report).unwrap() {
+        MasterReply::Send(ProtocolMessage::RootAck { matched, .. }) => {
+            assert!(matched, "{label}: slave and master Merkle roots diverged");
+        }
+        other => panic!("{label}: expected RootAck, got {other:?}"),
+    }
+}
+
+#[test]
+fn dir_rename_and_recreate_survives_all_watcher_event_orderings() {
+    use arborsync_core::watch::{WatchEvent, WatchKind, to_local_events};
+
+    let orderings: &[(&str, Vec<LocalEvent>)] = &[
+        (
+            "rename_only_coalesced_create",
+            vec![LocalEvent::Renamed {
+                from: p("/src/frt/store-bin-head"),
+                to: p("/src/frt/store-bin-head.20407070"),
+            }],
+        ),
+        (
+            "rename_plus_parent_and_children",
+            vec![
+                LocalEvent::Renamed {
+                    from: p("/src/frt/store-bin-head"),
+                    to: p("/src/frt/store-bin-head.20407070"),
+                },
+                LocalEvent::Changed(p("/src/frt")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head/release")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head/release/store")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head/COMMIT")),
+            ],
+        ),
+        (
+            "changed_dir_before_rename_out_of_order",
+            vec![
+                LocalEvent::Changed(p("/src/frt/store-bin-head")),
+                LocalEvent::Renamed {
+                    from: p("/src/frt/store-bin-head"),
+                    to: p("/src/frt/store-bin-head.20407070"),
+                },
+            ],
+        ),
+        (
+            "changed_child_commit_before_rename_out_of_order",
+            vec![
+                LocalEvent::Changed(p("/src/frt/store-bin-head/COMMIT")),
+                LocalEvent::Changed(p("/src/frt/store-bin-head/release/store")),
+                LocalEvent::Renamed {
+                    from: p("/src/frt/store-bin-head"),
+                    to: p("/src/frt/store-bin-head.20407070"),
+                },
+            ],
+        ),
+        (
+            "watch_batch_scrambled_routed_through_to_local_events",
+            to_local_events(
+                [
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/src/frt/store-bin-head/COMMIT"),
+                        kind: WatchKind::Create,
+                    },
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/src/frt/store-bin-head"),
+                        kind: WatchKind::Create,
+                    },
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/src/frt/store-bin-head/release"),
+                        kind: WatchKind::Create,
+                    },
+                    WatchEvent {
+                        path: std::path::PathBuf::from("/src/frt/store-bin-head"),
+                        kind: WatchKind::Rename {
+                            to: Some(std::path::PathBuf::from(
+                                "/src/frt/store-bin-head.20407070",
+                            )),
+                        },
+                    },
+                ],
+                |host| arborsync_core::CanonicalPath::parse(host.to_str()?).ok(),
+            ),
+        ),
+    ];
+
+    for (label, batch) in orderings {
+        let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+        let old_commit = b"204070704bac788cbdf56ca0a1272f786fecf12a\n";
+        let old_store = b"old-store-binary";
+        let new_commit = b"4e3df9042c7ba4aa2bd39be16a54b71c3bf0cfa3\n";
+        let new_store = b"new-store-binary-v2";
+
+        let tree = sandbox.tree(&local);
+        tree.file("frt/store-bin-head/COMMIT", old_commit);
+        tree.file("frt/store-bin-head/release/store", old_store);
+        let old_mtime = MTIME - 86_400_000_000_000;
+        tree.set_mtime_ns("frt/store-bin-head", old_mtime);
+        tree.set_mtime_ns("frt/store-bin-head/release", old_mtime);
+
+        let seed = slave
+            .note_local("src", LocalEvent::Changed(p("/src/frt")))
+            .unwrap();
+        let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+        assert!(rejects.is_empty(), "{label}: seed rejects: {rejects:?}");
+        assert!(errors.is_empty(), "{label}: seed errors: {errors:?}");
+
+        std::fs::rename(
+            local.join("frt/store-bin-head"),
+            local.join("frt/store-bin-head.20407070"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(local.join("frt/store-bin-head/release")).unwrap();
+        std::fs::write(local.join("frt/store-bin-head/release/store"), new_store).unwrap();
+        tree.set_mtime_ns("frt/store-bin-head/release/store", MTIME - 2_880_000_000_000);
+        std::fs::write(local.join("frt/store-bin-head/COMMIT"), new_commit).unwrap();
+
+        let mut outbound = Vec::new();
+        for ev in batch {
+            outbound.extend(slave.note_local("src", ev.clone()).unwrap());
+        }
+        let (rejects, errors) = drive_slave_master(&mut master, &mut slave, outbound);
+        assert!(rejects.is_empty(), "{label}: unexpected CasReject: {rejects:?}");
+        assert!(errors.is_empty(), "{label}: unexpected Error: {errors:?}");
+
+        assert_eq!(
+            std::fs::read(local.join("frt/store-bin-head/COMMIT")).unwrap(),
+            new_commit,
+            "{label}: slave COMMIT"
+        );
+        assert_eq!(
+            std::fs::read(local.join("frt/store-bin-head/release/store")).unwrap(),
+            new_store,
+            "{label}: slave release/store"
+        );
+        assert_eq!(
+            std::fs::read(sandbox.central_root().join("src/frt/store-bin-head/COMMIT")).unwrap(),
+            new_commit,
+            "{label}: central COMMIT"
+        );
+        assert_eq!(
+            std::fs::read(
+                sandbox
+                    .central_root()
+                    .join("src/frt/store-bin-head/release/store")
+            )
+            .unwrap(),
+            new_store,
+            "{label}: central release/store"
+        );
+        assert_eq!(
+            std::fs::read(
+                sandbox
+                    .central_root()
+                    .join("src/frt/store-bin-head.20407070/COMMIT")
+            )
+            .unwrap(),
+            old_commit,
+            "{label}: central old COMMIT"
+        );
+        assert_eq!(
+            std::fs::read(
+                sandbox
+                    .central_root()
+                    .join("src/frt/store-bin-head.20407070/release/store")
+            )
+            .unwrap(),
+            old_store,
+            "{label}: central old release/store"
+        );
+        assert!(
+            !conflict_sidecar_path(
+                &local,
+                &p("/src/frt/store-bin-head/COMMIT"),
+                &hash_bytes(new_commit)
+            )
+            .exists(),
+            "{label}: unexpected COMMIT sidecar"
+        );
+        assert!(
+            !conflict_sidecar_path(
+                &local,
+                &p("/src/frt/store-bin-head/release/store"),
+                &hash_bytes(new_store)
+            )
+            .exists(),
+            "{label}: unexpected store sidecar"
+        );
+        assert_roots_converged(&mut master, &mut slave, label);
+    }
+}
+
+#[test]
+fn file_rename_and_recreate_in_same_debounce_window_preserves_new_file() {
+    for (label, batch) in [
+        (
+            "rename_then_changed",
+            vec![
+                LocalEvent::Renamed {
+                    from: p("/src/item.txt"),
+                    to: p("/src/item.txt.bak"),
+                },
+                LocalEvent::Changed(p("/src/item.txt")),
+            ],
+        ),
+        (
+            "changed_then_rename",
+            vec![
+                LocalEvent::Changed(p("/src/item.txt")),
+                LocalEvent::Renamed {
+                    from: p("/src/item.txt"),
+                    to: p("/src/item.txt.bak"),
+                },
+            ],
+        ),
+    ] {
+        let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+        sandbox.tree(&local).file("item.txt", b"old-file");
+        let seed = slave
+            .note_local("src", LocalEvent::Changed(p("/src/item.txt")))
+            .unwrap();
+        let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+        assert!(rejects.is_empty(), "{label}: {rejects:?}");
+        assert!(errors.is_empty(), "{label}: {errors:?}");
+
+        std::fs::rename(local.join("item.txt"), local.join("item.txt.bak")).unwrap();
+        std::fs::write(local.join("item.txt"), b"new-file").unwrap();
+
+        let mut outbound = Vec::new();
+        for ev in batch {
+            outbound.extend(slave.note_local("src", ev).unwrap());
+        }
+        let (rejects, errors) = drive_slave_master(&mut master, &mut slave, outbound);
+        assert!(rejects.is_empty(), "{label}: {rejects:?}");
+        assert!(errors.is_empty(), "{label}: {errors:?}");
+
+        assert_eq!(std::fs::read(local.join("item.txt")).unwrap(), b"new-file");
+        assert_eq!(
+            std::fs::read(sandbox.central_root().join("src/item.txt")).unwrap(),
+            b"new-file"
+        );
+        assert_eq!(
+            std::fs::read(sandbox.central_root().join("src/item.txt.bak")).unwrap(),
+            b"old-file"
+        );
+        assert!(
+            !conflict_sidecar_path(&local, &p("/src/item.txt"), &hash_bytes(b"new-file")).exists()
+        );
+        assert_roots_converged(&mut master, &mut slave, label);
+    }
+}
+
+#[test]
+fn delete_in_flight_followed_by_recreate_waits_for_cas_accept() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("app/COMMIT", b"v1");
+    tree.file("app/release/bin", b"old-bin");
+    let seed = slave
+        .note_local("src", LocalEvent::Changed(p("/src/app")))
+        .unwrap();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+    assert!(rejects.is_empty(), "{rejects:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    std::fs::remove_dir_all(local.join("app")).unwrap();
+    let mut outbound = slave
+        .note_local("src", LocalEvent::Removed(p("/src/app")))
+        .unwrap();
+    assert!(
+        outbound
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/app"))),
+        "expected Delete for /src/app: {outbound:?}"
+    );
+
+    std::fs::create_dir_all(local.join("app/release")).unwrap();
+    std::fs::write(local.join("app/COMMIT"), b"v2").unwrap();
+    std::fs::write(local.join("app/release/bin"), b"new-bin").unwrap();
+    for ev in [
+        LocalEvent::Changed(p("/src/app")),
+        LocalEvent::Changed(p("/src/app/release")),
+        LocalEvent::Changed(p("/src/app/COMMIT")),
+        LocalEvent::Changed(p("/src/app/release/bin")),
+    ] {
+        outbound.extend(slave.note_local("src", ev).unwrap());
+    }
+
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, outbound);
+    assert!(rejects.is_empty(), "delete+recreate CasReject: {rejects:?}");
+    assert!(errors.is_empty(), "delete+recreate Error: {errors:?}");
+
+    assert_eq!(std::fs::read(local.join("app/COMMIT")).unwrap(), b"v2");
+    assert_eq!(
+        std::fs::read(local.join("app/release/bin")).unwrap(),
+        b"new-bin"
+    );
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/app/COMMIT")).unwrap(),
+        b"v2"
+    );
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/app/release/bin")).unwrap(),
+        b"new-bin"
+    );
+    assert!(
+        !conflict_sidecar_path(&local, &p("/src/app/COMMIT"), &hash_bytes(b"v2")).exists(),
+        "must not sidecar recreated COMMIT"
+    );
+    assert_roots_converged(&mut master, &mut slave, "delete_in_flight_recreate");
+}
+
+#[test]
+fn chained_dir_swap_mv_old_and_mv_new_in_same_window() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("head/COMMIT", b"old-head");
+    tree.file("head.new/COMMIT", b"new-head");
+    let seed = slave
+        .note_local("src", LocalEvent::Changed(p("/src")))
+        .unwrap();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+    assert!(rejects.is_empty(), "{rejects:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    std::fs::rename(local.join("head"), local.join("head.old")).unwrap();
+    std::fs::rename(local.join("head.new"), local.join("head")).unwrap();
+
+    let mut outbound = Vec::new();
+    for ev in [
+        LocalEvent::Renamed {
+            from: p("/src/head"),
+            to: p("/src/head.old"),
+        },
+        LocalEvent::Renamed {
+            from: p("/src/head.new"),
+            to: p("/src/head"),
+        },
+    ] {
+        outbound.extend(slave.note_local("src", ev).unwrap());
+    }
+
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, outbound);
+    assert!(rejects.is_empty(), "chained swap CasReject: {rejects:?}");
+    assert!(errors.is_empty(), "chained swap Error: {errors:?}");
+
+    assert_eq!(std::fs::read(local.join("head/COMMIT")).unwrap(), b"new-head");
+    assert_eq!(
+        std::fs::read(local.join("head.old/COMMIT")).unwrap(),
+        b"old-head"
+    );
+    assert!(!local.join("head.new").exists());
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/head/COMMIT")).unwrap(),
+        b"new-head"
+    );
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/head.old/COMMIT")).unwrap(),
+        b"old-head"
+    );
+    assert!(!sandbox.central_root().join("src/head.new").exists());
+    assert_roots_converged(&mut master, &mut slave, "chained_dir_swap");
+}
+
+#[test]
+fn concurrent_remote_delete_during_rename_and_recreate_preserves_new_dir() {
+    let (sandbox, mut master, mut slave, local) = setup_whole_file_pair();
+    let tree = sandbox.tree(&local);
+    tree.file("head/COMMIT", b"old-commit");
+    tree.set_mtime_ns("head", MTIME - 86_400_000_000_000);
+    let seed = slave
+        .note_local("src", LocalEvent::Changed(p("/src/head")))
+        .unwrap();
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, seed);
+    assert!(rejects.is_empty(), "{rejects:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    std::fs::remove_dir_all(sandbox.central_root().join("src/head")).unwrap();
+    master.rescan().unwrap();
+    assert_eq!(master.meta(&p("/src/head")).unwrap(), None);
+    let _ = master.poll(ALICE);
+
+    std::fs::rename(local.join("head"), local.join("head.old")).unwrap();
+    std::fs::create_dir_all(local.join("head")).unwrap();
+    std::fs::write(local.join("head/COMMIT"), b"new-commit").unwrap();
+
+    let mut outbound = Vec::new();
+    for ev in [
+        LocalEvent::Renamed {
+            from: p("/src/head"),
+            to: p("/src/head.old"),
+        },
+        LocalEvent::Changed(p("/src/head")),
+        LocalEvent::Changed(p("/src/head/COMMIT")),
+    ] {
+        outbound.extend(slave.note_local("src", ev).unwrap());
+    }
+
+    let (rejects, errors) = drive_slave_master(&mut master, &mut slave, outbound);
+    assert_eq!(
+        rejects.len(),
+        1,
+        "expected exactly one CasReject for the stale Rename against remote delete: {rejects:?}"
+    );
+    assert!(
+        errors.is_empty(),
+        "must not hit missing_hash on recreated COMMIT: {errors:?}"
+    );
+
+    assert_eq!(
+        std::fs::read(local.join("head/COMMIT")).unwrap(),
+        b"new-commit"
+    );
+    assert_eq!(
+        std::fs::read(sandbox.central_root().join("src/head/COMMIT")).unwrap(),
+        b"new-commit"
+    );
+    assert!(
+        !conflict_sidecar_path(&local, &p("/src/head/COMMIT"), &hash_bytes(b"new-commit")).exists(),
+        "must not sidecar newly created COMMIT"
+    );
+}

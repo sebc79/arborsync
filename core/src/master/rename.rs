@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 
 use crate::apply::{self, ContentHook};
 use crate::hash::FileNode;
@@ -6,7 +7,7 @@ use crate::hashing::HashPlan;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
-use crate::path::{CanonicalPath, canonical_to_host};
+use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::ProtocolMessage;
 use crate::storage::CheckoutId;
 
@@ -281,7 +282,13 @@ impl<C: ContentHook> Master<C> {
         if from_reserved {
             return self.note_changed(to);
         }
+        let host_from = canonical_to_host(&self.central_root, &from);
+        let from_present =
+            meta::still_present(&host_from).map_err(MasterError::io(&host_from))?;
         if to_reserved {
+            if from_present {
+                return self.note_changed(from);
+            }
             self.note_removed(&from)?;
             return Ok(HashPlan::default());
         }
@@ -290,7 +297,11 @@ impl<C: ContentHook> Master<C> {
         }
         let from_previous = self.meta(&from)?;
         let Some(from_previous) = from_previous else {
-            return self.note_changed(to);
+            let mut plan = self.note_changed(to)?;
+            if from_present {
+                plan.append(self.note_changed(from)?);
+            }
+            return Ok(plan);
         };
         let host_to = canonical_to_host(&self.central_root, &to);
         let found = match meta::collect_for_rescan_status(&host_to, Some(&from_previous))
@@ -298,6 +309,9 @@ impl<C: ContentHook> Master<C> {
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
+                if from_present {
+                    return self.note_changed(from);
+                }
                 self.note_removed(&from)?;
                 return Ok(HashPlan::default());
             }
@@ -310,17 +324,60 @@ impl<C: ContentHook> Master<C> {
             && (found.kind == EntryKind::Dir
                 || (found.content_hash == from_previous.content_hash
                     && found.size == from_previous.size));
-        if !same_content {
+        let dir_matches = if from_present && found.kind == EntryKind::Dir {
+            found == from_previous && self.dir_index_matches_disk(&from, &host_to)?
+        } else {
+            true
+        };
+        if !same_content || !dir_matches {
             self.inflight.disarm(&from);
-            self.note_removed(&from)?;
+            let mut plan = if from_present {
+                self.note_changed(from)?
+            } else {
+                self.note_removed(&from)?;
+                HashPlan::default()
+            };
             let walk = found.kind == EntryKind::Dir;
             self.note_present(to.clone(), found)?;
             if walk {
-                return self.plan_existing_children(&to);
+                plan.append(self.plan_existing_children(&to)?);
             }
-            return Ok(HashPlan::default());
+            return Ok(plan);
         }
         self.commit_rename(&Origin::Local, &from, &to, &from_previous, &found)?;
+        if from_present {
+            return self.note_changed(from);
+        }
         Ok(HashPlan::default())
+    }
+
+    fn dir_index_matches_disk(
+        &self,
+        from: &CanonicalPath,
+        to_host: &Path,
+    ) -> Result<bool, MasterError> {
+        let indexed = self
+            .store
+            .range_meta(&CheckoutId::master(), from)
+            .map_err(MasterError::index)?;
+        for (entry_path, indexed_meta) in indexed {
+            if &entry_path == from {
+                continue;
+            }
+            let rel = strip_central(from, &entry_path)?;
+            let child_host = canonical_to_host(to_host, &rel);
+            match meta::inspect_for_hash(&child_host, Some(&indexed_meta))
+                .map_err(MasterError::io(&child_host))?
+            {
+                meta::Inspected::Ready(live) => {
+                    if live != indexed_meta {
+                        return Ok(false);
+                    }
+                }
+                meta::Inspected::Absent | meta::Inspected::NeedHash(_) => return Ok(false),
+                meta::Inspected::Skipped => {}
+            }
+        }
+        Ok(true)
     }
 }

@@ -2918,3 +2918,94 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
         other => panic!("expected empty Reply::Send for removed checkout bulk, got {other:?}"),
     }
 }
+
+#[test]
+fn commit_hashed_batch_deduplicates_identical_concurrent_hashes() {
+    use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
+
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    sandbox.tree(&local).file("dup.txt", b"payload");
+    let found = FileMetadata::file(7, MTIME, 0o100644, hash_bytes(b"payload"));
+    let make_done = || HashDone {
+        key: HashKey::Checkout {
+            id: "src".into(),
+            path: p("/src/dup.txt"),
+        },
+        previous: None,
+        outcome: HashOutcome::File(found.clone()),
+    };
+
+    let out = slave
+        .commit_hashed_batch([make_done(), make_done()])
+        .unwrap();
+    assert_eq!(
+        out.len(),
+        1,
+        "duplicate HashDone in one batch must emit only one FileAnnounce: {out:?}"
+    );
+    assert!(matches!(
+        &out[0],
+        ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/dup.txt") && new == &found
+    ));
+}
+
+#[test]
+fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.checkout_local("src").unwrap().to_path_buf();
+    sandbox.tree(&local).mkdir("a/b");
+
+    let first = slave
+        .note_local("src", LocalEvent::Changed(p("/src/a")))
+        .unwrap();
+    let first_b = first
+        .iter()
+        .find_map(|msg| match msg {
+            ProtocolMessage::FileAnnounce { path, new, basis, .. } if path == &p("/src/a/b") => {
+                Some((new.clone(), *basis))
+            }
+            _ => None,
+        })
+        .expect("parent walk should announce /src/a/b");
+    assert_eq!(first_b.1, None);
+
+    let dup = slave
+        .note_local("src", LocalEvent::Changed(p("/src/a/b")))
+        .unwrap();
+    assert!(
+        dup.is_empty(),
+        "duplicate dir event while FileAnnounce is in flight must defer: {dup:?}"
+    );
+
+    sandbox.tree(&local).set_mtime_ns("a/b", first_b.0.mtime_ns + 5_000_000_000);
+    let bump = slave
+        .note_local("src", LocalEvent::Changed(p("/src/a/b")))
+        .unwrap();
+    assert!(bump.is_empty());
+
+    let first_b_node = file_node(&first_b.0);
+    let follow = match slave
+        .handle(ProtocolMessage::CasAccept {
+            checkout_id: "src".into(),
+            path: p("/src/a/b"),
+            file_node: Some(first_b_node),
+        })
+        .unwrap()
+    {
+        Reply::Send(msgs) => msgs,
+        other => panic!("expected Reply::Send, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            &follow[..],
+            [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
+                if path == &p("/src/a/b")
+                    && *basis == Some(first_b_node)
+                    && new.mtime_ns == first_b.0.mtime_ns + 5_000_000_000
+        ),
+        "expected follow-up dir FileAnnounce with accepted basis, got {follow:?}"
+    );
+}

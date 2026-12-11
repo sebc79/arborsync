@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::apply::{self, ContentHook};
@@ -8,11 +9,14 @@ use crate::hashing::HashPlan;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
-use crate::path::{CanonicalPath, confine_host, strip_central};
+use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::ProtocolMessage;
+use crate::watch::LocalEvent;
 
 use super::recovery::OutboundMode;
-use super::{HandlePlan, RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved};
+use super::{
+    HandlePlan, PendingRename, RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved,
+};
 
 impl<C: ContentHook> Slave<C> {
     pub(super) fn on_rename(
@@ -206,11 +210,17 @@ impl<C: ContentHook> Slave<C> {
         if from == to || from.covers(&to) || to.covers(&from) {
             return self.note_changed(checkout_id, to);
         }
+        let from_host = self.host_for(checkout_id, &from)?;
+        let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
         if self.outbound_mode(checkout_id, &from) != OutboundMode::Steady
             || self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
         {
             self.checkout_mut(checkout_id)?.inflight.disarm(&from);
-            let mut plan = HashPlan::send(self.reconcile_delete(checkout_id, &from)?);
+            let mut plan = if from_present {
+                self.note_changed(checkout_id, from)?
+            } else {
+                HashPlan::send(self.reconcile_delete(checkout_id, &from)?)
+            };
             plan.append(self.note_changed(checkout_id, to)?);
             return Ok(plan);
         }
@@ -222,13 +232,17 @@ impl<C: ContentHook> Slave<C> {
                 .last_synced(checkout_id, &from)?
                 .unwrap_or_else(|| file_node(meta)),
             None => {
+                let mut plan = HashPlan::default();
                 if meta::collect_from_path(&host)
                     .map_err(SlaveError::io(&host))?
                     .is_some()
                 {
-                    return self.note_changed(checkout_id, to);
+                    plan.append(self.note_changed(checkout_id, to)?);
                 }
-                return Ok(HashPlan::default());
+                if from_present {
+                    plan.append(self.note_changed(checkout_id, from)?);
+                }
+                return Ok(plan);
             }
         };
 
@@ -237,6 +251,9 @@ impl<C: ContentHook> Slave<C> {
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
+                if from_present {
+                    return self.note_changed(checkout_id, from);
+                }
                 return Ok(HashPlan::send(self.note_removed(checkout_id, &from)?));
             }
             meta::Collected::Skipped => return Ok(HashPlan::default()),
@@ -249,9 +266,18 @@ impl<C: ContentHook> Slave<C> {
             Some(agreed) if found.kind != EntryKind::Dir => agreed == found.content_hash,
             _ => true,
         };
-        if !same_content || !agreed_matches {
+        let dir_matches = if from_present && found.kind == EntryKind::Dir {
+            found == *from_prev && self.dir_index_matches_disk(checkout_id, &from, &host)?
+        } else {
+            true
+        };
+        if !same_content || !agreed_matches || !dir_matches {
             self.checkout_mut(checkout_id)?.inflight.disarm(&from);
-            let mut plan = HashPlan::send(self.reconcile_delete(checkout_id, &from)?);
+            let mut plan = if from_present {
+                self.note_changed(checkout_id, from)?
+            } else {
+                HashPlan::send(self.reconcile_delete(checkout_id, &from)?)
+            };
             plan.append(self.note_changed(checkout_id, to)?);
             return Ok(plan);
         }
@@ -259,9 +285,18 @@ impl<C: ContentHook> Slave<C> {
         let ck = self.checkout(checkout_id)?.id.clone();
         self.index_ancestors(checkout_id, &to, index::LastSynced::Keep)?;
         self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
+        let mut deferred = Vec::new();
+        if from_present {
+            deferred.push(LocalEvent::Changed(from.clone()));
+        }
         self.pending_renames.insert(
             (checkout_id.into(), from.clone()),
-            to.clone(),
+            PendingRename {
+                to: to.clone(),
+                from_accepted: false,
+                to_accepted: false,
+                deferred,
+            },
             Instant::now(),
         );
         Ok(HashPlan::send(vec![ProtocolMessage::Rename {
@@ -273,35 +308,103 @@ impl<C: ContentHook> Slave<C> {
         }]))
     }
 
-    pub(super) fn clear_pending_rename(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        if self
-            .pending_renames
-            .remove(&(checkout_id.to_string(), path.clone()))
-            .is_some()
-        {
-            return;
+    fn dir_index_matches_disk(
+        &self,
+        checkout_id: &str,
+        from: &CanonicalPath,
+        to_host: &Path,
+    ) -> Result<bool, SlaveError> {
+        let ck = self.checkout(checkout_id)?.id.clone();
+        let indexed = self
+            .store
+            .range_meta(&ck, from)
+            .map_err(SlaveError::index)?;
+        for (entry_path, indexed_meta) in indexed {
+            if &entry_path == from {
+                continue;
+            }
+            let rel = strip_central(from, &entry_path)?;
+            let child_host = canonical_to_host(to_host, &rel);
+            match meta::inspect_for_hash(&child_host, Some(&indexed_meta))
+                .map_err(SlaveError::io(&child_host))?
+            {
+                meta::Inspected::Ready(live) => {
+                    if live != indexed_meta {
+                        return Ok(false);
+                    }
+                }
+                meta::Inspected::Absent | meta::Inspected::NeedHash(_) => return Ok(false),
+                meta::Inspected::Skipped => {}
+            }
         }
-        self.pending_renames
-            .retain(|(ck, from), to| !(ck == checkout_id && (from == path || to == path)));
+        Ok(true)
+    }
+
+    pub(super) fn complete_pending_rename(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        is_some: bool,
+    ) -> Vec<LocalEvent> {
+        if !is_some {
+            let key = (checkout_id.to_string(), path.clone());
+            let done = if let Some(entry) = self.pending_renames.get_mut(&key) {
+                entry.from_accepted = true;
+                entry.from_accepted && entry.to_accepted
+            } else {
+                false
+            };
+            if done {
+                return self
+                    .pending_renames
+                    .remove(&key)
+                    .map(|entry| entry.deferred)
+                    .unwrap_or_default();
+            }
+            return Vec::new();
+        }
+        let Some(key) = self
+            .pending_renames
+            .oldest_key_where(|(ck, _), entry| {
+                ck == checkout_id && entry.to == *path && !entry.to_accepted
+            })
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let done = if let Some(entry) = self.pending_renames.get_mut(&key) {
+            entry.to_accepted = true;
+            entry.from_accepted && entry.to_accepted
+        } else {
+            false
+        };
+        if done {
+            return self
+                .pending_renames
+                .remove(&key)
+                .map(|entry| entry.deferred)
+                .unwrap_or_default();
+        }
+        Vec::new()
     }
 
     pub(super) fn take_pending_rename(
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
-    ) -> Option<(CanonicalPath, CanonicalPath)> {
-        if let Some(to) = self
+    ) -> Option<(CanonicalPath, CanonicalPath, Vec<LocalEvent>)> {
+        if let Some(entry) = self
             .pending_renames
             .remove(&(checkout_id.to_string(), path.clone()))
         {
-            return Some((path.clone(), to));
+            return Some((path.clone(), entry.to, entry.deferred));
         }
         let key = self
             .pending_renames
-            .oldest_key_where(|key, to| key.0 == checkout_id && to == path)
+            .oldest_key_where(|key, entry| key.0 == checkout_id && entry.to == *path)
             .cloned()?;
-        let to = self.pending_renames.remove(&key)?;
-        Some((key.1, to))
+        let entry = self.pending_renames.remove(&key)?;
+        Some((key.1, entry.to, entry.deferred))
     }
 
     pub(super) fn undo_rename_disk(

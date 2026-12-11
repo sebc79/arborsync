@@ -140,10 +140,7 @@ impl<C: ContentHook> Slave<C> {
             .map_err(SlaveError::index)?;
 
         self.clear_pending_under(checkout_id, &prefix);
-        self.pending_renames.retain(|(cid, from), to| {
-            !(cid == checkout_id
-                && (prefixes_overlap(&prefix, from) || prefixes_overlap(&prefix, to)))
-        });
+        self.clear_pending_outbound_under(checkout_id, &prefix);
 
         let checkout = self.checkout_mut(checkout_id)?;
         checkout.source_recovery = Some(sr.clone());
@@ -531,11 +528,7 @@ impl<C: ContentHook> Slave<C> {
                             checkout.active_source_epoch = None;
                             checkout.source_rescan_ready = false;
                         } else {
-                            self.pending_renames.retain(|(cid, from), to| {
-                                !(cid == id
-                                    && (prefixes_overlap(&entry.prefix, from)
-                                        || prefixes_overlap(&entry.prefix, to)))
-                            });
+                            self.clear_pending_outbound_under(id, &entry.prefix);
                             let checkout = self.checkout_mut(id)?;
                             upsert_fence(&mut checkout.recovery_fences, entry.clone());
                             checkout.last_reported_convergence.clear();
@@ -614,11 +607,7 @@ impl<C: ContentHook> Slave<C> {
                             continue;
                         }
 
-                        self.pending_renames.retain(|(cid, from), to| {
-                            !(cid == id
-                                && (prefixes_overlap(&entry.prefix, from)
-                                    || prefixes_overlap(&entry.prefix, to)))
-                        });
+                        self.clear_pending_outbound_under(id, &entry.prefix);
                         let checkout = self.checkout_mut(id)?;
                         upsert_fence(&mut checkout.recovery_fences, entry.clone());
                         checkout.last_reported_convergence.clear();

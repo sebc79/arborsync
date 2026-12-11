@@ -12,6 +12,7 @@ use crate::path::{CanonicalPath, EntryName, canonical_to_host, confine_host, joi
 use crate::protocol::{ProtocolMessage, RestoreEpoch};
 use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
+use crate::watch::LocalEvent;
 
 use super::{Reply, Slave, SlaveError, is_reserved};
 
@@ -188,7 +189,7 @@ impl<C: ContentHook> Slave<C> {
         self.subscribed = true;
         self.pending.clear();
         self.pending_pulls.clear();
-        self.pending_renames.clear();
+        self.clear_all_pending_outbound();
         let ids = self.sorted_checkout_ids();
         for id in &ids {
             let (ck, central) = self.checkout_id_central(id)?;
@@ -550,6 +551,17 @@ impl<C: ContentHook> Slave<C> {
         for row in newly {
             match row {
                 Walked::Ready(path, found, previous) => {
+                    if self.defer_if_pending_rename_or_delete(
+                        checkout_id,
+                        &LocalEvent::Changed(path.clone()),
+                    ) {
+                        if let Some(walk) = self.crawl.front_rescan_mut() {
+                            if walk.checkout_id == checkout_id {
+                                walk.found.remove(&path);
+                            }
+                        }
+                        continue;
+                    }
                     let current = self.meta(checkout_id, &path)?;
                     if current != previous {
                         if let Some(walk) = self.crawl.front_rescan_mut() {
@@ -572,7 +584,22 @@ impl<C: ContentHook> Slave<C> {
                     }
                     plan.send.extend(msgs);
                 }
-                Walked::Needs(need) => plan.append(self.enqueue_hash(need)),
+                Walked::Needs(need) => {
+                    if let HashKey::Checkout { id, path } = &need.key {
+                        if self.defer_if_pending_rename_or_delete(
+                            id,
+                            &LocalEvent::Changed(path.clone()),
+                        ) {
+                            if let Some(walk) = self.crawl.front_rescan_mut() {
+                                if walk.checkout_id == checkout_id {
+                                    walk.awaiting_hash.remove(path);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    plan.append(self.enqueue_hash(need));
+                }
             }
         }
         Ok(plan)
@@ -587,7 +614,9 @@ impl<C: ContentHook> Slave<C> {
             .collect();
         let mut changes = Vec::new();
         for path in indexed.keys() {
-            if walk.found.contains_key(path) {
+            if walk.found.contains_key(path)
+                || self.path_blocked_by_pending_rename_or_delete(&walk.checkout_id, path)
+            {
                 continue;
             }
             let relative = strip_central(&walk.central, path)?;
@@ -602,6 +631,9 @@ impl<C: ContentHook> Slave<C> {
             });
         }
         for (path, entry) in &walk.found {
+            if self.path_blocked_by_pending_rename_or_delete(&walk.checkout_id, path) {
+                continue;
+            }
             let current = indexed.get(path);
             if current == Some(&entry.meta) {
                 continue;
@@ -699,7 +731,9 @@ impl<C: ContentHook> Slave<C> {
         if is_reserved(&central, &child_path) {
             return Ok(HashPlan::default());
         }
-        if self.is_quarantined(checkout_id, &child_path) {
+        if self.is_quarantined(checkout_id, &child_path)
+            || self.path_blocked_by_pending_rename_or_delete(checkout_id, &child_path)
+        {
             return Ok(HashPlan::default());
         }
         let authority = self.authority_for(checkout_id, &child_path);

@@ -34,7 +34,7 @@ A `need_rescan()` event runs the existing rescan path. It is not mapped as a fil
 | Directory present | index, recompute ancestors, no bulk |
 | Remove, path still present | same as a write. `git checkout` unlinks and recreates inside one debounce window. Deleting from the event alone accepts on the master, `CasReject`s the new bytes with no current file, and the slave sidecars then removes the live file |
 | Path gone after stat | `note_removed`. Announce `Delete` if an index row exists |
-| Same-window same-checkout rename | one `ProtocolMessage::Rename`. Apply is `fs::rename` plus index update |
+| Same-window same-checkout rename | one `ProtocolMessage::Rename`. Apply is `fs::rename` plus index update. Within a debounced batch, `Renamed` runs before non-rename events. While an outbound `Rename`, `Delete`, or directory `FileAnnounce` awaits `CasAccept`/`CasReject`, overlapping local events (such as recreating `from` right after `mv dir dir.bak && mkdir -p dir/...`) defer and replay once `last_synced` settles, so the recreated path announces with a fresh basis instead of tripping `CasReject { current: None }` |
 | Unpaired or cross-checkout rename | `Removed` plus `Changed`, which is Delete plus Create |
 
 `last_synced` absent and the file exists: treat as create (leftover local file, or first run).

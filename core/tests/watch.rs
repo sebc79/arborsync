@@ -97,3 +97,34 @@ fn outside_map_is_dropped() {
     }];
     assert!(to_local_events(events, canon).is_empty());
 }
+
+#[test]
+fn renames_are_ordered_before_other_events_in_same_batch() {
+    let events = [
+        WatchEvent {
+            path: PathBuf::from("/src/old.txt"),
+            kind: WatchKind::Create,
+        },
+        WatchEvent {
+            path: PathBuf::from("/src/file.txt"),
+            kind: WatchKind::Write,
+        },
+        WatchEvent {
+            path: PathBuf::from("/src/old.txt"),
+            kind: WatchKind::Rename {
+                to: Some(PathBuf::from("/src/new.txt")),
+            },
+        },
+    ];
+    assert_eq!(
+        to_local_events(events, canon),
+        vec![
+            LocalEvent::Renamed {
+                from: p("/src/old.txt"),
+                to: p("/src/new.txt"),
+            },
+            LocalEvent::Changed(p("/src/old.txt")),
+            LocalEvent::Changed(p("/src/file.txt")),
+        ]
+    );
+}

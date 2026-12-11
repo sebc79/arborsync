@@ -1363,7 +1363,10 @@ impl Outbound {
         }
         match slave.lock().expect("slave").handle_plan(msg)? {
             HandlePlan::Reply(reply) => self.push_reply(conn, reply),
-            HandlePlan::Signature(job) => {
+            HandlePlan::Signature { job, also_send } => {
+                if !also_send.is_empty() {
+                    self.enqueue(also_send)?;
+                }
                 let tx = self.urgent_tx.clone();
                 let sem = self.sig_sem.clone();
                 tokio::spawn(async move {

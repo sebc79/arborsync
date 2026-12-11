@@ -657,3 +657,136 @@ fn mixed_quic_and_tcp_slaves_sync_through_one_master() {
         },
     );
 }
+
+#[test]
+fn tcp_dir_rename_and_recreate_swap_preserves_new_files() {
+    let mut pair = DaemonPair::start_tcp();
+    let staging = pair._sandbox.path().join("staging-store");
+
+    let initial_commit = b"204070704bac788cbdf56ca0a1272f786fecf12a\n";
+    let initial_store = vec![0x11u8; 64 * 1024];
+    fs::create_dir_all(pair.local.join("frt/store-bin-head/release")).unwrap();
+    fs::write(
+        pair.local.join("frt/store-bin-head/release/store"),
+        &initial_store,
+    )
+    .unwrap();
+    fs::write(pair.local.join("frt/store-bin-head/COMMIT"), initial_commit).unwrap();
+
+    wait_bytes(
+        &pair.central_root.join("src/frt/store-bin-head/COMMIT"),
+        initial_commit,
+        Duration::from_secs(20),
+        || pair.log_tails(),
+    );
+    wait_bytes(
+        &pair
+            .central_root
+            .join("src/frt/store-bin-head/release/store"),
+        &initial_store,
+        Duration::from_secs(20),
+        || pair.log_tails(),
+    );
+    sleep(Duration::from_millis(500));
+
+    let mut prev_tag = "20407070".to_string();
+    let mut prev_commit = initial_commit.to_vec();
+    let mut prev_store = initial_store;
+
+    for round in 1..=3u8 {
+        let next_tag = format!("4e3df90{round}");
+        let next_commit = format!("{next_tag}2c7ba4aa2bd39be16a54b71c3bf0cfa3\n").into_bytes();
+        let next_store = vec![0x20u8 + round; 64 * 1024 + (round as usize) * 137];
+        fs::write(&staging, &next_store).unwrap();
+        pair._sandbox
+            .tree(pair._sandbox.path())
+            .set_mtime_ns("staging-store", 1_700_000_000_000_000_000 + i64::from(round) * 1_000_000_000);
+
+        let head = pair.local.join("frt/store-bin-head");
+        let backup = pair.local.join(format!("frt/store-bin-head.{prev_tag}"));
+        let status = Command::new("sh")
+            .arg("-ec")
+            .arg(
+                "mv \"$1\" \"$2\" && mkdir -p \"$1/release\" && cp -p \"$3\" \"$1/release/store\" && printf '%s' \"$4\" > \"$1/COMMIT\"",
+            )
+            .arg("swap")
+            .arg(&head)
+            .arg(&backup)
+            .arg(&staging)
+            .arg(std::str::from_utf8(&next_commit).unwrap())
+            .status()
+            .expect("run swap shell command");
+        assert!(status.success(), "swap round {round} failed");
+
+        wait_bytes(
+            &pair.central_root.join("src/frt/store-bin-head/COMMIT"),
+            &next_commit,
+            Duration::from_secs(20),
+            || pair.log_tails(),
+        );
+        wait_bytes(
+            &pair
+                .central_root
+                .join("src/frt/store-bin-head/release/store"),
+            &next_store,
+            Duration::from_secs(20),
+            || pair.log_tails(),
+        );
+        wait_bytes(
+            &pair
+                .central_root
+                .join(format!("src/frt/store-bin-head.{prev_tag}/COMMIT")),
+            &prev_commit,
+            Duration::from_secs(20),
+            || pair.log_tails(),
+        );
+        wait_bytes(
+            &pair
+                .central_root
+                .join(format!("src/frt/store-bin-head.{prev_tag}/release/store")),
+            &prev_store,
+            Duration::from_secs(20),
+            || pair.log_tails(),
+        );
+        sleep(Duration::from_millis(500));
+
+        assert_eq!(
+            fs::read(head.join("COMMIT")).unwrap(),
+            next_commit,
+            "round {round}: slave live COMMIT cleared or altered"
+        );
+        assert_eq!(
+            fs::read(head.join("release/store")).unwrap(),
+            next_store,
+            "round {round}: slave live release/store cleared or altered"
+        );
+        assert_eq!(
+            fs::read(backup.join("COMMIT")).unwrap(),
+            prev_commit,
+            "round {round}: slave backup COMMIT altered"
+        );
+
+        let conflicts_dir = pair.local.join(".arborsync-conflicts");
+        let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            conflict_entries.is_empty(),
+            "round {round}: unexpected conflict sidecars: {conflict_entries:?}\n{}",
+            pair.log_tails()
+        );
+
+        prev_tag = next_tag;
+        prev_commit = next_commit;
+        prev_store = next_store;
+    }
+
+    let logs = pair.log_tails();
+    assert!(
+        !logs.contains("missing_hash"),
+        "unexpected missing_hash in daemon logs:\n{logs}"
+    );
+    pair.kill_both();
+}

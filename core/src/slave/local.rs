@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::apply::ContentHook;
@@ -34,24 +34,53 @@ impl<C: ContentHook> Slave<C> {
         checkout_id: &str,
         event: LocalEvent,
     ) -> Result<HashPlan, SlaveError> {
-        let plan = match event {
-            LocalEvent::Changed(path) => self.note_changed(checkout_id, path)?,
-            LocalEvent::Metadata(path) => self.note_path(checkout_id, path, false, true)?,
-            LocalEvent::Removed(path) => {
-                let host = self.host_for(checkout_id, &path)?;
-                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                    self.note_changed(checkout_id, path)?
-                } else {
-                    HashPlan::send(self.note_removed(checkout_id, &path)?)
-                }
-            }
-            LocalEvent::Renamed { from, to } => self.note_renamed(checkout_id, from, to)?,
-        };
+        let plan = self.plan_local_event(checkout_id, event)?;
         self.status.local(None);
         for msg in &plan.send {
             self.status.outbound(None, msg);
         }
         Ok(plan)
+    }
+
+    pub(super) fn plan_local_event(
+        &mut self,
+        checkout_id: &str,
+        event: LocalEvent,
+    ) -> Result<HashPlan, SlaveError> {
+        if self.defer_if_pending_outbound(checkout_id, &event) {
+            return Ok(HashPlan::default());
+        }
+        match event {
+            LocalEvent::Changed(path) => self.note_changed(checkout_id, path),
+            LocalEvent::Metadata(path) => self.note_path(checkout_id, path, false, true),
+            LocalEvent::Removed(path) => {
+                let host = self.host_for(checkout_id, &path)?;
+                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                    self.note_changed(checkout_id, path)
+                } else {
+                    Ok(HashPlan::send(self.note_removed(checkout_id, &path)?))
+                }
+            }
+            LocalEvent::Renamed { from, to } => self.note_renamed(checkout_id, from, to),
+        }
+    }
+
+    pub(super) fn replay_deferred(
+        &mut self,
+        checkout_id: &str,
+        deferred: Vec<LocalEvent>,
+    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let (mut ordered, others): (Vec<_>, Vec<_>) = deferred
+            .into_iter()
+            .partition(|ev| matches!(ev, LocalEvent::Renamed { .. }));
+        ordered.extend(others);
+        let mut out = Vec::new();
+        for event in ordered {
+            let plan = self.plan_local_event(checkout_id, event)?;
+            self.pending_hash.extend(plan.hash);
+            out.extend(plan.send);
+        }
+        Ok(out)
     }
 
     pub fn note_local(
@@ -73,6 +102,9 @@ impl<C: ContentHook> Slave<C> {
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = Vec::new();
         let mut staged = Vec::new();
+        let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
+        let mut recheck: Vec<(String, CanonicalPath)> = Vec::new();
+        let mut recheck_seen: HashSet<(String, CanonicalPath)> = HashSet::new();
         for done in dones {
             self.hashing.remove(&done.key);
             let HashKey::Checkout { id, path } = done.key else {
@@ -81,8 +113,19 @@ impl<C: ContentHook> Slave<C> {
             if !self.checkouts.contains_key(&id) {
                 continue;
             }
+            if self.defer_if_pending_outbound(&id, &LocalEvent::Changed(path.clone())) {
+                self.finish_rescan_hash(&id, &path, None);
+                continue;
+            }
+            let key = (id.clone(), path.clone());
             match done.outcome {
                 HashOutcome::File(found) => {
+                    if let Some(already) = staged_paths.get(&key) {
+                        if already != &found && recheck_seen.insert(key) {
+                            recheck.push((id, path));
+                        }
+                        continue;
+                    }
                     let current = self.meta(&id, &path)?;
                     if current.as_ref() == Some(&found) {
                         self.finish_rescan_hash(&id, &path, Some((found, current)));
@@ -90,9 +133,9 @@ impl<C: ContentHook> Slave<C> {
                     }
                     if current.as_ref() != done.previous.as_ref() {
                         self.finish_rescan_hash(&id, &path, None);
-                        let plan = self.note_changed(&id, path)?;
-                        self.pending_hash.extend(plan.hash);
-                        out.extend(plan.send);
+                        if recheck_seen.insert(key) {
+                            recheck.push((id, path));
+                        }
                         continue;
                     }
                     if let Some(row) = self.stage_announce(&id, path.clone(), found.clone())? {
@@ -101,7 +144,8 @@ impl<C: ContentHook> Slave<C> {
                         } else {
                             current
                         };
-                        self.finish_rescan_hash(&id, &path, Some((found, expected)));
+                        self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
+                        staged_paths.insert(key, found);
                         staged.push(row);
                     } else {
                         self.finish_rescan_hash(&id, &path, Some((found, current)));
@@ -109,15 +153,19 @@ impl<C: ContentHook> Slave<C> {
                 }
                 HashOutcome::Absent => {
                     self.finish_rescan_hash(&id, &path, None);
+                    if staged_paths.contains_key(&key) {
+                        if recheck_seen.insert(key) {
+                            recheck.push((id, path));
+                        }
+                        continue;
+                    }
                     let host = self.host_for(&id, &path)?;
                     let present = meta::still_present(&host).map_err(SlaveError::io(&host))?;
                     let current = self.meta(&id, &path)?;
                     if !present && current.as_ref() == done.previous.as_ref() {
                         out.extend(self.note_removed(&id, &path)?);
-                    } else {
-                        let plan = self.note_changed(&id, path)?;
-                        self.pending_hash.extend(plan.hash);
-                        out.extend(plan.send);
+                    } else if recheck_seen.insert(key) {
+                        recheck.push((id, path));
                     }
                 }
                 HashOutcome::Skipped => {
@@ -130,6 +178,11 @@ impl<C: ContentHook> Slave<C> {
             }
         }
         out.extend(self.commit_staged(staged)?);
+        for (id, path) in recheck {
+            let plan = self.plan_local_event(&id, LocalEvent::Changed(path))?;
+            self.pending_hash.extend(plan.hash);
+            out.extend(plan.send);
+        }
         out.extend(self.maybe_emit_convergence_reports()?);
         Ok(out)
     }
@@ -162,6 +215,9 @@ impl<C: ContentHook> Slave<C> {
     }
 
     pub(super) fn enqueue_hash(&mut self, need: HashNeed) -> HashPlan {
+        if self.hashing.get(&need.key).is_some() {
+            return HashPlan::default();
+        }
         self.hashing.insert(need.key.clone(), (), Instant::now());
         HashPlan {
             send: Vec::new(),
@@ -256,6 +312,10 @@ impl<C: ContentHook> Slave<C> {
             |p, err| SlaveError::io(p)(err),
             SlaveError::from,
             |child, host_child| {
+                if self.defer_if_pending_outbound(checkout_id, &LocalEvent::Changed(child.clone()))
+                {
+                    return Ok(false);
+                }
                 let previous = self.meta(checkout_id, &child)?;
                 match meta::inspect_for_hash(&host_child, previous.as_ref())
                     .map_err(SlaveError::io(&host_child))?
@@ -263,7 +323,7 @@ impl<C: ContentHook> Slave<C> {
                     Inspected::Ready(found) => {
                         let is_dir = found.kind == EntryKind::Dir;
                         plan.send
-                            .extend(self.announce_live(checkout_id, child, found)?);
+                            .extend(self.announce_new_to_index(checkout_id, child, found)?);
                         Ok(is_dir)
                     }
                     Inspected::NeedHash(host) => {
@@ -372,12 +432,19 @@ impl<C: ContentHook> Slave<C> {
         let mut out = Vec::new();
         for row in staged {
             match self.outbound_mode(&row.checkout_id, &row.path) {
-                OutboundMode::Steady => out.push(ProtocolMessage::FileAnnounce {
-                    checkout_id: row.checkout_id,
-                    path: row.path,
-                    new: row.found,
-                    basis: row.last_synced,
-                }),
+                OutboundMode::Steady => {
+                    if row.found.kind == EntryKind::Dir {
+                        self.pending_dir_announces
+                            .entry((row.checkout_id.clone(), row.path.clone()))
+                            .or_default();
+                    }
+                    out.push(ProtocolMessage::FileAnnounce {
+                        checkout_id: row.checkout_id,
+                        path: row.path,
+                        new: row.found,
+                        basis: row.last_synced,
+                    });
+                }
                 OutboundMode::RecoveryPush(epoch_id) => {
                     self.note_recovery_op_started(&row.checkout_id, row.path.clone());
                     out.push(ProtocolMessage::RecoveryPush {
@@ -458,6 +525,9 @@ impl<C: ContentHook> Slave<C> {
             let basis = self
                 .last_synced(checkout_id, &entry_path)?
                 .unwrap_or_else(|| file_node(&entry_meta));
+            self.pending_deletes
+                .entry((checkout_id.to_string(), entry_path.clone()))
+                .or_default();
             msgs.push(ProtocolMessage::Delete {
                 checkout_id: checkout_id.into(),
                 path: entry_path,

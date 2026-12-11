@@ -3562,3 +3562,117 @@ fn master_hash_outcome_absent_verifies_disk_presence_and_previous_match() {
     );
     assert!(master.poll(BACKUP).is_empty());
 }
+
+#[test]
+fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
+    let sandbox = SyncSandbox::new();
+    let mut master = two_slave_master(&sandbox, MemoryContent::new());
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+    let root = sandbox.central_root();
+
+    sandbox.tree(&root).file("src/dir/COMMIT", b"old-commit");
+    sandbox.tree(&root).file("src/dir/release/store", b"old-store");
+    sandbox
+        .tree(&root)
+        .set_mtime_ns("src/dir", MTIME - 86_400_000_000_000);
+    master
+        .note_local(LocalEvent::Changed(p("/src/dir")))
+        .unwrap();
+    let _ = master.poll(BACKUP);
+
+    std::fs::rename(root.join("src/dir"), root.join("src/dir.old")).unwrap();
+    std::fs::create_dir_all(root.join("src/dir/release")).unwrap();
+    std::fs::write(root.join("src/dir/COMMIT"), b"new-commit").unwrap();
+    std::fs::write(root.join("src/dir/release/store"), b"new-store").unwrap();
+
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/src/dir"),
+            to: p("/src/dir.old"),
+        })
+        .unwrap();
+
+    assert_eq!(
+        master
+            .meta(&p("/src/dir.old/COMMIT"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"old-commit")
+    );
+    assert_eq!(
+        master
+            .meta(&p("/src/dir/COMMIT"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"new-commit")
+    );
+    assert_eq!(
+        master
+            .meta(&p("/src/dir/release/store"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"new-store")
+    );
+    let fanout = master.poll(BACKUP);
+    assert!(
+        fanout.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Rename { from, to, .. }
+                if from == &p("/src/dir") && to == &p("/src/dir.old")
+        )),
+        "expected Rename fan-out, got {fanout:?}"
+    );
+    assert!(
+        fanout.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/dir/COMMIT") && new.content_hash == hash_bytes(b"new-commit")
+        )),
+        "expected recreated COMMIT fan-out, got {fanout:?}"
+    );
+
+    sandbox.tree(&root).file("src/dir2/COMMIT", b"old-2");
+    sandbox
+        .tree(&root)
+        .set_mtime_ns("src/dir2", MTIME - 86_400_000_000_000);
+    master
+        .note_local(LocalEvent::Changed(p("/src/dir2")))
+        .unwrap();
+    let _ = master.poll(BACKUP);
+
+    std::fs::rename(root.join("src/dir2"), root.join("src/dir2.old")).unwrap();
+    std::fs::create_dir_all(root.join("src/dir2")).unwrap();
+    std::fs::write(root.join("src/dir2/COMMIT"), b"new-2").unwrap();
+
+    master
+        .note_local(LocalEvent::Changed(p("/src/dir2")))
+        .unwrap();
+    master
+        .note_local(LocalEvent::Renamed {
+            from: p("/src/dir2"),
+            to: p("/src/dir2.old"),
+        })
+        .unwrap();
+
+    assert_eq!(
+        master
+            .meta(&p("/src/dir2/COMMIT"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"new-2")
+    );
+    assert_eq!(
+        master
+            .meta(&p("/src/dir2.old/COMMIT"))
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        hash_bytes(b"old-2")
+    );
+}
