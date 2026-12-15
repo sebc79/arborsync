@@ -8,7 +8,7 @@ use crate::protocol::{ProtocolMessage, TransferId};
 use crate::recovery::prefixes_overlap;
 use crate::watch::LocalEvent;
 
-use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
+use super::{PendingOperation, Slave, SlaveError, StagedAnnounce, is_reserved};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DirtyMode {
@@ -317,6 +317,18 @@ impl ClaimOp {
 
     fn is_inbound(&self) -> bool {
         matches!(self, Self::Inbound(_))
+    }
+
+    fn collect_transfer_ids(&self, out: &mut Vec<TransferId>) {
+        match self {
+            Self::Announce { id, .. }
+            | Self::Rename { id, .. }
+            | Self::Inbound(InboundLockKind::Transfer { id, .. }) => out.push(*id),
+            Self::Delete { remaining, .. } => out.extend(remaining.keys().copied()),
+            Self::Hashing { .. }
+            | Self::Staged { .. }
+            | Self::Inbound(InboundLockKind::Pull { .. }) => {}
+        }
     }
 }
 
@@ -668,21 +680,24 @@ impl PathLockIndex {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
-    ) -> ClaimId {
-        if let Some(prev) = self
+    ) -> (ClaimId, Option<TransferId>) {
+        let replaced = self
             .checkouts
             .get(checkout_id)
             .and_then(|ck| ck.announce_to_claim.get(&path).copied())
-        {
-            self.release(prev);
-        }
-        self.acquire_authoritative(LockRequest::announce(
+            .and_then(|prev| self.release(prev))
+            .and_then(|work| match work.op {
+                ClaimOp::Announce { id, .. } => Some(id),
+                _ => None,
+            });
+        let claim_id = self.acquire_authoritative(LockRequest::announce(
             checkout_id.to_string(),
             id,
             path,
             kind,
             content_hash,
-        ))
+        ));
+        (claim_id, replaced)
     }
 
     pub(super) fn promote_staged_to_announce(
@@ -693,16 +708,17 @@ impl PathLockIndex {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
-    ) -> ClaimId {
-        if let Some(prev) = self
+    ) -> (ClaimId, Option<TransferId>) {
+        let mut replaced = self
             .checkouts
             .get(checkout_id)
             .and_then(|ck| ck.announce_to_claim.get(&path).copied())
-        {
-            if prev != claim_id {
-                self.release(prev);
-            }
-        }
+            .filter(|&prev| prev != claim_id)
+            .and_then(|prev| self.release(prev))
+            .and_then(|work| match work.op {
+                ClaimOp::Announce { id, .. } => Some(id),
+                _ => None,
+            });
         let can_promote = self.claims.get(&claim_id).is_some_and(|rec| {
             rec.checkout_id == checkout_id
                 && matches!(
@@ -725,10 +741,15 @@ impl PathLockIndex {
                 .expect("staged claim holds checkout entry")
                 .announce_to_claim
                 .insert(path, claim_id);
-            claim_id
+            (claim_id, replaced)
         } else {
             self.release(claim_id);
-            self.record_announce(id, checkout_id, path, kind, content_hash)
+            let (new_claim, also_replaced) =
+                self.record_announce(id, checkout_id, path, kind, content_hash);
+            if replaced.is_none() {
+                replaced = also_replaced;
+            }
+            (new_claim, replaced)
         }
     }
 
@@ -941,9 +962,9 @@ impl PathLockIndex {
         self.rename_count = 0;
     }
 
-    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) {
+    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
         if !self.checkouts.contains_key(checkout_id) {
-            return;
+            return Vec::new();
         }
         let ids: Vec<ClaimId> = self
             .claims
@@ -952,28 +973,40 @@ impl PathLockIndex {
                 (rec.checkout_id == checkout_id && !rec.op.is_inbound()).then_some(id)
             })
             .collect();
+        let mut released = Vec::new();
         for id in ids {
-            self.release(id);
+            if let Some(work) = self.release(id) {
+                work.op.collect_transfer_ids(&mut released);
+            }
         }
+        released
     }
 
-    pub(super) fn drop_checkout(&mut self, checkout_id: &str) {
+    pub(super) fn drop_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
         if !self.checkouts.contains_key(checkout_id) {
-            return;
+            return Vec::new();
         }
         let ids: Vec<ClaimId> = self
             .claims
             .iter()
             .filter_map(|(&id, rec)| (rec.checkout_id == checkout_id).then_some(id))
             .collect();
+        let mut released = Vec::new();
         for id in ids {
-            self.release(id);
+            if let Some(work) = self.release(id) {
+                work.op.collect_transfer_ids(&mut released);
+            }
         }
+        released
     }
 
-    pub(super) fn clear_outbound_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
+    pub(super) fn clear_outbound_under(
+        &mut self,
+        checkout_id: &str,
+        prefix: &CanonicalPath,
+    ) -> Vec<TransferId> {
         if !self.conflicts_with(checkout_id, prefix, LockKind::Subtree) {
-            return;
+            return Vec::new();
         }
         let ids: Vec<ClaimId> = self
             .claims
@@ -985,9 +1018,65 @@ impl PathLockIndex {
                 .then_some(id)
             })
             .collect();
+        let mut released = Vec::new();
         for id in ids {
-            self.release(id);
+            if let Some(work) = self.release(id) {
+                work.op.collect_transfer_ids(&mut released);
+            }
         }
+        released
+    }
+
+    #[cfg(test)]
+    pub(super) fn transfer_operations(&self) -> HashMap<TransferId, PendingOperation> {
+        let mut out = HashMap::new();
+        for rec in self.claims.values() {
+            match &rec.op {
+                ClaimOp::Announce { id, path, .. } => {
+                    out.insert(
+                        *id,
+                        PendingOperation::Announce {
+                            checkout_id: rec.checkout_id.clone(),
+                            path: path.clone(),
+                        },
+                    );
+                }
+                ClaimOp::Delete { remaining, .. } => {
+                    for (&id, (path, _)) in remaining {
+                        out.insert(
+                            id,
+                            PendingOperation::Delete {
+                                checkout_id: rec.checkout_id.clone(),
+                                path: path.clone(),
+                            },
+                        );
+                    }
+                }
+                ClaimOp::Rename { id, from, to, .. } => {
+                    out.insert(
+                        *id,
+                        PendingOperation::Rename {
+                            checkout_id: rec.checkout_id.clone(),
+                            from: from.clone(),
+                            to: to.clone(),
+                        },
+                    );
+                }
+                ClaimOp::Inbound(InboundLockKind::Transfer { id, path }) => {
+                    out.insert(
+                        *id,
+                        PendingOperation::Inbound {
+                            checkout_id: rec.checkout_id.clone(),
+                            path: path.clone(),
+                        },
+                    );
+                }
+                ClaimOp::Hashing { .. }
+                | ClaimOp::Staged { .. }
+                | ClaimOp::Inbound(InboundLockKind::Pull { .. }) => {}
+            }
+        }
+        out
     }
 
     #[cfg(test)]
@@ -1248,9 +1337,10 @@ impl OutboundState {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
-    ) {
+    ) -> Option<TransferId> {
         self.locks
-            .promote_staged_to_announce(claim_id, id, checkout_id, path, kind, content_hash);
+            .promote_staged_to_announce(claim_id, id, checkout_id, path, kind, content_hash)
+            .1
     }
 
     pub(super) fn record_announce(
@@ -1260,9 +1350,10 @@ impl OutboundState {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
-    ) {
+    ) -> Option<TransferId> {
         self.locks
-            .record_announce(id, checkout_id, path, kind, content_hash);
+            .record_announce(id, checkout_id, path, kind, content_hash)
+            .1
     }
 
     pub(super) fn record_delete(
@@ -1322,8 +1413,8 @@ impl OutboundState {
             ))
     }
 
-    pub(super) fn release_inbound_transfer(&mut self, id: TransferId) {
-        self.locks.release_inbound_transfer(id);
+    pub(super) fn release_inbound_transfer(&mut self, id: TransferId) -> bool {
+        self.locks.release_inbound_transfer(id)
     }
 
     pub(super) fn inbound_transfer_ids_at(
@@ -1383,20 +1474,26 @@ impl OutboundState {
         self.rename_hints.clear();
     }
 
-    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) {
-        self.locks.clear_outbound_checkout(checkout_id);
+    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
+        let released = self.locks.clear_outbound_checkout(checkout_id);
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
         self.rename_hints.drop_checkout(checkout_id);
+        released
     }
 
-    pub(super) fn drop_checkout(&mut self, checkout_id: &str) {
-        self.locks.drop_checkout(checkout_id);
+    pub(super) fn drop_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
+        let released = self.locks.drop_checkout(checkout_id);
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
         self.rename_hints.drop_checkout(checkout_id);
+        released
     }
 
-    pub(super) fn clear_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        self.locks.clear_outbound_under(checkout_id, prefix);
+    pub(super) fn clear_under(
+        &mut self,
+        checkout_id: &str,
+        prefix: &CanonicalPath,
+    ) -> Vec<TransferId> {
+        let released = self.locks.clear_outbound_under(checkout_id, prefix);
         if !self.dirty.is_empty() {
             self.dirty
                 .retain(|(ck, _, p), _| !(ck == checkout_id && prefixes_overlap(prefix, p)));
@@ -1404,6 +1501,12 @@ impl OutboundState {
         self.rename_hints.retain_for_checkout(checkout_id, |h| {
             prefixes_overlap(prefix, &h.from) || prefixes_overlap(prefix, &h.to)
         });
+        released
+    }
+
+    #[cfg(test)]
+    pub(super) fn transfer_operations(&self) -> HashMap<TransferId, PendingOperation> {
+        self.locks.transfer_operations()
     }
 
     pub(super) fn clear_dirty_for_path(
@@ -1509,10 +1612,28 @@ impl Slave {
         path: &CanonicalPath,
         want_hash: ContentHash,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let _ = self
-            .outbound
-            .release_announce_by_id(transfer_id, checkout_id, path, want_hash);
-        let was_recovery = self.note_recovery_op_finished(checkout_id, transfer_id);
+        let mut was_recovery = false;
+        match self.operations.get(&transfer_id) {
+            Some(PendingOperation::Announce {
+                checkout_id: ck,
+                path: p,
+            }) if ck == checkout_id && p == path => {
+                if self
+                    .outbound
+                    .release_announce_by_id(transfer_id, checkout_id, path, want_hash)
+                {
+                    self.operations.remove(&transfer_id);
+                }
+            }
+            Some(PendingOperation::Recovery {
+                checkout_id: ck,
+                path: p,
+            }) if ck == checkout_id && p == path => {
+                self.operations.remove(&transfer_id);
+                was_recovery = self.note_recovery_op_finished(checkout_id, transfer_id);
+            }
+            _ => {}
+        }
         self.outbound
             .mark_dirty(checkout_id, path.clone(), DirtyMode::FORCE_REHASH);
         let mut out = self.pump_outbound_to_pending()?;
@@ -2225,7 +2346,7 @@ mod tests {
 
         // 4. Authoritative Inbound (Transfer + Pull) coexists with outbound yet blocks new acquires
         //    and survives clear_outbound_under / clear_outbound_checkout.
-        let out_ann = index.record_announce(
+        let (out_ann, _) = index.record_announce(
             TransferId(40),
             "src",
             p("/src/f.txt"),

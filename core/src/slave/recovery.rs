@@ -16,7 +16,7 @@ use crate::recovery::{
 use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
-use super::{Checkout, Reply, Slave, SlaveError};
+use super::{Checkout, PendingOperation, Reply, Slave, SlaveError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutboundMode {
@@ -55,21 +55,33 @@ impl SourceState {
         }
     }
 
-    pub(super) fn arm(&mut self, source: SourceRecovery) {
+    pub(super) fn arm(&mut self, source: SourceRecovery) -> Vec<TransferId> {
+        let dropped = self.clear_pending_ops();
         *self = Self::Armed(source);
+        dropped
     }
 
-    pub(super) fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) -> Vec<TransferId> {
+        let dropped = self.clear_pending_ops();
         *self = Self::Inactive;
+        dropped
     }
 
     /// Activate `epoch` when armed, entering `Scanning` with empty `pending`
     /// unless already active on the exact same `epoch` (preserving `Scanning` /
     /// `Publishing` and any in-flight `pending` ops). Returns `false` when
     /// `Inactive`.
+    #[cfg(test)]
     pub(super) fn activate_epoch(&mut self, epoch: SourceEpoch) -> bool {
+        self.activate_epoch_with_dropped(epoch).0
+    }
+
+    pub(super) fn activate_epoch_with_dropped(
+        &mut self,
+        epoch: SourceEpoch,
+    ) -> (bool, Vec<TransferId>) {
         match std::mem::replace(self, Self::Inactive) {
-            Self::Inactive => false,
+            Self::Inactive => (false, Vec::new()),
             Self::Scanning {
                 mut source,
                 epoch: cur,
@@ -81,7 +93,7 @@ impl SourceState {
                     epoch: cur,
                     pending,
                 };
-                true
+                (true, Vec::new())
             }
             Self::Publishing {
                 mut source,
@@ -94,18 +106,34 @@ impl SourceState {
                     epoch: cur,
                     pending,
                 };
-                true
+                (true, Vec::new())
             }
-            Self::Armed(mut source)
-            | Self::Scanning { mut source, .. }
-            | Self::Publishing { mut source, .. } => {
+            Self::Armed(mut source) => {
                 source.active_epoch_id = Some(epoch.id);
                 *self = Self::Scanning {
                     source,
                     epoch,
                     pending: HashSet::new(),
                 };
-                true
+                (true, Vec::new())
+            }
+            Self::Scanning {
+                mut source,
+                pending,
+                ..
+            }
+            | Self::Publishing {
+                mut source,
+                pending,
+                ..
+            } => {
+                source.active_epoch_id = Some(epoch.id);
+                *self = Self::Scanning {
+                    source,
+                    epoch,
+                    pending: HashSet::new(),
+                };
+                (true, pending.into_iter().collect())
             }
         }
     }
@@ -137,23 +165,41 @@ impl SourceState {
     /// Demote active runtime state (`Scanning` / `Publishing`) back to
     /// `Armed(source)`, dropping runtime epoch and pending ops while keeping
     /// the armed shield. Keeps `Armed` / `Inactive`.
-    pub(super) fn clear_runtime(&mut self) {
+    pub(super) fn clear_runtime(&mut self) -> Vec<TransferId> {
         match std::mem::replace(self, Self::Inactive) {
-            Self::Inactive => {}
-            Self::Armed(source)
-            | Self::Scanning { source, .. }
-            | Self::Publishing { source, .. } => {
+            Self::Inactive => Vec::new(),
+            Self::Armed(source) => {
                 *self = Self::Armed(source);
+                Vec::new()
+            }
+            Self::Scanning {
+                source, pending, ..
+            }
+            | Self::Publishing {
+                source, pending, ..
+            } => {
+                *self = Self::Armed(source);
+                pending.into_iter().collect()
             }
         }
     }
 
-    pub(super) fn note_op_started(&mut self, id: TransferId) {
+    pub(super) fn clear_pending_ops(&mut self) -> Vec<TransferId> {
+        match self {
+            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
+                pending.drain().collect()
+            }
+            Self::Inactive | Self::Armed(_) => Vec::new(),
+        }
+    }
+
+    pub(super) fn note_op_started(&mut self, id: TransferId) -> bool {
         match self {
             Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
                 pending.insert(id);
+                true
             }
-            Self::Inactive | Self::Armed(_) => {}
+            Self::Inactive | Self::Armed(_) => false,
         }
     }
 
@@ -205,6 +251,16 @@ impl SourceState {
         match self {
             Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => pending.len(),
             Self::Inactive | Self::Armed(_) => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_ops(&self) -> Vec<TransferId> {
+        match self {
+            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
+                pending.iter().copied().collect()
+            }
+            Self::Inactive | Self::Armed(_) => Vec::new(),
         }
     }
 }
@@ -349,7 +405,7 @@ impl Slave {
     }
 
     fn fence_checkout(&mut self, checkout_id: &str, entry: RecoveryEntry) -> Result<(), SlaveError> {
-        self.outbound.clear_under(checkout_id, &entry.prefix);
+        self.clear_outbound_under(checkout_id, &entry.prefix);
         self.invalidate_hash_prefix(checkout_id, &entry.prefix);
         let checkout = self.checkout_mut(checkout_id)?;
         if let Some(slot) = checkout
@@ -433,15 +489,19 @@ impl Slave {
             .put_source_recovery(&ck, &sr)
             .map_err(SlaveError::index)?;
         self.clear_pending_under(checkout_id, &prefix);
-        self.outbound.clear_under(checkout_id, &prefix);
+        self.clear_outbound_under(checkout_id, &prefix);
         self.invalidate_hash_prefix(checkout_id, &prefix);
 
-        let checkout = self.checkout_mut(checkout_id)?;
-        checkout.source_state.arm(sr.clone());
-        checkout.last_reported_convergence.clear();
-        checkout
-            .quarantined_prefixes
-            .retain(|q| !prefixes_overlap(&prefix, q));
+        let dropped = {
+            let checkout = self.checkout_mut(checkout_id)?;
+            let dropped = checkout.source_state.arm(sr.clone());
+            checkout.last_reported_convergence.clear();
+            checkout
+                .quarantined_prefixes
+                .retain(|q| !prefixes_overlap(&prefix, q));
+            dropped
+        };
+        self.cancel_recovery_ops(dropped);
 
         let out = if self.subscribed {
             self.record_outbound(vec![self.epoch_report()])
@@ -462,11 +522,13 @@ impl Slave {
         self.store
             .delete_source_recovery(&ck)
             .map_err(SlaveError::index)?;
-        {
+        let dropped = {
             let checkout = self.checkout_mut(checkout_id)?;
-            checkout.source_state.disarm();
+            let dropped = checkout.source_state.disarm();
             checkout.last_reported_convergence.clear();
-        }
+            dropped
+        };
+        self.cancel_recovery_ops(dropped);
         let mut out = Vec::new();
         if self.subscribed {
             out.push(self.epoch_report());
@@ -604,10 +666,23 @@ impl Slave {
         }
     }
 
-    pub(super) fn note_recovery_op_started(&mut self, checkout_id: &str, id: TransferId) {
+    pub(super) fn register_recovery_op(
+        &mut self,
+        id: TransferId,
+        checkout_id: &str,
+        path: CanonicalPath,
+    ) {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            checkout.source_state.note_op_started(id);
-            checkout.last_reported_convergence.clear();
+            if checkout.source_state.note_op_started(id) {
+                checkout.last_reported_convergence.clear();
+                self.register_operation(
+                    id,
+                    PendingOperation::Recovery {
+                        checkout_id: checkout_id.to_string(),
+                        path,
+                    },
+                );
+            }
         }
     }
 
@@ -648,13 +723,14 @@ impl Slave {
                                 id: entry.epoch_id,
                                 seq: entry.seq,
                             };
-                            let (updated_sr, need_rescan, is_new_epoch) = {
+                            let (updated_sr, need_rescan, is_new_epoch, dropped) = {
                                 let checkout = self.checkout_mut(id)?;
                                 let was_same_epoch = checkout
                                     .source_state
                                     .active_epoch()
                                     .is_some_and(|(_, cur)| cur == epoch);
-                                let activated = checkout.source_state.activate_epoch(epoch);
+                                let (activated, dropped) =
+                                    checkout.source_state.activate_epoch_with_dropped(epoch);
                                 debug_assert!(activated, "sr_prefix was checked above");
                                 checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                                 checkout.last_reported_convergence.clear();
@@ -664,8 +740,9 @@ impl Slave {
                                     .expect("checked above")
                                     .clone();
                                 let need_rescan = !checkout.source_state.is_publishing();
-                                (sr, need_rescan, !was_same_epoch)
+                                (sr, need_rescan, !was_same_epoch, dropped)
                             };
+                            self.cancel_recovery_ops(dropped);
                             self.store
                                 .put_source_recovery(&ck, &updated_sr)
                                 .map_err(SlaveError::index)?;
@@ -679,8 +756,8 @@ impl Slave {
                             .as_ref()
                             .is_some_and(|p| prefixes_overlap(p, &entry.prefix))
                         {
-                            let checkout = self.checkout_mut(id)?;
-                            checkout.clear_source_runtime();
+                            let dropped = self.checkout_mut(id)?.clear_source_runtime();
+                            self.cancel_recovery_ops(dropped);
                         } else {
                             self.fence_checkout(id, entry.clone())?;
                         }
@@ -721,10 +798,14 @@ impl Slave {
                             self.store
                                 .delete_source_recovery(&ck)
                                 .map_err(SlaveError::index)?;
-                            let checkout = self.checkout_mut(id)?;
-                            checkout.source_state.disarm();
-                            checkout.last_reported_convergence.clear();
-                            checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
+                            let dropped = {
+                                let checkout = self.checkout_mut(id)?;
+                                let dropped = checkout.source_state.disarm();
+                                checkout.last_reported_convergence.clear();
+                                checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
+                                dropped
+                            };
+                            self.cancel_recovery_ops(dropped);
                             continue;
                         }
                         if shielded {
@@ -772,7 +853,7 @@ impl Slave {
                 WireRecoveryKind::Aborted => {
                     for id in &ids {
                         let ck = self.checkout(id)?.id.clone();
-                        let updated_sr = {
+                        let (updated_sr, dropped) = {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| {
                                 !(f.prefix == entry.prefix
@@ -788,13 +869,16 @@ impl Slave {
                                         == Some(entry.epoch_id)
                                         || sr.active_epoch_id == Some(entry.epoch_id))
                             });
-                            matches_source.then(|| {
-                                checkout.clear_source_runtime();
+                            if matches_source {
+                                let dropped = checkout.clear_source_runtime();
                                 let sr = checkout.source_state.source_mut().expect("checked");
                                 sr.active_epoch_id = None;
-                                sr.clone()
-                            })
+                                (Some(sr.clone()), dropped)
+                            } else {
+                                (None, Vec::new())
+                            }
                         };
+                        self.cancel_recovery_ops(dropped);
                         if let Some(sr) = updated_sr {
                             self.store
                                 .put_source_recovery(&ck, &sr)
@@ -1013,7 +1097,7 @@ impl Slave {
             match self.meta(checkout_id, path)? {
                 None if policy.can_emit_recovery_delete => {
                     let transfer_id = self.alloc_transfer_id();
-                    self.note_recovery_op_started(checkout_id, transfer_id);
+                    self.register_recovery_op(transfer_id, checkout_id, path.clone());
                     out.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.to_string(),
@@ -1026,7 +1110,7 @@ impl Slave {
                     let is_dir = meta.is_dir();
                     if !is_dir || path.as_str() != "/" {
                         let transfer_id = self.alloc_transfer_id();
-                        self.note_recovery_op_started(checkout_id, transfer_id);
+                        self.register_recovery_op(transfer_id, checkout_id, path.clone());
                         out.push(ProtocolMessage::RecoveryPush {
                             transfer_id,
                             checkout_id: checkout_id.to_string(),

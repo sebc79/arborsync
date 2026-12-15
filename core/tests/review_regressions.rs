@@ -1895,3 +1895,339 @@ fn recovery_seal_rejects_unverifiable_entries_same_mtime_corruption_and_unindexe
         RecoveryPhaseView::Sealed
     );
 }
+
+#[test]
+fn old_reject_after_new_accept() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    fs::write(&f, b"old").unwrap();
+    let first = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let id = match &first[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected FileAnnounce for v1, got {other:?}"),
+    };
+
+    a.send(transfer_failed(id, "src", P, TransferFailure::KeepLive));
+
+    fs::write(&f, b"next").unwrap();
+    let second = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let (id2, v2) = match &second[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }] => (*transfer_id, new.clone()),
+        other => panic!("expected FileAnnounce for v2, got {other:?}"),
+    };
+    assert_ne!(id, id2);
+
+    let v2_node = file_node(&v2);
+    assert!(a.send(cas_accept(id2, "src", P, Some(v2_node))).is_empty());
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
+
+    // Delayed Rejected(None) for the already-settled v1 transfer must be ignored completely.
+    assert!(a.send(cas_reject(id, "src", P, None)).is_empty());
+    assert!(f.exists(), "stale reject must not delete accepted v2 file");
+    assert_eq!(fs::read(&f).unwrap(), b"next");
+    assert_eq!(a.meta("src", &p(P)).unwrap(), Some(v2));
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
+    assert!(!conflict_sidecar_path(&a.local("src"), &p(P), &hash_bytes(b"next")).exists());
+}
+
+#[test]
+fn corrupt_inbound_releases_edit() {
+    use arborsync_core::protocol::BulkEncoding;
+    use arborsync_core::slave::Reply as SlaveReply;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    let master_meta = file_meta(b"master-v1");
+    let sig_req = a.send(announce("src", P, master_meta.clone(), None));
+    let id = match &sig_req[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+
+    // Local edit while inbound transfer is in flight must stay queued (blocked).
+    fs::write(&f, b"local-draft").unwrap();
+    assert!(
+        a.note_local("src", LocalEvent::Changed(p(P)))
+            .unwrap()
+            .is_empty(),
+        "local edit must be blocked while inbound transfer is active"
+    );
+
+    let corrupt_hdr = bulk_header_id(
+        id,
+        "src",
+        P,
+        master_meta.content_hash(),
+        BulkEncoding::Whole,
+        3,
+    );
+
+    // First corrupt delivery retries once; local edit must still remain blocked.
+    match a.apply_bulk(corrupt_hdr.clone(), b"bad").unwrap() {
+        SlaveReply::Send(msgs) => assert!(matches!(
+            &msgs[..],
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] if *transfer_id == id
+        )),
+        other => panic!("expected retry SignatureRequest, got {other:?}"),
+    }
+    assert!(
+        a.drain_hashes().unwrap().is_empty(),
+        "local edit must stay blocked until retry exhausts"
+    );
+
+    // Second corrupt delivery exhausts retry -> locally detected KeepLive releases lock & schedules edit.
+    match a.apply_bulk(corrupt_hdr, b"bad").unwrap() {
+        SlaveReply::Send(msgs) => assert!(matches!(
+            &msgs[..],
+            [ProtocolMessage::TransferResult(TransferResult {
+                id: fid,
+                checkout_id,
+                path,
+                outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+            })] if *fid == id && checkout_id == "src" && path == &p(P)
+        )),
+        other => panic!("expected KeepLive TransferResult, got {other:?}"),
+    }
+
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        matches!(
+            &announced[..],
+            [ProtocolMessage::FileAnnounce { checkout_id, path, new, .. }]
+                if checkout_id == "src" && path == &p(P) && new.content_hash() == hash_bytes(b"local-draft")
+        ),
+        "locally detected KeepLive must release and announce queued local draft: {announced:?}"
+    );
+}
+
+#[test]
+fn stale_accept_does_not_overwrite_last_synced() {
+    use arborsync_core::protocol::TransferId;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    fs::write(&f, b"v1").unwrap();
+    let first = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let (id, v1) = match &first[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }] => (*transfer_id, new.clone()),
+        other => panic!("expected FileAnnounce for v1, got {other:?}"),
+    };
+
+    a.send(transfer_failed(id, "src", P, TransferFailure::KeepLive));
+
+    fs::write(&f, b"v2-newer").unwrap();
+    let second = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let (id2, v2) = match &second[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }] => (*transfer_id, new.clone()),
+        other => panic!("expected FileAnnounce for v2, got {other:?}"),
+    };
+
+    let v1_node = file_node(&v1);
+    let v2_node = file_node(&v2);
+    assert_ne!(v1_node, v2_node);
+
+    assert!(a.send(cas_accept(id2, "src", P, Some(v2_node))).is_empty());
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
+
+    // Delayed Accepted(v1) for stale id, plus unknown / NONE ids, must NOT overwrite last_synced.
+    assert!(a.send(cas_accept(id, "src", P, Some(v1_node))).is_empty());
+    assert!(a.send(cas_accept(TransferId(999), "src", P, Some(v1_node))).is_empty());
+    assert!(a.send(cas_accept(TransferId::NONE, "src", P, None)).is_empty());
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
+}
+
+#[test]
+fn mismatched_checkout_or_path_transfer_result_does_not_consume_live_op() {
+    let s = SyncSandbox::new();
+    let mut a = backup_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    fs::write(&f, b"live-v1").unwrap();
+    let first = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let (id, v1) = match &first[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }] => (*transfer_id, new.clone()),
+        other => panic!("expected FileAnnounce, got {other:?}"),
+    };
+    let v1_node = file_node(&v1);
+
+    // Mismatched path and mismatched checkout (both valid and unknown checkouts) must not touch
+    // disk, must not mutate last_synced, and must NOT consume the live PendingOperation.
+    assert!(a.send(cas_reject(id, "src", "/src/other", None)).is_empty());
+    assert!(a.send(cas_reject(id, "bak", P, None)).is_empty());
+    assert!(a.send(cas_reject(id, "other-ck", P, None)).is_empty());
+    assert!(a.send(cas_accept(id, "src", "/src/other", Some(v1_node))).is_empty());
+    assert!(a.send(cas_accept(id, "bak", P, Some(v1_node))).is_empty());
+    assert!(a.send(transfer_failed(id, "src", "/src/other", TransferFailure::KeepLive)).is_empty());
+    assert!(a.send(transfer_failed(id, "bak", P, TransferFailure::KeepLive)).is_empty());
+
+    assert_eq!(fs::read(&f).unwrap(), b"live-v1");
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), None);
+
+    // Queue a follow-up edit: it must STILL be blocked because `id` was never consumed.
+    fs::write(&f, b"live-v2").unwrap();
+    assert!(
+        a.note_local("src", LocalEvent::Changed(p(P)))
+            .unwrap()
+            .is_empty(),
+        "live op must still hold lock after mismatched TransferResults"
+    );
+
+    // Now the real Accepted for (id, "src", "/src/x") settles last_synced and unblocks live-v2.
+    assert!(a.send(cas_accept(id, "src", P, Some(v1_node))).is_empty());
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v1_node));
+
+    let next = a.drain_hashes().unwrap();
+    assert!(
+        matches!(
+            &next[..],
+            [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis, .. }]
+                if checkout_id == "src"
+                    && path == &p(P)
+                    && new.content_hash() == hash_bytes(b"live-v2")
+                    && *basis == Some(v1_node)
+        ),
+        "real Accepted must settle live op and unblock follow-up edit: {next:?}"
+    );
+}
+
+#[test]
+fn locally_detected_size_mismatch_releases_queued_local_edit() {
+    use arborsync_core::meta::FileMetadata;
+    use arborsync_core::slave::Reply as SlaveReply;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    let bogus = FileMetadata::file(999, MTIME, 0o100644, hash_bytes(b"abc"));
+    let sig_req = a.send(announce("src", P, bogus, None));
+    let id = match &sig_req[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+
+    fs::write(&f, b"local-draft").unwrap();
+    assert!(
+        a.note_local("src", LocalEvent::Changed(p(P)))
+            .unwrap()
+            .is_empty(),
+        "local edit must be blocked while inbound transfer is active"
+    );
+
+    match a
+        .apply_bulk(whole_header_id(id, "src", P, b"abc"), b"abc")
+        .unwrap()
+    {
+        SlaveReply::Send(msgs) => assert!(matches!(
+            &msgs[..],
+            [ProtocolMessage::TransferResult(TransferResult {
+                id: fid,
+                checkout_id,
+                path,
+                outcome: TransferOutcome::Failed(TransferFailure::SizeMismatch { got: 3, want: 999 }),
+            })] if *fid == id && checkout_id == "src" && path == &p(P)
+        )),
+        other => panic!("expected SizeMismatch TransferResult, got {other:?}"),
+    }
+
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        matches!(
+            &announced[..],
+            [ProtocolMessage::FileAnnounce { checkout_id, path, new, .. }]
+                if checkout_id == "src" && path == &p(P) && new.content_hash() == hash_bytes(b"local-draft")
+        ),
+        "locally detected SizeMismatch must release and announce queued local edit: {announced:?}"
+    );
+}
+
+#[test]
+fn bogus_accept_or_reject_on_live_inbound_does_not_consume_inbound() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    let master_meta = file_meta(b"master-bytes");
+    let sig_req = a.send(announce("src", P, master_meta.clone(), None));
+    let id = match &sig_req[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+
+    // Unexpected Accepted / Rejected for an active Inbound op must not consume it or mutate state.
+    assert!(a.send(cas_accept(id, "src", P, Some(file_node(&master_meta)))).is_empty());
+    assert!(a.send(cas_reject(id, "src", P, None)).is_empty());
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), None);
+
+    // Local edit is still blocked while the live inbound transfer awaits bulk bytes.
+    fs::write(&f, b"local-draft").unwrap();
+    assert!(
+        a.note_local("src", LocalEvent::Changed(p(P)))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Delivering the real bulk payload still commits cleanly and sidecars the local draft.
+    a.apply_bulk(whole_header_id(id, "src", P, b"master-bytes"), b"master-bytes")
+        .unwrap();
+    assert_eq!(fs::read(&f).unwrap(), b"master-bytes");
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(file_node(&master_meta)));
+    assert_eq!(
+        fs::read(conflict_sidecar_path(&a.local("src"), &p(P), &hash_bytes(b"local-draft")))
+            .unwrap(),
+        b"local-draft"
+    );
+}
+
+#[test]
+fn aborted_outbound_fulfill_invalidates_stale_transfer_result() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    fs::write(&f, b"v1-original").unwrap();
+    let first = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let (id1, v1) = match &first[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }] => (*transfer_id, new.clone()),
+        other => panic!("expected FileAnnounce for v1, got {other:?}"),
+    };
+
+    // File mutates on disk before fulfill; SignatureRequest aborts with MissingHash and releases id1.
+    fs::write(&f, b"v2-mutated").unwrap();
+    let abort_out = a.send(sig_req_id(id1, "src", P, v1.content_hash(), Vec::new()));
+    assert!(matches!(
+        &abort_out[..],
+        [ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+            ..
+        })] if *id == id1
+    ));
+
+    let v2_msgs = a.drain_hashes().unwrap();
+    let (id2, v2) = match &v2_msgs[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }]
+            if new.content_hash() == hash_bytes(b"v2-mutated") =>
+        {
+            (*transfer_id, new.clone())
+        }
+        other => panic!("expected FileAnnounce for v2, got {other:?}"),
+    };
+    assert_ne!(id1, id2);
+
+    let v2_node = file_node(&v2);
+    assert!(a.send(cas_accept(id2, "src", P, Some(v2_node))).is_empty());
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
+
+    // A delayed Rejected(None) or Accepted(v1) for id1 must be ignored completely.
+    assert!(a.send(cas_reject(id1, "src", P, None)).is_empty());
+    assert!(a.send(cas_accept(id1, "src", P, Some(file_node(&v1)))).is_empty());
+    assert_eq!(fs::read(&f).unwrap(), b"v2-mutated");
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
+}

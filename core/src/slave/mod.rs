@@ -152,9 +152,80 @@ impl Checkout {
         }
     }
 
-    pub(super) fn clear_source_runtime(&mut self) {
-        self.source_state.clear_runtime();
+    pub(super) fn clear_source_runtime(&mut self) -> Vec<TransferId> {
+        let dropped = self.source_state.clear_runtime();
         self.last_reported_convergence.clear();
+        dropped
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingOperation {
+    Inbound {
+        checkout_id: String,
+        path: CanonicalPath,
+    },
+    Announce {
+        checkout_id: String,
+        path: CanonicalPath,
+    },
+    Delete {
+        checkout_id: String,
+        path: CanonicalPath,
+    },
+    Rename {
+        checkout_id: String,
+        from: CanonicalPath,
+        to: CanonicalPath,
+    },
+    Recovery {
+        checkout_id: String,
+        path: CanonicalPath,
+    },
+}
+
+impl PendingOperation {
+    fn checkout_id(&self) -> &str {
+        match self {
+            Self::Inbound { checkout_id, .. }
+            | Self::Announce { checkout_id, .. }
+            | Self::Delete { checkout_id, .. }
+            | Self::Rename { checkout_id, .. }
+            | Self::Recovery { checkout_id, .. } => checkout_id,
+        }
+    }
+
+    fn matches(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
+        match self {
+            Self::Inbound {
+                checkout_id: ck,
+                path: p,
+            }
+            | Self::Announce {
+                checkout_id: ck,
+                path: p,
+            }
+            | Self::Delete {
+                checkout_id: ck,
+                path: p,
+            }
+            | Self::Recovery {
+                checkout_id: ck,
+                path: p,
+            } => ck == checkout_id && p == path,
+            Self::Rename {
+                checkout_id: ck,
+                from,
+                to,
+            } => ck == checkout_id && (path == from || path == to),
+        }
+    }
+
+    fn is_steady_outbound(&self) -> bool {
+        matches!(
+            self,
+            Self::Announce { .. } | Self::Delete { .. } | Self::Rename { .. }
+        )
     }
 }
 
@@ -203,6 +274,7 @@ pub struct Slave {
     pending: BulkApplyTracker<TransferId, SlavePendingMeta>,
     pending_pulls: HashSet<(String, CanonicalPath)>,
     outbound: OutboundState,
+    operations: HashMap<TransferId, PendingOperation>,
     next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
@@ -240,6 +312,7 @@ impl Slave {
             pending: BulkApplyTracker::new(),
             pending_pulls: HashSet::new(),
             outbound: OutboundState::new(),
+            operations: HashMap::new(),
             next_transfer_id: 1,
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
@@ -268,6 +341,242 @@ impl Slave {
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
         TransferId(id)
+    }
+
+    fn register_operation(&mut self, id: TransferId, op: PendingOperation) {
+        debug_assert!(!id.is_none(), "cannot register TransferId::NONE");
+        let prev = self.operations.insert(id, op);
+        debug_assert!(prev.is_none(), "duplicate PendingOperation for {id:?}");
+    }
+
+    fn take_matching_operation(
+        &mut self,
+        id: TransferId,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Option<PendingOperation> {
+        let matched = self
+            .operations
+            .get(&id)
+            .is_some_and(|op| op.matches(checkout_id, path));
+        if matched {
+            self.operations.remove(&id)
+        } else {
+            None
+        }
+    }
+
+    fn register_announce(
+        &mut self,
+        claim_id: Option<ClaimId>,
+        id: TransferId,
+        checkout_id: &str,
+        path: CanonicalPath,
+        kind: EntryKind,
+        content_hash: ContentHash,
+    ) {
+        let replaced = match claim_id {
+            Some(claim_id) => self.outbound.promote_staged_to_announce(
+                claim_id,
+                id,
+                checkout_id,
+                path.clone(),
+                kind,
+                content_hash,
+            ),
+            None => self.outbound.record_announce(
+                id,
+                checkout_id,
+                path.clone(),
+                kind,
+                content_hash,
+            ),
+        };
+        if let Some(old_id) = replaced {
+            let removed = self.operations.remove(&old_id);
+            debug_assert!(matches!(removed, Some(PendingOperation::Announce { .. })));
+        }
+        self.register_operation(
+            id,
+            PendingOperation::Announce {
+                checkout_id: checkout_id.to_string(),
+                path,
+            },
+        );
+    }
+
+    fn register_delete(
+        &mut self,
+        checkout_id: &str,
+        root: CanonicalPath,
+        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
+    ) {
+        for (&id, (entry_path, _)) in &remaining {
+            self.register_operation(
+                id,
+                PendingOperation::Delete {
+                    checkout_id: checkout_id.to_string(),
+                    path: entry_path.clone(),
+                },
+            );
+        }
+        self.outbound.record_delete(checkout_id, root, remaining);
+    }
+
+    fn register_delete_dir_retry(
+        &mut self,
+        id: TransferId,
+        checkout_id: &str,
+        path: CanonicalPath,
+        dir_basis: DirCasBasis,
+    ) {
+        self.outbound
+            .record_delete_dir_retry(id, checkout_id, path.clone(), dir_basis);
+        self.register_operation(
+            id,
+            PendingOperation::Delete {
+                checkout_id: checkout_id.to_string(),
+                path,
+            },
+        );
+    }
+
+    fn register_rename(
+        &mut self,
+        id: TransferId,
+        checkout_id: &str,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_dir: Option<(DirCasBasis, FileMetadata)>,
+    ) {
+        self.outbound
+            .record_rename(id, checkout_id, from.clone(), to.clone(), from_dir);
+        self.register_operation(
+            id,
+            PendingOperation::Rename {
+                checkout_id: checkout_id.to_string(),
+                from,
+                to,
+            },
+        );
+    }
+
+    fn clear_outbound_checkout(&mut self, checkout_id: &str) {
+        for id in self.outbound.clear_outbound_checkout(checkout_id) {
+            let removed = self.operations.remove(&id);
+            debug_assert!(
+                removed
+                    .as_ref()
+                    .is_some_and(PendingOperation::is_steady_outbound)
+            );
+        }
+    }
+
+    fn clear_outbound_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
+        for id in self.outbound.clear_under(checkout_id, prefix) {
+            let removed = self.operations.remove(&id);
+            debug_assert!(
+                removed
+                    .as_ref()
+                    .is_some_and(PendingOperation::is_steady_outbound)
+            );
+        }
+    }
+
+    fn drop_outbound_checkout(&mut self, checkout_id: &str) {
+        for id in self.outbound.drop_checkout(checkout_id) {
+            self.operations.remove(&id);
+        }
+    }
+
+    fn cancel_recovery_ops(&mut self, ids: impl IntoIterator<Item = TransferId>) {
+        for id in ids {
+            let removed = self.operations.remove(&id);
+            debug_assert!(matches!(removed, Some(PendingOperation::Recovery { .. })));
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_operation_invariants(&self) {
+        let mut expected = self.outbound.transfer_operations();
+
+        // 1. Every `self.pending` entry must match an `Inbound` entry in both
+        //    `self.outbound` and `self.operations`.
+        let mut inbound_in_pending = 0usize;
+        for entry in self.pending.values() {
+            inbound_in_pending += 1;
+            assert_eq!(
+                expected.get(&entry.transfer_id),
+                Some(&PendingOperation::Inbound {
+                    checkout_id: entry.checkout_id.clone(),
+                    path: entry.path.clone(),
+                }),
+                "pending inbound {:?} missing or mismatched in outbound locks",
+                entry.transfer_id
+            );
+        }
+        let inbound_in_outbound = expected
+            .values()
+            .filter(|op| matches!(op, PendingOperation::Inbound { .. }))
+            .count();
+        assert_eq!(
+            inbound_in_pending, inbound_in_outbound,
+            "pending tracker and outbound inbound locks diverged"
+        );
+
+        // 2. Every recovery pending op in every checkout's `source_state` must
+        //    appear in `self.operations` as `PendingOperation::Recovery` for that checkout.
+        let mut recovery_ids: HashMap<TransferId, String> = HashMap::new();
+        for (ck_id, checkout) in &self.checkouts {
+            for tid in checkout.source_state.pending_ops() {
+                assert!(
+                    recovery_ids.insert(tid, ck_id.clone()).is_none(),
+                    "duplicate recovery op {tid:?} across checkouts"
+                );
+                match self.operations.get(&tid) {
+                    Some(PendingOperation::Recovery { checkout_id, .. })
+                        if checkout_id == ck_id => {}
+                    other => panic!(
+                        "recovery op {tid:?} for checkout {ck_id} missing or mismatched in operations: {other:?}"
+                    ),
+                }
+            }
+        }
+
+        // 3. Every `self.operations` entry must have a non-NONE id, an existing checkout,
+        //    and match either `self.outbound` (Inbound/Announce/Delete/Rename) or
+        //    `source_state.pending_ops` (Recovery).
+        let mut seen_recovery = 0usize;
+        for (id, op) in &self.operations {
+            assert!(!id.is_none(), "TransferId::NONE registered in operations");
+            assert!(
+                self.checkouts.contains_key(op.checkout_id()),
+                "operation {id:?} references missing checkout {}",
+                op.checkout_id()
+            );
+            match op {
+                PendingOperation::Recovery { checkout_id, .. } => {
+                    assert_eq!(
+                        recovery_ids.get(id).map(String::as_str),
+                        Some(checkout_id.as_str()),
+                        "Recovery op {id:?} not tracked in checkout {checkout_id} source_state"
+                    );
+                    seen_recovery += 1;
+                }
+                other => {
+                    assert_eq!(
+                        expected.remove(id).as_ref(),
+                        Some(other),
+                        "operation {id:?} ({other:?}) diverged from outbound locks"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen_recovery, recovery_ids.len());
+        assert!(
+            expected.is_empty(),
+            "outbound locks hold transfers missing from operations: {expected:?}"
+        );
     }
 
     pub(super) fn alloc_hash_gen(&mut self) -> u64 {
@@ -367,7 +676,7 @@ impl Slave {
         self.crawl.clear();
         self.invalidate_all_hashes();
         for checkout in self.checkouts.values_mut() {
-            checkout.clear_source_runtime();
+            let _ = checkout.clear_source_runtime();
             checkout.recovery_fences.clear();
             checkout.quarantined_prefixes.clear();
             checkout.no_sidecar_prefixes.clear();
@@ -596,7 +905,8 @@ impl Slave {
                     .map_err(SlaveError::index)?;
             }
             self.drop_pending_checkout(id);
-            self.outbound.drop_checkout(id);
+            self.drop_outbound_checkout(id);
+            self.operations.retain(|_, op| op.checkout_id() != id);
             self.crawl.drop_checkout(id);
             self.invalidate_hash_checkout(id);
         }
@@ -965,308 +1275,379 @@ impl Slave {
             outcome,
         } = result;
 
-        // 1. Check whether `id` matches an inbound bulk pull tracked in `self.pending`.
-        if let Some(entry) = self.remove_pending_inbound(id) {
-            self.remove_pending_pull(&entry.checkout_id, &entry.path);
-            let wiping = matches!(outcome, TransferOutcome::Failed(TransferFailure::Wiping));
-            let mut out = if wiping {
-                Vec::new()
-            } else {
-                self.pump_outbound_to_pending()?
-            };
-            if wiping {
-                out.extend(self.maybe_emit_convergence_reports()?);
-            }
-            return Ok(SlaveStep::Reply(Reply::Send(out)));
+        // Inbound transfers only settle remotely on `Failed(_)`; never let an
+        // unexpected `Accepted`/`Rejected` consume or mutate a live inbound op.
+        if matches!(
+            (&outcome, self.operations.get(&id)),
+            (
+                TransferOutcome::Accepted(_) | TransferOutcome::Rejected(_),
+                Some(PendingOperation::Inbound { .. })
+            )
+        ) {
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
 
-        // 2. Otherwise `id` belongs to an outbound operation (steady CAS or recovery op).
-        let claim = self.outbound.take_claim_by_id(id);
-        let was_recovery_op = self.note_recovery_op_finished(&checkout_id, id);
+        let Some(op) = self.take_matching_operation(id, &checkout_id, &path) else {
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+        };
 
-        match outcome {
-            TransferOutcome::Accepted(node) => {
-                match claim {
-                    ResolvedClaim::Rename {
-                        checkout_id: claim_ck,
+        match (op, outcome) {
+            (
+                PendingOperation::Inbound { checkout_id, path },
+                TransferOutcome::Failed(failure),
+            ) => {
+                let removed = self.remove_consumed_pending_inbound(id);
+                debug_assert!(removed.is_some());
+                self.remove_pending_pull(&checkout_id, &path);
+                let wiping = matches!(failure, TransferFailure::Wiping);
+                let mut out = if wiping {
+                    Vec::new()
+                } else {
+                    self.pump_outbound_to_pending()?
+                };
+                if wiping {
+                    out.extend(self.maybe_emit_convergence_reports()?);
+                }
+                Ok(SlaveStep::Reply(Reply::Send(out)))
+            }
+            (
+                PendingOperation::Inbound { .. },
+                TransferOutcome::Accepted(_) | TransferOutcome::Rejected(_),
+            ) => unreachable!("non-Failed outcome for Inbound guarded before consume"),
+            (op, TransferOutcome::Accepted(node)) => {
+                match op {
+                    PendingOperation::Inbound { .. } => unreachable!(),
+                    PendingOperation::Rename {
+                        checkout_id,
                         from,
                         to,
-                        ..
                     } => {
-                        self.write_last_synced(&claim_ck, &from, None, None)?;
-                        let content = match node {
-                            Some(accepted) => self.meta(&claim_ck, &to)?.and_then(|local| {
-                                (file_node(&local) == accepted).then_some(local.content_hash())
-                            }),
-                            None => None,
-                        };
-                        self.write_last_synced(&claim_ck, &to, node, content)?;
+                        let claim = self.outbound.take_claim_by_id(id);
+                        debug_assert!(matches!(claim, ResolvedClaim::Rename { .. }));
+                        self.write_last_synced(&checkout_id, &from, None, None)?;
+                        self.write_accepted_last_synced(&checkout_id, &to, node)?;
                     }
-                    ResolvedClaim::Announce {
-                        checkout_id: claim_ck,
-                        path: claim_path,
+                    PendingOperation::Announce { checkout_id, path } => {
+                        let claim = self.outbound.take_claim_by_id(id);
+                        debug_assert!(matches!(claim, ResolvedClaim::Announce { .. }));
+                        self.write_accepted_last_synced(&checkout_id, &path, node)?;
                     }
-                    | ResolvedClaim::Delete {
-                        checkout_id: claim_ck,
-                        path: claim_path,
-                        ..
-                    } => {
-                        let content = match node {
-                            Some(accepted) => {
-                                self.meta(&claim_ck, &claim_path)?.and_then(|local| {
-                                    (file_node(&local) == accepted)
-                                        .then_some(local.content_hash())
-                                })
-                            }
-                            None => None,
-                        };
-                        self.write_last_synced(&claim_ck, &claim_path, node, content)?;
+                    PendingOperation::Delete { checkout_id, path } => {
+                        let claim = self.outbound.take_claim_by_id(id);
+                        debug_assert!(matches!(claim, ResolvedClaim::Delete { .. }));
+                        self.write_accepted_last_synced(&checkout_id, &path, node)?;
                     }
-                    ResolvedClaim::None => {
-                        if self.checkouts.contains_key(&checkout_id) {
-                            let content = match node {
-                                Some(accepted) => {
-                                    self.meta(&checkout_id, &path)?.and_then(|local| {
-                                        (file_node(&local) == accepted)
-                                            .then_some(local.content_hash())
-                                    })
-                                }
-                                None => None,
-                            };
-                            self.write_last_synced(&checkout_id, &path, node, content)?;
-                        }
+                    PendingOperation::Recovery { checkout_id, path } => {
+                        let was_recovery = self.note_recovery_op_finished(&checkout_id, id);
+                        debug_assert!(was_recovery);
+                        self.write_accepted_last_synced(&checkout_id, &path, node)?;
                     }
                 }
-                let _ = was_recovery_op;
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
-            TransferOutcome::Rejected(current) => {
-                if !self.checkouts.contains_key(&checkout_id)
-                    || self.is_inbound_blocked(&checkout_id, &path)
-                {
-                    return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
-                }
-                let mut preserve_recreated = false;
-                match &claim {
-                    ResolvedClaim::Rename {
-                        from,
-                        to,
-                        from_dir,
-                        ..
-                    } => {
-                        if path == *from {
-                            if let Some((prev, to_new)) = from_dir {
-                                if let Some(new_basis) = should_retry_dir_mtime_cas(
-                                    prev.basis,
-                                    prev.mode,
-                                    prev.retried,
-                                    current.as_ref(),
-                                ) {
-                                    let from_host = self.host_for(&checkout_id, from)?;
-                                    let to_host = self.host_for(&checkout_id, to)?;
-                                    let from_gone = meta::probe_presence(&from_host)
-                                        .map_err(SlaveError::io(&from_host))?
-                                        == meta::PathPresence::Gone;
-                                    let to_is_dir = fs::symlink_metadata(&to_host)
-                                        .map(|m| m.file_type().is_dir())
-                                        .unwrap_or(false);
-                                    if from_gone && to_is_dir {
-                                        let retry_id = self.alloc_transfer_id();
-                                        self.outbound.record_rename(
-                                            retry_id,
-                                            &checkout_id,
-                                            from.clone(),
-                                            to.clone(),
-                                            Some((
-                                                DirCasBasis {
-                                                    basis: new_basis,
-                                                    mode: prev.mode,
-                                                    retried: true,
-                                                },
-                                                to_new.clone(),
-                                            )),
-                                        );
-                                        let mut msgs = vec![ProtocolMessage::Rename {
-                                            transfer_id: retry_id,
-                                            checkout_id,
-                                            from: from.clone(),
-                                            to: to.clone(),
-                                            from_basis: new_basis,
-                                            to_new: to_new.clone(),
-                                        }];
-                                        msgs.extend(self.pump_outbound_to_pending()?);
-                                        return Ok(SlaveStep::Reply(Reply::Send(msgs)));
-                                    }
-                                }
-                            }
-                        }
-                        match self.undo_rename_disk(&checkout_id, from, to) {
-                            Ok(true) => {
-                                let moved = self.meta(&checkout_id, to)?;
-                                let ck = self.checkout(&checkout_id)?.id.clone();
-                                if let Some(moved) = moved {
-                                    self.index_ancestors(
-                                        &checkout_id,
-                                        from,
-                                        index::LastSynced::Keep,
-                                    )?;
-                                    self.rename_index(
-                                        &ck,
-                                        to,
-                                        from,
-                                        &moved,
-                                        index::LastSynced::Keep,
-                                    )?;
-                                } else {
-                                    self.write_index(&ck, to, None, index::LastSynced::Keep)?;
-                                }
-                            }
-                            Ok(false) => {
-                                if path == *from {
-                                    let host = self.host_for(&checkout_id, from)?;
-                                    if current.is_none()
-                                        && meta::still_present(&host)
-                                            .map_err(SlaveError::io(&host))?
-                                    {
-                                        preserve_recreated = true;
-                                    } else if let Observation::Present(live) =
-                                        meta::observe_path(&host).map_err(SlaveError::io(&host))?
-                                    {
-                                        let ck = self.checkout(&checkout_id)?.id.clone();
-                                        self.index_ancestors(
-                                            &checkout_id,
-                                            from,
-                                            index::LastSynced::Keep,
-                                        )?;
-                                        self.write_index(
-                                            &ck,
-                                            from,
-                                            Some(live.as_meta()),
-                                            index::LastSynced::Keep,
-                                        )?;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                if path != *to {
-                                    self.remove_path_with_policy(
-                                        &checkout_id,
-                                        to,
-                                        SidecarPolicy::AlwaysIfDiffers,
-                                    )?;
-                                }
-                            }
-                        }
+            (op, TransferOutcome::Rejected(current)) => {
+                self.settle_outbound_reject(id, op, &path, current)
+            }
+            (op, TransferOutcome::Failed(failure)) => {
+                let (checkout_id, was_recovery) = match op {
+                    PendingOperation::Inbound { .. } => unreachable!(),
+                    PendingOperation::Announce { checkout_id, .. }
+                    | PendingOperation::Delete { checkout_id, .. }
+                    | PendingOperation::Rename { checkout_id, .. } => {
+                        let claim = self.outbound.take_claim_by_id(id);
+                        debug_assert!(!matches!(claim, ResolvedClaim::None));
+                        (checkout_id, false)
                     }
-                    ResolvedClaim::Delete { dir_basis, .. } => {
-                        if let Some(prev) = dir_basis {
-                            if let Some(new_basis) = should_retry_dir_mtime_cas(
-                                prev.basis,
-                                prev.mode,
-                                prev.retried,
-                                current.as_ref(),
-                            ) {
-                                let host = self.host_for(&checkout_id, &path)?;
-                                if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                                    let retry_id = self.alloc_transfer_id();
-                                    self.outbound.record_delete_dir_retry(
-                                        retry_id,
-                                        &checkout_id,
-                                        path.clone(),
+                    PendingOperation::Recovery { checkout_id, .. } => {
+                        let was_recovery = self.note_recovery_op_finished(&checkout_id, id);
+                        debug_assert!(was_recovery);
+                        (checkout_id, was_recovery)
+                    }
+                };
+                self.settle_outbound_failure(&checkout_id, failure, was_recovery)
+            }
+        }
+    }
+
+    fn write_accepted_last_synced(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        node: Option<FileNode>,
+    ) -> Result<(), SlaveError> {
+        let content = match node {
+            Some(accepted) => self.meta(checkout_id, path)?.and_then(|local| {
+                (file_node(&local) == accepted).then_some(local.content_hash())
+            }),
+            None => None,
+        };
+        self.write_last_synced(checkout_id, path, node, content)
+    }
+
+    fn settle_outbound_reject(
+        &mut self,
+        id: TransferId,
+        op: PendingOperation,
+        result_path: &CanonicalPath,
+        current: Option<FileMetadata>,
+    ) -> Result<SlaveStep, SlaveError> {
+        let (checkout_id, target_path, claim, was_recovery) = match op {
+            PendingOperation::Inbound { .. } => unreachable!(),
+            PendingOperation::Announce { checkout_id, path } => {
+                let claim = self.outbound.take_claim_by_id(id);
+                debug_assert!(matches!(claim, ResolvedClaim::Announce { .. }));
+                (checkout_id, path, claim, false)
+            }
+            PendingOperation::Delete { checkout_id, path } => {
+                let claim = self.outbound.take_claim_by_id(id);
+                debug_assert!(matches!(claim, ResolvedClaim::Delete { .. }));
+                (checkout_id, path, claim, false)
+            }
+            PendingOperation::Rename {
+                checkout_id,
+                from,
+                to,
+            } => {
+                let claim = self.outbound.take_claim_by_id(id);
+                debug_assert!(matches!(claim, ResolvedClaim::Rename { .. }));
+                let target_path = if *result_path == from { from } else { to };
+                (checkout_id, target_path, claim, false)
+            }
+            PendingOperation::Recovery { checkout_id, path } => {
+                let was_recovery = self.note_recovery_op_finished(&checkout_id, id);
+                debug_assert!(was_recovery);
+                (checkout_id, path, ResolvedClaim::None, was_recovery)
+            }
+        };
+        if !self.checkouts.contains_key(&checkout_id)
+            || self.is_inbound_blocked(&checkout_id, &target_path)
+        {
+            let out = if was_recovery {
+                self.maybe_emit_convergence_reports()?
+            } else {
+                Vec::new()
+            };
+            return Ok(SlaveStep::Reply(Reply::Send(out)));
+        }
+        let mut preserve_recreated = false;
+        match &claim {
+            ResolvedClaim::Rename {
+                from,
+                to,
+                from_dir,
+                ..
+            } => {
+                if target_path == *from {
+                    if let Some((prev, to_new)) = from_dir {
+                        if let Some(new_basis) = should_retry_dir_mtime_cas(
+                            prev.basis,
+                            prev.mode,
+                            prev.retried,
+                            current.as_ref(),
+                        ) {
+                            let from_host = self.host_for(&checkout_id, from)?;
+                            let to_host = self.host_for(&checkout_id, to)?;
+                            let from_gone = meta::probe_presence(&from_host)
+                                .map_err(SlaveError::io(&from_host))?
+                                == meta::PathPresence::Gone;
+                            let to_is_dir = fs::symlink_metadata(&to_host)
+                                .map(|m| m.file_type().is_dir())
+                                .unwrap_or(false);
+                            if from_gone && to_is_dir {
+                                let retry_id = self.alloc_transfer_id();
+                                self.register_rename(
+                                    retry_id,
+                                    &checkout_id,
+                                    from.clone(),
+                                    to.clone(),
+                                    Some((
                                         DirCasBasis {
                                             basis: new_basis,
                                             mode: prev.mode,
                                             retried: true,
                                         },
-                                    );
-                                    let mut msgs = vec![ProtocolMessage::Delete {
-                                        transfer_id: retry_id,
-                                        checkout_id,
-                                        path,
-                                        basis: new_basis,
-                                    }];
-                                    msgs.extend(self.pump_outbound_to_pending()?);
-                                    return Ok(SlaveStep::Reply(Reply::Send(msgs)));
-                                }
+                                        to_new.clone(),
+                                    )),
+                                );
+                                let mut msgs = vec![ProtocolMessage::Rename {
+                                    transfer_id: retry_id,
+                                    checkout_id,
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                    from_basis: new_basis,
+                                    to_new: to_new.clone(),
+                                }];
+                                msgs.extend(self.pump_outbound_to_pending()?);
+                                return Ok(SlaveStep::Reply(Reply::Send(msgs)));
                             }
                         }
-                        if current.is_none() {
-                            let host = self.host_for(&checkout_id, &path)?;
-                            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                    }
+                }
+                match self.undo_rename_disk(&checkout_id, from, to) {
+                    Ok(true) => {
+                        let moved = self.meta(&checkout_id, to)?;
+                        let ck = self.checkout(&checkout_id)?.id.clone();
+                        if let Some(moved) = moved {
+                            self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
+                            self.rename_index(&ck, to, from, &moved, index::LastSynced::Keep)?;
+                        } else {
+                            self.write_index(&ck, to, None, index::LastSynced::Keep)?;
+                        }
+                    }
+                    Ok(false) => {
+                        if target_path == *from {
+                            let host = self.host_for(&checkout_id, from)?;
+                            if current.is_none()
+                                && meta::still_present(&host).map_err(SlaveError::io(&host))?
+                            {
                                 preserve_recreated = true;
+                            } else if let Observation::Present(live) =
+                                meta::observe_path(&host).map_err(SlaveError::io(&host))?
+                            {
+                                let ck = self.checkout(&checkout_id)?.id.clone();
+                                self.index_ancestors(
+                                    &checkout_id,
+                                    from,
+                                    index::LastSynced::Keep,
+                                )?;
+                                self.write_index(
+                                    &ck,
+                                    from,
+                                    Some(live.as_meta()),
+                                    index::LastSynced::Keep,
+                                )?;
                             }
                         }
                     }
-                    ResolvedClaim::Announce { .. } | ResolvedClaim::None => {}
+                    Err(_) => {
+                        if target_path != *to {
+                            self.remove_path_with_policy(
+                                &checkout_id,
+                                to,
+                                SidecarPolicy::AlwaysIfDiffers,
+                            )?;
+                        }
+                    }
                 }
-                if preserve_recreated {
-                    self.write_last_synced(&checkout_id, &path, None, None)?;
-                    self.outbound
-                        .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
-                    let out = self.pump_outbound_to_pending()?;
-                    return Ok(SlaveStep::Reply(Reply::Send(out)));
-                }
-                let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
-                self.outbound
-                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
-                let step = match current {
-                    None => {
-                        self.remove_path_with_policy(
-                            &checkout_id,
-                            &path,
-                            SidecarPolicy::AlwaysIfDiffers,
-                        )?;
-                        SlaveStep::Reply(Reply::Send(Vec::new()))
-                    }
-                    Some(winner) => {
-                        self.apply_new(&checkout_id, path, winner, SidecarPolicy::AlwaysIfDiffers)?
-                    }
-                };
-                let pumped = self.pump_outbound_to_pending()?;
-                if pumped.is_empty() {
-                    return Ok(step);
-                }
-                Ok(match step {
-                    SlaveStep::Reply(Reply::Send(mut msgs)) => {
-                        msgs.extend(pumped);
-                        SlaveStep::Reply(Reply::Send(msgs))
-                    }
-                    SlaveStep::Signature { job, mut also_send } => {
-                        also_send.extend(pumped);
-                        SlaveStep::Signature { job, also_send }
-                    }
-                    other => other,
-                })
             }
-            TransferOutcome::Failed(failure) => match failure {
-                TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
-                    self.outbound.clear_outbound_checkout(&checkout_id);
-                    self.invalidate_hash_checkout(&checkout_id);
-                    Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
-                }
-                TransferFailure::Wiping => {
-                    let out = self.maybe_emit_convergence_reports()?;
-                    Ok(SlaveStep::Reply(Reply::Send(out)))
-                }
-                TransferFailure::KeepLive
-                | TransferFailure::SizeMismatch { .. }
-                | TransferFailure::MissingHash
-                | TransferFailure::UnknownTransfer
-                | TransferFailure::DirNotEmpty
-                | TransferFailure::InvalidRename
-                | TransferFailure::InvalidRoot
-                | TransferFailure::OutsideCentral
-                | TransferFailure::ReservedName
-                | TransferFailure::NoSession
-                | TransferFailure::UnknownCheckout
-                | TransferFailure::Other { .. } => {
-                    let mut out = self.pump_outbound_to_pending()?;
-                    if was_recovery_op {
-                        out.extend(self.maybe_emit_convergence_reports()?);
+            ResolvedClaim::Delete { dir_basis, .. } => {
+                if let Some(prev) = dir_basis {
+                    if let Some(new_basis) = should_retry_dir_mtime_cas(
+                        prev.basis,
+                        prev.mode,
+                        prev.retried,
+                        current.as_ref(),
+                    ) {
+                        let host = self.host_for(&checkout_id, &target_path)?;
+                        if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                            let retry_id = self.alloc_transfer_id();
+                            self.register_delete_dir_retry(
+                                retry_id,
+                                &checkout_id,
+                                target_path.clone(),
+                                DirCasBasis {
+                                    basis: new_basis,
+                                    mode: prev.mode,
+                                    retried: true,
+                                },
+                            );
+                            let mut msgs = vec![ProtocolMessage::Delete {
+                                transfer_id: retry_id,
+                                checkout_id,
+                                path: target_path,
+                                basis: new_basis,
+                            }];
+                            msgs.extend(self.pump_outbound_to_pending()?);
+                            return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                        }
                     }
-                    Ok(SlaveStep::Reply(Reply::Send(out)))
                 }
-            },
+                if current.is_none() {
+                    let host = self.host_for(&checkout_id, &target_path)?;
+                    if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                        preserve_recreated = true;
+                    }
+                }
+            }
+            ResolvedClaim::Announce { .. } | ResolvedClaim::None => {}
+        }
+        if preserve_recreated {
+            self.write_last_synced(&checkout_id, &target_path, None, None)?;
+            self.outbound
+                .mark_dirty(&checkout_id, target_path, DirtyMode::CHANGED);
+            let out = self.pump_outbound_to_pending()?;
+            return Ok(SlaveStep::Reply(Reply::Send(out)));
+        }
+        let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
+        self.outbound
+            .clear_dirty_for_path(&checkout_id, &target_path, keep_strict_descendants);
+        let step = match current {
+            None => {
+                self.remove_path_with_policy(
+                    &checkout_id,
+                    &target_path,
+                    SidecarPolicy::AlwaysIfDiffers,
+                )?;
+                SlaveStep::Reply(Reply::Send(Vec::new()))
+            }
+            Some(winner) => self.apply_new(
+                &checkout_id,
+                target_path,
+                winner,
+                SidecarPolicy::AlwaysIfDiffers,
+            )?,
+        };
+        let pumped = self.pump_outbound_to_pending()?;
+        if pumped.is_empty() {
+            return Ok(step);
+        }
+        Ok(match step {
+            SlaveStep::Reply(Reply::Send(mut msgs)) => {
+                msgs.extend(pumped);
+                SlaveStep::Reply(Reply::Send(msgs))
+            }
+            SlaveStep::Signature { job, mut also_send } => {
+                also_send.extend(pumped);
+                SlaveStep::Signature { job, also_send }
+            }
+            other => other,
+        })
+    }
+
+    fn settle_outbound_failure(
+        &mut self,
+        checkout_id: &str,
+        failure: TransferFailure,
+        was_recovery: bool,
+    ) -> Result<SlaveStep, SlaveError> {
+        match failure {
+            TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
+                self.clear_outbound_checkout(checkout_id);
+                self.invalidate_hash_checkout(checkout_id);
+                Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
+            }
+            TransferFailure::Wiping => {
+                let out = self.maybe_emit_convergence_reports()?;
+                Ok(SlaveStep::Reply(Reply::Send(out)))
+            }
+            TransferFailure::KeepLive
+            | TransferFailure::SizeMismatch { .. }
+            | TransferFailure::MissingHash
+            | TransferFailure::UnknownTransfer
+            | TransferFailure::DirNotEmpty
+            | TransferFailure::InvalidRename
+            | TransferFailure::InvalidRoot
+            | TransferFailure::OutsideCentral
+            | TransferFailure::ReservedName
+            | TransferFailure::NoSession
+            | TransferFailure::UnknownCheckout
+            | TransferFailure::Other { .. } => {
+                let mut out = self.pump_outbound_to_pending()?;
+                if was_recovery {
+                    out.extend(self.maybe_emit_convergence_reports()?);
+                }
+                Ok(SlaveStep::Reply(Reply::Send(out)))
+            }
         }
     }
 
@@ -1808,4 +2189,396 @@ fn reject_resolved_locals(locals: &HashMap<String, PathBuf>) -> Result<(), Slave
 
 fn is_reserved(central: &CanonicalPath, path: &CanonicalPath) -> bool {
     strip_central(central, path).is_ok_and(|relative| relative.has_reserved_root_name())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::config::{CheckoutConfig, SlaveConfig, TransportKind};
+    use crate::keys::format_hex_key;
+    use crate::protocol::{BulkEncoding, BulkHeader};
+    use crate::recovery::WireRecoveryKind;
+    use crate::tune::TuneSpec;
+    use crate::watch::LocalEvent;
+
+    fn p(raw: &str) -> CanonicalPath {
+        CanonicalPath::parse(raw).expect("valid canonical path")
+    }
+
+    fn open_test_slave(dir: &Path, checkouts: &[(&str, &str, PathBuf)]) -> Slave {
+        let cfg = SlaveConfig {
+            slave_id: "unit-slave".into(),
+            master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
+            slave_key_path: dir.join("slave.key").to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&[0x11; 32])],
+            db_path: dir.join("cache.redb").to_string_lossy().into_owned(),
+            log_level: "debug".into(),
+            max_checkouts_per_slave: 100,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 60,
+            status_interval_seconds: 0,
+            control_socket: None,
+            control_socket_mode: None,
+            checkouts: checkouts
+                .iter()
+                .map(|(id, central, local)| CheckoutConfig {
+                    id: (*id).into(),
+                    central: (*central).into(),
+                    local: local.to_string_lossy().into_owned(),
+                })
+                .collect(),
+            tune: TuneSpec::default(),
+        };
+        let toml_path = dir.join("slave.toml");
+        fs::write(&toml_path, cfg.to_toml().unwrap()).unwrap();
+        fs::set_permissions(&toml_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = LoadedSlave::load(&toml_path).unwrap();
+        Slave::open(loaded, RedbStorage::in_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn pending_operation_registry_stays_synced_across_all_lifecycles_and_cancellations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let docs_dir = tmp.path().join("docs");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+        let mut slave = open_test_slave(
+            tmp.path(),
+            &[("src", "/src", src_dir.clone()), ("docs", "/docs", docs_dir.clone())],
+        );
+        slave.assert_operation_invariants();
+
+        // 1. Announce + dir-mtime Delete retry + multi-path subtree Delete.
+        fs::create_dir_all(src_dir.join("d")).unwrap();
+        fs::write(src_dir.join("d/a.txt"), b"hello").unwrap();
+        let out = slave
+            .note_local_batch(
+                "src",
+                [
+                    LocalEvent::Changed(p("/src/d")),
+                    LocalEvent::Changed(p("/src/d/a.txt")),
+                ],
+            )
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert_eq!(out.len(), 2);
+        for msg in out {
+            let ProtocolMessage::FileAnnounce {
+                transfer_id,
+                checkout_id,
+                path,
+                new,
+                ..
+            } = msg
+            else {
+                panic!("expected FileAnnounce, got {msg:?}");
+            };
+            slave
+                .handle(ProtocolMessage::transfer_accepted(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    Some(file_node(&new)),
+                ))
+                .unwrap();
+            slave.assert_operation_invariants();
+        }
+        assert!(slave.operations.is_empty());
+
+        // Subtree delete produces 2 TransferIds under one Delete claim; dir-mtime CAS retry registers a 3rd.
+        let dir_meta = slave.meta("src", &p("/src/d")).unwrap().unwrap();
+        fs::remove_dir_all(src_dir.join("d")).unwrap();
+        let del_msgs = slave
+            .note_local("src", LocalEvent::Removed(p("/src/d")))
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert_eq!(del_msgs.len(), 2);
+        let (child_id, dir_id) = match (&del_msgs[0], &del_msgs[1]) {
+            (
+                ProtocolMessage::Delete { transfer_id: cid, path: cp, .. },
+                ProtocolMessage::Delete { transfer_id: did, path: dp, .. },
+            ) if cp == &p("/src/d/a.txt") && dp == &p("/src/d") => (*cid, *did),
+            other => panic!("expected child then dir Delete, got {other:?}"),
+        };
+        slave
+            .handle(ProtocolMessage::transfer_accepted(
+                child_id,
+                "src",
+                p("/src/d/a.txt"),
+                None,
+            ))
+            .unwrap();
+        slave.assert_operation_invariants();
+
+        // Trigger dir-mtime CAS retry on /src/d delete.
+        let newer_dir = FileMetadata::directory(dir_meta.mtime_ns() + 10_000, dir_meta.mode());
+        let Reply::Send(retry_msgs) = slave
+            .handle(ProtocolMessage::transfer_rejected(
+                dir_id,
+                "src",
+                p("/src/d"),
+                Some(newer_dir),
+            ))
+            .unwrap()
+        else {
+            panic!("expected retry Delete");
+        };
+        slave.assert_operation_invariants();
+        let retry_del_id = match &retry_msgs[..] {
+            [ProtocolMessage::Delete { transfer_id, path, .. }] if path == &p("/src/d") => {
+                *transfer_id
+            }
+            other => panic!("expected retry Delete, got {other:?}"),
+        };
+        assert_ne!(retry_del_id, dir_id);
+        slave
+            .handle(ProtocolMessage::transfer_accepted(
+                retry_del_id,
+                "src",
+                p("/src/d"),
+                None,
+            ))
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert!(slave.operations.is_empty());
+
+        // 2. Rename + dir-mtime Rename retry.
+        fs::create_dir_all(src_dir.join("r1")).unwrap();
+        let r_out = slave
+            .note_local("src", LocalEvent::Changed(p("/src/r1")))
+            .unwrap();
+        let ProtocolMessage::FileAnnounce {
+            transfer_id: r_ann_id,
+            new: r_meta,
+            ..
+        } = &r_out[0]
+        else {
+            panic!("expected dir FileAnnounce");
+        };
+        slave
+            .handle(ProtocolMessage::transfer_accepted(
+                *r_ann_id,
+                "src",
+                p("/src/r1"),
+                Some(file_node(r_meta)),
+            ))
+            .unwrap();
+        fs::rename(src_dir.join("r1"), src_dir.join("r2")).unwrap();
+        let ren_out = slave
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/r1"),
+                    to: p("/src/r2"),
+                },
+            )
+            .unwrap();
+        slave.assert_operation_invariants();
+        let ren_id = match &ren_out[..] {
+            [ProtocolMessage::Rename { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected Rename, got {other:?}"),
+        };
+        let newer_r = FileMetadata::directory(r_meta.mtime_ns() + 20_000, r_meta.mode());
+        let Reply::Send(ren_retry) = slave
+            .handle(ProtocolMessage::transfer_rejected(
+                ren_id,
+                "src",
+                p("/src/r1"),
+                Some(newer_r),
+            ))
+            .unwrap()
+        else {
+            panic!("expected retry Rename");
+        };
+        slave.assert_operation_invariants();
+        let retry_ren_id = match &ren_retry[..] {
+            [ProtocolMessage::Rename { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected retry Rename, got {other:?}"),
+        };
+        slave
+            .handle(ProtocolMessage::transfer_accepted(
+                retry_ren_id,
+                "src",
+                p("/src/r2"),
+                Some(file_node(r_meta)),
+            ))
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert!(slave.operations.is_empty());
+
+        // 3. Recovery op registration + epoch switch / abort / clear_outbound_checkout / reload removal.
+        let (_, _) = slave
+            .arm_source_recovery("src", Some(p("/src")), Some("rec-unit0001".into()))
+            .unwrap();
+        slave.assert_operation_invariants();
+        let ep1 = EpochId::from_bytes([0x11; 16]);
+        slave
+            .handle(ProtocolMessage::RecoveryState {
+                entries: vec![RecoveryEntry::recovering(
+                    p("/src"),
+                    ep1,
+                    1,
+                    Some("src".into()),
+                )],
+            })
+            .unwrap();
+        slave.assert_operation_invariants();
+
+        // Write a file while active recovery source -> emits RecoveryPush and registers Recovery op.
+        fs::write(src_dir.join("rec.txt"), b"rec-v1").unwrap();
+        let rec_msgs = slave
+            .note_local("src", LocalEvent::Changed(p("/src/rec.txt")))
+            .unwrap();
+        slave.assert_operation_invariants();
+        let rec_id = match &rec_msgs[..] {
+            [ProtocolMessage::RecoveryPush { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected RecoveryPush, got {other:?}"),
+        };
+        assert!(matches!(
+            slave.operations.get(&rec_id),
+            Some(PendingOperation::Recovery { checkout_id, path })
+                if checkout_id == "src" && path == &p("/src/rec.txt")
+        ));
+
+        // Switching to a new epoch drops prior epoch's Recovery op cleanly from operations.
+        let ep2 = EpochId::from_bytes([0x22; 16]);
+        slave
+            .handle(ProtocolMessage::RecoveryState {
+                entries: vec![RecoveryEntry::recovering(
+                    p("/src"),
+                    ep2,
+                    2,
+                    Some("src".into()),
+                )],
+            })
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert!(!slave.operations.contains_key(&rec_id));
+
+        // Start an inbound transfer on docs and an outbound announce on docs, then trigger RecoveryInProgress.
+        let incoming = FileMetadata::file(4, 1_700_000_000_000, 0o100644, meta::hash_bytes(b"body"));
+        let Reply::Send(in_msgs) = slave
+            .handle(ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
+                checkout_id: "docs".into(),
+                path: p("/docs/in.txt"),
+                new: incoming.clone(),
+                basis: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected SignatureRequest");
+        };
+        let in_id = match &in_msgs[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+        fs::write(docs_dir.join("out1.txt"), b"o1").unwrap();
+        fs::write(docs_dir.join("out2.txt"), b"o2").unwrap();
+        let out_msgs = slave
+            .note_local_batch(
+                "docs",
+                [
+                    LocalEvent::Changed(p("/docs/out1.txt")),
+                    LocalEvent::Changed(p("/docs/out2.txt")),
+                ],
+            )
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert_eq!(out_msgs.len(), 2);
+        let (o1_id, o1_path) = match &out_msgs[0] {
+            ProtocolMessage::FileAnnounce {
+                transfer_id, path, ..
+            } => (*transfer_id, path.clone()),
+            other => panic!("expected FileAnnounce, got {other:?}"),
+        };
+        let o2_id = match &out_msgs[1] {
+            ProtocolMessage::FileAnnounce { transfer_id, .. } => *transfer_id,
+            other => panic!("expected FileAnnounce, got {other:?}"),
+        };
+        // RecoveryInProgress on o1 clears ALL steady outbound ops on docs (including o2), while keeping inbound in_id.
+        slave
+            .handle(ProtocolMessage::transfer_failed(
+                o1_id,
+                "docs",
+                o1_path,
+                TransferFailure::RecoveryInProgress,
+            ))
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert!(!slave.operations.contains_key(&o1_id));
+        assert!(!slave.operations.contains_key(&o2_id));
+        assert!(slave.operations.contains_key(&in_id));
+
+        // Local terminal bulk failure (KeepLive) removes inbound op cleanly.
+        let corrupt_hdr = BulkHeader {
+            transfer_id: in_id,
+            checkout_id: "docs".into(),
+            path: p("/docs/in.txt"),
+            want_hash: incoming.content_hash(),
+            encoding: BulkEncoding::Whole,
+            size: 3,
+        };
+        slave.apply_bulk(corrupt_hdr.clone(), b"bad").unwrap();
+        slave.assert_operation_invariants();
+        assert!(slave.operations.contains_key(&in_id));
+        slave.apply_bulk(corrupt_hdr, b"bad").unwrap();
+        slave.assert_operation_invariants();
+        assert!(!slave.operations.contains_key(&in_id));
+
+        // Abort active recovery epoch and verify invariants + empty operations.
+        slave
+            .handle(ProtocolMessage::RecoveryState {
+                entries: vec![RecoveryEntry {
+                    prefix: p("/src"),
+                    epoch_id: ep2,
+                    seq: 2,
+                    kind: WireRecoveryKind::Aborted,
+                }],
+            })
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert!(slave.operations.is_empty());
+
+        // Reload removing a checkout drops any active operations for that checkout cleanly.
+        fs::write(docs_dir.join("drop.txt"), b"bye").unwrap();
+        let drop_msgs = slave
+            .note_local("docs", LocalEvent::Changed(p("/docs/drop.txt")))
+            .unwrap();
+        assert_eq!(drop_msgs.len(), 1);
+        slave.assert_operation_invariants();
+        let next_cfg_path = tmp.path().join("slave-next.toml");
+        let next_cfg = SlaveConfig {
+            slave_id: "unit-slave".into(),
+            master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
+            slave_key_path: tmp.path().join("slave.key").to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&[0x11; 32])],
+            db_path: tmp.path().join("cache.redb").to_string_lossy().into_owned(),
+            log_level: "debug".into(),
+            max_checkouts_per_slave: 100,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 60,
+            status_interval_seconds: 0,
+            control_socket: None,
+            control_socket_mode: None,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: src_dir.to_string_lossy().into_owned(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        fs::write(&next_cfg_path, next_cfg.to_toml().unwrap()).unwrap();
+        fs::set_permissions(&next_cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        slave
+            .reload(LoadedSlave::load(&next_cfg_path).unwrap())
+            .unwrap();
+        slave.assert_operation_invariants();
+        assert!(slave.operations.is_empty());
+    }
 }

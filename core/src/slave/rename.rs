@@ -284,7 +284,7 @@ impl Slave {
             )
         });
         let transfer_id = self.alloc_transfer_id();
-        self.outbound.record_rename(
+        self.register_rename(
             transfer_id,
             checkout_id,
             from.clone(),

@@ -695,7 +695,7 @@ impl Slave {
                             && !found.is_dir()
                         {
                             let del_id = self.alloc_transfer_id();
-                            self.note_recovery_op_started(checkout_id, del_id);
+                            self.register_recovery_op(del_id, checkout_id, child_path.clone());
                             plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id: del_id,
                                 checkout_id: checkout_id.into(),
@@ -705,7 +705,7 @@ impl Slave {
                             });
                         }
                         let push_id = self.alloc_transfer_id();
-                        self.note_recovery_op_started(checkout_id, push_id);
+                        self.register_recovery_op(push_id, checkout_id, child_path.clone());
                         let is_dir = found.is_dir();
                         plan.send.push(ProtocolMessage::RecoveryPush {
                             transfer_id: push_id,
@@ -736,7 +736,7 @@ impl Slave {
                         }
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();
-                            self.note_recovery_op_started(checkout_id, transfer_id);
+                            self.register_recovery_op(transfer_id, checkout_id, child_path.clone());
                             plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id,
                                 checkout_id: checkout_id.into(),
@@ -761,7 +761,7 @@ impl Slave {
                     plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
                 } else {
                     let transfer_id = self.alloc_transfer_id();
-                    self.note_recovery_op_started(checkout_id, transfer_id);
+                    self.register_recovery_op(transfer_id, checkout_id, child_path.clone());
                     plan.send.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.into(),

@@ -4,7 +4,7 @@ use arborsync_core::LocalEvent;
 use arborsync_core::merkle::{empty_dir_node, file_node};
 use arborsync_core::meta::hash_bytes;
 use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
-use arborsync_core::protocol::{ProtocolMessage, TransferId};
+use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::recovery::{AppliedEpochRecord, ClearedEpoch, EpochId};
 use arborsync_core::slave::RescanStat;
 use arborsync_core::storage::CheckoutId;
@@ -123,10 +123,16 @@ fn dir_list_does_not_delete_while_rescan_is_still_walking() {
 fn dir_list_skips_delete_when_cas_accept_landed_after_the_request() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    let new = slave.seed_remote_file("src", "/src/hello.txt", b"hello");
+    sandbox.tree(&slave.local("src")).file("hello.txt", b"hello");
+    let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let (id, new) = match &out[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }] => (*transfer_id, new.clone()),
+        other => panic!("expected FileAnnounce, got {other:?}"),
+    };
 
     slave.send(root_ack("src", "/src", false, empty_dir_node().into()));
-    slave.send(cas_accept(TransferId::NONE, "src", "/src/hello.txt", Some(file_node(&new))));
+    slave.send(cas_accept(id, "src", "/src/hello.txt", Some(file_node(&new))));
+    assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(file_node(&new)));
     assert!(slave.send(empty_list("/src")).iter().all(|m| !matches!(m, ProtocolMessage::Delete { .. })));
     assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_some());
 

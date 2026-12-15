@@ -334,24 +334,14 @@ impl Slave {
             match self.outbound_mode(&row.checkout_id, &row.path) {
                 OutboundMode::Steady => {
                     let transfer_id = self.alloc_transfer_id();
-                    if let Some(claim_id) = row.claim_id {
-                        self.outbound.promote_staged_to_announce(
-                            claim_id,
-                            transfer_id,
-                            &row.checkout_id,
-                            row.path.clone(),
-                            row.found.kind(),
-                            row.found.content_hash(),
-                        );
-                    } else {
-                        self.outbound.record_announce(
-                            transfer_id,
-                            &row.checkout_id,
-                            row.path.clone(),
-                            row.found.kind(),
-                            row.found.content_hash(),
-                        );
-                    }
+                    self.register_announce(
+                        row.claim_id,
+                        transfer_id,
+                        &row.checkout_id,
+                        row.path.clone(),
+                        row.found.kind(),
+                        row.found.content_hash(),
+                    );
                     out.push(ProtocolMessage::FileAnnounce {
                         transfer_id,
                         checkout_id: row.checkout_id,
@@ -365,7 +355,7 @@ impl Slave {
                         self.outbound.release(claim_id);
                     }
                     let transfer_id = self.alloc_transfer_id();
-                    self.note_recovery_op_started(&row.checkout_id, transfer_id);
+                    self.register_recovery_op(transfer_id, &row.checkout_id, row.path.clone());
                     out.push(ProtocolMessage::RecoveryPush {
                         transfer_id,
                         checkout_id: row.checkout_id,
@@ -416,7 +406,7 @@ impl Slave {
                 self.write_index(&ck, path, None, index::LastSynced::Keep)?;
                 if policy.can_emit_recovery_delete {
                     let transfer_id = self.alloc_transfer_id();
-                    self.note_recovery_op_started(checkout_id, transfer_id);
+                    self.register_recovery_op(transfer_id, checkout_id, path.clone());
                     return Ok(vec![ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.into(),
@@ -463,9 +453,8 @@ impl Slave {
                 basis,
             });
         }
-        self.outbound
-            .record_delete(checkout_id, path.clone(), remaining);
         self.write_index(&ck, path, None, index::LastSynced::Keep)?;
+        self.register_delete(checkout_id, path.clone(), remaining);
         Ok(msgs)
     }
 }

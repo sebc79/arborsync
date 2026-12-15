@@ -11,8 +11,8 @@ use crate::protocol::{
 };
 
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, SidecarPolicy, Slave,
-    SlaveError, SlavePendingMeta, SlaveStep,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, PendingOperation, Reply,
+    SidecarPolicy, Slave, SlaveError, SlavePendingMeta, SlaveStep,
 };
 
 impl Slave {
@@ -69,6 +69,7 @@ impl Slave {
                 });
             if matches_pending {
                 self.remove_pending_inbound(key);
+                return Ok(ApplyBulkPlan::Done(Reply::Send(self.pump_and_report()?)));
             }
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
@@ -94,7 +95,10 @@ impl Slave {
     pub fn finish_apply_bulk(&mut self, outcome: ApplyBulkOutcome) -> Result<Reply, SlaveError> {
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
+                let removed = self.operations.remove(&entry.transfer_id);
+                debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
                 self.outbound.release(entry.extra.claim_id);
+                self.remove_pending_pull(&entry.checkout_id, &entry.path);
                 self.finish_verified(
                     &entry.checkout_id,
                     entry.path,
@@ -116,18 +120,39 @@ impl Slave {
                 checkout_id,
                 path,
                 failure,
-            } => {
-                if self.pending.get(&id).is_none() {
-                    self.outbound.release_inbound_transfer(id);
-                }
-                Ok(Reply::Send(vec![ProtocolMessage::transfer_failed(
-                    id,
-                    checkout_id,
-                    path,
-                    failure,
-                )]))
-            }
+            } => self.settle_local_inbound_failure(id, checkout_id, path, failure),
         }
+    }
+
+    fn settle_local_inbound_failure(
+        &mut self,
+        id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        failure: TransferFailure,
+    ) -> Result<Reply, SlaveError> {
+        let released = if self.pending.get(&id).is_none() {
+            let removed_op = self.remove_matching_inbound_operation(id, &checkout_id, &path);
+            let removed_lock = self.outbound.release_inbound_transfer(id);
+            debug_assert_eq!(removed_op, removed_lock);
+            removed_op || removed_lock
+        } else {
+            false
+        };
+        if released {
+            self.remove_pending_pull(&checkout_id, &path);
+        }
+        let mut out = vec![ProtocolMessage::transfer_failed(
+            id,
+            checkout_id,
+            path,
+            failure,
+        )];
+        if released {
+            out.extend(self.pump_outbound_to_pending()?);
+            out.extend(self.maybe_emit_convergence_reports()?);
+        }
+        Ok(Reply::Send(out))
     }
 
     fn accept_if_live_matches(
@@ -161,7 +186,7 @@ impl Slave {
         verified: apply::VerifiedContent,
     ) -> Result<Reply, SlaveError> {
         if self.is_inbound_blocked(checkout_id, &path) {
-            return Ok(Reply::Send(Vec::new()));
+            return Ok(Reply::Send(self.pump_and_report()?));
         }
         self.install_to_checkout(
             checkout_id,
@@ -255,13 +280,20 @@ impl Slave {
             transfer_id,
             transfer_id,
             checkout_id.into(),
-            path,
+            path.clone(),
             new,
             SlavePendingMeta {
                 sidecar_policy,
                 claim_id,
             },
             Instant::now(),
+        );
+        self.register_operation(
+            transfer_id,
+            PendingOperation::Inbound {
+                checkout_id: checkout_id.into(),
+                path,
+            },
         );
     }
 
@@ -271,7 +303,39 @@ impl Slave {
     ) -> Option<PendingEntry<SlavePendingMeta>> {
         let entry = self.pending.remove(&transfer_id)?;
         self.outbound.release(entry.extra.claim_id);
+        let removed = self.operations.remove(&transfer_id);
+        debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
         Some(entry)
+    }
+
+    pub(super) fn remove_consumed_pending_inbound(
+        &mut self,
+        transfer_id: TransferId,
+    ) -> Option<PendingEntry<SlavePendingMeta>> {
+        let entry = self.pending.remove(&transfer_id)?;
+        self.outbound.release(entry.extra.claim_id);
+        Some(entry)
+    }
+
+    fn remove_matching_inbound_operation(
+        &mut self,
+        transfer_id: TransferId,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> bool {
+        let matches = matches!(
+            self.operations.get(&transfer_id),
+            Some(PendingOperation::Inbound {
+                checkout_id: ck,
+                path: p,
+            }) if ck == checkout_id && p == path
+        );
+        if matches {
+            self.operations.remove(&transfer_id);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn drop_pending_checkout_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
@@ -283,9 +347,12 @@ impl Slave {
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
         if self.pending.len() > 0 {
             let outbound = &mut self.outbound;
-            self.pending.retain(|_, entry| {
+            let operations = &mut self.operations;
+            self.pending.retain(|&transfer_id, entry| {
                 if entry.checkout_id == checkout_id && prefix.covers(&entry.path) {
                     outbound.release(entry.extra.claim_id);
+                    let removed = operations.remove(&transfer_id);
+                    debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
                     false
                 } else {
                     true
@@ -308,9 +375,12 @@ impl Slave {
     pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {
         if self.pending.len() > 0 {
             let outbound = &mut self.outbound;
-            self.pending.retain(|_, entry| {
+            let operations = &mut self.operations;
+            self.pending.retain(|&transfer_id, entry| {
                 if entry.checkout_id == checkout_id {
                     outbound.release(entry.extra.claim_id);
+                    let removed = operations.remove(&transfer_id);
+                    debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
                     false
                 } else {
                     true
@@ -334,6 +404,10 @@ impl Slave {
         self.pending.clear();
         self.pending_pulls.clear();
         self.outbound.clear_all();
+        self.operations.clear();
+        for checkout in self.checkouts.values_mut() {
+            checkout.source_state.clear_pending_ops();
+        }
     }
 
     pub(super) fn insert_pending_pull(&mut self, checkout_id: &str, path: CanonicalPath) {
