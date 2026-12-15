@@ -26,13 +26,13 @@ checkouts = [
 |---|---|
 | `id` | Stable string. Unique on that slave. Index prefix. Not reused for a different `(central, local)` without a remove + add. |
 | `central` | Canonical prefix (`spec.md` §1). `/` is the full tree. |
-| `local` | Absolute host path. `canonicalize` (symlink resolve) runs at `Slave::open`, not at TOML parse. |
+| `local` | Absolute host path. Existing ancestors are resolved (`resolve_existing_ancestor`) at config parse, and `Slave::open` / reload canonicalizes again after creating missing roots. |
 
 The slave does **not** send `local` to the master. `Subscribe` carries `{ id, central }` only.
 
 ## Overlap
 
-- **Local:** forbidden. Reject config if two locals are equal or one is a parent of the other after comparing path components. `/opt/a` and `/opt/a/b` overlap. `/opt/a` and `/opt/ab` do not. Spec §3 wants this check after symlink-resolved canonicalize. As built, parse compares the tilde-expanded path before `open` resolves symlinks.
+- **Local:** forbidden. Reject config if two locals are equal or one is a parent of the other after comparing path components. `/opt/a` and `/opt/a/b` overlap. `/opt/a` and `/opt/ab` do not. Config parse resolves existing symlinked ancestors before checking `local_paths_overlap`, and `Slave::open` / checkout-add reload canonicalizes again after creating directories and rejects resolved overlap.
 - **Central:** allowed, including on the same slave. `/src` + `/` is the backup-plus-subset pattern. Inner mappings do **not** “win.” Each checkout is an independent replica of its prefix. The same canonical file may exist as two local files; apply is per `checkout_id`.
 - **Across slaves:** any number of slaves may map the same `central`.
 
@@ -48,7 +48,7 @@ Master keeps an in-memory trie of `(slave_id, checkout_id, central)` for connect
 
 ## Subscribe
 
-1. Slave completes Noise XX. Master now has the slave’s static public key and the ACL row (`spec.md` §4).
+1. Slave completes the mutual TLS 1.3 handshake (over QUIC or TCP). Master extracts the slave’s verified 32-byte Ed25519 public key from its leaf certificate SPKI and looks up the ACL row (`spec.md` §4).
 2. Slave opens the control stream, sends framed `Subscribe { slave_id, checkouts }`.
 3. `slave_id` must match the ACL row for that key. Each `central` must sit under at least one `allowed_prefixes` entry (same prefix rule). Count must be ≤ `max_checkouts_per_slave` (same name and default on both sides: 100).
 4. Central paths need not exist yet. Pre-subscribe is allowed; creates under the ACL succeed later.
@@ -60,7 +60,7 @@ Master keeps an in-memory trie of `(slave_id, checkout_id, central)` for connect
 ## Lifecycle
 
 - Disconnect: drop that slave’s in-memory interest. No payload queue.
-- Reconnect: new XX, `Subscribe`, `RootReport` / walk (`spec.md` §10).
+- Reconnect: new TLS 1.3 handshake, `Subscribe`, `EpochReport` (if applicable), `RootReport` / walk (`spec.md` §10).
 - Same `slave_id` already connected: the new session replaces the old.
 - Config watch: add/remove checkouts as above. Changing `id` or `central` is remove + add. Index delete and insert plus `cfg` assignment are one commit: overlap failure (or any `Err`) leaves the previous checkouts on disk and in memory.
 

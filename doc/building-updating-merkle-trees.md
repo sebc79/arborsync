@@ -38,9 +38,10 @@ DirNode  = BLAKE3(concat(entries))
 
 | Key | Value |
 |---|---|
-| `(checkout_id, file path)` in `meta` | `FileMetadata` |
-| `(checkout_id, dir path)` in `dir_nodes` | `DirNode` |
-| `(checkout_id, path)` in `last_synced` | last agreed `FileNode`, including directories |
+| `(checkout_id, path)` in `meta` | `FileMetadata` (`File \| Dir \| Symlink`, schema v2) |
+| `(checkout_id, dir path)` in `dir_nodes` | `DirNode` (32 bytes) |
+| `(checkout_id, parent dir, child name)` in `children` | `u8 kind \|\| 32-byte child FileNode/DirNode` |
+| `(checkout_id, path)` in `last_synced` | last agreed `FileNode` (32 bytes) or `FileNode \|\| content_hash` (64 bytes), including directories |
 
 Master uses `checkout_id = ""`. Cache **every** directory node, not a handful of “important” subtrees. The subtree root of a checkout is `dir_nodes[central]` (or the file’s `FileNode` if `central` names a file).
 
@@ -55,14 +56,14 @@ Master uses `checkout_id = ""`. Cache **every** directory node, not a handful of
 
 On a changed path `P` (file, symlink, or directory metadata):
 
-1. Re-read metadata; recompute `FileNode` or, for a directory, recompute `DirNode` from current children.
-2. Write `meta` (and new `DirNode` if `P` is a dir).
-3. Walk parents from `dirname(P)` to the tree root (checkout `central` on a slave; `/` on the master). For each parent, reload children from the index (not a full FS walk), recompute `DirNode`, write it. Master apply and slave announce keep those child lists in `DirChildren` after the first load so a long inbound copy or rescan does not `range_meta` the whole tree on every file. The first load of a directory still lists that directory's descendants. The scan stops before later siblings such as `/src2` after `/src`. The cache keeps children ordered by UTF-8 name and keeps the spec concat. A later sibling patches that child's 32-byte hash. One new child is spliced into the concat at its UTF-8 offset. A `commit_leaves` of more than one path, a delete, or a kind change marks the concat stale, and the commit rebuilds that directory once. Then the parent BLAKE3s the concat.
-4. Commit one write batch covering the leaf change and every ancestor `DirNode`. The slave holds hashed announces until 64 are ready or hashing workers are idle, then those announces share that batch.
+1. Re-read metadata; compute `FileNode` for files/symlinks (or keep directory metadata for a dir).
+2. Inside one `redb` ACID write batch (`commit_leaves` / `commit_leaves_with_dirs`), apply leaf `meta` puts/deletes and `last_synced` updates. Every `put_meta`, `del_meta`, `del_meta_prefix`, `put_dir_node`, and `del_dir_node` updates the parent-indexed `children` table atomically inside the same transaction.
+3. Sort affected directories deepest-first from each changed path's ancestors up to `/`. For each live dirty directory, scan only its direct-child range in `children` (`hash_dir_from_children`, already stored in raw UTF-8 name order), compute the new `DirNode` via `BLAKE3`, and write `dir_nodes` (which also updates that directory's entry in its parent's `children` row). Non-live directories have their `dir_nodes` row removed.
+4. Commit the single write batch covering all leaf mutations, `children` updates, ancestor `DirNode`s, and `last_synced`. Slave rescans and batched hashed announces (up to 64 ready or when hashing workers are idle) share a single `commit_leaves` batch.
 
-Insert: new `meta` row, then ancestor recompute.  
-Delete: remove `meta` (and `dir_nodes` if it was a dir, plus all descendants), then ancestor recompute.  
-Rename (same checkout, one debounce window): `commit_leaf` removes `from` (and its descendants if it was a directory), then inserts `to`. A directory rename walks the host tree under `to` and indexes the children that moved with `fs::rename`. Unpaired or cross-checkout rename is still two independent `commit_leaf` calls (Delete plus Create).
+Insert: new `meta` + `children` row, then ancestor recompute.  
+Delete: remove `meta`, `children`, and `dir_nodes` for the path (and descendants if it was a dir), then ancestor recompute.  
+Rename (same checkout, one debounce window): `index::rename_subtree` atomically remaps `from` and any indexed directory descendants to `to` in a single `redb` write batch, moving descendant `last_synced` rows and recomputing all affected `dir_nodes` and ancestors. Unpaired or cross-checkout rename stays independent Delete plus Create.
 
 No global leaf array, no “rebuild on insert.”
 
@@ -77,7 +78,7 @@ Given roots `A` and `B` for the same canonical directory path:
   - both present, hashes differ, both dirs → recurse;
   - both present, hashes differ, both files/symlinks → 3-way using `last_synced` (`spec.md` §10).
 
-This is the entire “difference narrowing” protocol. There is no Merkle inclusion proof and no `proof: Vec<u8>` field.
+This is the entire “difference narrowing” protocol (`rules::decide_under`, `rules::decide_child`, and `rules::roots_match_for_checkout` in `core/src/rules.rs`). Direct child lists are read straight from the `children` table with cursor pagination (`list_children_page`). There is no Merkle inclusion proof and no `proof: Vec<u8>` field.
 
 Complexity is O(directory entries touched + size of the symmetric difference), not O(log n) in the total file count. That is the correct bound for a path tree.
 
@@ -89,7 +90,7 @@ A flat global binary tree cannot make that equality hold. This encoding can.
 
 ## Integrity
 
-- After every committed batch, `DirNode(P)` must equal a recomputation from children in `meta` / `dir_nodes`. Debug builds check the directories that batch wrote. `arborsync recompute` walks the master index from `/` when an operator asks.
+- After every committed batch, `DirNode(P)` equals a recomputation from its direct children in `children` / `meta` / `dir_nodes` because all three tables update atomically in the same `redb` write transaction. For offline maintenance, `arborsync recompute` calls `index::recompute_all` to walk the master index from `/`, rewrite any missing, stale, or orphaned `dir_nodes`, and clear `last_synced` on leaves directly inside repaired directories.
 - A mismatched root is not “corrupt”; it is a reconcile trigger. Rebuild from the filesystem only when the index is unreadable (redb recovery failure). Then reconcile.
 
 ## Non-goals (struck from earlier drafts)

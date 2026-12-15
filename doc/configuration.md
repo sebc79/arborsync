@@ -14,16 +14,16 @@ Normative source: `spec.md` §14. TOML only. No YAML, no templating, no include 
 ```
 arborsync master [--config PATH]
 arborsync slave  [--config PATH]
-arborsync keygen [--out PATH]
+arborsync keygen --out PATH
 arborsync restore [--config PATH] --source DIR [--prefix /] [--pretend]
-arborsync recover <push|cancel|adopt-central|start|finish|abort|status|wait|epochs>
+arborsync recover <push|cancel|adopt-central|start|abort|status|wait|epochs>
 arborsync recompute [--config PATH]
 arborsync path [--config PATH] PATH
 ```
 
-`keygen` writes a 32-byte X25519 secret (0600) and prints the public key as `hex:` + 64 hex chars to stdout for pasting into the peer’s config.
-`recompute` loads a master config and rewrites directory hashes that do not match indexed children. It prints `recomputed directory hashes` when it writes, and `directory hashes already match` when it does not.
-`path` prints what that config’s index and the live disk know about one path. The argument is a host path under `central_root` or a checkout `local`, or a canonical path such as `/src/hello.txt`. A running daemon holds the index lock, so the command copies the file and prints `snapshot=copy`. The copy can miss a write that has not reached disk.
+`keygen` writes a 32-byte Ed25519 secret (`0600`) and prints the public key as `hex:` + 64 hex chars to stdout for pasting into the peer’s config.
+`recompute` loads a master config and rewrites directory hashes that do not match indexed children (`index::recompute_all`). It prints `recomputed directory hashes` when it writes, and `directory hashes already match` when it does not.
+`path` prints what that config’s index and the live disk know about one path. The argument is a host path under `central_root` or a checkout `local`, or a canonical path such as `/src/hello.txt`. When a daemon is running, `path` queries it over its Unix `control_socket` and prints `snapshot=daemon` (a single MVCC read transaction inside the daemon). When the daemon is offline, it falls back to `RedbStorage::open_existing` and prints `snapshot=live`. If the database is locked by another process and the control socket is unavailable, `path` exits with an actionable error.
 `master` and `slave` log that same public pin at startup after they read the secret file.
 
 ## Master
@@ -49,7 +49,7 @@ max_connection_attempts_per_minute = 60
 
 [[slaves]]
 id = "dev-alice"
-public_keys = ["hex:0123…"]          # 32-byte X25519 public, one or more
+public_keys = ["hex:0123…"]          # 32-byte Ed25519 public, one or more
 allowed_prefixes = ["/src", "/docs"]
 
 [[slaves]]
@@ -76,8 +76,6 @@ max_checkouts_per_slave = 100         # same name and default as the master
 watcher_debounce_ms = 200
 rescan_interval_seconds = 60          # at least 1
 status_interval_seconds = 5           # 0 disables, max 3600
-# peer_socket = "/var/cache/arborsync/peers.sock"
-# peer_socket_mode = "660"              # octal. Omitted means 660. Not a metrics port.
 # control_socket = "/var/cache/arborsync/control.sock"
 # control_socket_mode = "600"           # octal. Omitted means 600 (owner-only).
 
@@ -94,13 +92,11 @@ checkouts = [
 
 A `/` checkout on `dev-alice` is rejected (her ACL is `/src` and `/docs`). Full-replica and same-slave overlap checkouts go on `backup-1`.
 
-Required: `slave_id`, `master_addr`, `slave_key_path`, `master_public_keys`, `checkouts` (may be empty: the process idles until the config watch adds some).
+Required: `slave_id`, `master_addr`, `slave_key_path`, `master_public_keys`, `db_path` (`checkouts` may be omitted/empty: the process idles until the config watch adds some).
 
-`peer_socket` is optional. Omitted, the slave binds `peers.sock` beside `db_path`. `peer_socket_mode` is an octal string. Omitted, the mode is `0660`, so the slave's group can connect. `600` is owner-only. A client needs write permission on the socket. A leftover socket at that path is removed before bind. Bind failure is logged and sync continues. The socket is not a metrics port. Changing the path or the mode requires a restart.
+`control_socket` is optional on both master and slave. Omitted, each daemon binds `control.sock` beside its `db_path`. `control_socket_mode` is an octal string defaulting to `0600` (owner-only). `arborsync recover` and `arborsync path` use this local Unix socket to control live recoveries and inspect index state without editing TOML or restarting daemons. Changing `control_socket` or `control_socket_mode` requires a restart.
 
-`control_socket` is optional on both master and slave. Omitted, each daemon binds `control.sock` beside its `db_path`. `control_socket_mode` is an octal string defaulting to `0600` (owner-only). `arborsync recover` uses this local Unix socket to control live recoveries without editing TOML or restarting daemons. Changing `control_socket` or `control_socket_mode` requires a restart.
-
-`local` paths are created if missing (`0o755`) and canonicalized at `Slave::open`. Parse checks tilde-expanded paths and `canonicalize`s a local that already exists. `Slave::open` and checkout-add reload reject `LocalOverlap` on the resolved paths. `id` unique. `central` absolute canonical (see `subscriptions.md`).
+`local` paths are created if missing (`0o755`) and canonicalized at `Slave::open`. Config parse expands `~`, resolves existing symlinked ancestors (`resolve_existing_ancestor`), and checks `local_paths_overlap`; `Slave::open` and checkout-add reload canonicalize again and reject `LocalOverlap` on the resolved paths. `id` unique. `central` absolute canonical (see `subscriptions.md`).
 
 Reconnect backoff is hardcoded at 1 s, doubling, cap 60 s. `reconnect_initial_ms`, `reconnect_max_ms`, and the `quic_*` keys from older drafts are not parsed.
 
@@ -128,15 +124,15 @@ Both knobs apply on SIGHUP. Hash admission and leftover `kick` read `Loaded*` af
 
 ## Reload (SIGHUP)
 
-**Applied live:** `log_level`, `max_connection_attempts_per_minute`, `max_connections` (affects new accepts), `[[slaves]]` (add/remove rows, change `allowed_prefixes`, add rotation keys), slave `master_public_keys`, slave `checkouts` (add/remove per `spec.md` §3), debounce, rescan, and status intervals (the next window uses the new value), `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`. Watcher restart is only for debounce or rescan. A status interval change is read on the next tick. A worker or inflight change is read on the next hash admission or leftover `kick`.
+**Applied live:** `log_level`, `max_connection_attempts_per_minute`, `max_connections` (affects new accepts), `max_checkouts_per_slave` (enforced on the next `Subscribe`), `[[slaves]]` (add/remove rows, change `allowed_prefixes`, add/remove rotation keys — updates the live TLS `PeerAllowlist`), slave `master_public_keys`, slave `checkouts` (add/remove per `spec.md` §3), debounce, rescan, and status intervals (the next window uses the new value), `[tune.hashing].workers`, and slave `[tune.fulfill_parked].inflight`. Watcher restart is only for debounce or rescan. A status interval change is read on the next tick. A worker or inflight change is read on the next hash admission or leftover `kick`.
 
-**Requires restart:** `listen_addr`, `transport`, `db_path`, `central_root`, `master_addr`, `*_key_path`, `control_socket`, `control_socket_mode`, slave `slave_id`, slave `peer_socket`, and slave `peer_socket_mode`.
+**Requires restart:** `listen_addr`, `transport`, `db_path`, `central_root`, `master_addr`, `*_key_path`, `control_socket`, `control_socket_mode`, and slave `slave_id`.
 
 SIGHUP reloads this file. It does not start reconcile.
 
 The process watches the config file's parent directory for changes and applies the same reload path as SIGHUP. If watch setup fails (for example the parent is missing), it logs and retries with backoff until the watch is running. A later successful setup delivers config-change events. SIGHUP still reloads while the watch is down.
 
-Removing an ACL row disconnects that `slave_id` if connected. Tightening `allowed_prefixes` drops those checkouts from interest and leaves the QUIC session up. The slave is not sent `SubscribeReject`. Later `RootReport`s for those ids return `not_subscribed`.
+Removing an ACL row disconnects that `slave_id` if connected. Tightening `allowed_prefixes` drops those checkouts from interest and leaves the session up. The slave is not sent `SubscribeReject`. Later `RootReport`s for those ids return `not_subscribed`.
 
 ## Environment
 
@@ -149,7 +145,7 @@ No `ARBORSYNC_*` for keys or key paths.
 
 ## Permissions
 
-Config and key files are `0600`, owner = the daemon user. `write_static_key` sets `0600`. `LoadedMaster::load` / `LoadedSlave::load` reject any other config mode (`ConfigError::InsecureMode`). `parse` does not check mode. The process does not need root if it can read the tree, bind the UDP port, and write `db_path`.
+Config and key files are `0600`, owner = the daemon user. `write_static_key` sets `0600`. `LoadedMaster::load` / `LoadedSlave::load` reject any other config mode (`ConfigError::InsecureMode`). `parse` does not check mode. The process does not need root if it can read the tree, bind `listen_addr` (UDP and/or TCP), and write `db_path`.
 
 ## Enable the master on NixOS
 

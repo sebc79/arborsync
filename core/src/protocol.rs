@@ -9,7 +9,7 @@ use crate::recovery::{
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
-/// First Noise payload / preamble. Hyphae has no ALPN.
+/// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
 pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v1";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;

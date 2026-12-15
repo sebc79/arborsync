@@ -307,13 +307,8 @@ impl Master {
         jobs
     }
 
-    /// Re-send `SignatureRequest`s when this peer's gauge is fresh, idle, and
-    /// the origin-bytes row is older than one status interval.
-    ///
-    /// A finished bulk does not clear `pending` until apply. The slave drops a
-    /// second ask only while that ask is parked or in flight, so a row that
-    /// outlives the send stays stuck unless the master asks again. A gauge that
-    /// still names fulfill work, or no gauge at all, is left alone.
+    /// Re-send `SignatureRequest`s for pending origin-bytes rows that have no
+    /// active bulk stream in flight and have waited at least one re-ask interval.
     pub fn reask_idle(&mut self, peer: [u8; 32], now: Instant) -> Vec<ProtocolMessage> {
         self.plan_reask_idle(peer, now)
             .into_iter()

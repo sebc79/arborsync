@@ -2,7 +2,7 @@
 
 There are two ways to replace a central prefix from an authoritative copy:
 
-1. **Online recovery (`arborsync recover`)** — recommended when a slave already holds the authoritative checkout and central or other slaves have drifted. Runs over QUIC with no master downtime, no TOML edits, two-key mutual consent, dry-run preview, automatic sealing, live propagation to followers, and server-side epoch fencing against stale or newly added slaves.
+1. **Online recovery (`arborsync recover`)** — recommended when a slave already holds the authoritative checkout and central or other slaves have drifted. Runs over the live QUIC/TCP connection with no master downtime, no TOML edits, two-key mutual consent, automatic sealing on convergence, live propagation to followers, and server-side epoch fencing against stale or newly added slaves.
 2. **Offline directory restore (`arborsync restore`)** — for cold restores from a local backup archive on the master host while the master is stopped. Seals the same monotonic epoch table so stale slaves are fenced on reconnect.
 
 ---
@@ -11,10 +11,10 @@ There are two ways to replace a central prefix from an authoritative copy:
 
 ### How it protects your data
 
-- **Authoritative slave shield:** Once `arborsync recover push` runs on the authoritative slave, that checkout immediately refuses all central mutations (`FileAnnounce`, `Delete`, `Rename`, `CasReject`, bulk apply, and legacy `RestoreEpochs`) overlapping the prefix. The shield is persisted in `cache.redb` and survives disconnects, reconnects, reloads, and restarts until recovery seals or you run `arborsync recover cancel`.
+- **Authoritative slave shield:** Once `arborsync recover push` runs on the authoritative slave, that checkout immediately refuses all central mutations (`FileAnnounce`, `Delete`, `Rename`, `CasReject`, and bulk apply) overlapping the prefix. The shield is persisted in `cache.redb` and survives disconnects, reconnects, reloads, and restarts until recovery seals or you run `arborsync recover cancel`.
 - **Two-key consent (either order):** Neither side mutates anything until both the slave (`recover push`) and the master (`recover start`) agree on `(slave_id, checkout_id, prefix, token)`.
-- **Exclusive writer on master:** While recovery is active on `prefix`, master rejects steady-state writes (`FileAnnounce`, `Delete`, `Rename`, and in-flight bulks) from every other slave/checkout overlapping `prefix` (`recovery_in_progress`), and pauses central's own local watcher/rescan on `prefix`. Unrelated prefixes continue syncing normally.
-- **Live propagation + Merkle convergence:** Accepted recovery pushes and deletes fan out to connected followers immediately. When the authoritative slave proves Merkle convergence (fresh rescan complete, zero pending bulks/wipes, optional subtree root equal to central), master seals the epoch and broadcasts `Sealed` on a priority lane that is never dropped by fan-out backpressure.
+- **Exclusive writer on master:** While recovery is active on `prefix`, master rejects steady-state writes (`FileAnnounce`, `Delete`, `Rename`, and in-flight bulks) from every other slave/checkout overlapping `prefix` (`recovery_in_progress`), and pauses central's own local watcher/rescan on `prefix`. Steady-state and recovery writes share one unified `WriteAuthority` pipeline on master. Unrelated prefixes continue syncing normally.
+- **Live propagation + immediate auto-seal on Merkle convergence:** Accepted recovery pushes and deletes fan out to connected followers immediately. When the authoritative slave proves Merkle convergence (fresh rescan complete, zero pending bulks, optional subtree root equal to central), master immediately auto-seals the epoch and broadcasts `Sealed` on a priority lane that is never dropped by fan-out backpressure.
 - **Server-enforced epoch fencing:** Every sealed epoch has a random 128-bit `epoch_id` and monotonic `seq`. Until a slave proves Merkle convergence on that epoch, master rejects its writes with `epoch_unapplied` — blocking offline stale slaves (including ABA CAS races), old binaries that do not send `EpochReport`, VM snapshot rollbacks, and copied `cache.redb` files via dual verification (`slave_epochs` on master + `applied_recovery` on slave).
 - **Quarantine for brand-new non-empty checkouts:** A newly added checkout with no sync history under the recovered prefix behaves safely:
   - Empty local directory → automatically pulls central's recovered tree and unlocks.
@@ -32,16 +32,7 @@ arborsync recover push --checkout src
 
 The command immediately shields the checkout against central changes and prints a confirmation token and the exact `recover start` command to run on the master.
 
-#### 2. (Optional) Dry-run preview on master
-
-```bash
-arborsync recover start \
-  --slave dev-alice --checkout src --prefix /src --token rec-xxxxxxxx --dry-run
-```
-
-Walks the Merkle difference read-only and prints create/replace/delete counts and a sample of affected paths without modifying central or any slave.
-
-#### 3. Start recovery on master (and wait for convergence)
+#### 2. Start recovery on master (and wait for convergence)
 
 ```bash
 arborsync recover start \
@@ -49,20 +40,21 @@ arborsync recover start \
   --wait --include-connected-slaves
 ```
 
-- Omit `--wait` to return immediately and monitor with `arborsync recover status` or `arborsync recover wait --prefix /src --include-connected-slaves`.
-- Pass `--hold` to pause at `phase=converged` so you can inspect central before sealing manually with `arborsync recover finish --prefix /src`.
+- Omit `--wait` to return immediately and monitor with `arborsync recover status` or `arborsync recover wait --prefix /src --include-connected-slaves` (use `--timeout SECS` to bound waits; `0` waits forever).
+- Pass `--replace` to replace an existing overlapping active recovery.
+- Once the authoritative slave proves Merkle convergence, master auto-seals the epoch immediately.
 - You may also run `recover start` on master **before** running `recover push` on the slave; master locks `prefix` against all other slaves and waits at `waiting-for-source` until the authoritative slave arms with the matching token.
 
-#### 4. Monitor status and per-slave epochs
+#### 3. Monitor status and per-slave epochs
 
 ```bash
 arborsync recover status                # auto-detects master.toml or slave.toml
 arborsync recover epochs                # master: all active/sealed epochs and per-slave state
 ```
 
-Both commands talk to the daemon's local Unix `control_socket` (`control.sock` beside `db_path`, mode `0600`) and fall back to reading a snapshot of `db_path` when the daemon is stopped. Active recoveries, fences, and quarantines also appear as `recovery=...` on the periodic `status` log line.
+Both commands talk to the daemon's local Unix `control_socket` (`control.sock` beside `db_path`, mode `0600`) and fall back to opening `db_path` directly (`RedbStorage::open_existing`) when the daemon is stopped (returning an actionable error if the database is locked without an available control socket). Active recoveries, fences, and quarantines also appear as `recovery=...` on the periodic `status` log line.
 
-#### 5. Resolve a quarantined brand-new checkout
+#### 4. Resolve a quarantined brand-new checkout
 
 If `arborsync recover status` shows a newly added checkout as `quarantined`:
 
@@ -72,7 +64,7 @@ arborsync recover adopt-central --checkout src
 # (Pass --no-sidecar to skip copying local conflicts to .arborsync-conflicts/)
 ```
 
-#### 6. Abort or cancel
+#### 5. Abort or cancel
 
 ```bash
 # On master:
@@ -101,7 +93,7 @@ arborsync restore --config /etc/arborsync/master.toml --source /tmp/good-src --p
 ```
 
 - `--source` is the directory that becomes `--prefix` (`source/foo` → `{prefix}/foo`). Omit `--prefix` to restore `/`.
-- The command prints the prefix, generation, and copy/replace/delete counts, and seals an epoch in both `restore_epochs` and `recovery_epochs` so reconnecting slaves are fenced server-side until they converge.
+- The command prints the prefix, generation, and copy/replace/delete counts, commits the index in one `commit_leaves_with_dirs` batch, and seals an epoch in `recovery_epochs` so reconnecting slaves are fenced server-side until they converge.
 - If the master is still running, the command fails and tells you to stop the master.
 - If interrupted mid-copy, re-run `arborsync restore` (keeps the same generation) or run `arborsync recover abort --prefix /src` to clear the interrupted mark.
 

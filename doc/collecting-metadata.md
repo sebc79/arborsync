@@ -5,18 +5,30 @@ Normative source: `spec.md` §6.
 ## Structure
 
 ```rust
-pub struct FileMetadata {
-    pub kind: EntryKind,        // File | Dir | Symlink
-    pub size: u64,
-    pub mtime_ns: i64,          // Unix nanoseconds
-    pub mode: u32,              // st_mode, including type bits
-    pub content_hash: [u8; 32], // file bytes, symlink target, or unused for dirs
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum FileMetadata {
+    File {
+        size: u64,
+        mtime_ns: i64,          // Unix nanoseconds (negative allowed)
+        mode: u32,              // st_mode, including type bits
+        content_hash: ContentHash,
+    },
+    Dir {
+        mtime_ns: i64,
+        mode: u32,
+    },
+    Symlink {
+        size: u64,              // target byte length
+        mtime_ns: i64,
+        mode: u32,              // canonical SYMLINK_MODE (0o120777)
+        content_hash: ContentHash, // BLAKE3 of target bytes
+    },
 }
 
 pub enum EntryKind { File = 1, Dir = 2, Symlink = 3 }
 ```
 
-Directories still have a `FileMetadata` row (kind `Dir`, `size` = 0, `content_hash` = 32 zero bytes). The directory’s identity in the Merkle tree is `DirNode`, stored separately. Do not put `DirNode` into `content_hash`.
+`FileMetadata` is an enum so directories carry no `size` or `content_hash` at the type level (making invalid directory rows unrepresentable at compile time). When computing a directory's `FileNode`, `size()` returns `0` and `content_hash()` returns `ContentHash::ZERO`. The directory’s identity in the Merkle tree is `DirNode`, stored separately in `dir_nodes`. Do not put `DirNode` into `content_hash`.
 
 ## Paths
 
@@ -50,13 +62,13 @@ Rescan is a **full `stat` walk** of the checkout or `central_root`. It is not li
 **Kept:** file type bits, `rwx` ugo, setuid, setgid, sticky.  
 **Ignored:** UID, GID, xattrs, ACLs, BSD flags.
 
-Apply: `set_permissions` with `mode & 0o7777` on files and directories after the rename lands. Symlink permissions are platform-specific; do not fail the apply if setting them is unsupported. mtime via `filetime::set_symlink_file_times` (or `set_file_mtime` for non-links) using the announced `mtime_ns`.
+Apply: `set_permissions` with `mode & 0o7777` on files and directories after the rename lands. Symlinks always record the canonical mode `SYMLINK_MODE = 0o120777` across platforms (avoiding Linux vs. macOS umask divergence, since `lchmod` is not portable). When widening read-only directories during apply or removal, permission changes are symlink-safe (`AT_SYMLINK_NOFOLLOW`, and Linux `O_PATH | O_NOFOLLOW | O_DIRECTORY` + `/proc/self/fd`). mtime is applied via `filetime::set_symlink_file_times` (or `set_file_mtime` for non-links) using the announced `mtime_ns`.
 
 ## Symlinks
 
-In-tree: first-class. `content_hash = BLAKE3(target)`, `size = target.len()`. Apply with `std::os::unix::fs::symlink` after removing the previous entry if needed. Broken targets are valid.
+In-tree: first-class. `content_hash = BLAKE3(target)`, `size = target.len()`, `mode = SYMLINK_MODE (0o120777)`. Apply with `std::os::unix::fs::symlink` after removing the previous entry if needed. Broken targets are valid.
 
-Do not resolve in-tree links during scan, index, or apply. Resolving duplicates the target as a second leaf and can walk out of the checkout. `hash_file` opens with `O_NOFOLLOW`. A path that became a symlink after the file stat is collected again as a link.
+Do not resolve in-tree links during scan, index, or apply. Resolving duplicates the target as a second leaf and can walk out of the checkout. Regular file reads (`open_regular_nofollow` / `hash_file`) open with `O_NOFOLLOW | O_NONBLOCK` and verify `fstat` is a regular file, so symlinks fail with `ELOOP` and FIFOs never block. A path that changed kind between `symlink_metadata` and open is retried (bounded) and re-collected cleanly.
 
 ## Errors
 
@@ -67,7 +79,7 @@ Do not resolve in-tree links during scan, index, or apply. Resolving duplicates 
 
 ## Batching
 
-Specified: rescans commit per directory, and one debounce window is one batch. Slave `rescan` writes every changed leaf and recomputes each dirty `DirNode` once in one `commit_leaves` batch. The slave holds hashed announces until 64 are ready or hashing workers are idle, then one `commit_leaves` batch writes them. Watcher events and master apply still call `commit_leaf` per path. Both keep a `DirChildren` cache so ancestor hashes do not re-list the tree. A cache miss `range_meta` stops at that directory's descendants. Loaded children stay ordered. A sibling announce patches that child's hash. One new child is spliced into the cached concat. A `commit_leaves` of more than one path, a delete, or a kind change rebuilds that concat once per directory at commit. `CasAccept` on the origin slave writes `last_synced` in a second batch.
+Index writes commit through `index::commit_leaves`, `index::commit_leaves_with_dirs`, and `index::rename_subtree` inside a single `redb` ACID write batch covering `meta`, the parent-indexed `children` table, affected ancestor `dir_nodes`, and `last_synced` (no in-memory directory cache). Slave `rescan` commits every changed leaf and local delete in one `commit_leaves` batch, and batched hashed announces (up to 64 ready or when hashing workers are idle) share a single `commit_leaves` batch. Each dirty ancestor recomputes its `DirNode` directly from its direct-child range in `children` (`hash_dir_from_children`). `CasAccept` on the origin slave writes `last_synced` in a following batch.
 
 ## Hardlinks
 

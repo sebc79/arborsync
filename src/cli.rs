@@ -29,7 +29,7 @@ pub enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Write a 32-byte X25519 secret and print the public key
+    /// Write a 32-byte Ed25519 secret and print the public key
     Keygen {
         #[arg(long)]
         out: PathBuf,

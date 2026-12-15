@@ -77,3 +77,18 @@ The second command is the shrunk seed 6 artifact (`nested/z` on a slave). A fres
 Seed 7 (`--steps 16`, either `--slaves 1` or `--slaves 2`) exits 1 with `path=dir unexpected` after a non-UTF-8 name under `dir`. The directory is on the master. The non-UTF-8 name stays on the slave. That matches the skip for those names.
 
 Some seeds stop inside the fuzzer and do not judge the trees. Seed 1 with `--steps 32 --slaves 2` exits 2 with `File exists` on `mkdir` of a file. Seed 2 with `--steps 16 --slaves 2` exits 2 with `Is a directory` on a put. Seed 10 with `--steps 16 --slaves 2` does not return within 400s. The slave being mutated stops logging while that disk op is still running.
+
+## Deterministic chaos proof suite (`chaos_proof`)
+
+Alongside the multi-process `arborsync-fuzz` harness, `core/tests/chaos_proof.rs` runs an in-process adversarial chaos verifier driving the **real production** `Master` and `Slave` engines on real filesystems and real `redb` storage:
+
+```bash
+cargo test -p arborsync-core --test chaos_proof
+```
+
+It checks 5 formal properties across 30 deterministic adversarial schedules (plus crash-restart and recovery tests):
+1. Strict ACL and prefix confinement on every outbound master frame and forged inbound request.
+2. Merkle and disk consistency (live disk == `redb` `META`, `DIR_NODES` == recomputation, and every subscribed checkout matches master at quiescence).
+3. Zero silent data loss (every unsynced local file/symlink survives live on disk or verbatim in `.arborsync-conflicts/` outside an authorized restore epoch).
+4. Concurrent conflicts, type swaps, cross-checkout renames, and authoritative recovery epochs (including mid-recovery persisted-`redb` master crash-restart).
+5. Bounded quiescent convergence.

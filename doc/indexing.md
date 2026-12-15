@@ -6,95 +6,111 @@ Normative source: `spec.md` §13. redb is the only backend.
 
 Embedded, single-file, crash-safe, MVCC, range queries on path keys. v1 does not ship `sled`, Postgres, or a `--db-backend` flag. There is no zero-downtime backend switch and no export/import story beyond “copy the redb file while the daemon is stopped.”
 
-## Trait
+## API (`RedbStorage`)
 
-Reads use a consistent snapshot. Writes go through a batch that **must** be able to update metadata, directory nodes, and `last_synced` together. The old sketch with `get`/`put` beside an undefined `transaction()` closure is not the API.
+Reads use a consistent MVCC snapshot (`RedbReadTxn`). Writes go through `RedbStorage::write_batch` (`RedbWriteBatch`) so metadata, parent-indexed children, directory nodes, and `last_synced` commit atomically inside one write transaction. Tests use `RedbStorage::in_memory()` (an in-memory `redb` backend exercising the exact same storage code).
 
 ```rust
-pub struct CheckoutId(pub String);
+pub struct CheckoutId(String); // Master: CheckoutId::master() (""), Slave: CheckoutId::new(id)
 
-pub trait Storage: Send + Sync + 'static {
-    type Error: std::error::Error + Send + Sync + 'static;
-    fn open(path: &std::path::Path) -> Result<Self, Self::Error> where Self: Sized;
+impl RedbStorage {
+    pub fn open(path: &Path) -> Result<Self, RedbStoreError>;
+    pub fn open_existing(path: &Path) -> Result<Self, RedbStoreError>;
+    pub fn in_memory() -> Result<Self, RedbStoreError>;
 
-    fn get_meta(&self, ck: &CheckoutId, path: &str) -> Result<Option<FileMetadata>, Self::Error>;
-    fn get_dir_node(&self, ck: &CheckoutId, path: &str) -> Result<Option<[u8; 32]>, Self::Error>;
-    fn get_last_synced(&self, ck: &CheckoutId, path: &str) -> Result<Option<[u8; 32]>, Self::Error>;
-    fn range_meta(&self, ck: &CheckoutId, prefix: &str)
-        -> Result<Vec<(String, FileMetadata)>, Self::Error>;
-    fn range_dir_nodes(&self, ck: &CheckoutId, prefix: &str)
-        -> Result<Vec<(String, [u8; 32])>, Self::Error>;
+    pub fn begin_read(&self) -> Result<RedbReadTxn, RedbStoreError>;
+    pub fn get_meta(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<FileMetadata>, RedbStoreError>;
+    pub fn get_dir_node(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<DirNode>, RedbStoreError>;
+    pub fn get_last_synced(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<FileNode>, RedbStoreError>;
+    pub fn get_last_synced_content(&self, ck: &CheckoutId, path: &CanonicalPath) -> Result<Option<ContentHash>, RedbStoreError>;
+    pub fn range_meta(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError>;
+    pub fn range_dir_nodes(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<Vec<(CanonicalPath, DirNode)>, RedbStoreError>;
+    pub fn range_last_synced(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError>;
 
-    fn begin_write(&self) -> Result<WriteBatch<'_>, Self::Error>;
-    fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), Self::Error>;
+    pub fn write_batch<T>(&self, f: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>) -> Result<T, RedbStoreError>;
+    pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError>;
 }
 
-pub trait WriteBatch {
-    fn put_meta(&mut self, ck: &CheckoutId, path: &str, meta: &FileMetadata) -> Result<(), Error>;
-    fn del_meta(&mut self, ck: &CheckoutId, path: &str) -> Result<(), Error>;
-    fn del_meta_prefix(&mut self, ck: &CheckoutId, prefix: &str) -> Result<(), Error>;
-    fn put_dir_node(&mut self, ck: &CheckoutId, path: &str, node: [u8; 32]) -> Result<(), Error>;
-    fn del_dir_node(&mut self, ck: &CheckoutId, path: &str) -> Result<(), Error>;
-    fn del_dir_prefix(&mut self, ck: &CheckoutId, prefix: &str) -> Result<(), Error>;
-    fn put_last_synced(&mut self, ck: &CheckoutId, path: &str, file_node: [u8; 32]) -> Result<(), Error>;
-    fn del_last_synced(&mut self, ck: &CheckoutId, path: &str) -> Result<(), Error>;
-    fn commit(self) -> Result<(), Error>;
+impl RedbWriteBatch<'_> {
+    pub fn put_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath, meta: &FileMetadata) -> Result<(), RedbStoreError>;
+    pub fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError>;
+    pub fn del_meta_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), RedbStoreError>;
+    pub fn put_dir_node(&mut self, ck: &CheckoutId, path: &CanonicalPath, node: DirNode) -> Result<(), RedbStoreError>;
+    pub fn del_dir_node(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError>;
+    pub fn del_dir_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), RedbStoreError>;
+    pub fn put_last_synced(&mut self, ck: &CheckoutId, path: &CanonicalPath, file_node: FileNode, content_hash: Option<ContentHash>) -> Result<(), RedbStoreError>;
+    pub fn del_last_synced(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError>;
+    pub fn del_last_synced_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), RedbStoreError>;
+    pub fn purge_prefix(&mut self, ck: &CheckoutId, prefix: &CanonicalPath) -> Result<(), RedbStoreError>;
+    pub fn del_entry(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError>;
 }
 ```
 
-`CheckoutId("")` is the master’s global tree. Slaves pass the checkout’s stable string id. Do not stringify optional integers and do not use `Option<&str>`.
+`CheckoutId::master()` (`""`) is the master’s global tree. Slaves pass the checkout’s stable string id (`CheckoutId::new(id)`, which forbids NUL `0x00` and SOH `0x01`).
 
-`range_*` is inclusive of `prefix` itself and every canonical path where `interest(prefix, path)` holds (`spec.md` §2). Implement with a redb range on the concatenated key.
+`range_*` is inclusive of `prefix` itself and every canonical path where `interest(prefix, path)` holds (`spec.md` §2), implemented with a bounded `redb` range on the concatenated key.
 
-## Key layout
+## Key layout and tables
+
+Path-keyed tables (`meta`, `dir_nodes`, `last_synced`, `applied_recovery`) use:
 
 ```
 key = checkout_id bytes || 0x00 || canonical path UTF-8
 ```
 
-`0x00` cannot appear in UTF-8, so prefix ranges stay inside one checkout. Tables:
+The parent-indexed `children` table uses:
 
-1. `meta` — key → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 1`)
-2. `dir_nodes` — key → 32 raw bytes (`DirNode`)
-3. `last_synced` — key → 32 raw bytes (`FileNode` of the last CAS-agreed version), or 64 bytes (`FileNode` || `content_hash`) when the agreed content hash is known. A 32-byte row still reads as that `FileNode`. The extra hash is what incoming `Delete` uses to skip a meta-only sidecar.
-4. `restore_epochs` key is the canonical prefix. The value is a little-endian `u64` generation. The master writes the row after a restore commits the index.
-5. `applied_epochs` uses that same key and value. The slave writes the generation after `RootAck` says that prefix matches.
+```
+key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
+```
 
-The schema prefix is why a wire change cannot silently reinterpret stored rows. `wire_bincode_config` and `meta_bincode_config` are separate helpers. Both are `bincode::config::standard()` today.
+`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 8 `redb` tables in `core/src/storage.rs`:
 
-The Rust trait uses `CanonicalPath`, `FileNode`, and `DirNode`, plus `purge_prefix` and `del_entry`. The listing above is the spec sketch. Call the code for the extra methods.
+1. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 2`, encoding the `FileMetadata` enum `File | Dir | Symlink`).
+2. `dir_nodes` — `(ck, path)` → 32 raw bytes (`DirNode`).
+3. `children` — `(ck, parent_path, child_name)` → 33 raw bytes (`u8 EntryKind || 32-byte FileNode/DirNode`). Maintained atomically by `put_meta`, `del_meta`, `del_meta_prefix`, `put_dir_node`, and `del_dir_node` inside the same write batch. On open, if `children` is empty while `meta` is non-empty, `RedbStorage::open` backfills `children` once in one transaction.
+4. `last_synced` — `(ck, path)` → 32 raw bytes (`FileNode`) or 64 bytes (`FileNode || content_hash`) when the agreed content hash is known. Both widths decode; incoming `Delete` uses the stored content hash to skip meta-only sidecars.
+5. `recovery_epochs` — master: canonical prefix → `bincode(MasterRecoveryMark)` (`Replacing`, `Recovering`, or `Sealed` with 128-bit `EpochId` and monotonic `seq`), plus `\0next_seq` (`u64le`).
+6. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
+7. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
+8. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
+
+The `u16le` schema prefix on `meta` rows prevents an incompatible encoding change from silently misinterpreting stored rows (`RedbStoreError::UnsupportedMetaSchema`).
 
 No `slave_subscriptions` table. Active interest is process memory, rebuilt from `Subscribe` after connect. Persisting it would go stale on crash; the slave always resubscribes.
 
 ## Transactions
 
-Specified: one batch per debounce window, per accepted CAS, or per reconcile directory. Slave `rescan` uses one `commit_leaves` batch for every create, update, and local delete the walk found. The slave holds hashed `FileAnnounce`s until 64 are ready or hashing workers are idle, then one `commit_leaves` batch writes them. Watcher events and apply still use one `commit_leaf` per path. The master and the slave each keep a `DirChildren` map so a later `commit_leaf` patches one child's hash or splices one new entry into the loaded concat. A `commit_leaves` of more than one path marks new children stale and rebuilds that concat once, as a delete or a kind change does, then BLAKE3s it instead of listing every descendant. The first load of a directory uses `range_meta_children`, which returns only direct children and (on redb) seeks past a subtree only once the cursor is inside it, so `pages-v2` is not dropped after `pages`. `range_meta` still walks keys from the prefix through its descendants and stops before a sorting sibling. Stored keys are rebuilt with `CanonicalPath::from_stored`, not a second `parse`. Origin `CasAccept` writes `last_synced` in a following batch. Order inside a `commit_leaf` / `commit_leaves` batch:
+All index mutations flow through `index::commit_leaves`, `index::commit_leaves_with_dirs`, and `index::rename_subtree` inside a single `RedbStorage::write_batch` ACID transaction:
 
-1. Apply leaf `meta` / deletes. A directory remove and a non-dir leaf both drop the path prefix so descendants cannot remain.
-2. Recompute and `put_dir_node` for each affected ancestor, root-ward.
-3. Update `last_synced` for paths whose live content now matches the agreed version.
-4. `commit`.
+1. Apply leaf `meta` puts/deletes (and `last_synced` updates). Every `meta` change atomically updates the corresponding parent entry in `children`; deleting a path or replacing a directory with a non-dir drops the prefix across `meta`, `children`, `dir_nodes`, and (when adopting) `last_synced`.
+2. Sort dirty directories deepest-first from each changed path's ancestors up to `/`. For each live dirty directory, scan only its direct children in `children` (`hash_dir_from_children`) to compute its new `DirNode` via `BLAKE3` and write `dir_nodes` (which simultaneously updates that directory's entry in its parent's `children` row). Non-live directories have their `dir_nodes` row deleted.
+3. Commit the single `redb` write transaction.
 
-If apply-to-disk fails, do not commit. If commit fails, the live file may already have been renamed; the next rescan + reconcile repairs `last_synced` / `DirNode`.
+`index::rename_subtree` performs directory and file renames atomically in one write batch: remapping `from` and all indexed descendants to `to`, moving descendant `last_synced` rows, and recomputing all affected `dir_nodes` and ancestors.
+
+Slave `rescan` commits every changed leaf and local delete in one `commit_leaves` batch, and batched hashed announces (up to 64 ready or when hashing workers are idle) share one `commit_leaves` batch. Origin `CasAccept` writes `last_synced` in a following batch. Stored keys are rebuilt with `CanonicalPath::from_stored`, avoiding re-parsing.
+
+If apply-to-disk fails, do not commit. If commit fails, the live file may already have been renamed (or on delete, `restore_trash` rolls back the atomic trash move); the next rescan + reconcile repairs `last_synced` / `DirNode`.
 
 ## Queries
 
 ```rust
 // Master: every file under /src
-storage.range_meta(&CheckoutId("".into()), "/src")?;
+storage.range_meta(&CheckoutId::master(), &CanonicalPath::parse("/src")?)?;
 // Slave checkout "bak": same canonical prefix, isolated by ck
-storage.range_meta(&CheckoutId("bak".into()), "/src")?;
+storage.range_meta(&CheckoutId::new("bak"), &CanonicalPath::parse("/src")?)?;
 ```
 
-Directory child lists for reconcile and `DirChildren` loads come from `range_meta_children` (direct children only: one path component past the directory). A sibling that extends a shorter name stays in that list: `pages-v2` is not skipped because `pages` was seen first. Do not send the entire descendant range on the wire. `range_meta` / `range_dir_nodes` remain the full descendant range for other callers.
+Directory child lists for reconcile (`list_children_page`, `list_children_range`) and `DirNode` hashing (`hash_dir_from_children`) scan the parent-indexed `children` table directly (`visit_dir_children`) with cursor `after` — touching only direct children in raw UTF-8 order without walking descendants or filtering sibling names. `range_meta` / `range_dir_nodes` / `range_last_synced` scan full descendant ranges bounded by `descendant_range`.
 
 ## Checkout removal
 
-`delete_checkout(ck)` drops all three tables’ keys for that id. Files on disk are not touched.
+`delete_checkout(ck)` atomically drops all keys for `ck` across `meta`, `dir_nodes`, `children`, `last_synced`, `applied_recovery`, and `source_recovery`. Files on disk are not touched.
 
 ## Crash safety
 
-redb WAL + commit. On open, if a table is missing, create it. If `DirNode("/")` (or the checkout central) does not match a recompute from children, treat as dirty and run a full metadata walk + recompute before accepting network CAS.
+redb WAL + atomic commit. `RedbStorage::open` creates any missing tables and backfills `children` once if needed. Because `meta`, `children`, and `dir_nodes` always commit together inside one ACID transaction, hot-path directory repair is unnecessary: `Master::open` surveys `central_root` on startup to align disk and index, `Slave::open` rescans any checkout lacking a `/` `dir_nodes` row, and offline `arborsync recompute` (`index::recompute_all`) exists for manual maintenance if an operator ever wants a full bottom-up verification/rebuild.
 
 There is no “graceful degradation to read-only with automatic reconnect” — this is a local file, not a server. Open errors are fatal to startup (log and exit). Runtime commit errors are logged; the daemon stays up and retries on the next event.
 

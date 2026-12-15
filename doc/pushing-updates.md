@@ -16,7 +16,7 @@ Then:
 1. Recompute ancestor `DirNode`s (`building-updating-merkle-trees.md`).
 2. Look up interested **connected** checkouts: `central` is a prefix of the changed path (`spec.md` §2).
 3. Skip the `(slave_id, checkout_id)` pair that just committed, when the commit came from a slave.
-4. For each remaining `(slave_id, checkout_id)`, send `FileAnnounce` or `Delete` with that target `checkout_id`. `basis` is the pre-commit `FileNode`. A same-window rename that covers both paths is one `Rename` instead of Delete plus Create. A checkout that covers only `from` gets `Delete`. A checkout that covers only `to` gets a create `FileAnnounce`.
+4. For each remaining `(slave_id, checkout_id)`, send `FileAnnounce` or `Delete` with that target `checkout_id`. `basis` is the pre-commit `FileNode`. Rename fan-out follows `rules::route_rename_fanout`: `Rename` when both paths sit strictly inside the checkout, bottom-up `Delete`s when the source leaves or encloses the checkout, and top-down create `FileAnnounce`s when the destination enters or encloses the checkout. Delete fan-out similarly follows `rules::route_delete_fanout` so a narrower checkout root itself is never deleted.
 5. The **recipient** asks for bytes (`SignatureRequest` + bulk stream) if it decides to apply (`applying-updates.md`).
 
 Do not send `MerkleUpdate` proofs. Do not generate a `copia` delta until a recipient has sent a signature (or asked for whole-file).
@@ -67,9 +67,9 @@ A manual resync is a future `arborsync slave reconcile` subcommand, or wait for 
 
 Specified: if a slave’s control stream is blocked, stop sending it more announces. The next `RootReport` after it catches up repairs anything missed. Do not grow an unbounded in-memory queue.
 
-As built: `flush_outbox` calls `set_writable(peer, false)` when a polled batch is longer than 32. The writer task sets `writable` true after that batch is written. `set_writable(false)` clears leftover outbox frames and increments `fanout_dropped` on the master status line. `quic_max_concurrent_streams` is not parsed. Slow apply on the slave is the slave’s problem. The master does not snapshot file contents for it.
+As built: `flush_outbox` calls `set_writable(peer, false)` when a polled batch is longer than `OUTBOX_BACKPRESSURE` (32). The writer task sets `writable` true after that batch is written. `set_writable(false)` clears leftover outbox frames and increments `fanout_dropped` on the master status line; priority recovery frames (`RecoveryState`, `EpochCleared`) bypass fan-out backpressure. Slow apply on the slave is the slave’s problem. The master does not snapshot file contents for it.
 
-`Master::pending` holds in-flight bulk after the master asked for bytes. `disconnect` drops rows whose `peer` is the disconnected peer. The key is `(checkout_id, path)`. Checkout ids are per slave.
+`Master::pending` holds in-flight bulk after the master asked for bytes, keyed by `(peer, checkout_id, path)`. `disconnect` drops rows whose `peer` is the disconnected peer. For protocol-level liveness independent of telemetry, `Master::plan_reask_idle` (`reask_idle`) re-sends `SignatureRequest`s for pending origin-bytes rows that have no active bulk stream in flight once they have waited at least one `reask_interval` (`status_interval_seconds`, or 5 s when status logging is disabled).
 
 ## Offline
 
@@ -77,7 +77,7 @@ Disconnect drops interest. The 1000-update queue in earlier drafts is gone. Catc
 
 ## Observability
 
-Log at `info`: connect/disconnect, Subscribe accept/reject, CAS accept/reject counts, reconcile starts, apply failures. Each `status_interval_seconds` (default 5, `0` disables, max 3600) the daemons also log a `status ` summary. The master logs one aggregate line plus one line per slave. Each line names health (`idle`, `busy`, `stuck`, `failed`), `bottleneck=` (the hop that is limiting progress), interval counters, queue depths, and `last_error`. The master line also prints `fanout_dropped=`. When a wait is open, `age=` and `depth=` sit on the same line. The slave also sends that verdict to the master as a 25-byte QUIC datagram so a parked leftover send can show as `fulfill_parked` instead of a useless `origin_bytes`. A missing gauge is `hint=absent` on that slave line only. No metrics port in v1. A co-located client reads the slave `peer_socket` for the last peer directory. That socket is not a metrics port.
+Log at `info`: connect/disconnect, Subscribe accept/reject, CAS accept/reject counts, reconcile starts, apply failures. Each `status_interval_seconds` (default 5, `0` disables, max 3600) the daemons also log a structured `status ` summary from `StatusLedger` (`core/src/status.rs`). The master logs one aggregate line plus one line per slave. Each line reports `health=` (`idle`, `busy`, `stuck`, or `failed`), interval counters (`in`, `out`, `cas_ok`, `cas_rej`, `apply_ok`, `apply_fail`, `bulk_in`, `bulk_out`, `bytes_in`, `bytes_out`, `dir_list`, `root`, `local`, `rescan`, `flushed`), queue depths (`pending`, `outbox`, `writable`, `fanout_dropped` on master; `pending`, `pending_pulls`, `pending_renames`, `parked`, `sending`, `work` on slave), `last_error=`, and `recovery=` when a recovery, fence, or quarantine is active. Local inspection and recovery operations talk to the daemon's Unix `control_socket` (`control.sock`) via `arborsync recover` and `arborsync path`. No HTTP metrics port in v1.
 
 ## Config knobs that remain
 
