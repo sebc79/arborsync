@@ -350,12 +350,15 @@ fn apply_disk(
         .collect();
     deletes.sort_by_key(|p| std::cmp::Reverse(p.depth()));
     for path in deletes {
-        apply::mutate(
+        if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
             central_root,
             path,
             apply::Mutation::ForceRemove { recursive: true },
+            apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
-        )?;
+        )? {
+            validated.commit().reclaim()?;
+        }
     }
 
     let mut writes: Vec<&CanonicalPath> = changes
@@ -383,12 +386,15 @@ fn apply_disk(
     }
     dirs.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
     for (path, meta) in dirs {
-        apply::mutate(
+        if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
             central_root,
             path,
             apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(meta.clone())),
+            apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
-        )?;
+        )? {
+            validated.commit().reclaim()?;
+        }
         let host = confine_host(central_root, path)?;
         let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
         committed.insert(path.clone(), live);
@@ -410,35 +416,44 @@ fn install(
     match meta {
         FileMetadata::Dir { .. } => {
             let writable = meta.clone().with_mode((meta.mode() & 0o7777) | 0o700);
-            apply::mutate(
+            if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 central_root,
                 path,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(writable)),
+                apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
-            )?;
+            )? {
+                validated.commit().reclaim()?;
+            }
         }
         FileMetadata::File { .. } => {
-            apply::mutate(
+            if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 central_root,
                 path,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::File(
                     apply::LiveSource::HostFile(&src_host),
                     meta.clone(),
                 )),
+                apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
-            )?;
+            )? {
+                validated.commit().reclaim()?;
+            }
         }
         FileMetadata::Symlink { .. } => {
             let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
-            apply::mutate(
+            if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 central_root,
                 path,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::Symlink(
                     apply::LiveSource::SymlinkTarget(link_target.as_os_str()),
                     meta.clone(),
                 )),
+                apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
-            )?;
+            )? {
+                validated.commit().reclaim()?;
+            }
         }
     }
     Ok(())

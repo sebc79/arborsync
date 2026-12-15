@@ -130,15 +130,15 @@ impl Master {
         }
 
         let expected_from = apply::ExpectedEntry::from_meta(&from_previous);
-        let committed = match apply::mutate_rename(
+        let validated = match apply::PreparedRename::execute_conditional(
             &self.central_root,
             &from,
             &to,
             expected_from,
             &to_new,
         )? {
-            apply::RenameMutationResult::Applied(committed) => committed,
-            apply::RenameMutationResult::DivergedFrom(obs) => {
+            apply::RenameOutcome::Ready(validated) => validated,
+            apply::RenameOutcome::DivergedFrom(obs) => {
                 return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
                     transfer_id,
                     checkout_id,
@@ -146,7 +146,7 @@ impl Master {
                     obs.into_meta(),
                 )));
             }
-            apply::RenameMutationResult::DivergedTo(obs) => {
+            apply::RenameOutcome::DivergedTo(obs) => {
                 return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
                     transfer_id,
                     checkout_id,
@@ -160,9 +160,12 @@ impl Master {
             checkout,
         };
         if let Err(err) = self.commit_rename(&origin, &from, &to, &from_previous, &to_new) {
-            committed.rollback();
+            if let Err(rb_err) = validated.rollback() {
+                log::error!("master rename rollback failed after {err}: {rb_err}");
+            }
             return Err(err);
         }
+        validated.commit().reclaim()?;
         Ok(Reply::Send(ProtocolMessage::transfer_accepted(
             transfer_id,
             checkout_id,

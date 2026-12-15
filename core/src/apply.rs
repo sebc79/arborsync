@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -10,17 +10,44 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use filetime::FileTime;
+use serde::{Deserialize, Serialize};
 
 use crate::hash::{ContentHash, FileNode};
 use crate::meta::{
     self, EntryKind, FileMetadata, Observation, VerifiedMetadata, hash_bytes, hash_file,
 };
-use crate::path::{CanonicalPath, RESERVED_TMP, confine_host, is_reserved_root_entry};
+use crate::path::{
+    CanonicalPath, EntryName, RESERVED_TMP, confine_host, conflict_sidecar_path,
+    conflict_sidecar_path_raw, is_reserved_root_entry, join_central,
+};
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
+
+/// Subdirectory inside `{root}/.arborsync-tmp/` holding crash-recoverable
+/// displaced entries alongside their durable `.record` metadata files.
+const DISPLACED_SUBDIR: &str = "displaced";
+const DISPLACED_RECORD_VERSION: u8 = 1;
 
 /// Maximum symlink target size staged inline in RAM to avoid writing/fsyncing/re-reading
 /// a throwaway temp file during bulk verification.
 pub(crate) const MAX_INLINE_SYMLINK: u64 = 8 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RollbackError {
+    #[error(
+        "rollback aborted for {target}: concurrent writer modified target (displaced retained at {retained_displaced:?})"
+    )]
+    TargetChanged {
+        target: PathBuf,
+        retained_displaced: Option<PathBuf>,
+    },
+    #[error("rollback failed for {path}: {source} (displaced retained at {retained_displaced:?})")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+        retained_displaced: Option<PathBuf>,
+    },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
@@ -36,6 +63,8 @@ pub enum ApplyError {
     SizeMismatch { got: u64, want: u64 },
     #[error("path leaves the checkout root")]
     EscapesRoot,
+    #[error(transparent)]
+    Rollback(#[from] RollbackError),
 }
 
 fn host_in_root(root: &Path, path: &CanonicalPath) -> Result<PathBuf, ApplyError> {
@@ -677,7 +706,8 @@ impl<'a> PreparedEntry<'a> {
     }
 }
 
-/// Conditional or authoritative filesystem mutation executed through [`mutate`].
+/// Conditional or authoritative filesystem mutation executed through
+/// [`PreparedMutation`].
 pub(crate) enum Mutation<'a> {
     /// Conditional create: succeeds only if nothing exists at `path` on disk
     /// and all ancestors are directories. Uses atomic no-replace primitives.
@@ -694,11 +724,11 @@ pub(crate) enum Mutation<'a> {
     /// on disk (and, for directories, is empty via atomic `rmdir`).
     Remove { expected: ExpectedEntry },
     /// Authoritative install (slave apply or master recovery). Displaces any
-    /// pre-existing entry into [`CommittedChange::displaced`] so callers can
-    /// inspect and sidecar the exact displaced entry before discarding it.
+    /// pre-existing entry into [`ValidatedMutation::displaced`] so callers can
+    /// inspect and sidecar the exact displaced entry before committing.
     ForceInstall(PreparedEntry<'a>),
     /// Authoritative remove (slave delete or master recovery delete). Moves any
-    /// existing entry into [`CommittedChange::displaced`] (or fails with
+    /// existing entry into [`ValidatedMutation::displaced`] (or fails with
     /// `Diverged(NonEmptyDir)` when `recursive == false` and the directory is
     /// non-empty).
     ForceRemove { recursive: bool },
@@ -731,73 +761,524 @@ impl ObservedEntry {
     }
 }
 
-/// An entry that was atomically displaced out of the live namespace into
-/// `{root}/.arborsync-tmp/`. Unreachable by external writers while isolated;
-/// removed automatically on [`Drop`] unless restored via [`CommittedChange::rollback`]
-/// or detached via [`Self::into_trash_path`].
-pub struct DisplacedEntry {
-    tmp_path: PathBuf,
-    /// Original mode bits if a read-only/unreadable directory was widened to
-    /// allow moving it into `.arborsync-tmp/`.
+/// Operational role of a root directory during startup recovery (`prepare_root`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootRole {
+    /// Master central root: restores missing `RestoreIfMissing` targets and
+    /// never creates `.arborsync-conflicts/`.
+    Master,
+    /// Slave checkout root: rescues `PreserveAsConflict` entries into
+    /// `.arborsync-conflicts/` before wiping disposable `.arborsync-tmp/` files.
+    Slave,
+}
+
+/// Crash-recovery disposition recorded durably alongside a displaced entry in
+/// `{root}/.arborsync-tmp/displaced/` *before* the live entry is displaced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DisplacedDisposition {
+    /// Slave steady-state mutation (sidecars enabled): on crash recovery,
+    /// rescue into `{root}/.arborsync-conflicts/` using `canonical_path`.
+    PreserveAsConflict { canonical_path: CanonicalPath },
+    /// Master conditional mutation: on crash recovery before redb commits,
+    /// restore back to `target_rel` via `rename_noreplace` if absent.
+    RestoreIfMissing,
+    /// Explicitly disposable entry (Master recovery, Slave `suppress_sidecar`,
+    /// `restore.rs`, etc.): lives in disposable `.arborsync-tmp/` with no
+    /// durable `.record`, and may be cleaned up on `Drop` unless rollback failed.
+    DisposableTrash,
+}
+
+impl DisplacedDisposition {
+    fn is_recoverable(&self) -> bool {
+        !matches!(self, Self::DisposableTrash)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DisplacedRecord {
+    version: u8,
+    entry_name: String,
+    target_rel: CanonicalPath,
     orig_dir_mode: Option<u32>,
-    armed: bool,
+    /// `(dev, ino)` of the freshly staged replacement before an atomic exchange.
+    /// If a crash happens before the swap executes, `entry_path` still has this
+    /// `(dev, ino)` and startup recovery knows the swap never took place.
+    staged_ino: Option<(u64, u64)>,
+    disposition: DisplacedDisposition,
+}
+
+/// Captured inode identity of a live entry installed or modified by a mutation.
+/// Verified during rollback so a concurrent writer's replacement is never
+/// clobbered or removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetIdentity {
+    dev: u64,
+    ino: u64,
+    kind: EntryKind,
+}
+
+impl TargetIdentity {
+    fn from_metadata(md: &fs::Metadata) -> io::Result<Self> {
+        let ft = md.file_type();
+        let kind = if ft.is_symlink() {
+            EntryKind::Symlink
+        } else if ft.is_dir() {
+            EntryKind::Dir
+        } else if ft.is_file() {
+            EntryKind::File
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported entry kind",
+            ));
+        };
+        Ok(Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            kind,
+        })
+    }
+
+    fn of_path(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(&fs::symlink_metadata(path)?)
+    }
+
+    fn matches_path(&self, path: &Path) -> io::Result<bool> {
+        match Self::of_path(path) {
+            Ok(cur) => Ok(cur == *self),
+            Err(err) if meta::is_absent_err(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// An entry that was atomically displaced out of the live namespace.
+///
+/// Recoverable dispositions (`PreserveAsConflict`, `RestoreIfMissing`) live in
+/// `{root}/.arborsync-tmp/displaced/{id}.entry` paired with a durable
+/// `{id}.record` written and fsynced *before* displacement. They are NEVER
+/// deleted on [`Drop`]: only [`CommittedMutation::reclaim`],
+/// [`CommittedMutation::into_trash_path`], or a successful rollback may dispose
+/// of them. Dropping without commit/rollback logs a warning and leaves both
+/// files intact on disk for startup recovery.
+pub struct DisplacedEntry {
+    root: PathBuf,
+    entry_path: PathBuf,
+    record_path: Option<PathBuf>,
+    target_rel: CanonicalPath,
+    /// Original mode bits if a read-only/unreadable directory was widened to
+    /// allow moving or swapping it out of the live tree.
+    orig_dir_mode: Option<u32>,
+    disposition: DisplacedDisposition,
+    retained: bool,
+    /// Set when rollback fails so even a `DisposableTrash` entry is preserved
+    /// on disk rather than deleted by `Drop`.
+    preserve_on_drop: bool,
 }
 
 impl DisplacedEntry {
-    pub fn tmp_path(&self) -> &Path {
-        &self.tmp_path
+    fn new(
+        root: &Path,
+        entry_path: PathBuf,
+        record_path: Option<PathBuf>,
+        target_rel: CanonicalPath,
+        orig_dir_mode: Option<u32>,
+        disposition: DisplacedDisposition,
+    ) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            entry_path,
+            record_path,
+            target_rel,
+            orig_dir_mode,
+            disposition,
+            retained: true,
+            preserve_on_drop: false,
+        }
     }
 
-    /// Fully observe the displaced entry on disk without reusing cached hashes.
-    /// If the displaced directory had to be widened during displacement, its
-    /// original mode bits are reported.
+    pub fn entry_path(&self) -> &Path {
+        &self.entry_path
+    }
+
+    fn is_dir(&self) -> bool {
+        fs::symlink_metadata(&self.entry_path).is_ok_and(|md| md.file_type().is_dir())
+    }
+
+    /// Restore this displaced entry back to an absent `target` via atomic
+    /// `rename_noreplace`. On `EEXIST` or I/O error, retains the displaced entry
+    /// on disk and returns a descriptive [`RollbackError`].
+    fn restore_noreplace_or_retain(&mut self, target: &Path) -> Result<(), RollbackError> {
+        let is_dir = self.is_dir();
+        match rename_noreplace_with_dir_widen(&self.entry_path, target, is_dir) {
+            Ok(_) => {
+                if let Some(orig_mode) = self.orig_dir_mode {
+                    let _ = fs::set_permissions(target, Permissions::from_mode(orig_mode & 0o7777));
+                }
+                self.mark_restored();
+                Ok(())
+            }
+            Err(err) if is_exists_err(&err) => {
+                let retained = self.retain_on_disk();
+                Err(rollback_target_changed(target.to_path_buf(), Some(retained)))
+            }
+            Err(err) => {
+                let retained = self.retain_on_disk();
+                Err(rollback_io(target.to_path_buf(), err, Some(retained)))
+            }
+        }
+    }
+
+    fn update_record_orig_dir_mode(&mut self, mode: u32) {
+        self.orig_dir_mode = Some(mode);
+        let Some(record_path) = &self.record_path else {
+            return;
+        };
+        let Some(displaced_dir) = record_path.parent() else {
+            return;
+        };
+        let Some(entry_name) = self
+            .entry_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+        else {
+            return;
+        };
+        let record = DisplacedRecord {
+            version: DISPLACED_RECORD_VERSION,
+            entry_name,
+            target_rel: self.target_rel.clone(),
+            orig_dir_mode: Some(mode),
+            staged_ino: None,
+            disposition: self.disposition.clone(),
+        };
+        if let Err(err) = write_displaced_record(displaced_dir, record_path, &record) {
+            log::warn!(
+                "failed to update displaced record {}: {err}",
+                record_path.display()
+            );
+        }
+    }
+
+    /// Fully observe the displaced entry on disk without reusing cached hashes,
+    /// retrying briefly if an external open fd / hard link mutates a regular
+    /// file mid-read. If the displaced directory had to be widened during
+    /// displacement, its original mode bits are reported.
     pub fn observe(&self) -> io::Result<Observation> {
-        let obs = meta::observe_path(&self.tmp_path)?;
+        let obs = observe_path_stable(&self.entry_path, 3)?;
+        Ok(self.apply_orig_dir_mode(obs))
+    }
+
+    /// Single-pass verified observation for conditional `Replace`/`Remove`
+    /// validation. Detects concurrent mutation via an external open fd or hard
+    /// link (`nlink > 1`) across the BLAKE3 hash read.
+    fn observe_for_validation(&self) -> io::Result<StableObservation> {
+        let obs = observe_path_once_stable(&self.entry_path)?;
+        Ok(match obs {
+            StableObservation::Present(meta) => {
+                match self.apply_orig_dir_mode(Observation::Present(meta)) {
+                    Observation::Present(restored) => StableObservation::Present(restored),
+                    Observation::Absent => StableObservation::Absent,
+                    Observation::Unreadable => StableObservation::Unreadable,
+                }
+            }
+            other => other,
+        })
+    }
+
+    fn apply_orig_dir_mode(&self, obs: Observation) -> Observation {
         match (obs, self.orig_dir_mode) {
             (Observation::Present(meta), Some(orig_mode)) if meta.is_dir() => {
                 let restored_mode = (meta.mode() & !0o7777) | (orig_mode & 0o7777);
-                Ok(Observation::Present(VerifiedMetadata::from_disk(
-                    FileMetadata::directory(meta.as_meta().mtime_ns(), restored_mode),
+                Observation::Present(VerifiedMetadata::from_disk(FileMetadata::directory(
+                    meta.as_meta().mtime_ns(),
+                    restored_mode,
                 )))
             }
-            (other, _) => Ok(other),
+            (other, _) => other,
         }
     }
 
-    /// Hand ownership of the isolated temp path to background trash reclamation.
-    pub fn into_trash_path(mut self) -> PathBuf {
-        self.armed = false;
-        std::mem::take(&mut self.tmp_path)
+    fn retain_on_disk(&mut self) -> PathBuf {
+        self.preserve_on_drop = true;
+        self.entry_path.clone()
     }
 
-    /// Explicitly remove the displaced entry now.
-    #[allow(dead_code)]
-    pub fn discard(mut self) -> Result<(), ApplyError> {
-        self.armed = false;
-        if self.tmp_path.as_os_str().is_empty() {
+    fn clear_record_file(&mut self, sync_dir_now: bool) -> Result<(), ApplyError> {
+        let Some(record_path) = self.record_path.take() else {
             return Ok(());
+        };
+        match fs::remove_file(&record_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.record_path = Some(record_path.clone());
+                return Err(at(&record_path)(err));
+            }
         }
-        remove_path_tree(&self.tmp_path, false, true)
+        if sync_dir_now {
+            if let Some(dir) = record_path.parent() {
+                sync_dir(dir, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_restored(&mut self) {
+        let displaced_dir = self
+            .record_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        if let Err(err) = self.clear_record_file(false) {
+            log::warn!("failed to remove restored displaced record: {err}");
+        }
+        if let Some(dir) = displaced_dir {
+            let _ = fs::remove_dir(dir);
+        }
+        self.retained = false;
+        self.entry_path.clear();
+    }
+
+    /// Delete the durable `.record` and remove `entry_path`. Callable ONLY from
+    /// [`CommittedMutation::reclaim`] after validation, conflict preservation,
+    /// and index commitment have all succeeded.
+    fn commit_reclaim(mut self) -> Result<(), ApplyError> {
+        let displaced_dir = self
+            .record_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        self.clear_record_file(false)?;
+        self.retained = false;
+        let path = std::mem::take(&mut self.entry_path);
+        if !path.as_os_str().is_empty() {
+            remove_path_tree(&path, false, true)?;
+        }
+        if let Some(dir) = displaced_dir {
+            let _ = fs::remove_dir(dir);
+        }
+        Ok(())
+    }
+
+    /// Authorize background trash reclamation after redb has committed: deletes
+    /// the `.record`, syncs `displaced/`, and moves `entry_path` into
+    /// disposable `.arborsync-tmp/trash-*` so a subsequent crash-restart wipes
+    /// it without resurrecting the deleted path.
+    fn into_committed_trash(mut self) -> Result<PathBuf, ApplyError> {
+        if self.record_path.is_some() {
+            let displaced_dir = self
+                .record_path
+                .as_ref()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let trash_dst = tmp_path(&self.root, "trash-")?;
+            rename_with_dir_widen(&self.entry_path, &trash_dst)?;
+            self.clear_record_file(true)?;
+            if let Some(dir) = displaced_dir {
+                let _ = fs::remove_dir(dir);
+            }
+            self.retained = false;
+            self.entry_path.clear();
+            Ok(trash_dst)
+        } else {
+            self.retained = false;
+            Ok(std::mem::take(&mut self.entry_path))
+        }
     }
 }
 
 impl Drop for DisplacedEntry {
     fn drop(&mut self) {
-        if self.armed && !self.tmp_path.as_os_str().is_empty() {
-            let _ = remove_path_tree(&self.tmp_path, false, true);
+        if !self.retained || self.entry_path.as_os_str().is_empty() {
+            return;
+        }
+        if self.disposition.is_recoverable() || self.preserve_on_drop {
+            log::warn!(
+                "displaced entry retained on disk without commit or rollback: {}",
+                self.entry_path.display()
+            );
+            return;
+        }
+        if let Some(record) = self.record_path.take() {
+            let _ = fs::remove_file(record);
+        }
+        let _ = remove_path_tree(&self.entry_path, false, true);
+    }
+}
+
+fn displaced_dir_for(root: &Path) -> PathBuf {
+    root.join(RESERVED_TMP).join(DISPLACED_SUBDIR)
+}
+
+fn write_displaced_record(
+    displaced_dir: &Path,
+    record_path: &Path,
+    record: &DisplacedRecord,
+) -> Result<(), ApplyError> {
+    let encoded = bincode::serde::encode_to_vec(record, bincode::config::standard()).map_err(
+        |err| ApplyError::Io {
+            path: record_path.to_path_buf(),
+            source: io::Error::other(format!("encode displaced record: {err}")),
+        },
+    )?;
+    let tmp_name = format!(
+        ".{}.tmp",
+        record_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("record")
+    );
+    let mut tmp = TempFile(displaced_dir.join(tmp_name));
+    let mut file = open_new_nofollow(tmp.path())?;
+    file.write_all(&encoded).map_err(at(tmp.path()))?;
+    file.sync_all().map_err(at(tmp.path()))?;
+    drop(file);
+    fs::rename(tmp.path(), record_path).map_err(at(record_path))?;
+    tmp.disarm();
+    sync_dir(displaced_dir, None)
+}
+
+fn mtime_ns_from_md(md: &fs::Metadata) -> i64 {
+    let total = i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec());
+    total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+fn hash_open_file_counted(file: &mut File) -> io::Result<(ContentHash, u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((ContentHash::from_bytes(*hasher.finalize().as_bytes()), total))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StableObservation {
+    Absent,
+    Unreadable,
+    Present(VerifiedMetadata),
+    /// An external writer holding an open fd or hard link mutated the entry
+    /// concurrently during observation.
+    ConcurrentlyMutated,
+}
+
+fn observe_path_once_stable(path: &Path) -> io::Result<StableObservation> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(err) if meta::is_absent_err(&err) => return Ok(StableObservation::Absent),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(StableObservation::Unreadable);
+        }
+        Err(err) => return Err(err),
+    };
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        let link_mtime_ns = mtime_ns_from_md(&md);
+        return match fs::read_link(path) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_bytes();
+                Ok(StableObservation::Present(VerifiedMetadata::from_disk(
+                    FileMetadata::symlink(
+                        bytes.len() as u64,
+                        link_mtime_ns,
+                        meta::SYMLINK_MODE,
+                        hash_bytes(bytes),
+                    ),
+                )))
+            }
+            Err(err) if meta::is_absent_err(&err) => Ok(StableObservation::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(StableObservation::Unreadable)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                Ok(StableObservation::ConcurrentlyMutated)
+            }
+            Err(err) => Err(err),
+        };
+    }
+    if ft.is_dir() {
+        return Ok(StableObservation::Present(VerifiedMetadata::from_disk(
+            FileMetadata::directory(mtime_ns_from_md(&md), md.mode()),
+        )));
+    }
+    if !ft.is_file() {
+        return Ok(StableObservation::Unreadable);
+    }
+
+    let (mut file, before) = match meta::open_regular_nofollow(path) {
+        Ok(pair) => pair,
+        Err(err) if meta::is_absent_err(&err) => return Ok(StableObservation::Absent),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(StableObservation::Unreadable);
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::InvalidInput
+                || matches!(
+                    err.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
+                ) =>
+        {
+            return Ok(StableObservation::ConcurrentlyMutated);
+        }
+        Err(err) => return Err(err),
+    };
+    let (hash, read_len) = match hash_open_file_counted(&mut file) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(StableObservation::Unreadable);
+        }
+        Err(err) => return Err(err),
+    };
+    let after = file.metadata()?;
+    let mutated = read_len != before.len()
+        || after.len() != before.len()
+        || after.mtime() != before.mtime()
+        || after.mtime_nsec() != before.mtime_nsec()
+        || after.ctime() != before.ctime()
+        || after.ctime_nsec() != before.ctime_nsec()
+        || after.mode() != before.mode();
+    if mutated {
+        log::warn!(
+            "regular file {} (nlink={}) mutated via external open fd or hard link during verification",
+            path.display(),
+            after.nlink()
+        );
+        return Ok(StableObservation::ConcurrentlyMutated);
+    }
+    Ok(StableObservation::Present(VerifiedMetadata::from_disk(
+        FileMetadata::file(before.len(), mtime_ns_from_md(&before), before.mode(), hash),
+    )))
+}
+
+fn observe_path_stable(path: &Path, max_retries: usize) -> io::Result<Observation> {
+    for _ in 0..=max_retries {
+        match observe_path_once_stable(path)? {
+            StableObservation::Absent => return Ok(Observation::Absent),
+            StableObservation::Unreadable => return Ok(Observation::Unreadable),
+            StableObservation::Present(meta) => return Ok(Observation::Present(meta)),
+            StableObservation::ConcurrentlyMutated => continue,
         }
     }
+    Ok(Observation::Unreadable)
 }
 
 enum RollbackPlan {
     None,
     RemoveCreated {
         target: PathBuf,
+        installed: TargetIdentity,
         created_parents: Vec<PathBuf>,
     },
     RestoreDisplaced {
         target: PathBuf,
-        replaced: bool,
+        /// `Some(id)` when `target` was replaced by a new entry; `None` when
+        /// `target` was removed (so `target` must still be absent).
+        installed: Option<TargetIdentity>,
     },
     RestoreRootChildren {
         root: PathBuf,
@@ -808,135 +1289,534 @@ enum RollbackPlan {
     },
     RestoreMeta {
         target: PathBuf,
+        installed: TargetIdentity,
         orig: FileMetadata,
     },
     UndoRename {
         from: PathBuf,
         to: PathBuf,
+        installed_to: TargetIdentity,
         orig_from: Option<FileMetadata>,
         created_parents: Vec<PathBuf>,
     },
 }
 
-/// Handle to an applied filesystem mutation. Holds any displaced prior entry
-/// and supports best-effort [`Self::rollback`] if validation or the subsequent
-/// index transaction fails.
-pub struct CommittedChange {
-    displaced: Option<DisplacedEntry>,
-    rollback: RollbackPlan,
+fn rollback_io(
+    path: PathBuf,
+    source: io::Error,
+    retained_displaced: Option<PathBuf>,
+) -> RollbackError {
+    log::warn!(
+        "rollback I/O failure at {}: {source} (retained displaced: {retained_displaced:?})",
+        path.display()
+    );
+    RollbackError::Io {
+        path,
+        source,
+        retained_displaced,
+    }
 }
 
-impl CommittedChange {
-    pub fn displaced(&self) -> Option<&DisplacedEntry> {
-        self.displaced.as_ref()
+fn rollback_target_changed(
+    target: PathBuf,
+    retained_displaced: Option<PathBuf>,
+) -> RollbackError {
+    log::warn!(
+        "rollback aborted at {}: concurrent writer changed target (retained displaced: {retained_displaced:?})",
+        target.display()
+    );
+    RollbackError::TargetChanged {
+        target,
+        retained_displaced,
     }
+}
 
-    pub fn take_displaced(&mut self) -> Option<DisplacedEntry> {
-        self.displaced.take()
-    }
-
-    /// Best-effort rollback of the filesystem mutation (e.g. when the index
-    /// transaction fails or a displaced entry cannot be verified).
-    pub fn rollback(mut self) {
-        let plan = std::mem::replace(&mut self.rollback, RollbackPlan::None);
-        match plan {
-            RollbackPlan::None => {}
-            RollbackPlan::RemoveCreated {
-                target,
-                created_parents,
-            } => {
-                let _widen = widen_parent(&target).ok().flatten();
-                let _ = remove_path_tree(&target, false, true);
-                cleanup_empty_parents(&created_parents);
-            }
-            RollbackPlan::RestoreDisplaced { target, replaced } => {
-                if let Some(mut displaced) = self.displaced.take() {
-                    let _widen = widen_parent(&target).ok().flatten();
-                    let restored = if replaced {
-                        match exchange_with_dir_widen(&displaced.tmp_path, &target) {
-                            Ok((true, _)) => true,
-                            _ => {
-                                let _ = remove_path_tree(&target, false, true);
-                                fs::rename(&displaced.tmp_path, &target).is_ok()
-                            }
-                        }
-                    } else {
-                        fs::rename(&displaced.tmp_path, &target).is_ok()
-                    };
-                    if restored {
-                        if let Some(orig_mode) = displaced.orig_dir_mode {
-                            let _ = fs::set_permissions(
-                                &target,
-                                Permissions::from_mode(orig_mode & 0o7777),
-                            );
-                        }
-                        if replaced {
-                            // After atomic swap, `displaced.tmp_path` now holds the discarded
-                            // replacement entry; leave `displaced.armed = true` so Drop removes it.
-                        } else {
-                            displaced.armed = false;
-                        }
-                    }
-                }
-            }
-            RollbackPlan::RestoreRootChildren { root } => {
-                if let Some(displaced) = self.displaced.take() {
-                    let _widen = WidenParentGuard::widen_if_needed(&root).ok().flatten();
-                    if let Ok(entries) = fs::read_dir(displaced.tmp_path()) {
-                        for entry in entries.flatten() {
-                            let dst = root.join(entry.file_name());
-                            let _ = rename_with_dir_widen(&entry.path(), &dst);
-                        }
-                    }
-                }
-            }
-            RollbackPlan::RecreateEmptyDir { target, orig } => {
-                let _widen = widen_parent(&target).ok().flatten();
-                if fs::create_dir(&target).is_ok() {
+fn execute_rollback(
+    plan: RollbackPlan,
+    mut displaced: Option<DisplacedEntry>,
+) -> Result<(), RollbackError> {
+    match plan {
+        RollbackPlan::None => Ok(()),
+        RollbackPlan::RemoveCreated {
+            target,
+            installed,
+            created_parents,
+        } => rollback_remove_created(target, installed, created_parents),
+        RollbackPlan::RestoreDisplaced { target, installed } => {
+            let Some(d) = displaced.take() else {
+                return Ok(());
+            };
+            rollback_restore_displaced(target, installed, d)
+        }
+        RollbackPlan::RestoreRootChildren { root } => {
+            let Some(d) = displaced.take() else {
+                return Ok(());
+            };
+            rollback_restore_root_children(root, d)
+        }
+        RollbackPlan::RecreateEmptyDir { target, orig } => {
+            let _widen = widen_parent(&target).ok().flatten();
+            match fs::create_dir(&target) {
+                Ok(()) => {
                     let _ = apply_mode_and_mtime(&target, &orig);
+                    Ok(())
+                }
+                Err(err) if is_exists_err(&err) => Err(rollback_target_changed(target, None)),
+                Err(err) => Err(rollback_io(target, err, None)),
+            }
+        }
+        RollbackPlan::RestoreMeta {
+            target,
+            installed,
+            orig,
+        } => {
+            match installed.matches_path(&target) {
+                Ok(true) => {}
+                Ok(false) => return Err(rollback_target_changed(target, None)),
+                Err(err) => return Err(rollback_io(target, err, None)),
+            }
+            restore_entry_meta(&target, &orig)
+                .map_err(|err| rollback_io(target, apply_err_into_io(err), None))
+        }
+        RollbackPlan::UndoRename {
+            from,
+            to,
+            installed_to,
+            orig_from,
+            created_parents,
+        } => rollback_undo_rename(from, to, installed_to, orig_from, created_parents, displaced),
+    }
+}
+
+fn rollback_remove_created(
+    target: PathBuf,
+    installed: TargetIdentity,
+    created_parents: Vec<PathBuf>,
+) -> Result<(), RollbackError> {
+    match fs::symlink_metadata(&target) {
+        Err(err) if meta::is_absent_err(&err) => {
+            cleanup_empty_parents(&created_parents);
+            return Ok(());
+        }
+        Err(err) => return Err(rollback_io(target, err, None)),
+        Ok(md) => {
+            if !TargetIdentity::from_metadata(&md).is_ok_and(|cur| cur == installed) {
+                return Err(rollback_target_changed(target, None));
+            }
+        }
+    }
+    let _widen = widen_parent(&target).ok().flatten();
+    let remove_res = if installed.kind == EntryKind::Dir {
+        fs::remove_dir(&target)
+    } else {
+        fs::remove_file(&target)
+    };
+    match remove_res {
+        Ok(()) => {}
+        Err(err) if meta::is_absent_err(&err) => {}
+        Err(err) if installed.kind == EntryKind::Dir && is_not_empty_err(&err) => {
+            return Err(rollback_target_changed(target, None));
+        }
+        Err(err) => return Err(rollback_io(target, err, None)),
+    }
+    cleanup_empty_parents(&created_parents);
+    Ok(())
+}
+
+fn rollback_restore_displaced(
+    target: PathBuf,
+    installed: Option<TargetIdentity>,
+    mut d: DisplacedEntry,
+) -> Result<(), RollbackError> {
+    let _widen = widen_parent(&target).ok().flatten();
+    let Some(expected_id) = installed else {
+        return d.restore_noreplace_or_retain(&target);
+    };
+    match expected_id.matches_path(&target) {
+        Ok(true) => {}
+        Ok(false) => {
+            let retained = d.retain_on_disk();
+            return Err(rollback_target_changed(target, Some(retained)));
+        }
+        Err(err) => {
+            let retained = d.retain_on_disk();
+            return Err(rollback_io(target, err, Some(retained)));
+        }
+    }
+    if expected_id.kind == EntryKind::Dir {
+        match dir_is_empty(&target) {
+            Ok(true) => {}
+            Ok(false) => {
+                let retained = d.retain_on_disk();
+                return Err(rollback_target_changed(target, Some(retained)));
+            }
+            Err(err) => {
+                let retained = d.retain_on_disk();
+                return Err(rollback_io(target, apply_err_into_io(err), Some(retained)));
+            }
+        }
+    }
+    match exchange_with_dir_widen(&d.entry_path, &target) {
+        Ok((true, _)) => {
+            if let Some(orig_mode) = d.orig_dir_mode {
+                let _ = fs::set_permissions(&target, Permissions::from_mode(orig_mode & 0o7777));
+            }
+            // `d.entry_path` now holds our discarded replacement entry; reclaim it cleanly.
+            if let Err(err) = d.commit_reclaim() {
+                log::warn!(
+                    "rollback restored {} but failed to clean discarded replacement: {err}",
+                    target.display()
+                );
+            }
+            Ok(())
+        }
+        Ok((false, _)) => {
+            // Non-exchange fallback: park our installed target in a disposable temp path first
+            // so we never delete it before verifying `rename_noreplace`.
+            let parked = match tmp_path(&d.root, "rollback-discard-") {
+                Ok(p) => p,
+                Err(err) => {
+                    let retained = d.retain_on_disk();
+                    return Err(rollback_io(target, apply_err_into_io(err), Some(retained)));
+                }
+            };
+            if let Err(err) = rename_with_dir_widen(&target, &parked) {
+                let retained = d.retain_on_disk();
+                return Err(rollback_io(target, apply_err_into_io(err), Some(retained)));
+            }
+            match d.restore_noreplace_or_retain(&target) {
+                Ok(()) => {
+                    let _ = remove_path_tree(&parked, false, true);
+                    Ok(())
+                }
+                Err(rb_err) => {
+                    let _ = rename_noreplace_with_dir_widen(
+                        &parked,
+                        &target,
+                        expected_id.kind == EntryKind::Dir,
+                    );
+                    Err(rb_err)
                 }
             }
-            RollbackPlan::RestoreMeta { target, orig } => {
-                let _ = restore_entry_meta(&target, &orig);
-            }
-            RollbackPlan::UndoRename {
-                from,
-                to,
-                orig_from,
-                created_parents,
-            } => {
-                let _widen_to = widen_parent(&to).ok().flatten();
-                let _widen_from = widen_parent(&from).ok().flatten();
-                let _ = rename_with_dir_widen(&to, &from);
-                if let Some(orig) = &orig_from {
-                    let _ = restore_entry_meta(&from, orig);
-                }
-                if let Some(mut displaced) = self.displaced.take() {
-                    if fs::rename(&displaced.tmp_path, &to).is_ok() {
-                        if let Some(orig_mode) = displaced.orig_dir_mode {
-                            let _ = fs::set_permissions(
-                                &to,
-                                Permissions::from_mode(orig_mode & 0o7777),
-                            );
-                        }
-                        displaced.armed = false;
-                    }
-                }
-                cleanup_empty_parents(&created_parents);
-            }
+        }
+        Err(err) => {
+            let retained = d.retain_on_disk();
+            Err(rollback_io(target, apply_err_into_io(err), Some(retained)))
         }
     }
 }
 
-pub enum MutationResult {
-    Applied(CommittedChange),
+fn rollback_restore_root_children(root: PathBuf, mut d: DisplacedEntry) -> Result<(), RollbackError> {
+    let _widen = WidenParentGuard::widen_if_needed(&root).ok().flatten();
+    let dir_fd = match open_dir_nofollow(d.entry_path()) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let retained = d.retain_on_disk();
+            return Err(rollback_io(
+                d.entry_path().to_path_buf(),
+                apply_err_into_io(err),
+                Some(retained),
+            ));
+        }
+    };
+    let names = match read_dir_names_fd(dir_fd.as_raw_fd(), d.entry_path()) {
+        Ok(names) => names,
+        Err(err) => {
+            let retained = d.retain_on_disk();
+            return Err(rollback_io(
+                d.entry_path().to_path_buf(),
+                apply_err_into_io(err),
+                Some(retained),
+            ));
+        }
+    };
+    drop(dir_fd);
+    let mut first_err: Option<RollbackError> = None;
+    for c_name in names {
+        let name = OsStr::from_bytes(c_name.as_bytes());
+        let src = d.entry_path().join(name);
+        let dst = root.join(name);
+        let is_dir = fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_dir());
+        if let Err(err) = rename_noreplace_with_dir_widen(&src, &dst, is_dir) {
+            if first_err.is_none() {
+                let retained = d.retain_on_disk();
+                first_err = Some(if is_exists_err(&err) {
+                    rollback_target_changed(dst, Some(retained))
+                } else {
+                    rollback_io(dst, err, Some(retained))
+                });
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    let _ = d.commit_reclaim();
+    Ok(())
+}
+
+fn rollback_undo_rename(
+    from: PathBuf,
+    to: PathBuf,
+    installed_to: TargetIdentity,
+    orig_from: Option<FileMetadata>,
+    created_parents: Vec<PathBuf>,
+    mut displaced: Option<DisplacedEntry>,
+) -> Result<(), RollbackError> {
+    let retain_if_any =
+        |d: &mut Option<DisplacedEntry>| d.as_mut().map(DisplacedEntry::retain_on_disk);
+    match installed_to.matches_path(&to) {
+        Ok(true) => {}
+        Ok(false) => {
+            let retained = retain_if_any(&mut displaced);
+            return Err(rollback_target_changed(to, retained));
+        }
+        Err(err) => {
+            let retained = retain_if_any(&mut displaced);
+            return Err(rollback_io(to, err, retained));
+        }
+    }
+    let _widen_to = widen_parent(&to).ok().flatten();
+    let _widen_from = widen_parent(&from).ok().flatten();
+    let is_dir = installed_to.kind == EntryKind::Dir;
+    if let Err(err) = rename_noreplace_with_dir_widen(&to, &from, is_dir) {
+        let retained = retain_if_any(&mut displaced);
+        return if is_exists_err(&err) {
+            Err(rollback_target_changed(from, retained))
+        } else {
+            Err(rollback_io(from, err, retained))
+        };
+    }
+    if let Some(orig) = &orig_from {
+        let _ = restore_entry_meta(&from, orig);
+    }
+    if let Some(mut d) = displaced.take() {
+        d.restore_noreplace_or_retain(&to)?;
+    }
+    cleanup_empty_parents(&created_parents);
+    Ok(())
+}
+
+fn apply_err_into_io(err: ApplyError) -> io::Error {
+    match err {
+        ApplyError::Io { source, .. } => source,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+/// Linear outcome of a single-path transaction stage (`prepare`, `apply`, or `validate`).
+pub(crate) enum TxOutcome<T> {
+    Ready(T),
     Diverged(ObservedEntry),
 }
 
-pub enum RenameMutationResult {
-    Applied(CommittedChange),
+/// Linear outcome of a rename transaction stage (`prepare`, `apply`, or `validate`).
+pub(crate) enum RenameOutcome<T> {
+    Ready(T),
     DivergedFrom(ObservedEntry),
     DivergedTo(ObservedEntry),
+}
+
+enum PreparedAction {
+    CreateDir {
+        meta: FileMetadata,
+    },
+    CreateLeaf {
+        staged: StagedEntry,
+        staged_id: TargetIdentity,
+    },
+    MetaInPlace {
+        meta: FileMetadata,
+        expected: Option<ExpectedEntry>,
+    },
+    Replace {
+        expected: ExpectedEntry,
+        staged: StagedEntry,
+        new_meta: FileMetadata,
+        pre_verified: VerifiedMetadata,
+    },
+    Remove {
+        expected: ExpectedEntry,
+        pre_verified: VerifiedMetadata,
+    },
+    ForceRootDir {
+        meta: FileMetadata,
+    },
+    ForceInstallDir {
+        meta: FileMetadata,
+    },
+    ForceInstallLeaf {
+        staged: StagedEntry,
+        staged_id: TargetIdentity,
+    },
+    ForceRemoveRoot,
+    ForceRemove {
+        recursive: bool,
+    },
+}
+
+/// Stage 1 of a single-path filesystem mutation: validated against root
+/// confinement, pre-checked against conditional expectations, and staged into
+/// disposable `.arborsync-tmp/` without touching the live tree.
+#[must_use]
+pub(crate) struct PreparedMutation {
+    root: PathBuf,
+    target_rel: CanonicalPath,
+    target: PathBuf,
+    disposition: DisplacedDisposition,
+    action: PreparedAction,
+}
+
+enum PostApplyCheck {
+    None,
+    DisplacedExpected { expected: ExpectedEntry },
+}
+
+/// Stage 2 of a single-path filesystem mutation: the disk change has been
+/// applied, capturing the installed [`TargetIdentity`], any durably retained
+/// [`DisplacedEntry`], and rollback plan. Must transition via [`Self::validate`]
+/// or [`Self::rollback`].
+#[must_use]
+pub(crate) struct AppliedMutation {
+    displaced: Option<DisplacedEntry>,
+    rollback: RollbackPlan,
+    check: PostApplyCheck,
+}
+
+/// Stage 3 of a filesystem mutation: post-apply validation succeeded. Exposes
+/// [`Self::displaced`] for conflict preservation before committing the index,
+/// [`Self::rollback`] on sidecar/index failure, and [`Self::commit`] once all
+/// durable steps have succeeded.
+#[must_use]
+pub(crate) struct ValidatedMutation {
+    displaced: Option<DisplacedEntry>,
+    rollback: RollbackPlan,
+}
+
+/// Stage 4 of a filesystem mutation: produced ONLY by [`ValidatedMutation::commit`]
+/// after validation, conflict preservation, and redb commitment all succeeded.
+/// Only this stage authorizes reclaiming or detaching the displaced entry.
+#[must_use]
+pub(crate) struct CommittedMutation {
+    displaced: Option<DisplacedEntry>,
+}
+
+impl CommittedMutation {
+    /// Delete the displaced entry and its durable `.record` now.
+    pub(crate) fn reclaim(mut self) -> Result<(), ApplyError> {
+        if let Some(displaced) = self.displaced.take() {
+            displaced.commit_reclaim()?;
+        }
+        Ok(())
+    }
+
+    /// Authorize background trash reclamation (`MasterStep::ReclaimTrash`):
+    /// removes the durable `.record` and moves the entry into disposable
+    /// `.arborsync-tmp/trash-*` so a crash before cleanup will not resurrect it.
+    pub(crate) fn into_trash_path(mut self) -> Result<Option<PathBuf>, ApplyError> {
+        self.displaced
+            .take()
+            .map(DisplacedEntry::into_committed_trash)
+            .transpose()
+    }
+}
+
+impl ValidatedMutation {
+    pub(crate) fn displaced(&self) -> Option<&DisplacedEntry> {
+        self.displaced.as_ref()
+    }
+
+    /// Roll back the filesystem mutation after verifying that no external
+    /// writer replaced `target` in the meantime. Never deletes `displaced` on
+    /// rollback failure.
+    pub(crate) fn rollback(mut self) -> Result<(), RollbackError> {
+        let plan = std::mem::replace(&mut self.rollback, RollbackPlan::None);
+        execute_rollback(plan, self.displaced.take())
+    }
+
+    /// Finalize the transaction once conflict preservation and the redb index
+    /// commit have succeeded, authorizing reclamation of any displaced entry.
+    pub(crate) fn commit(mut self) -> CommittedMutation {
+        self.rollback = RollbackPlan::None;
+        CommittedMutation {
+            displaced: self.displaced.take(),
+        }
+    }
+}
+
+impl AppliedMutation {
+    pub(crate) fn rollback(mut self) -> Result<(), RollbackError> {
+        let plan = std::mem::replace(&mut self.rollback, RollbackPlan::None);
+        execute_rollback(plan, self.displaced.take())
+    }
+
+    /// Validate any conditional post-apply expectation against the isolated
+    /// displaced entry (detecting concurrent open-fd/hard-link writes). On
+    /// divergence, rolls back safely and returns [`TxOutcome::Diverged`].
+    pub(crate) fn validate(mut self) -> Result<TxOutcome<ValidatedMutation>, ApplyError> {
+        let check = std::mem::replace(&mut self.check, PostApplyCheck::None);
+        match check {
+            PostApplyCheck::None => Ok(TxOutcome::Ready(ValidatedMutation {
+                displaced: self.displaced.take(),
+                rollback: std::mem::replace(&mut self.rollback, RollbackPlan::None),
+            })),
+            PostApplyCheck::DisplacedExpected { expected } => {
+                let Some(displaced) = self.displaced.as_ref() else {
+                    return Ok(TxOutcome::Ready(ValidatedMutation {
+                        displaced: None,
+                        rollback: std::mem::replace(&mut self.rollback, RollbackPlan::None),
+                    }));
+                };
+                let obs = match displaced.observe_for_validation() {
+                    Ok(obs) => obs,
+                    Err(err) => {
+                        let path = displaced.entry_path().to_path_buf();
+                        if let Err(rb_err) = self.rollback() {
+                            log::error!(
+                                "rollback failed after displaced observe error ({err}): {rb_err}"
+                            );
+                        }
+                        return Err(at(&path)(err));
+                    }
+                };
+                let (valid, observed_on_diverge) = match obs {
+                    StableObservation::Present(verified) if expected.matches(&verified) => {
+                        if expected.expects_dir() {
+                            match dir_is_empty(displaced.entry_path()) {
+                                Ok(true) => (true, ObservedEntry::Present(verified)),
+                                Ok(false) => (false, ObservedEntry::NonEmptyDir(verified)),
+                                Err(err) => {
+                                    if let Err(rb_err) = self.rollback() {
+                                        log::error!(
+                                            "rollback failed after dir_is_empty error ({err}): {rb_err}"
+                                        );
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            (true, ObservedEntry::Present(verified))
+                        }
+                    }
+                    StableObservation::Present(verified) => {
+                        (false, ObservedEntry::Present(verified))
+                    }
+                    StableObservation::Absent => (false, ObservedEntry::Absent),
+                    StableObservation::Unreadable | StableObservation::ConcurrentlyMutated => {
+                        (false, ObservedEntry::Unreadable)
+                    }
+                };
+                if !valid {
+                    self.rollback()?;
+                    return Ok(TxOutcome::Diverged(observed_on_diverge));
+                }
+                Ok(TxOutcome::Ready(ValidatedMutation {
+                    displaced: self.displaced.take(),
+                    rollback: std::mem::replace(&mut self.rollback, RollbackPlan::None),
+                }))
+            }
+        }
+    }
 }
 
 struct StagedEntry(PathBuf);
@@ -1040,7 +1920,20 @@ fn try_rename_noreplace_os(_from: &Path, _to: &Path) -> io::Result<bool> {
 }
 
 fn rename_noreplace(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
-    if try_rename_noreplace_os(from, to)? {
+    rename_noreplace_with_os(from, to, is_dir, try_rename_noreplace_os)
+}
+
+/// Atomic no-replace rename. For non-directories when the OS lacks
+/// `RENAME_EXCL`/`RENAME_NOREPLACE`, falls back to kernel-atomic
+/// `linkat(..., 0)` + `unlink`. For directories, NEVER falls back to a racy
+/// `lstat` + `rename`, returning `io::ErrorKind::Unsupported` instead.
+fn rename_noreplace_with_os(
+    from: &Path,
+    to: &Path,
+    is_dir: bool,
+    os_noreplace: impl FnOnce(&Path, &Path) -> io::Result<bool>,
+) -> io::Result<()> {
+    if os_noreplace(from, to)? {
         return Ok(());
     }
     if !is_dir {
@@ -1048,18 +1941,25 @@ fn rename_noreplace(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
         let c_to = CString::new(to.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-        let rc = unsafe { libc::linkat(libc::AT_FDCWD, c_from.as_ptr(), libc::AT_FDCWD, c_to.as_ptr(), 0) };
+        let rc = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                c_from.as_ptr(),
+                libc::AT_FDCWD,
+                c_to.as_ptr(),
+                0,
+            )
+        };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
         let _ = fs::remove_file(from);
         return Ok(());
     }
-    match fs::symlink_metadata(to) {
-        Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
-        Err(err) => Err(err),
-    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic no-replace directory rename unsupported on this filesystem",
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -1180,10 +2080,7 @@ fn rename_noreplace_with_dir_widen(
     match rename_noreplace(from, to, is_dir) {
         Ok(()) => Ok(None),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied && is_dir => {
-            let orig_mode = make_dir_owner_rwx(from).map_err(|e| match e {
-                ApplyError::Io { source, .. } => source,
-                _ => io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()),
-            })?;
+            let orig_mode = make_dir_owner_rwx(from).map_err(apply_err_into_io)?;
             match rename_noreplace(from, to, is_dir) {
                 Ok(()) => Ok(Some(orig_mode)),
                 Err(retry_err) => {
@@ -1196,45 +2093,214 @@ fn rename_noreplace_with_dir_widen(
     }
 }
 
-fn move_to_displaced(
+enum SwapOutcome {
+    Swapped {
+        displaced: DisplacedEntry,
+        installed: TargetIdentity,
+    },
+    Unsupported(StagedEntry, TargetIdentity),
+    Failed {
+        err: ApplyError,
+        staged: StagedEntry,
+    },
+}
+
+fn cleanup_unused_swap_slot(
+    root: &Path,
+    mut slot_staged: StagedEntry,
+    record_path: Option<PathBuf>,
+    displaced_dir: Option<PathBuf>,
+) -> StagedEntry {
+    if let Some(rec) = record_path {
+        let _ = fs::remove_file(rec);
+    }
+    if let Some(dir) = displaced_dir {
+        if let Ok(disposable) = tmp_path(root, "stage-") {
+            if fs::rename(slot_staged.path(), &disposable).is_ok() {
+                slot_staged.disarm();
+                slot_staged = StagedEntry(disposable);
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+    slot_staged
+}
+
+/// Atomically exchange `staged` with `target`. When `disposition` is
+/// recoverable, moves `staged` into `{root}/.arborsync-tmp/displaced/{id}.entry`
+/// and writes + fsyncs `{id}.record` (with `staged_ino`) *before* executing the
+/// swap so a crash at any point is cleanly distinguishable and recoverable.
+fn try_swap_with_record(
+    mut staged: StagedEntry,
     target: &Path,
     root: &Path,
-    prefix: &str,
+    target_rel: &CanonicalPath,
+    disposition: &DisplacedDisposition,
+) -> Result<SwapOutcome, ApplyError> {
+    let (mut slot_staged, record_path, displaced_dir, staged_id) = if disposition.is_recoverable() {
+        let dir = displaced_dir_for(root);
+        fs::create_dir_all(&dir).map_err(at(&dir))?;
+        let id = unique_tmp_name("disp-");
+        let entry_name = format!("{id}.entry");
+        let entry_path = dir.join(&entry_name);
+        let rec_path = dir.join(format!("{id}.record"));
+        fs::rename(staged.path(), &entry_path).map_err(at(&entry_path))?;
+        staged.disarm();
+        let slot = StagedEntry(entry_path);
+        let staged_id = TargetIdentity::of_path(slot.path()).map_err(at(slot.path()))?;
+        let record = DisplacedRecord {
+            version: DISPLACED_RECORD_VERSION,
+            entry_name,
+            target_rel: target_rel.clone(),
+            orig_dir_mode: None,
+            staged_ino: Some((staged_id.dev, staged_id.ino)),
+            disposition: disposition.clone(),
+        };
+        write_displaced_record(&dir, &rec_path, &record)?;
+        (slot, Some(rec_path), Some(dir), staged_id)
+    } else {
+        let staged_id = TargetIdentity::of_path(staged.path()).map_err(at(staged.path()))?;
+        (staged, None, None, staged_id)
+    };
+
+    match exchange_with_dir_widen(slot_staged.path(), target) {
+        Ok((true, orig_dir_mode)) => {
+            let entry_path = slot_staged.disarm();
+            let mut displaced = DisplacedEntry::new(
+                root,
+                entry_path,
+                record_path,
+                target_rel.clone(),
+                orig_dir_mode,
+                disposition.clone(),
+            );
+            if let Some(mode) = orig_dir_mode {
+                displaced.update_record_orig_dir_mode(mode);
+            }
+            Ok(SwapOutcome::Swapped {
+                displaced,
+                installed: staged_id,
+            })
+        }
+        Ok((false, _)) => Ok(SwapOutcome::Unsupported(
+            cleanup_unused_swap_slot(root, slot_staged, record_path, displaced_dir),
+            staged_id,
+        )),
+        Err(err) => Ok(SwapOutcome::Failed {
+            err,
+            staged: cleanup_unused_swap_slot(root, slot_staged, record_path, displaced_dir),
+        }),
+    }
+}
+
+fn move_to_displaced_with_record(
+    target: &Path,
+    root: &Path,
+    target_rel: &CanonicalPath,
+    disposition: &DisplacedDisposition,
 ) -> Result<Option<DisplacedEntry>, ApplyError> {
-    let dst = tmp_path(root, prefix)?;
-    let _widen_parent = widen_parent(target)?;
+    let (dst, record_path, displaced_dir) = if disposition.is_recoverable() {
+        let dir = displaced_dir_for(root);
+        fs::create_dir_all(&dir).map_err(at(&dir))?;
+        let id = unique_tmp_name("disp-");
+        let entry_name = format!("{id}.entry");
+        let entry_path = dir.join(&entry_name);
+        let rec_path = dir.join(format!("{id}.record"));
+        let record = DisplacedRecord {
+            version: DISPLACED_RECORD_VERSION,
+            entry_name,
+            target_rel: target_rel.clone(),
+            orig_dir_mode: None,
+            staged_ino: None,
+            disposition: disposition.clone(),
+        };
+        write_displaced_record(&dir, &rec_path, &record)?;
+        (entry_path, Some(rec_path), Some(dir))
+    } else {
+        (tmp_path(root, "trash-")?, None, None)
+    };
+
+    let cleanup_unused = |rec: Option<&Path>, dir: Option<&Path>| {
+        if let Some(rec) = rec {
+            let _ = fs::remove_file(rec);
+        }
+        if let Some(dir) = dir {
+            let _ = fs::remove_dir(dir);
+        }
+    };
+
+    let _widen_parent = match widen_parent(target) {
+        Ok(w) => w,
+        Err(err) => {
+            cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
+            return Err(err);
+        }
+    };
     let orig_dir_mode = match fs::rename(target, &dst) {
         Ok(()) => None,
-        Err(err) if meta::is_absent_err(&err) => return Ok(None),
+        Err(err) if meta::is_absent_err(&err) => {
+            cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
+            return Ok(None);
+        }
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             let md = match fs::symlink_metadata(target) {
                 Ok(md) => md,
-                Err(meta_err) if meta::is_absent_err(&meta_err) => return Ok(None),
-                Err(meta_err) => return Err(at(target)(meta_err)),
+                Err(meta_err) if meta::is_absent_err(&meta_err) => {
+                    cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
+                    return Ok(None);
+                }
+                Err(meta_err) => {
+                    cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
+                    return Err(at(target)(meta_err));
+                }
             };
             if !md.file_type().is_dir() {
+                cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
                 return Err(at(target)(err));
             }
-            let orig = make_dir_owner_rwx(target)?;
+            let orig = match make_dir_owner_rwx(target) {
+                Ok(orig) => orig,
+                Err(widen_err) => {
+                    cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
+                    return Err(widen_err);
+                }
+            };
             match fs::rename(target, &dst) {
                 Ok(()) => Some(orig),
-                Err(retry_err) if meta::is_absent_err(&retry_err) => return Ok(None),
+                Err(retry_err) if meta::is_absent_err(&retry_err) => {
+                    cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
+                    return Ok(None);
+                }
                 Err(retry_err) => {
                     let _ = fs::set_permissions(target, Permissions::from_mode(orig & 0o7777));
+                    cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
                     return Err(at(target)(retry_err));
                 }
             }
         }
-        Err(err) => return Err(at(target)(err)),
+        Err(err) => {
+            cleanup_unused(record_path.as_deref(), displaced_dir.as_deref());
+            return Err(at(target)(err));
+        }
     };
-    Ok(Some(DisplacedEntry {
-        tmp_path: dst,
+    let mut displaced = DisplacedEntry::new(
+        root,
+        dst,
+        record_path,
+        target_rel.clone(),
         orig_dir_mode,
-        armed: true,
-    }))
+        disposition.clone(),
+    );
+    if let Some(mode) = orig_dir_mode {
+        displaced.update_record_orig_dir_mode(mode);
+    }
+    Ok(Some(displaced))
 }
 
-fn move_root_children_to_displaced(root: &Path) -> Result<Option<DisplacedEntry>, ApplyError> {
+fn move_root_children_to_displaced(
+    root: &Path,
+    disposition: &DisplacedDisposition,
+) -> Result<Option<DisplacedEntry>, ApplyError> {
     let _widen_root = WidenParentGuard::widen_if_needed(root)?;
     let dir_fd = open_dir_nofollow(root)?;
     let names = read_dir_names_fd(dir_fd.as_raw_fd(), root)?;
@@ -1252,13 +2318,42 @@ fn move_root_children_to_displaced(root: &Path) -> Result<Option<DisplacedEntry>
         return Ok(None);
     }
 
-    let trash_root = tmp_path(root, "trash-root-")?;
-    fs::create_dir(&trash_root).map_err(at(&trash_root))?;
-    let displaced = DisplacedEntry {
-        tmp_path: trash_root.clone(),
-        orig_dir_mode: None,
-        armed: true,
+    let (trash_root, record_path) = if disposition.is_recoverable() {
+        let dir = displaced_dir_for(root);
+        fs::create_dir_all(&dir).map_err(at(&dir))?;
+        let id = unique_tmp_name("disp-root-");
+        let entry_name = format!("{id}.entry");
+        let entry_path = dir.join(&entry_name);
+        let rec_path = dir.join(format!("{id}.record"));
+        fs::create_dir(&entry_path).map_err(at(&entry_path))?;
+        let record = DisplacedRecord {
+            version: DISPLACED_RECORD_VERSION,
+            entry_name,
+            target_rel: CanonicalPath::root(),
+            orig_dir_mode: None,
+            staged_ino: None,
+            disposition: disposition.clone(),
+        };
+        if let Err(err) = write_displaced_record(&dir, &rec_path, &record) {
+            let _ = fs::remove_dir(&entry_path);
+            let _ = fs::remove_dir(&dir);
+            return Err(err);
+        }
+        (entry_path, Some(rec_path))
+    } else {
+        let path = tmp_path(root, "trash-root-")?;
+        fs::create_dir(&path).map_err(at(&path))?;
+        (path, None)
     };
+
+    let displaced = DisplacedEntry::new(
+        root,
+        trash_root.clone(),
+        record_path,
+        CanonicalPath::root(),
+        None,
+        disposition.clone(),
+    );
     for c_name in non_reserved {
         let name = OsStr::from_bytes(c_name.as_bytes());
         let src = root.join(name);
@@ -1267,11 +2362,13 @@ fn move_root_children_to_displaced(root: &Path) -> Result<Option<DisplacedEntry>
             Ok(_) => {}
             Err(ApplyError::Io { source, .. }) if meta::is_absent_err(&source) => {}
             Err(err) => {
-                // Roll back already-moved entries before returning error.
-                if let Ok(entries) = fs::read_dir(&trash_root) {
-                    for entry in entries.flatten() {
-                        let _ = rename_with_dir_widen(&entry.path(), &root.join(entry.file_name()));
-                    }
+                let rollback = RollbackPlan::RestoreRootChildren {
+                    root: root.to_path_buf(),
+                };
+                if let Err(rb_err) = execute_rollback(rollback, Some(displaced)) {
+                    log::error!(
+                        "rollback failed after root child displacement error ({err}): {rb_err}"
+                    );
                 }
                 return Err(err);
             }
@@ -1475,32 +2572,68 @@ fn observe_for_divergence(target: &Path) -> Result<ObservedEntry, ApplyError> {
     Ok(ObservedEntry::from_observation(obs))
 }
 
-fn apply_meta_verified(
+fn finish_applied(
+    target: &Path,
+    new_dir_meta: Option<&FileMetadata>,
+    defer: Option<&mut DirSyncBatch>,
+    applied: AppliedMutation,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    if let Some(meta) = new_dir_meta {
+        if let Err(err) = apply_mode_and_mtime(target, meta) {
+            if let Err(rb_err) = applied.rollback() {
+                log::error!("rollback failed after apply_mode_and_mtime error ({err}): {rb_err}");
+            }
+            return Err(err);
+        }
+    }
+    if let Err(err) = sync_parent(target, defer) {
+        if let Err(rb_err) = applied.rollback() {
+            log::error!("rollback failed after sync_parent error ({err}): {rb_err}");
+        }
+        return Err(err);
+    }
+    Ok(TxOutcome::Ready(applied))
+}
+
+fn apply_meta_in_place(
     target: &Path,
     new: &FileMetadata,
     expected: Option<&ExpectedEntry>,
-) -> Result<MutationResult, ApplyError> {
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
     match *new {
         FileMetadata::Dir { .. } => {
+            let md = match fs::symlink_metadata(target) {
+                Ok(md) => md,
+                Err(err) if meta::is_absent_err(&err) => {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                }
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+                }
+                Err(err) => return Err(at(target)(err)),
+            };
             let obs = meta::observe_path(target).map_err(at(target))?;
             let Observation::Present(verified) = obs else {
-                return Ok(MutationResult::Diverged(ObservedEntry::from_observation(obs)));
+                return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(obs)));
             };
             if !verified.is_dir() {
-                return Ok(MutationResult::Diverged(ObservedEntry::Present(verified)));
+                return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
             }
             if let Some(exp) = expected {
                 if !exp.matches(&verified) {
-                    return Ok(MutationResult::Diverged(ObservedEntry::Present(verified)));
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
                 }
             }
+            let installed = TargetIdentity::from_metadata(&md).map_err(at(target))?;
             apply_mode_and_mtime(target, new)?;
-            Ok(MutationResult::Applied(CommittedChange {
+            Ok(TxOutcome::Ready(AppliedMutation {
                 displaced: None,
                 rollback: RollbackPlan::RestoreMeta {
                     target: target.to_path_buf(),
+                    installed,
                     orig: verified.into_inner(),
                 },
+                check: PostApplyCheck::None,
             }))
         }
         FileMetadata::File {
@@ -1509,41 +2642,55 @@ fn apply_meta_verified(
             mtime_ns,
             content_hash,
         } => {
-            let (mut file, fmd) = match meta::open_regular_nofollow(target) {
+            let (mut file, before) = match meta::open_regular_nofollow(target) {
                 Ok(pair) => pair,
                 Err(err) if meta::is_missing_or_non_regular(&err) => {
-                    return Ok(MutationResult::Diverged(observe_for_divergence(target)?));
+                    return Ok(TxOutcome::Diverged(observe_for_divergence(target)?));
                 }
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    return Ok(MutationResult::Diverged(ObservedEntry::Unreadable));
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
                 }
                 Err(err) => return Err(at(target)(err)),
             };
-            let actual_hash = meta::hash_open_file(&mut file).map_err(at(target))?;
+            let (actual_hash, read_len) = hash_open_file_counted(&mut file).map_err(at(target))?;
+            let after = file.metadata().map_err(at(target))?;
+            if read_len != before.len()
+                || after.len() != before.len()
+                || after.mtime() != before.mtime()
+                || after.mtime_nsec() != before.mtime_nsec()
+                || after.ctime() != before.ctime()
+                || after.ctime_nsec() != before.ctime_nsec()
+                || after.mode() != before.mode()
+            {
+                return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+            }
             let observed = VerifiedMetadata::from_disk(FileMetadata::file(
-                fmd.len(),
-                fmd.mtime() * 1_000_000_000 + fmd.mtime_nsec(),
-                fmd.mode(),
+                before.len(),
+                mtime_ns_from_md(&before),
+                before.mode(),
                 actual_hash,
             ));
             if let Some(exp) = expected {
                 if !exp.matches(&observed) {
-                    return Ok(MutationResult::Diverged(ObservedEntry::Present(observed)));
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Present(observed)));
                 }
             }
-            if fmd.len() != size || actual_hash != content_hash {
-                return Ok(MutationResult::Diverged(ObservedEntry::Present(observed)));
+            if before.len() != size || actual_hash != content_hash {
+                return Ok(TxOutcome::Diverged(ObservedEntry::Present(observed)));
             }
+            let installed = TargetIdentity::from_metadata(&before).map_err(at(target))?;
             file.set_permissions(Permissions::from_mode(mode & 0o7777))
                 .map_err(at(target))?;
             filetime::set_file_handle_times(&file, None, Some(file_time(mtime_ns)))
                 .map_err(at(target))?;
-            Ok(MutationResult::Applied(CommittedChange {
+            Ok(TxOutcome::Ready(AppliedMutation {
                 displaced: None,
                 rollback: RollbackPlan::RestoreMeta {
                     target: target.to_path_buf(),
+                    installed,
                     orig: observed.into_inner(),
                 },
+                check: PostApplyCheck::None,
             }))
         }
         FileMetadata::Symlink {
@@ -1552,925 +2699,1163 @@ fn apply_meta_verified(
             content_hash,
             ..
         } => {
+            let md = match fs::symlink_metadata(target) {
+                Ok(md) => md,
+                Err(err) if meta::is_absent_err(&err) => {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                }
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+                }
+                Err(err) => return Err(at(target)(err)),
+            };
             let obs = meta::observe_path(target).map_err(at(target))?;
             let Observation::Present(verified) = obs else {
-                return Ok(MutationResult::Diverged(ObservedEntry::from_observation(obs)));
+                return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(obs)));
             };
             if let Some(exp) = expected {
                 if !exp.matches(&verified) {
-                    return Ok(MutationResult::Diverged(ObservedEntry::Present(verified)));
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
                 }
             }
             if !verified.as_meta().is_symlink() || verified.content() != Some((size, content_hash)) {
-                return Ok(MutationResult::Diverged(ObservedEntry::Present(verified)));
+                return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
             }
+            let installed = TargetIdentity::from_metadata(&md).map_err(at(target))?;
             set_symlink_mtime(target, mtime_ns)?;
-            Ok(MutationResult::Applied(CommittedChange {
+            Ok(TxOutcome::Ready(AppliedMutation {
                 displaced: None,
                 rollback: RollbackPlan::RestoreMeta {
                     target: target.to_path_buf(),
+                    installed,
                     orig: verified.into_inner(),
                 },
+                check: PostApplyCheck::None,
             }))
         }
     }
 }
 
-/// Execute a conditional or authoritative filesystem mutation at `path` under
-/// `root`.
-///
-/// Conditional variants (`Create`, `Replace`, `Remove`) validate against the
-/// actual disk state (using no-replace primitives, atomic swap / displacement,
-/// and kernel-atomic `rmdir`) and return [`MutationResult::Diverged`] without
-/// discarding divergent local state.
-///
-/// Authoritative variants (`ForceInstall`, `ForceRemove`) displace any
-/// pre-existing entry into [`CommittedChange::displaced`] so callers can inspect
-/// and sidecar the exact displaced entry before discarding it.
-pub(crate) fn mutate(
-    root: &Path,
-    path: &CanonicalPath,
-    mutation: Mutation<'_>,
-    mut defer: Option<&mut DirSyncBatch>,
-) -> Result<MutationResult, ApplyError> {
-    let target = host_in_root(root, path)?;
-    match mutation {
-        Mutation::Create(entry) => {
-            if matches!(entry, PreparedEntry::MetaOnly(_)) {
-                return Err(at(&target)(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cannot Create with MetaOnly",
-                )));
-            }
-            if path.as_str() == "/" {
-                return Ok(MutationResult::Diverged(observe_for_divergence(&target)?));
-            }
-            let created_parents = match target.parent() {
-                Some(parent) => match ensure_parents_for_mutation(parent, defer.as_deref_mut())? {
-                    Ok(dirs) => dirs,
-                    Err(()) => return Ok(MutationResult::Diverged(ObservedEntry::NonDirAncestor)),
-                },
-                None => Vec::new(),
-            };
-            match entry {
-                PreparedEntry::Dir(meta) => {
-                    let _widen = widen_parent(&target)?;
-                    match fs::create_dir(&target) {
-                        Ok(()) => {
-                            if let Err(err) = apply_mode_and_mtime(&target, &meta) {
-                                let _ = fs::remove_dir(&target);
-                                cleanup_empty_parents(&created_parents);
-                                return Err(err);
-                            }
-                            sync_parent(&target, defer)?;
-                            Ok(MutationResult::Applied(CommittedChange {
-                                displaced: None,
-                                rollback: RollbackPlan::RemoveCreated {
-                                    target,
-                                    created_parents,
-                                },
-                            }))
-                        }
-                        Err(err) if is_exists_err(&err) => {
-                            cleanup_empty_parents(&created_parents);
-                            Ok(MutationResult::Diverged(observe_for_divergence(&target)?))
-                        }
-                        Err(err) if is_not_dir_err(&err) => {
-                            cleanup_empty_parents(&created_parents);
-                            Ok(MutationResult::Diverged(ObservedEntry::NonDirAncestor))
-                        }
-                        Err(err) => {
-                            cleanup_empty_parents(&created_parents);
-                            Err(at(&target)(err))
-                        }
-                    }
+impl PreparedMutation {
+    /// Prepare a conditional or authoritative filesystem mutation at `path`
+    /// under `root`, pre-checking conditional expectations and staging leaf
+    /// content into disposable `.arborsync-tmp/` without mutating the live tree.
+    pub(crate) fn prepare(
+        root: &Path,
+        path: &CanonicalPath,
+        mutation: Mutation<'_>,
+        disposition: DisplacedDisposition,
+    ) -> Result<TxOutcome<Self>, ApplyError> {
+        let target = host_in_root(root, path)?;
+        let action = match mutation {
+            Mutation::Create(entry) => {
+                if matches!(entry, PreparedEntry::MetaOnly(_)) {
+                    return Err(at(&target)(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot Create with MetaOnly",
+                    )));
                 }
-                PreparedEntry::File(..) | PreparedEntry::Symlink(..) => {
-                    let mut staged = match stage_prepared(root, entry) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            cleanup_empty_parents(&created_parents);
-                            return Err(err);
-                        }
-                    };
-                    let _widen = match widen_parent(&target) {
-                        Ok(w) => w,
-                        Err(err) => {
-                            cleanup_empty_parents(&created_parents);
-                            return Err(err);
-                        }
-                    };
-                    match rename_noreplace(staged.path(), &target, false) {
-                        Ok(()) => {
-                            staged.disarm();
-                            sync_parent(&target, defer)?;
-                            Ok(MutationResult::Applied(CommittedChange {
-                                displaced: None,
-                                rollback: RollbackPlan::RemoveCreated {
-                                    target,
-                                    created_parents,
-                                },
-                            }))
-                        }
-                        Err(err) if is_exists_err(&err) => {
-                            cleanup_empty_parents(&created_parents);
-                            Ok(MutationResult::Diverged(observe_for_divergence(&target)?))
-                        }
-                        Err(err) if is_not_dir_err(&err) => {
-                            cleanup_empty_parents(&created_parents);
-                            Ok(MutationResult::Diverged(ObservedEntry::NonDirAncestor))
-                        }
-                        Err(err) => {
-                            cleanup_empty_parents(&created_parents);
-                            Err(at(&target)(err))
-                        }
-                    }
+                if path.as_str() == "/" {
+                    return Ok(TxOutcome::Diverged(observe_for_divergence(&target)?));
                 }
-                PreparedEntry::MetaOnly(_) => unreachable!(),
-            }
-        }
-
-        Mutation::Replace { expected, new } => {
-            if let PreparedEntry::MetaOnly(meta) = new {
-                return apply_meta_verified(&target, &meta, Some(&expected));
-            }
-            if path.as_str() == "/" {
-                return match new {
-                    PreparedEntry::Dir(meta) => {
-                        apply_meta_verified(&target, &meta, Some(&expected))
+                match entry {
+                    PreparedEntry::Dir(meta) => PreparedAction::CreateDir { meta },
+                    PreparedEntry::File(..) | PreparedEntry::Symlink(..) => {
+                        let staged = stage_prepared(root, entry)?;
+                        let staged_id =
+                            TargetIdentity::of_path(staged.path()).map_err(at(staged.path()))?;
+                        PreparedAction::CreateLeaf { staged, staged_id }
                     }
-                    _ => Err(ApplyError::EscapesRoot),
-                };
+                    PreparedEntry::MetaOnly(_) => unreachable!(),
+                }
             }
-            // Dir -> Dir is an in-place metadata update so children are untouched.
-            if expected.expects_dir() && matches!(new, PreparedEntry::Dir(_)) {
-                let PreparedEntry::Dir(meta) = new else {
-                    unreachable!()
-                };
-                return apply_meta_verified(&target, &meta, Some(&expected));
-            }
-
-            // Pre-check disk state before displacing so ordinary conflicts never
-            // briefly alter `target` on disk.
-            let pre_obs = meta::observe_path(&target).map_err(at(&target))?;
-            let Observation::Present(pre_verified) = pre_obs else {
-                return Ok(MutationResult::Diverged(ObservedEntry::from_observation(
-                    pre_obs,
-                )));
-            };
-            if !expected.matches(&pre_verified) {
-                return Ok(MutationResult::Diverged(ObservedEntry::Present(
-                    pre_verified,
-                )));
-            }
-            if expected.expects_dir() && !dir_is_empty(&target)? {
-                return Ok(MutationResult::Diverged(ObservedEntry::NonEmptyDir(
-                    pre_verified,
-                )));
-            }
-
-            let new_meta = new.meta().clone();
-            let new_is_dir = new_meta.is_dir();
-            let mut staged = stage_prepared(root, new)?;
-            let _widen = widen_parent(&target)?;
-
-            match exchange_with_dir_widen(staged.path(), &target) {
-                Ok((true, orig_dir_mode)) => {
-                    let displaced_path = staged.disarm();
-                    let displaced = DisplacedEntry {
-                        tmp_path: displaced_path,
-                        orig_dir_mode,
-                        armed: true,
-                    };
-                    // Validate the isolated displaced entry (now unreachable by external writers).
-                    let displaced_obs = displaced.observe().map_err(at(displaced.tmp_path()))?;
-                    let valid_entry = match &displaced_obs {
-                        Observation::Present(verified) if expected.matches(verified) => {
-                            if expected.expects_dir() {
-                                dir_is_empty(displaced.tmp_path())?
-                            } else {
-                                true
-                            }
-                        }
-                        _ => false,
-                    };
-                    if !valid_entry {
-                        let committed = CommittedChange {
-                            displaced: Some(displaced),
-                            rollback: RollbackPlan::RestoreDisplaced {
-                                target: target.clone(),
-                                replaced: true,
-                            },
-                        };
-                        committed.rollback();
-                        return Ok(MutationResult::Diverged(match displaced_obs {
-                            Observation::Present(v) if expected.expects_dir() && v.is_dir() => {
-                                ObservedEntry::NonEmptyDir(v)
-                            }
-                            other => ObservedEntry::from_observation(other),
-                        }));
+            Mutation::Replace { expected, new } => {
+                if let PreparedEntry::MetaOnly(meta) = new {
+                    PreparedAction::MetaInPlace {
+                        meta,
+                        expected: Some(expected),
                     }
-                    if new_is_dir {
-                        if let Err(err) = apply_mode_and_mtime(&target, &new_meta) {
-                            let committed = CommittedChange {
-                                displaced: Some(displaced),
-                                rollback: RollbackPlan::RestoreDisplaced {
-                                    target,
-                                    replaced: true,
-                                },
-                            };
-                            committed.rollback();
-                            return Err(err);
-                        }
-                    }
-                    sync_parent(&target, defer)?;
-                    Ok(MutationResult::Applied(CommittedChange {
-                        displaced: Some(displaced),
-                        rollback: RollbackPlan::RestoreDisplaced {
-                            target,
-                            replaced: true,
+                } else if path.as_str() == "/" {
+                    match new {
+                        PreparedEntry::Dir(meta) => PreparedAction::MetaInPlace {
+                            meta,
+                            expected: Some(expected),
                         },
-                    }))
-                }
-                Ok((false, _)) => {
-                    // Fallback when OS/filesystem lacks atomic rename exchange.
-                    if expected.expects_dir() {
-                        match fs::remove_dir(&target) {
-                            Ok(()) => {}
-                            Err(err) if is_not_empty_err(&err) => {
-                                return Ok(MutationResult::Diverged(ObservedEntry::NonEmptyDir(
-                                    pre_verified,
-                                )));
-                            }
-                            Err(err) if meta::is_absent_err(&err) => {
-                                return Ok(MutationResult::Diverged(ObservedEntry::Absent));
-                            }
-                            Err(err) => return Err(at(&target)(err)),
-                        }
-                        match rename_noreplace(staged.path(), &target, new_is_dir) {
-                            Ok(()) => {
-                                staged.disarm();
-                                if new_is_dir {
-                                    apply_mode_and_mtime(&target, &new_meta)?;
-                                }
-                                sync_parent(&target, defer)?;
-                                Ok(MutationResult::Applied(CommittedChange {
-                                    displaced: None,
-                                    rollback: RollbackPlan::RecreateEmptyDir {
-                                        target,
-                                        orig: pre_verified.into_inner(),
-                                    },
-                                }))
-                            }
-                            Err(err) if is_exists_err(&err) => {
-                                Ok(MutationResult::Diverged(observe_for_divergence(&target)?))
-                            }
-                            Err(err) => Err(at(&target)(err)),
-                        }
-                    } else {
-                        let Some(mut displaced) =
-                            move_to_displaced(&target, root, "displaced-")?
-                        else {
-                            return Ok(MutationResult::Diverged(ObservedEntry::Absent));
-                        };
-                        let displaced_obs =
-                            displaced.observe().map_err(at(displaced.tmp_path()))?;
-                        let matches = matches!(
-                            &displaced_obs,
-                            Observation::Present(v) if expected.matches(v)
-                        );
-                        if !matches {
-                            if rename_noreplace(displaced.tmp_path(), &target, false).is_ok() {
-                                displaced.armed = false;
-                            }
-                            return Ok(MutationResult::Diverged(ObservedEntry::from_observation(
-                                displaced_obs,
-                            )));
-                        }
-                        match rename_noreplace(staged.path(), &target, new_is_dir) {
-                            Ok(()) => {
-                                staged.disarm();
-                                if new_is_dir {
-                                    apply_mode_and_mtime(&target, &new_meta)?;
-                                }
-                                sync_parent(&target, defer)?;
-                                Ok(MutationResult::Applied(CommittedChange {
-                                    displaced: Some(displaced),
-                                    rollback: RollbackPlan::RestoreDisplaced {
-                                        target,
-                                        replaced: true,
-                                    },
-                                }))
-                            }
-                            Err(err) if is_exists_err(&err) => {
-                                Ok(MutationResult::Diverged(observe_for_divergence(&target)?))
-                            }
-                            Err(err) => {
-                                let _ = fs::rename(displaced.tmp_path(), &target);
-                                displaced.armed = false;
-                                Err(at(&target)(err))
-                            }
-                        }
+                        _ => return Err(ApplyError::EscapesRoot),
                     }
-                }
-                Err(ApplyError::Io { source, .. }) if meta::is_absent_err(&source) => {
-                    Ok(MutationResult::Diverged(ObservedEntry::Absent))
-                }
-                Err(err) => Err(err),
-            }
-        }
-
-        Mutation::Remove { expected } => {
-            if path.as_str() == "/" {
-                return Err(ApplyError::EscapesRoot);
-            }
-            let pre_obs = meta::observe_path(&target).map_err(at(&target))?;
-            let Observation::Present(pre_verified) = pre_obs else {
-                return Ok(MutationResult::Diverged(ObservedEntry::from_observation(
-                    pre_obs,
-                )));
-            };
-            if !expected.matches(&pre_verified) {
-                return Ok(MutationResult::Diverged(ObservedEntry::Present(
-                    pre_verified,
-                )));
-            }
-            if expected.expects_dir() {
-                let _widen = widen_parent(&target)?;
-                return match fs::remove_dir(&target) {
-                    Ok(()) => {
-                        sync_parent(&target, defer)?;
-                        Ok(MutationResult::Applied(CommittedChange {
-                            displaced: None,
-                            rollback: RollbackPlan::RecreateEmptyDir {
-                                target,
-                                orig: pre_verified.into_inner(),
-                            },
-                        }))
+                } else if expected.expects_dir() && matches!(new, PreparedEntry::Dir(_)) {
+                    let PreparedEntry::Dir(meta) = new else {
+                        unreachable!()
+                    };
+                    PreparedAction::MetaInPlace {
+                        meta,
+                        expected: Some(expected),
                     }
-                    Err(err) if is_not_empty_err(&err) => {
-                        Ok(MutationResult::Diverged(ObservedEntry::NonEmptyDir(
+                } else {
+                    // Pre-check disk state before staging or displacing so ordinary
+                    // conflicts return `Diverged` without touching the live tree.
+                    let pre_obs = meta::observe_path(&target).map_err(at(&target))?;
+                    let Observation::Present(pre_verified) = pre_obs else {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(pre_obs)));
+                    };
+                    if !expected.matches(&pre_verified) {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::Present(pre_verified)));
+                    }
+                    if expected.expects_dir() && !dir_is_empty(&target)? {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::NonEmptyDir(
                             pre_verified,
-                        )))
-                    }
-                    Err(err) if meta::is_absent_err(&err) => {
-                        Ok(MutationResult::Diverged(ObservedEntry::Absent))
-                    }
-                    Err(err) if is_not_dir_err(&err) => {
-                        Ok(MutationResult::Diverged(observe_for_divergence(&target)?))
-                    }
-                    Err(err) => Err(at(&target)(err)),
-                };
-            }
-
-            let Some(mut displaced) = move_to_displaced(&target, root, "trash-")? else {
-                return Ok(MutationResult::Diverged(ObservedEntry::Absent));
-            };
-            let displaced_obs = displaced.observe().map_err(at(displaced.tmp_path()))?;
-            let valid = matches!(
-                &displaced_obs,
-                Observation::Present(v) if expected.matches(v)
-            );
-            if !valid {
-                let _widen = widen_parent(&target).ok().flatten();
-                let is_dir = matches!(&displaced_obs, Observation::Present(v) if v.is_dir());
-                if rename_noreplace(displaced.tmp_path(), &target, is_dir).is_ok() {
-                    if let Some(orig_mode) = displaced.orig_dir_mode {
-                        let _ = fs::set_permissions(
-                            &target,
-                            Permissions::from_mode(orig_mode & 0o7777),
-                        );
-                    }
-                    displaced.armed = false;
-                }
-                return Ok(MutationResult::Diverged(ObservedEntry::from_observation(
-                    displaced_obs,
-                )));
-            }
-            sync_parent(&target, defer)?;
-            Ok(MutationResult::Applied(CommittedChange {
-                displaced: Some(displaced),
-                rollback: RollbackPlan::RestoreDisplaced {
-                    target,
-                    replaced: false,
-                },
-            }))
-        }
-
-        Mutation::ForceInstall(entry) => {
-            if let PreparedEntry::MetaOnly(meta) = entry {
-                return apply_meta_verified(&target, &meta, None);
-            }
-            if path.as_str() == "/" {
-                return match entry {
-                    PreparedEntry::Dir(meta) => {
-                        create_dir_all_with_mode(&target, meta.mode() & 0o7777, defer)?;
-                        apply_mode_and_mtime(&target, &meta)?;
-                        Ok(MutationResult::Applied(CommittedChange {
-                            displaced: None,
-                            rollback: RollbackPlan::None,
-                        }))
-                    }
-                    _ => Err(ApplyError::EscapesRoot),
-                };
-            }
-            if let PreparedEntry::Dir(meta) = entry {
-                let created_parents = match target.parent() {
-                    Some(parent) => match ensure_parents_for_mutation(parent, defer.as_deref_mut())?
-                    {
-                        Ok(dirs) => dirs,
-                        Err(()) => {
-                            return Err(at(parent)(io::Error::new(
-                                io::ErrorKind::AlreadyExists,
-                                "not a directory",
-                            )));
-                        }
-                    },
-                    None => Vec::new(),
-                };
-                match fs::symlink_metadata(&target) {
-                    Ok(md) if md.file_type().is_dir() => {
-                        let orig = FileMetadata::directory(
-                            md.mtime() * 1_000_000_000 + md.mtime_nsec(),
-                            md.mode(),
-                        );
-                        apply_mode_and_mtime(&target, &meta)?;
-                        return Ok(MutationResult::Applied(CommittedChange {
-                            displaced: None,
-                            rollback: RollbackPlan::RestoreMeta { target, orig },
-                        }));
-                    }
-                    Ok(_) => {
-                        let mut staged = stage_prepared(root, PreparedEntry::Dir(meta.clone()))?;
-                        let _widen = widen_parent(&target)?;
-                        let displaced = match exchange_with_dir_widen(staged.path(), &target) {
-                            Ok((true, orig_dir_mode)) => {
-                                let tmp = staged.disarm();
-                                Some(DisplacedEntry {
-                                    tmp_path: tmp,
-                                    orig_dir_mode,
-                                    armed: true,
-                                })
-                            }
-                            Ok((false, _)) => {
-                                let d = move_to_displaced(&target, root, "displaced-")?;
-                                if let Err(err) = fs::rename(staged.path(), &target) {
-                                    if let Some(mut displaced) = d {
-                                        let _ = fs::rename(displaced.tmp_path(), &target);
-                                        displaced.armed = false;
-                                    }
-                                    return Err(at(&target)(err));
-                                }
-                                staged.disarm();
-                                d
-                            }
-                            Err(err) => return Err(err),
-                        };
-                        if let Err(err) = apply_mode_and_mtime(&target, &meta) {
-                            let committed = CommittedChange {
-                                displaced,
-                                rollback: RollbackPlan::RestoreDisplaced {
-                                    target,
-                                    replaced: true,
-                                },
-                            };
-                            committed.rollback();
-                            return Err(err);
-                        }
-                        sync_parent(&target, defer)?;
-                        return Ok(MutationResult::Applied(CommittedChange {
-                            displaced,
-                            rollback: RollbackPlan::RestoreDisplaced {
-                                target,
-                                replaced: true,
-                            },
-                        }));
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        let _widen = widen_parent(&target)?;
-                        match fs::create_dir(&target) {
-                            Ok(()) => {
-                                if let Err(err) = apply_mode_and_mtime(&target, &meta) {
-                                    let _ = fs::remove_dir(&target);
-                                    cleanup_empty_parents(&created_parents);
-                                    return Err(err);
-                                }
-                                sync_parent(&target, defer)?;
-                                return Ok(MutationResult::Applied(CommittedChange {
-                                    displaced: None,
-                                    rollback: RollbackPlan::RemoveCreated {
-                                        target,
-                                        created_parents,
-                                    },
-                                }));
-                            }
-                            Err(err) => {
-                                cleanup_empty_parents(&created_parents);
-                                return Err(at(&target)(err));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        cleanup_empty_parents(&created_parents);
-                        return Err(at(&target)(err));
-                    }
-                }
-            }
-
-            // ForceInstall for File or Symlink.
-            let created_parents = match target.parent() {
-                Some(parent) => match ensure_parents_for_mutation(parent, defer.as_deref_mut())? {
-                    Ok(dirs) => dirs,
-                    Err(()) => {
-                        return Err(at(parent)(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "not a directory",
                         )));
                     }
-                },
-                None => Vec::new(),
-            };
-            let mut staged = match stage_prepared(root, entry) {
-                Ok(s) => s,
-                Err(err) => {
-                    cleanup_empty_parents(&created_parents);
-                    return Err(err);
-                }
-            };
-            let _widen = match widen_parent(&target) {
-                Ok(w) => w,
-                Err(err) => {
-                    cleanup_empty_parents(&created_parents);
-                    return Err(err);
-                }
-            };
-            for attempt in 0..4 {
-                match rename_noreplace(staged.path(), &target, false) {
-                    Ok(()) => {
-                        staged.disarm();
-                        sync_parent(&target, defer)?;
-                        return Ok(MutationResult::Applied(CommittedChange {
-                            displaced: None,
-                            rollback: RollbackPlan::RemoveCreated {
-                                target,
-                                created_parents,
-                            },
-                        }));
-                    }
-                    Err(err) if is_exists_err(&err) => {
-                        match exchange_with_dir_widen(staged.path(), &target) {
-                            Ok((true, orig_dir_mode)) => {
-                                let tmp = staged.disarm();
-                                let displaced = DisplacedEntry {
-                                    tmp_path: tmp,
-                                    orig_dir_mode,
-                                    armed: true,
-                                };
-                                sync_parent(&target, defer)?;
-                                return Ok(MutationResult::Applied(CommittedChange {
-                                    displaced: Some(displaced),
-                                    rollback: RollbackPlan::RestoreDisplaced {
-                                        target,
-                                        replaced: true,
-                                    },
-                                }));
-                            }
-                            Ok((false, _)) => {
-                                let displaced = move_to_displaced(&target, root, "displaced-")?;
-                                match fs::rename(staged.path(), &target) {
-                                    Ok(()) => {
-                                        staged.disarm();
-                                        sync_parent(&target, defer)?;
-                                        return Ok(MutationResult::Applied(CommittedChange {
-                                            displaced,
-                                            rollback: RollbackPlan::RestoreDisplaced {
-                                                target,
-                                                replaced: true,
-                                            },
-                                        }));
-                                    }
-                                    Err(rename_err) => {
-                                        if let Some(mut d) = displaced {
-                                            let _ = fs::rename(d.tmp_path(), &target);
-                                            d.armed = false;
-                                        }
-                                        return Err(at(&target)(rename_err));
-                                    }
-                                }
-                            }
-                            Err(ApplyError::Io { source, .. })
-                                if meta::is_absent_err(&source) && attempt < 3 =>
-                            {
-                                continue;
-                            }
-                            Err(swap_err) => return Err(swap_err),
-                        }
-                    }
-                    Err(err) => {
-                        cleanup_empty_parents(&created_parents);
-                        return Err(at(&target)(err));
+                    let new_meta = new.meta().clone();
+                    let staged = stage_prepared(root, new)?;
+                    PreparedAction::Replace {
+                        expected,
+                        staged,
+                        new_meta,
+                        pre_verified,
                     }
                 }
             }
-            cleanup_empty_parents(&created_parents);
-            Err(at(&target)(io::Error::other(
-                "target path changed repeatedly during ForceInstall",
-            )))
-        }
-
-        Mutation::ForceRemove { recursive } => {
-            if path.as_str() == "/" {
-                if !recursive {
+            Mutation::Remove { expected } => {
+                if path.as_str() == "/" {
                     return Err(ApplyError::EscapesRoot);
                 }
-                let displaced = move_root_children_to_displaced(root)?;
-                sync_dir(root, defer)?;
-                return Ok(MutationResult::Applied(CommittedChange {
+                let pre_obs = meta::observe_path(&target).map_err(at(&target))?;
+                let Observation::Present(pre_verified) = pre_obs else {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(pre_obs)));
+                };
+                if !expected.matches(&pre_verified) {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Present(pre_verified)));
+                }
+                PreparedAction::Remove {
+                    expected,
+                    pre_verified,
+                }
+            }
+            Mutation::ForceInstall(entry) => match entry {
+                PreparedEntry::MetaOnly(meta) => PreparedAction::MetaInPlace {
+                    meta,
+                    expected: None,
+                },
+                PreparedEntry::Dir(meta) if path.as_str() == "/" => {
+                    PreparedAction::ForceRootDir { meta }
+                }
+                _ if path.as_str() == "/" => return Err(ApplyError::EscapesRoot),
+                PreparedEntry::Dir(meta) => PreparedAction::ForceInstallDir { meta },
+                PreparedEntry::File(..) | PreparedEntry::Symlink(..) => {
+                    let staged = stage_prepared(root, entry)?;
+                    let staged_id =
+                        TargetIdentity::of_path(staged.path()).map_err(at(staged.path()))?;
+                    PreparedAction::ForceInstallLeaf { staged, staged_id }
+                }
+            },
+            Mutation::ForceRemove { recursive } => {
+                if path.as_str() == "/" {
+                    if !recursive {
+                        return Err(ApplyError::EscapesRoot);
+                    }
+                    PreparedAction::ForceRemoveRoot
+                } else {
+                    PreparedAction::ForceRemove { recursive }
+                }
+            }
+        };
+
+        Ok(TxOutcome::Ready(Self {
+            root: root.to_path_buf(),
+            target_rel: path.clone(),
+            target,
+            disposition,
+            action,
+        }))
+    }
+
+    /// Execute the prepared mutation against the filesystem, returning an
+    /// [`AppliedMutation`] ready for post-apply validation or rollback.
+    pub(crate) fn apply(
+        self,
+        defer: Option<&mut DirSyncBatch>,
+    ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+        let Self {
+            root,
+            target_rel,
+            target,
+            disposition,
+            action,
+        } = self;
+        match action {
+            PreparedAction::CreateDir { meta } => apply_create_dir(target, meta, defer),
+            PreparedAction::CreateLeaf { staged, staged_id } => {
+                apply_create_leaf(target, staged, staged_id, defer)
+            }
+            PreparedAction::MetaInPlace { meta, expected } => {
+                apply_meta_in_place(&target, &meta, expected.as_ref())
+            }
+            PreparedAction::Replace {
+                expected,
+                staged,
+                new_meta,
+                pre_verified,
+            } => apply_replace(
+                &root,
+                &target_rel,
+                target,
+                expected,
+                staged,
+                new_meta,
+                pre_verified,
+                &disposition,
+                defer,
+            ),
+            PreparedAction::Remove {
+                expected,
+                pre_verified,
+            } => apply_remove(
+                &root,
+                &target_rel,
+                target,
+                expected,
+                pre_verified,
+                &disposition,
+                defer,
+            ),
+            PreparedAction::ForceRootDir { meta } => {
+                create_dir_all_with_mode(&target, meta.mode() & 0o7777, defer)?;
+                apply_mode_and_mtime(&target, &meta)?;
+                Ok(TxOutcome::Ready(AppliedMutation {
+                    displaced: None,
+                    rollback: RollbackPlan::None,
+                    check: PostApplyCheck::None,
+                }))
+            }
+            PreparedAction::ForceInstallDir { meta } => {
+                apply_force_install_dir(&root, &target_rel, target, meta, &disposition, defer)
+            }
+            PreparedAction::ForceInstallLeaf { staged, staged_id } => apply_force_install_leaf(
+                &root,
+                &target_rel,
+                target,
+                staged,
+                staged_id,
+                &disposition,
+                defer,
+            ),
+            PreparedAction::ForceRemoveRoot => {
+                let displaced = move_root_children_to_displaced(&root, &disposition)?;
+                let applied = AppliedMutation {
                     rollback: if displaced.is_some() {
-                        RollbackPlan::RestoreRootChildren {
-                            root: root.to_path_buf(),
-                        }
+                        RollbackPlan::RestoreRootChildren { root: root.clone() }
                     } else {
                         RollbackPlan::None
                     },
                     displaced,
-                }));
-            }
-            if !recursive {
-                let md = match fs::symlink_metadata(&target) {
-                    Ok(md) => md,
-                    Err(err) if meta::is_absent_err(&err) => {
-                        return Ok(MutationResult::Applied(CommittedChange {
-                            displaced: None,
-                            rollback: RollbackPlan::None,
-                        }));
-                    }
-                    Err(err) => return Err(at(&target)(err)),
+                    check: PostApplyCheck::None,
                 };
-                if md.file_type().is_dir() {
-                    let orig = FileMetadata::directory(
-                        md.mtime() * 1_000_000_000 + md.mtime_nsec(),
-                        md.mode(),
-                    );
-                    let _widen = widen_parent(&target)?;
-                    return match fs::remove_dir(&target) {
-                        Ok(()) => {
-                            sync_parent(&target, defer)?;
-                            Ok(MutationResult::Applied(CommittedChange {
-                                displaced: None,
-                                rollback: RollbackPlan::RecreateEmptyDir { target, orig },
-                            }))
-                        }
-                        Err(err) if is_not_empty_err(&err) => {
-                            Ok(MutationResult::Diverged(ObservedEntry::NonEmptyDir(
-                                VerifiedMetadata::from_disk(orig),
-                            )))
-                        }
-                        Err(err) if meta::is_absent_err(&err) => {
-                            Ok(MutationResult::Applied(CommittedChange {
-                                displaced: None,
-                                rollback: RollbackPlan::None,
-                            }))
-                        }
-                        Err(err) => Err(at(&target)(err)),
-                    };
+                if let Err(err) = sync_dir(&root, defer) {
+                    if let Err(rb_err) = applied.rollback() {
+                        log::error!("rollback failed after root sync_dir error ({err}): {rb_err}");
+                    }
+                    return Err(err);
                 }
+                Ok(TxOutcome::Ready(applied))
             }
-            let Some(displaced) = move_to_displaced(&target, root, "trash-")? else {
-                return Ok(MutationResult::Applied(CommittedChange {
-                    displaced: None,
-                    rollback: RollbackPlan::None,
-                }));
-            };
-            sync_parent(&target, defer)?;
-            Ok(MutationResult::Applied(CommittedChange {
-                displaced: Some(displaced),
-                rollback: RollbackPlan::RestoreDisplaced {
-                    target,
-                    replaced: false,
-                },
-            }))
+            PreparedAction::ForceRemove { recursive } => {
+                apply_force_remove(&root, &target_rel, target, recursive, &disposition, defer)
+            }
         }
+    }
+
+    /// Convenience pipeline: `prepare` -> `apply` -> `validate`.
+    pub(crate) fn execute(
+        root: &Path,
+        path: &CanonicalPath,
+        mutation: Mutation<'_>,
+        disposition: DisplacedDisposition,
+        defer: Option<&mut DirSyncBatch>,
+    ) -> Result<TxOutcome<ValidatedMutation>, ApplyError> {
+        let prepared = match Self::prepare(root, path, mutation, disposition)? {
+            TxOutcome::Ready(p) => p,
+            TxOutcome::Diverged(obs) => return Ok(TxOutcome::Diverged(obs)),
+        };
+        let applied = match prepared.apply(defer)? {
+            TxOutcome::Ready(a) => a,
+            TxOutcome::Diverged(obs) => return Ok(TxOutcome::Diverged(obs)),
+        };
+        applied.validate()
     }
 }
 
-/// Conditional rename (`from` -> `to`) that verifies `from` matches
-/// `expected_from` on disk, fails without overwriting if `to` already exists
-/// (or has a non-directory ancestor), and supports rollback.
-pub(crate) fn mutate_rename(
-    root: &Path,
-    from: &CanonicalPath,
-    to: &CanonicalPath,
-    expected_from: ExpectedEntry,
-    to_new: &FileMetadata,
-) -> Result<RenameMutationResult, ApplyError> {
-    let from_host = host_in_root(root, from)?;
-    let to_host = host_in_root(root, to)?;
-
-    let pre_obs = meta::observe_path(&from_host).map_err(at(&from_host))?;
-    let Observation::Present(pre_verified) = pre_obs else {
-        return Ok(RenameMutationResult::DivergedFrom(
-            ObservedEntry::from_observation(pre_obs),
-        ));
+fn ensure_mutation_parents(
+    target: &Path,
+    defer: Option<&mut DirSyncBatch>,
+    error_on_non_dir: bool,
+) -> Result<Result<Vec<PathBuf>, ()>, ApplyError> {
+    let Some(parent) = target.parent() else {
+        return Ok(Ok(Vec::new()));
     };
-    if !expected_from.matches(&pre_verified) {
-        return Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Present(
-            pre_verified,
-        )));
+    match ensure_parents_for_mutation(parent, defer)? {
+        Ok(dirs) => Ok(Ok(dirs)),
+        Err(()) if error_on_non_dir => Err(at(parent)(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "not a directory",
+        ))),
+        Err(()) => Ok(Err(())),
     }
-    let created_parents = match to_host.parent() {
-        Some(parent) => match ensure_parents_for_mutation(parent, None)? {
-            Ok(dirs) => dirs,
-            Err(()) => {
-                return Ok(RenameMutationResult::DivergedTo(
-                    ObservedEntry::NonDirAncestor,
-                ));
-            }
-        },
-        None => Vec::new(),
+}
+
+fn apply_create_dir(
+    target: PathBuf,
+    meta: FileMetadata,
+    mut defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    let created_parents = match ensure_mutation_parents(&target, defer.as_deref_mut(), false)? {
+        Ok(dirs) => dirs,
+        Err(()) => return Ok(TxOutcome::Diverged(ObservedEntry::NonDirAncestor)),
     };
-    let _widen_from = widen_parent(&from_host)?;
-    let _widen_to = widen_parent(&to_host)?;
-    let is_dir = expected_from.expects_dir();
-    match rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir) {
-        Ok(widened_dir_mode) => {
-            if !is_dir {
-                let post_obs = meta::observe_path(&to_host).map_err(at(&to_host))?;
-                let matched = matches!(
-                    &post_obs,
-                    Observation::Present(v) if expected_from.matches(v)
-                );
-                if !matched {
-                    let _ = rename_noreplace(&to_host, &from_host, false);
-                    cleanup_empty_parents(&created_parents);
-                    return Ok(RenameMutationResult::DivergedFrom(
-                        ObservedEntry::from_observation(post_obs),
-                    ));
-                }
-            }
-            if let Err(err) = restore_entry_meta(&to_host, to_new) {
-                let _ = fs::rename(&to_host, &from_host);
-                if let Some(orig) = widened_dir_mode {
-                    let _ = fs::set_permissions(&from_host, Permissions::from_mode(orig & 0o7777));
-                }
-                cleanup_empty_parents(&created_parents);
-                return Err(err);
-            }
-            sync_parent(&to_host, None)?;
-            if from_host.parent() != to_host.parent() {
-                sync_parent(&from_host, None)?;
-            }
-            Ok(RenameMutationResult::Applied(CommittedChange {
+    let _widen = match widen_parent(&target) {
+        Ok(w) => w,
+        Err(err) => {
+            cleanup_empty_parents(&created_parents);
+            return Err(err);
+        }
+    };
+    match fs::create_dir(&target) {
+        Ok(()) => {
+            let installed = TargetIdentity::of_path(&target).map_err(at(&target))?;
+            let applied = AppliedMutation {
                 displaced: None,
-                rollback: RollbackPlan::UndoRename {
-                    from: from_host,
-                    to: to_host,
-                    orig_from: Some(pre_verified.into_inner()),
+                rollback: RollbackPlan::RemoveCreated {
+                    target: target.clone(),
+                    installed,
                     created_parents,
                 },
-            }))
+                check: PostApplyCheck::None,
+            };
+            finish_applied(&target, Some(&meta), defer, applied)
         }
         Err(err) if is_exists_err(&err) => {
             cleanup_empty_parents(&created_parents);
-            Ok(RenameMutationResult::DivergedTo(observe_for_divergence(
-                &to_host,
-            )?))
-        }
-        Err(err) if meta::is_absent_err(&err) => {
-            cleanup_empty_parents(&created_parents);
-            Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Absent))
+            Ok(TxOutcome::Diverged(observe_for_divergence(&target)?))
         }
         Err(err) if is_not_dir_err(&err) => {
             cleanup_empty_parents(&created_parents);
-            Ok(RenameMutationResult::DivergedTo(
-                ObservedEntry::NonDirAncestor,
-            ))
+            Ok(TxOutcome::Diverged(ObservedEntry::NonDirAncestor))
         }
         Err(err) => {
             cleanup_empty_parents(&created_parents);
-            Err(at(&to_host)(err))
+            Err(at(&target)(err))
         }
     }
 }
 
-/// Authoritative rename (`from` -> `to`) for slave apply: verifies `from`
-/// against `expected_from` (if provided) and displaces any pre-existing entry
-/// at `to` into [`CommittedChange::displaced`] for verified conflict sidecaring.
-pub(crate) fn mutate_force_rename(
-    root: &Path,
-    from: &CanonicalPath,
-    to: &CanonicalPath,
-    expected_from: Option<&ExpectedEntry>,
-    to_new: &FileMetadata,
-) -> Result<RenameMutationResult, ApplyError> {
-    let from_host = host_in_root(root, from)?;
-    let to_host = host_in_root(root, to)?;
-
-    let orig_from = if let Some(expected) = expected_from {
-        let pre_obs = meta::observe_path(&from_host).map_err(at(&from_host))?;
-        let Observation::Present(pre_verified) = pre_obs else {
-            return Ok(RenameMutationResult::DivergedFrom(
-                ObservedEntry::from_observation(pre_obs),
-            ));
-        };
-        if !expected.matches(&pre_verified) {
-            return Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Present(
-                pre_verified,
-            )));
+fn apply_create_leaf(
+    target: PathBuf,
+    mut staged: StagedEntry,
+    staged_id: TargetIdentity,
+    mut defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    let created_parents = match ensure_mutation_parents(&target, defer.as_deref_mut(), false)? {
+        Ok(dirs) => dirs,
+        Err(()) => return Ok(TxOutcome::Diverged(ObservedEntry::NonDirAncestor)),
+    };
+    let _widen = match widen_parent(&target) {
+        Ok(w) => w,
+        Err(err) => {
+            cleanup_empty_parents(&created_parents);
+            return Err(err);
         }
-        Some(pre_verified.into_inner())
-    } else {
-        None
     };
-
-    let created_parents = match to_host.parent() {
-        Some(parent) => match ensure_parents_for_mutation(parent, None)? {
-            Ok(dirs) => dirs,
-            Err(()) => {
-                return Err(at(parent)(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "not a directory",
-                )));
-            }
-        },
-        None => Vec::new(),
-    };
-    let _widen_from = widen_parent(&from_host)?;
-    let _widen_to = widen_parent(&to_host)?;
-    let is_dir = to_new.is_dir();
-
-    let mut displaced: Option<DisplacedEntry> = None;
-    let moved = match rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir) {
-        Ok(_) => Ok(()),
+    match rename_noreplace(staged.path(), &target, false) {
+        Ok(()) => {
+            staged.disarm();
+            let applied = AppliedMutation {
+                displaced: None,
+                rollback: RollbackPlan::RemoveCreated {
+                    target: target.clone(),
+                    installed: staged_id,
+                    created_parents,
+                },
+                check: PostApplyCheck::None,
+            };
+            finish_applied(&target, None, defer, applied)
+        }
         Err(err) if is_exists_err(&err) => {
-            displaced = move_to_displaced(&to_host, root, "displaced-")?;
-            rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir).map(|_| ())
+            cleanup_empty_parents(&created_parents);
+            Ok(TxOutcome::Diverged(observe_for_divergence(&target)?))
         }
-        Err(err) => Err(err),
-    };
-    if let Err(err) = moved {
-        if let Some(mut d) = displaced {
-            let _ = fs::rename(d.tmp_path(), &to_host);
-            if let Some(orig_mode) = d.orig_dir_mode {
-                let _ = fs::set_permissions(&to_host, Permissions::from_mode(orig_mode & 0o7777));
+        Err(err) if is_not_dir_err(&err) => {
+            cleanup_empty_parents(&created_parents);
+            Ok(TxOutcome::Diverged(ObservedEntry::NonDirAncestor))
+        }
+        Err(err) => {
+            cleanup_empty_parents(&created_parents);
+            Err(at(&target)(err))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_replace(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    target: PathBuf,
+    expected: ExpectedEntry,
+    staged: StagedEntry,
+    new_meta: FileMetadata,
+    pre_verified: VerifiedMetadata,
+    disposition: &DisplacedDisposition,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    let new_is_dir = new_meta.is_dir();
+    let dir_meta = new_is_dir.then_some(&new_meta);
+    let _widen = widen_parent(&target)?;
+
+    match try_swap_with_record(staged, &target, root, target_rel, disposition)? {
+        SwapOutcome::Swapped {
+            displaced,
+            installed,
+        } => {
+            let applied = AppliedMutation {
+                displaced: Some(displaced),
+                rollback: RollbackPlan::RestoreDisplaced {
+                    target: target.clone(),
+                    installed: Some(installed),
+                },
+                check: PostApplyCheck::DisplacedExpected { expected },
+            };
+            finish_applied(&target, dir_meta, defer, applied)
+        }
+        SwapOutcome::Unsupported(mut staged, staged_id) => {
+            // Fallback when OS/filesystem lacks atomic rename exchange.
+            if expected.expects_dir() {
+                match fs::remove_dir(&target) {
+                    Ok(()) => {}
+                    Err(err) if is_not_empty_err(&err) => {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::NonEmptyDir(pre_verified)));
+                    }
+                    Err(err) if meta::is_absent_err(&err) => {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                    }
+                    Err(err) => return Err(at(&target)(err)),
+                }
+                match rename_noreplace(staged.path(), &target, new_is_dir) {
+                    Ok(()) => {
+                        staged.disarm();
+                        let applied = AppliedMutation {
+                            displaced: None,
+                            rollback: RollbackPlan::RecreateEmptyDir {
+                                target: target.clone(),
+                                orig: pre_verified.into_inner(),
+                            },
+                            check: PostApplyCheck::None,
+                        };
+                        finish_applied(&target, dir_meta, defer, applied)
+                    }
+                    Err(err) if is_exists_err(&err) => {
+                        Ok(TxOutcome::Diverged(observe_for_divergence(&target)?))
+                    }
+                    Err(err) => {
+                        let _ = fs::create_dir(&target).and_then(|()| {
+                            apply_mode_and_mtime(&target, pre_verified.as_meta())
+                                .map_err(apply_err_into_io)
+                        });
+                        Err(at(&target)(err))
+                    }
+                }
+            } else {
+                let Some(mut displaced) =
+                    move_to_displaced_with_record(&target, root, target_rel, disposition)?
+                else {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                };
+                match rename_noreplace(staged.path(), &target, new_is_dir) {
+                    Ok(()) => {
+                        staged.disarm();
+                        let applied = AppliedMutation {
+                            displaced: Some(displaced),
+                            rollback: RollbackPlan::RestoreDisplaced {
+                                target: target.clone(),
+                                installed: Some(staged_id),
+                            },
+                            check: PostApplyCheck::DisplacedExpected { expected },
+                        };
+                        finish_applied(&target, dir_meta, defer, applied)
+                    }
+                    Err(err) if is_exists_err(&err) => {
+                        displaced.retain_on_disk();
+                        Ok(TxOutcome::Diverged(observe_for_divergence(&target)?))
+                    }
+                    Err(err) => {
+                        let _ = displaced.restore_noreplace_or_retain(&target);
+                        Err(at(&target)(err))
+                    }
+                }
             }
-            d.armed = false;
         }
-        cleanup_empty_parents(&created_parents);
-        if meta::is_absent_err(&err) {
-            return Ok(RenameMutationResult::DivergedFrom(ObservedEntry::Absent));
-        }
-        return Err(at(&to_host)(err));
+        SwapOutcome::Failed {
+            err: ApplyError::Io { source, .. },
+            ..
+        } if meta::is_absent_err(&source) => Ok(TxOutcome::Diverged(ObservedEntry::Absent)),
+        SwapOutcome::Failed { err, .. } => Err(err),
+    }
+}
+
+fn apply_remove(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    target: PathBuf,
+    expected: ExpectedEntry,
+    pre_verified: VerifiedMetadata,
+    disposition: &DisplacedDisposition,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    if expected.expects_dir() {
+        let _widen = widen_parent(&target)?;
+        return match fs::remove_dir(&target) {
+            Ok(()) => {
+                let applied = AppliedMutation {
+                    displaced: None,
+                    rollback: RollbackPlan::RecreateEmptyDir {
+                        target: target.clone(),
+                        orig: pre_verified.into_inner(),
+                    },
+                    check: PostApplyCheck::None,
+                };
+                finish_applied(&target, None, defer, applied)
+            }
+            Err(err) if is_not_empty_err(&err) => {
+                Ok(TxOutcome::Diverged(ObservedEntry::NonEmptyDir(pre_verified)))
+            }
+            Err(err) if meta::is_absent_err(&err) => Ok(TxOutcome::Diverged(ObservedEntry::Absent)),
+            Err(err) if is_not_dir_err(&err) => {
+                Ok(TxOutcome::Diverged(observe_for_divergence(&target)?))
+            }
+            Err(err) => Err(at(&target)(err)),
+        };
     }
 
-    if let Some(expected) = expected_from {
-        if !is_dir {
-            let post_obs = meta::observe_path(&to_host).map_err(at(&to_host))?;
-            let matched = matches!(&post_obs, Observation::Present(v) if expected.matches(v));
-            if !matched {
-                let committed = CommittedChange {
-                    displaced,
-                    rollback: RollbackPlan::UndoRename {
-                        from: from_host,
-                        to: to_host,
-                        orig_from,
+    let Some(displaced) = move_to_displaced_with_record(&target, root, target_rel, disposition)?
+    else {
+        return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+    };
+    let applied = AppliedMutation {
+        displaced: Some(displaced),
+        rollback: RollbackPlan::RestoreDisplaced {
+            target: target.clone(),
+            installed: None,
+        },
+        check: PostApplyCheck::DisplacedExpected { expected },
+    };
+    finish_applied(&target, None, defer, applied)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_over_moved_displaced(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    target: PathBuf,
+    mut staged: StagedEntry,
+    staged_id: TargetIdentity,
+    dir_meta: Option<&FileMetadata>,
+    disposition: &DisplacedDisposition,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    let displaced = move_to_displaced_with_record(&target, root, target_rel, disposition)?;
+    match fs::rename(staged.path(), &target) {
+        Ok(()) => {
+            staged.disarm();
+            let applied = AppliedMutation {
+                displaced,
+                rollback: RollbackPlan::RestoreDisplaced {
+                    target: target.clone(),
+                    installed: Some(staged_id),
+                },
+                check: PostApplyCheck::None,
+            };
+            finish_applied(&target, dir_meta, defer, applied)
+        }
+        Err(err) => {
+            if let Some(mut d) = displaced {
+                let _ = d.restore_noreplace_or_retain(&target);
+            }
+            Err(at(&target)(err))
+        }
+    }
+}
+
+fn apply_force_install_dir(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    target: PathBuf,
+    meta: FileMetadata,
+    disposition: &DisplacedDisposition,
+    mut defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    let created_parents = match ensure_mutation_parents(&target, defer.as_deref_mut(), true)? {
+        Ok(dirs) => dirs,
+        Err(()) => unreachable!("error_on_non_dir=true"),
+    };
+    for attempt in 0..4 {
+        match fs::symlink_metadata(&target) {
+            Ok(md) if md.file_type().is_dir() => {
+                let installed = TargetIdentity::from_metadata(&md).map_err(at(&target))?;
+                let orig = FileMetadata::directory(mtime_ns_from_md(&md), md.mode());
+                apply_mode_and_mtime(&target, &meta)?;
+                return Ok(TxOutcome::Ready(AppliedMutation {
+                    displaced: None,
+                    rollback: RollbackPlan::RestoreMeta {
+                        target,
+                        installed,
+                        orig,
+                    },
+                    check: PostApplyCheck::None,
+                }));
+            }
+            Ok(_) => {
+                let staged = stage_prepared(root, PreparedEntry::Dir(meta.clone()))?;
+                let _widen = widen_parent(&target)?;
+                match try_swap_with_record(staged, &target, root, target_rel, disposition)? {
+                    SwapOutcome::Swapped {
+                        displaced,
+                        installed,
+                    } => {
+                        let applied = AppliedMutation {
+                            displaced: Some(displaced),
+                            rollback: RollbackPlan::RestoreDisplaced {
+                                target: target.clone(),
+                                installed: Some(installed),
+                            },
+                            check: PostApplyCheck::None,
+                        };
+                        return finish_applied(&target, Some(&meta), defer, applied);
+                    }
+                    SwapOutcome::Unsupported(staged, staged_id) => {
+                        return install_over_moved_displaced(
+                            root,
+                            target_rel,
+                            target,
+                            staged,
+                            staged_id,
+                            Some(&meta),
+                            disposition,
+                            defer,
+                        );
+                    }
+                    SwapOutcome::Failed {
+                        err: ApplyError::Io { source, .. },
+                        ..
+                    } if meta::is_absent_err(&source) && attempt < 3 => continue,
+                    SwapOutcome::Failed { err, .. } => return Err(err),
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let _widen = match widen_parent(&target) {
+                    Ok(w) => w,
+                    Err(widen_err) => {
+                        cleanup_empty_parents(&created_parents);
+                        return Err(widen_err);
+                    }
+                };
+                match fs::create_dir(&target) {
+                    Ok(()) => {
+                        let installed = TargetIdentity::of_path(&target).map_err(at(&target))?;
+                        let applied = AppliedMutation {
+                            displaced: None,
+                            rollback: RollbackPlan::RemoveCreated {
+                                target: target.clone(),
+                                installed,
+                                created_parents,
+                            },
+                            check: PostApplyCheck::None,
+                        };
+                        return finish_applied(&target, Some(&meta), defer, applied);
+                    }
+                    Err(create_err) if is_exists_err(&create_err) && attempt < 3 => continue,
+                    Err(create_err) => {
+                        cleanup_empty_parents(&created_parents);
+                        return Err(at(&target)(create_err));
+                    }
+                }
+            }
+            Err(err) => {
+                cleanup_empty_parents(&created_parents);
+                return Err(at(&target)(err));
+            }
+        }
+    }
+    cleanup_empty_parents(&created_parents);
+    Err(at(&target)(io::Error::other(
+        "target path changed repeatedly during ForceInstall(Dir)",
+    )))
+}
+
+fn apply_force_install_leaf(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    target: PathBuf,
+    mut staged: StagedEntry,
+    staged_id: TargetIdentity,
+    disposition: &DisplacedDisposition,
+    mut defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    let created_parents = match ensure_mutation_parents(&target, defer.as_deref_mut(), true)? {
+        Ok(dirs) => dirs,
+        Err(()) => unreachable!("error_on_non_dir=true"),
+    };
+    let _widen = match widen_parent(&target) {
+        Ok(w) => w,
+        Err(err) => {
+            cleanup_empty_parents(&created_parents);
+            return Err(err);
+        }
+    };
+    for attempt in 0..4 {
+        match rename_noreplace(staged.path(), &target, false) {
+            Ok(()) => {
+                staged.disarm();
+                let applied = AppliedMutation {
+                    displaced: None,
+                    rollback: RollbackPlan::RemoveCreated {
+                        target: target.clone(),
+                        installed: staged_id,
                         created_parents,
                     },
+                    check: PostApplyCheck::None,
                 };
-                committed.rollback();
-                return Ok(RenameMutationResult::DivergedFrom(
-                    ObservedEntry::from_observation(post_obs),
-                ));
+                return finish_applied(&target, None, defer, applied);
+            }
+            Err(err) if is_exists_err(&err) => {
+                match try_swap_with_record(staged, &target, root, target_rel, disposition)? {
+                    SwapOutcome::Swapped {
+                        displaced,
+                        installed,
+                    } => {
+                        let applied = AppliedMutation {
+                            displaced: Some(displaced),
+                            rollback: RollbackPlan::RestoreDisplaced {
+                                target: target.clone(),
+                                installed: Some(installed),
+                            },
+                            check: PostApplyCheck::None,
+                        };
+                        return finish_applied(&target, None, defer, applied);
+                    }
+                    SwapOutcome::Unsupported(recovered, recovered_id) => {
+                        return install_over_moved_displaced(
+                            root,
+                            target_rel,
+                            target,
+                            recovered,
+                            recovered_id,
+                            None,
+                            disposition,
+                            defer,
+                        );
+                    }
+                    SwapOutcome::Failed {
+                        err: ApplyError::Io { source, .. },
+                        staged: recovered,
+                    } if meta::is_absent_err(&source) && attempt < 3 => {
+                        staged = recovered;
+                        continue;
+                    }
+                    SwapOutcome::Failed { err, .. } => {
+                        cleanup_empty_parents(&created_parents);
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) => {
+                cleanup_empty_parents(&created_parents);
+                return Err(at(&target)(err));
             }
         }
     }
+    cleanup_empty_parents(&created_parents);
+    Err(at(&target)(io::Error::other(
+        "target path changed repeatedly during ForceInstall",
+    )))
+}
 
-    if let Err(err) = restore_entry_meta(&to_host, to_new) {
-        let committed = CommittedChange {
+fn apply_force_remove(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    target: PathBuf,
+    recursive: bool,
+    disposition: &DisplacedDisposition,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    if !recursive {
+        let md = match fs::symlink_metadata(&target) {
+            Ok(md) => md,
+            Err(err) if meta::is_absent_err(&err) => {
+                return Ok(TxOutcome::Ready(AppliedMutation {
+                    displaced: None,
+                    rollback: RollbackPlan::None,
+                    check: PostApplyCheck::None,
+                }));
+            }
+            Err(err) => return Err(at(&target)(err)),
+        };
+        if md.file_type().is_dir() {
+            let orig = FileMetadata::directory(mtime_ns_from_md(&md), md.mode());
+            let _widen = widen_parent(&target)?;
+            return match fs::remove_dir(&target) {
+                Ok(()) => {
+                    let applied = AppliedMutation {
+                        displaced: None,
+                        rollback: RollbackPlan::RecreateEmptyDir {
+                            target: target.clone(),
+                            orig,
+                        },
+                        check: PostApplyCheck::None,
+                    };
+                    finish_applied(&target, None, defer, applied)
+                }
+                Err(err) if is_not_empty_err(&err) => Ok(TxOutcome::Diverged(
+                    ObservedEntry::NonEmptyDir(VerifiedMetadata::from_disk(orig)),
+                )),
+                Err(err) if meta::is_absent_err(&err) => Ok(TxOutcome::Ready(AppliedMutation {
+                    displaced: None,
+                    rollback: RollbackPlan::None,
+                    check: PostApplyCheck::None,
+                })),
+                Err(err) => Err(at(&target)(err)),
+            };
+        }
+    }
+
+    let Some(displaced) = move_to_displaced_with_record(&target, root, target_rel, disposition)?
+    else {
+        return Ok(TxOutcome::Ready(AppliedMutation {
+            displaced: None,
+            rollback: RollbackPlan::None,
+            check: PostApplyCheck::None,
+        }));
+    };
+    let applied = AppliedMutation {
+        displaced: Some(displaced),
+        rollback: RollbackPlan::RestoreDisplaced {
+            target: target.clone(),
+            installed: None,
+        },
+        check: PostApplyCheck::None,
+    };
+    finish_applied(&target, None, defer, applied)
+}
+
+/// Stage 1 of a rename transaction (`from` -> `to`), supporting both
+/// conditional master renames (`overwrite_to = false`) and authoritative slave
+/// renames (`overwrite_to = true`, displacing any existing `to` durably).
+#[must_use]
+pub(crate) struct PreparedRename {
+    root: PathBuf,
+    from_host: PathBuf,
+    to_rel: CanonicalPath,
+    to_host: PathBuf,
+    expected_from: Option<ExpectedEntry>,
+    orig_from: Option<FileMetadata>,
+    to_new: FileMetadata,
+    overwrite_to: bool,
+    disposition: DisplacedDisposition,
+}
+
+/// Stage 2 of a rename transaction: `from` has been moved to `to` (with any
+/// displaced `to` durably recorded). Transitions via [`Self::validate`] into
+/// [`ValidatedMutation`] or via [`Self::rollback`].
+#[must_use]
+pub(crate) struct AppliedRename {
+    inner: AppliedMutation,
+    to_host: PathBuf,
+    expected_from: Option<ExpectedEntry>,
+    to_new: FileMetadata,
+    is_dir: bool,
+    widened_dir_mode: Option<u32>,
+    from_host: PathBuf,
+}
+
+impl AppliedRename {
+    pub(crate) fn rollback(self) -> Result<(), RollbackError> {
+        self.inner.rollback()
+    }
+
+    pub(crate) fn validate(self) -> Result<RenameOutcome<ValidatedMutation>, ApplyError> {
+        if let Some(expected) = &self.expected_from {
+            if !self.is_dir {
+                let obs = match observe_path_once_stable(&self.to_host) {
+                    Ok(obs) => obs,
+                    Err(err) => {
+                        let path = self.to_host.clone();
+                        if let Err(rb_err) = self.rollback() {
+                            log::error!(
+                                "rollback failed after rename observe error ({err}): {rb_err}"
+                            );
+                        }
+                        return Err(at(&path)(err));
+                    }
+                };
+                let (matched, diverged_obs) = match obs {
+                    StableObservation::Present(v) if expected.matches(&v) => {
+                        (true, ObservedEntry::Present(v))
+                    }
+                    StableObservation::Present(v) => (false, ObservedEntry::Present(v)),
+                    StableObservation::Absent => (false, ObservedEntry::Absent),
+                    StableObservation::Unreadable | StableObservation::ConcurrentlyMutated => {
+                        (false, ObservedEntry::Unreadable)
+                    }
+                };
+                if !matched {
+                    self.rollback()?;
+                    return Ok(RenameOutcome::DivergedFrom(diverged_obs));
+                }
+            }
+        }
+
+        if let Err(err) = restore_entry_meta(&self.to_host, &self.to_new) {
+            let widened = self.widened_dir_mode;
+            let from_host = self.from_host.clone();
+            if let Err(rb_err) = self.rollback() {
+                log::error!("rollback failed after rename meta restore error ({err}): {rb_err}");
+            } else if let Some(orig) = widened {
+                let _ = fs::set_permissions(&from_host, Permissions::from_mode(orig & 0o7777));
+            }
+            return Err(err);
+        }
+        if let Err(err) = sync_parent(&self.to_host, None) {
+            if let Err(rb_err) = self.rollback() {
+                log::error!("rollback failed after rename sync_parent(to) error ({err}): {rb_err}");
+            }
+            return Err(err);
+        }
+        if self.from_host.parent() != self.to_host.parent() {
+            if let Err(err) = sync_parent(&self.from_host, None) {
+                if let Err(rb_err) = self.rollback() {
+                    log::error!(
+                        "rollback failed after rename sync_parent(from) error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
+            }
+        }
+        Ok(RenameOutcome::Ready(ValidatedMutation {
+            displaced: self.inner.displaced,
+            rollback: self.inner.rollback,
+        }))
+    }
+}
+
+impl PreparedRename {
+    pub(crate) fn prepare_conditional(
+        root: &Path,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        expected_from: ExpectedEntry,
+        to_new: &FileMetadata,
+    ) -> Result<RenameOutcome<Self>, ApplyError> {
+        Self::prepare_inner(
+            root,
+            from,
+            to,
+            Some(expected_from),
+            to_new,
+            false,
+            DisplacedDisposition::RestoreIfMissing,
+        )
+    }
+
+    pub(crate) fn prepare_force(
+        root: &Path,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        expected_from: Option<&ExpectedEntry>,
+        to_new: &FileMetadata,
+        disposition: DisplacedDisposition,
+    ) -> Result<RenameOutcome<Self>, ApplyError> {
+        Self::prepare_inner(
+            root,
+            from,
+            to,
+            expected_from.cloned(),
+            to_new,
+            true,
+            disposition,
+        )
+    }
+
+    fn prepare_inner(
+        root: &Path,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        expected_from: Option<ExpectedEntry>,
+        to_new: &FileMetadata,
+        overwrite_to: bool,
+        disposition: DisplacedDisposition,
+    ) -> Result<RenameOutcome<Self>, ApplyError> {
+        let from_host = host_in_root(root, from)?;
+        let to_host = host_in_root(root, to)?;
+
+        let orig_from = if let Some(expected) = &expected_from {
+            let pre_obs = meta::observe_path(&from_host).map_err(at(&from_host))?;
+            let Observation::Present(pre_verified) = pre_obs else {
+                return Ok(RenameOutcome::DivergedFrom(ObservedEntry::from_observation(
+                    pre_obs,
+                )));
+            };
+            if !expected.matches(&pre_verified) {
+                return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Present(
+                    pre_verified,
+                )));
+            }
+            Some(pre_verified.into_inner())
+        } else {
+            None
+        };
+
+        Ok(RenameOutcome::Ready(Self {
+            root: root.to_path_buf(),
+            from_host,
+            to_rel: to.clone(),
+            to_host,
+            expected_from,
+            orig_from,
+            to_new: to_new.clone(),
+            overwrite_to,
+            disposition,
+        }))
+    }
+
+    pub(crate) fn apply(self) -> Result<RenameOutcome<AppliedRename>, ApplyError> {
+        let Self {
+            root,
+            from_host,
+            to_rel,
+            to_host,
+            expected_from,
+            orig_from,
+            to_new,
+            overwrite_to,
+            disposition,
+        } = self;
+
+        let created_parents = match ensure_mutation_parents(&to_host, None, overwrite_to)? {
+            Ok(dirs) => dirs,
+            Err(()) => return Ok(RenameOutcome::DivergedTo(ObservedEntry::NonDirAncestor)),
+        };
+        let _widen_from = match widen_parent(&from_host) {
+            Ok(w) => w,
+            Err(err) => {
+                cleanup_empty_parents(&created_parents);
+                return Err(err);
+            }
+        };
+        let _widen_to = match widen_parent(&to_host) {
+            Ok(w) => w,
+            Err(err) => {
+                cleanup_empty_parents(&created_parents);
+                return Err(err);
+            }
+        };
+
+        let is_dir = expected_from
+            .as_ref()
+            .map(ExpectedEntry::expects_dir)
+            .unwrap_or_else(|| to_new.is_dir());
+
+        let mut displaced: Option<DisplacedEntry> = None;
+        let moved = match rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir) {
+            Ok(widened) => Ok(widened),
+            Err(err) if is_exists_err(&err) && overwrite_to => {
+                displaced =
+                    move_to_displaced_with_record(&to_host, &root, &to_rel, &disposition)?;
+                rename_noreplace_with_dir_widen(&from_host, &to_host, is_dir)
+            }
+            Err(err) => Err(err),
+        };
+
+        let widened_dir_mode = match moved {
+            Ok(widened) => widened,
+            Err(err) => {
+                if let Some(mut d) = displaced {
+                    let _ = d.restore_noreplace_or_retain(&to_host);
+                }
+                cleanup_empty_parents(&created_parents);
+                if !overwrite_to && is_exists_err(&err) {
+                    return Ok(RenameOutcome::DivergedTo(observe_for_divergence(&to_host)?));
+                }
+                if meta::is_absent_err(&err) {
+                    return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Absent));
+                }
+                if !overwrite_to && is_not_dir_err(&err) {
+                    return Ok(RenameOutcome::DivergedTo(ObservedEntry::NonDirAncestor));
+                }
+                return Err(at(&to_host)(err));
+            }
+        };
+
+        let installed_to = TargetIdentity::of_path(&to_host).map_err(at(&to_host))?;
+        let inner = AppliedMutation {
             displaced,
             rollback: RollbackPlan::UndoRename {
-                from: from_host,
-                to: to_host,
+                from: from_host.clone(),
+                to: to_host.clone(),
+                installed_to,
                 orig_from,
                 created_parents,
             },
+            check: PostApplyCheck::None,
         };
-        committed.rollback();
-        return Err(err);
+        Ok(RenameOutcome::Ready(AppliedRename {
+            inner,
+            to_host,
+            expected_from,
+            to_new,
+            is_dir,
+            widened_dir_mode,
+            from_host,
+        }))
     }
-    sync_parent(&to_host, None)?;
-    if from_host.parent() != to_host.parent() {
-        sync_parent(&from_host, None)?;
+
+    pub(crate) fn execute_conditional(
+        root: &Path,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        expected_from: ExpectedEntry,
+        to_new: &FileMetadata,
+    ) -> Result<RenameOutcome<ValidatedMutation>, ApplyError> {
+        let prepared = match Self::prepare_conditional(root, from, to, expected_from, to_new)? {
+            RenameOutcome::Ready(p) => p,
+            RenameOutcome::DivergedFrom(obs) => return Ok(RenameOutcome::DivergedFrom(obs)),
+            RenameOutcome::DivergedTo(obs) => return Ok(RenameOutcome::DivergedTo(obs)),
+        };
+        let applied = match prepared.apply()? {
+            RenameOutcome::Ready(a) => a,
+            RenameOutcome::DivergedFrom(obs) => return Ok(RenameOutcome::DivergedFrom(obs)),
+            RenameOutcome::DivergedTo(obs) => return Ok(RenameOutcome::DivergedTo(obs)),
+        };
+        applied.validate()
     }
-    Ok(RenameMutationResult::Applied(CommittedChange {
-        displaced,
-        rollback: RollbackPlan::UndoRename {
-            from: from_host,
-            to: to_host,
-            orig_from,
-            created_parents,
-        },
-    }))
+
+    pub(crate) fn execute_force(
+        root: &Path,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        expected_from: Option<&ExpectedEntry>,
+        to_new: &FileMetadata,
+        disposition: DisplacedDisposition,
+    ) -> Result<RenameOutcome<ValidatedMutation>, ApplyError> {
+        let prepared =
+            match Self::prepare_force(root, from, to, expected_from, to_new, disposition)? {
+                RenameOutcome::Ready(p) => p,
+                RenameOutcome::DivergedFrom(obs) => return Ok(RenameOutcome::DivergedFrom(obs)),
+                RenameOutcome::DivergedTo(obs) => return Ok(RenameOutcome::DivergedTo(obs)),
+            };
+        let applied = match prepared.apply()? {
+            RenameOutcome::Ready(a) => a,
+            RenameOutcome::DivergedFrom(obs) => return Ok(RenameOutcome::DivergedFrom(obs)),
+            RenameOutcome::DivergedTo(obs) => return Ok(RenameOutcome::DivergedTo(obs)),
+        };
+        applied.validate()
+    }
 }
 
 pub(crate) enum LiveSource<'a> {
@@ -2939,45 +4324,427 @@ pub(crate) fn remove_path_tree(
     Ok(())
 }
 
-pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(), ApplyError> {
+/// Copy `live` into a temp file under the sidecar's parent directory, hashing
+/// the exact bytes written while streaming (so an external writer holding an
+/// open fd or hard link cannot cause a filename/content hash mismatch), fsync,
+/// and atomically rename to `sidecar_for_hash(&actual_hash)`.
+pub(crate) fn write_sidecar_hashed(
+    live: &Path,
+    kind: EntryKind,
+    sidecar_for_hash: impl Fn(&ContentHash) -> PathBuf,
+) -> Result<(PathBuf, ContentHash), ApplyError> {
     if kind == EntryKind::Dir {
-        return Ok(());
+        return Ok((sidecar_for_hash(&ContentHash::ZERO), ContentHash::ZERO));
     }
-    let parent = sidecar.parent();
+    let probe = sidecar_for_hash(&ContentHash::ZERO);
+    let parent = probe.parent();
     if let Some(parent) = parent {
         create_dir_all_with_mode(parent, 0o755, None)?;
     }
     let tmp_dir = parent.unwrap_or_else(|| Path::new("."));
     let mut tmp = TempFile(tmp_dir.join(unique_tmp_name(".sidecar-tmp-")));
     let mut dst = open_new_nofollow(tmp.path())?;
+    let mut hasher = blake3::Hasher::new();
     match kind {
         EntryKind::Symlink => {
             let target = fs::read_link(live).map_err(at(live))?;
-            dst.write_all(target.as_os_str().as_bytes())
-                .map_err(at(tmp.path()))?;
+            let bytes = target.as_os_str().as_bytes();
+            hasher.update(bytes);
+            dst.write_all(bytes).map_err(at(tmp.path()))?;
         }
         EntryKind::File => {
             let mut src = open_nofollow_nonblock(live).map_err(at(live))?;
-            io::copy(&mut src, &mut dst).map_err(at(tmp.path()))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = src.read(&mut buf).map_err(at(live))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                dst.write_all(&buf[..n]).map_err(at(tmp.path()))?;
+            }
         }
         EntryKind::Dir => unreachable!(),
     }
     dst.sync_all().map_err(at(tmp.path()))?;
     drop(dst);
-    fs::rename(tmp.path(), sidecar).map_err(at(sidecar))?;
+    let actual_hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
+    let sidecar = sidecar_for_hash(&actual_hash);
+    fs::rename(tmp.path(), &sidecar).map_err(at(&sidecar))?;
     tmp.disarm();
-    sync_parent(sidecar, None)
+    sync_parent(&sidecar, None)?;
+    Ok((sidecar, actual_hash))
 }
 
-pub(crate) fn prepare_root(configured: &Path) -> Result<PathBuf, ApplyError> {
+#[cfg(test)]
+fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(), ApplyError> {
+    if kind == EntryKind::Dir {
+        return Ok(());
+    }
+    let target = sidecar.to_path_buf();
+    write_sidecar_hashed(live, kind, |_| target.clone())?;
+    Ok(())
+}
+
+/// Walk `host_dir` using raw OS-byte directory entries via `O_NOFOLLOW | O_DIRECTORY`
+/// file descriptors, preserving non-UTF-8 filenames and descending into non-UTF-8
+/// subdirectories.
+///
+/// `visit(canonical_opt, rel_raw_segments, child_host)` returns `Ok(true)` to
+/// descend into a directory child.
+pub(crate) fn walk_raw_dir_tree<E>(
+    host_dir: &Path,
+    base_canonical: &CanonicalPath,
+    at_checkout_root: bool,
+    widen_unreadable_dirs: bool,
+    on_io: impl Fn(&Path, io::Error) -> E,
+    mut visit: impl FnMut(Option<&CanonicalPath>, &[Vec<u8>], &Path) -> Result<bool, E>,
+) -> Result<(), E> {
+    struct Frame {
+        host: PathBuf,
+        canonical: Option<CanonicalPath>,
+        rel_raw: Vec<Vec<u8>>,
+        depth: usize,
+    }
+
+    let mut pending = vec![Frame {
+        host: host_dir.to_path_buf(),
+        canonical: Some(base_canonical.clone()),
+        rel_raw: Vec::new(),
+        depth: 0,
+    }];
+    // Keep widened directories accessible for the full traversal, restoring
+    // original modes in reverse order when exiting.
+    let mut widen_guards: Vec<WidenParentGuard> = Vec::new();
+
+    let res = (|| -> Result<(), E> {
+        while let Some(frame) = pending.pop() {
+            let opened: Option<(OwnedFd, Option<u32>)> = if widen_unreadable_dirs {
+                match open_dir_or_widen(
+                    || open_dir_nofollow(&frame.host),
+                    || make_dir_owner_rwx(&frame.host),
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => return Err(on_io(&frame.host, apply_err_into_io(err))),
+                }
+            } else {
+                match open_dir_nofollow(&frame.host) {
+                    Ok(fd) => Some((fd, None)),
+                    Err(ApplyError::Io { source, .. })
+                        if matches!(
+                            source.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(err) => return Err(on_io(&frame.host, apply_err_into_io(err))),
+                }
+            };
+            let Some((dir_fd, orig_mode)) = opened else {
+                continue;
+            };
+            let names = match read_dir_names_fd(dir_fd.as_raw_fd(), &frame.host) {
+                Ok(names) => names,
+                Err(err) => {
+                    if let Some(mode) = orig_mode {
+                        let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) };
+                    }
+                    return Err(on_io(&frame.host, apply_err_into_io(err)));
+                }
+            };
+            if let Some(mode) = orig_mode {
+                widen_guards.push(WidenParentGuard {
+                    dir_fd,
+                    orig_mode: mode,
+                });
+            } else {
+                drop(dir_fd);
+            }
+
+            for c_name in names {
+                let raw_bytes = c_name.as_bytes();
+                let name_os = OsStr::from_bytes(raw_bytes);
+                if at_checkout_root
+                    && frame.depth == 0
+                    && name_os.to_str().is_some_and(is_reserved_root_entry)
+                {
+                    continue;
+                }
+                let child_host = frame.host.join(name_os);
+                let mut child_rel = frame.rel_raw.clone();
+                child_rel.push(raw_bytes.to_vec());
+                let child_canonical = frame.canonical.as_ref().and_then(|parent_canon| {
+                    std::str::from_utf8(raw_bytes)
+                        .ok()
+                        .and_then(|s| join_central(parent_canon, s).ok())
+                });
+                if visit(child_canonical.as_ref(), &child_rel, &child_host)? {
+                    pending.push(Frame {
+                        host: child_host,
+                        canonical: child_canonical,
+                        rel_raw: child_rel,
+                        depth: frame.depth + 1,
+                    });
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    while let Some(guard) = widen_guards.pop() {
+        drop(guard);
+    }
+    res
+}
+
+fn rescue_entry_to_conflicts(
+    root: &Path,
+    canonical_path: &CanonicalPath,
+    entry_path: &Path,
+) -> Result<(), ApplyError> {
+    let md = fs::symlink_metadata(entry_path).map_err(at(entry_path))?;
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        write_sidecar_hashed(entry_path, EntryKind::Symlink, |hash| {
+            conflict_sidecar_path(root, canonical_path, hash)
+        })?;
+        return Ok(());
+    }
+    if ft.is_file() {
+        write_sidecar_hashed(entry_path, EntryKind::File, |hash| {
+            conflict_sidecar_path(root, canonical_path, hash)
+        })?;
+        return Ok(());
+    }
+    if ft.is_dir() {
+        return walk_raw_dir_tree(
+            entry_path,
+            canonical_path,
+            false,
+            true,
+            |p, err| at(p)(err),
+            |canon_opt, rel_raw, child_host| {
+                let child_md = match fs::symlink_metadata(child_host) {
+                    Ok(md) => md,
+                    Err(err) if meta::is_absent_err(&err) => return Ok(false),
+                    Err(err) => return Err(at(child_host)(err)),
+                };
+                let cft = child_md.file_type();
+                if cft.is_dir() {
+                    return Ok(true);
+                }
+                let kind = if cft.is_symlink() {
+                    EntryKind::Symlink
+                } else if cft.is_file() {
+                    EntryKind::File
+                } else {
+                    log::warn!(
+                        "skipping special file {} during displaced conflict rescue",
+                        child_host.display()
+                    );
+                    return Ok(false);
+                };
+                if let Some(child_canon) = canon_opt {
+                    write_sidecar_hashed(child_host, kind, |hash| {
+                        conflict_sidecar_path(root, child_canon, hash)
+                    })?;
+                } else {
+                    let segs: Vec<&[u8]> = rel_raw.iter().map(Vec::as_slice).collect();
+                    write_sidecar_hashed(child_host, kind, |hash| {
+                        conflict_sidecar_path_raw(root, canonical_path, &segs, hash)
+                    })?;
+                }
+                Ok(false)
+            },
+        );
+    }
+    log::warn!(
+        "skipping special displaced entry {} during conflict rescue",
+        entry_path.display()
+    );
+    Ok(())
+}
+
+fn recover_displaced_record(
+    root: &Path,
+    displaced_dir: &Path,
+    record_path: &Path,
+    role: RootRole,
+) -> Result<(), ApplyError> {
+    let raw = fs::read(record_path).map_err(at(record_path))?;
+    let (record, _): (DisplacedRecord, usize) =
+        bincode::serde::decode_from_slice(&raw, bincode::config::standard()).map_err(|err| {
+            ApplyError::Io {
+                path: record_path.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("decode displaced record: {err}"),
+                ),
+            }
+        })?;
+    if record.version != DISPLACED_RECORD_VERSION {
+        return Err(ApplyError::Io {
+            path: record_path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported displaced record version {}", record.version),
+            ),
+        });
+    }
+    EntryName::parse(&record.entry_name).map_err(|err| ApplyError::Io {
+        path: record_path.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid displaced entry name: {err}"),
+        ),
+    })?;
+
+    let entry_path = displaced_dir.join(&record.entry_name);
+    let md = match fs::symlink_metadata(&entry_path) {
+        Ok(md) => md,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Displacement never executed (or already restored).
+            fs::remove_file(record_path).map_err(at(record_path))?;
+            sync_dir(displaced_dir, None)?;
+            return Ok(());
+        }
+        Err(err) => return Err(at(&entry_path)(err)),
+    };
+
+    if record.staged_ino == Some((md.dev(), md.ino())) {
+        // Crash occurred after writing `.record` and before `rename_exchange`:
+        // `entry_path` holds our unswapped staged temp, not user data.
+        fs::remove_file(record_path).map_err(at(record_path))?;
+        sync_dir(displaced_dir, None)?;
+        remove_path_tree(&entry_path, false, true)?;
+        return Ok(());
+    }
+
+    match record.disposition {
+        DisplacedDisposition::PreserveAsConflict { canonical_path } => {
+            if role == RootRole::Master {
+                log::warn!(
+                    "ignoring PreserveAsConflict record {} on Master root",
+                    record_path.display()
+                );
+            } else {
+                rescue_entry_to_conflicts(root, &canonical_path, &entry_path)?;
+            }
+            fs::remove_file(record_path).map_err(at(record_path))?;
+            sync_dir(displaced_dir, None)?;
+            remove_path_tree(&entry_path, false, true)?;
+        }
+        DisplacedDisposition::RestoreIfMissing => {
+            let target = host_in_root(root, &record.target_rel)?;
+            match fs::symlink_metadata(&target) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if let Some(parent) = target.parent() {
+                        if !parent.as_os_str().is_empty() && !parent.exists() {
+                            create_dir_all_with_mode(parent, 0o755, None)?;
+                        }
+                    }
+                    let _widen = widen_parent(&target)?;
+                    let is_dir = md.file_type().is_dir();
+                    match rename_noreplace_with_dir_widen(&entry_path, &target, is_dir) {
+                        Ok(_) => {
+                            if let Some(orig_mode) = record.orig_dir_mode {
+                                let _ = fs::set_permissions(
+                                    &target,
+                                    Permissions::from_mode(orig_mode & 0o7777),
+                                );
+                            }
+                            sync_parent(&target, None)?;
+                            fs::remove_file(record_path).map_err(at(record_path))?;
+                            sync_dir(displaced_dir, None)?;
+                        }
+                        Err(err) if is_exists_err(&err) => {
+                            fs::remove_file(record_path).map_err(at(record_path))?;
+                            sync_dir(displaced_dir, None)?;
+                            remove_path_tree(&entry_path, false, true)?;
+                        }
+                        Err(err) => return Err(at(&target)(err)),
+                    }
+                }
+                Ok(_) => {
+                    fs::remove_file(record_path).map_err(at(record_path))?;
+                    sync_dir(displaced_dir, None)?;
+                    remove_path_tree(&entry_path, false, true)?;
+                }
+                Err(err) => return Err(at(&target)(err)),
+            }
+        }
+        DisplacedDisposition::DisposableTrash => {
+            fs::remove_file(record_path).map_err(at(record_path))?;
+            sync_dir(displaced_dir, None)?;
+            remove_path_tree(&entry_path, false, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recover any un-reclaimed displaced entries in `{root}/.arborsync-tmp/displaced/`
+/// before wiping disposable staging files in `{root}/.arborsync-tmp/`.
+///
+/// If recovering any displaced record fails, that record and its entry are left
+/// intact in `displaced/` (NEVER wiped) and the error is returned.
+pub(crate) fn recover_and_wipe_tmp(root: &Path, role: RootRole) -> Result<(), ApplyError> {
+    let tmp_dir = root.join(RESERVED_TMP);
+    let md = match fs::symlink_metadata(&tmp_dir) {
+        Ok(md) => md,
+        Err(err) if meta::is_absent_err(&err) => return Ok(()),
+        Err(err) => return Err(at(&tmp_dir)(err)),
+    };
+    if !md.file_type().is_dir() {
+        return remove_path_tree(&tmp_dir, false, true);
+    }
+
+    // 1. Wipe all disposable staging entries in `.arborsync-tmp/` outside `displaced/`.
+    let dir_fd = open_dir_nofollow(&tmp_dir)?;
+    let top_names = read_dir_names_fd(dir_fd.as_raw_fd(), &tmp_dir)?;
+    drop(dir_fd);
+    for c_name in top_names {
+        let name = OsStr::from_bytes(c_name.as_bytes());
+        if name == OsStr::new(DISPLACED_SUBDIR) {
+            continue;
+        }
+        remove_path_tree(&tmp_dir.join(name), false, true)?;
+    }
+
+    // 2. Recover every `.record` in `.arborsync-tmp/displaced/` before removing `displaced/`.
+    let displaced_dir = tmp_dir.join(DISPLACED_SUBDIR);
+    if fs::symlink_metadata(&displaced_dir).is_ok() {
+        let d_fd = open_dir_nofollow(&displaced_dir)?;
+        let names = read_dir_names_fd(d_fd.as_raw_fd(), &displaced_dir)?;
+        drop(d_fd);
+        let mut record_paths: Vec<PathBuf> = names
+            .into_iter()
+            .filter_map(|c_name| {
+                let s = c_name.to_str().ok()?;
+                s.ends_with(".record").then(|| displaced_dir.join(s))
+            })
+            .collect();
+        record_paths.sort();
+        for rec in &record_paths {
+            recover_displaced_record(root, &displaced_dir, rec, role)?;
+        }
+        // All records resolved cleanly; remove any orphan `.record.tmp` or uncommitted entries.
+        remove_path_tree(&displaced_dir, false, true)?;
+    }
+
+    // 3. Remove `.arborsync-tmp` itself so `!root.join(RESERVED_TMP).exists()` holds when clean.
+    remove_path_tree(&tmp_dir, false, true)
+}
+
+pub(crate) fn prepare_root(configured: &Path, role: RootRole) -> Result<PathBuf, ApplyError> {
     fs::create_dir_all(configured).map_err(at(configured))?;
     let root = fs::canonicalize(configured).map_err(at(configured))?;
-    wipe_tmp(&root)?;
+    recover_and_wipe_tmp(&root, role)?;
     Ok(root)
 }
 
-pub fn wipe_tmp(central_root: &Path) -> Result<(), ApplyError> {
-    remove_path_tree(&central_root.join(RESERVED_TMP), false, true)
+pub(crate) fn prepare_slave_root(configured: &Path) -> Result<PathBuf, ApplyError> {
+    prepare_root(configured, RootRole::Slave)
 }
 
 fn apply_mode_and_mtime(path: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
@@ -3054,16 +4821,20 @@ mod tests {
         meta: &FileMetadata,
         bytes: &[u8],
     ) -> Result<(), ApplyError> {
-        mutate(
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
             root,
             path,
             Mutation::ForceInstall(PreparedEntry::from_source(
                 meta.clone(),
                 LiveSource::Bytes(bytes),
             )),
+            DisplacedDisposition::DisposableTrash,
             None,
-        )?;
-        Ok(())
+        )?
+        else {
+            unreachable!();
+        };
+        validated.commit().reclaim()
     }
 
     fn replace_live(
@@ -3083,16 +4854,20 @@ mod tests {
         _previous: Option<&FileMetadata>,
         verified: VerifiedContent,
     ) -> Result<(), ApplyError> {
-        mutate(
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
             root,
             path,
             Mutation::ForceInstall(PreparedEntry::from_source(
                 new.clone(),
                 LiveSource::Verified(verified),
             )),
+            DisplacedDisposition::DisposableTrash,
             None,
-        )?;
-        Ok(())
+        )?
+        else {
+            unreachable!();
+        };
+        validated.commit().reclaim()
     }
 
     fn mkdir_live(
@@ -3101,13 +4876,17 @@ mod tests {
         meta: &FileMetadata,
         defer: Option<&mut DirSyncBatch>,
     ) -> Result<(), ApplyError> {
-        mutate(
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
             root,
             path,
             Mutation::ForceInstall(PreparedEntry::Dir(meta.clone())),
+            DisplacedDisposition::DisposableTrash,
             defer,
-        )?;
-        Ok(())
+        )?
+        else {
+            unreachable!();
+        };
+        validated.commit().reclaim()
     }
 
     fn remove_live(
@@ -3115,19 +4894,32 @@ mod tests {
         path: &CanonicalPath,
         defer: Option<&mut DirSyncBatch>,
     ) -> Result<(), ApplyError> {
-        mutate(root, path, Mutation::ForceRemove { recursive: true }, defer)?;
-        Ok(())
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
+            root,
+            path,
+            Mutation::ForceRemove { recursive: true },
+            DisplacedDisposition::DisposableTrash,
+            defer,
+        )?
+        else {
+            unreachable!();
+        };
+        validated.commit().reclaim()
     }
 
     fn trash_live(root: &Path, path: &CanonicalPath) -> Result<Option<PathBuf>, ApplyError> {
         if path.as_str() == "/" {
             return Err(ApplyError::EscapesRoot);
         }
-        match mutate(root, path, Mutation::ForceRemove { recursive: true }, None)? {
-            MutationResult::Applied(mut committed) => {
-                Ok(committed.take_displaced().map(DisplacedEntry::into_trash_path))
-            }
-            MutationResult::Diverged(_) => unreachable!(),
+        match PreparedMutation::execute(
+            root,
+            path,
+            Mutation::ForceRemove { recursive: true },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )? {
+            TxOutcome::Ready(validated) => validated.commit().into_trash_path(),
+            TxOutcome::Diverged(_) => unreachable!(),
         }
     }
 
@@ -3515,7 +5307,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let base = tempfile::tempdir().unwrap();
-        let root = prepare_root(&base.path().join("root")).unwrap();
+        let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
         let parent = root.join("ro_parent");
         let child_dir = parent.join("ro_child");
         fs::create_dir_all(&child_dir).unwrap();
@@ -3612,7 +5404,7 @@ mod tests {
     #[test]
     fn remove_live_cleans_nested_0000_directory_inside_readonly_parent() {
         let base = tempfile::tempdir().unwrap();
-        let root = prepare_root(&base.path().join("root")).unwrap();
+        let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
         let ro_parent = root.join("ro_parent");
         let locked = ro_parent.join("locked");
         let inner = locked.join("inner");
@@ -3639,7 +5431,7 @@ mod tests {
     #[test]
     fn conditional_create_preserves_existing_file_and_dir_atomically() {
         let base = tempfile::tempdir().unwrap();
-        let root = prepare_root(&base.path().join("root")).unwrap();
+        let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
 
         let existing = root.join("src/x");
         fs::create_dir_all(existing.parent().unwrap()).unwrap();
@@ -3652,15 +5444,16 @@ mod tests {
             0o100644,
             hash_bytes(incoming),
         );
-        let res = mutate(
+        let res = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/src/x").unwrap(),
             Mutation::Create(PreparedEntry::File(LiveSource::Bytes(incoming), meta)),
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
         .unwrap();
         match res {
-            MutationResult::Diverged(ObservedEntry::Present(obs)) => {
+            TxOutcome::Diverged(ObservedEntry::Present(obs)) => {
                 assert_eq!(obs.content_hash(), hash_bytes(b"local"));
             }
             _ => panic!("expected Diverged(Present)"),
@@ -3668,38 +5461,42 @@ mod tests {
         assert_eq!(fs::read(&existing).unwrap(), b"local");
 
         // Creating a file under a regular file ancestor returns Diverged(NonDirAncestor).
-        let under_file = mutate(
+        let under_file = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/src/x/child").unwrap(),
             Mutation::Create(PreparedEntry::Dir(FileMetadata::directory(
                 1_700_000_000_000,
                 0o040755,
             ))),
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
         .unwrap();
         assert!(matches!(
             under_file,
-            MutationResult::Diverged(ObservedEntry::NonDirAncestor)
+            TxOutcome::Diverged(ObservedEntry::NonDirAncestor)
         ));
     }
 
     #[test]
     fn conditional_replace_validates_same_size_same_mtime_and_supports_rollback() {
         let base = tempfile::tempdir().unwrap();
-        let root = prepare_root(&base.path().join("root")).unwrap();
+        let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
 
         let v1 = b"abc";
         let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
         let path = CanonicalPath::parse("/f.txt").unwrap();
-        let res = mutate(
+        let TxOutcome::Ready(created) = PreparedMutation::execute(
             &root,
             &path,
             Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1.clone())),
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
-        .unwrap();
-        assert!(matches!(res, MutationResult::Applied(_)));
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        created.commit().reclaim().unwrap();
 
         // Silently edit file bytes to "xyz" while preserving size and mtime.
         let host = root.join("f.txt");
@@ -3710,18 +5507,19 @@ mod tests {
         // Conditional Replace expecting v1 must diverge and preserve "xyz".
         let v2 = b"new-content";
         let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_000_001, 0o100644, hash_bytes(v2));
-        let res = mutate(
+        let res = PreparedMutation::execute(
             &root,
             &path,
             Mutation::Replace {
                 expected: ExpectedEntry::ExactNode(crate::merkle::file_node(&m1)),
                 new: PreparedEntry::File(LiveSource::Bytes(v2), m2.clone()),
             },
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
         .unwrap();
         match res {
-            MutationResult::Diverged(ObservedEntry::Present(obs)) => {
+            TxOutcome::Diverged(ObservedEntry::Present(obs)) => {
                 assert_eq!(obs.content_hash(), hash_bytes(b"xyz"));
             }
             _ => panic!("expected Diverged(Present)"),
@@ -3730,90 +5528,108 @@ mod tests {
 
         // Now match actual on-disk "xyz", apply Replace, inspect displaced, and roll back.
         let actual = meta::observe_path(&host).unwrap().into_present().unwrap();
-        let MutationResult::Applied(committed) = mutate(
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
             &root,
             &path,
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(actual.as_meta()),
                 new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
             },
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
         .unwrap() else {
-            panic!("expected Applied");
+            panic!("expected Ready");
         };
         assert_eq!(fs::read(&host).unwrap(), v2);
         assert_eq!(
-            fs::read(committed.displaced().unwrap().tmp_path()).unwrap(),
+            fs::read(validated.displaced().unwrap().entry_path()).unwrap(),
             b"xyz"
         );
-        committed.rollback();
+        validated.rollback().unwrap();
         assert_eq!(fs::read(&host).unwrap(), b"xyz");
     }
 
     #[test]
     fn conditional_remove_rejects_non_empty_dir_and_rename_refuses_overwrite() {
         let base = tempfile::tempdir().unwrap();
-        let root = prepare_root(&base.path().join("root")).unwrap();
+        let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
 
         let d_meta = FileMetadata::directory(1_700_000_000_000, 0o040755);
         let d_path = CanonicalPath::parse("/d").unwrap();
-        assert!(matches!(
-            mutate(&root, &d_path, Mutation::Create(PreparedEntry::Dir(d_meta.clone())), None).unwrap(),
-            MutationResult::Applied(_)
-        ));
+        let TxOutcome::Ready(created_d) = PreparedMutation::execute(
+            &root,
+            &d_path,
+            Mutation::Create(PreparedEntry::Dir(d_meta.clone())),
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        created_d.commit().reclaim().unwrap();
         fs::write(root.join("d/child"), b"local").unwrap();
 
-        let res = mutate(
+        let res = PreparedMutation::execute(
             &root,
             &d_path,
             Mutation::Remove {
                 expected: ExpectedEntry::from_meta(&d_meta),
             },
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
         .unwrap();
         assert!(matches!(
             res,
-            MutationResult::Diverged(ObservedEntry::NonEmptyDir(_))
+            TxOutcome::Diverged(ObservedEntry::NonEmptyDir(_))
         ));
         assert_eq!(fs::read(root.join("d/child")).unwrap(), b"local");
 
         // Remove the child and verify empty dir removal succeeds and supports rollback.
         fs::remove_file(root.join("d/child")).unwrap();
-        let MutationResult::Applied(committed) = mutate(
+        let TxOutcome::Ready(validated_rm) = PreparedMutation::execute(
             &root,
             &d_path,
             Mutation::Remove {
                 expected: ExpectedEntry::from_meta(&d_meta),
             },
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
         .unwrap() else {
-            panic!("expected Applied");
+            panic!("expected Ready");
         };
         assert!(!root.join("d").exists());
-        committed.rollback();
+        validated_rm.rollback().unwrap();
         assert!(root.join("d").is_dir());
 
-        // mutate_rename refuses to overwrite an existing destination and supports discard.
+        // Conditional rename refuses to overwrite an existing destination.
         let a_meta = FileMetadata::file(1, 1_700_000_000_000, 0o100644, hash_bytes(b"a"));
         let b_meta = FileMetadata::file(1, 1_700_000_000_000, 0o100644, hash_bytes(b"b"));
-        mutate(
+        let TxOutcome::Ready(ca) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/a").unwrap(),
             Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"a"), a_meta.clone())),
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
-        .unwrap();
-        mutate(
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        ca.commit().reclaim().unwrap();
+        let TxOutcome::Ready(cb) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/b").unwrap(),
             Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"b"), b_meta)),
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
-        .unwrap();
-        let ren = mutate_rename(
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        cb.commit().reclaim().unwrap();
+        let ren = PreparedRename::execute_conditional(
             &root,
             &CanonicalPath::parse("/a").unwrap(),
             &CanonicalPath::parse("/b").unwrap(),
@@ -3823,23 +5639,411 @@ mod tests {
         .unwrap();
         assert!(matches!(
             ren,
-            RenameMutationResult::DivergedTo(ObservedEntry::Present(obs))
+            RenameOutcome::DivergedTo(ObservedEntry::Present(obs))
                 if obs.content_hash() == hash_bytes(b"b")
         ));
         assert_eq!(fs::read(root.join("a")).unwrap(), b"a");
         assert_eq!(fs::read(root.join("b")).unwrap(), b"b");
 
-        // ForceRemove on file returns DisplacedEntry that can be explicitly discarded.
-        let MutationResult::Applied(mut rm) = mutate(
+        // ForceRemove on file returns displaced entry that is reclaimed via CommittedMutation.
+        let TxOutcome::Ready(rm) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/b").unwrap(),
             Mutation::ForceRemove { recursive: false },
+            DisplacedDisposition::RestoreIfMissing,
             None,
         )
         .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(rm.displaced().is_some());
+        rm.commit().reclaim().unwrap();
+        assert!(!root.join("b").exists());
+    }
+
+    #[test]
+    fn crash_recovery_rescues_uncommitted_slave_displaced_file_and_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+
+        // 1. Seed a local file, displace it via Slave ForceInstall (`PreserveAsConflict`),
+        //    and drop `ValidatedMutation` WITHOUT committing or rolling back (simulating crash).
+        let local_bytes = b"precious-unsynced-file";
+        fs::write(root.join("note.txt"), local_bytes).unwrap();
+        let remote_bytes = b"incoming-master-file";
+        let remote_meta = FileMetadata::file(
+            remote_bytes.len() as u64,
+            1_700_000_001_000,
+            0o100644,
+            hash_bytes(remote_bytes),
+        );
+        let TxOutcome::Ready(validated_file) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::parse("/note.txt").unwrap(),
+            Mutation::ForceInstall(PreparedEntry::File(
+                LiveSource::Bytes(remote_bytes),
+                remote_meta,
+            )),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/note.txt").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let displaced_file_path = validated_file.displaced().unwrap().entry_path().to_path_buf();
+        drop(validated_file);
+
+        // Drop MUST NOT delete recoverable displaced file or its `.record`.
+        assert_eq!(fs::read(root.join("note.txt")).unwrap(), remote_bytes);
+        assert!(displaced_file_path.exists());
+        assert_eq!(fs::read(&displaced_file_path).unwrap(), local_bytes);
+        assert!(displaced_dir_for(&root).exists());
+
+        // 2. Also displace a local directory containing nested files + symlink via ForceInstall(File),
+        //    and drop without committing or rolling back.
+        fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        fs::write(root.join("pkg/a.txt"), b"dir-file-a").unwrap();
+        fs::write(root.join("pkg/sub/b.txt"), b"dir-file-b").unwrap();
+        symlink("../target", root.join("pkg/link")).unwrap();
+        let replacement = b"file-replacing-dir";
+        let rep_meta = FileMetadata::file(
+            replacement.len() as u64,
+            1_700_000_002_000,
+            0o100644,
+            hash_bytes(replacement),
+        );
+        let TxOutcome::Ready(validated_dir) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::parse("/pkg").unwrap(),
+            Mutation::ForceInstall(PreparedEntry::File(
+                LiveSource::Bytes(replacement),
+                rep_meta,
+            )),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/pkg").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let displaced_dir_path = validated_dir.displaced().unwrap().entry_path().to_path_buf();
+        drop(validated_dir);
+
+        assert!(displaced_dir_path.is_dir());
+        assert_eq!(
+            fs::read(displaced_dir_path.join("sub/b.txt")).unwrap(),
+            b"dir-file-b"
+        );
+
+        // 3. Startup recovery (`prepare_slave_root`) rescues ALL displaced files/symlinks into
+        //    `.arborsync-conflicts/` and cleans up `.arborsync-tmp/`.
+        prepare_slave_root(&root).unwrap();
+        assert!(!root.join(RESERVED_TMP).exists());
+
+        let sc_note = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/note.txt").unwrap(),
+            &hash_bytes(local_bytes),
+        );
+        let sc_a = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/pkg/a.txt").unwrap(),
+            &hash_bytes(b"dir-file-a"),
+        );
+        let sc_b = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/pkg/sub/b.txt").unwrap(),
+            &hash_bytes(b"dir-file-b"),
+        );
+        let sc_link = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/pkg/link").unwrap(),
+            &hash_bytes(b"../target"),
+        );
+        assert_eq!(fs::read(&sc_note).unwrap(), local_bytes);
+        assert_eq!(fs::read(&sc_a).unwrap(), b"dir-file-a");
+        assert_eq!(fs::read(&sc_b).unwrap(), b"dir-file-b");
+        assert_eq!(fs::read(&sc_link).unwrap(), b"../target");
+    }
+
+    #[test]
+    fn master_crash_recovery_restores_uncommitted_remove_and_does_not_resurrect_committed_trash() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+
+        // 1. Uncommitted conditional Remove (crash before redb commit): restored on startup.
+        let v1 = b"must-not-vanish";
+        let host1 = root.join("keep.txt");
+        fs::write(&host1, v1).unwrap();
+        let obs1 = meta::observe_path(&host1).unwrap().into_present().unwrap();
+        let TxOutcome::Ready(uncommitted_rm) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::parse("/keep.txt").unwrap(),
+            Mutation::Remove {
+                expected: ExpectedEntry::from_meta(obs1.as_meta()),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(!host1.exists());
+        drop(uncommitted_rm);
+
+        prepare_root(&root, RootRole::Master).unwrap();
+        assert_eq!(fs::read(&host1).unwrap(), v1);
+        assert!(!root.join(RESERVED_TMP).exists());
+        assert!(!root.join(crate::path::RESERVED_CONFLICTS).exists());
+
+        // 2. Committed conditional Remove (`into_trash_path` called after redb commit,
+        //    crash before off-actor `remove_trash`): must NOT resurrect on startup.
+        let host2 = root.join("deleted.txt");
+        fs::write(&host2, b"gone-for-good").unwrap();
+        let obs2 = meta::observe_path(&host2).unwrap().into_present().unwrap();
+        let TxOutcome::Ready(committed_rm) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::parse("/deleted.txt").unwrap(),
+            Mutation::Remove {
+                expected: ExpectedEntry::from_meta(obs2.as_meta()),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let trash = committed_rm.commit().into_trash_path().unwrap().unwrap();
+        assert!(trash.exists());
+        assert!(!host2.exists());
+
+        prepare_root(&root, RootRole::Master).unwrap();
+        assert!(!host2.exists());
+        assert!(!trash.exists());
+        assert!(!root.join(RESERVED_TMP).exists());
+    }
+
+    #[test]
+    fn rollback_refuses_to_clobber_concurrent_target_and_retains_displaced_entry() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+
+        let v1 = b"original-v1";
+        let host = root.join("doc.txt");
+        fs::write(&host, v1).unwrap();
+
+        let v2 = b"installed-v2";
+        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::parse("/doc.txt").unwrap(),
+            Mutation::ForceInstall(PreparedEntry::File(LiveSource::Bytes(v2), m2)),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/doc.txt").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let displaced_path = validated.displaced().unwrap().entry_path().to_path_buf();
+        assert_eq!(fs::read(&host).unwrap(), v2);
+
+        // Concurrent external writer replaces `doc.txt` with a brand-new inode (`v3`).
+        let ext_tmp = root.join(".external-writer-tmp");
+        fs::write(&ext_tmp, b"concurrent-v3").unwrap();
+        fs::rename(&ext_tmp, &host).unwrap();
+
+        // Rollback MUST detect the inode change, refuse to clobber `v3`, and keep `v1` retained!
+        let rb_err = validated
+            .rollback()
+            .expect_err("rollback must fail when target inode changed");
+        assert!(
+            matches!(
+                rb_err,
+                RollbackError::TargetChanged {
+                    ref target,
+                    retained_displaced: Some(ref kept),
+                } if target == &host && kept == &displaced_path
+            ),
+            "unexpected rollback error: {rb_err:?}"
+        );
+        assert_eq!(fs::read(&host).unwrap(), b"concurrent-v3");
+        assert!(displaced_path.exists());
+        assert_eq!(fs::read(&displaced_path).unwrap(), v1);
+
+        // Startup recovery rescues `v1` into `.arborsync-conflicts/` while keeping `v3` live!
+        prepare_slave_root(&root).unwrap();
+        assert_eq!(fs::read(&host).unwrap(), b"concurrent-v3");
+        let sc_v1 = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/doc.txt").unwrap(),
+            &hash_bytes(v1),
+        );
+        assert_eq!(fs::read(&sc_v1).unwrap(), v1);
+        assert!(!root.join(RESERVED_TMP).exists());
+    }
+
+    #[test]
+    fn typed_transaction_pipeline_and_dir_noreplace_unsupported_behavior() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+
+        // Explicitly drive `PreparedMutation -> AppliedMutation -> ValidatedMutation -> CommittedMutation::reclaim`.
+        let host = root.join("item.txt");
+        fs::write(&host, b"old").unwrap();
+        let new_bytes = b"new";
+        let new_meta = FileMetadata::file(
+            new_bytes.len() as u64,
+            1_700_000_010_000,
+            0o100644,
+            hash_bytes(new_bytes),
+        );
+        let TxOutcome::Ready(prepared) = PreparedMutation::prepare(
+            &root,
+            &CanonicalPath::parse("/item.txt").unwrap(),
+            Mutation::ForceInstall(PreparedEntry::File(
+                LiveSource::Bytes(new_bytes),
+                new_meta,
+            )),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/item.txt").unwrap(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected Prepared");
+        };
+        let TxOutcome::Ready(applied) = prepared.apply(None).unwrap() else {
             panic!("expected Applied");
         };
-        rm.take_displaced().unwrap().discard().unwrap();
-        assert!(!root.join("b").exists());
+        let TxOutcome::Ready(validated) = applied.validate().unwrap() else {
+            panic!("expected Validated");
+        };
+        let displaced_path = validated.displaced().unwrap().entry_path().to_path_buf();
+        assert!(displaced_path.exists());
+        let committed = validated.commit();
+        committed.reclaim().unwrap();
+        assert!(!displaced_path.exists());
+        assert!(!displaced_dir_for(&root).exists());
+        assert_eq!(fs::read(&host).unwrap(), new_bytes);
+
+        // Verify `rename_noreplace_with_os` refuses racy fallback for directories.
+        let src_dir = root.join("src_dir");
+        let dst_dir = root.join("dst_dir");
+        fs::create_dir(&src_dir).unwrap();
+        let err = rename_noreplace_with_os(&src_dir, &dst_dir, true, |_, _| Ok(false))
+            .expect_err("directory no-replace must not use racy fallback");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(src_dir.is_dir());
+        assert!(!dst_dir.exists());
+
+        // Non-directory fallback (`linkat` + `unlink`) remains atomic no-replace.
+        let src_file = root.join("src_file");
+        let dst_file = root.join("dst_file");
+        fs::write(&src_file, b"atomic-link").unwrap();
+        rename_noreplace_with_os(&src_file, &dst_file, false, |_, _| Ok(false)).unwrap();
+        assert!(!src_file.exists());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"atomic-link");
+
+        // Verify `write_sidecar_hashed` names the sidecar from the exact streamed bytes.
+        let live_f = root.join("streamed.txt");
+        fs::write(&live_f, b"streamed-content").unwrap();
+        let (sc_path, sc_hash) = write_sidecar_hashed(&live_f, EntryKind::File, |hash| {
+            conflict_sidecar_path(
+                &root,
+                &CanonicalPath::parse("/src/streamed.txt").unwrap(),
+                hash,
+            )
+        })
+        .unwrap();
+        assert_eq!(sc_hash, hash_bytes(b"streamed-content"));
+        assert_eq!(fs::read(&sc_path).unwrap(), b"streamed-content");
+
+        // Verify `PreparedRename -> AppliedRename::rollback` restores the source entry cleanly.
+        let r_from = CanonicalPath::parse("/streamed.txt").unwrap();
+        let r_to = CanonicalPath::parse("/streamed_moved.txt").unwrap();
+        let r_obs = meta::observe_path(&live_f).unwrap().into_present().unwrap();
+        let RenameOutcome::Ready(prep_ren) = PreparedRename::prepare_conditional(
+            &root,
+            &r_from,
+            &r_to,
+            ExpectedEntry::from_meta(r_obs.as_meta()),
+            r_obs.as_meta(),
+        )
+        .unwrap() else {
+            panic!("expected PreparedRename");
+        };
+        let RenameOutcome::Ready(app_ren) = prep_ren.apply().unwrap() else {
+            panic!("expected AppliedRename");
+        };
+        assert!(!live_f.exists() && root.join("streamed_moved.txt").exists());
+        app_ren.rollback().unwrap();
+        assert_eq!(fs::read(&live_f).unwrap(), b"streamed-content");
+        assert!(!root.join("streamed_moved.txt").exists());
+    }
+
+    #[test]
+    fn failed_crash_rescue_preserves_displaced_record_and_entry_intact() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+
+        let local_bytes = b"locked-user-data";
+        let host = root.join("locked.txt");
+        fs::write(&host, local_bytes).unwrap();
+        let incoming = b"incoming";
+        let meta = FileMetadata::file(
+            incoming.len() as u64,
+            1_700_000_020_000,
+            0o100644,
+            hash_bytes(incoming),
+        );
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::parse("/locked.txt").unwrap(),
+            Mutation::ForceInstall(PreparedEntry::File(LiveSource::Bytes(incoming), meta)),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/locked.txt").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let displaced_path = validated.displaced().unwrap().entry_path().to_path_buf();
+        drop(validated);
+
+        // Make the displaced file unreadable so rescuing into `.arborsync-conflicts/` fails.
+        fs::set_permissions(&displaced_path, Permissions::from_mode(0o000)).unwrap();
+        let err = prepare_slave_root(&root)
+            .expect_err("unreadable displaced file must cause prepare_slave_root to fail");
+        assert!(matches!(
+            err,
+            ApplyError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied
+        ));
+        // Both the displaced entry AND its `.record` MUST remain intact (never wiped!).
+        assert!(displaced_path.exists());
+        let records: Vec<_> = fs::read_dir(displaced_dir_for(&root))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().is_some_and(|s| s.ends_with(".record")))
+            .collect();
+        assert_eq!(records.len(), 1);
+
+        // Once readable again, startup recovery rescues it cleanly and removes `.arborsync-tmp/`.
+        fs::set_permissions(&displaced_path, Permissions::from_mode(0o644)).unwrap();
+        prepare_slave_root(&root).unwrap();
+        assert!(!root.join(RESERVED_TMP).exists());
+        let sidecar = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/locked.txt").unwrap(),
+            &hash_bytes(local_bytes),
+        );
+        assert_eq!(fs::read(&sidecar).unwrap(), local_bytes);
     }
 }

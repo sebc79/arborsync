@@ -247,24 +247,30 @@ impl Master {
                     },
                     WriteAuthority::Recovery { .. } => apply::Mutation::ForceInstall(prepared),
                 };
+                let disposition = match &entry.extra.authority {
+                    WriteAuthority::SteadyCas { .. } => apply::DisplacedDisposition::RestoreIfMissing,
+                    WriteAuthority::Recovery { .. } => apply::DisplacedDisposition::DisposableTrash,
+                };
                 let wrote_intent =
                     self.persist_recovery_intent_if_clean(&entry.extra.authority, &entry.path)?;
-                let committed =
-                    match apply::mutate(&self.central_root, &entry.path, mutation, None)? {
-                        apply::MutationResult::Applied(committed) => committed,
-                        apply::MutationResult::Diverged(obs) => {
-                            self.clear_recovery_intent_if_clean(
-                                &entry.extra.authority,
-                                wrote_intent,
-                            )?;
-                            return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
-                                reply_id,
-                                entry.checkout_id,
-                                entry.path,
-                                obs.into_meta(),
-                            )));
-                        }
-                    };
+                let validated = match apply::PreparedMutation::execute(
+                    &self.central_root,
+                    &entry.path,
+                    mutation,
+                    disposition,
+                    None,
+                )? {
+                    apply::TxOutcome::Ready(validated) => validated,
+                    apply::TxOutcome::Diverged(obs) => {
+                        self.clear_recovery_intent_if_clean(&entry.extra.authority, wrote_intent)?;
+                        return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                            reply_id,
+                            entry.checkout_id,
+                            entry.path,
+                            obs.into_meta(),
+                        )));
+                    }
+                };
                 if let Err(err) = self.commit_applied_write(
                     &entry.extra.origin,
                     &entry.path,
@@ -272,9 +278,12 @@ impl Master {
                     live.as_ref(),
                     &entry.extra.authority,
                 ) {
-                    committed.rollback();
+                    if let Err(rb_err) = validated.rollback() {
+                        log::error!("master bulk write rollback failed after {err}: {rb_err}");
+                    }
                     return Err(err);
                 }
+                validated.commit().reclaim()?;
                 Ok(Reply::Send(ProtocolMessage::transfer_accepted(
                     reply_id,
                     entry.checkout_id,

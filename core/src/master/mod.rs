@@ -37,7 +37,7 @@ use crate::tune::Tune;
 
 use roster::{InterestKey, NotSubscribed, Roster, Session};
 
-pub use crate::apply::{ApplyError, BulkStage, VerifiedContent};
+pub use crate::apply::{ApplyError, BulkStage, RollbackError, VerifiedContent};
 pub use crate::transfer::FulfillJob;
 pub use local::{CentralWalk, recompute_index, survey_central};
 pub use recovery::{
@@ -206,7 +206,7 @@ pub struct Master {
 
 impl Master {
     pub fn open(cfg: LoadedMaster, store: RedbStorage) -> Result<Self, MasterError> {
-        let central_root = apply::prepare_root(cfg.central_root())?;
+        let central_root = apply::prepare_root(cfg.central_root(), apply::RootRole::Master)?;
         let recovery = recovery::RecoveryTracker::load(&store)?;
 
         let mut master = Self {
@@ -900,10 +900,20 @@ impl Master {
                     }
                 }
             };
+            let disposition = match &authority {
+                WriteAuthority::SteadyCas { .. } => apply::DisplacedDisposition::RestoreIfMissing,
+                WriteAuthority::Recovery { .. } => apply::DisplacedDisposition::DisposableTrash,
+            };
             let wrote_intent = self.persist_recovery_intent_if_clean(&authority, &path)?;
-            let applied = match apply::mutate(&self.central_root, &path, mutation, None)? {
-                apply::MutationResult::Applied(committed) => Some(committed),
-                apply::MutationResult::Diverged(obs) => {
+            let applied = match apply::PreparedMutation::execute(
+                &self.central_root,
+                &path,
+                mutation,
+                disposition,
+                None,
+            )? {
+                apply::TxOutcome::Ready(validated) => Some(validated),
+                apply::TxOutcome::Diverged(obs) => {
                     self.clear_recovery_intent_if_clean(&authority, wrote_intent)?;
                     if meta_only_update {
                         None
@@ -919,7 +929,7 @@ impl Master {
                     }
                 }
             };
-            if let Some(committed) = applied {
+            if let Some(validated) = applied {
                 let committed_node = file_node(&new);
                 if let Err(err) = self.commit_applied_write(
                     &origin,
@@ -928,9 +938,12 @@ impl Master {
                     current.as_ref(),
                     &authority,
                 ) {
-                    committed.rollback();
+                    if let Err(rb_err) = validated.rollback() {
+                        log::error!("master write rollback failed after {err}: {rb_err}");
+                    }
                     return Err(err);
                 }
+                validated.commit().reclaim()?;
                 return Ok(MasterStep::Reply(Reply::Send(
                     ProtocolMessage::transfer_accepted(
                         transfer_id,
@@ -1079,10 +1092,20 @@ impl Master {
             },
             WriteAuthority::Recovery { .. } => apply::Mutation::ForceRemove { recursive },
         };
+        let disposition = match &authority {
+            WriteAuthority::SteadyCas { .. } => apply::DisplacedDisposition::RestoreIfMissing,
+            WriteAuthority::Recovery { .. } => apply::DisplacedDisposition::DisposableTrash,
+        };
         let wrote_intent = self.persist_recovery_intent_if_clean(&authority, &path)?;
-        let mut committed = match apply::mutate(&self.central_root, &path, mutation, None)? {
-            apply::MutationResult::Applied(committed) => committed,
-            apply::MutationResult::Diverged(obs) => {
+        let validated = match apply::PreparedMutation::execute(
+            &self.central_root,
+            &path,
+            mutation,
+            disposition,
+            None,
+        )? {
+            apply::TxOutcome::Ready(validated) => validated,
+            apply::TxOutcome::Diverged(obs) => {
                 self.clear_recovery_intent_if_clean(&authority, wrote_intent)?;
                 return Ok(MasterStep::Reply(Reply::Send(match &authority {
                     WriteAuthority::SteadyCas { .. } => ProtocolMessage::transfer_rejected(
@@ -1101,12 +1124,12 @@ impl Master {
             }
         };
         if let Err(err) = self.commit_applied_remove(&origin, &path, &previous, &authority) {
-            committed.rollback();
+            if let Err(rb_err) = validated.rollback() {
+                log::error!("master delete rollback failed after {err}: {rb_err}");
+            }
             return Err(err);
         }
-        let trash = committed
-            .take_displaced()
-            .map(apply::DisplacedEntry::into_trash_path);
+        let trash = validated.commit().into_trash_path()?;
         let accept = ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None);
         Ok(match trash {
             Some(trash) => MasterStep::ReclaimTrash {

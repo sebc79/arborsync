@@ -389,6 +389,100 @@ pub fn conflict_sidecar_path(
     }
 }
 
+/// Build a deterministic, collision-free UTF-8 conflict sidecar path under
+/// `{checkout_local}/.arborsync-conflicts/` for a descendant path below
+/// `base_canonical` whose raw OS-byte segments may include non-UTF-8 filenames.
+///
+/// When `rel_segments` is empty or every segment is a valid UTF-8 [`EntryName`],
+/// the resulting path matches [`conflict_sidecar_path`] identically. Any non-UTF-8
+/// (or otherwise non-`EntryName`) segment is percent-hex-escaped and tagged with
+/// `~raw-{blake3_hex[0..8]}` of its exact raw bytes, truncated to respect POSIX
+/// `NAME_MAX` (255 bytes).
+pub fn conflict_sidecar_path_raw(
+    checkout_local: &Path,
+    base_canonical: &CanonicalPath,
+    rel_segments: &[&[u8]],
+    content_hash: &ContentHash,
+) -> PathBuf {
+    const NAME_MAX_BYTES: usize = 255;
+    const SUFFIX_BYTES: usize = 2 + 16; // "--" + 16 hex chars
+    const MAX_STEM_BYTES: usize = NAME_MAX_BYTES - SUFFIX_BYTES;
+
+    if rel_segments.is_empty() {
+        return conflict_sidecar_path(checkout_local, base_canonical, content_hash);
+    }
+
+    let hex16 = hex_prefix(content_hash.as_bytes(), 16);
+    let mut out = checkout_local.join(RESERVED_CONFLICTS);
+    let base_rel = base_canonical.as_str().trim_start_matches('/');
+    if !base_rel.is_empty() {
+        out.push(base_rel);
+    }
+    let last_idx = rel_segments.len() - 1;
+    for (idx, raw) in rel_segments.iter().enumerate() {
+        if idx == last_idx {
+            let stem = sanitize_raw_segment(raw, MAX_STEM_BYTES);
+            out.push(format!("{stem}--{hex16}"));
+        } else {
+            out.push(sanitize_raw_segment(raw, NAME_MAX_BYTES));
+        }
+    }
+    out
+}
+
+fn sanitize_raw_segment(raw: &[u8], max_bytes: usize) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        if EntryName::parse(s).is_ok() {
+            return truncate_utf8_bytes(s, max_bytes).to_string();
+        }
+    }
+    let tag = format!("~raw-{}", hex_prefix(blake3::hash(raw).as_bytes(), 8));
+    let escaped = escape_raw_bytes(raw);
+    let stem = truncate_utf8_bytes(&escaped, max_bytes.saturating_sub(tag.len()));
+    format!("{stem}{tag}")
+}
+
+fn escape_raw_bytes(mut bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let push_valid = |out: &mut String, valid: &str| {
+        for ch in valid.chars() {
+            match ch {
+                '%' | '/' | '\0' => {
+                    let b = ch as u8;
+                    out.push('%');
+                    out.push(HEX[(b >> 4) as usize] as char);
+                    out.push(HEX[(b & 0x0f) as usize] as char);
+                }
+                _ => out.push(ch),
+            }
+        }
+    };
+    let mut out = String::with_capacity(bytes.len() * 2);
+    while !bytes.is_empty() {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                push_valid(&mut out, valid);
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&bytes[..valid_len]).expect("valid_up_to");
+                    push_valid(&mut out, valid);
+                }
+                let bad_len = err.error_len().unwrap_or(bytes.len() - valid_len);
+                for &b in &bytes[valid_len..valid_len + bad_len] {
+                    out.push('%');
+                    out.push(HEX[(b >> 4) as usize] as char);
+                    out.push(HEX[(b & 0x0f) as usize] as char);
+                }
+                bytes = &bytes[valid_len + bad_len..];
+            }
+        }
+    }
+    out
+}
+
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -427,5 +521,54 @@ mod stored {
             CanonicalPath::parse("/src/foo.rs").unwrap()
         );
         assert_eq!(CanonicalPath::from_stored("/"), CanonicalPath::root());
+    }
+
+    #[test]
+    fn conflict_sidecar_path_raw_handles_utf8_and_non_utf8_segments() {
+        let root = Path::new("/tmp/checkout");
+        let base = CanonicalPath::parse("/src/d").unwrap();
+        let hash = ContentHash::from_bytes([0xAB; 32]);
+
+        // Pure UTF-8 segments match `conflict_sidecar_path` identically.
+        assert_eq!(
+            conflict_sidecar_path_raw(root, &base, &[b"sub", b"note.txt"], &hash),
+            conflict_sidecar_path(root, &CanonicalPath::parse("/src/d/sub/note.txt").unwrap(), &hash)
+        );
+        assert_eq!(
+            conflict_sidecar_path_raw(root, &base, &[], &hash),
+            conflict_sidecar_path(root, &base, &hash)
+        );
+
+        // Non-UTF-8 leaf segment (`bad\xff`) is deterministic, valid UTF-8, under `.arborsync-conflicts/`,
+        // and does not collide with literal UTF-8 `bad%ff`.
+        let raw_path = conflict_sidecar_path_raw(root, &base, &[b"bad\xff"], &hash);
+        let utf8_path = conflict_sidecar_path_raw(root, &base, &[b"bad%ff"], &hash);
+        assert!(raw_path.starts_with(root.join(RESERVED_CONFLICTS).join("src/d")));
+        let raw_name = raw_path.file_name().unwrap().to_str().unwrap();
+        assert!(raw_name.starts_with("bad%ff~raw-"), "got {raw_name}");
+        assert!(raw_name.ends_with("--abababababababab"), "got {raw_name}");
+        assert!(raw_name.len() <= 255);
+        assert_ne!(raw_path, utf8_path);
+
+        // Nested non-UTF-8 directory + non-UTF-8 file.
+        let nested = conflict_sidecar_path_raw(root, &base, &[b"dir\xfe", b"bad\xff"], &hash);
+        assert!(nested.starts_with(root.join(RESERVED_CONFLICTS).join("src/d")));
+        let parent_name = nested.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        assert!(parent_name.starts_with("dir%fe~raw-"), "got {parent_name}");
+        assert!(parent_name.len() <= 255);
+        let leaf_name = nested.file_name().unwrap().to_str().unwrap();
+        assert!(leaf_name.starts_with("bad%ff~raw-"), "got {leaf_name}");
+        assert!(leaf_name.len() <= 255);
+
+        // Very long non-UTF-8 names still respect NAME_MAX (255 bytes) and stay distinct.
+        let mut long_a = vec![b'a'; 240];
+        long_a.push(0xff);
+        let mut long_b = vec![b'a'; 240];
+        long_b.push(0xfe);
+        let path_a = conflict_sidecar_path_raw(root, &base, &[&long_a], &hash);
+        let path_b = conflict_sidecar_path_raw(root, &base, &[&long_b], &hash);
+        assert!(path_a.file_name().unwrap().to_str().unwrap().len() <= 255);
+        assert!(path_b.file_name().unwrap().to_str().unwrap().len() <= 255);
+        assert_ne!(path_a, path_b);
     }
 }

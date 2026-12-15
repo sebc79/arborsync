@@ -152,20 +152,27 @@ impl Slave {
                 strip_central(&checkout.central, to)?,
             )
         };
-        let committed = match apply::mutate_force_rename(
+        let disposition = if self.suppress_sidecar(checkout_id, to) {
+            apply::DisplacedDisposition::DisposableTrash
+        } else {
+            apply::DisplacedDisposition::PreserveAsConflict {
+                canonical_path: to.clone(),
+            }
+        };
+        let validated = match apply::PreparedRename::execute_force(
             &local,
             &from_rel,
             &to_rel,
             expected_from,
             to_new,
+            disposition,
         )? {
-            apply::RenameMutationResult::Applied(committed) => committed,
-            apply::RenameMutationResult::DivergedFrom(_)
-            | apply::RenameMutationResult::DivergedTo(_) => {
+            apply::RenameOutcome::Ready(validated) => validated,
+            apply::RenameOutcome::DivergedFrom(_) | apply::RenameOutcome::DivergedTo(_) => {
                 return Ok(false);
             }
         };
-        if let Some(displaced_to) = committed.displaced() {
+        if let Some(displaced_to) = validated.displaced() {
             if let Err(err) = self.preserve_displaced(
                 checkout_id,
                 to,
@@ -174,7 +181,9 @@ impl Slave {
                 to_new.content_hash(),
                 SidecarPolicy::AlwaysIfDiffers,
             ) {
-                committed.rollback();
+                if let Err(rb_err) = validated.rollback() {
+                    log::error!("slave rename rollback failed after sidecar error ({err}): {rb_err}");
+                }
                 return Err(err);
             }
         }
@@ -185,9 +194,12 @@ impl Slave {
                 self.rename_index(&ck, from, to, to_new, index::LastSynced::AdoptLeaf)
             });
         if let Err(err) = db_res {
-            committed.rollback();
+            if let Err(rb_err) = validated.rollback() {
+                log::error!("slave rename rollback failed after index error ({err}): {rb_err}");
+            }
             return Err(err);
         }
+        validated.commit().reclaim()?;
         Ok(true)
     }
 

@@ -1119,3 +1119,56 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
         "local edit after pull completion must not be blocked: {followup:?}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_child_survives() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use arborsync_core::path::RESERVED_CONFLICTS;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let dir = a.seed_remote_dir("src", "/src/d");
+    let root = a.local("src");
+
+    // Plant both a direct non-UTF-8 child and a file nested under a non-UTF-8 subdir.
+    let direct_payload = b"precious-non-utf8-direct";
+    let nested_payload = b"precious-non-utf8-nested";
+    fs::write(root.join("d").join(OsStr::from_bytes(b"bad\xff")), direct_payload).unwrap();
+    let bad_sub = root.join("d").join(OsStr::from_bytes(b"sub\xfe"));
+    fs::create_dir(&bad_sub).unwrap();
+    fs::write(bad_sub.join(OsStr::from_bytes(b"leaf\xfd")), nested_payload).unwrap();
+
+    // Remote delete of `/src/d` must preserve both non-UTF-8 children under `.arborsync-conflicts/`.
+    a.send(delete_msg("src", "/src/d", file_node(&dir)));
+    assert!(!root.join("d").exists());
+
+    let mut found_direct = false;
+    let mut found_nested = false;
+    let mut stack = vec![root.join(RESERVED_CONFLICTS)];
+    while let Some(cur) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&cur) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    if bytes == direct_payload {
+                        found_direct = true;
+                    } else if bytes == nested_payload {
+                        found_nested = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        found_direct,
+        "direct non-UTF-8 child inside deleted dir must survive in .arborsync-conflicts"
+    );
+    assert!(
+        found_nested,
+        "file inside non-UTF-8 subdir inside deleted dir must survive in .arborsync-conflicts"
+    );
+}

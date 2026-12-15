@@ -320,12 +320,15 @@ impl Slave {
         let found = meta::collect_from_path(&host)
             .map_err(SlaveError::io(&host))?
             .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
-        apply::mutate(
+        if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
             &local,
             &relative,
             apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(found.clone())),
+            apply::DisplacedDisposition::DisposableTrash,
             None,
-        )?;
+        )? {
+            validated.commit().reclaim()?;
+        }
         let ck = self.checkout(checkout_id)?.id.clone();
         if self.meta(checkout_id, path)?.is_none() {
             self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
