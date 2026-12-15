@@ -400,20 +400,6 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-#[cfg(test)]
-mod stored {
-    use super::*;
-
-    #[test]
-    fn from_stored_matches_parse_for_a_canonical_path() {
-        assert_eq!(
-            CanonicalPath::from_stored("/src/foo.rs"),
-            CanonicalPath::parse("/src/foo.rs").unwrap()
-        );
-        assert_eq!(CanonicalPath::from_stored("/"), CanonicalPath::root());
-    }
-}
-
 fn hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(hex_chars);
@@ -428,4 +414,18 @@ fn hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod stored {
+    use super::*;
+
+    #[test]
+    fn from_stored_matches_parse_for_a_canonical_path() {
+        assert_eq!(
+            CanonicalPath::from_stored("/src/foo.rs"),
+            CanonicalPath::parse("/src/foo.rs").unwrap()
+        );
+        assert_eq!(CanonicalPath::from_stored("/"), CanonicalPath::root());
+    }
 }

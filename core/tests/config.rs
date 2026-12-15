@@ -632,7 +632,7 @@ checkouts = [
     .unwrap();
     assert_eq!(plan.added, vec!["docs".to_string()]);
     assert!(plan.removed.is_empty());
-    assert_eq!(plan.resubscribe, true);
+    assert!(plan.resubscribe);
 }
 
 #[test]
@@ -650,7 +650,7 @@ checkouts = [
     .unwrap();
     assert_eq!(plan.removed, vec!["src".to_string()]);
     assert_eq!(plan.added, vec!["src".to_string()]);
-    assert_eq!(plan.resubscribe, true);
+    assert!(plan.resubscribe);
 }
 
 #[test]
@@ -668,13 +668,13 @@ fn slave_reload_log_only_does_not_resubscribe() {
     .unwrap();
     assert!(plan.added.is_empty());
     assert!(plan.removed.is_empty());
-    assert_eq!(plan.resubscribe, false);
+    assert!(!plan.resubscribe);
     assert_eq!(plan.log_level, "debug");
 }
 
 fn resolved_nproc() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get().min(256).max(1))
+        .map(|n| n.get().clamp(1, 256))
         .unwrap_or(1)
 }
 

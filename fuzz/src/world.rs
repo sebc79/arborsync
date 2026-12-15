@@ -2033,7 +2033,7 @@ mod tests {
         let _ = child.wait();
 
         // A child that exits before stopping must be detected and marked reaped.
-        let short = Command::new("true").spawn().expect("true");
+        let mut short = Command::new("true").spawn().expect("true");
         let short_pid = short.id();
         let mut short_reaped = false;
         assert!(
@@ -2041,6 +2041,7 @@ mod tests {
             "exited child should report Ok(false)"
         );
         assert!(short_reaped, "exited child must be marked reaped");
+        let _ = short.wait();
     }
 
     #[test]

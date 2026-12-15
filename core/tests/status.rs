@@ -43,10 +43,12 @@ fn online() -> LinkState {
 
 #[test]
 fn reject_only_window_is_failed_not_busy() {
-    let mut flow = Flow::default();
-    flow.in_msgs = 1;
-    flow.out_msgs = 1;
-    flow.cas_reject = 1;
+    let flow = Flow {
+        in_msgs: 1,
+        out_msgs: 1,
+        cas_reject: 1,
+        ..Default::default()
+    };
     assert_eq!(classify(&flow, &Queues::default(), 1), Health::Failed);
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::PermissionsExt;
@@ -11,15 +11,20 @@ use crate::config::{
     CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, MasterTransport, SlaveAcl,
     SlaveConfig, TransportKind,
 };
-use crate::hash::{ContentHash, DirNode, FileNode};
+use crate::hash::{ContentHash, DirNode, FileNode, SubtreeRoot};
 use crate::keys::format_hex_key;
 use crate::master::{Master, MasterError, Reply as MasterReply};
-use crate::meta::FileMetadata;
-use crate::path::{CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP};
-use crate::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage};
-use crate::slave::{Reply as SlaveReply, Slave, SlaveError};
+use crate::merkle::{DirChild, empty_dir_node, file_node};
+use crate::meta::{FileMetadata, hash_bytes};
+use crate::path::{
+    CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path,
+};
+use crate::protocol::{BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage};
+use crate::recovery::{EpochId, RecoveryEntry, WireRecoveryKind};
+use crate::slave::{Reply as SlaveReply, RescanStat, Slave, SlaveError};
 use crate::storage::RedbStorage;
 use crate::tune::TuneSpec;
+use crate::watch::LocalEvent;
 
 /// Test-only in-memory content map used by [`TestMaster`] and [`TestSlave`] to
 /// automatically fulfill `SignatureRequest`s through the real `apply_bulk` path.
@@ -35,6 +40,20 @@ impl MemoryContent {
 
     pub fn offer(&mut self, hash: ContentHash, bytes: Vec<u8>) {
         self.bodies.insert(hash, bytes);
+    }
+
+    pub fn offer_bytes(&mut self, bytes: &[u8]) -> ContentHash {
+        let hash = hash_bytes(bytes);
+        self.bodies.insert(hash, bytes.to_vec());
+        hash
+    }
+
+    pub fn with_bodies(items: &[&[u8]]) -> Self {
+        let mut out = Self::new();
+        for bytes in items {
+            out.offer_bytes(bytes);
+        }
+        out
     }
 
     pub fn get(&self, hash: &ContentHash) -> Option<&[u8]> {
@@ -57,6 +76,111 @@ impl TestMaster {
 
     pub fn into_inner(self) -> Master {
         self.inner
+    }
+
+    pub fn offer(&mut self, bytes: &[u8]) -> ContentHash {
+        self.bodies.offer_bytes(bytes)
+    }
+
+    pub fn sub_alice(&mut self) {
+        self.handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .unwrap();
+    }
+
+    pub fn sub_backup(&mut self, checkouts: &[(&str, &str)]) {
+        self.handle(BACKUP, subscribe("backup-1", checkouts))
+            .unwrap();
+    }
+
+    pub fn sub_both(&mut self) {
+        self.sub_alice();
+        self.sub_backup(&[("bak", "/")]);
+    }
+
+    pub fn seed_file(&mut self, peer: [u8; 32], ck: &str, path: &str, bytes: &[u8]) -> FileMetadata {
+        self.offer(bytes);
+        let meta = file_meta(bytes);
+        self.expect_cas_accept(peer, announce(ck, path, meta.clone(), None));
+        meta
+    }
+
+    pub fn seed_dir(&mut self, peer: [u8; 32], ck: &str, path: &str) -> FileMetadata {
+        let meta = dir_meta();
+        self.expect_cas_accept(peer, announce(ck, path, meta.clone(), None));
+        meta
+    }
+
+    pub fn expect_cas_accept(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Option<FileNode> {
+        match self.handle(peer, msg).unwrap() {
+            MasterReply::Send(ProtocolMessage::CasAccept { file_node, .. }) => file_node,
+            other => panic!("expected CasAccept, got {other:?}"),
+        }
+    }
+
+    pub fn expect_cas_reject(
+        &mut self,
+        peer: [u8; 32],
+        msg: ProtocolMessage,
+    ) -> (CanonicalPath, Option<FileMetadata>) {
+        match self.handle(peer, msg).unwrap() {
+            MasterReply::Send(ProtocolMessage::CasReject { path, current, .. }) => (path, current),
+            other => panic!("expected CasReject, got {other:?}"),
+        }
+    }
+
+    pub fn expect_error(&mut self, peer: [u8; 32], msg: ProtocolMessage, expected_code: &str) {
+        match self.handle(peer, msg).unwrap() {
+            MasterReply::Send(ProtocolMessage::Error { code, .. }) => {
+                assert_eq!(code, expected_code);
+            }
+            other => panic!("expected Error({expected_code}), got {other:?}"),
+        }
+    }
+
+    pub fn expect_sig_req(
+        &mut self,
+        peer: [u8; 32],
+        msg: ProtocolMessage,
+    ) -> (ContentHash, Vec<u8>) {
+        match self.handle(peer, msg).unwrap() {
+            MasterReply::Send(ProtocolMessage::SignatureRequest {
+                want_hash,
+                signature,
+                ..
+            }) => (want_hash, signature),
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        }
+    }
+
+    pub fn expect_rename_accept(
+        &mut self,
+        peer: [u8; 32],
+        msg: ProtocolMessage,
+        expected_from: &str,
+        expected_to: &str,
+    ) -> Option<FileNode> {
+        match self.handle(peer, msg).unwrap() {
+            MasterReply::SendMany(msgs) => match &msgs[..] {
+                [
+                    ProtocolMessage::CasAccept {
+                        path: from_path,
+                        file_node: None,
+                        ..
+                    },
+                    ProtocolMessage::CasAccept {
+                        path: to_path,
+                        file_node: to_node,
+                        ..
+                    },
+                ] => {
+                    assert_eq!(from_path, &p(expected_from));
+                    assert_eq!(to_path, &p(expected_to));
+                    *to_node
+                }
+                other => panic!("expected [CasAccept(from), CasAccept(to)], got {other:?}"),
+            },
+            other => panic!("expected SendMany CasAccept, got {other:?}"),
+        }
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<MasterReply, MasterError> {
@@ -112,6 +236,71 @@ impl TestSlave {
 
     pub fn into_inner(self) -> Slave {
         self.inner
+    }
+
+    pub fn offer(&mut self, bytes: &[u8]) -> ContentHash {
+        self.bodies.offer_bytes(bytes)
+    }
+
+    pub fn local(&self, ck: &str) -> PathBuf {
+        self.inner.checkout_local(ck).unwrap().to_path_buf()
+    }
+
+    pub fn send(&mut self, msg: ProtocolMessage) -> Vec<ProtocolMessage> {
+        slave_send(self.handle(msg).unwrap())
+    }
+
+    pub fn send_and_drain(&mut self, msg: ProtocolMessage) -> Vec<ProtocolMessage> {
+        let reply = self.handle(msg).unwrap();
+        slave_send_and_drain(self, reply)
+    }
+
+    pub fn seed_remote_file(&mut self, ck: &str, path: &str, bytes: &[u8]) -> FileMetadata {
+        self.offer(bytes);
+        let meta = file_meta(bytes);
+        self.send(announce(ck, path, meta.clone(), None));
+        meta
+    }
+
+    pub fn seed_remote_dir(&mut self, ck: &str, path: &str) -> FileMetadata {
+        let meta = dir_meta();
+        self.send(announce(ck, path, meta.clone(), None));
+        meta
+    }
+
+    pub fn seed_local_src(&mut self, rel: &str, bytes: &[u8]) -> FileMetadata {
+        let host = self.local("src").join(rel);
+        if let Some(parent) = host.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&host, bytes).unwrap();
+        let path_str = format!("/src/{rel}");
+        let created = self
+            .inner
+            .note_local("src", LocalEvent::Changed(p(&path_str)))
+            .unwrap();
+        let ProtocolMessage::FileAnnounce { new, .. } = &created[0] else {
+            panic!("expected FileAnnounce, got {created:?}");
+        };
+        let meta = new.clone();
+        self.send(cas_accept("src", &path_str, Some(file_node(&meta))));
+        meta
+    }
+
+    pub fn run_rescan_stats(&mut self, ck: &str) -> Vec<ProtocolMessage> {
+        self.inner.request_rescan(ck).unwrap();
+        let mut out = Vec::new();
+        loop {
+            let batch = self.inner.take_rescan_stats().unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            let stated = batch.into_iter().map(RescanStat::inspect).collect();
+            out.extend(self.inner.apply_rescan_stats(stated).unwrap());
+            out.extend(self.inner.drain_hashes().unwrap());
+        }
+        out.extend(self.inner.crawl_step().unwrap());
+        out
     }
 
     pub fn handle(&mut self, msg: ProtocolMessage) -> Result<SlaveReply, SlaveError> {
@@ -499,6 +688,41 @@ impl SyncSandbox {
         };
         write_toml_600(root.join("slave.toml"), &cfg.to_toml().expect("toml"))
     }
+
+    pub fn write_slave_checkouts(
+        &self,
+        slave_id: &str,
+        checkouts: &[(&str, &str, &Path)],
+    ) -> PathBuf {
+        let cfgs = checkouts
+            .iter()
+            .map(|(id, central, local)| CheckoutConfig {
+                id: (*id).into(),
+                central: (*central).into(),
+                local: local.to_string_lossy().into_owned(),
+            })
+            .collect();
+        self.write_slave_config(slave_id, cfgs, vec![format_hex_key(&MASTER_PIN)])
+    }
+
+    pub fn open_slave_with_store(
+        &self,
+        slave_id: &str,
+        checkouts: &[(&str, &str, &Path)],
+        store: RedbStorage,
+        bodies: MemoryContent,
+    ) -> TestSlave {
+        let cfg = LoadedSlave::load(self.write_slave_checkouts(slave_id, checkouts)).unwrap();
+        TestSlave::new(Slave::open(cfg, store).unwrap(), bodies)
+    }
+
+    pub fn read_central(&self, rel: &str) -> Vec<u8> {
+        fs::read(self.central_root().join(rel)).unwrap()
+    }
+
+    pub fn central_exists(&self, rel: &str) -> bool {
+        self.central_root().join(rel).exists()
+    }
 }
 
 fn write_toml_600(path: PathBuf, body: &str) -> PathBuf {
@@ -533,4 +757,364 @@ pub fn expected_dir_node(mut entries: Vec<(u8, String, [u8; 32])>) -> DirNode {
         buf.extend_from_slice(&hash);
     }
     DirNode::from_bytes(*blake3::hash(&buf).as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Concise metadata & ProtocolMessage builders
+// ---------------------------------------------------------------------------
+
+pub fn file_meta(bytes: &[u8]) -> FileMetadata {
+    FileMetadata::file(bytes.len() as u64, MTIME, 0o100644, hash_bytes(bytes))
+}
+
+pub fn file_meta_at(bytes: &[u8], mtime: i64, mode: u32) -> FileMetadata {
+    FileMetadata::file(bytes.len() as u64, mtime, mode, hash_bytes(bytes))
+}
+
+pub fn fake_file(byte: u8) -> FileMetadata {
+    FileMetadata::file(3, MTIME, 0o100644, ContentHash::from_bytes([byte; 32]))
+}
+
+pub fn dir_meta() -> FileMetadata {
+    FileMetadata::directory(MTIME, 0o040755)
+}
+
+pub fn dir_meta_at(mtime: i64, mode: u32) -> FileMetadata {
+    FileMetadata::directory(mtime, mode)
+}
+
+pub fn symlink_meta(target: &[u8]) -> FileMetadata {
+    FileMetadata::symlink(target.len() as u64, MTIME, 0o120777, hash_bytes(target))
+}
+
+pub fn announce(
+    ck: &str,
+    path: &str,
+    new: FileMetadata,
+    basis: Option<FileNode>,
+) -> ProtocolMessage {
+    ProtocolMessage::FileAnnounce {
+        checkout_id: ck.into(),
+        path: p(path),
+        new,
+        basis,
+    }
+}
+
+pub fn delete_msg(ck: &str, path: &str, basis: FileNode) -> ProtocolMessage {
+    ProtocolMessage::Delete {
+        checkout_id: ck.into(),
+        path: p(path),
+        basis,
+    }
+}
+
+pub fn rename_msg(
+    ck: &str,
+    from: &str,
+    to: &str,
+    from_basis: FileNode,
+    to_new: FileMetadata,
+) -> ProtocolMessage {
+    ProtocolMessage::Rename {
+        checkout_id: ck.into(),
+        from: p(from),
+        to: p(to),
+        from_basis,
+        to_new,
+    }
+}
+
+pub fn cas_accept(ck: &str, path: &str, node: Option<FileNode>) -> ProtocolMessage {
+    ProtocolMessage::CasAccept {
+        checkout_id: ck.into(),
+        path: p(path),
+        file_node: node,
+    }
+}
+
+pub fn cas_reject(ck: &str, path: &str, current: Option<FileMetadata>) -> ProtocolMessage {
+    ProtocolMessage::CasReject {
+        checkout_id: ck.into(),
+        path: p(path),
+        current,
+    }
+}
+
+pub fn root_report(ck: &str, path: &str, root: SubtreeRoot) -> ProtocolMessage {
+    ProtocolMessage::RootReport {
+        checkout_id: ck.into(),
+        path: p(path),
+        root,
+    }
+}
+
+pub fn root_ack(ck: &str, path: &str, matched: bool, master_root: SubtreeRoot) -> ProtocolMessage {
+    ProtocolMessage::RootAck {
+        checkout_id: ck.into(),
+        path: p(path),
+        matched,
+        master_root,
+    }
+}
+
+pub fn dir_list_req(ck: &str, path: &str, after: Option<&str>) -> ProtocolMessage {
+    ProtocolMessage::DirListRequest {
+        checkout_id: ck.into(),
+        path: p(path),
+        after: after.map(name),
+    }
+}
+
+pub fn dir_list_resp(
+    ck: &str,
+    path: &str,
+    after: Option<&str>,
+    entries: Vec<DirChild>,
+    more: bool,
+) -> ProtocolMessage {
+    ProtocolMessage::DirListResponse {
+        checkout_id: ck.into(),
+        path: p(path),
+        after: after.map(name),
+        entries,
+        more,
+    }
+}
+
+pub fn sig_req(
+    ck: &str,
+    path: &str,
+    want_hash: ContentHash,
+    signature: Vec<u8>,
+) -> ProtocolMessage {
+    ProtocolMessage::SignatureRequest {
+        checkout_id: ck.into(),
+        path: p(path),
+        want_hash,
+        signature,
+    }
+}
+
+pub fn whole_header(ck: &str, path: &str, body: &[u8]) -> BulkHeader {
+    bulk_header(ck, path, hash_bytes(body), BulkEncoding::Whole, body.len() as u64)
+}
+
+pub fn bulk_header(
+    ck: &str,
+    path: &str,
+    want_hash: ContentHash,
+    encoding: BulkEncoding,
+    size: u64,
+) -> BulkHeader {
+    BulkHeader {
+        checkout_id: ck.into(),
+        path: p(path),
+        want_hash,
+        encoding,
+        size,
+    }
+}
+
+pub fn subscribe_ack(checkouts: &[(&str, &str, SubtreeRoot)]) -> ProtocolMessage {
+    ProtocolMessage::SubscribeAck {
+        checkouts: checkouts
+            .iter()
+            .map(|(id, central, master_root)| CheckoutAck {
+                id: (*id).into(),
+                central: p(central),
+                master_root: *master_root,
+            })
+            .collect(),
+    }
+}
+
+pub fn subscribe_ack_empty(ck: &str, central: &str) -> ProtocolMessage {
+    subscribe_ack(&[(ck, central, empty_dir_node().into())])
+}
+
+pub fn sealed_epoch(prefix: &str, epoch_id: EpochId, seq: u64) -> ProtocolMessage {
+    ProtocolMessage::RecoveryState {
+        entries: vec![RecoveryEntry {
+            prefix: p(prefix),
+            epoch_id,
+            seq,
+            kind: WireRecoveryKind::Sealed {
+                sealed_root: Some(empty_dir_node().into()),
+            },
+        }],
+    }
+}
+
+pub fn dir_file(entry: &str, meta: &FileMetadata) -> DirChild {
+    DirChild::File {
+        name: name(entry),
+        node: file_node(meta),
+    }
+}
+
+pub fn dir_child_dir(entry: &str, node: DirNode) -> DirChild {
+    DirChild::Directory {
+        name: name(entry),
+        node,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live 2-peer Master + Slave test harness
+// ---------------------------------------------------------------------------
+
+pub struct TestPair {
+    pub sandbox: SyncSandbox,
+    pub master: Master,
+    pub slave: Slave,
+    pub local: PathBuf,
+}
+
+impl Default for TestPair {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestPair {
+    pub fn new() -> Self {
+        let sandbox = SyncSandbox::new();
+        let master = alice_master(&sandbox, MemoryContent::new()).into_inner();
+        let slave = alice_slave(&sandbox, MemoryContent::new()).into_inner();
+        let local = slave.checkout_local("src").unwrap().to_path_buf();
+        let mut pair = Self {
+            sandbox,
+            master,
+            slave,
+            local,
+        };
+        let sub = pair.slave.subscribe();
+        pair.drive_ok(vec![sub], "initial subscribe");
+        pair
+    }
+
+    pub fn drive(
+        &mut self,
+        initial_from_slave: Vec<ProtocolMessage>,
+    ) -> (Vec<ProtocolMessage>, Vec<ProtocolMessage>) {
+        let mut to_master: VecDeque<ProtocolMessage> = initial_from_slave.into();
+        let mut to_slave: VecDeque<ProtocolMessage> = VecDeque::new();
+        let mut rejects = Vec::new();
+        let mut errors = Vec::new();
+
+        loop {
+            let mut progressed = false;
+            while let Some(msg) = to_master.pop_front() {
+                progressed = true;
+                if matches!(&msg, ProtocolMessage::Error { .. }) {
+                    errors.push(msg.clone());
+                }
+                match self.master.handle(ALICE, msg).unwrap() {
+                    MasterReply::Send(reply) => to_slave.push_back(reply),
+                    MasterReply::SendMany(replies) => to_slave.extend(replies),
+                    MasterReply::Quiet => {}
+                    MasterReply::Bulk(xfer) => {
+                        match self.slave.apply_bulk(xfer.header, &xfer.body).unwrap() {
+                            SlaveReply::Send(msgs) => to_master.extend(msgs),
+                            other => panic!("unexpected slave bulk reply: {other:?}"),
+                        }
+                    }
+                    MasterReply::Hangup { reason, .. } => {
+                        panic!("unexpected master hangup: {reason}")
+                    }
+                }
+            }
+            while let Some(msg) = to_slave.pop_front() {
+                progressed = true;
+                if matches!(&msg, ProtocolMessage::CasReject { .. }) {
+                    rejects.push(msg.clone());
+                }
+                if matches!(&msg, ProtocolMessage::Error { .. }) {
+                    errors.push(msg.clone());
+                }
+                match self.slave.handle(msg).unwrap() {
+                    SlaveReply::Send(msgs) => to_master.extend(msgs),
+                    SlaveReply::Bulk(xfer) => {
+                        match self
+                            .master
+                            .apply_bulk(ALICE, xfer.header, &xfer.body)
+                            .unwrap()
+                        {
+                            MasterReply::Send(reply) => to_slave.push_back(reply),
+                            MasterReply::SendMany(replies) => to_slave.extend(replies),
+                            MasterReply::Quiet => {}
+                            other => panic!("unexpected master bulk reply: {other:?}"),
+                        }
+                    }
+                    SlaveReply::Hangup { reason } => panic!("unexpected slave hangup: {reason}"),
+                }
+                to_master.extend(self.slave.drain_hashes().unwrap());
+            }
+            if !progressed {
+                break;
+            }
+        }
+        (rejects, errors)
+    }
+
+    pub fn drive_ok(&mut self, msgs: Vec<ProtocolMessage>, label: &str) {
+        let (rejects, errors) = self.drive(msgs);
+        assert!(rejects.is_empty(), "{label}: unexpected CasReject: {rejects:?}");
+        assert!(errors.is_empty(), "{label}: unexpected Error: {errors:?}");
+    }
+
+    pub fn note_batch(&mut self, events: impl IntoIterator<Item = LocalEvent>) -> Vec<ProtocolMessage> {
+        let mut out = Vec::new();
+        for ev in events {
+            out.extend(self.slave.note_local("src", ev).unwrap());
+        }
+        out
+    }
+
+    /// Drive a single slave `FileAnnounce` through `SignatureRequest` + `Bulk` on
+    /// master, stopping right before delivering the resulting `CasAccept` to slave.
+    pub fn commit_inflight_announce(&mut self, announce_msg: ProtocolMessage) -> ProtocolMessage {
+        let sig_req = master_send(self.master.handle(ALICE, announce_msg).unwrap());
+        let bulk = match self.slave.handle(sig_req).unwrap() {
+            SlaveReply::Bulk(xfer) => xfer,
+            other => panic!("expected Bulk, got {other:?}"),
+        };
+        match self
+            .master
+            .apply_bulk(ALICE, bulk.header, &bulk.body)
+            .unwrap()
+        {
+            MasterReply::Send(msg @ ProtocolMessage::CasAccept { .. }) => msg,
+            other => panic!("expected CasAccept, got {other:?}"),
+        }
+    }
+
+    pub fn assert_roots_converged(&mut self, label: &str) {
+        let report = self
+            .slave
+            .rescan("src")
+            .unwrap()
+            .into_iter()
+            .find(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+            .expect("rescan emits RootReport");
+        match self.master.handle(ALICE, report).unwrap() {
+            MasterReply::Send(ProtocolMessage::RootAck { matched, .. }) => {
+                assert!(matched, "{label}: slave and master Merkle roots diverged");
+            }
+            other => panic!("{label}: expected RootAck, got {other:?}"),
+        }
+    }
+
+    pub fn read_local(&self, rel: &str) -> Vec<u8> {
+        fs::read(self.local.join(rel)).unwrap()
+    }
+
+    pub fn read_central(&self, rel: &str) -> Vec<u8> {
+        self.sandbox.read_central(rel)
+    }
+
+    pub fn sidecar_exists(&self, path: &str, bytes: &[u8]) -> bool {
+        conflict_sidecar_path(&self.local, &p(path), &hash_bytes(bytes)).exists()
+    }
 }
