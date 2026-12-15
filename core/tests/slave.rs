@@ -462,18 +462,23 @@ fn unpaired_remove_and_change_still_delete_plus_announce() {
 }
 
 #[test]
-fn write_event_reuses_hash_when_only_mode_changes() {
+fn write_event_rehashes_regular_file_even_when_size_and_mtime_match() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let old = slave.seed_local_src("hello.txt", b"typed");
     let local = slave.local("src");
+    std::fs::write(local.join("hello.txt"), b"TYPED").unwrap();
     std::fs::set_permissions(local.join("hello.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
     sandbox.tree(&local).set_mtime_ns("hello.txt", old.mtime_ns());
 
+    let plan = slave.plan_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    assert!(plan.send.is_empty());
+    assert_eq!(plan.hash.len(), 1, "Changed must force regular-file rehash");
+    let dones: Vec<_> = plan.hash.into_iter().map(|n| { slave.start_hashed(&n.key); n.run() }).collect();
     assert!(matches!(
-        &slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap()[..],
+        &slave.commit_hashed_batch(dones).unwrap()[..],
         [ProtocolMessage::FileAnnounce { new, .. }]
-            if new.content_hash() == old.content_hash() && (new.mode() & 0o777) != 0o644
+            if new.content_hash() == hash_bytes(b"TYPED") && (new.mode() & 0o777) == 0o755
     ));
 }
 
@@ -484,8 +489,10 @@ fn metadata_chmod_announces_new_mode_and_keeps_the_content_hash() {
     let old = slave.seed_local_src("hello.txt", b"typed");
     std::fs::set_permissions(slave.local("src").join("hello.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
+    let plan = slave.plan_local("src", LocalEvent::Metadata(p("/src/hello.txt"))).unwrap();
+    assert!(plan.hash.is_empty(), "Metadata must reuse cached hash");
     assert!(matches!(
-        &slave.note_local("src", LocalEvent::Metadata(p("/src/hello.txt"))).unwrap()[..],
+        &plan.send[..],
         [ProtocolMessage::FileAnnounce { new, .. }]
             if new.content_hash() == old.content_hash() && (new.mode() & 0o777) != 0o644
     ));

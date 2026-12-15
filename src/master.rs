@@ -711,11 +711,7 @@ fn watch_central(
         |host| host_to_canonical(&root, host).ok(),
         |events| {
             let Some(res) = master.call_blocking(move |st| {
-                let mut hash = Vec::new();
-                for event in events {
-                    hash.extend(st.plan_local(event)?.hash);
-                }
-                Ok::<_, MasterError>(hash)
+                st.plan_local_batch(events).map(|plan| plan.hash)
             }) else {
                 return Ok(());
             };

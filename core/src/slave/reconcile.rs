@@ -416,7 +416,7 @@ impl Slave {
                         .has_subtree_rename_or_delete(checkout_id, &path)
                     {
                         self.outbound
-                            .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
+                            .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
                         if let Some(walk) = self.crawl.front_rescan_mut() {
                             if walk.checkout_id == checkout_id {
                                 walk.found.remove(&path);
@@ -453,7 +453,7 @@ impl Slave {
                                 && !self.outbound.has_hashing(id, path))
                         {
                             self.outbound
-                                .mark_dirty(id, path.clone(), DirtyMode::CHANGED);
+                                .mark_dirty(id, path.clone(), DirtyMode::RECONCILE);
                             if let Some(walk) = self.crawl.front_rescan_mut() {
                                 if walk.checkout_id == checkout_id {
                                     walk.awaiting_hash.remove(path);
@@ -661,7 +661,11 @@ impl Slave {
                     )?);
                     plan.send.push(dir_list_request(checkout_id, child_path));
                 } else {
-                    plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
+                    plan.append(self.dispatch_path(
+                        checkout_id,
+                        child_path,
+                        DirtyMode::RECONCILE,
+                    )?);
                 }
             }
             WalkAction::DropLocal => {
@@ -758,7 +762,11 @@ impl Slave {
                 }
                 let host = self.host_for(checkout_id, &child_path)?;
                 if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                    plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
+                    plan.append(self.dispatch_path(
+                        checkout_id,
+                        child_path,
+                        DirtyMode::RECONCILE,
+                    )?);
                 } else {
                     let transfer_id = self.alloc_transfer_id();
                     self.register_recovery_op(transfer_id, checkout_id, child_path.clone());

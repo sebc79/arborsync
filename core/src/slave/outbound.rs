@@ -26,10 +26,10 @@ impl DirtyMode {
         }
     }
 
-    pub(super) const CHANGED: Self = Self::new(true, false, false);
+    pub(super) const CHANGED: Self = Self::new(true, false, true);
+    pub(super) const RECONCILE: Self = Self::new(true, false, false);
     pub(super) const METADATA: Self = Self::new(false, true, false);
     pub(super) const CHILD_SCAN: Self = Self::new(true, true, false);
-    pub(super) const FORCE_REHASH: Self = Self::new(true, false, true);
     pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false);
 
     pub(super) fn merge(self, other: Self) -> Self {
@@ -1635,7 +1635,7 @@ impl Slave {
             _ => {}
         }
         self.outbound
-            .mark_dirty(checkout_id, path.clone(), DirtyMode::FORCE_REHASH);
+            .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
         let mut out = self.pump_outbound_to_pending()?;
         if was_recovery {
             out.extend(self.maybe_emit_convergence_reports()?);
@@ -1764,14 +1764,13 @@ impl Slave {
                 }
                 let host = self.host_for(&checkout_id, &path)?;
                 let previous = self.meta(&checkout_id, &path)?;
-                let inspected = match meta::inspect_for_hash(&host, previous.as_ref())
-                    .map_err(SlaveError::io(&host))?
-                {
-                    Inspected::Ready(found) if mode.force_rehash && found.is_file() => {
-                        Inspected::NeedHash(host)
-                    }
-                    other => other,
+                let hash_hint = if mode.force_rehash {
+                    None
+                } else {
+                    previous.as_ref()
                 };
+                let inspected =
+                    meta::inspect_for_hash(&host, hash_hint).map_err(SlaveError::io(&host))?;
                 // Directory announces only need a Point lock so children can pipeline;
                 // files, symlinks, hashes, and deletes require a Subtree lock.
                 let needs_subtree = !matches!(&inspected, Inspected::Skipped)
@@ -1854,9 +1853,9 @@ mod tests {
     fn dirty_mode_merge_is_commutative_associative_and_idempotent() {
         let modes = [
             DirtyMode::CHANGED,
+            DirtyMode::RECONCILE,
             DirtyMode::METADATA,
             DirtyMode::CHILD_SCAN,
-            DirtyMode::FORCE_REHASH,
             DirtyMode::SINGLE_ENTRY,
         ];
         for &a in &modes {
@@ -1868,6 +1867,13 @@ mod tests {
                 }
             }
         }
+        const {
+            assert!(DirtyMode::CHANGED.force_rehash);
+            assert!(!DirtyMode::RECONCILE.force_rehash);
+            assert!(!DirtyMode::METADATA.force_rehash);
+            assert!(!DirtyMode::CHILD_SCAN.force_rehash);
+            assert!(!DirtyMode::SINGLE_ENTRY.force_rehash);
+        }
         assert_eq!(
             DirtyMode::METADATA.merge(DirtyMode::CHANGED),
             DirtyMode::CHANGED
@@ -1877,12 +1883,16 @@ mod tests {
             DirtyMode::CHANGED
         );
         assert_eq!(
+            DirtyMode::RECONCILE.merge(DirtyMode::CHANGED),
+            DirtyMode::CHANGED
+        );
+        assert_eq!(
             DirtyMode::CHILD_SCAN.merge(DirtyMode::METADATA),
             DirtyMode::CHILD_SCAN
         );
         assert_eq!(
-            DirtyMode::METADATA.merge(DirtyMode::FORCE_REHASH),
-            DirtyMode::FORCE_REHASH
+            DirtyMode::METADATA.merge(DirtyMode::RECONCILE),
+            DirtyMode::RECONCILE
         );
     }
 

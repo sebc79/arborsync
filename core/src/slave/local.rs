@@ -100,11 +100,11 @@ impl Slave {
                 match done.outcome {
                     HashOutcome::File(found) => {
                         let current = self.meta(&id, &path)?;
-                        if current.as_ref() == Some(&found) {
-                            self.finish_rescan_hash(&id, &path, Some((found, current)));
-                            continue;
-                        }
                         if current.as_ref() != done.previous.as_ref() {
+                            if current.as_ref() == Some(&found) {
+                                self.finish_rescan_hash(&id, &path, Some((found, current)));
+                                continue;
+                            }
                             self.finish_rescan_hash(&id, &path, None);
                             self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
                             continue;
@@ -231,8 +231,13 @@ impl Slave {
         }
         let host = self.host_for(checkout_id, &path)?;
         let previous = self.meta(checkout_id, &path)?;
+        let hash_hint = if mode.force_rehash {
+            None
+        } else {
+            previous.as_ref()
+        };
         let inspected =
-            meta::inspect_for_hash(&host, previous.as_ref()).map_err(SlaveError::io(&host))?;
+            meta::inspect_for_hash(&host, hash_hint).map_err(SlaveError::io(&host))?;
         let mut staged = Vec::new();
         let (mut plan, walked) = self.apply_inspected_dirty(
             checkout_id,

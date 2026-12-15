@@ -721,7 +721,7 @@ fn disconnect_drops_that_peers_pending_and_keeps_the_other() {
 }
 
 #[test]
-fn write_event_reuses_content_hash_when_only_mode_changes() {
+fn metadata_event_reuses_content_hash_while_changed_rehashes() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_backup(&[("bak", "/")]);
@@ -733,13 +733,28 @@ fn write_event_reuses_content_hash_when_only_mode_changes() {
 
     tree.set_mode("edit.txt", first.mode() | 0o111);
     tree.set_mtime_ns("edit.txt", first.mtime_ns());
-    master.note_local(LocalEvent::Changed(p("/edit.txt"))).unwrap();
+    let meta_plan = master.plan_local(LocalEvent::Metadata(p("/edit.txt"))).unwrap();
+    assert!(meta_plan.hash.is_empty(), "Metadata must reuse cached hash");
     let second = master.meta(&p("/edit.txt")).unwrap().unwrap();
     assert_eq!(second.content_hash(), first.content_hash());
     assert_ne!(second.mode(), first.mode());
     assert!(matches!(
         &master.poll(BACKUP)[..],
         [ProtocolMessage::FileAnnounce { new, .. }] if new.content_hash() == first.content_hash() && new.mode() != first.mode()
+    ));
+
+    // A Changed event on a regular file must rehash even when size & mtime match.
+    std::fs::write(sandbox.central_root().join("edit.txt"), b"TYPED BY HAND").unwrap();
+    tree.set_mtime_ns("edit.txt", second.mtime_ns());
+    let changed_plan = master.plan_local(LocalEvent::Changed(p("/edit.txt"))).unwrap();
+    assert_eq!(changed_plan.hash.len(), 1, "Changed must force rehash");
+    let dones: Vec<_> = changed_plan.hash.into_iter().map(|n| { master.start_hashed(&n.key); n.run() }).collect();
+    assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
+    let third = master.meta(&p("/edit.txt")).unwrap().unwrap();
+    assert_eq!(third.content_hash(), hash_bytes(b"TYPED BY HAND"));
+    assert!(matches!(
+        &master.poll(BACKUP)[..],
+        [ProtocolMessage::FileAnnounce { new, .. }] if new.content_hash() == hash_bytes(b"TYPED BY HAND")
     ));
 }
 

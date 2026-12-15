@@ -2231,3 +2231,241 @@ fn aborted_outbound_fulfill_invalidates_stale_transfer_result() {
     assert_eq!(fs::read(&f).unwrap(), b"v2-mutated");
     assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
 }
+
+#[test]
+fn master_changed_same_stat() {
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_both();
+    let old = m.seed_file(ALICE, "src", P, b"abc");
+    let _ = m.poll(ALICE);
+    let _ = m.poll(BACKUP);
+
+    let f = s.central_root().join("src/x");
+    let t = filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+    fs::write(&f, b"xyz").unwrap();
+    filetime::set_file_mtime(&f, t).unwrap();
+
+    m.note_local(LocalEvent::Changed(p(P))).unwrap();
+    let updated = m.meta(&p(P)).unwrap().expect("indexed row after same-stat write");
+    assert_eq!(updated.content_hash(), hash_bytes(b"xyz"));
+    assert_eq!(updated.size(), old.size());
+    assert_eq!(updated.mtime_ns(), old.mtime_ns());
+
+    for peer in [ALICE, BACKUP] {
+        assert!(matches!(
+            &m.poll(peer)[..],
+            [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"xyz")
+                    && *basis == Some(file_node(&old))
+        ));
+    }
+}
+
+#[test]
+fn slave_changed_same_stat() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"abc");
+    let f = a.local("src").join("x");
+    let t = filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+    fs::write(&f, b"xyz").unwrap();
+    filetime::set_file_mtime(&f, t).unwrap();
+
+    let out = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert!(!out.is_empty(), "same-stat write must not be treated as an echo");
+    assert!(matches!(
+        &out[..],
+        [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis, .. }]
+            if checkout_id == "src"
+                && path == &p(P)
+                && new.content_hash() == hash_bytes(b"xyz")
+                && new.size() == old.size()
+                && new.mtime_ns() == old.mtime_ns()
+                && *basis == Some(file_node(&old))
+    ));
+    assert_eq!(a.meta("src", &p(P)).unwrap().unwrap().content_hash(), hash_bytes(b"xyz"));
+}
+
+#[test]
+fn metadata_event_still_reuses_cached_hash_while_unmodified_changed_echo_is_silent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Master: Metadata reuses cached hash (0 HashNeeds) & fans out new mode;
+    // unmodified Changed echo rehashes silently with 0 fanout;
+    // Changed on a directory does not force-rehash untouched sibling files.
+    {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_both();
+        let old = m.seed_file(ALICE, "src", P, b"abc");
+        let _ = m.poll(ALICE);
+        let _ = m.poll(BACKUP);
+
+        let f = s.central_root().join("src/x");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        let meta_plan = m.plan_local(LocalEvent::Metadata(p(P))).unwrap();
+        assert!(meta_plan.hash.is_empty(), "master Metadata must reuse cached hash");
+        let after_chmod = m.meta(&p(P)).unwrap().unwrap();
+        assert_eq!(after_chmod.content_hash(), old.content_hash());
+        assert_eq!(after_chmod.mode() & 0o777, 0o755);
+        assert!(matches!(
+            &m.poll(BACKUP)[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p(P) && new.content_hash() == old.content_hash() && (new.mode() & 0o777) == 0o755
+        ));
+        let _ = m.poll(ALICE);
+
+        // Unmodified Changed echo produces 0 fanout after full verified metadata comparison.
+        let echo_plan = m.plan_local(LocalEvent::Changed(p(P))).unwrap();
+        assert_eq!(echo_plan.hash.len(), 1, "master Changed must verify file bytes");
+        let dones: Vec<_> = echo_plan.hash.into_iter().map(|n| { m.start_hashed(&n.key); n.run() }).collect();
+        assert!(m.commit_hashed_batch(dones).unwrap().hash.is_empty());
+        assert!(m.poll(ALICE).is_empty(), "unmodified master Changed echo must not fan out");
+        assert!(m.poll(BACKUP).is_empty(), "unmodified master Changed echo must not fan out");
+
+        // Changed on parent directory does not force-rehash untouched sibling file.
+        let dir_plan = m.plan_local(LocalEvent::Changed(p("/src"))).unwrap();
+        assert!(dir_plan.hash.is_empty(), "directory child scan must reuse cached hashes");
+        assert!(m.poll(BACKUP).is_empty());
+    }
+
+    // Slave: Metadata reuses cached hash (0 HashNeeds) & emits FileAnnounce immediately;
+    // unmodified Changed echo rehashes silently with 0 messages;
+    // Changed on parent directory does not force-rehash untouched sibling file.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let old = a.seed_remote_file("src", P, b"abc");
+        let f = a.local("src").join("x");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let meta_plan = a.plan_local("src", LocalEvent::Metadata(p(P))).unwrap();
+        assert!(meta_plan.hash.is_empty(), "slave Metadata must reuse cached hash");
+        let (chmod_id, chmod_meta) = match &meta_plan.send[..] {
+            [ProtocolMessage::FileAnnounce { transfer_id, path, new, .. }]
+                if path == &p(P) && new.content_hash() == old.content_hash() && (new.mode() & 0o777) == 0o755 =>
+            {
+                (*transfer_id, new.clone())
+            }
+            other => panic!("expected immediate FileAnnounce on slave Metadata, got {other:?}"),
+        };
+        assert!(a.send(cas_accept(chmod_id, "src", P, Some(file_node(&chmod_meta)))).is_empty());
+
+        // Unmodified Changed echo produces 0 messages after verified rehash.
+        assert!(
+            a.note_local("src", LocalEvent::Changed(p(P))).unwrap().is_empty(),
+            "unmodified slave Changed echo must be silent"
+        );
+
+        // Changed on parent directory does not force-rehash or re-announce untouched sibling file.
+        let dir_plan = a.plan_local("src", LocalEvent::Changed(p("/src"))).unwrap();
+        assert!(dir_plan.hash.is_empty(), "slave child scan must reuse cached hashes");
+        assert!(
+            !dir_plan.send.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p(P)
+            )),
+            "untouched sibling file must not re-announce: {:?}",
+            dir_plan.send
+        );
+    }
+}
+
+#[test]
+fn changed_wins_over_metadata_in_same_batch_and_during_inflight_hash() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Slave: both orders of [Changed, Metadata] in plan_local_batch force rehash and emit
+    //    both the same-stat content edit and mode change without committing a stale cached hash.
+    for (label, changed_first) in [("changed_then_metadata", true), ("metadata_then_changed", false)] {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let _old = a.seed_remote_file("src", P, b"abc");
+        let f = a.local("src").join("x");
+        let t = filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+        fs::write(&f, b"xyz").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        filetime::set_file_mtime(&f, t).unwrap();
+
+        let events = if changed_first {
+            vec![LocalEvent::Changed(p(P)), LocalEvent::Metadata(p(P))]
+        } else {
+            vec![LocalEvent::Metadata(p(P)), LocalEvent::Changed(p(P))]
+        };
+        let plan = a.plan_local_batch("src", events).unwrap();
+        assert!(plan.send.is_empty(), "{label}: must not announce stale cached hash");
+        assert_eq!(plan.hash.len(), 1, "{label}: Changed must win and force rehash");
+        let dones: Vec<_> = plan.hash.into_iter().map(|n| { a.start_hashed(&n.key); n.run() }).collect();
+        let msgs = a.commit_hashed_batch(dones).unwrap();
+        assert!(matches!(
+            &msgs[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p(P) && new.content_hash() == hash_bytes(b"xyz") && (new.mode() & 0o777) == 0o755
+        ), "{label}: unexpected msgs {msgs:?}");
+    }
+
+    // 2. Master: both orders of [Changed, Metadata] in plan_local_batch force rehash.
+    for (label, changed_first) in [("changed_then_metadata", true), ("metadata_then_changed", false)] {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_both();
+        let _old = m.seed_file(ALICE, "src", P, b"abc");
+        let _ = m.poll(ALICE);
+        let _ = m.poll(BACKUP);
+
+        let f = s.central_root().join("src/x");
+        let t = filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+        fs::write(&f, b"xyz").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        filetime::set_file_mtime(&f, t).unwrap();
+
+        let events = if changed_first {
+            vec![LocalEvent::Changed(p(P)), LocalEvent::Metadata(p(P))]
+        } else {
+            vec![LocalEvent::Metadata(p(P)), LocalEvent::Changed(p(P))]
+        };
+        let plan = m.plan_local_batch(events).unwrap();
+        assert_eq!(plan.hash.len(), 1, "{label}: Changed must win on master");
+        assert!(m.poll(BACKUP).is_empty(), "{label}: must not fan out stale cached hash");
+        let dones: Vec<_> = plan.hash.into_iter().map(|n| { m.start_hashed(&n.key); n.run() }).collect();
+        assert!(m.commit_hashed_batch(dones).unwrap().hash.is_empty());
+        assert!(matches!(
+            &m.poll(BACKUP)[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p(P) && new.content_hash() == hash_bytes(b"xyz") && (new.mode() & 0o777) == 0o755
+        ));
+    }
+
+    // 3. Master: Metadata arriving while a Changed hash is already in flight must not
+    //    invalidate the in-flight hash by committing a stale cached hash.
+    {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_both();
+        let _old = m.seed_file(ALICE, "src", P, b"abc");
+        let _ = m.poll(ALICE);
+        let _ = m.poll(BACKUP);
+
+        let f = s.central_root().join("src/x");
+        let t = filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+        fs::write(&f, b"xyz").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        filetime::set_file_mtime(&f, t).unwrap();
+
+        let p1 = m.plan_local(LocalEvent::Changed(p(P))).unwrap();
+        assert_eq!(p1.hash.len(), 1);
+        let p2 = m.plan_local(LocalEvent::Metadata(p(P))).unwrap();
+        assert!(m.poll(BACKUP).is_empty(), "Metadata during in-flight hash must not commit stale hash");
+        assert_eq!(p2.hash.len(), 1);
+        let mut all_dones: Vec<_> = p1.hash.into_iter().chain(p2.hash).map(|n| { m.start_hashed(&n.key); n.run() }).collect();
+        // Even if the superseded first hash finishes before the second, the verified content+mode commits.
+        assert!(m.commit_hashed_batch(all_dones.drain(..)).unwrap().hash.is_empty());
+        assert!(matches!(
+            &m.poll(BACKUP)[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p(P) && new.content_hash() == hash_bytes(b"xyz") && (new.mode() & 0o777) == 0o755
+        ));
+    }
+}

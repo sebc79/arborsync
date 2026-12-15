@@ -25,30 +25,66 @@ struct StagedLocal {
 
 impl Master {
     pub fn plan_local(&mut self, event: LocalEvent) -> Result<HashPlan, MasterError> {
-        if self.event_under_active_recovery(&event) {
-            self.status.local(None);
-            return Ok(HashPlan::default());
-        }
-        let plan = match event {
-            LocalEvent::Changed(path) => self.note_changed(path)?,
-            LocalEvent::Metadata(path) => self.note_changed_inner(path, false)?,
-            LocalEvent::Removed(path) => {
-                let host = canonical_to_host(&self.central_root, &path);
-                if meta::still_present(&host).map_err(MasterError::io(&host))? {
-                    self.note_changed(path)?
-                } else {
-                    self.note_removed(&path)?;
-                    HashPlan::default()
+        self.plan_local_batch(std::iter::once(event))
+    }
+
+    pub fn plan_local_batch(
+        &mut self,
+        events: impl IntoIterator<Item = LocalEvent>,
+    ) -> Result<HashPlan, MasterError> {
+        let mut renames: Vec<(CanonicalPath, CanonicalPath)> = Vec::new();
+        let mut dirty: BTreeMap<(usize, CanonicalPath), (bool, bool)> = BTreeMap::new();
+        let mut count = 0usize;
+        for event in events {
+            count += 1;
+            if self.event_under_active_recovery(&event) {
+                continue;
+            }
+            match event {
+                LocalEvent::Changed(path) | LocalEvent::Removed(path) => {
+                    let key = (path.depth(), path);
+                    dirty
+                        .entry(key)
+                        .and_modify(|(recurse, force)| {
+                            *recurse = true;
+                            *force = true;
+                        })
+                        .or_insert((true, true));
+                }
+                LocalEvent::Metadata(path) => {
+                    let key = (path.depth(), path);
+                    dirty.entry(key).or_insert((false, false));
+                }
+                LocalEvent::Renamed { from, to } => {
+                    renames.push((from, to));
                 }
             }
-            LocalEvent::Renamed { from, to } => self.note_renamed(from, to)?,
-        };
-        self.status.local(None);
+        }
+        let mut plan = HashPlan::default();
+        for (from, to) in renames {
+            plan.append(self.note_renamed(from, to)?);
+        }
+        for ((_, path), (recurse_dirs, force_rehash)) in dirty {
+            plan.append(self.note_changed_inner(path, recurse_dirs, force_rehash)?);
+        }
+        plan.hash
+            .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
+        for _ in 0..count {
+            self.status.local(None);
+        }
         Ok(plan)
     }
 
     pub fn note_local(&mut self, event: LocalEvent) -> Result<(), MasterError> {
         let plan = self.plan_local(event)?;
+        self.drain_plan(plan)
+    }
+
+    pub fn note_local_batch(
+        &mut self,
+        events: impl IntoIterator<Item = LocalEvent>,
+    ) -> Result<(), MasterError> {
+        let plan = self.plan_local_batch(events)?;
         self.drain_plan(plan)
     }
 
@@ -390,20 +426,36 @@ impl Master {
     }
 
     pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
-        self.note_changed_inner(path, true)
+        self.note_changed_inner(path, true, true)
     }
 
     fn note_changed_inner(
         &mut self,
         path: CanonicalPath,
         recurse_dirs: bool,
+        force_rehash: bool,
     ) -> Result<HashPlan, MasterError> {
         if path.has_reserved_root_name() || self.path_under_active_recovery(&path) {
             return Ok(HashPlan::default());
         }
         let host = canonical_to_host(&self.central_root, &path);
         let previous = self.meta(&path)?;
-        match meta::inspect_for_hash(&host, previous.as_ref()).map_err(MasterError::io(&host))? {
+        let hash_hint = if force_rehash { None } else { previous.as_ref() };
+        let inspected = match meta::inspect_for_hash(&host, hash_hint)
+            .map_err(MasterError::io(&host))?
+        {
+            Inspected::Ready(found)
+                if found.is_file()
+                    && previous.as_ref() != Some(&found)
+                    && self
+                        .active_hash_gen
+                        .contains_key(&HashKey::Central(path.clone())) =>
+            {
+                Inspected::NeedHash(host)
+            }
+            other => other,
+        };
+        match inspected {
             Inspected::Ready(found) => {
                 let walk = found.is_dir() && (recurse_dirs || previous.is_none());
                 self.note_present(path.clone(), found)?;
@@ -446,6 +498,17 @@ impl Master {
                 match meta::inspect_for_hash(&host_child, previous.as_ref())
                     .map_err(MasterError::io(&host_child))?
                 {
+                    Inspected::Ready(found)
+                        if found.is_file()
+                            && previous.as_ref() != Some(&found)
+                            && self
+                                .active_hash_gen
+                                .contains_key(&HashKey::Central(child.clone())) =>
+                    {
+                        plan.hash
+                            .push(self.enqueue_hash(child, host_child, previous));
+                        Ok(false)
+                    }
                     Inspected::Ready(found) => {
                         let is_dir = found.is_dir();
                         if previous.as_ref() != Some(&found) {
