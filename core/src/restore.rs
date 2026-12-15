@@ -482,10 +482,8 @@ fn commit_manifest(
             last_synced: LastSynced::AdoptLeaf,
         })
         .collect();
-    if !changes.is_empty() {
-        index::commit_leaves(store, &ck, changes)?;
-    }
-    index::repair_dir_nodes_with_ancestors(store, &ck, prefix)?;
+    let extra_dirs = std::iter::once(prefix.clone()).chain(prefix.ancestors());
+    index::commit_leaves_with_dirs(store, &ck, changes, extra_dirs)?;
     Ok(())
 }
 
@@ -495,7 +493,7 @@ mod tests {
 
     use super::*;
     use crate::merkle::DirChild;
-    use crate::reconcile::{WalkAction, decide_child};
+    use crate::rules::{WalkAction, decide_child};
     use crate::storage::RedbStorage;
     use crate::test_support::name;
 
@@ -836,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_manifest_skips_unchanged_rows_and_scopes_repair_to_prefix_ancestors() {
+    fn commit_manifest_skips_unchanged_rows_and_scopes_dir_updates_to_prefix_ancestors() {
         use crate::hash::{ContentHash, DirNode, FileNode};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -889,7 +887,7 @@ mod tests {
 
         // Install sentinel values:
         // 1. Custom last_synced on /src/unchanged.txt — overwritten only if commit_manifest fails to skip it.
-        // 2. Corrupt DIR_NODES on sibling /other — repaired only if repair_dir_nodes scans the whole tree.
+        // 2. Corrupt DIR_NODES on sibling /other — touched only if commit_manifest scans the whole tree.
         let sentinel_node = FileNode::from_bytes([0xEE; 32]);
         let sentinel_other_dir = DirNode::from_bytes([0xDD; 32]);
         store
@@ -923,11 +921,33 @@ mod tests {
         assert_eq!(
             store.get_dir_node(&ck, &prefix("/other")).unwrap(),
             Some(sentinel_other_dir),
-            "repair_dir_nodes must be scoped to prefix and its ancestors, not unrelated siblings"
+            "DIR_NODES updates must be scoped to prefix and its ancestors, not unrelated siblings"
         );
         assert_eq!(
             store.get_dir_node(&ck, &prefix("/src")).unwrap(),
             Some(index::manifest_dir_node(&prefix("/src"), &manifest))
+        );
+
+        // Even when all manifest rows already match META (zero leaf changes),
+        // commit_manifest still refreshes prefix and ancestor DIR_NODES atomically.
+        store
+            .write_batch(|batch| {
+                batch.del_dir_node(&ck, &prefix("/src"))?;
+                Ok(())
+            })
+            .unwrap();
+        commit_manifest(&store, tmp.path(), &prefix("/src"), &manifest).unwrap();
+        assert_eq!(
+            store.get_dir_node(&ck, &prefix("/src")).unwrap(),
+            Some(index::manifest_dir_node(&prefix("/src"), &manifest))
+        );
+        assert_eq!(
+            store.get_last_synced(&ck, &prefix("/src/unchanged.txt")).unwrap(),
+            Some(sentinel_node)
+        );
+        assert_eq!(
+            store.get_dir_node(&ck, &prefix("/other")).unwrap(),
+            Some(sentinel_other_dir)
         );
     }
 
@@ -1018,7 +1038,7 @@ mod tests {
             "DIR_NODES[\"/\"] must not remain empty_dir_node() after nested restore"
         );
         assert!(
-            !index::repair_dir_nodes(&store, &ck, &prefix("/")).unwrap(),
+            !index::recompute_all(&store, &ck).unwrap(),
             "all ancestor DIR_NODES must be consistent after nested restore"
         );
     }

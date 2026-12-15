@@ -49,11 +49,23 @@ pub fn commit_leaves<'a>(
     ck: &CheckoutId,
     changes: impl IntoIterator<Item = LeafChange<'a>>,
 ) -> Result<(), RedbStoreError> {
+    commit_leaves_with_dirs(store, ck, changes, std::iter::empty())
+}
+
+/// Like [`commit_leaves`], additionally recomputing `DIR_NODES` for `extra_dirs`
+/// inside the same atomic write batch even when `changes` is empty.
+pub(crate) fn commit_leaves_with_dirs<'a>(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    changes: impl IntoIterator<Item = LeafChange<'a>>,
+    extra_dirs: impl IntoIterator<Item = CanonicalPath>,
+) -> Result<(), RedbStoreError> {
     let changes: Vec<LeafChange<'a>> = changes.into_iter().collect();
-    if changes.is_empty() {
+    let extra_dirs: Vec<CanonicalPath> = extra_dirs.into_iter().collect();
+    if changes.is_empty() && extra_dirs.is_empty() {
         return Ok(());
     }
-    store.write_batch(|batch| apply_leaves_in_batch(batch, ck, &changes))
+    store.write_batch(|batch| apply_leaves_in_batch(batch, ck, &changes, &extra_dirs))
 }
 
 fn remap_prefix(
@@ -130,7 +142,7 @@ pub fn rename_subtree(
             });
         }
 
-        apply_leaves_in_batch(batch, ck, &changes)?;
+        apply_leaves_in_batch(batch, ck, &changes, &[])?;
 
         if last_synced == LastSynced::Keep {
             for (old_path, _, _) in &descendant_last_synced {
@@ -148,12 +160,13 @@ fn apply_leaves_in_batch<'a>(
     batch: &mut RedbWriteBatch<'_>,
     ck: &CheckoutId,
     changes: &[LeafChange<'a>],
+    extra_dirty: &[CanonicalPath],
 ) -> Result<(), RedbStoreError> {
-    if changes.is_empty() {
+    if changes.is_empty() && extra_dirty.is_empty() {
         return Ok(());
     }
 
-    let mut dirty = HashSet::new();
+    let mut dirty: HashSet<CanonicalPath> = extra_dirty.iter().cloned().collect();
     for change in changes {
         if matches!(change.meta, Some(meta) if meta.is_dir()) {
             dirty.insert(change.path.clone());
@@ -230,16 +243,23 @@ fn committed_dirs_match(
     ck: &CheckoutId,
     dirs: &[CanonicalPath],
 ) -> Result<bool, RedbStoreError> {
+    let root = CanonicalPath::root();
     let txn = store.begin_read()?;
-    let mut ordered = dirs.to_vec();
-    ordered.sort_by_key(|path| std::cmp::Reverse(path.depth()));
+    let rows = txn.range_meta(ck, &root)?;
+    let (by_parent, all_dirs) = group_by_parent(&root, rows.iter().map(|(p, m)| (p, m)));
     let mut computed = HashMap::new();
-    for dir in ordered {
-        let fresh = recompute(&txn, ck, &dir, &computed)?;
-        if txn.get_dir_node(ck, &dir)? != Some(fresh) {
+    for dir in all_dirs {
+        let kids = by_parent.get(&dir).map(Vec::as_slice).unwrap_or(&[]);
+        let fresh = dir_node(&rows_to_dir_children(kids, &computed, Some((&txn, ck)))?);
+        computed.insert(dir, fresh);
+    }
+    for dir in dirs {
+        let Some(&fresh) = computed.get(dir) else {
+            return Ok(false);
+        };
+        if txn.get_dir_node(ck, dir)? != Some(fresh) {
             return Ok(false);
         }
-        computed.insert(dir, fresh);
     }
     Ok(true)
 }
@@ -290,80 +310,53 @@ pub fn subtree_root_opt(
     }
 }
 
-pub fn root_is_dirty(store: &RedbStorage, ck: &CheckoutId) -> Result<bool, RedbStoreError> {
-    let txn = store.begin_read()?;
+/// Recompute every directory hash under `/` from indexed `META` rows and
+/// rewrite any missing, stale, or orphaned `DIR_NODES` rows in one write batch.
+/// Intended exclusively for offline `arborsync recompute` maintenance (not hot
+/// sync paths). Files and symlinks directly inside a repaired directory lose
+/// `last_synced` so reconciliation re-announces them.
+pub fn recompute_all(store: &RedbStorage, ck: &CheckoutId) -> Result<bool, RedbStoreError> {
     let root = CanonicalPath::root();
-    let recomputed = recompute(&txn, ck, &root, &HashMap::new())?;
-    Ok(txn.get_dir_node(ck, &root)? != Some(recomputed))
-}
-
-/// Rewrite directory hashes that do not match their indexed children.
-/// Files in a repaired directory lose `last_synced` so reconcile announces them.
-pub fn repair_dir_nodes(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    root: &CanonicalPath,
-) -> Result<bool, RedbStoreError> {
-    repair_dir_nodes_inner(store, ck, root, false)
-}
-
-/// Like [`repair_dir_nodes`], also repairing `root`'s ancestor chain up to `/`
-/// without scanning unrelated sibling subtrees.
-pub fn repair_dir_nodes_with_ancestors(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    root: &CanonicalPath,
-) -> Result<bool, RedbStoreError> {
-    repair_dir_nodes_inner(store, ck, root, true)
-}
-
-fn repair_dir_nodes_inner(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    root: &CanonicalPath,
-    include_ancestors: bool,
-) -> Result<bool, RedbStoreError> {
     let txn = store.begin_read()?;
-    let rows = txn.range_meta(ck, root)?;
-    let (by_parent, dirs) = group_by_parent(root, rows.iter().map(|(p, m)| (p, m)));
+    let rows = txn.range_meta(ck, &root)?;
+    let (by_parent, dirs) = group_by_parent(&root, rows.iter().map(|(p, m)| (p, m)));
 
     let mut computed: HashMap<CanonicalPath, DirNode> = HashMap::new();
     let mut stale_files: Vec<CanonicalPath> = Vec::new();
     let mut writes: Vec<(CanonicalPath, DirNode)> = Vec::new();
     for dir in &dirs {
         let kids = by_parent.get(dir).map(Vec::as_slice).unwrap_or(&[]);
-        check_and_record_dir(
-            &txn,
-            ck,
-            dir,
-            kids,
-            &mut computed,
-            &mut stale_files,
-            &mut writes,
-        )?;
-    }
-    if include_ancestors {
-        for ancestor in root.ancestors() {
-            let children = txn.range_meta_children(ck, &ancestor, None)?;
-            let refs: Vec<_> = children.iter().map(|(p, m)| (p, m)).collect();
-            check_and_record_dir(
-                &txn,
-                ck,
-                &ancestor,
-                &refs,
-                &mut computed,
-                &mut stale_files,
-                &mut writes,
-            )?;
+        let fresh = dir_node(&rows_to_dir_children(kids, &computed, Some((&txn, ck)))?);
+        let stored = txn.get_dir_node(ck, dir)?;
+        if stored != Some(fresh) {
+            let against_stored =
+                dir_node(&rows_to_dir_children(kids, &HashMap::new(), Some((&txn, ck)))?);
+            if stored != Some(against_stored) {
+                for (path, meta) in kids {
+                    if !meta.is_dir() {
+                        stale_files.push((*path).clone());
+                    }
+                }
+            }
+            writes.push((dir.clone(), fresh));
         }
+        computed.insert(dir.clone(), fresh);
     }
+    let orphans: Vec<CanonicalPath> = txn
+        .range_dir_nodes(ck, &root)?
+        .into_iter()
+        .filter_map(|(path, _)| (!computed.contains_key(&path)).then_some(path))
+        .collect();
     drop(txn);
-    if writes.is_empty() {
+    if writes.is_empty() && orphans.is_empty() {
         return Ok(false);
     }
     store.write_batch(|batch| {
         for path in &stale_files {
             batch.del_last_synced(ck, path)?;
+        }
+        for path in &orphans {
+            batch.del_dir_node(ck, path)?;
         }
         for (dir, node) in &writes {
             batch.put_dir_node(ck, dir, *node)?;
@@ -371,33 +364,6 @@ fn repair_dir_nodes_inner(
         Ok(())
     })?;
     Ok(true)
-}
-
-fn check_and_record_dir(
-    txn: &RedbReadTxn,
-    ck: &CheckoutId,
-    dir: &CanonicalPath,
-    kids: &[(&CanonicalPath, &FileMetadata)],
-    computed: &mut HashMap<CanonicalPath, DirNode>,
-    stale_files: &mut Vec<CanonicalPath>,
-    writes: &mut Vec<(CanonicalPath, DirNode)>,
-) -> Result<(), RedbStoreError> {
-    let fresh = dir_node(&rows_to_dir_children(kids, computed, Some((txn, ck)))?);
-    let stored = txn.get_dir_node(ck, dir)?;
-    if stored != Some(fresh) {
-        let against_stored =
-            dir_node(&rows_to_dir_children(kids, &HashMap::new(), Some((txn, ck)))?);
-        if stored != Some(against_stored) {
-            for (path, meta) in kids {
-                if !meta.is_dir() {
-                    stale_files.push((*path).clone());
-                }
-            }
-        }
-        writes.push((dir.clone(), fresh));
-    }
-    computed.insert(dir.clone(), fresh);
-    Ok(())
 }
 
 /// Compute the Merkle [`DirNode`] for `prefix` from an in-memory manifest in O(N).
@@ -423,18 +389,20 @@ fn group_by_parent<'a>(
 ) -> (ParentMetaMap<'a>, Vec<CanonicalPath>) {
     let mut by_parent: HashMap<CanonicalPath, Vec<(&'a CanonicalPath, &'a FileMetadata)>> =
         HashMap::new();
-    let mut dirs = Vec::new();
+    let mut dir_set: HashSet<CanonicalPath> = HashSet::new();
+    dir_set.insert(root.clone());
     for (path, meta) in rows {
         if let Some(parent) = path.parent() {
+            if root.covers(&parent) {
+                dir_set.insert(parent.clone());
+            }
             by_parent.entry(parent).or_default().push((path, meta));
         }
         if meta.is_dir() {
-            dirs.push(path.clone());
+            dir_set.insert(path.clone());
         }
     }
-    if !dirs.iter().any(|dir| dir == root) {
-        dirs.push(root.clone());
-    }
+    let mut dirs: Vec<CanonicalPath> = dir_set.into_iter().collect();
     dirs.sort_by_key(|path| std::cmp::Reverse(path.depth()));
     (by_parent, dirs)
 }
@@ -473,17 +441,6 @@ fn rows_to_dir_children(
         });
     }
     Ok(entries)
-}
-
-fn recompute(
-    txn: &RedbReadTxn,
-    ck: &CheckoutId,
-    dir: &CanonicalPath,
-    computed: &HashMap<CanonicalPath, DirNode>,
-) -> Result<DirNode, RedbStoreError> {
-    let children = txn.range_meta_children(ck, dir, None)?;
-    let refs: Vec<_> = children.iter().map(|(p, m)| (p, m)).collect();
-    Ok(dir_node(&rows_to_dir_children(&refs, computed, Some((txn, ck)))?))
 }
 
 #[cfg(test)]
@@ -631,30 +588,36 @@ mod tests {
     }
 
     #[test]
-    fn repair_dir_nodes_rebuilds_a_stale_hash_and_drops_last_synced() {
+    fn recompute_all_rebuilds_a_stale_hash_drops_last_synced_and_prunes_orphans() {
         let store = mem_store();
         let ck = CheckoutId::master();
         let dir = p("/src");
         let file_path = p("/src/a");
         let link_path = p("/src/link");
+        let orphan = p("/ghost");
         let link = FileMetadata::symlink(4, 0, 0o120777, ContentHash::from_bytes([9; 32]));
         commit_leaf(&store, &ck, &dir, Some(&dir_meta()), LastSynced::AdoptLeaf).unwrap();
         commit_leaf(&store, &ck, &file_path, Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
         commit_leaf(&store, &ck, &link_path, Some(&link), LastSynced::AdoptLeaf).unwrap();
         let good = store.get_dir_node(&ck, &dir).unwrap().unwrap();
         let synced = store.get_last_synced(&ck, &file_path).unwrap();
-        assert!(!repair_dir_nodes(&store, &ck, &dir).unwrap());
+        assert!(!recompute_all(&store, &ck).unwrap());
         assert_eq!(store.get_last_synced(&ck, &file_path).unwrap(), synced);
 
         store
-            .write_batch(|batch| batch.put_dir_node(&ck, &dir, empty_dir_node()))
+            .write_batch(|batch| {
+                batch.put_dir_node(&ck, &dir, empty_dir_node())?;
+                batch.put_dir_node(&ck, &orphan, empty_dir_node())?;
+                Ok(())
+            })
             .unwrap();
 
-        assert!(repair_dir_nodes(&store, &ck, &dir).unwrap());
+        assert!(recompute_all(&store, &ck).unwrap());
         assert_eq!(store.get_dir_node(&ck, &dir).unwrap(), Some(good));
+        assert_eq!(store.get_dir_node(&ck, &orphan).unwrap(), None);
         assert!(store.get_last_synced(&ck, &file_path).unwrap().is_none());
         assert!(store.get_last_synced(&ck, &link_path).unwrap().is_none());
-        assert!(!repair_dir_nodes(&store, &ck, &dir).unwrap());
+        assert!(!recompute_all(&store, &ck).unwrap());
     }
 
     #[test]
@@ -888,6 +851,7 @@ mod tests {
                         meta: Some(&b_meta),
                         last_synced: LastSynced::AdoptLeaf,
                     }],
+                    &[],
                 )?;
                 Err::<(), _>(RedbStoreError::Bincode("injected mid-batch failure".into()))
             })

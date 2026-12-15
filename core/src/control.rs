@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
+use crate::hash::{ContentHash, DirNode, FileNode};
+use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
 use crate::recovery::{
     AbortPolicy, MasterRecoveryView, SlaveCheckoutRecoveryView, SourceRecovery,
 };
+use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 
 const CONTROL_MAGIC: &[u8; 4] = b"asc1";
 const MAX_CONTROL_PAYLOAD: usize = 8 * 1024 * 1024;
@@ -45,6 +48,34 @@ impl ControlError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathIndexSnapshot {
+    pub indexed: Option<FileMetadata>,
+    pub dir_node: Option<DirNode>,
+    pub last_synced: Option<FileNode>,
+    pub last_content: Option<ContentHash>,
+}
+
+impl PathIndexSnapshot {
+    /// Read a consistent MVCC snapshot of `path` from `store` inside a single read transaction.
+    pub fn read(
+        store: &RedbStorage,
+        checkout: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Self, RedbStoreError> {
+        let read_txn = store.begin_read()?;
+        let indexed = read_txn.get_meta(checkout, path)?;
+        let dir_node = read_txn.get_dir_node(checkout, path)?;
+        let last_row = read_txn.get_last_synced_row(checkout, path)?;
+        Ok(Self {
+            indexed,
+            dir_node,
+            last_synced: last_row.map(|row| row.node),
+            last_content: last_row.and_then(|row| row.content_hash),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MasterControlReq {
     StartRecovery {
@@ -59,6 +90,9 @@ pub enum MasterControlReq {
         policy: AbortPolicy,
     },
     RecoveryStatus,
+    PathDump {
+        path: CanonicalPath,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +103,7 @@ pub enum MasterControlResp {
     },
     Aborted(String),
     Status(Vec<MasterRecoveryView>),
+    PathDump(PathIndexSnapshot),
     Error(String),
 }
 
@@ -88,6 +123,10 @@ pub enum SlaveControlReq {
         sidecar: bool,
     },
     RecoveryStatus,
+    PathDump {
+        checkout_id: String,
+        path: CanonicalPath,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +135,7 @@ pub enum SlaveControlResp {
     Cancelled(bool),
     Adopted(usize),
     Status(Vec<SlaveCheckoutRecoveryView>),
+    PathDump(PathIndexSnapshot),
     Error(String),
 }
 

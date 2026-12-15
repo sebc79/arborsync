@@ -3,7 +3,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use arborsync_core::LoadedSlave;
 use arborsync_core::LocalEvent;
 use arborsync_core::config::ReloadError;
-use arborsync_core::hash::{ContentHash, DirNode};
+use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::{HashDone, HashKey, HashOutcome, HashPlan};
 use arborsync_core::merkle::{dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
@@ -625,15 +625,22 @@ fn failed_apply_disarms_inflight() {
 }
 
 #[test]
-fn open_rescans_when_checkout_root_is_dirty() {
+fn open_indexes_brand_new_checkout_with_consistent_dir_nodes() {
     let sandbox = SyncSandbox::new();
     let local = sandbox.add_checkout("dev-alice", "src");
     sandbox.tree(&local).file("hello.txt", b"hello");
     let store = mem_store();
     let ck = CheckoutId::new("src");
-    store.write_batch(|b| b.put_dir_node(&ck, &p("/"), DirNode::from_bytes([0xAB; 32]))).unwrap();
-    let slave = sandbox.open_slave_with_store("dev-alice", &[("src", "/src", &local)], store, MemoryContent::new());
-    assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_some());
+    assert_eq!(store.get_dir_node(&ck, &p("/")).unwrap(), None);
+
+    let slave = sandbox.open_slave_with_store("dev-alice", &[("src", "/src", &local)], store.clone(), MemoryContent::new());
+    let indexed = slave.meta("src", &p("/src/hello.txt")).unwrap().expect("indexed on initial open");
+    let expected_src = dir_node(&[dir_file("hello.txt", &indexed)]);
+    assert_eq!(store.get_dir_node(&ck, &p("/src")).unwrap(), Some(expected_src));
+    assert_eq!(
+        store.get_dir_node(&ck, &p("/")).unwrap(),
+        Some(dir_node(&[dir_child_dir("src", expected_src)]))
+    );
 }
 
 #[test]

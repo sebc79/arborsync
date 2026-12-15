@@ -284,7 +284,7 @@ impl Master {
     /// that have no active bulk stream in flight and have waited at least one
     /// re-ask interval. Pure protocol-level liveness: independent of telemetry.
     pub fn plan_reask_idle(&mut self, peer: [u8; 32], now: Instant) -> Vec<SignatureJob> {
-        let Some(slave) = self.live_slave_id(&peer) else {
+        let Some(slave) = self.roster.slave_of(&peer).cloned() else {
             return Vec::new();
         };
         let gap = self.reask_interval();
@@ -317,7 +317,7 @@ impl Master {
                 .is_some_and(|live| live.kind() != kind);
             let host = canonical_to_host(&self.central_root, &path);
             self.status.outbound(
-                Some(&slave),
+                Some(slave.as_str()),
                 &ProtocolMessage::SignatureRequest {
                     checkout_id: checkout_id.clone(),
                     path: path.clone(),
@@ -335,7 +335,7 @@ impl Master {
             });
         }
         if !jobs.is_empty() {
-            log::warn!("reask idle origin_bytes slave={slave} count={}", jobs.len());
+            log::warn!("reask idle origin_bytes slave={} count={}", slave.as_str(), jobs.len());
         }
         jobs
     }

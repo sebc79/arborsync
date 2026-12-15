@@ -457,12 +457,6 @@ impl Master {
         }
     }
 
-    /// The id of a peer that has subscribed, which is the only peer a gauge can
-    /// belong to. Unlike `status_slave`, an ACL row alone is not enough.
-    fn live_slave_id(&self, peer: &[u8; 32]) -> Option<String> {
-        self.roster.slave_of(peer).map(|id| id.as_str().to_string())
-    }
-
     pub fn poll(&mut self, peer: [u8; 32]) -> Vec<ProtocolMessage> {
         let msgs = self.roster.take_outbox(&peer);
         let slave = self.status_slave(&peer);
@@ -497,6 +491,14 @@ impl Master {
 
     pub fn control_socket(&self) -> &std::path::Path {
         self.cfg.control_socket()
+    }
+
+    pub fn path_snapshot(
+        &self,
+        path: &CanonicalPath,
+    ) -> Result<crate::control::PathIndexSnapshot, MasterError> {
+        crate::control::PathIndexSnapshot::read(&self.store, &CheckoutId::master(), path)
+            .map_err(MasterError::index)
     }
 
     pub fn control_socket_mode(&self) -> u32 {
@@ -1430,36 +1432,24 @@ mod tests {
     use crate::test_support::{SyncSandbox, mem_store};
 
     #[test]
-    fn open_repairs_a_dir_node_when_the_root_still_matches() {
+    fn recompute_index_repairs_a_dir_node_when_the_root_matches_stale_child() {
         let sandbox = SyncSandbox::new();
         let hello = sandbox.central_root().join("src/hello.txt");
         std::fs::create_dir_all(hello.parent().unwrap()).unwrap();
         std::fs::write(&hello, b"hello").unwrap();
-        let src_host = hello.parent().unwrap();
-        let src_meta = meta::collect_from_path(src_host).unwrap().unwrap();
-        let file_meta = meta::collect_from_path(&hello).unwrap().unwrap();
         let src = CanonicalPath::parse("/src").unwrap();
-        let file_path = CanonicalPath::parse("/src/hello.txt").unwrap();
 
         let store = mem_store();
         let ck = CheckoutId::master();
-        index::commit_leaf(
-            &store,
-            &ck,
-            &src,
-            Some(&src_meta),
-            index::LastSynced::AdoptLeaf,
-        )
-        .unwrap();
-        index::commit_leaf(
-            &store,
-            &ck,
-            &file_path,
-            Some(&file_meta),
-            index::LastSynced::AdoptLeaf,
-        )
-        .unwrap();
-        let good = store.get_dir_node(&ck, &src).unwrap().unwrap();
+        let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
+            id: "dev-alice".into(),
+            public_keys: vec![format_hex_key(&[0xA1; 32])],
+            allowed_prefixes: vec!["/src".into()],
+        }]);
+        let master = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+        assert!(!recompute_index(&store).unwrap());
+        let good = master.store.get_dir_node(&ck, &src).unwrap().unwrap();
+        drop(master);
 
         let stale = empty_dir_node();
         let root = dir_node(&[DirChild::Directory {
@@ -1473,14 +1463,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(!index::root_is_dirty(&store, &ck).unwrap());
 
-        let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
-            id: "dev-alice".into(),
-            public_keys: vec![format_hex_key(&[0xA1; 32])],
-            allowed_prefixes: vec!["/src".into()],
-        }]);
-        let master = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
-        assert_eq!(master.store.get_dir_node(&ck, &src).unwrap(), Some(good));
+        assert!(recompute_index(&store).unwrap());
+        assert_eq!(store.get_dir_node(&ck, &src).unwrap(), Some(good));
+        assert!(!recompute_index(&store).unwrap());
     }
 }

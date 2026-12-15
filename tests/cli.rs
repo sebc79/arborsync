@@ -632,7 +632,7 @@ fn path_dump_shows_a_master_file_on_disk_and_in_the_index() {
 }
 
 #[test]
-fn path_dump_copies_the_index_while_the_master_holds_it() {
+fn path_dump_queries_running_master_over_control_socket() {
     let (sandbox, config) = master_sandbox();
     let host = sandbox.central_root().join("src/hello.txt");
     fs::create_dir_all(host.parent().unwrap()).unwrap();
@@ -643,7 +643,7 @@ fn path_dump_copies_the_index_while_the_master_holds_it() {
     let dumped = path_stdout(&config, host.to_str().unwrap());
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(dumped.contains("snapshot=copy\n"), "{dumped}");
+    assert!(dumped.contains("snapshot=daemon\n"), "{dumped}");
     assert!(dumped.contains("disk_index=match\n"), "{dumped}");
     assert!(dumped.contains("central=/src/hello.txt\n"), "{dumped}");
 }
@@ -666,16 +666,23 @@ fn path_dump_shows_a_slave_checkout_file() {
         }],
         vec!["hex:".to_string() + &"11".repeat(32)],
     );
-    let child = bin()
-        .args(["slave", "--config"])
-        .arg(&config)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn slave");
-    let _ = stderr_after_kill(child);
+    let log = sandbox.path().join("slave.log");
+    let mut child = spawn_logged(&["slave", "--config", config.to_str().unwrap()], &log);
+    wait_log(&mut child, &log, "slave dev-alice ready", Duration::from_secs(10));
+
+    let live_dumped = path_stdout(&config, host.to_str().unwrap());
+    assert!(live_dumped.contains("role=slave\n"), "{live_dumped}");
+    assert!(live_dumped.contains("snapshot=daemon\n"), "{live_dumped}");
+    assert!(live_dumped.contains("checkout=src\n"), "{live_dumped}");
+    assert!(live_dumped.contains("central=/src/hello.txt\n"), "{live_dumped}");
+    assert!(live_dumped.contains("disk_index=match\n"), "{live_dumped}");
+
+    child.kill().unwrap();
+    child.wait().unwrap();
 
     let dumped = path_stdout(&config, host.to_str().unwrap());
     assert!(dumped.contains("role=slave\n"), "{dumped}");
+    assert!(dumped.contains("snapshot=live\n"), "{dumped}");
     assert!(dumped.contains("checkout=src\n"), "{dumped}");
     assert!(dumped.contains("central=/src/hello.txt\n"), "{dumped}");
     assert!(dumped.contains("disk_index=match\n"), "{dumped}");

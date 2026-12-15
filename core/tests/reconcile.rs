@@ -1,7 +1,7 @@
 use arborsync_core::hash::ContentHash;
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::FileMetadata;
-use arborsync_core::reconcile::{TreeAuthority, WalkAction, decide_child, decide_under};
+use arborsync_core::rules::{TreeAuthority, WalkAction, decide_child, decide_under};
 use arborsync_core::test_support::name;
 
 const MTIME: i64 = 1_700_000_000_000;

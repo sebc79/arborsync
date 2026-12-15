@@ -233,10 +233,13 @@ impl Slave {
         };
         for id in slave.sorted_checkout_ids() {
             let ck = slave.checkout(&id)?.id.clone();
-            if index::root_is_dirty(&slave.store, &ck).map_err(SlaveError::index)? {
+            if slave
+                .store
+                .get_dir_node(&ck, &CanonicalPath::root())
+                .map_err(SlaveError::index)?
+                .is_none()
+            {
                 slave.rescan(&id)?;
-                index::repair_dir_nodes(&slave.store, &ck, &CanonicalPath::root())
-                    .map_err(SlaveError::index)?;
             }
         }
         Ok(slave)
@@ -362,6 +365,15 @@ impl Slave {
 
     pub fn control_socket(&self) -> &std::path::Path {
         self.cfg.control_socket()
+    }
+
+    pub fn path_snapshot(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<crate::control::PathIndexSnapshot, SlaveError> {
+        let ck = self.checkout(checkout_id)?.id.clone();
+        crate::control::PathIndexSnapshot::read(&self.store, &ck, path).map_err(SlaveError::index)
     }
 
     pub fn control_socket_mode(&self) -> u32 {

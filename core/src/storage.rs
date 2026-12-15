@@ -8,7 +8,7 @@ use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
 use crate::meta::{EntryKind, FileMetadata};
-use crate::path::{CanonicalPath, EntryName, join_central};
+use crate::path::{CanonicalPath, EntryName};
 use crate::recovery::{AppliedEpochRecord, MasterRecoveryMark, SealedEpoch, SlaveEpochRecord, SourceRecovery};
 
 /// Layout of a stored `meta` value. Bumped when the row encoding changes.
@@ -239,15 +239,6 @@ impl RedbStorage {
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
         self.begin_read()?.range_meta(ck, prefix)
-    }
-
-    /// Direct children of `dir` only (one path component past `dir`), seeking past subtrees.
-    pub fn range_meta_children(
-        &self,
-        ck: &CheckoutId,
-        dir: &CanonicalPath,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        self.begin_read()?.range_meta_children(ck, dir, None)
     }
 
     pub fn range_dir_nodes(
@@ -700,53 +691,6 @@ impl RedbReadTxn {
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
         collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
-    }
-
-    /// Direct children of `dir` only (one path component past `dir`), scanning the parent-indexed
-    /// `CHILDREN` table in a single contiguous range step.
-    pub fn range_meta_children(
-        &self,
-        ck: &CheckoutId,
-        dir: &CanonicalPath,
-        after: Option<&EntryName>,
-    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        let mut out = Vec::new();
-        self.visit_meta_children(ck, dir, after, |path, meta| {
-            out.push((path, meta));
-            Ok(ControlFlow::Continue(()))
-        })?;
-        Ok(out)
-    }
-
-    /// Visit direct children of `dir` in ascending UTF-8 name order starting strictly after
-    /// `after`, stopping immediately when `visit` returns [`ControlFlow::Break`].
-    pub fn visit_meta_children(
-        &self,
-        ck: &CheckoutId,
-        dir: &CanonicalPath,
-        after: Option<&EntryName>,
-        mut visit: impl FnMut(CanonicalPath, FileMetadata) -> Result<ControlFlow<()>, RedbStoreError>,
-    ) -> Result<(), RedbStoreError> {
-        let children = self.children_table()?;
-        let meta_table = self.meta_table()?;
-        #[cfg(test)]
-        DIRECT_CHILD_RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
-        let (start, end) = children_range(ck, dir, after);
-        for item in children.range(start.as_slice()..end.as_slice())? {
-            let (key, _) = item?;
-            let Some(name) = child_name_from_key(ck, dir, key.value()) else {
-                continue;
-            };
-            let Ok(path) = join_central(dir, name) else {
-                continue;
-            };
-            if let Some(meta) = get_row_from_table(meta_table, ck, &path, decode_meta)? {
-                if visit(path, meta)?.is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Visit direct Merkle children of `dir` directly from the parent-indexed `CHILDREN` table
@@ -1505,8 +1449,23 @@ mod prefix_keys {
         assert!(in_range(&ck, &p("/"), &p("/zzz/f00000")));
     }
 
+    fn collect_dir_child_names(
+        txn: &RedbReadTxn,
+        ck: &CheckoutId,
+        dir: &CanonicalPath,
+        after: Option<&EntryName>,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
+        txn.visit_dir_children(ck, dir, after, |child| {
+            names.push(child.name().as_str().to_string());
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+        names
+    }
+
     #[test]
-    fn range_meta_children_returns_only_direct_children() {
+    fn visit_dir_children_returns_only_direct_children() {
         let (_dir, store) = open_tmp();
         let ck = CheckoutId::master();
         store
@@ -1521,17 +1480,15 @@ mod prefix_keys {
             })
             .unwrap();
 
-        let kids = store.range_meta_children(&ck, &p("/src")).unwrap();
+        let txn = store.begin_read().unwrap();
         assert_eq!(
-            kids.iter()
-                .map(|(path, _)| path.as_str())
-                .collect::<Vec<_>>(),
-            ["/src/a", "/src/b.txt"]
+            collect_dir_child_names(&txn, &ck, &p("/src"), None),
+            ["a", "b.txt"]
         );
     }
 
     #[test]
-    fn range_meta_children_seeks_past_grandchild_keys() {
+    fn visit_dir_children_seeks_past_grandchild_keys() {
         let (_dir, store) = open_tmp();
         let ck = CheckoutId::master();
         store
@@ -1548,8 +1505,9 @@ mod prefix_keys {
             })
             .unwrap();
 
+        let txn = store.begin_read().unwrap();
         let _ = take_direct_child_range_steps();
-        let kids = store.range_meta_children(&ck, &p("/wide")).unwrap();
+        let kids = collect_dir_child_names(&txn, &ck, &p("/wide"), None);
         let steps = take_direct_child_range_steps();
         assert_eq!(kids.len(), 8);
         assert!(
@@ -1559,7 +1517,7 @@ mod prefix_keys {
     }
 
     #[test]
-    fn range_meta_children_keeps_a_sibling_that_extends_a_shorter_name() {
+    fn visit_dir_children_keeps_a_sibling_that_extends_a_shorter_name() {
         let (_dir, store) = open_tmp();
         let ck = CheckoutId::master();
         store
@@ -1586,24 +1544,15 @@ mod prefix_keys {
             })
             .unwrap();
 
-        let kids = store.range_meta_children(&ck, &p("/course")).unwrap();
+        let txn = store.begin_read().unwrap();
         assert_eq!(
-            kids.iter()
-                .map(|(path, _)| path.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "/course/ice",
-                "/course/ice-car",
-                "/course/pages",
-                "/course/pages-v2",
-                "/course/readme",
-                "/course/readme.md",
-            ]
+            collect_dir_child_names(&txn, &ck, &p("/course"), None),
+            ["ice", "ice-car", "pages", "pages-v2", "readme", "readme.md"]
         );
     }
 
     #[test]
-    fn range_meta_children_after_cursor_paginates_without_scanning_prior_rows() {
+    fn visit_dir_children_after_cursor_paginates_without_scanning_prior_rows() {
         let (_dir, store) = open_tmp();
         let ck = CheckoutId::master();
         store
@@ -1635,56 +1584,27 @@ mod prefix_keys {
 
         let txn = store.begin_read().unwrap();
         let after_pages = EntryName::parse("pages").unwrap();
-        let kids = txn
-            .range_meta_children(&ck, &p("/course"), Some(&after_pages))
-            .unwrap();
         assert_eq!(
-            kids.iter()
-                .map(|(path, _)| path.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "/course/pages-v2",
-                "/course/pages_extra.md",
-                "/course/readme",
-                "/course/readme.md",
-            ]
+            collect_dir_child_names(&txn, &ck, &p("/course"), Some(&after_pages)),
+            ["pages-v2", "pages_extra.md", "readme", "readme.md"]
         );
 
         let after_readme = EntryName::parse("readme").unwrap();
-        let tail = txn
-            .range_meta_children(&ck, &p("/course"), Some(&after_readme))
-            .unwrap();
         assert_eq!(
-            tail.iter()
-                .map(|(path, _)| path.as_str())
-                .collect::<Vec<_>>(),
-            ["/course/readme.md"]
+            collect_dir_child_names(&txn, &ck, &p("/course"), Some(&after_readme)),
+            ["readme.md"]
         );
 
         let after_end = EntryName::parse("zzz").unwrap();
-        assert!(
-            txn.range_meta_children(&ck, &p("/course"), Some(&after_end))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(collect_dir_child_names(&txn, &ck, &p("/course"), Some(&after_end)).is_empty());
 
         // Also test cursor pagination at root `/`.
         let root_after = EntryName::parse("course").unwrap();
-        assert!(
-            txn.range_meta_children(&ck, &p("/"), Some(&root_after))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(collect_dir_child_names(&txn, &ck, &p("/"), Some(&root_after)).is_empty());
         let root_before = EntryName::parse("aaa").unwrap();
-        let root_kids = txn
-            .range_meta_children(&ck, &p("/"), Some(&root_before))
-            .unwrap();
         assert_eq!(
-            root_kids
-                .iter()
-                .map(|(path, _)| path.as_str())
-                .collect::<Vec<_>>(),
-            ["/course"]
+            collect_dir_child_names(&txn, &ck, &p("/"), Some(&root_before)),
+            ["course"]
         );
 
         // Verify starting after a late cursor does not scan prior siblings or their subtrees.
@@ -1709,14 +1629,9 @@ mod prefix_keys {
         let txn = store.begin_read().unwrap();
         let _ = take_direct_child_range_steps();
         let after_48 = EntryName::parse("d048").unwrap();
-        let last = txn
-            .range_meta_children(&ck, &p("/big"), Some(&after_48))
-            .unwrap();
+        let last = collect_dir_child_names(&txn, &ck, &p("/big"), Some(&after_48));
         let steps = take_direct_child_range_steps();
-        assert_eq!(
-            last.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
-            ["/big/d049"]
-        );
+        assert_eq!(last, ["d049"]);
         assert!(
             steps <= 4,
             "cursor pagination after d048 touched {steps} range steps; expected direct seek"

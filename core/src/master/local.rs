@@ -238,13 +238,6 @@ impl Master {
         let walk = survey_central(&self.central_root, &self.store)?;
         let plan = self.adopt_survey(walk)?;
         self.drain_plan(plan)?;
-        self.repair_dir_nodes()?;
-        Ok(())
-    }
-
-    fn repair_dir_nodes(&mut self) -> Result<(), MasterError> {
-        index::repair_dir_nodes(&self.store, &CheckoutId::master(), &CanonicalPath::root())
-            .map_err(MasterError::index)?;
         Ok(())
     }
 
@@ -498,7 +491,7 @@ impl Master {
 
 /// Rewrite master directory hashes that do not match indexed children.
 pub fn recompute_index(store: &RedbStorage) -> Result<bool, RedbStoreError> {
-    index::repair_dir_nodes(store, &CheckoutId::master(), &CanonicalPath::root())
+    index::recompute_all(store, &CheckoutId::master())
 }
 
 /// Stat `central_root` and read index rows. Does not write.

@@ -446,6 +446,12 @@ async fn handle_slave_control(
                 }
             }
             SlaveControlReq::RecoveryStatus => (SlaveControlResp::Status(s.recovery_status()), Vec::new()),
+            SlaveControlReq::PathDump { checkout_id, path } => {
+                match s.path_snapshot(&checkout_id, &path) {
+                    Ok(snap) => (SlaveControlResp::PathDump(snap), Vec::new()),
+                    Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+                }
+            }
         })
         .await;
     if !msgs.is_empty() {

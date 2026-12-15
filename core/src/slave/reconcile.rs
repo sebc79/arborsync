@@ -13,7 +13,7 @@ use crate::path::{
     CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
 };
 use crate::protocol::ProtocolMessage;
-use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
+use crate::rules::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
 
 use super::outbound::{DirtyMode, LockKind};
@@ -204,11 +204,6 @@ impl Slave {
         self.outbound.clear_all();
         let ids = self.sorted_checkout_ids();
         for id in &ids {
-            let (ck, central) = self.checkout_id_central(id)?;
-            // A parent hash can still match the master after a child was indexed.
-            // The listing then never opens that parent, so a slave-only file stays
-            // put until this rescan finishes. Rewrite those hashes before the report.
-            index::repair_dir_nodes(&self.store, &ck, &central).map_err(SlaveError::index)?;
             self.start_rescan(id)?;
         }
         let plan = self.step_crawl(STEP_BUDGET)?;
@@ -547,8 +542,6 @@ impl Slave {
         }
         if !changes.is_empty() {
             index::commit_leaves(&self.store, &walk.ck, changes).map_err(SlaveError::index)?;
-            index::repair_dir_nodes(&self.store, &walk.ck, &walk.central)
-                .map_err(SlaveError::index)?;
         }
         let checkout_id = walk.checkout_id;
         let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;

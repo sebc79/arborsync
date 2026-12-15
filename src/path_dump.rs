@@ -1,7 +1,12 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
+use arborsync_core::control::{
+    MasterControlReq, MasterControlResp, PathIndexSnapshot, SlaveControlReq, SlaveControlResp,
+    send_master_control, send_slave_control,
+};
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{self, EntryKind, FileMetadata};
@@ -11,6 +16,8 @@ use arborsync_core::path::{
 };
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::{LoadedMaster, LoadedSlave};
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigRole {
@@ -36,7 +43,7 @@ pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
         .with_context(|| format!("read {}", config_path.display()))?;
     let role_kind = detect_config_role(&text)
         .with_context(|| format!("inspect {}", config_path.display()))?;
-    let (role, root_key, root_val, db_path, checkout_label, checkout, central, host) =
+    let (role, root_key, root_val, db_path, control_socket, checkout_label, checkout, central, host) =
         match role_kind {
             ConfigRole::Master => {
                 let cfg = LoadedMaster::load(&config_path)
@@ -48,6 +55,7 @@ pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
                     "central_root",
                     root,
                     cfg.db_path().to_path_buf(),
+                    cfg.control_socket().to_path_buf(),
                     "-".to_string(),
                     CheckoutId::master(),
                     central,
@@ -64,6 +72,7 @@ pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
                     "local",
                     local,
                     cfg.db_path().to_path_buf(),
+                    cfg.control_socket().to_path_buf(),
                     label,
                     checkout,
                     central,
@@ -71,72 +80,96 @@ pub fn run(config: Option<PathBuf>, path: PathBuf) -> anyhow::Result<()> {
                 )
             }
         };
-    let snap = snapshot(&db_path)?;
+    let (snapshot_label, snap) = fetch_snapshot(
+        role_kind,
+        &control_socket,
+        &db_path,
+        &checkout,
+        &central,
+    )?;
     println!("role={role}");
     println!("{root_key}={}", root_val.display());
     println!("db={}", db_path.display());
-    println!("snapshot={}", snap.label);
+    println!("snapshot={snapshot_label}");
     println!("checkout={checkout_label}");
-    print_record(&snap.store, &checkout, &central, &host)
+    print_record(&snap, &central, &host)
 }
 
-struct Snapshot {
-    // Declared before `_copy` so redb closes the file handle before TempPath unlinks it.
-    store: RedbStorage,
-    label: &'static str,
-    _copy: Option<tempfile::TempPath>,
-}
-
-fn snapshot(db: &Path) -> anyhow::Result<Snapshot> {
-    match RedbStorage::open_existing(db) {
-        Ok(store) => Ok(Snapshot {
-            store,
-            label: "live",
-            _copy: None,
-        }),
-        Err(err) if err.is_index_locked() => {
-            let mut tmp = tempfile::Builder::new()
-                .prefix("arborsync-path-")
-                .suffix(".redb")
-                .tempfile()
-                .context("create temporary index snapshot")?;
-            let mut src = fs::File::open(db)
-                .with_context(|| format!("open locked index {}", db.display()))?;
-            std::io::copy(&mut src, tmp.as_file_mut())
-                .with_context(|| format!("copy locked index {}", db.display()))?;
-            let copy = tmp.into_temp_path();
-            let store = RedbStorage::open_existing(&copy)
-                .with_context(|| format!("open copy of {}", db.display()))?;
-            Ok(Snapshot {
-                store,
-                label: "copy",
-                _copy: Some(copy),
-            })
+fn fetch_snapshot(
+    role: ConfigRole,
+    control_socket: &Path,
+    db_path: &Path,
+    checkout: &CheckoutId,
+    central: &CanonicalPath,
+) -> anyhow::Result<(&'static str, PathIndexSnapshot)> {
+    let daemon_snap = match role {
+        ConfigRole::Master => {
+            let req = MasterControlReq::PathDump {
+                path: central.clone(),
+            };
+            match send_master_control(control_socket, &req, CONTROL_TIMEOUT) {
+                Ok(MasterControlResp::PathDump(snap)) => Some(snap),
+                Ok(MasterControlResp::Error(msg)) => anyhow::bail!("{msg}"),
+                Ok(other) => anyhow::bail!("unexpected master control response: {other:?}"),
+                Err(err) if err.is_offline() => None,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "contact master control socket {}",
+                            control_socket.display()
+                        )
+                    });
+                }
+            }
         }
-        Err(err) => Err(err).with_context(|| format!("open index {}", db.display())),
+        ConfigRole::Slave => {
+            let req = SlaveControlReq::PathDump {
+                checkout_id: checkout.as_str().to_string(),
+                path: central.clone(),
+            };
+            match send_slave_control(control_socket, &req, CONTROL_TIMEOUT) {
+                Ok(SlaveControlResp::PathDump(snap)) => Some(snap),
+                Ok(SlaveControlResp::Error(msg)) => anyhow::bail!("{msg}"),
+                Ok(other) => anyhow::bail!("unexpected slave control response: {other:?}"),
+                Err(err) if err.is_offline() => None,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("contact slave control socket {}", control_socket.display())
+                    });
+                }
+            }
+        }
+    };
+    if let Some(snap) = daemon_snap {
+        return Ok(("daemon", snap));
     }
+    let store = match RedbStorage::open_existing(db_path) {
+        Ok(store) => store,
+        Err(err) if err.is_index_locked() => {
+            anyhow::bail!(
+                "index {} is locked by another process and control socket {} is unavailable",
+                db_path.display(),
+                control_socket.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("open index {}", db_path.display()));
+        }
+    };
+    let snap = PathIndexSnapshot::read(&store, checkout, central)
+        .with_context(|| format!("read index {}", central.as_str()))?;
+    Ok(("live", snap))
 }
 
 fn print_record(
-    store: &RedbStorage,
-    checkout: &CheckoutId,
+    snap: &PathIndexSnapshot,
     central: &CanonicalPath,
     host: &Path,
 ) -> anyhow::Result<()> {
-    let read_txn = store
-        .begin_read()
-        .with_context(|| format!("begin read {}", central.as_str()))?;
-    let indexed = read_txn
-        .get_meta(checkout, central)
-        .with_context(|| format!("read meta {}", central.as_str()))?;
-    let dir_node = read_txn
-        .get_dir_node(checkout, central)
-        .with_context(|| format!("read dir node {}", central.as_str()))?;
-    let last_row = read_txn
-        .get_last_synced_row(checkout, central)
-        .with_context(|| format!("read last_synced {}", central.as_str()))?;
-    let last_synced = last_row.map(|row| row.node);
-    let last_content = last_row.and_then(|row| row.content_hash);
+    let indexed = &snap.indexed;
+    let dir_node = snap.dir_node;
+    let last_synced = snap.last_synced;
+    let last_content = snap.last_content;
     let disk = read_disk(host)?;
 
     println!("central={}", central.as_str());
@@ -384,5 +417,103 @@ listen_addr = "0.0.0.0:4433"
             normalize_host(&missing).unwrap(),
             canonical_dir.join("missing-sub").join("file.txt")
         );
+    }
+
+    #[test]
+    fn fetch_snapshot_uses_direct_redb_offline_and_errors_when_locked_without_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let missing_sock = dir.path().join("control.sock");
+        let ck = CheckoutId::master();
+        let target = CanonicalPath::parse("/src/hello.txt").unwrap();
+        let file = FileMetadata::file(
+            5,
+            1_700_000_000_000,
+            0o100644,
+            arborsync_core::ContentHash::from_bytes([0x42; 32]),
+        );
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            store
+                .write_batch(|batch| {
+                    batch.put_meta(&ck, &target, &file)?;
+                    batch.put_last_synced(&ck, &target, file_node(&file), Some(file.content_hash()))
+                })
+                .unwrap();
+        }
+
+        let (label, snap) =
+            fetch_snapshot(ConfigRole::Master, &missing_sock, &db_path, &ck, &target).unwrap();
+        assert_eq!(label, "live");
+        assert_eq!(snap.indexed, Some(file.clone()));
+        assert_eq!(snap.last_synced, Some(file_node(&file)));
+        assert_eq!(snap.last_content, Some(file.content_hash()));
+
+        let _held = RedbStorage::open(&db_path).unwrap();
+        let err = fetch_snapshot(ConfigRole::Master, &missing_sock, &db_path, &ck, &target)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("locked") && msg.contains("control socket"),
+            "unexpected locked error: {msg}"
+        );
+    }
+
+    #[test]
+    fn fetch_snapshot_prefers_running_daemon_control_socket_even_when_db_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let sock = dir.path().join("c.sock");
+        let ck = CheckoutId::master();
+        let target = CanonicalPath::parse("/src/hello.txt").unwrap();
+        let file = FileMetadata::file(
+            5,
+            1_700_000_000_000,
+            0o100644,
+            arborsync_core::ContentHash::from_bytes([0x77; 32]),
+        );
+
+        let store = RedbStorage::open(&db_path).unwrap();
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &target, &file)?;
+                batch.put_last_synced(&ck, &target, file_node(&file), Some(file.content_hash()))
+            })
+            .unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server_store = store.clone();
+        let _guard = rt.enter();
+        let server = arborsync_core::control::serve_control::<MasterControlReq, MasterControlResp, _, _>(
+            sock.clone(),
+            0o600,
+            move |req| {
+                let store = server_store.clone();
+                async move {
+                    match req {
+                        MasterControlReq::PathDump { path } => {
+                            match PathIndexSnapshot::read(&store, &CheckoutId::master(), &path) {
+                                Ok(snap) => MasterControlResp::PathDump(snap),
+                                Err(err) => MasterControlResp::Error(err.to_string()),
+                            }
+                        }
+                        _ => MasterControlResp::Error("unsupported".into()),
+                    }
+                }
+            },
+        )
+        .unwrap();
+        drop(_guard);
+
+        let (label, snap) =
+            fetch_snapshot(ConfigRole::Master, &sock, &db_path, &ck, &target).unwrap();
+        server.abort();
+        drop(rt);
+
+        assert_eq!(label, "daemon");
+        assert_eq!(snap.indexed, Some(file.clone()));
+        assert_eq!(snap.last_synced, Some(file_node(&file)));
+        assert_eq!(snap.last_content, Some(file.content_hash()));
     }
 }

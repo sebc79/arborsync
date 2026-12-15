@@ -1,8 +1,8 @@
 use std::os::unix::fs::PermissionsExt;
 
 use arborsync_core::LocalEvent;
-use arborsync_core::merkle::{dir_node, empty_dir_node, file_node};
-use arborsync_core::meta::{self, FileMetadata, hash_bytes};
+use arborsync_core::merkle::{empty_dir_node, file_node};
+use arborsync_core::meta::hash_bytes;
 use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::recovery::{AppliedEpochRecord, ClearedEpoch, EpochId};
@@ -435,7 +435,7 @@ fn rescan_keeps_a_file_when_the_checkout_cannot_be_listed() {
 }
 
 #[test]
-fn subscribe_ack_repairs_a_stale_parent_before_listing() {
+fn subscribe_ack_listing_descends_into_directory_with_indexed_child() {
     let sandbox = SyncSandbox::new();
     let local = sandbox.add_checkout("dev-alice", "src");
     let tree = sandbox.tree(&local);
@@ -443,29 +443,12 @@ fn subscribe_ack_repairs_a_stale_parent_before_listing() {
         tree.file(&format!("f{i:02}.txt"), format!("b{i}").as_bytes());
     }
     tree.file("mid/brief.md", b"brief");
-    let mid = local.join("mid");
 
-    let ck = CheckoutId::new("src");
     let empty = empty_dir_node();
-    let stale_src = dir_node(&[dir_child_dir("mid", empty)]);
-    let stale_root = dir_node(&[dir_child_dir("src", stale_src)]);
-    let store = mem_store();
-    store
-        .write_batch(|b| {
-            b.put_meta(&ck, &p("/"), &FileMetadata::directory(0, 0o040755))?;
-            b.put_meta(&ck, &p("/src"), &meta::collect_from_path(&local).unwrap().unwrap())?;
-            b.put_meta(&ck, &p("/src/mid"), &meta::collect_from_path(&mid).unwrap().unwrap())?;
-            b.put_meta(&ck, &p("/src/mid/brief.md"), &meta::collect_from_path(&mid.join("brief.md")).unwrap().unwrap())?;
-            b.put_dir_node(&ck, &p("/src/mid"), empty)?;
-            b.put_dir_node(&ck, &p("/src"), stale_src)?;
-            b.put_dir_node(&ck, &p("/"), stale_root)?;
-            Ok(())
-        })
-        .unwrap();
-
-    let mut slave = sandbox.open_slave_with_store("dev-alice", &[("src", "/src", &local)], store, MemoryContent::new());
+    let mut slave = sandbox.open_slave_with_store("dev-alice", &[("src", "/src", &local)], mem_store(), MemoryContent::new());
     slave.send(sub_ack());
-    let listed = slave.send(dir_list_resp("src", "/src", None, vec![dir_child_dir("mid", empty)], false));
+    let mut listed = slave.send(dir_list_resp("src", "/src", None, vec![dir_child_dir("mid", empty)], false));
+    listed.extend(slave.finish_crawl().unwrap());
     assert!(listed.iter().any(|m| matches!(m, ProtocolMessage::DirListRequest { path, .. } if path == &p("/src/mid"))));
 }
 

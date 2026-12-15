@@ -251,6 +251,12 @@ async fn handle_master_control(master: MasterHandle, req: MasterControlReq) -> M
         MasterControlReq::RecoveryStatus => {
             MasterControlResp::Status(master.call(|m| m.recovery_status()).await)
         }
+        MasterControlReq::PathDump { path } => {
+            match master.call(move |m| m.path_snapshot(&path)).await {
+                Ok(snap) => MasterControlResp::PathDump(snap),
+                Err(err) => MasterControlResp::Error(err.to_string()),
+            }
+        }
     }
 }
 
