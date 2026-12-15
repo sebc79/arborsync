@@ -208,7 +208,7 @@ impl Slave {
             job.host.clone(),
         );
         match job.into_bulk_or_control().map_err(SlaveError::io(&host))? {
-            Ok(xfer) => Ok(Reply::Bulk(xfer)),
+            Ok(xfer) => Ok(Reply::Bulk(Box::new(xfer))),
             Err(msg) => {
                 let aborted = matches!(
                     &msg,

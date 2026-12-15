@@ -54,7 +54,7 @@ Config is TOML only.
 - **Local paths on one slave must not overlap** (neither `/a` and `/a/b` nor identical paths). **Central prefixes on one slave may overlap** (e.g. `/src` → `/opt/src` and `/` → `/backup/central` on the same host).
 - Each checkout has its own index (metadata, directory hashes, last-synced hashes), updated by that checkout’s watcher and rescan.
 - Bidirectional: a change in any checkout CAS-applies on the master, then fans out to every other interested checkout (including another checkout on the originating slave).
-- Transport: QUIC/UDP and/or TCP, both authenticated with mutual TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning (no session tickets/resumption, ALPN `arborsync-quic-v1` vs `arborsync-tcp-v1`). By default (`transport = "both"`), the master listens on both UDP and TCP on `listen_addr` and serves mixed QUIC/UDP (`quinn`) and TCP (`tokio-rustls` + `yamux`) slaves concurrently; each slave selects `transport = "quic"` (default) or `transport = "tcp"`. Master authorizes the peer key against a slave ACL and restricts that slave to configured central prefixes.
+- Transport: QUIC/UDP and/or TCP, both authenticated with mutual TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning (no session tickets/resumption, ALPN `arborsync-quic-v2` vs `arborsync-tcp-v2`). By default (`transport = "both"`), the master listens on both UDP and TCP on `listen_addr` and serves mixed QUIC/UDP (`quinn`) and TCP (`tokio-rustls` + `yamux`) slaves concurrently; each slave selects `transport = "quic"` (default) or `transport = "tcp"`. Master authorizes the peer key against a slave ACL and restricts that slave to configured central prefixes.
 - Metadata: Unix mode (type + perms + setuid/setgid/sticky), mtime, size. Ignore UID/GID.
 - Conflicts: CAS on content hash. Live path always converges to the CAS winner. The loser’s bytes are written under a reserved, unsynced sidecar. mtime is preserved metadata, never an arbiter.
 - Daemonized, Rust-only, no extra processes.
@@ -89,7 +89,7 @@ Config is TOML only.
 1. Slave `dev-alice` (ACL `/src`, `/docs`) has checkout `src` (`/src` → `/opt/projects/src`).
 2. Slave `backup-1` (ACL `/`) has checkout `src` (`/src` → `/opt/src`) and checkout `bak` (`/` → `/backup/central`) — same-slave central overlap.
 3. `/opt/projects/src/foo.rs` changes on alice/`src`. Alice updates that checkout’s index and sends `FileAnnounce { checkout_id = "src", ... }`.
-4. Master CAS-applies onto `central_root` + global index, `CasAccept`s alice/`src`, then announces to every other interested checkout. `backup-1`/`src` and `backup-1`/`bak` both apply. alice/`src` does not.
+4. Master CAS-applies onto `central_root` + global index, replies `TransferResult` (`Accepted`) to alice/`src`, then announces to every other interested checkout. `backup-1`/`src` and `backup-1`/`bak` both apply. alice/`src` does not.
 
 ---
 
@@ -140,7 +140,7 @@ public_keys = ["hex:…"]          # current, plus previous during rotation
 allowed_prefixes = ["/src", "/docs"]
 ```
 
-Handshake: mutual TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 leaf certificates (`CN=arborsync`), strict leaf SPKI pinning (no intermediates, no TLS 1.2, Ed25519 signatures only, no session tickets/resumption), and ALPN domain separation (`arborsync-quic-v1` on QUIC, `arborsync-tcp-v1` on TCP). After the handshake, each side has the peer’s verified 32-byte Ed25519 public key.
+Handshake: mutual TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 leaf certificates (`CN=arborsync`), strict leaf SPKI pinning (no intermediates, no TLS 1.2, Ed25519 signatures only, no session tickets/resumption), and ALPN domain separation (`arborsync-quic-v2` on QUIC, `arborsync-tcp-v2` on TCP). After the handshake, each side has the peer’s verified 32-byte Ed25519 public key.
 
 - Slave disconnects if the master’s SPKI key is not in `master_public_keys`.
 - Master checks the client’s SPKI key against its live-reloadable `PeerAllowlist` during TLS verification and maps it to `[[slaves]]`. Unknown key: rejected during handshake (`TransportError::UnauthorizedPeer`). `slave_id` in `Subscribe` must match that ACL row.
@@ -249,7 +249,7 @@ Because `FileMetadata` is an enum, directories carry no `size` or `content_hash`
 - Events: Create, Write, Remove, Rename, chmod/mtime (`Modify(Metadata)`).
 - **Rename:** if both `from` and `to` land in the same debounce window *and* both are inside the same checkout, announce `Rename`. Otherwise treat as Delete + Create.
 - **Rescan every 60 s** (configurable): full `stat` walk of the checkout (or `central_root`). Not “changed subtrees only” — the rescan exists because events were missed. Hash only on size/mtime mismatch or missing row. Directory hashes stay atomically consistent via the parent-indexed `children` table on every write batch; offline `arborsync recompute` (`index::recompute_all`) exists for manual index repair. Then reconcile with master. On the master, the watch thread surveys `central_root` off-actor (reading a consistent `redb` read snapshot) and submits confirmed rows to `Actor<Master>`. A path is deleted only when a later stat says it is gone. A surveyed row is written only when a later stat still matches.
-- **Echo suppression:** each side keeps `inflight: (checkout_id, canonical_path) → expected content_hash`. A watcher event whose current content hash equals `inflight` is ignored and the entry cleared. After apply, set the announced mtime *before* releasing inflight, so the write does not look like a new local edit.
+- **Echo handling & hash generations:** there is no time-based `inflight` suppression table. Applied writes update the local index atomically with disk, so subsequent watcher events matching the indexed `FileMetadata` (kind, size, mtime, mode, content hash) are idempotent no-ops while immediate real edits (such as a `chmod` or write right after apply) are never swallowed. Asynchronous off-actor hashes carry a per-path monotonic generation (`active_hash_gen`) bumped on every apply, delete, rename, or newer local event so delayed stale hash completions are discarded.
 - Never push a path whose local `FileNode` equals `last_synced`.
 
 ---
@@ -264,24 +264,25 @@ Master is the replica of record. The **winner** is whatever CAS commits on the m
 **Slave → master announce**
 
 ```
-FileAnnounce { checkout_id, path, new: FileMetadata, basis: Option<FileNode> }
+FileAnnounce { transfer_id, checkout_id, path, new: FileMetadata, basis: Option<FileNode> }
 ```
 
-`checkout_id` is the announcing checkout (slave → master) or the target checkout (master → slave). Master skips fan-out to the pair that just committed; it does not put origin fields on the wire.
+`checkout_id` is the announcing checkout (slave → master) or the target checkout (master → slave). Every slave-initiated transfer (`FileAnnounce`, `Delete`, `Rename`, `RecoveryPush`, `RecoveryDelete`) carries a unique `TransferId` echoed on any `SignatureRequest`, `BulkHeader`, and terminal `TransferResult`. Master skips fan-out to the pair that just committed; it does not put origin fields on the wire.
 
 - Create: `basis = None`; master accepts if the path is absent.
 - Update: master accepts if current `FileNode == basis`.
-- Success: master writes the file under `central_root` (atomic apply), updates index, recomputes ancestor `DirNode`s, replies `CasAccept { checkout_id, path, file_node: Some(...) }`, fans out one `FileAnnounce` per other interested checkout. The origin slave sets `last_synced` from `CasAccept`.
-- Failure: `CasReject { checkout_id, path, current }`. Slave writes its local bytes to the sidecar (if content differs), then pulls `current` onto the live path and sets `last_synced`.
+- Success: master writes the file under `central_root` (conditional atomic apply), updates index, recomputes ancestor `DirNode`s, replies `TransferResult { id, checkout_id, path, outcome: Accepted(Some(FileNode)) }`, fans out one `FileAnnounce` per other interested checkout. The origin slave sets `last_synced` from `Accepted`.
+- Conflict / rejection: `TransferResult { id, checkout_id, path, outcome: Rejected(current) }`. Slave writes its local bytes to the sidecar (if content differs), then pulls `current` onto the live path and sets `last_synced`.
+- Non-CAS terminal failure: `TransferResult { id, checkout_id, path, outcome: Failed(TransferFailure) }` (e.g. `MissingHash`, `KeepLive`, `DirNotEmpty`, `RecoveryInProgress`, `EpochUnapplied`), allowing the sender to settle the exact `TransferId` cleanly without guesswork or stale lock leaks.
 - `kind = Dir`: announce only, no bulk stream. `kind = Symlink`: bulk body is the target bytes (`Whole`).
 
 **Delete**
 
 ```
-Delete { checkout_id, path, basis: FileNode }
+Delete { transfer_id, checkout_id, path, basis: FileNode }
 ```
 
-Master accepts iff current `FileNode == basis`, then removes the path, replies `CasAccept { checkout_id, path, file_node: None }`, fans out `Delete` with that basis.
+Master accepts iff current `FileNode == basis`, then removes the path (kernel-atomic `rmdir` for steady-state empty dirs so unindexed children are never lost; atomic rename into `.arborsync-tmp/trash-*` for files/symlinks), replies `TransferResult` (`Accepted(None)`), fans out `Delete` with that basis.
 
 Replica delete on a slave: delete the live path only if local `FileNode == last_synced` (or `==` announced basis). If local content differs, sidecar the local bytes, then delete the live path (master won).
 
@@ -297,11 +298,11 @@ Same `FileAnnounce` / `Delete` with `origin` = master (no checkout) and `basis` 
 | content_hash differs | sidecar local, apply incoming |
 | content_hash same, meta differs | apply incoming meta |
 
-**Atomic apply:** stage into `{checkout_local}/.arborsync-tmp/<unique>` (same filesystem) with incremental `BLAKE3` (`BulkStage` → `VerifiedContent`), `fsync`, `rename` over the target, fsync parent, then commit the index batch (`META`, `CHILDREN`, `DIR_NODES`, `LAST_SYNCED`). Never patch in place. Directories: `create_dir_all` with mode; master deletes atomically rename into `.arborsync-tmp/trash-*` and parent-fsync before index commit and `CasAccept` (`apply::trash_live`), reclaiming off-actor (`MasterStep::ReclaimTrash`). Corrupt delta → request `Whole` once; still fail → leave last good live file, log, wait for next reconcile.
+**Atomic apply:** stage into `{checkout_local}/.arborsync-tmp/<unique>` (same filesystem) with incremental `BLAKE3` (`BulkStage` → `VerifiedContent`), `fsync`, apply via conditional filesystem mutations (`apply::mutate` / `apply::Mutation`) that verify live metadata expectations before publish and support rollback if index commit fails, fsync parent, then commit the index batch (`META`, `CHILDREN`, `DIR_NODES`, `LAST_SYNCED`). Never patch in place. Directories: `create_dir_all` with mode; steady-state empty directory deletes use kernel-atomic `rmdir` (returning `Rejected` if non-empty), while regular file/symlink deletes (and force-removes) atomically rename into `.arborsync-tmp/trash-*` and parent-fsync before index commit and `TransferResult` (`Accepted`), reclaiming off-actor (`MasterStep::ReclaimTrash`). Corrupt delta → request `Whole` once; still fail → leave last good live file, log, wait for next reconcile.
 
 **Sidecar path:** `{checkout_local}/.arborsync-conflicts/{canonical-relative}--{content_hash_hex[0..16]}`. Create parent dirs as needed. Never place conflict files beside the original under a syncable name.
 
-**Type change** (file ↔ dir ↔ symlink): one `FileAnnounce`. CAS on the old `FileNode`. Accept deletes then creates, one `commit_leaves` batch, one `CasAccept`. Fan-out uses the previous `FileNode` as basis. Master steady-state CAS and online recovery writes share one unified `WriteAuthority` (`SteadyCas` | `Recovery`) pipeline, and all core branching decisions live in pure zero-I/O functions in `core/src/rules.rs`.
+**Type change** (file ↔ dir ↔ symlink): one `FileAnnounce`. CAS on the old `FileNode`. Accept deletes then creates, one `commit_leaves` batch, one `TransferResult` (`Accepted`). Fan-out uses the previous `FileNode` as basis. Master steady-state CAS and online recovery writes share one unified `WriteAuthority` (`SteadyCas` | `Recovery`) pipeline, and all core branching decisions live in pure zero-I/O functions in `core/src/rules.rs`.
 
 **Same-slave central overlap:** apply per checkout independently. Origin checkout is skipped on fan-out; the other local copy is updated via announce, not by copying locally out-of-band.
 
@@ -313,7 +314,7 @@ There is no `latest-wins` / `local-wins` / `manual` policy knob and no `max_upda
 
 Recipient-driven. Never compute a forward delta against a cached snapshot of the other side.
 
-1. After a successful CAS decision (or a pull the slave already knows it wants), the **recipient** of bytes sends `SignatureRequest { checkout_id, path, want_hash, signature }` where `signature` is `copia`’s signature of the local basis, or empty if there is no basis / size < 4 KiB / first create / symlink / `encode_control` of that request would exceed 1 MiB. An empty signature means the sender must use `encoding = Whole`.
+1. After a successful CAS decision (or a pull the slave already knows it wants), the **recipient** of bytes sends `SignatureRequest { transfer_id, checkout_id, path, want_hash, signature }` where `signature` is `copia`’s signature of the local basis, or empty if there is no basis / size < 4 KiB / first create / symlink / `encode_control` of that request would exceed 1 MiB. An empty signature means the sender must use `encoding = Whole`.
 2. Sender replies on a **bulk stream**: raw file bytes (`Whole`), symlink target bytes (`Whole`), or a `copia` delta (`Delta`). Directories have no bulk transfer. The body is sent as chunks of at most 16 MiB. A whole-file apply writes each chunk to `.arborsync-tmp` and hashes that file. A chunk larger than 16 MiB is refused before that chunk is allocated. The logical body may be larger than 1 GiB.
 3. Recipient verifies BLAKE3 == `want_hash` before rename (`want_hash` is `content_hash`, not `FileNode`).
 
@@ -334,7 +335,7 @@ After `SubscribeAck`, every rescan interval, and on reconnect:
    - Both present, hashes differ → recurse if dir; if file, 3-way on `last_synced` (`rules::decide_child`):
      - local == last_synced, master != last_synced → pull;
      - local != last_synced, master == last_synced → announce CAS;
-     - both differ and local != master → announce CAS; expect `CasReject` or win; §8 handles the loser.
+     - both differ and local != master → announce CAS; expect `TransferResult` (`Rejected`) or win; §8 handles the loser.
 
 Active and sealed recovery epochs govern authority for overlapping prefixes (`rules::decide_under`): `Subscribe` is answered with `RecoveryState` before `SubscribeAck` whenever active or sealed epochs in `recovery_epochs` overlap the slave's checkouts, and slaves pipeline `EpochReport` immediately after `Subscribe`. Under an unapplied sealed epoch (`TreeAuthority::Restore`), slave-only paths are dropped locally (`DropLocal`, sidecaring only when live `content_hash` differs from stored last-synced content hash) and divergent files/symlinks pull central; brand-new non-empty checkouts with no history under the prefix quarantine until `arborsync recover adopt-central` or `recover push`. Under an active authorized source push (`TreeAuthority::PushSource`), the armed slave refuses central mutations and pushes creates/replaces (`RecoveryPush`) and deletes (`RecoveryDelete`). Convergence is proved via `RecoveryRootReport` and confirmed by `EpochCleared` (persisted in `slave_epochs` and `applied_recovery`). The operator runbook is in [`restoring.md`](restoring.md).
 
@@ -350,16 +351,37 @@ Master does **not** buffer updates for offline slaves. Reconnect + reconcile is 
 
 ```
 u32be length || bincode(Envelope)
-Envelope { version: u16 = 1, msg: ProtocolMessage }
+Envelope { version: u16 = 2, msg: ProtocolMessage }
 ```
 
 One long-lived bidirectional **control stream** (opened by the slave after handshake). **Bulk streams** are one unidirectional transfer each: a framed `BulkHeader`, then chunks of at most 16 MiB (`u32be len || bytes`) whose concatenation is `size` bytes followed by clean EOF. Do not put file bodies inside bincode.
 
-Transport version & protocol domain separation is enforced via TLS 1.3 ALPN: `arborsync-quic-v1` on QUIC/UDP and `arborsync-tcp-v1` on TCP. Mismatch → disconnect.
+Transport version & protocol domain separation is enforced via TLS 1.3 ALPN: `arborsync-quic-v2` on QUIC/UDP and `arborsync-tcp-v2` on TCP. Mismatch → disconnect.
 
 ```rust
 pub struct CheckoutRef { pub id: String, pub central: CanonicalPath }
 pub struct CheckoutAck { pub id: String, pub central: CanonicalPath, pub master_root: SubtreeRoot }
+pub struct TransferId(pub u64); // 0 = TransferId::NONE (master-originated fan-out / pulls)
+
+pub enum TransferFailure {
+    MissingHash, KeepLive, SizeMismatch { got: u64, want: u64 }, UnknownTransfer,
+    Wiping, DirNotEmpty, RecoveryInProgress, EpochUnapplied, InvalidRename,
+    InvalidRoot, OutsideCentral, ReservedName, NoSession, UnknownCheckout,
+    Other { code: String, message: String },
+}
+
+pub enum TransferOutcome {
+    Accepted(Option<FileNode>),      // None = delete
+    Rejected(Option<FileMetadata>),
+    Failed(TransferFailure),
+}
+
+pub struct TransferResult {
+    pub id: TransferId,
+    pub checkout_id: String,
+    pub path: CanonicalPath,
+    pub outcome: TransferOutcome,
+}
 
 pub enum ProtocolMessage {
     Subscribe { slave_id: String, checkouts: Vec<CheckoutRef> },
@@ -378,35 +400,43 @@ pub enum ProtocolMessage {
     },
 
     FileAnnounce {
+        transfer_id: TransferId,
         checkout_id: String,           // origin (slave→master) or target (master→slave)
         path: CanonicalPath,
         new: FileMetadata,
         basis: Option<FileNode>,       // None = create
     },
     Delete {
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         basis: FileNode,
     },
     Rename {
+        transfer_id: TransferId,
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
     },
-    CasAccept { checkout_id: String, path: CanonicalPath, file_node: Option<FileNode> }, // None = delete
-    CasReject { checkout_id: String, path: CanonicalPath, current: Option<FileMetadata> },
+    TransferResult(TransferResult),
 
-    SignatureRequest { checkout_id: String, path: CanonicalPath, want_hash: ContentHash, signature: Vec<u8> },
+    SignatureRequest {
+        transfer_id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        want_hash: ContentHash,
+        signature: Vec<u8>,
+    },
     Error { code: String, message: String },
     Disconnect { reason: String },
 
     // Online recovery & server-enforced epoch fencing:
     RecoveryState { entries: Vec<RecoveryEntry> },
     EpochReport { checkouts: Vec<CheckoutEpochReport>, claims: Vec<RecoveryClaim> },
-    RecoveryPush { checkout_id: String, epoch_id: EpochId, path: CanonicalPath, new: FileMetadata },
-    RecoveryDelete { checkout_id: String, epoch_id: EpochId, path: CanonicalPath, recursive: bool },
+    RecoveryPush { transfer_id: TransferId, checkout_id: String, epoch_id: EpochId, path: CanonicalPath, new: FileMetadata },
+    RecoveryDelete { transfer_id: TransferId, checkout_id: String, epoch_id: EpochId, path: CanonicalPath, recursive: bool },
     RecoveryRootReport { checkout_id: String, epoch_id: EpochId, path: CanonicalPath, root: Option<SubtreeRoot>, rescan_complete: bool },
     EpochCleared { checkout_id: String, epochs: Vec<ClearedEpoch> },
 }
@@ -414,6 +444,7 @@ pub enum ProtocolMessage {
 pub type DirEntry = DirChild; // wire form: { name, kind, node_hash }
 
 pub struct BulkHeader {
+    pub transfer_id: TransferId,
     pub path: CanonicalPath,
     pub checkout_id: String,
     pub want_hash: ContentHash,
@@ -431,7 +462,7 @@ Paths in every message are canonical. `checkout_id` is required on slave-scoped 
 ### 12. Transport
 
 - Transports (`core/src/transport/{mod,tls,tcp,framing}.rs`): master defaults to `transport = "both"` (binding both UDP and TCP on `listen_addr` so QUIC/UDP and TCP slaves connect concurrently on the same port), and can also be restricted to `"quic"` or `"tcp"`. Slaves select `transport = "quic"` (default, UDP via `quinn` 0.11 with `rustls-ring`) or `transport = "tcp"` (`tokio-rustls` 0.26 + `yamux` 0.13 with 1-byte stream kind tags `BI`/`UNI`/`PING`).
-- Security: mutual TLS 1.3 (`rustls` 0.23 + `ring`) with deterministic self-signed X.509v3 Ed25519 certificates, strict leaf SPKI pinning, ALPN domain separation (`arborsync-quic-v1` vs `arborsync-tcp-v1`), no TLS 1.2, no session tickets/resumption, no shared PSK, and no 0-RTT.
+- Security: mutual TLS 1.3 (`rustls` 0.23 + `ring`) with deterministic self-signed X.509v3 Ed25519 certificates, strict leaf SPKI pinning, ALPN domain separation (`arborsync-quic-v2` vs `arborsync-tcp-v2`), no TLS 1.2, no session tickets/resumption, no shared PSK, and no 0-RTT.
 - Listen: UDP and TCP (`both`, default), UDP only (`quic`), or TCP only (`tcp`), default `0.0.0.0:8443`.
 - Slave verifies master leaf SPKI against `master_public_keys`; master verifies client leaf SPKI against its live-reloadable `PeerAllowlist` and maps the key → ACL.
 - Unknown keys, failed handshakes, and `slave_id` mismatches are disconnects, rate-limited per source IP (`AttemptLimiter`). A checkout `central` outside `allowed_prefixes` is `SubscribeReject` (not a disconnect and not a rate-limit hit).
@@ -485,12 +516,13 @@ impl RedbWriteBatch<'_> {
 
 A metadata change, its parent-indexed `children` updates, its ancestor `dir_nodes` updates, and `last_synced` commit atomically inside **one** `write_batch` transaction (`commit_leaves`, `commit_leaves_with_dirs`, `rename_subtree`).
 
-**Tables (8):**
+**Tables (9):**
 - `meta` (`(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)`, `META_SCHEMA_VERSION = 2`);
 - `dir_nodes` (`(ck, path)` → 32-byte `DirNode`);
 - `children` (`(ck, parent_path, child_name)` → `u8 EntryKind || 32-byte FileNode/DirNode`, updated atomically with `meta` and `dir_nodes`; backfilled once on open if empty while `meta` is non-empty);
 - `last_synced` (`(ck, path)` → 32-byte `FileNode`, or 64 bytes `FileNode || content_hash`);
 - `recovery_epochs` (master: canonical prefix → `MasterRecoveryMark`: `Replacing`, `Recovering`, or `Sealed` with 128-bit `EpochId` and monotonic `seq`, plus `\0next_seq`);
+- `recovery_intents` (master: canonical prefix → durable pre-mutation recovery write/delete intent, cleared atomically inside the index `write_batch` alongside `recovery_epochs.has_writes` or resolved safely on reopen after crash so partial writes can never be silently treated as clean aborts);
 - `slave_epochs` (master: `(slave_id, checkout_id, prefix)` → `SlaveEpochRecord` for server-side clearance verification);
 - `applied_recovery` (slave: `(ck, prefix)` → `AppliedEpochRecord`);
 - `source_recovery` (slave: `ck` → `SourceRecovery` push-only shield persisted across disconnects and restarts).
@@ -629,7 +661,7 @@ Items 1–8 below are in `arborsync-core` and the `arborsync` binary.
 
 1. ✅ `core`: `FileMetadata` enum (`File | Dir | Symlink`, schema v2), path-Merkle encode/hash, pure zero-I/O decision rules (`rules.rs`), `RedbStorage` (with parent-indexed `CHILDREN` table), frame codec, canonical-path helpers, local-overlap check. Reserved names are dropped on local watch and rescan, and rejected on the wire.
 2. ✅ `keygen` + config parse/validate (Ed25519 pins, ACL, checkouts).
-3. ✅ Master: `Actor<Master>` + `MasterStep`, watch `central_root`, index, TLS 1.3 mTLS accept over QUIC/UDP and TCP (`yamux`), ACL, Subscribe, unified `WriteAuthority` CAS/recovery apply, atomic `trash_live` delete-before-reclaim, fan-out, log public pin at startup.
+3. ✅ Master: `Actor<Master>` + `MasterStep`, watch `central_root`, index, TLS 1.3 mTLS accept over QUIC/UDP and TCP (`yamux`), ACL, Subscribe, unified `WriteAuthority` CAS/recovery apply with conditional filesystem mutations (`apply::mutate`), atomic delete-before-reclaim, transactional `recovery_intents`, fan-out, log public pin at startup.
 4. ✅ Slave: `Actor<Slave>` + `SlaveStep`, TLS 1.3 connect with SPKI pin check, Subscribe, per-checkout watch, outbound scheduler, announce, apply, sidecar, log public pin at startup.
 5. ✅ Bulk `copia` streams; whole-file streaming fallback. Senders stream open regular files directly via `FulfillJob` → `PreparedFulfill` (`BulkSource::File`, 256 KiB chunks); receivers stream whole-file chunks (`<= 16 MiB`) directly into `.arborsync-tmp` with incremental `BLAKE3` (`BulkStage` → `VerifiedContent`), inline-verify small symlinks (`<= 8 KiB`), or stage deltas (`<= 16 MiB`) against a basis snapshot. Bodies larger than 1 GiB still sync with bounded RAM.
 6. ✅ Reconcile walk + rescan + reconnect.
@@ -652,24 +684,24 @@ Items 1–8 below are in `arborsync-core` and the `arborsync` binary.
 | ✅ | §6 / §7 hash only on size/mtime miss | `inspect_for_hash` reuses `content_hash` for a regular file when kind, size, and mtime match (mode is not a miss; fresh mode is kept). Symlinks always re-read target (recording `SYMLINK_MODE = 0o120777`); directories always re-collect. |
 | ✅ | §7 event kinds and same-window `Rename` | `notify-debouncer-full` 0.5 keeps Create, Write, Remove, Rename, and `Modify(Metadata)` (also used for config reload). Same-window same-checkout rename is one `ProtocolMessage::Rename`, applied via `fs::rename` + atomic `index::rename_subtree`. Unpaired or cross-checkout rename stays Delete plus Create. |
 | ✅ | §7 a `Remove` stats before delete | Master and slave treat a `Remove` whose path still exists (`still_present`) as a write, avoiding spurious deletes when tools like `git checkout` unlink and recreate inside one debounce window. |
-| ✅ | §7 / §8 slave outbound scheduler serializes conflicting CAS ops | `Slave` ingests debounced watcher batches atomically (`plan_local_batch`) into `core/src/slave/outbound.rs` (`dirty` top-down set, `rename_hints`, and hierarchical `OutboundOp` claims: `Point` lock for directory announces so children pipeline; `Subtree` lock for files, symlinks, in-flight hashes, deletes, and renames). `pump_outbound` dispatches unblocked rename hints first and dirty paths shallowest-depth-first, re-pumping on `CasAccept`, `CasReject`, hash completion, inbound apply completion, and `missing_hash` fulfill aborts. |
-| ✅ | §7 inflight before apply | Armed before the live `rename` / `mkdir` / meta apply and disarmed if that apply fails. Files, symlinks, dirs (`ContentHash::ZERO`), and meta-only apply all arm. |
+| ✅ | §7 / §8 slave outbound scheduler serializes conflicting CAS ops | `Slave` ingests debounced watcher batches atomically (`plan_local_batch`) into `core/src/slave/outbound.rs` (`dirty` top-down set, `rename_hints`, and a checkout-scoped hierarchical path lock trie `CheckoutLockTrie` / `PathLockIndex`: `Point` lock for directory announces so children pipeline; `Subtree` lock for files, symlinks, in-flight hashes, inbound pending applies/pulls, deletes, and renames). `pump_outbound` dispatches unblocked rename hints first and dirty paths shallowest-depth-first, re-pumping on `TransferResult` (`Accepted`/`Rejected`/`Failed` including `MissingHash` and `KeepLive`), hash completion, and inbound apply completion. |
+| ✅ | §7 idempotent echo handling & hash generations | No time-based `inflight` suppression table. Applied writes commit disk + index atomically so matching watcher echoes are idempotent no-ops while immediate real edits (`chmod` / writes) are never swallowed; per-path monotonic hash generations (`active_hash_gen`) discard delayed stale off-actor hashes. |
 | ✅ | §8 pure protocol rules & live chaos proof | `core/src/rules.rs` consolidates pure zero-I/O protocol decisions (`decide_cas`, `decide_incoming`, `decide_master_won_delete`, `decide_rename`, `should_retry_dir_mtime_cas`, `decide_under`, `decide_child`, `roots_match_for_checkout`, `route_rename_fanout`, `route_delete_fanout`), executed directly by production `Master`/`Slave` and verified by `core/tests/chaos_proof.rs` across 30 adversarial schedules. |
-| ✅ | §8 bulk finish re-checks CAS & authority | `on_announce` records `WriteAuthority` (`SteadyCas` or `Recovery`) on pending applies. `finish_apply_bulk` re-checks authority and `decide_cas` against the live `FileNode` before publish. A losing concurrent bulk gets `CasReject` and does not overwrite the winner. |
+| ✅ | §8 bulk finish re-checks CAS & authority | `on_announce` records `WriteAuthority` (`SteadyCas` or `Recovery`) and `TransferId` on pending applies. `finish_apply_bulk` re-checks authority and `decide_cas` against the live `FileNode` before conditional publish. A losing concurrent bulk gets `TransferResult` (`Rejected`) and does not overwrite the winner. |
 | ✅ | §8 directory CAS | Live directories CAS on `FileNode` like files (create, meta update, delete). `last_synced` stores that `FileNode`. `should_retry_dir_mtime_cas` allows at most one retry on directory mtime-only drift. Mode or mtime `PermissionDenied` on an existing directory is a warn, not a session error. |
-| ✅ | §8 type change in one master transaction | One `FileAnnounce`. CAS on the old `FileNode`. Delete then create in the accept, one `commit_leaves` batch, one `CasAccept`. Fan-out `FileAnnounce` with previous `FileNode` as basis. |
-| ✅ | §8 sidecar only for the content-hash loser | Slave announce apply, `CasReject`, and incoming `Delete` sidecar only when content differs (`decide_incoming`, `decide_master_won_delete`). Master `publish` does not sidecar a successful replace. |
-| ✅ | §8 atomic delete-before-reclaim | Master deletes atomically rename the live entry into `.arborsync-tmp/trash-*` and fsync its parent via `apply::trash_live` *before* committing the index and returning `CasAccept` (rolling back via `restore_trash` if index commit fails), then return `MasterStep::ReclaimTrash` for off-actor recursive removal via `reclaim_trash`. Startup wipes `.arborsync-tmp/`, so a crash before cleanup cannot resurrect the deleted path. |
+| ✅ | §8 type change in one master transaction | One `FileAnnounce`. CAS on the old `FileNode`. Delete then create in the accept, one `commit_leaves` batch, one `TransferResult` (`Accepted`). Fan-out `FileAnnounce` with previous `FileNode` as basis. |
+| ✅ | §8 sidecar only for the content-hash loser | Slave announce apply, `TransferResult` (`Rejected`), and incoming `Delete` sidecar only when content differs (`decide_incoming`, `decide_master_won_delete`). Master `publish` does not sidecar a successful replace. |
+| ✅ | §8 conditional mutations & atomic delete-before-reclaim | `apply::mutate` enforces verified metadata preconditions (`Mutation::Create`, `Replace`, `Remove`, `Rename`, `ForceInstall`, `ForceRemove`) with rollback on index commit failure. Steady-state empty directory deletes use kernel-atomic `rmdir` (preserving unindexed children); regular file/symlink deletes atomically rename into `.arborsync-tmp/trash-*` and parent-fsync *before* committing the index and returning `TransferResult` (`Accepted`), then return `MasterStep::ReclaimTrash` for off-actor removal. Startup wipes `.arborsync-tmp/`, so a crash before cleanup cannot resurrect the deleted path. |
 | ✅ | §8 symlink-safe permission widening | Widening read-only parent/target directories during apply or delete uses `fchmodat`/`fstatat` with `AT_SYMLINK_NOFOLLOW`, and on Linux `O_PATH \| O_NOFOLLOW \| O_DIRECTORY` + `/proc/self/fd/<fd>` chmod for zero-TOCTOU safety. |
-| ✅ | §9 streaming bulk & bounded RAM | Senders prepare `FulfillJob` → `PreparedFulfill` (`BulkSource::File` streams regular files in 256 KiB chunks; missing/changed files answer `Error { code: "missing_hash", .. }`). Receivers stream whole files directly into `.arborsync-tmp` (`BulkStage` → `VerifiedContent`) with incremental `BLAKE3`, inline-verify symlinks `<= 8 KiB`, or stage deltas (`<= MAX_DELTA_BYTES = 16 MiB`) against a basis snapshot. |
+| ✅ | §9 streaming bulk & bounded RAM | Senders prepare `FulfillJob` → `PreparedFulfill` (`BulkSource::File` streams regular files in 256 KiB chunks; missing/changed files answer `TransferResult` (`Failed(TransferFailure::MissingHash)`), and no-op live matches answer `Failed(TransferFailure::KeepLive)`). Receivers stream whole files directly into `.arborsync-tmp` (`BulkStage` → `VerifiedContent`) with incremental `BLAKE3`, inline-verify symlinks `<= 8 KiB`, or stage deltas (`<= MAX_DELTA_BYTES = 16 MiB`) against a basis snapshot. |
 | ✅ | §9 / §11 signature fits the control frame | `signature_request` skips delta when basis is `< MIN_DELTA_BASIS` (4 KiB), `> MAX_DELTA_BASIS`, symlink, or when `encode_control` would exceed 1 MiB, falling back cleanly to `Whole`. Signature errors log and fall back to `Whole`. |
 | ✅ | §10 / §11 DirList fits the control frame | `list_children_page` / `page_dir_list` reads direct children from `CHILDREN` and splits listings under `MAX_DIR_LIST_PAYLOAD` (`MAX_CONTROL_FRAME / 4`) with `more` + cursor `after`. |
 | ✅ | §11 cancel-safe reads & bounded bulk admission | `ControlReader` buffers partial reads in a cursor-based `ControlBuffer` (shrinking back to 64 KiB). `accept_bulk_with_permit` acquires an `OwnedSemaphorePermit` (`MAX_INBOUND_BULK = 16`) before `accept_uni`, then spawns `receive_bulk_stream` off the session `select!`. |
 | ✅ | §10 `SubscribeReject` | Slave stores `denied_centrals`, omits those centrals on retry, and hangs up only if none remain. Cleared on checkout or pin reload. |
 | ✅ | §10 slave-only directory walk | `on_dir_list` follows `AnnounceCreate` / `AnnounceCas` of a directory with `DirListRequest` for that path so nested leftover files announce in the same session. |
-| ✅ | §11 single-owner actors, control writers & protocol `reask_idle` | Both daemons run `Actor<Master>` / `Actor<Slave>` (`src/actor.rs`) with shared helpers (`src/daemon.rs`), dedicated control writer tasks (slave prioritizes `urgent_tx` for `CasReject` pulls and recovery control ahead of walk announces), and off-actor `SignatureJob`/`FulfillJob`/`ReclaimTrash`. Master's protocol-driven `plan_reask_idle` (`reask_idle`) re-asks idle pending origin-bytes rows after one `reask_interval` without telemetry. Late bulks whose pending row cleared still apply if live bytes match `want_hash`. |
-| ✅ | §7 / §10 slave crawl yields | `SubscribeAck` rescan and leftover `DirListResponse` pages step `STEP_BUDGET = 64` entries per turn; rescan `lstat` runs off-actor, hashed announces batch up to 64 into one `commit_leaves` transaction, and `DirListRequest` tracks per-page `CasAccept` counts so stale pages do not delete freshly accepted files. |
-| ✅ | §12 dual QUIC/TCP TLS 1.3 transport | `core/src/transport/{mod,tls,tcp,framing}.rs` provides `Listener`/`Incoming`/`ClientEndpoint`/`Connection`/`SendStream`/`RecvStream` over `quinn` (`rustls-ring`) and `tokio-rustls` + `yamux`, sharing mutual TLS 1.3 Ed25519 SPKI pinning, ALPN domain separation (`arborsync-quic-v1` vs `arborsync-tcp-v1`), 10 s keep-alive, and 30 s idle timeout. |
+| ✅ | §11 single-owner actors, control writers & protocol `reask_idle` | Both daemons run `Actor<Master>` / `Actor<Slave>` (`src/actor.rs`) with shared helpers (`src/daemon.rs`), dedicated control writer tasks (slave prioritizes `urgent_tx` for `TransferResult` (`Rejected`) pulls and recovery control ahead of walk announces), and off-actor `SignatureJob`/`FulfillJob`/`ReclaimTrash`. Master's protocol-driven `plan_reask_idle` (`reask_idle`) re-asks idle pending origin-bytes rows after one `reask_interval` without telemetry. Late bulks whose pending row cleared still apply if live bytes match `want_hash`. |
+| ✅ | §7 / §10 slave crawl yields | `SubscribeAck` rescan and leftover `DirListResponse` pages step `STEP_BUDGET = 64` entries per turn; rescan `lstat` runs off-actor, hashed announces batch up to 64 into one `commit_leaves` transaction, and `DirListRequest` tracks per-page `Accepted` counts so stale pages do not delete freshly accepted files. |
+| ✅ | §12 dual QUIC/TCP TLS 1.3 transport | `core/src/transport/{mod,tls,tcp,framing}.rs` provides `Listener`/`Incoming`/`ClientEndpoint`/`Connection`/`SendStream`/`RecvStream` over `quinn` (`rustls-ring`) and `tokio-rustls` + `yamux`, sharing mutual TLS 1.3 Ed25519 SPKI pinning, ALPN domain separation (`arborsync-quic-v2` vs `arborsync-tcp-v2`), 10 s keep-alive, and 30 s idle timeout. |
 | ✅ | §12 one live connection per `slave_id` | Replacing a session closes the previous `Connection` and signals the old task; `SessionGuard` detaches the session on exit without disturbing a replacement session's roster entry. |
 | ➖ | §14 `quic_*` / `reconnect_*` | Not struct fields. Reconnect backoff is hardcoded (1 s, doubling, cap 60 s). |
 | ✅ | Backpressure (`set_writable`) | `flush_outbox` sets `writable = false` when a polled batch exceeds `OUTBOX_BACKPRESSURE` (32), dropping excess fan-out and incrementing `fanout_dropped`; priority recovery frames (`RecoveryState`, `EpochCleared`) bypass fan-out backpressure. |
@@ -683,7 +715,7 @@ Items 1–8 below are in `arborsync-core` and the `arborsync` binary.
 | ✅ | §3 path safety (`confine_host`) | `confine_host` canonicalizes each existing ancestor and returns `PathError::EscapesRoot` when an ancestor leaves the root. Apply, ancestor mkdir, delete, and rename use it. |
 | ✅ | §7 slave watcher death rescans | If `watch_checkout` returns `Err` or `WatchCommand::Restart`, the watcher thread logs (on `Err`), backs off 1 s, and re-arms with a fresh rescan. |
 | ✅ | `arborsync restore` | `arborsync restore --config PATH --source DIR [--prefix CANONICAL] [--pretend]` copies one prefix from a directory into central while stopped, commits in one `commit_leaves_with_dirs` batch, and seals `recovery_epochs`. `--pretend` writes nothing and prints paths a slave holding `--source` would pull. See [`restoring.md`](restoring.md). |
-| ✅ | `arborsync recover` | Online two-key authoritative slave recovery over QUIC/TCP + local Unix `control_socket` (`control.sock`, mode `0600`). Authoritative slave persists a push-only shield (`source_recovery`), pushes creates/replaces/recursive deletes under `TreeAuthority::PushSource`, and supports `push`, `cancel`, `adopt-central`, `start` (`--wait`, `--include-connected-slaves`, `--replace`, `--token`, `--timeout`), `abort` (`--seal-partial`, `--resume-steady`), `status`, `wait`, and `epochs`. Master shares one `WriteAuthority` pipeline, rejects non-authoritative overlapping writes (`recovery_in_progress`), pauses central watch/rescan on `prefix`, fans out live updates, immediately auto-seals on Merkle convergence, and enforces server-side epoch fencing (`epoch_unapplied`) with dual verification (`slave_epochs` + `applied_recovery`) plus quarantine (`adopt-central`) for brand-new non-empty checkouts. See [`restoring.md`](restoring.md). |
+| ✅ | `arborsync recover` | Online two-key authoritative slave recovery over QUIC/TCP + local Unix `control_socket` (`control.sock`, mode `0600`). Authoritative slave persists a push-only shield (`source_recovery`) and drives recovery state through unified `SourceState` + `PathPolicy` (`core/src/slave/recovery.rs`), pushing creates/replaces/recursive deletes under `TreeAuthority::PushSource`, and supports `push`, `cancel`, `adopt-central`, `start` (`--wait`, `--include-connected-slaves`, `--replace`, `--token`, `--timeout`), `abort` (`--seal-partial`, `--resume-steady`), `status`, `wait`, and `epochs`. Master shares one `WriteAuthority` pipeline with durable `recovery_intents` and transactional `has_writes` accounting, rejects non-authoritative overlapping writes (`recovery_in_progress`), pauses central watch/rescan on `prefix`, fans out live updates, immediately auto-seals on Merkle convergence, and enforces server-side epoch fencing (`epoch_unapplied`) with dual verification (`slave_epochs` + `applied_recovery`) plus quarantine (`adopt-central`) for brand-new non-empty checkouts. See [`restoring.md`](restoring.md). |
 | ✅ | New file inside a new directory reaches the peer | `note_changed` on a ready directory walks children already on disk into the same `HashPlan` (`plan_existing_children` on master and slave). See [`fuzzing.md`](fuzzing.md). |
 
 Topic documents:

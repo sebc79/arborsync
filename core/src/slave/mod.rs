@@ -55,7 +55,7 @@ struct StagedAnnounce {
 pub enum Reply {
     Send(Vec<ProtocolMessage>),
     Hangup { reason: String },
-    Bulk(BulkTransfer),
+    Bulk(Box<BulkTransfer>),
 }
 
 /// Unified outcome of one inbound control message on [`Slave`].

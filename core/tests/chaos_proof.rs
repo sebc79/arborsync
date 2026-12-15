@@ -1020,26 +1020,52 @@ fn online_delete_and_master_trash_crash_restart_prevent_resurrection() {
     c.quiesce_and_assert_converged(30);
     assert!(!c.central_root.join("src/tree").exists() && !alice_src.join("tree").exists() && !bob_src.join("tree").exists());
 
-    // Crash-restart after prepare_delete before trash reclaim.
-    c.local_write(Target::Slave(ALICE, "src"), &p("/src/crash_dir"), WriteKind::Dir);
+    // Crash-restart after regular-file delete moves the entry to trash, before trash reclaim.
+    c.local_write(
+        Target::Slave(ALICE, "src"),
+        &p("/src/crash_file"),
+        WriteKind::File(b"trash-before-crash"),
+    );
     c.quiesce_and_assert_converged(20);
-    fs::remove_dir(alice_src.join("crash_dir")).unwrap();
-    fs::remove_dir(bob_src.join("crash_dir")).unwrap();
-    let dir_m = c.master().meta(&p("/src/crash_dir")).unwrap().unwrap();
+    fs::remove_file(alice_src.join("crash_file")).unwrap();
+    fs::remove_file(bob_src.join("crash_file")).unwrap();
+    let file_m = c.master().meta(&p("/src/crash_file")).unwrap().unwrap();
     let MasterStep::ReclaimTrash { trash, .. } = c
         .master_mut()
-        .step_session(None, ALICE, delete_msg("src", "/src/crash_dir", file_node(&dir_m)))
+        .step_session(None, ALICE, delete_msg("src", "/src/crash_file", file_node(&file_m)))
         .unwrap()
     else {
-        panic!("expected MasterStep::ReclaimTrash");
+        panic!("expected MasterStep::ReclaimTrash for regular file delete");
     };
-    assert!(trash.exists() && !c.central_root.join("src/crash_dir").exists());
+    assert!(trash.exists() && !c.central_root.join("src/crash_file").exists());
 
     c.crash_restart_master();
     assert!(!trash.exists() && !c.central_root.join(RESERVED_TMP).exists());
-    assert!(c.master().meta(&p("/src/crash_dir")).unwrap().is_none());
+    assert!(c.master().meta(&p("/src/crash_file")).unwrap().is_none());
     c.quiesce_and_assert_converged(30);
-    assert!(!c.central_root.join("src/crash_dir").exists());
+    assert!(!c.central_root.join("src/crash_file").exists());
+
+    // Steady-state empty directory delete uses kernel-atomic rmdir directly (no trash reclaim).
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/empty_dir"), WriteKind::Dir);
+    c.quiesce_and_assert_converged(20);
+    fs::remove_dir(alice_src.join("empty_dir")).unwrap();
+    fs::remove_dir(bob_src.join("empty_dir")).unwrap();
+    let dir_m = c.master().meta(&p("/src/empty_dir")).unwrap().unwrap();
+    let MasterStep::Reply(MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+        outcome: TransferOutcome::Accepted(None),
+        ..
+    }))) = c
+        .master_mut()
+        .step_session(None, ALICE, delete_msg("src", "/src/empty_dir", file_node(&dir_m)))
+        .unwrap()
+    else {
+        panic!("expected direct MasterStep::Reply Accepted(None) for empty dir rmdir");
+    };
+    assert!(!c.central_root.join("src/empty_dir").exists());
+    assert!(!c.central_root.join(RESERVED_TMP).exists());
+    assert!(c.master().meta(&p("/src/empty_dir")).unwrap().is_none());
+    c.quiesce_and_assert_converged(30);
+    assert!(!c.central_root.join("src/empty_dir").exists());
 
     // Late-joining reconcile-pulled dir delete vs concurrent master child create.
     c.disconnect_slave(BOB);
