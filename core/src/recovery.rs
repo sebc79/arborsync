@@ -128,6 +128,20 @@ impl MasterRecoveryMark {
     }
 }
 
+/// Durable write intent persisted before a destructive recovery write hits
+/// central disk while `writes_applied == 0`.
+///
+/// Cleared atomically inside the same redb transaction that commits the index
+/// update and increments `writes_applied`. If the master crashes between the
+/// filesystem mutation and the DB commit, startup resolves the intent against
+/// disk and online/offline `AbortPolicy::CleanOnly` refuses to treat the
+/// recovery as untouched.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryWriteIntent {
+    pub epoch_id: EpochId,
+    pub path: CanonicalPath,
+}
+
 /// Persisted master-side clearance record for one `(slave_id, checkout_id, prefix)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlaveEpochRecord {

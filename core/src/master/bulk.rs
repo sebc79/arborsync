@@ -247,10 +247,16 @@ impl Master {
                     },
                     WriteAuthority::Recovery { .. } => apply::Mutation::ForceInstall(prepared),
                 };
+                let wrote_intent =
+                    self.persist_recovery_intent_if_clean(&entry.extra.authority, &entry.path)?;
                 let committed =
                     match apply::mutate(&self.central_root, &entry.path, mutation, None)? {
                         apply::MutationResult::Applied(committed) => committed,
                         apply::MutationResult::Diverged(obs) => {
+                            self.clear_recovery_intent_if_clean(
+                                &entry.extra.authority,
+                                wrote_intent,
+                            )?;
                             return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
                                 reply_id,
                                 entry.checkout_id,
@@ -259,23 +265,13 @@ impl Master {
                             )));
                         }
                     };
-                let db_res = self
-                    .index_ancestors(&entry.path)
-                    .and_then(|()| {
-                        self.commit(
-                            &entry.extra.origin,
-                            &entry.path,
-                            Some(&entry.new),
-                            live.as_ref(),
-                        )
-                    })
-                    .and_then(|()| match &entry.extra.authority {
-                        WriteAuthority::Recovery { prefix, .. } => {
-                            self.bump_recovery_writes(prefix)
-                        }
-                        WriteAuthority::SteadyCas { .. } => Ok(()),
-                    });
-                if let Err(err) = db_res {
+                if let Err(err) = self.commit_applied_write(
+                    &entry.extra.origin,
+                    &entry.path,
+                    &entry.new,
+                    live.as_ref(),
+                    &entry.extra.authority,
+                ) {
                     committed.rollback();
                     return Err(err);
                 }

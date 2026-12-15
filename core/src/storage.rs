@@ -9,7 +9,10 @@ use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, EntryName};
-use crate::recovery::{AppliedEpochRecord, MasterRecoveryMark, SealedEpoch, SlaveEpochRecord, SourceRecovery};
+use crate::recovery::{
+    AppliedEpochRecord, EpochId, MasterRecoveryMark, RecoveryWriteIntent, SealedEpoch,
+    SlaveEpochRecord, SourceRecovery,
+};
 
 /// Layout of a stored `meta` value. Bumped when the row encoding changes.
 const META_SCHEMA_VERSION: u16 = 2;
@@ -67,6 +70,7 @@ const RECOVERY_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rec
 const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_epochs");
 const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
 const SOURCE_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("source_recovery");
+const RECOVERY_INTENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_intents");
 
 const RECOVERY_SEQ_KEY: &[u8] = b"\0next_seq";
 
@@ -150,6 +154,7 @@ impl RedbStorage {
             SLAVE_EPOCHS,
             APPLIED_RECOVERY,
             SOURCE_RECOVERY,
+            RECOVERY_INTENTS,
         ] {
             txn.open_table(table)?;
         }
@@ -339,6 +344,8 @@ impl RedbStorage {
             let mut table = txn.open_table(RECOVERY_EPOCHS)?;
             let encoded = encode_bincode(mark)?;
             table.insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
+            txn.open_table(RECOVERY_INTENTS)?
+                .remove(prefix.as_str().as_bytes())?;
         }
         txn.commit()?;
         Ok(())
@@ -348,8 +355,71 @@ impl RedbStorage {
         let txn = self.db.begin_write()?;
         txn.open_table(RECOVERY_EPOCHS)?
             .remove(prefix.as_str().as_bytes())?;
+        txn.open_table(RECOVERY_INTENTS)?
+            .remove(prefix.as_str().as_bytes())?;
         txn.commit()?;
         Ok(())
+    }
+
+    pub fn put_recovery_intent(
+        &self,
+        prefix: &CanonicalPath,
+        intent: &RecoveryWriteIntent,
+    ) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(RECOVERY_INTENTS)?;
+            let encoded = encode_bincode(intent)?;
+            table.insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_recovery_intent(&self, prefix: &CanonicalPath) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(RECOVERY_INTENTS)?
+            .remove(prefix.as_str().as_bytes())?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn recovery_intent(
+        &self,
+        prefix: &CanonicalPath,
+    ) -> Result<Option<RecoveryWriteIntent>, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(RECOVERY_INTENTS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        table
+            .get(prefix.as_str().as_bytes())?
+            .map(|value| decode_bincode(value.value()))
+            .transpose()
+    }
+
+    pub fn list_recovery_intents(
+        &self,
+    ) -> Result<Vec<(CanonicalPath, RecoveryWriteIntent)>, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(RECOVERY_INTENTS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut out = Vec::new();
+        for row in table.iter()? {
+            let (key, value) = row?;
+            let raw = std::str::from_utf8(key.value())
+                .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
+            let path = CanonicalPath::parse(raw)
+                .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
+            out.push((path, decode_bincode(value.value())?));
+        }
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(out)
     }
 
     /// Atomically allocate the next globally monotonic recovery sequence number
@@ -381,6 +451,8 @@ impl RedbStorage {
             table.insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
             let following = next_seq.saturating_add(1);
             table.insert(RECOVERY_SEQ_KEY, following.to_le_bytes().as_slice())?;
+            txn.open_table(RECOVERY_INTENTS)?
+                .remove(prefix.as_str().as_bytes())?;
             mark
         };
         txn.commit()?;
@@ -430,6 +502,8 @@ impl RedbStorage {
             if next_seq > current_next {
                 table.insert(RECOVERY_SEQ_KEY, next_seq.to_le_bytes().as_slice())?;
             }
+            txn.open_table(RECOVERY_INTENTS)?
+                .remove(prefix.as_str().as_bytes())?;
         }
         if let Some((slave_id, checkout_id)) = source {
             let mut slave_table = txn.open_table(SLAVE_EPOCHS)?;
@@ -780,6 +854,8 @@ pub struct RedbWriteBatch<'txn> {
     dir_nodes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     children: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    recovery_epochs: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    recovery_intents: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
 }
 
 impl<'txn> RedbWriteBatch<'txn> {
@@ -790,6 +866,8 @@ impl<'txn> RedbWriteBatch<'txn> {
             dir_nodes: None,
             children: None,
             last_synced: None,
+            recovery_epochs: None,
+            recovery_intents: None,
         }
     }
 
@@ -827,6 +905,30 @@ impl<'txn> RedbWriteBatch<'txn> {
             self.last_synced = Some(self.txn.open_table(LAST_SYNCED)?);
         }
         Ok(self.last_synced.as_mut().expect("last_synced table opened"))
+    }
+
+    fn recovery_epochs_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.recovery_epochs.is_none() {
+            self.recovery_epochs = Some(self.txn.open_table(RECOVERY_EPOCHS)?);
+        }
+        Ok(self
+            .recovery_epochs
+            .as_mut()
+            .expect("recovery_epochs table opened"))
+    }
+
+    fn recovery_intents_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.recovery_intents.is_none() {
+            self.recovery_intents = Some(self.txn.open_table(RECOVERY_INTENTS)?);
+        }
+        Ok(self
+            .recovery_intents
+            .as_mut()
+            .expect("recovery_intents table opened"))
     }
 
     pub fn get_meta(
@@ -1047,6 +1149,76 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_meta(ck, path)?;
         self.del_dir_node(ck, path)?;
         self.del_last_synced(ck, path)
+    }
+
+    pub fn delete_recovery_intent(
+        &mut self,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.recovery_intents_table()?
+            .remove(prefix.as_str().as_bytes())?;
+        Ok(())
+    }
+
+    /// Inside the active index write transaction, increment `writes_applied` on
+    /// `RECOVERY_EPOCHS[prefix]` when it is `Recovering` for `expected_epoch_id`,
+    /// delete `RECOVERY_INTENTS[prefix]`, and return the updated mark.
+    pub fn bump_recovery_writes_and_clear_intent(
+        &mut self,
+        prefix: &CanonicalPath,
+        expected_epoch_id: EpochId,
+    ) -> Result<Option<MasterRecoveryMark>, RedbStoreError> {
+        self.update_recovery_writes_and_clear_intent(prefix, expected_epoch_id, |w| {
+            w.saturating_add(1)
+        })
+    }
+
+    /// Inside the active index write transaction, ensure `writes_applied >= 1` on
+    /// `RECOVERY_EPOCHS[prefix]` when it is `Recovering` for `expected_epoch_id`,
+    /// delete `RECOVERY_INTENTS[prefix]`, and return the updated mark.
+    pub fn ensure_recovery_dirty_and_clear_intent(
+        &mut self,
+        prefix: &CanonicalPath,
+        expected_epoch_id: EpochId,
+    ) -> Result<Option<MasterRecoveryMark>, RedbStoreError> {
+        self.update_recovery_writes_and_clear_intent(prefix, expected_epoch_id, |w| w.max(1))
+    }
+
+    fn update_recovery_writes_and_clear_intent(
+        &mut self,
+        prefix: &CanonicalPath,
+        expected_epoch_id: EpochId,
+        next_writes: impl FnOnce(u64) -> u64,
+    ) -> Result<Option<MasterRecoveryMark>, RedbStoreError> {
+        let key = prefix.as_str().as_bytes();
+        let existing: Option<MasterRecoveryMark> = self
+            .recovery_epochs_table()?
+            .get(key)?
+            .map(|value| decode_bincode(value.value()))
+            .transpose()?;
+        let Some(mut mark) = existing else {
+            return Ok(None);
+        };
+        let MasterRecoveryMark::Recovering {
+            epoch_id,
+            writes_applied,
+            ..
+        } = &mut mark
+        else {
+            return Ok(None);
+        };
+        if *epoch_id != expected_epoch_id {
+            return Ok(None);
+        }
+        let updated = next_writes(*writes_applied);
+        if updated != *writes_applied {
+            *writes_applied = updated;
+            let encoded = encode_bincode(&mark)?;
+            self.recovery_epochs_table()?
+                .insert(key, encoded.as_slice())?;
+        }
+        self.recovery_intents_table()?.remove(key)?;
+        Ok(Some(mark))
     }
 }
 
@@ -1658,5 +1830,172 @@ mod prefix_keys {
             Ok(_) => panic!("second open should fail while the first handle is live"),
         };
         assert!(err.is_index_locked(), "{err}");
+    }
+
+    fn recovering_mark(seq: u64, epoch_id: EpochId, writes_applied: u64) -> MasterRecoveryMark {
+        MasterRecoveryMark::Recovering {
+            seq,
+            epoch_id,
+            source_slave: "dev-alice".into(),
+            source_checkout: "src".into(),
+            token: None,
+            writes_applied,
+            previous_sealed: None,
+            started_at_unix: 1,
+        }
+    }
+
+    #[test]
+    fn recovery_intents_crud_and_mark_mutations_clear_stale_intents() {
+        let (_dir, store) = open_tmp();
+        let src = p("/src");
+        let docs = p("/docs");
+        let e1 = EpochId::random();
+        let e2 = EpochId::random();
+        let i1 = RecoveryWriteIntent {
+            epoch_id: e1,
+            path: p("/src/a.txt"),
+        };
+        let i2 = RecoveryWriteIntent {
+            epoch_id: e2,
+            path: p("/docs/b.txt"),
+        };
+
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
+        assert!(store.list_recovery_intents().unwrap().is_empty());
+
+        store.put_recovery_intent(&src, &i1).unwrap();
+        store.put_recovery_intent(&docs, &i2).unwrap();
+        assert_eq!(store.recovery_intent(&src).unwrap(), Some(i1.clone()));
+        assert_eq!(
+            store.list_recovery_intents().unwrap(),
+            vec![(docs.clone(), i2.clone()), (src.clone(), i1.clone())]
+        );
+
+        store.delete_recovery_intent(&docs).unwrap();
+        assert_eq!(store.recovery_intent(&docs).unwrap(), None);
+
+        // put_recovery_mark clears stale intent for that prefix
+        store
+            .put_recovery_mark(&src, &recovering_mark(1, e1, 0))
+            .unwrap();
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
+
+        // delete_recovery_mark clears stale intent
+        store.put_recovery_intent(&src, &i1).unwrap();
+        store.delete_recovery_mark(&src).unwrap();
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
+
+        // allocate_recovery_mark clears stale intent
+        store.put_recovery_intent(&src, &i1).unwrap();
+        let allocated = store
+            .allocate_recovery_mark(&src, |seq| recovering_mark(seq, e2, 0))
+            .unwrap();
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
+
+        // seal_recovery_epoch clears stale intent
+        store
+            .put_recovery_intent(
+                &src,
+                &RecoveryWriteIntent {
+                    epoch_id: e2,
+                    path: p("/src/c.txt"),
+                },
+            )
+            .unwrap();
+        store
+            .seal_recovery_epoch(
+                &src,
+                &SealedEpoch {
+                    seq: allocated.seq(),
+                    epoch_id: e2,
+                    sealed_root: None,
+                    sealed_at_unix: 2,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
+    }
+
+    #[test]
+    fn write_batch_recovery_accounting_is_atomic_with_index_writes() {
+        let (_dir, store) = open_tmp();
+        let ck = CheckoutId::master();
+        let src = p("/src");
+        let file_path = p("/src/f.txt");
+        let epoch_id = EpochId::random();
+        let wrong_epoch = EpochId::random();
+        let intent = RecoveryWriteIntent {
+            epoch_id,
+            path: file_path.clone(),
+        };
+
+        store
+            .put_recovery_mark(&src, &recovering_mark(1, epoch_id, 0))
+            .unwrap();
+        store.put_recovery_intent(&src, &intent).unwrap();
+
+        // Wrong epoch leaves mark and intent untouched.
+        let untouched = store
+            .write_batch(|batch| batch.bump_recovery_writes_and_clear_intent(&src, wrong_epoch))
+            .unwrap();
+        assert_eq!(untouched, None);
+        assert_eq!(store.recovery_intent(&src).unwrap(), Some(intent.clone()));
+
+        // Failed batch rolls back BOTH index write and recovery accounting.
+        let res: Result<(), RedbStoreError> = store.write_batch(|batch| {
+            batch.put_meta(&ck, &file_path, &meta(7))?;
+            let bumped = batch.bump_recovery_writes_and_clear_intent(&src, epoch_id)?;
+            assert!(matches!(
+                bumped,
+                Some(MasterRecoveryMark::Recovering {
+                    writes_applied: 1,
+                    ..
+                })
+            ));
+            Err(RedbStoreError::BadHash)
+        });
+        assert!(res.is_err());
+        assert_eq!(store.get_meta(&ck, &file_path).unwrap(), None);
+        assert_eq!(store.recovery_intent(&src).unwrap(), Some(intent.clone()));
+        assert!(matches!(
+            store.recovery_mark(&src).unwrap(),
+            Some(MasterRecoveryMark::Recovering {
+                writes_applied: 0,
+                ..
+            })
+        ));
+
+        // Successful batch commits index + writes_applied=1 + clears intent atomically.
+        let updated = store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &file_path, &meta(7))?;
+                batch.bump_recovery_writes_and_clear_intent(&src, epoch_id)
+            })
+            .unwrap();
+        assert!(matches!(
+            updated,
+            Some(MasterRecoveryMark::Recovering {
+                writes_applied: 1,
+                ..
+            })
+        ));
+        assert_eq!(store.get_meta(&ck, &file_path).unwrap(), Some(meta(7)));
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
+
+        // ensure_recovery_dirty_and_clear_intent keeps writes_applied >= 1 without double-bumping.
+        store.put_recovery_intent(&src, &intent).unwrap();
+        let ensured = store
+            .write_batch(|batch| batch.ensure_recovery_dirty_and_clear_intent(&src, epoch_id))
+            .unwrap();
+        assert!(matches!(
+            ensured,
+            Some(MasterRecoveryMark::Recovering {
+                writes_applied: 1,
+                ..
+            })
+        ));
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
     }
 }

@@ -5,13 +5,13 @@ use crate::config::LoadedMaster;
 use crate::hash::SubtreeRoot;
 use crate::index;
 use crate::merkle::empty_dir_node;
-use crate::meta::{self, FileMetadata, Inspected, PathPresence};
-use crate::path::{CanonicalPath, canonical_to_host};
+use crate::meta::{self, FileMetadata, Inspected, Observation, PathPresence};
+use crate::path::{CanonicalPath, canonical_to_host, confine_host};
 use crate::protocol::{ProtocolMessage, TransferFailure};
 use crate::recovery::{
     AbortPolicy, CheckoutEpochReport, ClearedEpoch, EpochId, MasterRecoveryMark,
-    MasterRecoveryView, RecoveryClaim, RecoveryEntry, RecoveryPhaseView, SealedEpoch,
-    SlaveConvergenceView, SlaveEpochRecord, prefixes_overlap, unix_now, valid_token,
+    MasterRecoveryView, RecoveryClaim, RecoveryEntry, RecoveryPhaseView, RecoveryWriteIntent,
+    SealedEpoch, SlaveConvergenceView, SlaveEpochRecord, prefixes_overlap, unix_now, valid_token,
 };
 use crate::rules::roots_match_for_checkout;
 use crate::storage::{CheckoutId, RedbStorage};
@@ -226,14 +226,24 @@ fn apply_abort_to_store(
         ));
     };
 
-    if writes_applied > 0 && policy == AbortPolicy::CleanOnly {
+    let has_matching_intent = store
+        .recovery_intent(prefix)
+        .map_err(MasterError::index)?
+        .is_some_and(|intent| intent.epoch_id == epoch_id);
+    let effective_writes = if has_matching_intent {
+        writes_applied.max(1)
+    } else {
+        writes_applied
+    };
+
+    if effective_writes > 0 && policy == AbortPolicy::CleanOnly {
         return Err(RecoveryControlError::PartialAbortNeedsPolicy {
             prefix: prefix.as_str().to_string(),
-            writes: writes_applied,
+            writes: effective_writes,
         });
     }
 
-    if writes_applied > 0 && policy == AbortPolicy::SealPartial {
+    if effective_writes > 0 && policy == AbortPolicy::SealPartial {
         let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), prefix)
             .map_err(MasterError::index)?;
         let sealed = SealedEpoch {
@@ -248,7 +258,7 @@ fn apply_abort_to_store(
         return Ok(AbortOutcome::Transition {
             aborted_seq: seq,
             aborted_epoch_id: epoch_id,
-            writes_applied,
+            writes_applied: effective_writes,
             next_sealed: Some(sealed),
             sealed_partial: true,
         });
@@ -265,7 +275,7 @@ fn apply_abort_to_store(
     Ok(AbortOutcome::Transition {
         aborted_seq: seq,
         aborted_epoch_id: epoch_id,
-        writes_applied,
+        writes_applied: effective_writes,
         next_sealed: previous_sealed,
         sealed_partial: false,
     })
@@ -528,17 +538,148 @@ impl Master {
         })
     }
 
-    pub(super) fn bump_recovery_writes(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
-        if let Some(mark @ MasterRecoveryMark::Recovering { .. }) =
-            self.recovery.marks.get_mut(prefix)
+    /// Persist a durable write intent before the first destructive recovery
+    /// write (`writes_applied == 0`) touches central disk. Returns `true` if
+    /// this call wrote a new intent (so a non-mutating `Diverged` outcome can
+    /// clear it again).
+    pub(super) fn persist_recovery_intent_if_clean(
+        &self,
+        authority: &WriteAuthority,
+        path: &CanonicalPath,
+    ) -> Result<bool, MasterError> {
+        let WriteAuthority::Recovery { epoch_id, prefix } = authority else {
+            return Ok(false);
+        };
+        let is_clean = matches!(
+            self.recovery.marks.get(prefix),
+            Some(MasterRecoveryMark::Recovering {
+                epoch_id: active_id,
+                writes_applied: 0,
+                ..
+            }) if active_id == epoch_id
+        );
+        if !is_clean {
+            return Ok(false);
+        }
+        if self
+            .store
+            .recovery_intent(prefix)
+            .map_err(MasterError::index)?
+            .is_some_and(|existing| existing.epoch_id == *epoch_id)
         {
-            if let MasterRecoveryMark::Recovering { writes_applied, .. } = mark {
-                *writes_applied = writes_applied.saturating_add(1);
+            return Ok(false);
+        }
+        let intent = RecoveryWriteIntent {
+            epoch_id: *epoch_id,
+            path: path.clone(),
+        };
+        self.store
+            .put_recovery_intent(prefix, &intent)
+            .map_err(MasterError::index)?;
+        Ok(true)
+    }
+
+    /// Clear a write intent persisted by [`Self::persist_recovery_intent_if_clean`]
+    /// when `apply::mutate` returned `Diverged` without touching disk.
+    pub(super) fn clear_recovery_intent_if_clean(
+        &self,
+        authority: &WriteAuthority,
+        wrote_intent: bool,
+    ) -> Result<(), MasterError> {
+        if !wrote_intent {
+            return Ok(());
+        }
+        if let WriteAuthority::Recovery { epoch_id, prefix } = authority {
+            let is_clean = matches!(
+                self.recovery.marks.get(prefix),
+                Some(MasterRecoveryMark::Recovering {
+                    epoch_id: active_id,
+                    writes_applied: 0,
+                    ..
+                }) if active_id == epoch_id
+            );
+            if is_clean {
+                self.store
+                    .delete_recovery_intent(prefix)
+                    .map_err(MasterError::index)?;
             }
-            let snapshot = mark.clone();
-            self.store
-                .put_recovery_mark(prefix, &snapshot)
-                .map_err(MasterError::index)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve any durable recovery write intents left behind by a crash
+    /// between a central filesystem mutation and its redb commit. Runs during
+    /// [`Master::open`] before `rescan()`.
+    pub(super) fn resolve_recovery_intents(&mut self) -> Result<(), MasterError> {
+        let intents = self
+            .store
+            .list_recovery_intents()
+            .map_err(MasterError::index)?;
+        for (prefix, intent) in intents {
+            let matches_active = matches!(
+                self.recovery.marks.get(&prefix),
+                Some(MasterRecoveryMark::Recovering { epoch_id, .. })
+                    if *epoch_id == intent.epoch_id
+            );
+            if !matches_active {
+                self.store
+                    .delete_recovery_intent(&prefix)
+                    .map_err(MasterError::index)?;
+                continue;
+            }
+
+            let (missing_ancestors, leaf_change_meta, apply_leaf_change) =
+                if prefix.covers(&intent.path) {
+                    let host = confine_host(&self.central_root, &intent.path)?;
+                    match meta::observe_path(&host).map_err(MasterError::io(&host))? {
+                        Observation::Present(verified) => {
+                            let observed = verified.into_inner();
+                            let ancestors = self.collect_missing_ancestors(&intent.path)?;
+                            (ancestors, Some(observed), true)
+                        }
+                        Observation::Absent => {
+                            let remove = intent.path.as_str() != "/";
+                            (Vec::new(), None, remove)
+                        }
+                        Observation::Unreadable => (Vec::new(), None, false),
+                    }
+                } else {
+                    (Vec::new(), None, false)
+                };
+
+            let mut changes: Vec<index::LeafChange<'_>> =
+                Vec::with_capacity(missing_ancestors.len() + usize::from(apply_leaf_change));
+            for (dir, found) in &missing_ancestors {
+                changes.push(index::LeafChange {
+                    path: dir,
+                    meta: Some(found),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                });
+            }
+            if apply_leaf_change {
+                changes.push(index::LeafChange {
+                    path: &intent.path,
+                    meta: leaf_change_meta.as_ref(),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                });
+            }
+
+            let updated_mark = index::commit_leaves_with_hook(
+                &self.store,
+                &CheckoutId::master(),
+                changes.iter().copied(),
+                |batch| batch.ensure_recovery_dirty_and_clear_intent(&prefix, intent.epoch_id),
+            )
+            .map_err(MasterError::index)?;
+            if let Some(mark) = updated_mark {
+                self.recovery.marks.insert(prefix.clone(), mark);
+            }
+            log::warn!(
+                "resolved recovery write intent for {} under {} (epoch {})",
+                intent.path.as_str(),
+                prefix.as_str(),
+                intent.epoch_id.short_hex(),
+            );
         }
         Ok(())
     }

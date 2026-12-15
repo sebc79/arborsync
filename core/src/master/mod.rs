@@ -238,6 +238,9 @@ impl Master {
                 .join(" ");
             return Err(MasterError::RestoreIncomplete(names));
         }
+        // Resolve any recovery write intent left by a crash between disk
+        // mutation and index commit before surveying the rest of central.
+        master.resolve_recovery_intents()?;
         // A clean directory hash still names files the disk has lost. Surveying
         // on open drops those rows so the next reconcile can copy them back.
         master.rescan()?;
@@ -897,9 +900,11 @@ impl Master {
                     }
                 }
             };
+            let wrote_intent = self.persist_recovery_intent_if_clean(&authority, &path)?;
             let applied = match apply::mutate(&self.central_root, &path, mutation, None)? {
                 apply::MutationResult::Applied(committed) => Some(committed),
                 apply::MutationResult::Diverged(obs) => {
+                    self.clear_recovery_intent_if_clean(&authority, wrote_intent)?;
                     if meta_only_update {
                         None
                     } else {
@@ -916,16 +921,13 @@ impl Master {
             };
             if let Some(committed) = applied {
                 let committed_node = file_node(&new);
-                let db_res = self
-                    .index_ancestors(&path)
-                    .and_then(|()| self.commit(&origin, &path, Some(&new), current.as_ref()))
-                    .and_then(|()| match &authority {
-                        WriteAuthority::Recovery { prefix, .. } => {
-                            self.bump_recovery_writes(prefix)
-                        }
-                        WriteAuthority::SteadyCas { .. } => Ok(()),
-                    });
-                if let Err(err) = db_res {
+                if let Err(err) = self.commit_applied_write(
+                    &origin,
+                    &path,
+                    &new,
+                    current.as_ref(),
+                    &authority,
+                ) {
                     committed.rollback();
                     return Err(err);
                 }
@@ -1077,9 +1079,11 @@ impl Master {
             },
             WriteAuthority::Recovery { .. } => apply::Mutation::ForceRemove { recursive },
         };
+        let wrote_intent = self.persist_recovery_intent_if_clean(&authority, &path)?;
         let mut committed = match apply::mutate(&self.central_root, &path, mutation, None)? {
             apply::MutationResult::Applied(committed) => committed,
             apply::MutationResult::Diverged(obs) => {
+                self.clear_recovery_intent_if_clean(&authority, wrote_intent)?;
                 return Ok(MasterStep::Reply(Reply::Send(match &authority {
                     WriteAuthority::SteadyCas { .. } => ProtocolMessage::transfer_rejected(
                         transfer_id,
@@ -1096,13 +1100,7 @@ impl Master {
                 })));
             }
         };
-        let db_res = self
-            .commit_remove(&origin, &path, &previous)
-            .and_then(|()| match &authority {
-                WriteAuthority::Recovery { prefix, .. } => self.bump_recovery_writes(prefix),
-                WriteAuthority::SteadyCas { .. } => Ok(()),
-            });
-        if let Err(err) = db_res {
+        if let Err(err) = self.commit_applied_remove(&origin, &path, &previous, &authority) {
             committed.rollback();
             return Err(err);
         }
@@ -1128,13 +1126,67 @@ impl Master {
         })
     }
 
-    fn commit_remove(
+    pub(super) fn commit_applied_write(
+        &mut self,
+        origin: &Origin,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        previous: Option<&FileMetadata>,
+        authority: &WriteAuthority,
+    ) -> Result<(), MasterError> {
+        let missing_ancestors = self.collect_missing_ancestors(path)?;
+        let mut changes: Vec<index::LeafChange<'_>> =
+            Vec::with_capacity(missing_ancestors.len() + 1);
+        for (dir, found) in &missing_ancestors {
+            changes.push(index::LeafChange {
+                path: dir,
+                meta: Some(found),
+                last_synced: index::LastSynced::AdoptLeaf,
+            });
+        }
+        changes.push(index::LeafChange {
+            path,
+            meta: Some(new),
+            last_synced: index::LastSynced::AdoptLeaf,
+        });
+
+        let updated_mark = index::commit_leaves_with_hook(
+            &self.store,
+            &CheckoutId::master(),
+            changes.iter().copied(),
+            |batch| match authority {
+                WriteAuthority::Recovery { epoch_id, prefix } => {
+                    batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+                }
+                WriteAuthority::SteadyCas { .. } => Ok(None),
+            },
+        )
+        .map_err(MasterError::index)?;
+
+        for change in &changes {
+            match change.meta {
+                Some(meta) => self.invalidate_hash_for_write(change.path, meta.is_dir()),
+                None => self.invalidate_hash_prefix(change.path),
+            }
+        }
+        if let (WriteAuthority::Recovery { prefix, .. }, Some(mark)) = (authority, updated_mark) {
+            self.recovery.marks.insert(prefix.clone(), mark);
+        }
+        let payload = Fanout::Announce {
+            new: new.clone(),
+            basis: previous.map(file_node),
+        };
+        self.fanout(origin, path, &payload);
+        Ok(())
+    }
+
+    fn commit_applied_remove(
         &mut self,
         origin: &Origin,
         path: &CanonicalPath,
         previous: &FileMetadata,
+        authority: &WriteAuthority,
     ) -> Result<(), MasterError> {
-        self.drop_pending_under(path);
         let keys = self.delete_interest_keys(path, previous.is_dir());
         let need_descendants =
             previous.is_dir() && self.has_descendant_delete_interest(origin, path);
@@ -1149,7 +1201,28 @@ impl Master {
             Vec::new()
         };
 
-        self.write_index(path, None, index::LastSynced::AdoptLeaf)?;
+        let updated_mark = index::commit_leaves_with_hook(
+            &self.store,
+            &CheckoutId::master(),
+            [index::LeafChange {
+                path,
+                meta: None,
+                last_synced: index::LastSynced::AdoptLeaf,
+            }],
+            |batch| match authority {
+                WriteAuthority::Recovery { epoch_id, prefix } => {
+                    batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+                }
+                WriteAuthority::SteadyCas { .. } => Ok(None),
+            },
+        )
+        .map_err(MasterError::index)?;
+
+        self.invalidate_hash_prefix(path);
+        self.drop_pending_under(path);
+        if let (WriteAuthority::Recovery { prefix, .. }, Some(mark)) = (authority, updated_mark) {
+            self.recovery.marks.insert(prefix.clone(), mark);
+        }
         self.fanout_remove(origin, path, previous, &keys, &descendants);
         Ok(())
     }
@@ -1445,12 +1518,38 @@ impl Master {
                 self.fanout(origin, path, &payload);
                 Ok(())
             }
-            (None, Some(previous)) => self.commit_remove(origin, path, previous),
+            (None, Some(previous)) => self.commit_applied_remove(
+                origin,
+                path,
+                previous,
+                &WriteAuthority::SteadyCas { basis: None },
+            ),
             (None, None) => {
                 self.drop_pending_under(path);
                 self.write_index(path, None, index::LastSynced::AdoptLeaf)
             }
         }
+    }
+
+    pub(super) fn collect_missing_ancestors(
+        &self,
+        path: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, MasterError> {
+        let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
+        ancestors.reverse();
+        let mut missing: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
+        for dir in ancestors {
+            if self.meta(&dir)?.is_some() {
+                continue;
+            }
+            let host = confine_host(&self.central_root, &dir)?;
+            let Some(found) = meta::collect_from_path(&host).map_err(MasterError::io(&host))?
+            else {
+                continue;
+            };
+            missing.push((dir, found));
+        }
+        Ok(missing)
     }
 
     fn index_ancestors(&mut self, path: &CanonicalPath) -> Result<(), MasterError> {

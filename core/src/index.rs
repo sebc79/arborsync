@@ -50,7 +50,27 @@ pub fn commit_leaves<'a>(
     ck: &CheckoutId,
     changes: impl IntoIterator<Item = LeafChange<'a>>,
 ) -> Result<(), RedbStoreError> {
-    commit_leaves_with_dirs(store, ck, changes, std::iter::empty())
+    let changes: Vec<LeafChange<'a>> = changes.into_iter().collect();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    commit_leaves_with_hook(store, ck, changes, |_| Ok(()))
+}
+
+/// Commit leaves and execute `hook` inside ONE single redb write transaction
+/// so index updates and auxiliary bookkeeping (such as recovery write
+/// accounting) commit or roll back atomically together.
+pub fn commit_leaves_with_hook<'a, T>(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    changes: impl IntoIterator<Item = LeafChange<'a>>,
+    hook: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
+) -> Result<T, RedbStoreError> {
+    let changes: Vec<LeafChange<'a>> = changes.into_iter().collect();
+    store.write_batch(|batch| {
+        apply_leaves_in_batch(batch, ck, &changes, &[])?;
+        hook(batch)
+    })
 }
 
 /// Like [`commit_leaves`], additionally recomputing `DIR_NODES` for `extra_dirs`
@@ -873,5 +893,111 @@ mod tests {
             ]))
         );
         assert!(committed_dirs_match(&store, &ck, &[p("/"), src]).unwrap());
+    }
+
+    #[test]
+    fn commit_leaves_with_hook_commits_and_rolls_back_atomically() {
+        use crate::recovery::{EpochId, MasterRecoveryMark, RecoveryWriteIntent};
+
+        let store = mem_store();
+        let ck = CheckoutId::master();
+        let src = p("/src");
+        let f1 = p("/src/f1.txt");
+        let f2 = p("/src/f2.txt");
+        let epoch_id = EpochId::random();
+
+        store
+            .put_recovery_mark(
+                &src,
+                &MasterRecoveryMark::Recovering {
+                    seq: 1,
+                    epoch_id,
+                    source_slave: "dev-alice".into(),
+                    source_checkout: "src".into(),
+                    token: None,
+                    writes_applied: 0,
+                    previous_sealed: None,
+                    started_at_unix: 1,
+                },
+            )
+            .unwrap();
+        let intent = RecoveryWriteIntent {
+            epoch_id,
+            path: f1.clone(),
+        };
+        store.put_recovery_intent(&src, &intent).unwrap();
+
+        // Hook error rolls back BOTH leaf changes and recovery accounting.
+        let d = dir_meta();
+        let m1 = file(1);
+        let err = commit_leaves_with_hook(
+            &store,
+            &ck,
+            [
+                LeafChange { path: &src, meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &f1, meta: Some(&m1), last_synced: LastSynced::AdoptLeaf },
+            ],
+            |batch| {
+                let _ = batch.bump_recovery_writes_and_clear_intent(&src, epoch_id)?;
+                Err::<(), _>(RedbStoreError::Bincode("hook failed".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("hook failed"));
+        assert_eq!(store.get_meta(&ck, &src).unwrap(), None);
+        assert_eq!(store.get_meta(&ck, &f1).unwrap(), None);
+        assert_eq!(store.recovery_intent(&src).unwrap(), Some(intent));
+        assert!(matches!(
+            store.recovery_mark(&src).unwrap(),
+            Some(MasterRecoveryMark::Recovering {
+                writes_applied: 0,
+                ..
+            })
+        ));
+
+        // Successful hook commits index + recovery bump + intent removal in one transaction.
+        let updated = commit_leaves_with_hook(
+            &store,
+            &ck,
+            [
+                LeafChange { path: &src, meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &f1, meta: Some(&m1), last_synced: LastSynced::AdoptLeaf },
+            ],
+            |batch| batch.bump_recovery_writes_and_clear_intent(&src, epoch_id),
+        )
+        .unwrap();
+        assert!(matches!(
+            updated,
+            Some(MasterRecoveryMark::Recovering {
+                writes_applied: 1,
+                ..
+            })
+        ));
+        assert_eq!(store.get_meta(&ck, &f1).unwrap(), Some(m1));
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
+        assert!(committed_dirs_match(&store, &ck, &[p("/"), src.clone()]).unwrap());
+
+        // Hook still executes when `changes` is empty.
+        store
+            .put_recovery_intent(
+                &src,
+                &RecoveryWriteIntent {
+                    epoch_id,
+                    path: f2,
+                },
+            )
+            .unwrap();
+        let ensured = commit_leaves_with_hook(&store, &ck, std::iter::empty(), |batch| {
+            batch.ensure_recovery_dirty_and_clear_intent(&src, epoch_id)
+        })
+        .unwrap();
+        assert!(matches!(
+            ensured,
+            Some(MasterRecoveryMark::Recovering {
+                writes_applied: 1,
+                ..
+            })
+        ));
+        assert_eq!(store.recovery_intent(&src).unwrap(), None);
     }
 }
