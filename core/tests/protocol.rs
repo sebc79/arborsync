@@ -3,18 +3,19 @@ use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{CanonicalPath, EntryName};
 use arborsync_core::protocol::{
     BulkEncoding, BulkHeader, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE,
-    PROTOCOL_VERSION, ProtocolMessage, decode_bulk, decode_bulk_header, decode_control,
-    encode_bulk, encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
+    PROTOCOL_VERSION, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult, decode_bulk, decode_bulk_header, decode_control, encode_bulk,
+    encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
 };
 use arborsync_core::test_support::{name, p};
 
 #[test]
-fn preamble_is_ascii_arborsync_v1() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v1");
+fn preamble_is_ascii_arborsync_v2() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v2");
 }
 
 #[test]
-fn encode_is_length_prefixed_envelope_version_1() {
+fn encode_is_length_prefixed_envelope_version_2() {
     let msg = ProtocolMessage::Disconnect {
         reason: "bye".into(),
     };
@@ -40,6 +41,7 @@ fn decode_rejects_truncated_and_oversized_frames() {
 #[test]
 fn file_announce_round_trips_through_the_frame() {
     let msg = ProtocolMessage::FileAnnounce {
+        transfer_id: TransferId(7),
         checkout_id: "src".into(),
         path: p("/src/foo.rs"),
         new: FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
@@ -48,6 +50,41 @@ fn file_announce_round_trips_through_the_frame() {
     let frame = encode_control(&msg).unwrap();
     let (decoded, _) = decode_control(&frame).unwrap();
     assert_eq!(decoded, msg);
+}
+
+#[test]
+fn transfer_result_variants_round_trip_through_the_frame() {
+    let cases = [
+        ProtocolMessage::TransferResult(TransferResult {
+            id: TransferId(1),
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            outcome: TransferOutcome::Accepted(Some(FileNode::from_bytes([4; 32]))),
+        }),
+        ProtocolMessage::TransferResult(TransferResult {
+            id: TransferId(2),
+            checkout_id: "src".into(),
+            path: p("/src/b.txt"),
+            outcome: TransferOutcome::Rejected(Some(FileMetadata::file(
+                5,
+                10,
+                0o100644,
+                ContentHash::from_bytes([5; 32]),
+            ))),
+        }),
+        ProtocolMessage::TransferResult(TransferResult {
+            id: TransferId(3),
+            checkout_id: "src".into(),
+            path: p("/src/c.txt"),
+            outcome: TransferOutcome::Failed(TransferFailure::SizeMismatch { got: 4, want: 8 }),
+        }),
+    ];
+    for msg in cases {
+        let frame = encode_control(&msg).unwrap();
+        let (decoded, consumed) = decode_control(&frame).unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded, msg);
+    }
 }
 
 fn wide_dir_entries(n: usize) -> Vec<DirEntry> {
@@ -198,7 +235,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_one() {
+fn envelope_version_constant_is_two() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -206,7 +243,7 @@ fn envelope_version_constant_is_one() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 1);
+    assert_eq!(env.version, 2);
 }
 
 #[test]
@@ -247,7 +284,7 @@ fn decode_accepts_a_tight_control_frame() {
 #[test]
 fn decode_rejects_unsupported_envelope_version() {
     let env = Envelope {
-        version: 2,
+        version: 3,
         msg: ProtocolMessage::Disconnect { reason: "x".into() },
     };
     let payload = bincode::serde::encode_to_vec(&env, bincode::config::standard()).unwrap();
@@ -255,26 +292,27 @@ fn decode_rejects_unsupported_envelope_version() {
     frame.extend_from_slice(&payload);
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(2)
+        FrameError::UnsupportedVersion(3)
     );
 }
 
 #[test]
-fn decode_rejects_unknown_v2_variant_as_unsupported_version() {
-    let mut payload = bincode::serde::encode_to_vec(2u16, bincode::config::standard()).unwrap();
+fn decode_rejects_unknown_v3_variant_as_unsupported_version() {
+    let mut payload = bincode::serde::encode_to_vec(3u16, bincode::config::standard()).unwrap();
     payload.extend(bincode::serde::encode_to_vec(15u32, bincode::config::standard()).unwrap());
     let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
 
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(2)
+        FrameError::UnsupportedVersion(3)
     );
 }
 
 #[test]
 fn bulk_frame_is_header_then_exact_size_bytes() {
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),
@@ -291,6 +329,7 @@ fn bulk_frame_is_header_then_exact_size_bytes() {
 #[test]
 fn encode_bulk_owned_matches_encode_bulk_bytes() {
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),
@@ -305,6 +344,7 @@ fn encode_bulk_owned_matches_encode_bulk_bytes() {
 #[test]
 fn encode_bulk_rejects_a_body_that_does_not_match_size() {
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),
@@ -324,6 +364,7 @@ fn signature_request_for_an_80mib_basis_fits_a_control_frame() {
 
     let bytes = vec![b'B'; 80 << 20];
     let msg = signature_request(
+        TransferId(1),
         "src",
         p("/src/big.bin"),
         ContentHash::from_bytes([2; 32]),
@@ -345,6 +386,7 @@ fn signature_request_for_a_10mib_basis_still_asks_for_a_delta() {
 
     let bytes = vec![0u8; 10 << 20];
     let msg = signature_request(
+        TransferId(1),
         "src",
         p("/src/mid.bin"),
         ContentHash::from_bytes([3; 32]),
@@ -366,6 +408,7 @@ fn signature_request_for_a_10mib_basis_still_asks_for_a_delta() {
 #[test]
 fn decode_bulk_rejects_a_truncated_body() {
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),
@@ -380,6 +423,7 @@ fn decode_bulk_rejects_a_truncated_body() {
 #[test]
 fn decode_bulk_rejects_a_chunk_larger_than_the_cap() {
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),
@@ -397,6 +441,7 @@ fn decode_bulk_rejects_a_chunk_larger_than_the_cap() {
 #[test]
 fn decode_bulk_accepts_a_logical_body_past_1_gib_when_the_chunk_is_short() {
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),
@@ -416,6 +461,7 @@ fn decode_bulk_accepts_a_logical_body_past_1_gib_when_the_chunk_is_short() {
 fn bulk_chunks_reassemble_to_the_original_bytes() {
     let body = b"abcdefghij";
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),
@@ -433,6 +479,7 @@ fn bulk_chunks_reassemble_to_the_original_bytes() {
 #[test]
 fn decode_bulk_header_rejects_trailing_bytes_inside_length_prefix() {
     let header = BulkHeader {
+        transfer_id: TransferId(1),
         path: p("/src/hello.txt"),
         checkout_id: "src".into(),
         want_hash: ContentHash::from_bytes([7; 32]),

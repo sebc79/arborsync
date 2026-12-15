@@ -7,7 +7,7 @@ use crate::crawl::STEP_BUDGET;
 use crate::index;
 use crate::merkle::file_node;
 use crate::path::{CanonicalPath, canonical_to_host, is_reserved_root_entry, strip_central};
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{ProtocolMessage, TransferId};
 use crate::recovery::{
     AppliedEpochEntry, AppliedEpochRecord, CheckoutEpochReport, ClearedEpoch, EpochId,
     RecoveryClaim, RecoveryEntry, SlaveCheckoutRecoveryView, SourceRecovery, WireRecoveryKind,
@@ -387,27 +387,21 @@ impl Slave {
         }
     }
 
-    pub(super) fn note_recovery_op_started(&mut self, checkout_id: &str, path: CanonicalPath) {
+    pub(super) fn note_recovery_op_started(&mut self, checkout_id: &str, id: TransferId) {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            checkout.pending_recovery_ops.insert(path);
+            checkout.pending_recovery_ops.insert(id);
             checkout.last_reported_convergence.clear();
         }
     }
 
-    pub(super) fn note_recovery_op_finished(&mut self, checkout_id: &str, path: &CanonicalPath) {
+    pub(super) fn note_recovery_op_finished(&mut self, checkout_id: &str, id: TransferId) -> bool {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            if checkout.pending_recovery_ops.remove(path) {
+            if checkout.pending_recovery_ops.remove(&id) {
                 checkout.last_reported_convergence.clear();
+                return true;
             }
         }
-    }
-
-    pub(super) fn clear_recovery_op_for_path(&mut self, path: &CanonicalPath) {
-        for checkout in self.checkouts.values_mut() {
-            if checkout.pending_recovery_ops.remove(path) {
-                checkout.last_reported_convergence.clear();
-            }
-        }
+        false
     }
 
     pub(super) fn on_recovery_state(
@@ -666,7 +660,10 @@ impl Slave {
     fn checkout_busy(&self, checkout_id: &str) -> bool {
         self.crawl.rescanning(checkout_id)
             || self.crawl.has_pages()
-            || self.pending.keys().any(|(cid, _)| cid == checkout_id)
+            || self
+                .pending
+                .values()
+                .any(|entry| entry.checkout_id == checkout_id)
             || self.pending_pulls.iter().any(|(cid, _)| cid == checkout_id)
             || self
                 .hashing
@@ -773,8 +770,10 @@ impl Slave {
                 let mut out = Vec::new();
                 match self.meta(checkout_id, path)? {
                     None if path.as_str() != "/" => {
-                        self.note_recovery_op_started(checkout_id, path.clone());
+                        let transfer_id = self.alloc_transfer_id();
+                        self.note_recovery_op_started(checkout_id, transfer_id);
                         out.push(ProtocolMessage::RecoveryDelete {
+                            transfer_id,
                             checkout_id: checkout_id.to_string(),
                             epoch_id,
                             path: path.clone(),
@@ -784,8 +783,10 @@ impl Slave {
                     Some(meta) => {
                         let is_dir = meta.is_dir();
                         if !is_dir || path.as_str() != "/" {
-                            self.note_recovery_op_started(checkout_id, path.clone());
+                            let transfer_id = self.alloc_transfer_id();
+                            self.note_recovery_op_started(checkout_id, transfer_id);
                             out.push(ProtocolMessage::RecoveryPush {
+                                transfer_id,
                                 checkout_id: checkout_id.to_string(),
                                 epoch_id,
                                 path: path.clone(),

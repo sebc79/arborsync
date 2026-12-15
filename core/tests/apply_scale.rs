@@ -5,7 +5,7 @@ use arborsync_core::master::{Master, Reply};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::path::CanonicalPath;
-use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::protocol::{ProtocolMessage, TransferId, TransferOutcome, TransferResult};
 use arborsync_core::storage::CheckoutId;
 use arborsync_core::test_support::{self, ALICE, MTIME, SyncSandbox, slave_acl};
 use arborsync_core::transfer::fulfill;
@@ -35,10 +35,11 @@ fn open_master(sandbox: &SyncSandbox) -> Master {
 fn apply_one(master: &mut Master, path: CanonicalPath, body: &[u8]) {
     let hash = hash_bytes(body);
     let new = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash);
-    match master
+    let transfer_id = match master
         .handle(
             ALICE,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: path.clone(),
                 new: new.clone(),
@@ -47,19 +48,25 @@ fn apply_one(master: &mut Master, path: CanonicalPath, body: &[u8]) {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::SignatureRequest { want_hash, .. }) => {
+        Reply::Send(ProtocolMessage::SignatureRequest {
+            transfer_id,
+            want_hash,
+            ..
+        }) => {
             assert_eq!(want_hash, hash);
+            transfer_id
         }
         other => panic!("expected SignatureRequest, got {other:?}"),
-    }
-    let xfer = fulfill("src", path.clone(), hash, body, &[]).unwrap();
+    };
+    let xfer = fulfill(transfer_id, "src", path.clone(), hash, body, &[]).unwrap();
     match master.apply_bulk(ALICE, xfer.header, &xfer.body).unwrap() {
-        Reply::Send(ProtocolMessage::CasAccept {
-            file_node: node, ..
-        }) => {
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(node),
+            ..
+        })) => {
             assert_eq!(node, Some(file_node(&new)));
         }
-        other => panic!("expected CasAccept, got {other:?}"),
+        other => panic!("expected TransferResult(Accepted), got {other:?}"),
     }
 }
 

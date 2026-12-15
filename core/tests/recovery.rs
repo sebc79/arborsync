@@ -9,7 +9,10 @@ use arborsync_core::master::{
 };
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
-use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage};
+use arborsync_core::protocol::{
+    BulkEncoding, BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult,
+};
 use arborsync_core::recovery::{AbortPolicy, RecoveryPhaseView};
 use arborsync_core::slave::{Reply as SlaveReply, Slave};
 use arborsync_core::storage::RedbStorage;
@@ -246,6 +249,7 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
 
     let reply = slave
         .handle(ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/keep.txt"),
             new: evil_meta.clone(),
@@ -264,6 +268,7 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
     let keep_meta = slave.meta("src", &p("/src/keep.txt")).unwrap().unwrap();
     let reply = slave
         .handle(ProtocolMessage::Delete {
+            transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/keep.txt"),
             basis: file_node(&keep_meta),
@@ -274,6 +279,7 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
 
     let reply = slave
         .handle(ProtocolMessage::Rename {
+            transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             from: p("/src/keep.txt"),
             to: p("/src/renamed.txt"),
@@ -286,11 +292,12 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
     assert!(!local.join("renamed.txt").exists());
 
     let reply = slave
-        .handle(ProtocolMessage::CasReject {
+        .handle(ProtocolMessage::TransferResult(TransferResult {
+            id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/keep.txt"),
-            current: Some(evil_meta.clone()),
-        })
+            outcome: TransferOutcome::Rejected(Some(evil_meta.clone())),
+        }))
         .unwrap();
     assert!(matches!(reply, SlaveReply::Send(ref ms) if ms.is_empty()));
     assert_eq!(fs::read(local.join("keep.txt")).unwrap(), b"authoritative");
@@ -310,6 +317,7 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
     let reply = slave
         .apply_bulk(
             BulkHeader {
+                transfer_id: TransferId::NONE,
                 path: p("/src/keep.txt"),
                 checkout_id: "src".into(),
                 want_hash: hash_bytes(evil),
@@ -504,17 +512,20 @@ fn two_key_master_first_token_mismatch_and_non_authoritative_fencing() {
 
     for bad_msg in [
         ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId::NONE,
             checkout_id: "bak".into(),
             path: p("/src/sub/x.txt"),
             new: file_meta(b"nope"),
             basis: None,
         },
         ProtocolMessage::Delete {
+            transfer_id: TransferId::NONE,
             checkout_id: "bak".into(),
             path: p("/src"),
             basis: file_node(&FileMetadata::directory(MTIME, 0o040755)),
         },
         ProtocolMessage::Rename {
+            transfer_id: TransferId::NONE,
             checkout_id: "bak".into(),
             from: p("/src/sub/a.txt"),
             to: p("/docs/stolen.txt"),
@@ -523,9 +534,10 @@ fn two_key_master_first_token_mismatch_and_non_authoritative_fencing() {
         },
     ] {
         match master.handle(BACKUP, bad_msg).unwrap() {
-            MasterReply::Send(ProtocolMessage::Error { code, .. }) => {
-                assert_eq!(code, "recovery_in_progress");
-            }
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Failed(TransferFailure::RecoveryInProgress),
+                ..
+            })) => {}
             other => panic!("expected recovery_in_progress, got {other:?}"),
         }
     }
@@ -630,6 +642,7 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
         .handle(
             STALE,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/doc.txt"),
                 new: file_meta(b"V3-stale-aba"),
@@ -638,9 +651,10 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
         )
         .unwrap()
     {
-        MasterReply::Send(ProtocolMessage::Error { code, .. }) => {
-            assert_eq!(code, "epoch_unapplied");
-        }
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::EpochUnapplied),
+            ..
+        })) => {}
         other => panic!("expected epoch_unapplied against ABA/old binary, got {other:?}"),
     }
 
@@ -650,6 +664,7 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
         .handle(
             STALE,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/doc.txt"),
                 new: file_meta(b"V3-copied-db"),
@@ -658,9 +673,10 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
         )
         .unwrap()
     {
-        MasterReply::Send(ProtocolMessage::Error { code, .. }) => {
-            assert_eq!(code, "epoch_unapplied");
-        }
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::EpochUnapplied),
+            ..
+        })) => {}
         other => panic!("expected epoch_unapplied against copied cache.redb, got {other:?}"),
     }
 
@@ -694,6 +710,7 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
         .handle(
             BACKUP,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/doc.txt"),
                 new: file_meta(b"rolled-back-vm"),
@@ -702,9 +719,10 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
         )
         .unwrap()
     {
-        MasterReply::Send(ProtocolMessage::Error { code, .. }) => {
-            assert_eq!(code, "epoch_unapplied");
-        }
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::EpochUnapplied),
+            ..
+        })) => {}
         other => panic!("expected epoch_unapplied after VM rollback, got {other:?}"),
     }
 
@@ -1003,6 +1021,7 @@ fn recovery_abort_policies_and_partial_seal() {
         .handle(
             ALICE,
             ProtocolMessage::RecoveryPush {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 epoch_id: started.view.epoch_id,
                 path: p("/src/partial_dir"),
@@ -1012,7 +1031,10 @@ fn recovery_abort_policies_and_partial_seal() {
         .unwrap();
     assert!(matches!(
         reply,
-        MasterReply::Send(ProtocolMessage::CasAccept { .. })
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
     ));
     assert!(matches!(
         master.abort_recovery(&p("/src"), AbortPolicy::CleanOnly),
@@ -1037,6 +1059,7 @@ fn recovery_abort_policies_and_partial_seal() {
         .handle(
             ALICE,
             ProtocolMessage::RecoveryDelete {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 epoch_id: started2.view.epoch_id,
                 path: p("/src/delete.txt"),
@@ -1046,7 +1069,10 @@ fn recovery_abort_policies_and_partial_seal() {
         .unwrap();
     assert!(matches!(
         reply,
-        MasterReply::Send(ProtocolMessage::CasAccept { file_node: None, .. })
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(None),
+            ..
+        }))
     ));
     master
         .abort_recovery(&p("/src"), AbortPolicy::SealPartial)

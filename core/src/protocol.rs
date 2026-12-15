@@ -8,9 +8,9 @@ use crate::recovery::{
     CheckoutEpochReport, ClearedEpoch, EpochId, RecoveryClaim, RecoveryEntry,
 };
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v1";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v2";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 pub const MAX_DIR_LIST_PAYLOAD: usize = MAX_CONTROL_FRAME / 4;
@@ -85,8 +85,103 @@ impl<'de> Deserialize<'de> for BulkEncoding {
     }
 }
 
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
+)]
+pub struct TransferId(pub u64);
+
+impl TransferId {
+    pub const NONE: Self = Self(0);
+
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum TransferFailure {
+    MissingHash,
+    KeepLive,
+    SizeMismatch { got: u64, want: u64 },
+    UnknownTransfer,
+    Wiping,
+    DirNotEmpty,
+    RecoveryInProgress,
+    EpochUnapplied,
+    InvalidRename,
+    InvalidRoot,
+    OutsideCentral,
+    ReservedName,
+    NoSession,
+    UnknownCheckout,
+    Other { code: String, message: String },
+}
+
+impl TransferFailure {
+    pub fn code(&self) -> &str {
+        match self {
+            Self::MissingHash => "missing_hash",
+            Self::KeepLive => "keep_live",
+            Self::SizeMismatch { .. } => "size_mismatch",
+            Self::UnknownTransfer => "unknown_transfer",
+            Self::Wiping => "wiping",
+            Self::DirNotEmpty => "dir_not_empty",
+            Self::RecoveryInProgress => "recovery_in_progress",
+            Self::EpochUnapplied => "epoch_unapplied",
+            Self::InvalidRename => "invalid_rename",
+            Self::InvalidRoot => "invalid_root",
+            Self::OutsideCentral => "outside_central",
+            Self::ReservedName => "reserved_name",
+            Self::NoSession | Self::UnknownCheckout => "not_subscribed",
+            Self::Other { code, .. } => code.as_str(),
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            Self::MissingHash => "missing_hash".into(),
+            Self::KeepLive => "keep_live".into(),
+            Self::SizeMismatch { got, want } => {
+                format!("verified {got} bytes, announced {want}")
+            }
+            Self::UnknownTransfer => "unknown_transfer".into(),
+            Self::Wiping => "wiping".into(),
+            Self::DirNotEmpty => "dir_not_empty".into(),
+            Self::RecoveryInProgress => "recovery_in_progress".into(),
+            Self::EpochUnapplied => "epoch_unapplied".into(),
+            Self::InvalidRename => "invalid_rename".into(),
+            Self::InvalidRoot => "cannot delete or replace root /".into(),
+            Self::OutsideCentral => "path is not under the subscribed central".into(),
+            Self::ReservedName => "reserved_name".into(),
+            Self::NoSession => "no live session for this key".into(),
+            Self::UnknownCheckout => "checkout is not in the live set".into(),
+            Self::Other { message, .. } => message.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum TransferOutcome {
+    Accepted(Option<FileNode>),
+    Rejected(Option<FileMetadata>),
+    Failed(TransferFailure),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TransferResult {
+    pub id: TransferId,
+    pub checkout_id: String,
+    pub path: CanonicalPath,
+    pub outcome: TransferOutcome,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BulkHeader {
+    pub transfer_id: TransferId,
     pub path: CanonicalPath,
     pub checkout_id: String,
     pub want_hash: ContentHash,
@@ -131,34 +226,29 @@ pub enum ProtocolMessage {
         more: bool,
     },
     FileAnnounce {
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         new: FileMetadata,
         basis: Option<FileNode>,
     },
     Delete {
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         basis: FileNode,
     },
     Rename {
+        transfer_id: TransferId,
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
     },
-    CasAccept {
-        checkout_id: String,
-        path: CanonicalPath,
-        file_node: Option<FileNode>,
-    },
-    CasReject {
-        checkout_id: String,
-        path: CanonicalPath,
-        current: Option<FileMetadata>,
-    },
+    TransferResult(TransferResult),
     SignatureRequest {
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
@@ -182,6 +272,7 @@ pub enum ProtocolMessage {
     },
     /// Authoritative slave -> Master: create or force-replace a path under an active recovery.
     RecoveryPush {
+        transfer_id: TransferId,
         checkout_id: String,
         epoch_id: EpochId,
         path: CanonicalPath,
@@ -189,6 +280,7 @@ pub enum ProtocolMessage {
     },
     /// Authoritative slave -> Master: force-delete a path (optionally recursively) under recovery.
     RecoveryDelete {
+        transfer_id: TransferId,
         checkout_id: String,
         epoch_id: EpochId,
         path: CanonicalPath,
@@ -215,6 +307,48 @@ impl ProtocolMessage {
             code: code.into(),
             message: message.into(),
         }
+    }
+
+    pub fn transfer_accepted(
+        id: TransferId,
+        checkout_id: impl Into<String>,
+        path: CanonicalPath,
+        file_node: Option<FileNode>,
+    ) -> Self {
+        Self::TransferResult(TransferResult {
+            id,
+            checkout_id: checkout_id.into(),
+            path,
+            outcome: TransferOutcome::Accepted(file_node),
+        })
+    }
+
+    pub fn transfer_rejected(
+        id: TransferId,
+        checkout_id: impl Into<String>,
+        path: CanonicalPath,
+        current: Option<FileMetadata>,
+    ) -> Self {
+        Self::TransferResult(TransferResult {
+            id,
+            checkout_id: checkout_id.into(),
+            path,
+            outcome: TransferOutcome::Rejected(current),
+        })
+    }
+
+    pub fn transfer_failed(
+        id: TransferId,
+        checkout_id: impl Into<String>,
+        path: CanonicalPath,
+        failure: TransferFailure,
+    ) -> Self {
+        Self::TransferResult(TransferResult {
+            id,
+            checkout_id: checkout_id.into(),
+            path,
+            outcome: TransferOutcome::Failed(failure),
+        })
     }
 }
 

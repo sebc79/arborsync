@@ -19,7 +19,10 @@ use crate::meta::{FileMetadata, hash_bytes};
 use crate::path::{
     CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path,
 };
-use crate::protocol::{BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage};
+use crate::protocol::{
+    BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, TransferFailure,
+    TransferId, TransferOutcome, TransferResult,
+};
 use crate::recovery::{EpochId, RecoveryEntry, WireRecoveryKind};
 use crate::slave::{Reply as SlaveReply, RescanStat, Slave, SlaveError};
 use crate::storage::RedbStorage;
@@ -112,8 +115,11 @@ impl TestMaster {
 
     pub fn expect_cas_accept(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Option<FileNode> {
         match self.handle(peer, msg).unwrap() {
-            MasterReply::Send(ProtocolMessage::CasAccept { file_node, .. }) => file_node,
-            other => panic!("expected CasAccept, got {other:?}"),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Accepted(file_node),
+                ..
+            })) => file_node,
+            other => panic!("expected TransferResult(Accepted), got {other:?}"),
         }
     }
 
@@ -123,8 +129,12 @@ impl TestMaster {
         msg: ProtocolMessage,
     ) -> (CanonicalPath, Option<FileMetadata>) {
         match self.handle(peer, msg).unwrap() {
-            MasterReply::Send(ProtocolMessage::CasReject { path, current, .. }) => (path, current),
-            other => panic!("expected CasReject, got {other:?}"),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                path,
+                outcome: TransferOutcome::Rejected(current),
+                ..
+            })) => (path, current),
+            other => panic!("expected TransferResult(Rejected), got {other:?}"),
         }
     }
 
@@ -133,7 +143,13 @@ impl TestMaster {
             MasterReply::Send(ProtocolMessage::Error { code, .. }) => {
                 assert_eq!(code, expected_code);
             }
-            other => panic!("expected Error({expected_code}), got {other:?}"),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Failed(failure),
+                ..
+            })) => {
+                assert_eq!(failure.code(), expected_code);
+            }
+            other => panic!("expected Error/Failed({expected_code}), got {other:?}"),
         }
     }
 
@@ -141,13 +157,14 @@ impl TestMaster {
         &mut self,
         peer: [u8; 32],
         msg: ProtocolMessage,
-    ) -> (ContentHash, Vec<u8>) {
+    ) -> (TransferId, ContentHash, Vec<u8>) {
         match self.handle(peer, msg).unwrap() {
             MasterReply::Send(ProtocolMessage::SignatureRequest {
+                transfer_id,
                 want_hash,
                 signature,
                 ..
-            }) => (want_hash, signature),
+            }) => (transfer_id, want_hash, signature),
             other => panic!("expected SignatureRequest, got {other:?}"),
         }
     }
@@ -156,36 +173,26 @@ impl TestMaster {
         &mut self,
         peer: [u8; 32],
         msg: ProtocolMessage,
-        expected_from: &str,
+        _expected_from: &str,
         expected_to: &str,
     ) -> Option<FileNode> {
         match self.handle(peer, msg).unwrap() {
-            MasterReply::SendMany(msgs) => match &msgs[..] {
-                [
-                    ProtocolMessage::CasAccept {
-                        path: from_path,
-                        file_node: None,
-                        ..
-                    },
-                    ProtocolMessage::CasAccept {
-                        path: to_path,
-                        file_node: to_node,
-                        ..
-                    },
-                ] => {
-                    assert_eq!(from_path, &p(expected_from));
-                    assert_eq!(to_path, &p(expected_to));
-                    *to_node
-                }
-                other => panic!("expected [CasAccept(from), CasAccept(to)], got {other:?}"),
-            },
-            other => panic!("expected SendMany CasAccept, got {other:?}"),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                path: to_path,
+                outcome: TransferOutcome::Accepted(to_node),
+                ..
+            })) => {
+                assert_eq!(to_path, p(expected_to));
+                to_node
+            }
+            other => panic!("expected TransferResult(Accepted(to)), got {other:?}"),
         }
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<MasterReply, MasterError> {
         let reply = self.inner.handle(peer, msg)?;
         if let MasterReply::Send(ProtocolMessage::SignatureRequest {
+            transfer_id,
             ref checkout_id,
             ref path,
             want_hash,
@@ -194,6 +201,7 @@ impl TestMaster {
         {
             if let Some(body) = self.bodies.get(&want_hash) {
                 let header = BulkHeader {
+                    transfer_id,
                     checkout_id: checkout_id.clone(),
                     path: path.clone(),
                     want_hash,
@@ -279,11 +287,14 @@ impl TestSlave {
             .inner
             .note_local("src", LocalEvent::Changed(p(&path_str)))
             .unwrap();
-        let ProtocolMessage::FileAnnounce { new, .. } = &created[0] else {
+        let ProtocolMessage::FileAnnounce {
+            transfer_id, new, ..
+        } = &created[0]
+        else {
             panic!("expected FileAnnounce, got {created:?}");
         };
         let meta = new.clone();
-        self.send(cas_accept("src", &path_str, Some(file_node(&meta))));
+        self.send(cas_accept(*transfer_id, "src", &path_str, Some(file_node(&meta))));
         meta
     }
 
@@ -311,6 +322,7 @@ impl TestSlave {
         let mut out = Vec::new();
         for item in msgs {
             if let ProtocolMessage::SignatureRequest {
+                transfer_id,
                 ref checkout_id,
                 ref path,
                 want_hash,
@@ -319,6 +331,7 @@ impl TestSlave {
             {
                 if let Some(body) = self.bodies.get(&want_hash) {
                     let header = BulkHeader {
+                        transfer_id,
                         checkout_id: checkout_id.clone(),
                         path: path.clone(),
                         want_hash,
@@ -787,6 +800,19 @@ pub fn symlink_meta(target: &[u8]) -> FileMetadata {
     FileMetadata::symlink(target.len() as u64, MTIME, 0o120777, hash_bytes(target))
 }
 
+pub fn msg_transfer_id(msg: &ProtocolMessage) -> TransferId {
+    match msg {
+        ProtocolMessage::FileAnnounce { transfer_id, .. }
+        | ProtocolMessage::Delete { transfer_id, .. }
+        | ProtocolMessage::Rename { transfer_id, .. }
+        | ProtocolMessage::SignatureRequest { transfer_id, .. }
+        | ProtocolMessage::RecoveryPush { transfer_id, .. }
+        | ProtocolMessage::RecoveryDelete { transfer_id, .. } => *transfer_id,
+        ProtocolMessage::TransferResult(res) => res.id,
+        other => panic!("message has no TransferId: {other:?}"),
+    }
+}
+
 pub fn announce(
     ck: &str,
     path: &str,
@@ -794,6 +820,7 @@ pub fn announce(
     basis: Option<FileNode>,
 ) -> ProtocolMessage {
     ProtocolMessage::FileAnnounce {
+        transfer_id: TransferId::NONE,
         checkout_id: ck.into(),
         path: p(path),
         new,
@@ -803,6 +830,7 @@ pub fn announce(
 
 pub fn delete_msg(ck: &str, path: &str, basis: FileNode) -> ProtocolMessage {
     ProtocolMessage::Delete {
+        transfer_id: TransferId::NONE,
         checkout_id: ck.into(),
         path: p(path),
         basis,
@@ -817,6 +845,7 @@ pub fn rename_msg(
     to_new: FileMetadata,
 ) -> ProtocolMessage {
     ProtocolMessage::Rename {
+        transfer_id: TransferId::NONE,
         checkout_id: ck.into(),
         from: p(from),
         to: p(to),
@@ -825,20 +854,31 @@ pub fn rename_msg(
     }
 }
 
-pub fn cas_accept(ck: &str, path: &str, node: Option<FileNode>) -> ProtocolMessage {
-    ProtocolMessage::CasAccept {
-        checkout_id: ck.into(),
-        path: p(path),
-        file_node: node,
-    }
+pub fn cas_accept(
+    id: TransferId,
+    ck: &str,
+    path: &str,
+    node: Option<FileNode>,
+) -> ProtocolMessage {
+    ProtocolMessage::transfer_accepted(id, ck, p(path), node)
 }
 
-pub fn cas_reject(ck: &str, path: &str, current: Option<FileMetadata>) -> ProtocolMessage {
-    ProtocolMessage::CasReject {
-        checkout_id: ck.into(),
-        path: p(path),
-        current,
-    }
+pub fn cas_reject(
+    id: TransferId,
+    ck: &str,
+    path: &str,
+    current: Option<FileMetadata>,
+) -> ProtocolMessage {
+    ProtocolMessage::transfer_rejected(id, ck, p(path), current)
+}
+
+pub fn transfer_failed(
+    id: TransferId,
+    ck: &str,
+    path: &str,
+    failure: TransferFailure,
+) -> ProtocolMessage {
+    ProtocolMessage::transfer_failed(id, ck, p(path), failure)
 }
 
 pub fn root_report(ck: &str, path: &str, root: SubtreeRoot) -> ProtocolMessage {
@@ -888,7 +928,18 @@ pub fn sig_req(
     want_hash: ContentHash,
     signature: Vec<u8>,
 ) -> ProtocolMessage {
+    sig_req_id(TransferId::NONE, ck, path, want_hash, signature)
+}
+
+pub fn sig_req_id(
+    transfer_id: TransferId,
+    ck: &str,
+    path: &str,
+    want_hash: ContentHash,
+    signature: Vec<u8>,
+) -> ProtocolMessage {
     ProtocolMessage::SignatureRequest {
+        transfer_id,
         checkout_id: ck.into(),
         path: p(path),
         want_hash,
@@ -897,7 +948,11 @@ pub fn sig_req(
 }
 
 pub fn whole_header(ck: &str, path: &str, body: &[u8]) -> BulkHeader {
-    bulk_header(ck, path, hash_bytes(body), BulkEncoding::Whole, body.len() as u64)
+    whole_header_id(TransferId::NONE, ck, path, body)
+}
+
+pub fn whole_header_id(id: TransferId, ck: &str, path: &str, body: &[u8]) -> BulkHeader {
+    bulk_header_id(id, ck, path, hash_bytes(body), BulkEncoding::Whole, body.len() as u64)
 }
 
 pub fn bulk_header(
@@ -907,7 +962,19 @@ pub fn bulk_header(
     encoding: BulkEncoding,
     size: u64,
 ) -> BulkHeader {
+    bulk_header_id(TransferId::NONE, ck, path, want_hash, encoding, size)
+}
+
+pub fn bulk_header_id(
+    transfer_id: TransferId,
+    ck: &str,
+    path: &str,
+    want_hash: ContentHash,
+    encoding: BulkEncoding,
+    size: u64,
+) -> BulkHeader {
     BulkHeader {
+        transfer_id,
         checkout_id: ck.into(),
         path: p(path),
         want_hash,
@@ -1007,7 +1074,14 @@ impl TestPair {
             let mut progressed = false;
             while let Some(msg) = to_master.pop_front() {
                 progressed = true;
-                if matches!(&msg, ProtocolMessage::Error { .. }) {
+                if matches!(
+                    &msg,
+                    ProtocolMessage::Error { .. }
+                        | ProtocolMessage::TransferResult(TransferResult {
+                            outcome: TransferOutcome::Failed(_),
+                            ..
+                        })
+                ) {
                     errors.push(msg.clone());
                 }
                 match self.master.handle(ALICE, msg).unwrap() {
@@ -1027,10 +1101,23 @@ impl TestPair {
             }
             while let Some(msg) = to_slave.pop_front() {
                 progressed = true;
-                if matches!(&msg, ProtocolMessage::CasReject { .. }) {
+                if matches!(
+                    &msg,
+                    ProtocolMessage::TransferResult(TransferResult {
+                        outcome: TransferOutcome::Rejected(_),
+                        ..
+                    })
+                ) {
                     rejects.push(msg.clone());
                 }
-                if matches!(&msg, ProtocolMessage::Error { .. }) {
+                if matches!(
+                    &msg,
+                    ProtocolMessage::Error { .. }
+                        | ProtocolMessage::TransferResult(TransferResult {
+                            outcome: TransferOutcome::Failed(_),
+                            ..
+                        })
+                ) {
                     errors.push(msg.clone());
                 }
                 match self.slave.handle(msg).unwrap() {
@@ -1085,8 +1172,13 @@ impl TestPair {
             .apply_bulk(ALICE, bulk.header, &bulk.body)
             .unwrap()
         {
-            MasterReply::Send(msg @ ProtocolMessage::CasAccept { .. }) => msg,
-            other => panic!("expected CasAccept, got {other:?}"),
+            MasterReply::Send(
+                msg @ ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Accepted(_),
+                    ..
+                }),
+            ) => msg,
+            other => panic!("expected TransferResult(Accepted), got {other:?}"),
         }
     }
 

@@ -13,13 +13,15 @@ use arborsync_core::master::{
 use arborsync_core::merkle::{self, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
-use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::protocol::{
+    ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+};
 use arborsync_core::recovery::{EpochId, MasterRecoveryMark};
 use arborsync_core::test_support::{
     ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, announce, delete_msg, dir_file, dir_list_req,
     dir_meta, dir_meta_at, fake_file, file_meta, file_meta_at, mem_store, p, rename_msg,
     root_report as mk_root_report, sig_req, slave_acl, subscribe, symlink_meta, two_slave_master,
-    whole_header,
+    whole_header_id,
 };
 use arborsync_core::{LoadedMaster, LocalEvent, RedbStorage};
 
@@ -101,7 +103,7 @@ fn handle_type_change_file_to_dir_accepts_and_fans_out() {
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap(), Some(new.clone()));
     assert!(matches!(
         &master.poll(BACKUP)[..],
-        [ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis }]
+        [ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis, .. }]
             if checkout_id == "bak" && path == &p("/src/hello.txt") && a == &new && *basis == Some(file_node(&prev))
     ));
     assert!(master.poll(ALICE).is_empty());
@@ -227,7 +229,7 @@ fn subscribe_cas_fanout() {
         .poll(BACKUP)
         .into_iter()
         .map(|m| match m {
-            ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis: None } => {
+            ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis: None, .. } => {
                 assert_eq!((path, a), (p("/src/hello.txt"), new.clone()));
                 checkout_id
             }
@@ -258,7 +260,7 @@ fn directory_cas_create_chmod_and_delete() {
         .poll(BACKUP)
         .into_iter()
         .map(|m| match m {
-            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None } => {
+            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. } => {
                 assert_eq!((path, new), (p("/src/nested"), created.clone()));
                 checkout_id
             }
@@ -292,7 +294,7 @@ fn directory_cas_create_chmod_and_delete() {
         .poll(BACKUP)
         .into_iter()
         .map(|m| match m {
-            ProtocolMessage::Delete { checkout_id, path, basis } => {
+            ProtocolMessage::Delete { checkout_id, path, basis, .. } => {
                 assert_eq!((path, basis), (p("/src/nested"), file_node(&chmodded)));
                 checkout_id
             }
@@ -466,16 +468,22 @@ fn a_later_bulk_finish_loses_cas_against_the_live_node() {
 
     let (alice_b, bak_b) = (b"alice-bytes", b"backup-bytes");
     let (alice_m, bak_m) = (file_meta(alice_b), file_meta(bak_b));
-    master.expect_sig_req(ALICE, announce("src", "/src/hello.txt", alice_m, None));
-    master.expect_sig_req(BACKUP, announce("bak", "/src/hello.txt", bak_m.clone(), None));
+    let (id_a, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/hello.txt", alice_m, None));
+    let (id_b, _, _) = master.expect_sig_req(BACKUP, announce("bak", "/src/hello.txt", bak_m.clone(), None));
 
     assert!(matches!(
-        master.apply_bulk(BACKUP, whole_header("bak", "/src/hello.txt", bak_b), bak_b).unwrap(),
-        Reply::Send(ProtocolMessage::CasAccept { file_node: n, .. }) if n == Some(file_node(&bak_m))
+        master.apply_bulk(BACKUP, whole_header_id(id_b, "bak", "/src/hello.txt", bak_b), bak_b).unwrap(),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(n),
+            ..
+        })) if n == Some(file_node(&bak_m))
     ));
     assert!(matches!(
-        master.apply_bulk(ALICE, whole_header("src", "/src/hello.txt", alice_b), alice_b).unwrap(),
-        Reply::Send(ProtocolMessage::CasReject { current, .. }) if current.as_ref() == Some(&bak_m)
+        master.apply_bulk(ALICE, whole_header_id(id_a, "src", "/src/hello.txt", alice_b), alice_b).unwrap(),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Rejected(current),
+            ..
+        })) if current.as_ref() == Some(&bak_m)
     ));
     assert_eq!(sandbox.read_central("src/hello.txt"), bak_b);
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap(), Some(bak_m));
@@ -520,13 +528,20 @@ fn resubscribing_from_a_rotated_key_makes_the_old_key_inert() {
     master.handle(ALICE_NEW, subscribe("dev-alice", &[("src", "/src")])).unwrap();
     assert!(matches!(
         master.handle(ALICE, announce("src", "/src/hello.txt", fake_file(1), None)).unwrap(),
-        Reply::Send(ProtocolMessage::Error { code, .. }) if code == "not_subscribed"
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(f),
+            ..
+        })) if f.code() == "not_subscribed"
     ));
 
     master.disconnect(ALICE);
     assert!(matches!(
         master.handle(ALICE_NEW, delete_msg("src", "/src/absent.txt", file_node(&fake_file(1)))).unwrap(),
-        Reply::Send(ProtocolMessage::CasReject { path, .. }) if path == p("/src/absent.txt")
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            path,
+            outcome: TransferOutcome::Rejected(_),
+            ..
+        })) if path == p("/src/absent.txt")
     ));
 }
 
@@ -675,23 +690,33 @@ fn disconnect_drops_that_peers_pending_and_keeps_the_other() {
 
     let hello = b"hello";
     let new = file_meta_at(hello, MTIME, 0o644);
-    master.expect_sig_req(ALICE, announce("src", "/src/alice.txt", new.clone(), None));
-    master.expect_sig_req(BACKUP, announce("bak", "/backup.txt", new, None));
+    let (id_a, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/alice.txt", new.clone(), None));
+    let (id_b, _, _) = master.expect_sig_req(BACKUP, announce("bak", "/backup.txt", new, None));
 
     master.disconnect(ALICE);
-    let alice_hdr = whole_header("src", "/src/alice.txt", hello);
+    let alice_hdr = whole_header_id(id_a, "src", "/src/alice.txt", hello);
     assert!(matches!(
         master.apply_bulk(ALICE, alice_hdr.clone(), hello).unwrap(),
-        Reply::Send(ProtocolMessage::Error { code, .. }) if code == "not_subscribed"
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(f),
+            ..
+        })) if f.code() == "not_subscribed"
     ));
     master.sub_alice();
     assert!(matches!(
         master.apply_bulk(ALICE, alice_hdr, hello).unwrap(),
-        Reply::Send(ProtocolMessage::Error { code, .. }) if code == "unknown_transfer"
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        }))
     ));
     assert!(matches!(
-        master.apply_bulk(BACKUP, whole_header("bak", "/backup.txt", hello), hello).unwrap(),
-        Reply::Send(ProtocolMessage::CasAccept { path, .. }) if path == p("/backup.txt")
+        master.apply_bulk(BACKUP, whole_header_id(id_b, "bak", "/backup.txt", hello), hello).unwrap(),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            path,
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        })) if path == p("/backup.txt")
     ));
 }
 
@@ -764,7 +789,11 @@ fn signature_request_for_a_git_object_fanout_dir_is_missing_hash() {
     let path = "/src/arborsync/.git/objects/39";
     assert!(matches!(
         master.handle(ALICE, sig_req("src", path, ContentHash::ZERO, Vec::new())).unwrap(),
-        Reply::Send(ProtocolMessage::Error { code, message }) if code == "missing_hash" && message == path
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            path: got,
+            outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+            ..
+        })) if got == p(path)
     ));
 }
 
@@ -794,7 +823,10 @@ fn directory_cas_survives_when_dir_metadata_is_eperm() {
     let _ = std::process::Command::new("chflags").args(["nouchg", objects.to_str().unwrap()]).status();
     assert!(matches!(
         res.unwrap(),
-        Reply::Send(ProtocolMessage::CasAccept { file_node: n, .. }) if n == Some(file_node(&announced))
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(n),
+            ..
+        })) if n == Some(file_node(&announced))
     ));
     assert!(objects.is_dir() && master.meta(&p(path)).unwrap().unwrap().kind() == EntryKind::Dir);
 }
@@ -885,6 +917,7 @@ fn directory_delete_reclaims_off_the_index_commit() {
             None,
             ALICE,
             ProtocolMessage::RecoveryDelete {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/big"),
                 epoch_id,
@@ -895,12 +928,19 @@ fn directory_delete_reclaims_off_the_index_commit() {
     else {
         panic!("expected ReclaimTrash");
     };
-    assert!(matches!(reply, ProtocolMessage::CasAccept { file_node: None, .. }));
+    assert!(matches!(
+        reply,
+        ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(None),
+            ..
+        })
+    ));
     assert!(master.meta(&p("/src/big")).unwrap().is_none() && !sandbox.central_exists("src/big") && trash.join("leaf").is_dir());
 
     master.expect_cas_accept(
         ALICE,
         ProtocolMessage::RecoveryPush {
+            transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/other"),
             new: directory.clone(),
@@ -916,6 +956,7 @@ fn directory_delete_reclaims_off_the_index_commit() {
     master.expect_cas_accept(
         ALICE,
         ProtocolMessage::RecoveryPush {
+            transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/big/again"),
             new: directory,
@@ -1077,12 +1118,21 @@ fn master_refuses_delete_and_type_change_of_root() {
     std::fs::write(&saved, b"precious-conflict").unwrap();
 
     let root_m = master.meta(&p("/")).unwrap().expect("root indexed");
-    assert!(matches!(master.handle(BACKUP, delete_msg("bak", "/", file_node(&root_m))).unwrap(), Reply::Send(ProtocolMessage::Error { .. })));
+    assert!(matches!(
+        master.handle(BACKUP, delete_msg("bak", "/", file_node(&root_m))).unwrap(),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::InvalidRoot),
+            ..
+        }))
+    ));
     assert!(sandbox.central_root().is_dir() && std::fs::read(&saved).unwrap() == b"precious-conflict");
 
     assert!(matches!(
         master.handle(BACKUP, announce("bak", "/", file_meta(b"not-a-dir"), Some(file_node(&root_m)))).unwrap(),
-        Reply::Send(ProtocolMessage::Error { .. })
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::InvalidRoot),
+            ..
+        }))
     ));
     assert!(sandbox.central_root().is_dir() && std::fs::read(&saved).unwrap() == b"precious-conflict");
 }
@@ -1095,24 +1145,30 @@ fn finish_apply_bulk_rejects_when_path_overlaps_active_wipe() {
 
     let dir_m = master.seed_dir(ALICE, "src", "/src/dir");
     let body = b"brand-new-file";
-    master.expect_sig_req(BACKUP, announce("bak", "/src/dir/new.txt", file_meta(body), None));
+    let (id, _, _) = master.expect_sig_req(BACKUP, announce("bak", "/src/dir/new.txt", file_meta(body), None));
 
-    let ApplyBulkPlan::Reconstruct(job) = master.prepare_apply_bulk(BACKUP, whole_header("bak", "/src/dir/new.txt", body)).unwrap() else {
+    let ApplyBulkPlan::Reconstruct(job) = master.prepare_apply_bulk(BACKUP, whole_header_id(id, "bak", "/src/dir/new.txt", body)).unwrap() else {
         panic!("expected Reconstruct");
     };
     let mut stage = job.open_stage().unwrap();
     stage.write_all(body).unwrap();
     let outcome = job.complete_whole(stage);
 
-    let MasterStep::Reply(Reply::Send(ProtocolMessage::CasAccept { file_node: None, .. })) = master
+    let MasterStep::Reply(Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+        outcome: TransferOutcome::Accepted(None),
+        ..
+    }))) = master
         .step_session(None, ALICE, delete_msg("src", "/src/dir", file_node(&dir_m)))
         .unwrap()
     else {
-        panic!("expected CasAccept for empty dir delete");
+        panic!("expected TransferResult(Accepted(None)) for empty dir delete");
     };
     assert!(matches!(
         master.finish_apply_bulk(BACKUP, outcome).unwrap(),
-        Reply::Send(ProtocolMessage::Error { code, .. }) if code == "unknown_transfer"
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        }))
     ));
     assert!(!sandbox.central_exists("src/dir/new.txt") && master.meta(&p("/src/dir/new.txt")).unwrap().is_none());
 }
@@ -1126,17 +1182,24 @@ fn two_slaves_sharing_checkout_id_do_not_collide_in_pending_apply() {
 
     let (body_a, body_b) = (b"from-alice", b"from-backup");
     let (meta_a, meta_b) = (file_meta(body_a), file_meta_at(body_b, MTIME + 1, 0o100644));
-    master.expect_sig_req(ALICE, announce("src", "/src/shared.txt", meta_a.clone(), None));
-    master.expect_sig_req(BACKUP, announce("src", "/src/shared.txt", meta_b, None));
+    let (id_a, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/shared.txt", meta_a.clone(), None));
+    let (id_b, _, _) = master.expect_sig_req(BACKUP, announce("src", "/src/shared.txt", meta_b, None));
 
     assert!(matches!(
-        master.apply_bulk(ALICE, whole_header("src", "/src/shared.txt", body_a), body_a).unwrap(),
-        Reply::Send(ProtocolMessage::CasAccept { path, .. }) if path == p("/src/shared.txt")
+        master.apply_bulk(ALICE, whole_header_id(id_a, "src", "/src/shared.txt", body_a), body_a).unwrap(),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            path,
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        })) if path == p("/src/shared.txt")
     ));
     assert_eq!(sandbox.read_central("src/shared.txt"), body_a);
     assert!(matches!(
-        master.apply_bulk(BACKUP, whole_header("src", "/src/shared.txt", body_b), body_b).unwrap(),
-        Reply::Send(ProtocolMessage::CasReject { current, .. }) if current == Some(meta_a)
+        master.apply_bulk(BACKUP, whole_header_id(id_b, "src", "/src/shared.txt", body_b), body_b).unwrap(),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Rejected(current),
+            ..
+        })) if current == Some(meta_a)
     ));
 }
 

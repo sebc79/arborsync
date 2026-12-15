@@ -7,7 +7,7 @@ use crate::index;
 use crate::merkle::empty_dir_node;
 use crate::meta::{self, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{ProtocolMessage, TransferFailure};
 use crate::recovery::{
     AbortPolicy, CheckoutEpochReport, ClearedEpoch, EpochId, MasterRecoveryMark,
     MasterRecoveryView, RecoveryClaim, RecoveryEntry, RecoveryPhaseView, SealedEpoch,
@@ -297,37 +297,26 @@ pub fn offline_recovery_status(
 }
 
 impl Master {
-    pub(super) fn check_steady_write(
+    pub(super) fn check_steady_write_failure(
         &self,
         slave: &SlaveId,
         checkout: &CheckoutName,
         paths: &[&CanonicalPath],
-    ) -> Option<ProtocolMessage> {
+    ) -> Option<TransferFailure> {
         for (prefix, mark) in &self.recovery.marks {
             if !paths.iter().any(|path| prefixes_overlap(prefix, path)) {
                 continue;
             }
             match mark {
                 MasterRecoveryMark::Recovering { .. } | MasterRecoveryMark::Replacing { .. } => {
-                    return Some(ProtocolMessage::error(
-                        "recovery_in_progress",
-                        format!("{} is under active recovery", prefix.as_str()),
-                    ));
+                    return Some(TransferFailure::RecoveryInProgress);
                 }
                 MasterRecoveryMark::Sealed(sealed)
                     if !self
                         .recovery
                         .is_cleared(slave, checkout, prefix, sealed.epoch_id, sealed.seq) =>
                 {
-                    return Some(ProtocolMessage::error(
-                        "epoch_unapplied",
-                        format!(
-                            "{} requires recovery epoch {} ({})",
-                            prefix.as_str(),
-                            sealed.seq,
-                            sealed.epoch_id.short_hex()
-                        ),
-                    ));
+                    return Some(TransferFailure::EpochUnapplied);
                 }
                 MasterRecoveryMark::Sealed(_) => {}
             }
@@ -335,14 +324,13 @@ impl Master {
         None
     }
 
-    #[allow(clippy::result_large_err)]
-    pub(super) fn check_recovery_source_write(
+    pub(super) fn check_recovery_source_write_failure(
         &self,
         slave: &SlaveId,
         checkout: &CheckoutName,
         epoch_id: EpochId,
         path: &CanonicalPath,
-    ) -> Result<CanonicalPath, ProtocolMessage> {
+    ) -> Result<CanonicalPath, TransferFailure> {
         for (prefix, mark) in &self.recovery.marks {
             let MasterRecoveryMark::Recovering {
                 epoch_id: active_id,
@@ -358,41 +346,41 @@ impl Master {
                 continue;
             }
             if source_slave != slave.as_str() || source_checkout != checkout.as_str() {
-                return Err(ProtocolMessage::error(
-                    "recovery_not_authorized",
-                    format!(
+                return Err(TransferFailure::Other {
+                    code: "recovery_not_authorized".into(),
+                    message: format!(
                         "{}:{} is not the recovery source for {}",
                         slave.as_str(),
                         checkout.as_str(),
                         prefix.as_str()
                     ),
-                ));
+                });
             }
             if !prefix.covers(path) {
-                return Err(ProtocolMessage::error(
-                    "outside_recovery_prefix",
-                    format!(
+                return Err(TransferFailure::Other {
+                    code: "outside_recovery_prefix".into(),
+                    message: format!(
                         "{} is outside recovery prefix {}",
                         path.as_str(),
                         prefix.as_str()
                     ),
-                ));
+                });
             }
             if !self
                 .recovery
                 .claim_matches(slave, checkout, prefix, token.as_deref())
             {
-                return Err(ProtocolMessage::error(
-                    "recovery_not_authorized",
-                    format!("missing matching recovery claim for {}", prefix.as_str()),
-                ));
+                return Err(TransferFailure::Other {
+                    code: "recovery_not_authorized".into(),
+                    message: format!("missing matching recovery claim for {}", prefix.as_str()),
+                });
             }
             return Ok(prefix.clone());
         }
-        Err(ProtocolMessage::error(
-            "recovery_not_authorized",
-            format!("no active recovery matching epoch {}", epoch_id.short_hex()),
-        ))
+        Err(TransferFailure::Other {
+            code: "recovery_not_authorized".into(),
+            message: format!("no active recovery matching epoch {}", epoch_id.short_hex()),
+        })
     }
 
     pub(super) fn path_under_active_recovery(&self, path: &CanonicalPath) -> bool {
@@ -781,8 +769,8 @@ impl Master {
 
     pub(super) fn has_pending_overlapping(&self, prefix: &CanonicalPath) -> bool {
         self.pending
-            .keys()
-            .any(|(_, _, path)| prefixes_overlap(prefix, path))
+            .values()
+            .any(|entry| prefixes_overlap(prefix, &entry.path))
     }
 
     fn survey_prefix_for_recovery(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
@@ -922,9 +910,9 @@ impl Master {
         self.recovery.marks.insert(req.prefix.clone(), mark);
 
         let source_peer = self.roster.peer_of(&source_slave_id);
-        self.pending.retain(|(peer, ck, path), _| {
-            !prefixes_overlap(&req.prefix, path)
-                || (source_peer == Some(*peer) && ck == source_ck_name.as_str())
+        self.retain_pending(|(peer, _), entry| {
+            !prefixes_overlap(&req.prefix, &entry.path)
+                || (source_peer == Some(*peer) && entry.checkout_id == source_ck_name.as_str())
         });
 
         let source_already_armed = self
@@ -992,7 +980,7 @@ impl Master {
                 next_sealed,
                 sealed_partial,
             } => {
-                self.pending.retain(|_, row| {
+                self.retain_pending(|_, row| {
                     !matches!(
                         row.extra.authority,
                         WriteAuthority::Recovery { epoch_id: id, .. } if id == *aborted_epoch_id
@@ -1052,8 +1040,8 @@ fn build_master_views(
         .map(|(prefix, mark)| {
             let pending_bulks = master.map_or(0, |m| {
                 m.pending
-                    .keys()
-                    .filter(|(_, _, path)| prefixes_overlap(prefix, path))
+                    .values()
+                    .filter(|entry| prefixes_overlap(prefix, &entry.path))
                     .count()
             });
             let (seq, epoch_id, phase, source_slave, source_checkout, writes_applied) = match mark {

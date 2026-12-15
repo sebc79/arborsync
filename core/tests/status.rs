@@ -5,7 +5,7 @@ use arborsync_core::hash::{ContentHash, SubtreeRoot};
 use arborsync_core::master::Reply;
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
-use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::protocol::{ProtocolMessage, TransferId, TransferOutcome, TransferResult};
 use arborsync_core::slave::LinkState;
 use arborsync_core::status::{Flow, Health, Queues, classify};
 use arborsync_core::test_support::{
@@ -19,6 +19,7 @@ fn ask_alice_for_bytes(master: &mut TestMaster) {
         .handle(
             ALICE,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/big.bin"),
                 new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
@@ -93,6 +94,7 @@ fn file_announce_cas_accept_is_busy_then_idle() {
         .handle(
             ALICE,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/hello.txt"),
                 new: FileMetadata::file(hello.len() as u64, MTIME, 0o100644, hash),
@@ -101,8 +103,11 @@ fn file_announce_cas_accept_is_busy_then_idle() {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::CasAccept { .. }) => {}
-        other => panic!("expected CasAccept, got {other:?}"),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        })) => {}
+        other => panic!("expected TransferResult(Accepted), got {other:?}"),
     }
 
     let status = master.take_status();
@@ -133,6 +138,7 @@ fn stale_basis_file_announce_records_cas_reject() {
         .handle(
             ALICE,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/hello.txt"),
                 new: previous,
@@ -146,6 +152,7 @@ fn stale_basis_file_announce_records_cas_reject() {
         .handle(
             ALICE,
             ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/hello.txt"),
                 new: FileMetadata::file(3, MTIME, 0o100644, ContentHash::from_bytes([9; 32])),
@@ -159,8 +166,11 @@ fn stale_basis_file_announce_records_cas_reject() {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::CasReject { .. }) => {}
-        other => panic!("expected CasReject, got {other:?}"),
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Rejected(_),
+            ..
+        })) => {}
+        other => panic!("expected TransferResult(Rejected), got {other:?}"),
     }
 
     let status = master.take_status();
@@ -315,6 +325,7 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
 
     match slave
         .handle(ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/big.bin"),
             new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),

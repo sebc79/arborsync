@@ -9,7 +9,7 @@ use arborsync_core::control::serve_control;
 use arborsync_core::hashing::{HashDone, HashKey, HashNeed};
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::master::{Master, MasterError, Reply as MasterReply};
-use arborsync_core::protocol::{BulkHeader, ProtocolMessage};
+use arborsync_core::protocol::{BulkHeader, ProtocolMessage, TransferId};
 use arborsync_core::slave::{Reply as SlaveReply, Slave, SlaveError};
 use arborsync_core::transfer::{
     ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, PreparedFulfill, SignatureJob,
@@ -205,7 +205,7 @@ pub trait BulkApplyActor: Send + 'static {
 
 impl BulkApplyActor for Master {
     type Ctx = [u8; 32];
-    type Key = ([u8; 32], String, arborsync_core::CanonicalPath);
+    type Key = ([u8; 32], TransferId);
     type Reply = MasterReply;
     type Error = MasterError;
 
@@ -218,7 +218,7 @@ impl BulkApplyActor for Master {
         self.prepare_apply_bulk(peer, header)
     }
     fn cancel_on_error(&mut self, peer: [u8; 32], header: &BulkHeader) {
-        self.cancel_apply_bulk(&(peer, header.checkout_id.clone(), header.path.clone()));
+        self.cancel_apply_bulk(&(peer, header.transfer_id));
     }
     fn finish_and_end(
         &mut self,
@@ -236,7 +236,7 @@ impl BulkApplyActor for Master {
 
 impl BulkApplyActor for Slave {
     type Ctx = ();
-    type Key = (String, arborsync_core::CanonicalPath);
+    type Key = TransferId;
     type Reply = SlaveReply;
     type Error = SlaveError;
 

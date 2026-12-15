@@ -4,7 +4,7 @@ use arborsync_core::LocalEvent;
 use arborsync_core::merkle::{empty_dir_node, file_node};
 use arborsync_core::meta::hash_bytes;
 use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
-use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::protocol::{ProtocolMessage, TransferId};
 use arborsync_core::recovery::{AppliedEpochRecord, ClearedEpoch, EpochId};
 use arborsync_core::slave::RescanStat;
 use arborsync_core::storage::CheckoutId;
@@ -126,7 +126,7 @@ fn dir_list_skips_delete_when_cas_accept_landed_after_the_request() {
     let new = slave.seed_remote_file("src", "/src/hello.txt", b"hello");
 
     slave.send(root_ack("src", "/src", false, empty_dir_node().into()));
-    slave.send(cas_accept("src", "/src/hello.txt", Some(file_node(&new))));
+    slave.send(cas_accept(TransferId::NONE, "src", "/src/hello.txt", Some(file_node(&new))));
     assert!(slave.send(empty_list("/src")).iter().all(|m| !matches!(m, ProtocolMessage::Delete { .. })));
     assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_some());
 
@@ -198,7 +198,7 @@ fn dir_list_slave_only_leftover_announces_create() {
 
     assert!(matches!(
         &slave.send(empty_list("/src"))[..],
-        [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None }]
+        [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. }]
             if checkout_id == "src" && path == &p("/src/leftover.txt") && new.content_hash() == hash_bytes(b"mine")
     ));
 }
@@ -254,7 +254,7 @@ fn dir_list_slave_only_with_last_synced_equal_local_announces() {
 
     assert!(matches!(
         &slave.send_and_drain(empty_list("/src"))[..],
-        [ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis: None }]
+        [ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis: None, .. }]
             if checkout_id == "src" && path == &p("/src/hello.txt") && a.content_hash() == hash_bytes(b"hello")
     ));
     assert!(slave.local("src").join("hello.txt").is_file());

@@ -7,7 +7,7 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
 use super::outbound::{DirCasBasis, DirtyMode};
 use super::recovery::OutboundMode;
@@ -18,6 +18,7 @@ use super::{
 impl Slave {
     pub(super) fn on_rename(
         &mut self,
+        transfer_id: TransferId,
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,
@@ -36,9 +37,11 @@ impl Slave {
         }
         if from.covers(&to) || to.covers(&from) {
             return Ok(SlaveStep::Reply(Reply::Send(vec![
-                ProtocolMessage::error(
-                    "invalid_rename",
-                    format!("cannot rename {} to {}", from.as_str(), to.as_str()),
+                ProtocolMessage::transfer_failed(
+                    transfer_id,
+                    checkout_id,
+                    to,
+                    TransferFailure::InvalidRename,
                 ),
             ])));
         }
@@ -273,13 +276,20 @@ impl Slave {
                 found.clone(),
             )
         });
-        self.outbound
-            .record_rename(checkout_id, from.clone(), to.clone(), from_dir);
+        let transfer_id = self.alloc_transfer_id();
+        self.outbound.record_rename(
+            transfer_id,
+            checkout_id,
+            from.clone(),
+            to.clone(),
+            from_dir,
+        );
         if from_present {
             self.outbound
                 .mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);
         }
         Ok(vec![ProtocolMessage::Rename {
+            transfer_id,
             checkout_id: checkout_id.into(),
             from,
             to,

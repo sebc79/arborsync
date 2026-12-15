@@ -5,7 +5,9 @@ use crate::bulk_tracker::FinishDecision;
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
-use crate::protocol::{BulkHeader, ProtocolMessage};
+use crate::protocol::{
+    BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+};
 
 use super::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, SidecarPolicy, Slave,
@@ -34,10 +36,16 @@ impl Slave {
         match reply {
             Reply::Send(msgs) if msgs.is_empty() => self.status.apply_ok(None),
             Reply::Send(msgs) => {
-                if msgs
-                    .iter()
-                    .any(|msg| matches!(msg, ProtocolMessage::Error { .. }))
-                {
+                if msgs.iter().any(|msg| {
+                    matches!(
+                        msg,
+                        ProtocolMessage::Error { .. }
+                            | ProtocolMessage::TransferResult(TransferResult {
+                                outcome: TransferOutcome::Failed(_),
+                                ..
+                            })
+                    )
+                }) {
                     self.status.apply_fail(None);
                 }
             }
@@ -50,18 +58,25 @@ impl Slave {
         if !self.checkouts.contains_key(&header.checkout_id) {
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
-        let key = (header.checkout_id.clone(), header.path.clone());
+        let key = header.transfer_id;
         if self.is_inbound_blocked(&header.checkout_id, &header.path) {
-            self.pending.remove(&key);
+            if let Some(entry) = self.pending.get(&key) {
+                if entry.checkout_id == header.checkout_id && entry.path == header.path {
+                    self.pending.remove(&key);
+                }
+            }
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
+                header.transfer_id,
                 &header.checkout_id,
                 &header.path,
                 header.want_hash,
             )?));
         };
+        debug_assert_eq!(entry.checkout_id, header.checkout_id);
+        debug_assert_eq!(entry.path, header.path);
         let new_kind = entry.new.kind();
         let host = self.host_for(&header.checkout_id, &header.path)?;
         let previous = self.meta(&header.checkout_id, &header.path)?;
@@ -80,15 +95,31 @@ impl Slave {
                 entry.extra.sidecar_policy,
                 verified,
             ),
-            FinishDecision::CheckLive { key, want_hash } => {
-                self.accept_if_live_matches(&key.0, &key.1, want_hash)
-            }
-            FinishDecision::Retry(msg) | FinishDecision::Error(msg) => Ok(Reply::Send(vec![msg])),
+            FinishDecision::CheckLive {
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+                ..
+            } => self.accept_if_live_matches(transfer_id, &checkout_id, &path, want_hash),
+            FinishDecision::Retry(msg) => Ok(Reply::Send(vec![msg])),
+            FinishDecision::Failed {
+                id,
+                checkout_id,
+                path,
+                failure,
+            } => Ok(Reply::Send(vec![ProtocolMessage::transfer_failed(
+                id,
+                checkout_id,
+                path,
+                failure,
+            )])),
         }
     }
 
     fn accept_if_live_matches(
         &self,
+        transfer_id: TransferId,
         checkout_id: &str,
         path: &CanonicalPath,
         want_hash: ContentHash,
@@ -100,9 +131,11 @@ impl Slave {
         if apply::content_matches(&host, want_hash).map_err(SlaveError::io(&host))? {
             return Ok(Reply::Send(Vec::new()));
         }
-        Ok(Reply::Send(vec![ProtocolMessage::error(
-            "unknown_transfer",
-            path.as_str(),
+        Ok(Reply::Send(vec![ProtocolMessage::transfer_failed(
+            transfer_id,
+            checkout_id,
+            path.clone(),
+            TransferFailure::UnknownTransfer,
         )]))
     }
 
@@ -132,6 +165,7 @@ impl Slave {
 
     pub(super) fn on_signature_request(
         &self,
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
@@ -141,6 +175,7 @@ impl Slave {
         let size = self.meta(&checkout_id, &path)?.map(|meta| meta.size());
         Ok(SlaveStep::FulfillBulk {
             job: FulfillJob {
+                transfer_id,
                 host,
                 checkout_id,
                 path,
@@ -152,7 +187,8 @@ impl Slave {
     }
 
     pub(super) fn run_fulfill_sync(&mut self, job: FulfillJob) -> Result<Reply, SlaveError> {
-        let (checkout_id, path, want_hash, host) = (
+        let (transfer_id, checkout_id, path, want_hash, host) = (
+            job.transfer_id,
             job.checkout_id.clone(),
             job.path.clone(),
             job.want_hash,
@@ -163,11 +199,15 @@ impl Slave {
             Err(msg) => {
                 let aborted = matches!(
                     &msg,
-                    ProtocolMessage::Error { code, .. } if code == "missing_hash"
+                    ProtocolMessage::TransferResult(TransferResult {
+                        outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+                        ..
+                    })
                 );
                 let mut msgs = vec![msg];
                 if aborted {
                     msgs.extend(self.on_outbound_fulfill_aborted_inner(
+                        transfer_id,
                         &checkout_id,
                         &path,
                         want_hash,
@@ -186,15 +226,15 @@ impl Slave {
         self.host_for(checkout_id, path)
     }
 
-    pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
+    pub(super) fn drop_pending_checkout_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
         self.pending
-            .retain(|(ck, path), _| !(ck == checkout_id && prefix.covers(path)));
-        self.pending_pulls
-            .retain(|(ck, path)| !(ck == checkout_id && prefix.covers(path)));
+            .retain(|_, entry| !(entry.checkout_id == checkout_id && &entry.path == path));
     }
 
-    pub(super) fn clear_pending_for_path(&mut self, path: &CanonicalPath) {
-        self.pending.retain(|(_, p), _| p != path);
-        self.pending_pulls.retain(|(_, p)| p != path);
+    pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
+        self.pending
+            .retain(|_, entry| !(entry.checkout_id == checkout_id && prefix.covers(&entry.path)));
+        self.pending_pulls
+            .retain(|(ck, path)| !(ck == checkout_id && prefix.covers(path)));
     }
 }

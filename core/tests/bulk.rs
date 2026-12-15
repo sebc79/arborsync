@@ -6,12 +6,16 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::master::{ApplyBulkPlan, MasterStep, Reply, reclaim_trash};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
-use arborsync_core::protocol::{BulkEncoding, ProtocolMessage, decode_control, encode_control};
+use arborsync_core::protocol::{
+    BulkEncoding, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+    decode_control, encode_control,
+};
 use arborsync_core::slave::{ApplyBulkPlan as SlaveApplyPlan, LinkState, Reply as SlaveReply};
 use arborsync_core::test_support::{
     self, ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, TestMaster, TestSlave, announce,
-    bulk_header, delete_msg, dir_file, dir_list_resp, dir_meta, expected_file_node, file_meta,
-    file_meta_at, p, rename_msg, sig_req, slave_acl, two_slave_master, whole_header,
+    bulk_header_id, delete_msg, dir_file, dir_list_resp, dir_meta, expected_file_node, file_meta,
+    file_meta_at, p, rename_msg, sig_req, slave_acl, transfer_failed, two_slave_master,
+    whole_header, whole_header_id,
 };
 use arborsync_core::transfer::{
     AskKind, BulkSource, MAX_DELTA_BASIS, MAX_DELTA_BYTES, MIN_DELTA_BASIS, PreparedFulfill,
@@ -40,18 +44,28 @@ fn master_pending_count(master: &mut TestMaster, slave_id: &str) -> usize {
 
 fn expect_master_err(reply: Reply, expected: &str) {
     match reply {
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(failure),
+            ..
+        })) => assert_eq!(failure.code(), expected),
         Reply::Send(ProtocolMessage::Error { code, .. }) => assert_eq!(code, expected),
-        other => panic!("expected Error({expected}), got {other:?}"),
+        other => panic!("expected Failed/Error({expected}), got {other:?}"),
     }
 }
 
 fn expect_slave_err(reply: SlaveReply, expected: &str) {
     match reply {
         SlaveReply::Send(msgs) => match &msgs[..] {
+            [
+                ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Failed(failure),
+                    ..
+                }),
+            ] => assert_eq!(failure.code(), expected),
             [ProtocolMessage::Error { code, .. }] => assert_eq!(code, expected),
-            other => panic!("expected Error({expected}), got {other:?}"),
+            other => panic!("expected Failed/Error({expected}), got {other:?}"),
         },
-        other => panic!("expected Send(Error({expected})), got {other:?}"),
+        other => panic!("expected Send(Failed/Error({expected})), got {other:?}"),
     }
 }
 
@@ -82,7 +96,7 @@ fn copia_delta_reconstructs_the_source_bytes() {
 fn fulfill_empty_signature_sends_whole_bytes() {
     let source = b"hello-world";
     let hash = hash_bytes(source);
-    let xfer = fulfill("src", p("/src/hello.txt"), hash, source, &[]).unwrap();
+    let xfer = fulfill(TransferId(1), "src", p("/src/hello.txt"), hash, source, &[]).unwrap();
     assert_eq!(xfer.header.encoding, BulkEncoding::Whole);
     assert_eq!(xfer.header.want_hash, hash);
     assert_eq!(xfer.header.size, source.len() as u64);
@@ -95,7 +109,15 @@ fn fulfill_with_a_signature_sends_a_delta_that_patches_back() {
     let mut source = basis.clone();
     source[0] = b'b';
     let sig = signature_bytes(&basis).unwrap();
-    let xfer = fulfill("src", p("/src/hello.txt"), hash_bytes(&source), &source, &sig).unwrap();
+    let xfer = fulfill(
+        TransferId(1),
+        "src",
+        p("/src/hello.txt"),
+        hash_bytes(&source),
+        &source,
+        &sig,
+    )
+    .unwrap();
     assert_eq!(xfer.header.encoding, BulkEncoding::Delta);
     assert_eq!(patch_bytes(&basis, &xfer.body).unwrap(), source.as_slice());
 }
@@ -106,19 +128,25 @@ fn master_asks_then_applies_a_whole_bulk_stream() {
     let mut master = alice_master(&sandbox);
     let hello = b"hello";
     let new = file_meta(hello);
-    let (want, sig) = master.expect_sig_req(ALICE, announce("src", "/src/hello.txt", new.clone(), None));
+    let (id, want, sig) =
+        master.expect_sig_req(ALICE, announce("src", "/src/hello.txt", new.clone(), None));
     assert_eq!(want, hash_bytes(hello));
     assert!(sig.is_empty());
     assert!(!sandbox.central_exists("src/hello.txt"));
 
-    let xfer = fulfill("src", p("/src/hello.txt"), want, hello, &[]).unwrap();
+    let xfer = fulfill(id, "src", p("/src/hello.txt"), want, hello, &[]).unwrap();
     match master.apply_bulk(ALICE, xfer.header, &xfer.body).unwrap() {
-        Reply::Send(ProtocolMessage::CasAccept { checkout_id, path, file_node: node }) => {
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            checkout_id,
+            path,
+            outcome: TransferOutcome::Accepted(node),
+            ..
+        })) => {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, p("/src/hello.txt"));
             assert_eq!(node, Some(file_node(&new)));
         }
-        other => panic!("expected CasAccept, got {other:?}"),
+        other => panic!("expected TransferResult(Accepted), got {other:?}"),
     }
     assert_eq!(sandbox.read_central("src/hello.txt"), hello);
 }
@@ -131,17 +159,24 @@ fn second_announce_then_second_bulk_is_idempotent() {
     let new = file_meta(hello);
     let msg = announce("src", "/src/hello.txt", new.clone(), None);
     master.handle(ALICE, msg.clone()).unwrap();
-    master.handle(ALICE, msg).unwrap();
+    let (id, _, _) = master.expect_sig_req(ALICE, msg);
 
-    let xfer = fulfill("src", p("/src/hello.txt"), hash_bytes(hello), hello, &[]).unwrap();
+    let xfer = fulfill(id, "src", p("/src/hello.txt"), hash_bytes(hello), hello, &[]).unwrap();
     assert!(matches!(
         master.apply_bulk(ALICE, xfer.header.clone(), &xfer.body).unwrap(),
-        Reply::Send(ProtocolMessage::CasAccept { path, .. }) if path == p("/src/hello.txt")
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            path,
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        })) if path == p("/src/hello.txt")
     ));
     assert!(matches!(
         master.apply_bulk(ALICE, xfer.header, &xfer.body).unwrap(),
-        Reply::Send(ProtocolMessage::CasAccept { path, file_node: node, .. })
-            if path == p("/src/hello.txt") && node == Some(file_node(&new))
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            path,
+            outcome: TransferOutcome::Accepted(node),
+            ..
+        })) if path == p("/src/hello.txt") && node == Some(file_node(&new))
     ));
     assert_eq!(sandbox.read_central("src/hello.txt"), hello);
 }
@@ -152,8 +187,11 @@ fn master_fulfills_a_signature_request_from_central_root() {
     let mut master = alice_master(&sandbox);
     let hello = b"hello";
     let hash = hash_bytes(hello);
-    master.handle(ALICE, announce("src", "/src/hello.txt", file_meta(hello), None)).unwrap();
-    master.apply_bulk(ALICE, whole_header("src", "/src/hello.txt", hello), hello).unwrap();
+    let (id, _, _) =
+        master.expect_sig_req(ALICE, announce("src", "/src/hello.txt", file_meta(hello), None));
+    master
+        .apply_bulk(ALICE, whole_header_id(id, "src", "/src/hello.txt", hello), hello)
+        .unwrap();
 
     match master.handle(ALICE, sig_req("src", "/src/hello.txt", hash, Vec::new())).unwrap() {
         Reply::Bulk(out) => {
@@ -178,26 +216,33 @@ fn corrupt_delta_retries_whole_then_keeps_the_live_file() {
 
     let basis = vec![b'a'; MIN_DELTA_BASIS as usize];
     let basis_meta = file_meta(&basis);
-    master.handle(ALICE, announce("src", "/src/hello.txt", basis_meta.clone(), None)).unwrap();
-    master.apply_bulk(ALICE, whole_header("src", "/src/hello.txt", &basis), &basis).unwrap();
+    let (id1, _, _) =
+        master.expect_sig_req(ALICE, announce("src", "/src/hello.txt", basis_meta.clone(), None));
+    master
+        .apply_bulk(ALICE, whole_header_id(id1, "src", "/src/hello.txt", &basis), &basis)
+        .unwrap();
 
     let mut source = basis.clone();
     source[0] = b'z';
     let want = hash_bytes(&source);
-    master
-        .handle(ALICE, announce("src", "/src/hello.txt", file_meta(&source), Some(file_node(&basis_meta))))
-        .unwrap();
+    let (id2, _, _) = master.expect_sig_req(
+        ALICE,
+        announce("src", "/src/hello.txt", file_meta(&source), Some(file_node(&basis_meta))),
+    );
 
     let junk = b"not-a-delta";
-    let junk_hdr = bulk_header("src", "/src/hello.txt", want, BulkEncoding::Delta, junk.len() as u64);
+    let junk_hdr = bulk_header_id(id2, "src", "/src/hello.txt", want, BulkEncoding::Delta, junk.len() as u64);
     match master.apply_bulk(ALICE, junk_hdr, junk).unwrap() {
-        Reply::Send(ProtocolMessage::SignatureRequest { signature, .. }) => assert!(signature.is_empty()),
+        Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, signature, .. }) => {
+            assert_eq!(transfer_id, id2);
+            assert!(signature.is_empty());
+        }
         other => panic!("expected whole-file retry, got {other:?}"),
     }
     assert_eq!(sandbox.read_central("src/hello.txt"), basis);
 
     let bad = b"wrong-bytes";
-    let bad_hdr = bulk_header("src", "/src/hello.txt", want, BulkEncoding::Whole, bad.len() as u64);
+    let bad_hdr = bulk_header_id(id2, "src", "/src/hello.txt", want, BulkEncoding::Whole, bad.len() as u64);
     expect_master_err(master.apply_bulk(ALICE, bad_hdr, bad).unwrap(), "keep_live");
     assert_eq!(sandbox.read_central("src/hello.txt"), basis);
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap().unwrap().content_hash(), basis_meta.content_hash());
@@ -209,14 +254,17 @@ fn slave_asks_then_applies_a_whole_bulk_stream() {
     let mut slave = alice_slave(&sandbox);
     let hello = b"hello";
     let new = file_meta(hello);
-    match &slave.send(announce("src", "/src/hello.txt", new.clone(), None))[..] {
-        [ProtocolMessage::SignatureRequest { want_hash, signature, .. }] => {
+    let id = match &slave.send(announce("src", "/src/hello.txt", new.clone(), None))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, want_hash, signature, .. }] => {
             assert_eq!(*want_hash, hash_bytes(hello));
             assert!(signature.is_empty());
+            *transfer_id
         }
         other => panic!("expected SignatureRequest, got {other:?}"),
-    }
-    slave.apply_bulk(whole_header("src", "/src/hello.txt", hello), hello).unwrap();
+    };
+    slave
+        .apply_bulk(whole_header_id(id, "src", "/src/hello.txt", hello), hello)
+        .unwrap();
     assert_eq!(std::fs::read(slave.local("src").join("hello.txt")).unwrap(), hello);
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(file_node(&new)));
 }
@@ -226,8 +274,11 @@ fn slave_second_bulk_after_accept_is_idempotent() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox);
     let hello = b"hello";
-    slave.send(announce("src", "/src/hello.txt", file_meta(hello), None));
-    let hdr = whole_header("src", "/src/hello.txt", hello);
+    let id = match &slave.send(announce("src", "/src/hello.txt", file_meta(hello), None))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let hdr = whole_header_id(id, "src", "/src/hello.txt", hello);
     slave.apply_bulk(hdr.clone(), hello).unwrap();
     assert!(matches!(slave.apply_bulk(hdr, hello).unwrap(), SlaveReply::Send(m) if m.is_empty()));
     assert_eq!(std::fs::read(slave.local("src").join("hello.txt")).unwrap(), hello);
@@ -238,6 +289,16 @@ fn slave_does_not_echo_unknown_transfer() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox);
     assert!(slave.send(ProtocolMessage::error("unknown_transfer", "/src/hello.txt")).is_empty());
+    assert!(
+        slave
+            .send(transfer_failed(
+                TransferId(99),
+                "src",
+                "/src/hello.txt",
+                TransferFailure::UnknownTransfer,
+            ))
+            .is_empty()
+    );
 }
 
 #[test]
@@ -277,9 +338,9 @@ fn master_finish_apply_bulk_uses_want_hash_on_pending_mismatch() {
     let sandbox = SyncSandbox::new();
     let mut master = alice_master(&sandbox);
 
-    let stage_master = |master: &mut TestMaster, body: &[u8]| {
+    let stage_master = |master: &mut TestMaster, id: TransferId, body: &[u8]| {
         let ApplyBulkPlan::Reconstruct(job) =
-            master.prepare_apply_bulk(ALICE, whole_header("src", "/src/doc.txt", body)).unwrap()
+            master.prepare_apply_bulk(ALICE, whole_header_id(id, "src", "/src/doc.txt", body)).unwrap()
         else {
             panic!("expected Reconstruct");
         };
@@ -291,21 +352,24 @@ fn master_finish_apply_bulk_uses_want_hash_on_pending_mismatch() {
     // Case A: live matches want_hash (H1), while pending has newer H2.
     let (v1, v2, v3) = (b"version-1", b"version-2-newer", b"version-3-abandoned");
     let (m1, m2, m3) = (file_meta(v1), file_meta_at(v2, MTIME + 1, 0o100644), file_meta_at(v3, MTIME + 2, 0o100644));
-    master.handle(ALICE, announce("src", "/src/doc.txt", m1.clone(), None)).unwrap();
-    let outcome1 = stage_master(&mut master, v1);
+    let (id1, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/doc.txt", m1.clone(), None));
+    let outcome1 = stage_master(&mut master, id1, v1);
 
-    master.apply_bulk(ALICE, whole_header("src", "/src/doc.txt", v1), v1).unwrap();
-    master.handle(ALICE, announce("src", "/src/doc.txt", m2.clone(), Some(file_node(&m1)))).unwrap();
+    master.apply_bulk(ALICE, whole_header_id(id1, "src", "/src/doc.txt", v1), v1).unwrap();
+    let (id2, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/doc.txt", m2.clone(), Some(file_node(&m1))));
     assert!(matches!(
         master.finish_apply_bulk(ALICE, outcome1).unwrap(),
-        Reply::Send(ProtocolMessage::CasAccept { file_node: node, .. }) if node == Some(file_node(&m1))
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(node),
+            ..
+        })) if node == Some(file_node(&m1))
     ));
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 1);
 
     // Case B: live matches pending (H2), while stale outcome has want_hash = H3.
-    master.apply_bulk(ALICE, whole_header("src", "/src/doc.txt", v2), v2).unwrap();
-    master.handle(ALICE, announce("src", "/src/doc.txt", m3, Some(file_node(&m2)))).unwrap();
-    let outcome3 = stage_master(&mut master, v3);
+    master.apply_bulk(ALICE, whole_header_id(id2, "src", "/src/doc.txt", v2), v2).unwrap();
+    let (id3, _, _) = master.expect_sig_req(ALICE, announce("src", "/src/doc.txt", m3, Some(file_node(&m2))));
+    let outcome3 = stage_master(&mut master, id3, v3);
     master
         .handle(ALICE, announce("src", "/src/doc.txt", file_meta_at(v2, MTIME + 3, 0o100755), Some(file_node(&m2))))
         .unwrap();
@@ -317,9 +381,15 @@ fn slave_finish_apply_bulk_uses_want_hash_on_pending_mismatch() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox);
 
-    let stage_slave = |slave: &mut TestSlave, body: &[u8]| {
+    let ask = |slave: &mut TestSlave, meta: FileMetadata, basis: Option<arborsync_core::hash::FileNode>| {
+        match &slave.send(announce("src", "/src/doc.txt", meta, basis))[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        }
+    };
+    let stage_slave = |slave: &mut TestSlave, id: TransferId, body: &[u8]| {
         let SlaveApplyPlan::Reconstruct(job) =
-            slave.prepare_apply_bulk(whole_header("src", "/src/doc.txt", body)).unwrap()
+            slave.prepare_apply_bulk(whole_header_id(id, "src", "/src/doc.txt", body)).unwrap()
         else {
             panic!("expected Reconstruct");
         };
@@ -331,17 +401,17 @@ fn slave_finish_apply_bulk_uses_want_hash_on_pending_mismatch() {
     // Case A: live = H1, pending = H2, stale outcome = H1 -> idempotent empty Send.
     let (v1, v2, v3) = (b"slave-v1", b"slave-v2-newer", b"slave-v3-stale");
     let (m1, m2, m3) = (file_meta(v1), file_meta_at(v2, MTIME + 1, 0o100644), file_meta_at(v3, MTIME + 2, 0o100644));
-    slave.send(announce("src", "/src/doc.txt", m1.clone(), None));
-    let outcome1 = stage_slave(&mut slave, v1);
+    let id1 = ask(&mut slave, m1.clone(), None);
+    let outcome1 = stage_slave(&mut slave, id1, v1);
 
-    slave.apply_bulk(whole_header("src", "/src/doc.txt", v1), v1).unwrap();
-    slave.send(announce("src", "/src/doc.txt", m2.clone(), Some(file_node(&m1))));
+    slave.apply_bulk(whole_header_id(id1, "src", "/src/doc.txt", v1), v1).unwrap();
+    let id2 = ask(&mut slave, m2.clone(), Some(file_node(&m1)));
     assert!(matches!(slave.finish_apply_bulk(outcome1).unwrap(), SlaveReply::Send(m) if m.is_empty()));
 
     // Case B: live = H2, pending = H2, stale outcome = H3 -> unknown_transfer.
-    slave.apply_bulk(whole_header("src", "/src/doc.txt", v2), v2).unwrap();
-    slave.send(announce("src", "/src/doc.txt", m3, Some(file_node(&m2))));
-    let outcome3 = stage_slave(&mut slave, v3);
+    slave.apply_bulk(whole_header_id(id2, "src", "/src/doc.txt", v2), v2).unwrap();
+    let id3 = ask(&mut slave, m3, Some(file_node(&m2)));
+    let outcome3 = stage_slave(&mut slave, id3, v3);
     slave.send(announce("src", "/src/doc.txt", file_meta_at(v2, MTIME + 3, 0o100755), Some(file_node(&m2))));
     expect_slave_err(slave.finish_apply_bulk(outcome3).unwrap(), "unknown_transfer");
 }
@@ -355,16 +425,29 @@ fn bulk_verified_byte_length_mismatch_is_rejected_on_master_and_slave() {
     // 1. Whole transfer where hash matches want_hash, but len != new.size.
     let body = b"five!";
     let bogus = FileMetadata::file(999, MTIME, 0o100644, hash_bytes(body));
-    let hdr = whole_header("src", "/src/lied.txt", body);
 
-    master.handle(ALICE, announce("src", "/src/lied.txt", bogus.clone(), None)).unwrap();
-    expect_master_err(master.apply_bulk(ALICE, hdr.clone(), body).unwrap(), "size_mismatch");
+    let (id_m, _, _) =
+        master.expect_sig_req(ALICE, announce("src", "/src/lied.txt", bogus.clone(), None));
+    expect_master_err(
+        master
+            .apply_bulk(ALICE, whole_header_id(id_m, "src", "/src/lied.txt", body), body)
+            .unwrap(),
+        "size_mismatch",
+    );
     assert!(!sandbox.central_exists("src/lied.txt"));
     assert_eq!(master.meta(&p("/src/lied.txt")).unwrap(), None);
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 0);
 
-    slave.send(announce("src", "/src/lied.txt", bogus, None));
-    expect_slave_err(slave.apply_bulk(hdr, body).unwrap(), "size_mismatch");
+    let id_s = match &slave.send(announce("src", "/src/lied.txt", bogus, None))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    expect_slave_err(
+        slave
+            .apply_bulk(whole_header_id(id_s, "src", "/src/lied.txt", body), body)
+            .unwrap(),
+        "size_mismatch",
+    );
     assert!(!slave.local("src").join("lied.txt").exists());
     assert_eq!(slave.meta("src", &p("/src/lied.txt")).unwrap(), None);
     assert_eq!(slave.take_status(LinkState::offline(0)).queues.pending, 0);
@@ -372,18 +455,21 @@ fn bulk_verified_byte_length_mismatch_is_rejected_on_master_and_slave() {
     // 2. Delta transfer whose patched bytes match want_hash, but len != new.size.
     let basis = vec![b'a'; MIN_DELTA_BASIS as usize];
     let basis_meta = file_meta(&basis);
-    master.handle(ALICE, announce("src", "/src/delta.txt", basis_meta.clone(), None)).unwrap();
-    master.apply_bulk(ALICE, whole_header("src", "/src/delta.txt", &basis), &basis).unwrap();
+    let (id_b, _, _) =
+        master.expect_sig_req(ALICE, announce("src", "/src/delta.txt", basis_meta.clone(), None));
+    master
+        .apply_bulk(ALICE, whole_header_id(id_b, "src", "/src/delta.txt", &basis), &basis)
+        .unwrap();
 
     let mut next = basis.clone();
     next[0] = b'z';
     let next_hash = hash_bytes(&next);
     let bogus_next = FileMetadata::file(next.len() as u64 + 7, MTIME + 1, 0o100644, next_hash);
-    let (_, sig) = master.expect_sig_req(
+    let (id_d, _, sig) = master.expect_sig_req(
         ALICE,
         announce("src", "/src/delta.txt", bogus_next, Some(file_node(&basis_meta))),
     );
-    let delta_xfer = fulfill("src", p("/src/delta.txt"), next_hash, &next, &sig).unwrap();
+    let delta_xfer = fulfill(id_d, "src", p("/src/delta.txt"), next_hash, &next, &sig).unwrap();
     assert_eq!(delta_xfer.header.encoding, BulkEncoding::Delta);
     expect_master_err(master.apply_bulk(ALICE, delta_xfer.header, &delta_xfer.body).unwrap(), "size_mismatch");
     assert_eq!(sandbox.read_central("src/delta.txt"), basis);
@@ -421,26 +507,28 @@ fn master_cleans_up_pending_on_error_delete_rename_reload_resubscribe_and_dir_an
     let mut master = alice_master(&sandbox);
     let park = |master: &mut TestMaster, path: &str, bytes: &[u8]| {
         let meta = file_meta(bytes);
-        master.expect_sig_req(ALICE, announce("src", path, meta.clone(), None));
+        let (id, _, _) = master.expect_sig_req(ALICE, announce("src", path, meta.clone(), None));
         assert_eq!(master_pending_count(master, "dev-alice"), 1);
-        meta
+        (id, meta)
     };
     let later = || Instant::now() + Duration::from_secs(60);
 
-    // 1. Error("missing_hash", path)
-    park(&mut master, "/src/gone.txt", b"gone");
-    master.handle(ALICE, ProtocolMessage::error("missing_hash", "/src/gone.txt")).unwrap();
+    // 1. TransferResult(Failed(MissingHash))
+    let (id, _) = park(&mut master, "/src/gone.txt", b"gone");
+    master
+        .handle(ALICE, transfer_failed(id, "src", "/src/gone.txt", TransferFailure::MissingHash))
+        .unwrap();
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 0);
     assert!(master.reask_idle(ALICE, later()).is_empty());
 
     // 2. Delete
-    let m = park(&mut master, "/src/del.txt", b"delete-me");
+    let (_, m) = park(&mut master, "/src/del.txt", b"delete-me");
     master.handle(ALICE, delete_msg("src", "/src/del.txt", file_node(&m))).unwrap();
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 0);
     assert!(master.reask_idle(ALICE, later()).is_empty());
 
     // 3. Rename
-    let m = park(&mut master, "/src/ren_from.txt", b"rename-me");
+    let (_, m) = park(&mut master, "/src/ren_from.txt", b"rename-me");
     master.handle(ALICE, rename_msg("src", "/src/ren_from.txt", "/src/ren_to.txt", file_node(&m), m)).unwrap();
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 0);
 
@@ -473,22 +561,25 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
     let park_pending = |slave: &mut TestSlave, path: &str, bytes: &[u8]| {
         let meta = file_meta(bytes);
         let msgs = slave.send(announce("src", path, meta.clone(), None));
-        assert!(matches!(&msgs[..], [ProtocolMessage::SignatureRequest { .. }]));
-        meta
+        let id = match &msgs[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+        (id, meta)
     };
     let park_pull = |slave: &mut TestSlave, entry: &str, bytes: &[u8]| {
         slave.send(dir_list_resp("src", "/src", None, vec![dir_file(entry, &file_meta(bytes))], false));
     };
 
-    // 1. Error("missing_hash", path)
-    park_pending(&mut slave, "/src/missing.txt", b"missing");
+    // 1. TransferResult(Failed(MissingHash))
+    let (id, _) = park_pending(&mut slave, "/src/missing.txt", b"missing");
     park_pull(&mut slave, "missing.txt", b"missing");
     assert_queues(&mut slave, 1, 1);
-    slave.send(ProtocolMessage::error("missing_hash", "/src/missing.txt"));
+    slave.send(transfer_failed(id, "src", "/src/missing.txt", TransferFailure::MissingHash));
     assert_queues(&mut slave, 0, 0);
 
     // 2. Delete (including descendants of deleted dir)
-    let m_del = park_pending(&mut slave, "/src/dir/a.txt", b"del-a");
+    let (_, m_del) = park_pending(&mut slave, "/src/dir/a.txt", b"del-a");
     park_pull(&mut slave, "dir_pull", b"del-p");
     assert_queues(&mut slave, 1, 1);
     slave.send(delete_msg("src", "/src/dir", file_node(&dir_meta())));
@@ -496,7 +587,7 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
     assert_queues(&mut slave, 0, 0);
 
     // 3. Rename
-    let m_ren = park_pending(&mut slave, "/src/from.txt", b"from-bytes");
+    let (_, m_ren) = park_pending(&mut slave, "/src/from.txt", b"from-bytes");
     park_pull(&mut slave, "from.txt", b"from-bytes");
     assert_queues(&mut slave, 1, 1);
     slave.send(rename_msg("src", "/src/from.txt", "/src/to.txt", file_node(&m_ren), dir_meta()));
@@ -511,8 +602,13 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
     // 5. NoopRefresh and ApplyMetaOnly announces
     let live = b"live-content";
     let live_meta = file_meta(live);
-    slave.send(announce("src", "/src/meta.txt", live_meta.clone(), None));
-    slave.apply_bulk(whole_header("src", "/src/meta.txt", live), live).unwrap();
+    let live_id = match &slave.send(announce("src", "/src/meta.txt", live_meta.clone(), None))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    slave
+        .apply_bulk(whole_header_id(live_id, "src", "/src/meta.txt", live), live)
+        .unwrap();
 
     park_pending(&mut slave, "/src/meta.txt", b"different-bytes");
     assert_queues(&mut slave, 1, 0);
@@ -557,7 +653,7 @@ fn fulfill_falls_back_to_whole_when_delta_is_not_smaller_than_source() {
     let sig = signature_bytes(&basis).unwrap();
     assert!(delta_bytes(&source, &sig).unwrap().len() >= source.len());
 
-    let xfer = fulfill("src", p("/src/diff.bin"), hash, &source, &sig).unwrap();
+    let xfer = fulfill(TransferId(1), "src", p("/src/diff.bin"), hash, &source, &sig).unwrap();
     assert_eq!(xfer.header.encoding, BulkEncoding::Whole);
     assert_eq!(xfer.header.size, source.len() as u64);
     assert_eq!(xfer.body, source);
@@ -566,7 +662,7 @@ fn fulfill_falls_back_to_whole_when_delta_is_not_smaller_than_source() {
     let host = dir.path().join("diff.bin");
     std::fs::write(&host, &source).unwrap();
     let PreparedFulfill::Bulk(prepared) =
-        prepare_fulfill_host("src".into(), p("/src/diff.bin"), hash, &sig, &host).unwrap()
+        prepare_fulfill_host(TransferId(1), "src".into(), p("/src/diff.bin"), hash, &sig, &host).unwrap()
     else {
         panic!("expected Bulk");
     };
@@ -607,17 +703,20 @@ fn master_fulfill_metrics_are_recorded_and_reask_is_protocol_driven() {
     master.end_fulfill(id);
 
     let body = b"reask-body";
-    master.handle(ALICE, announce("src", "/src/reask.txt", file_meta(body), None)).unwrap();
+    let (tid, _, _) =
+        master.expect_sig_req(ALICE, announce("src", "/src/reask.txt", file_meta(body), None));
     let later = Instant::now() + Duration::from_secs(60);
     assert_eq!(master.reask_idle(ALICE, later).len(), 1);
 
     assert!(matches!(
-        master.prepare_apply_bulk(ALICE, whole_header("src", "/src/reask.txt", body)).unwrap(),
+        master
+            .prepare_apply_bulk(ALICE, whole_header_id(tid, "src", "/src/reask.txt", body))
+            .unwrap(),
         ApplyBulkPlan::Reconstruct(_)
     ));
     let even_later = later + Duration::from_secs(60);
     assert!(master.reask_idle(ALICE, even_later).is_empty());
 
-    master.cancel_apply_bulk(&(ALICE, "src".into(), p("/src/reask.txt")));
+    master.cancel_apply_bulk(&(ALICE, tid));
     assert_eq!(master.reask_idle(ALICE, even_later).len(), 1);
 }

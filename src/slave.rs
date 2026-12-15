@@ -9,7 +9,9 @@ use arborsync_core::LocalEvent;
 use arborsync_core::control::{SlaveControlReq, SlaveControlResp};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::path::local_to_canonical;
-use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::protocol::{
+    ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+};
 use arborsync_core::slave::{
     FulfillJob, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, SlaveStep,
 };
@@ -915,7 +917,7 @@ async fn apply_live_slave_reload(
     Ok(plan.resubscribe)
 }
 
-type AskKey = (String, CanonicalPath, ContentHash);
+type AskKey = (TransferId, String, CanonicalPath, ContentHash);
 type IsLarge = bool;
 
 struct ParkedAsk {
@@ -1016,7 +1018,12 @@ impl Outbound {
                 Ok(())
             }
             SlaveStep::FulfillBulk { job, size } => {
-                let key = (job.checkout_id.clone(), job.path.clone(), job.want_hash);
+                let key = (
+                    job.transfer_id,
+                    job.checkout_id.clone(),
+                    job.path.clone(),
+                    job.want_hash,
+                );
                 if self.suppress_ask(&key) {
                     return Ok(());
                 }
@@ -1035,6 +1042,7 @@ impl Outbound {
             let tx = if matches!(
                 msg,
                 ProtocolMessage::SignatureRequest { .. }
+                    | ProtocolMessage::TransferResult(_)
                     | ProtocolMessage::EpochReport { .. }
                     | ProtocolMessage::RecoveryRootReport { .. }
             ) {
@@ -1064,7 +1072,12 @@ impl Outbound {
     }
 
     fn start_ask(&mut self, slave: &SlaveHandle, conn: &Connection, job: FulfillJob, size: Option<u64>) {
-        let key = (job.checkout_id.clone(), job.path.clone(), job.want_hash);
+        let key = (
+            job.transfer_id,
+            job.checkout_id.clone(),
+            job.path.clone(),
+            job.want_hash,
+        );
         self.sending.insert(key.clone(), size.is_some_and(FulfillAdmission::is_large));
         let (conn, tx, status) = (conn.clone(), self.bulk_tx.clone(), slave.clone());
         tokio::spawn(async move {
@@ -1086,7 +1099,13 @@ impl Outbound {
         self.sending.remove(&done.key);
         done.result?;
         let aborted = done.control.iter().any(|m| {
-            matches!(m, ProtocolMessage::Error { code, .. } if code == "missing_hash")
+            matches!(
+                m,
+                ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+                    ..
+                })
+            )
         });
         let done_key = done.key;
         let control = slave
@@ -1096,8 +1115,8 @@ impl Outbound {
                     s.note_outbound(msg);
                 }
                 if aborted {
-                    let (ref ck, ref path, want_hash) = done_key;
-                    control.extend(s.on_outbound_fulfill_aborted(ck, path, want_hash)?);
+                    let (transfer_id, ref ck, ref path, want_hash) = done_key;
+                    control.extend(s.on_outbound_fulfill_aborted(transfer_id, ck, path, want_hash)?);
                 }
                 Ok::<_, SlaveError>(control)
             })
@@ -1169,6 +1188,7 @@ mod tests {
         let (bulk_tx, _bulk_rx) = unbounded_channel();
         let mut outbound = Outbound::new(urgent_tx, walk_tx, bulk_tx);
         let key = (
+            TransferId(1),
             "src".into(),
             CanonicalPath::parse("/src/a.txt").unwrap(),
             ContentHash::ZERO,
@@ -1185,10 +1205,11 @@ mod tests {
             key.clone(),
             ParkedAsk {
                 job: FulfillJob {
+                    transfer_id: key.0,
                     host: PathBuf::from("/tmp/a.txt"),
                     checkout_id: "src".into(),
-                    path: key.1.clone(),
-                    want_hash: key.2,
+                    path: key.2.clone(),
+                    want_hash: key.3,
                     signature: Vec::new(),
                 },
                 size: None,

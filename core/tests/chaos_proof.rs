@@ -29,7 +29,9 @@ use arborsync_core::path::{
     CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
     is_reserved_root_entry, join_central, strip_central,
 };
-use arborsync_core::protocol::{BulkHeader, ProtocolMessage};
+use arborsync_core::protocol::{
+    BulkHeader, ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
+};
 use arborsync_core::recovery::RecoveryPhaseView;
 use arborsync_core::rules::roots_match_for_checkout;
 use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave};
@@ -210,9 +212,19 @@ impl ChaosCluster {
             | ProtocolMessage::Delete { path, .. }
             | ProtocolMessage::SignatureRequest { path, .. }
             | ProtocolMessage::DirListResponse { path, .. }
-            | ProtocolMessage::RootAck { path, .. }
-            | ProtocolMessage::CasAccept { path, .. }
-            | ProtocolMessage::CasReject { path, .. } => self.assert_acl_path(peer, path, "ctrl"),
+            | ProtocolMessage::RootAck { path, .. } => self.assert_acl_path(peer, path, "ctrl"),
+            ProtocolMessage::TransferResult(res) => {
+                if !matches!(
+                    res.outcome,
+                    TransferOutcome::Failed(
+                        TransferFailure::OutsideCentral
+                            | TransferFailure::NoSession
+                            | TransferFailure::UnknownCheckout
+                    )
+                ) {
+                    self.assert_acl_path(peer, &res.path, "transfer_result");
+                }
+            }
             ProtocolMessage::Rename { from, to, .. } => {
                 self.assert_acl_path(peer, from, "rename.from");
                 self.assert_acl_path(peer, to, "rename.to");
@@ -441,9 +453,15 @@ impl ChaosCluster {
                 self.log(format!("S({:02x})<-M: {tag}", peer[0]));
                 let mutates = matches!(
                     msg,
-                    ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::Delete { .. }
-                        | ProtocolMessage::Rename { .. } | ProtocolMessage::CasReject { .. }
-                        | ProtocolMessage::DirListResponse { .. } | ProtocolMessage::RootAck { .. }
+                    ProtocolMessage::FileAnnounce { .. }
+                        | ProtocolMessage::Delete { .. }
+                        | ProtocolMessage::Rename { .. }
+                        | ProtocolMessage::TransferResult(TransferResult {
+                            outcome: TransferOutcome::Rejected(_),
+                            ..
+                        })
+                        | ProtocolMessage::DirListResponse { .. }
+                        | ProtocolMessage::RootAck { .. }
                 );
                 let unsynced = if mutates { self.snapshot_unsynced_local(peer) } else { Vec::new() };
                 let reply = self.slaves.get_mut(&peer).unwrap().slave_mut().handle(msg).unwrap();
@@ -824,12 +842,28 @@ fn acl_confinement_blocks_every_unauthorized_operation() {
         root_report("src", "/secret", empty_dir_node().into()),
         sig_req("src", "/secret/key.txt", hash_bytes(secret), Vec::new()),
     ];
+    let is_outside_central = |reply: &MasterReply| {
+        matches!(
+            reply,
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Failed(TransferFailure::OutsideCentral),
+                ..
+            }))
+        ) || matches!(
+            reply,
+            MasterReply::Send(ProtocolMessage::Error { code, .. }) if code == "outside_central"
+        )
+    };
     for msg in forged {
-        assert!(matches!(c.master_mut().handle(ALICE, msg).unwrap(), MasterReply::Send(ProtocolMessage::Error { ref code, .. }) if code == "outside_central"));
+        let reply = c.master_mut().handle(ALICE, msg).unwrap();
+        assert!(is_outside_central(&reply), "expected outside_central, got {reply:?}");
     }
     assert!(matches!(
         c.master_mut().apply_bulk(ALICE, whole_header("src", "/secret/key.txt", bogus), bogus).unwrap(),
-        MasterReply::Send(ProtocolMessage::Error { ref code, .. }) if code == "outside_central"
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::OutsideCentral),
+            ..
+        }))
     ));
     assert_eq!(walk_live_disk(&c.central_root, &CanonicalPath::root()), disk_before);
     assert_eq!(c.master_store().range_meta(&CheckoutId::master(), &CanonicalPath::root()).unwrap(), meta_before);

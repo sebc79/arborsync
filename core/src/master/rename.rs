@@ -8,7 +8,7 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
 use crate::storage::CheckoutId;
 
@@ -16,46 +16,72 @@ use super::roster::{InterestKey, Origin};
 use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
 
 impl Master {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_rename(
         &mut self,
         peer: [u8; 32],
+        transfer_id: TransferId,
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
     ) -> Result<Reply, MasterError> {
-        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &from, false) {
-            Ok(pair) => pair,
-            Err(msg) => return Ok(Reply::Send(msg)),
-        };
+        let (session, checkout) =
+            match self.check_session_path_failure(&peer, &checkout_id, &from, false) {
+                Ok(pair) => pair,
+                Err(failure) => {
+                    return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                        transfer_id,
+                        checkout_id,
+                        from,
+                        failure,
+                    )));
+                }
+            };
         if !session.central.covers(&to) {
-            return Ok(Reply::Send(ProtocolMessage::error(
-                "outside_central",
-                format!("{} is not under the subscribed central", to.as_str()),
+            return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                transfer_id,
+                checkout_id,
+                to,
+                TransferFailure::OutsideCentral,
             )));
         }
-        if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&from, &to]) {
-            return Ok(Reply::Send(msg));
+        if let Some(failure) =
+            self.check_steady_write_failure(&session.slave, &checkout, &[&from, &to])
+        {
+            return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                transfer_id,
+                checkout_id,
+                to,
+                failure,
+            )));
         }
         for p in [&from, &to] {
             if path_is_reserved(&session.central, p) {
-                return Ok(Reply::Send(ProtocolMessage::error(
-                    "reserved_name",
-                    p.as_str(),
+                return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                    transfer_id,
+                    checkout_id,
+                    p.clone(),
+                    TransferFailure::ReservedName,
                 )));
             }
         }
         if from.as_str() == "/" || to.as_str() == "/" {
-            return Ok(Reply::Send(ProtocolMessage::error(
-                "invalid_root",
-                "cannot delete or replace root /",
+            let bad = if from.as_str() == "/" { from } else { to };
+            return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                transfer_id,
+                checkout_id,
+                bad,
+                TransferFailure::InvalidRoot,
             )));
         }
         if from.covers(&to) || to.covers(&from) {
-            return Ok(Reply::Send(ProtocolMessage::error(
-                "invalid_rename",
-                format!("cannot rename {} to {}", from.as_str(), to.as_str()),
+            return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                transfer_id,
+                checkout_id,
+                to,
+                TransferFailure::InvalidRename,
             )));
         }
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &from);
@@ -66,37 +92,41 @@ impl Master {
         if let CasDecision::Reject { current } =
             decide_cas(current_to.as_ref(), None, Some(to_new.kind()))
         {
-            return Ok(Reply::Send(ProtocolMessage::CasReject {
+            return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                transfer_id,
                 checkout_id,
-                path: to,
+                to,
                 current,
-            }));
+            )));
         }
         if self.has_non_dir_ancestor(&to)? {
-            return Ok(Reply::Send(ProtocolMessage::CasReject {
+            return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                transfer_id,
                 checkout_id,
-                path: to,
-                current: current_to,
-            }));
+                to,
+                current_to,
+            )));
         }
         if let CasDecision::Reject { current } =
             decide_cas(current_from.as_ref(), Some(from_basis), None)
         {
-            return Ok(Reply::Send(ProtocolMessage::CasReject {
+            return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                transfer_id,
                 checkout_id,
-                path: from,
+                from,
                 current,
-            }));
+            )));
         }
         let from_previous = current_from.expect("from CAS accepted a live path");
         let content_matches =
             to_new.kind() == from_previous.kind() && to_new.content() == from_previous.content();
         if !content_matches {
-            return Ok(Reply::Send(ProtocolMessage::CasReject {
+            return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                transfer_id,
                 checkout_id,
-                path: from,
-                current: Some(from_previous),
-            }));
+                from,
+                Some(from_previous),
+            )));
         }
 
         let expected_from = apply::ExpectedEntry::from_meta(&from_previous);
@@ -109,18 +139,20 @@ impl Master {
         )? {
             apply::RenameMutationResult::Applied(committed) => committed,
             apply::RenameMutationResult::DivergedFrom(obs) => {
-                return Ok(Reply::Send(ProtocolMessage::CasReject {
+                return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                    transfer_id,
                     checkout_id,
-                    path: from,
-                    current: obs.into_meta(),
-                }));
+                    from,
+                    obs.into_meta(),
+                )));
             }
             apply::RenameMutationResult::DivergedTo(obs) => {
-                return Ok(Reply::Send(ProtocolMessage::CasReject {
+                return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                    transfer_id,
                     checkout_id,
-                    path: to,
-                    current: obs.into_meta(),
-                }));
+                    to,
+                    obs.into_meta(),
+                )));
             }
         };
         self.inflight.arm(to.clone(), to_new.inflight_hash());
@@ -133,17 +165,12 @@ impl Master {
             self.inflight.disarm(&to);
             return Err(err);
         }
-        let accept_from = ProtocolMessage::CasAccept {
-            checkout_id: checkout_id.clone(),
-            path: from,
-            file_node: None,
-        };
-        let accept_to = ProtocolMessage::CasAccept {
+        Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+            transfer_id,
             checkout_id,
-            path: to,
-            file_node: Some(file_node(&to_new)),
-        };
-        Ok(Reply::SendMany(vec![accept_from, accept_to]))
+            to,
+            Some(file_node(&to_new)),
+        )))
     }
 
     pub(super) fn commit_rename(
@@ -234,6 +261,7 @@ impl Master {
                                 self.roster.push(
                                     &key,
                                     ProtocolMessage::Delete {
+                                        transfer_id: TransferId::NONE,
                                         checkout_id: checkout_id.clone(),
                                         path: entry_path.clone(),
                                         basis: file_node(entry_meta),
@@ -248,6 +276,7 @@ impl Master {
                         self.roster.push(
                             &key,
                             ProtocolMessage::Delete {
+                                transfer_id: TransferId::NONE,
                                 checkout_id,
                                 path: from.clone(),
                                 basis: file_node(from_previous),
@@ -263,6 +292,7 @@ impl Master {
                                 self.roster.push(
                                     &key,
                                     ProtocolMessage::FileAnnounce {
+                                        transfer_id: TransferId::NONE,
                                         checkout_id: checkout_id.clone(),
                                         path: entry_path.clone(),
                                         new: entry_meta.clone(),
@@ -275,6 +305,7 @@ impl Master {
                         self.roster.push(
                             &key,
                             ProtocolMessage::FileAnnounce {
+                                transfer_id: TransferId::NONE,
                                 checkout_id,
                                 path: to.clone(),
                                 new: to_new.clone(),

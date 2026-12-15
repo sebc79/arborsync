@@ -25,7 +25,9 @@ use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, conflict_sidecar_path,
     local_paths_overlap, strip_central,
 };
-use crate::protocol::{CheckoutRef, ProtocolMessage};
+use crate::protocol::{
+    CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+};
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
@@ -33,7 +35,7 @@ use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
-use outbound::{DirCasBasis, DirtyMode, OutboundState, RejectedClaim};
+use outbound::{DirCasBasis, DirtyMode, OutboundState, ResolvedClaim};
 
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -74,9 +76,9 @@ pub enum SlaveStep {
     },
 }
 
-pub type ApplyBulkPlan = apply::ApplyBulkPlan<(String, CanonicalPath), Reply>;
-pub type ApplyBulkJob = apply::ApplyBulkJob<(String, CanonicalPath)>;
-pub type ApplyBulkOutcome = apply::ApplyBulkOutcome<(String, CanonicalPath)>;
+pub type ApplyBulkPlan = apply::ApplyBulkPlan<TransferId, Reply>;
+pub type ApplyBulkJob = apply::ApplyBulkJob<TransferId>;
+pub type ApplyBulkOutcome = apply::ApplyBulkOutcome<TransferId>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SlaveError {
@@ -128,7 +130,7 @@ struct Checkout {
     source_recovery: Option<SourceRecovery>,
     active_source_epoch: Option<(EpochId, u64)>,
     source_rescan_ready: bool,
-    pending_recovery_ops: HashSet<CanonicalPath>,
+    pending_recovery_ops: HashSet<TransferId>,
     recovery_fences: Vec<RecoveryEntry>,
     quarantined_prefixes: HashSet<CanonicalPath>,
     no_sidecar_prefixes: HashSet<CanonicalPath>,
@@ -208,9 +210,10 @@ pub struct Slave {
     cfg: LoadedSlave,
     store: RedbStorage,
     checkouts: HashMap<String, Checkout>,
-    pending: BulkApplyTracker<(String, CanonicalPath), SlavePendingMeta>,
+    pending: BulkApplyTracker<TransferId, SlavePendingMeta>,
     pending_pulls: HashSet<(String, CanonicalPath)>,
     outbound: OutboundState,
+    next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
     hashing: HashSet<HashKey>,
@@ -247,6 +250,7 @@ impl Slave {
             pending: BulkApplyTracker::new(),
             pending_pulls: HashSet::new(),
             outbound: OutboundState::new(),
+            next_transfer_id: 1,
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
             hashing: HashSet::new(),
@@ -266,6 +270,12 @@ impl Slave {
             }
         }
         Ok(slave)
+    }
+
+    pub(super) fn alloc_transfer_id(&mut self) -> TransferId {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        TransferId(id)
     }
 
     pub fn pin_check(&self, peer: [u8; 32]) -> Result<(), Reply> {
@@ -508,7 +518,7 @@ impl Slave {
                     .delete_checkout(&checkout.id)
                     .map_err(SlaveError::index)?;
             }
-            self.pending.retain(|(checkout, _), _| checkout != id);
+            self.pending.retain(|_, entry| entry.checkout_id != *id);
             self.pending_pulls.retain(|(checkout, _)| checkout != id);
             self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
@@ -564,6 +574,7 @@ impl Slave {
                 self.status.outbound(
                     None,
                     &ProtocolMessage::SignatureRequest {
+                        transfer_id: job.transfer_id,
                         checkout_id: job.checkout_id.clone(),
                         path: job.path.clone(),
                         want_hash: job.want_hash,
@@ -628,12 +639,14 @@ impl Slave {
                 more,
             )?)),
             ProtocolMessage::FileAnnounce {
+                transfer_id: _,
                 checkout_id,
                 path,
                 new,
                 basis,
             } => self.on_announce(checkout_id, path, new, basis),
             ProtocolMessage::Delete {
+                transfer_id: _,
                 checkout_id,
                 path,
                 basis,
@@ -643,69 +656,26 @@ impl Slave {
                 basis,
             )?)),
             ProtocolMessage::Rename {
+                transfer_id,
                 checkout_id,
                 from,
                 to,
                 from_basis,
                 to_new,
-            } => self.on_rename(checkout_id, from, to, from_basis, to_new),
-            ProtocolMessage::CasAccept {
-                checkout_id,
-                path,
-                file_node,
-            } => Ok(SlaveStep::Reply(Reply::Send(self.on_cas_accept(
-                &checkout_id,
-                &path,
-                file_node,
-            )?))),
-            ProtocolMessage::CasReject {
-                checkout_id,
-                path,
-                current,
-            } => self.on_cas_reject(checkout_id, path, current),
+            } => self.on_rename(transfer_id, checkout_id, from, to, from_basis, to_new),
+            ProtocolMessage::TransferResult(result) => self.on_transfer_result(result),
             ProtocolMessage::Disconnect { reason } => {
                 self.reset_session_state();
                 Ok(SlaveStep::Reply(Reply::Hangup { reason }))
             }
-            ProtocolMessage::Error { code, message } => {
-                let mut should_pump = false;
-                if matches!(code.as_str(), "missing_hash" | "wiping") {
-                    if let Ok(path) = CanonicalPath::parse(&message) {
-                        self.clear_pending_for_path(&path);
-                        self.clear_recovery_op_for_path(&path);
-                        if code == "wiping" {
-                            self.outbound.clear_claims_for_path(&path);
-                        } else {
-                            should_pump = true;
-                        }
-                    }
-                } else if code == "unknown_transfer" {
-                    if let Ok(path) = CanonicalPath::parse(&message) {
-                        self.outbound.clear_claims_for_path(&path);
-                        should_pump = true;
-                    }
-                } else if matches!(code.as_str(), "recovery_in_progress" | "epoch_unapplied") {
-                    self.outbound.clear_all();
-                } else if code == "invalid_rename" {
-                    self.outbound.clear_renames();
-                }
-                self.status.error(None, format!("error:{code}:{message}"));
-                let mut out = if should_pump {
-                    self.pump_outbound_to_pending()?
-                } else {
-                    Vec::new()
-                };
-                if code == "wiping" {
-                    out.extend(self.maybe_emit_convergence_reports()?);
-                }
-                Ok(SlaveStep::Reply(Reply::Send(out)))
-            }
+            ProtocolMessage::Error { .. } => Ok(SlaveStep::Reply(Reply::Send(Vec::new()))),
             ProtocolMessage::SignatureRequest {
+                transfer_id,
                 checkout_id,
                 path,
                 want_hash,
                 signature,
-            } => self.on_signature_request(checkout_id, path, want_hash, signature),
+            } => self.on_signature_request(transfer_id, checkout_id, path, want_hash, signature),
             other => Ok(SlaveStep::Reply(Reply::Send(vec![
                 ProtocolMessage::error("unsupported", format!("{other:?}")),
             ]))),
@@ -780,7 +750,7 @@ impl Slave {
         let keep_strict_descendants = new.is_dir();
         match decide_incoming(current, effective_basis, &new) {
             ReplicaAction::NoopRefresh => {
-                self.pending.remove(&(checkout_id.clone(), path.clone()));
+                self.drop_pending_checkout_path(&checkout_id, &path);
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 if indexed.as_ref() != Some(&new) {
@@ -799,7 +769,7 @@ impl Slave {
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
             ReplicaAction::ApplyMetaOnly => {
-                self.pending.remove(&(checkout_id.clone(), path.clone()));
+                self.drop_pending_checkout_path(&checkout_id, &path);
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 if self.apply_meta(&checkout_id, &path, &new)? {
@@ -914,201 +884,317 @@ impl Slave {
         Ok(Reply::Send(self.pump_and_report()?))
     }
 
-    fn on_cas_accept(
-        &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        node: Option<FileNode>,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let content = match node {
-            Some(accepted) => self
-                .meta(checkout_id, path)?
-                .and_then(|local| (file_node(&local) == accepted).then_some(local.content_hash())),
-            None => None,
-        };
-        self.write_last_synced(checkout_id, path, node, content)?;
-        self.outbound
-            .on_cas_accept(checkout_id, path, node.is_some());
-        self.note_recovery_op_finished(checkout_id, path);
-        self.pump_and_report()
-    }
+    fn on_transfer_result(&mut self, result: TransferResult) -> Result<SlaveStep, SlaveError> {
+        let TransferResult {
+            id,
+            checkout_id,
+            path,
+            outcome,
+        } = result;
 
-    fn on_cas_reject(
-        &mut self,
-        checkout_id: String,
-        path: CanonicalPath,
-        current: Option<FileMetadata>,
-    ) -> Result<SlaveStep, SlaveError> {
-        if self.is_inbound_blocked(&checkout_id, &path) {
-            let _ = self.outbound.on_cas_reject(&checkout_id, &path);
-            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+        // 1. Check whether `id` matches an inbound bulk pull tracked in `self.pending`.
+        if let Some(entry) = self.pending.remove(&id) {
+            self.pending_pulls
+                .remove(&(entry.checkout_id.clone(), entry.path.clone()));
+            let wiping = matches!(outcome, TransferOutcome::Failed(TransferFailure::Wiping));
+            let mut out = if wiping {
+                Vec::new()
+            } else {
+                self.pump_outbound_to_pending()?
+            };
+            if wiping {
+                out.extend(self.maybe_emit_convergence_reports()?);
+            }
+            return Ok(SlaveStep::Reply(Reply::Send(out)));
         }
-        let rejected = self.outbound.on_cas_reject(&checkout_id, &path);
-        let mut preserve_recreated = false;
-        match &rejected {
-            RejectedClaim::Rename {
-                from,
-                to,
-                from_dir,
-            } => {
-                if path == *from {
-                    if let Some((prev, to_new)) = from_dir {
-                        if let Some(new_basis) = should_retry_dir_mtime_cas(
-                            prev.basis,
-                            prev.mode,
-                            prev.retried,
-                            current.as_ref(),
-                        ) {
-                            let from_host = self.host_for(&checkout_id, from)?;
-                            let to_host = self.host_for(&checkout_id, to)?;
-                            let from_gone = meta::probe_presence(&from_host)
-                                .map_err(SlaveError::io(&from_host))?
-                                == meta::PathPresence::Gone;
-                            let to_is_dir = fs::symlink_metadata(&to_host)
-                                .map(|m| m.file_type().is_dir())
-                                .unwrap_or(false);
-                            if from_gone && to_is_dir {
-                                self.outbound.record_rename(
-                                    &checkout_id,
-                                    from.clone(),
-                                    to.clone(),
-                                    Some((
+
+        // 2. Otherwise `id` belongs to an outbound operation (steady CAS or recovery op).
+        let claim = self.outbound.take_claim_by_id(id);
+        let was_recovery_op = self.note_recovery_op_finished(&checkout_id, id);
+
+        match outcome {
+            TransferOutcome::Accepted(node) => {
+                match claim {
+                    ResolvedClaim::Rename {
+                        checkout_id: claim_ck,
+                        from,
+                        to,
+                        ..
+                    } => {
+                        self.write_last_synced(&claim_ck, &from, None, None)?;
+                        let content = match node {
+                            Some(accepted) => self.meta(&claim_ck, &to)?.and_then(|local| {
+                                (file_node(&local) == accepted).then_some(local.content_hash())
+                            }),
+                            None => None,
+                        };
+                        self.write_last_synced(&claim_ck, &to, node, content)?;
+                    }
+                    ResolvedClaim::Announce {
+                        checkout_id: claim_ck,
+                        path: claim_path,
+                    }
+                    | ResolvedClaim::Delete {
+                        checkout_id: claim_ck,
+                        path: claim_path,
+                        ..
+                    } => {
+                        let content = match node {
+                            Some(accepted) => {
+                                self.meta(&claim_ck, &claim_path)?.and_then(|local| {
+                                    (file_node(&local) == accepted)
+                                        .then_some(local.content_hash())
+                                })
+                            }
+                            None => None,
+                        };
+                        self.write_last_synced(&claim_ck, &claim_path, node, content)?;
+                    }
+                    ResolvedClaim::None => {
+                        if self.checkouts.contains_key(&checkout_id) {
+                            let content = match node {
+                                Some(accepted) => {
+                                    self.meta(&checkout_id, &path)?.and_then(|local| {
+                                        (file_node(&local) == accepted)
+                                            .then_some(local.content_hash())
+                                    })
+                                }
+                                None => None,
+                            };
+                            self.write_last_synced(&checkout_id, &path, node, content)?;
+                        }
+                    }
+                }
+                let _ = was_recovery_op;
+                Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
+            }
+            TransferOutcome::Rejected(current) => {
+                if !self.checkouts.contains_key(&checkout_id)
+                    || self.is_inbound_blocked(&checkout_id, &path)
+                {
+                    return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+                }
+                let mut preserve_recreated = false;
+                match &claim {
+                    ResolvedClaim::Rename {
+                        from,
+                        to,
+                        from_dir,
+                        ..
+                    } => {
+                        if path == *from {
+                            if let Some((prev, to_new)) = from_dir {
+                                if let Some(new_basis) = should_retry_dir_mtime_cas(
+                                    prev.basis,
+                                    prev.mode,
+                                    prev.retried,
+                                    current.as_ref(),
+                                ) {
+                                    let from_host = self.host_for(&checkout_id, from)?;
+                                    let to_host = self.host_for(&checkout_id, to)?;
+                                    let from_gone = meta::probe_presence(&from_host)
+                                        .map_err(SlaveError::io(&from_host))?
+                                        == meta::PathPresence::Gone;
+                                    let to_is_dir = fs::symlink_metadata(&to_host)
+                                        .map(|m| m.file_type().is_dir())
+                                        .unwrap_or(false);
+                                    if from_gone && to_is_dir {
+                                        let retry_id = self.alloc_transfer_id();
+                                        self.outbound.record_rename(
+                                            retry_id,
+                                            &checkout_id,
+                                            from.clone(),
+                                            to.clone(),
+                                            Some((
+                                                DirCasBasis {
+                                                    basis: new_basis,
+                                                    mode: prev.mode,
+                                                    retried: true,
+                                                },
+                                                to_new.clone(),
+                                            )),
+                                        );
+                                        let mut msgs = vec![ProtocolMessage::Rename {
+                                            transfer_id: retry_id,
+                                            checkout_id,
+                                            from: from.clone(),
+                                            to: to.clone(),
+                                            from_basis: new_basis,
+                                            to_new: to_new.clone(),
+                                        }];
+                                        msgs.extend(self.pump_outbound_to_pending()?);
+                                        return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                                    }
+                                }
+                            }
+                        }
+                        match self.undo_rename_disk(&checkout_id, from, to) {
+                            Ok(true) => {
+                                let moved = self.meta(&checkout_id, to)?;
+                                let ck = self.checkout(&checkout_id)?.id.clone();
+                                if let Some(moved) = moved {
+                                    self.index_ancestors(
+                                        &checkout_id,
+                                        from,
+                                        index::LastSynced::Keep,
+                                    )?;
+                                    self.rename_index(
+                                        &ck,
+                                        to,
+                                        from,
+                                        &moved,
+                                        index::LastSynced::Keep,
+                                    )?;
+                                } else {
+                                    self.write_index(&ck, to, None, index::LastSynced::Keep)?;
+                                }
+                            }
+                            Ok(false) => {
+                                if path == *from {
+                                    let host = self.host_for(&checkout_id, from)?;
+                                    if current.is_none()
+                                        && meta::still_present(&host)
+                                            .map_err(SlaveError::io(&host))?
+                                    {
+                                        preserve_recreated = true;
+                                    } else if let Observation::Present(live) =
+                                        meta::observe_path(&host).map_err(SlaveError::io(&host))?
+                                    {
+                                        let ck = self.checkout(&checkout_id)?.id.clone();
+                                        self.index_ancestors(
+                                            &checkout_id,
+                                            from,
+                                            index::LastSynced::Keep,
+                                        )?;
+                                        self.write_index(
+                                            &ck,
+                                            from,
+                                            Some(live.as_meta()),
+                                            index::LastSynced::Keep,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if path != *to {
+                                    self.remove_path_with_policy(
+                                        &checkout_id,
+                                        to,
+                                        SidecarPolicy::AlwaysIfDiffers,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    ResolvedClaim::Delete { dir_basis, .. } => {
+                        if let Some(prev) = dir_basis {
+                            if let Some(new_basis) = should_retry_dir_mtime_cas(
+                                prev.basis,
+                                prev.mode,
+                                prev.retried,
+                                current.as_ref(),
+                            ) {
+                                let host = self.host_for(&checkout_id, &path)?;
+                                if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                                    let retry_id = self.alloc_transfer_id();
+                                    self.outbound.record_delete_dir_retry(
+                                        retry_id,
+                                        &checkout_id,
+                                        path.clone(),
                                         DirCasBasis {
                                             basis: new_basis,
                                             mode: prev.mode,
                                             retried: true,
                                         },
-                                        to_new.clone(),
-                                    )),
-                                );
-                                let mut msgs = vec![ProtocolMessage::Rename {
-                                    checkout_id,
-                                    from: from.clone(),
-                                    to: to.clone(),
-                                    from_basis: new_basis,
-                                    to_new: to_new.clone(),
-                                }];
-                                msgs.extend(self.pump_outbound_to_pending()?);
-                                return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                                    );
+                                    let mut msgs = vec![ProtocolMessage::Delete {
+                                        transfer_id: retry_id,
+                                        checkout_id,
+                                        path,
+                                        basis: new_basis,
+                                    }];
+                                    msgs.extend(self.pump_outbound_to_pending()?);
+                                    return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                                }
                             }
                         }
-                    }
-                }
-                match self.undo_rename_disk(&checkout_id, from, to) {
-                    Ok(true) => {
-                        let moved = self.meta(&checkout_id, to)?;
-                        let ck = self.checkout(&checkout_id)?.id.clone();
-                        if let Some(moved) = moved {
-                            self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
-                            self.rename_index(&ck, to, from, &moved, index::LastSynced::Keep)?;
-                        } else {
-                            self.write_index(&ck, to, None, index::LastSynced::Keep)?;
-                        }
-                    }
-                    Ok(false) => {
-                        if path == *from {
-                            let host = self.host_for(&checkout_id, from)?;
-                            if current.is_none()
-                                && meta::still_present(&host).map_err(SlaveError::io(&host))?
-                            {
+                        if current.is_none() {
+                            let host = self.host_for(&checkout_id, &path)?;
+                            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
                                 preserve_recreated = true;
-                            } else if let Observation::Present(live) =
-                                meta::observe_path(&host).map_err(SlaveError::io(&host))?
-                            {
-                                let ck = self.checkout(&checkout_id)?.id.clone();
-                                self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
-                                self.write_index(
-                                    &ck,
-                                    from,
-                                    Some(live.as_meta()),
-                                    index::LastSynced::Keep,
-                                )?;
                             }
                         }
                     }
-                    Err(_) => {
-                        if path != *to {
-                            self.remove_path_with_policy(
-                                &checkout_id,
-                                to,
-                                SidecarPolicy::AlwaysIfDiffers,
-                            )?;
-                        }
-                    }
+                    ResolvedClaim::Announce { .. } | ResolvedClaim::None => {}
                 }
-            }
-            RejectedClaim::Delete { dir_basis } => {
-                if let Some(prev) = dir_basis {
-                    if let Some(new_basis) = should_retry_dir_mtime_cas(
-                        prev.basis,
-                        prev.mode,
-                        prev.retried,
-                        current.as_ref(),
-                    ) {
-                        let host = self.host_for(&checkout_id, &path)?;
-                        if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                            self.outbound.record_delete_dir_retry(
-                                &checkout_id,
-                                path.clone(),
-                                DirCasBasis {
-                                    basis: new_basis,
-                                    mode: prev.mode,
-                                    retried: true,
-                                },
-                            );
-                            let mut msgs = vec![ProtocolMessage::Delete {
-                                checkout_id,
-                                path,
-                                basis: new_basis,
-                            }];
-                            msgs.extend(self.pump_outbound_to_pending()?);
-                            return Ok(SlaveStep::Reply(Reply::Send(msgs)));
-                        }
-                    }
+                if preserve_recreated {
+                    self.write_last_synced(&checkout_id, &path, None, None)?;
+                    self.outbound
+                        .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                    let out = self.pump_outbound_to_pending()?;
+                    return Ok(SlaveStep::Reply(Reply::Send(out)));
                 }
-                if current.is_none() {
-                    let host = self.host_for(&checkout_id, &path)?;
-                    if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                        preserve_recreated = true;
+                let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
+                self.outbound
+                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                let step = match current {
+                    None => {
+                        self.remove_path_with_policy(
+                            &checkout_id,
+                            &path,
+                            SidecarPolicy::AlwaysIfDiffers,
+                        )?;
+                        SlaveStep::Reply(Reply::Send(Vec::new()))
                     }
+                    Some(winner) => {
+                        self.apply_new(&checkout_id, path, winner, SidecarPolicy::AlwaysIfDiffers)?
+                    }
+                };
+                let pumped = self.pump_outbound_to_pending()?;
+                if pumped.is_empty() {
+                    return Ok(step);
                 }
+                Ok(match step {
+                    SlaveStep::Reply(Reply::Send(mut msgs)) => {
+                        msgs.extend(pumped);
+                        SlaveStep::Reply(Reply::Send(msgs))
+                    }
+                    SlaveStep::Signature { job, mut also_send } => {
+                        also_send.extend(pumped);
+                        SlaveStep::Signature { job, also_send }
+                    }
+                    other => other,
+                })
             }
-            RejectedClaim::Announce | RejectedClaim::None => {}
+            TransferOutcome::Failed(failure) => match failure {
+                TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
+                    self.outbound.drop_checkout(&checkout_id);
+                    Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
+                }
+                TransferFailure::Wiping => {
+                    let out = self.maybe_emit_convergence_reports()?;
+                    Ok(SlaveStep::Reply(Reply::Send(out)))
+                }
+                TransferFailure::KeepLive
+                | TransferFailure::SizeMismatch { .. }
+                | TransferFailure::MissingHash
+                | TransferFailure::UnknownTransfer
+                | TransferFailure::DirNotEmpty
+                | TransferFailure::InvalidRename
+                | TransferFailure::InvalidRoot
+                | TransferFailure::OutsideCentral
+                | TransferFailure::ReservedName
+                | TransferFailure::NoSession
+                | TransferFailure::UnknownCheckout
+                | TransferFailure::Other { .. } => {
+                    let mut out = self.pump_outbound_to_pending()?;
+                    if was_recovery_op {
+                        out.extend(self.maybe_emit_convergence_reports()?);
+                    }
+                    Ok(SlaveStep::Reply(Reply::Send(out)))
+                }
+            },
         }
-        if preserve_recreated {
-            self.write_last_synced(&checkout_id, &path, None, None)?;
-            self.outbound
-                .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
-            let out = self.pump_outbound_to_pending()?;
-            return Ok(SlaveStep::Reply(Reply::Send(out)));
-        }
-        let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
-        self.outbound
-            .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
-        let step = match current {
-            None => {
-                self.remove_path_with_policy(&checkout_id, &path, SidecarPolicy::AlwaysIfDiffers)?;
-                SlaveStep::Reply(Reply::Send(Vec::new()))
-            }
-            Some(winner) => {
-                self.apply_new(&checkout_id, path, winner, SidecarPolicy::AlwaysIfDiffers)?
-            }
-        };
-        let pumped = self.pump_outbound_to_pending()?;
-        if pumped.is_empty() {
-            return Ok(step);
-        }
-        Ok(match step {
-            SlaveStep::Reply(Reply::Send(mut msgs)) => {
-                msgs.extend(pumped);
-                SlaveStep::Reply(Reply::Send(msgs))
-            }
-            SlaveStep::Signature { job, mut also_send } => {
-                also_send.extend(pumped);
-                SlaveStep::Signature { job, also_send }
-            }
-            other => other,
-        })
     }
 
     pub(super) fn apply_new(
@@ -1132,8 +1218,11 @@ impl Slave {
                 let skip_live = previous.as_ref().is_some_and(|live| live.kind() != new.kind());
                 let want_hash = new.content_hash();
                 let kind = new.kind();
+                self.drop_pending_checkout_path(checkout_id, &path);
+                let transfer_id = self.alloc_transfer_id();
                 self.pending.track(
-                    (checkout_id.to_string(), path.clone()),
+                    transfer_id,
+                    transfer_id,
                     checkout_id.into(),
                     path.clone(),
                     new,
@@ -1143,6 +1232,7 @@ impl Slave {
                 if skip_live || kind != EntryKind::File {
                     return Ok(SlaveStep::Reply(Reply::Send(vec![
                         ProtocolMessage::SignatureRequest {
+                            transfer_id,
                             checkout_id: checkout_id.into(),
                             path,
                             want_hash,
@@ -1152,6 +1242,7 @@ impl Slave {
                 }
                 Ok(SlaveStep::Signature {
                     job: SignatureJob {
+                        transfer_id,
                         checkout_id: checkout_id.into(),
                         path,
                         want_hash,
@@ -1173,8 +1264,7 @@ impl Slave {
         body: &[u8],
         sidecar_policy: SidecarPolicy,
     ) -> Result<Reply, SlaveError> {
-        self.pending
-            .remove(&(checkout_id.to_string(), path.clone()));
+        self.drop_pending_checkout_path(checkout_id, &path);
         self.install_to_checkout(
             checkout_id,
             &path,

@@ -170,6 +170,7 @@ fn dir_list_request_on_a_file_returns_file_announce() {
             path,
             new,
             basis,
+            ..
         } => {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, p("/src/hello.txt"));

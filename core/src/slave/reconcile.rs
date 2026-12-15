@@ -726,16 +726,21 @@ impl Slave {
                         if matches!(master_child, Some(DirChild::Directory { .. }))
                             && !found.is_dir()
                         {
+                            let del_id = self.alloc_transfer_id();
+                            self.note_recovery_op_started(checkout_id, del_id);
                             plan.send.push(ProtocolMessage::RecoveryDelete {
+                                transfer_id: del_id,
                                 checkout_id: checkout_id.into(),
                                 epoch_id,
                                 path: child_path.clone(),
                                 recursive: true,
                             });
                         }
-                        self.note_recovery_op_started(checkout_id, child_path.clone());
+                        let push_id = self.alloc_transfer_id();
+                        self.note_recovery_op_started(checkout_id, push_id);
                         let is_dir = found.is_dir();
                         plan.send.push(ProtocolMessage::RecoveryPush {
+                            transfer_id: push_id,
                             checkout_id: checkout_id.into(),
                             epoch_id,
                             path: child_path.clone(),
@@ -761,8 +766,10 @@ impl Slave {
                             self.write_index(&ck, &child_path, None, index::LastSynced::Keep)?;
                         }
                         if master_child.is_some() {
-                            self.note_recovery_op_started(checkout_id, child_path.clone());
+                            let transfer_id = self.alloc_transfer_id();
+                            self.note_recovery_op_started(checkout_id, transfer_id);
                             plan.send.push(ProtocolMessage::RecoveryDelete {
+                                transfer_id,
                                 checkout_id: checkout_id.into(),
                                 epoch_id,
                                 path: child_path,
@@ -781,8 +788,10 @@ impl Slave {
                 if meta::still_present(&host).map_err(SlaveError::io(&host))? {
                     plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
                 } else {
-                    self.note_recovery_op_started(checkout_id, child_path.clone());
+                    let transfer_id = self.alloc_transfer_id();
+                    self.note_recovery_op_started(checkout_id, transfer_id);
                     plan.send.push(ProtocolMessage::RecoveryDelete {
+                        transfer_id,
                         checkout_id: checkout_id.into(),
                         epoch_id,
                         path: child_path,

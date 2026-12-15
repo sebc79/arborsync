@@ -5,7 +5,8 @@ use crate::index;
 use crate::keys::format_hex_key;
 use crate::path::{CanonicalPath, EntryName};
 use crate::protocol::{
-    CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, dir_list_fixed_payload_len,
+    CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, TransferId,
+    dir_list_fixed_payload_len,
 };
 use crate::rules::roots_match_for_checkout;
 use crate::storage::CheckoutId;
@@ -138,6 +139,7 @@ impl Master {
         }
         match self.meta(&path)? {
             Some(meta) if !meta.is_dir() => Ok(ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id,
                 path,
                 new: meta,

@@ -764,7 +764,10 @@ mod tests {
     use arborsync_core::LocalEvent;
     use arborsync_core::master::{Master, Reply};
     use arborsync_core::meta::{FileMetadata, hash_bytes};
-    use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage};
+    use arborsync_core::protocol::{
+        BulkEncoding, BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+        TransferResult,
+    };
     use arborsync_core::test_support::{
         ALICE, MTIME, MemoryContent, SyncSandbox, alice_master, p, subscribe,
     };
@@ -774,7 +777,12 @@ mod tests {
     #[test]
     fn a_failed_fulfill_is_written_on_the_control_stream() {
         let (tx, mut rx) = unbounded_channel();
-        let msg = ProtocolMessage::error("missing_hash", "/src/gone");
+        let msg = ProtocolMessage::transfer_failed(
+            TransferId(1),
+            "src",
+            p("/src/gone"),
+            TransferFailure::MissingHash,
+        );
         enqueue_control(&tx, vec![msg.clone()]).unwrap();
         assert_eq!(
             rx.try_recv().ok(),
@@ -895,12 +903,13 @@ mod tests {
             0o100644,
             hash_bytes(old_body),
         );
-        match master
+        let old_id = match master
             .call(move |st| {
                 st.handle_session(
                     1,
                     ALICE,
                     ProtocolMessage::FileAnnounce {
+                        transfer_id: TransferId(1),
                         checkout_id: "src".into(),
                         path: p("/src/hello.txt"),
                         new: old_meta,
@@ -911,9 +920,9 @@ mod tests {
             .await
             .unwrap()
         {
-            Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
+            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
             other => panic!("expected SignatureRequest, got {other:?}"),
-        }
+        };
 
         let (guard2, _stop_rx2) = register_test_session(&sessions, &master, 2, "dev-alice", ALICE);
         master
@@ -931,12 +940,13 @@ mod tests {
             0o100644,
             hash_bytes(new_body),
         );
-        match master
+        let new_id = match master
             .call(move |st| {
                 st.handle_session(
                     2,
                     ALICE,
                     ProtocolMessage::FileAnnounce {
+                        transfer_id: TransferId(2),
                         checkout_id: "src".into(),
                         path: p("/src/newer.txt"),
                         new: new_meta,
@@ -947,18 +957,19 @@ mod tests {
             .await
             .unwrap()
         {
-            Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
+            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
             other => panic!("expected SignatureRequest, got {other:?}"),
-        }
+        };
 
         drop(guard1);
 
         assert_eq!(master.call(|st| st.take_status().connected).await, 1);
         match master
-            .call(|st| {
+            .call(move |st| {
                 st.apply_bulk(
                     ALICE,
                     BulkHeader {
+                        transfer_id: old_id,
                         path: p("/src/hello.txt"),
                         checkout_id: "src".into(),
                         want_hash: hash_bytes(old_body),
@@ -971,18 +982,20 @@ mod tests {
             .await
             .unwrap()
         {
-            Reply::Send(ProtocolMessage::Error { code, .. }) => {
-                assert_eq!(code, "unknown_transfer")
-            }
-            other => panic!("expected unknown_transfer, got {other:?}"),
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            })) => {}
+            other => panic!("expected UnknownTransfer, got {other:?}"),
         }
         assert!(!sandbox.central_root().join("src/hello.txt").exists());
 
         match master
-            .call(|st| {
+            .call(move |st| {
                 st.apply_bulk(
                     ALICE,
                     BulkHeader {
+                        transfer_id: new_id,
                         path: p("/src/newer.txt"),
                         checkout_id: "src".into(),
                         want_hash: hash_bytes(new_body),
@@ -995,10 +1008,14 @@ mod tests {
             .await
             .unwrap()
         {
-            Reply::Send(ProtocolMessage::CasAccept { path, .. }) => {
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                path,
+                outcome: TransferOutcome::Accepted(_),
+                ..
+            })) => {
                 assert_eq!(path, p("/src/newer.txt"));
             }
-            other => panic!("expected CasAccept for new session pending transfer, got {other:?}"),
+            other => panic!("expected Accepted for new session pending transfer, got {other:?}"),
         }
         assert!(sandbox.central_root().join("src/newer.txt").exists());
         drop(guard2);
@@ -1126,6 +1143,7 @@ mod tests {
             .handle(
                 ALICE,
                 ProtocolMessage::FileAnnounce {
+                    transfer_id: TransferId(1),
                     checkout_id: "src".into(),
                     path: p("/src/big"),
                     new: dir.clone(),
@@ -1142,6 +1160,7 @@ mod tests {
                 None,
                 ALICE,
                 ProtocolMessage::Delete {
+                    transfer_id: TransferId(2),
                     checkout_id: "src".into(),
                     path: p("/src/big"),
                     basis: file_node(&dir),
@@ -1151,7 +1170,10 @@ mod tests {
         assert!(matches!(
             steady,
             MasterStep::Reply(arborsync_core::master::Reply::Send(
-                ProtocolMessage::CasReject { .. }
+                ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Rejected(_),
+                    ..
+                })
             ))
         ));
         assert!(sandbox.central_root().join("src/big/leaf/f.txt").is_file());
@@ -1184,6 +1206,7 @@ mod tests {
                 None,
                 ALICE,
                 ProtocolMessage::RecoveryDelete {
+                    transfer_id: TransferId(3),
                     checkout_id: "src".into(),
                     path: p("/src/big"),
                     epoch_id: started.view.epoch_id,
@@ -1194,7 +1217,13 @@ mod tests {
         else {
             panic!("expected ReclaimTrash");
         };
-        assert!(matches!(reply, ProtocolMessage::CasAccept { file_node: None, .. }));
+        assert!(matches!(
+            reply,
+            ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Accepted(None),
+                ..
+            })
+        ));
         assert!(!sandbox.central_root().join("src/big").exists());
         assert!(trash.join("leaf/f.txt").is_file());
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 use crate::path::CanonicalPath;
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{ProtocolMessage, TransferFailure};
 
 /// Checkout id on the wire. Distinct from [`crate::storage::CheckoutId`], the index namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -318,6 +318,13 @@ pub(super) enum NotSubscribed {
 }
 
 impl NotSubscribed {
+    pub(super) fn into_failure(self) -> TransferFailure {
+        match self {
+            Self::NoSession => TransferFailure::NoSession,
+            Self::UnknownCheckout => TransferFailure::UnknownCheckout,
+        }
+    }
+
     pub(super) fn into_error(self, checkout: &CheckoutName) -> ProtocolMessage {
         ProtocolMessage::error(
             "not_subscribed",

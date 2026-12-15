@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::crawl::RescanEntry;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
@@ -295,13 +295,16 @@ impl Slave {
         for row in staged {
             match self.outbound_mode(&row.checkout_id, &row.path) {
                 OutboundMode::Steady => {
+                    let transfer_id = self.alloc_transfer_id();
                     self.outbound.record_announce(
+                        transfer_id,
                         &row.checkout_id,
                         row.path.clone(),
                         row.found.kind(),
                         row.found.content_hash(),
                     );
                     out.push(ProtocolMessage::FileAnnounce {
+                        transfer_id,
                         checkout_id: row.checkout_id,
                         path: row.path,
                         new: row.found,
@@ -309,8 +312,10 @@ impl Slave {
                     });
                 }
                 OutboundMode::RecoveryPush(epoch_id) => {
-                    self.note_recovery_op_started(&row.checkout_id, row.path.clone());
+                    let transfer_id = self.alloc_transfer_id();
+                    self.note_recovery_op_started(&row.checkout_id, transfer_id);
                     out.push(ProtocolMessage::RecoveryPush {
+                        transfer_id,
                         checkout_id: row.checkout_id,
                         epoch_id,
                         path: row.path,
@@ -354,8 +359,10 @@ impl Slave {
                 let recursive = previous.is_dir();
                 self.write_index(&ck, path, None, index::LastSynced::Keep)?;
                 if self.source_rescan_ready(checkout_id) {
-                    self.note_recovery_op_started(checkout_id, path.clone());
+                    let transfer_id = self.alloc_transfer_id();
+                    self.note_recovery_op_started(checkout_id, transfer_id);
                     return Ok(vec![ProtocolMessage::RecoveryDelete {
+                        transfer_id,
                         checkout_id: checkout_id.into(),
                         epoch_id,
                         path: path.clone(),
@@ -378,7 +385,7 @@ impl Slave {
             vec![(path.clone(), previous)]
         };
         let mut msgs = Vec::with_capacity(entries.len());
-        let mut remaining = HashSet::with_capacity(entries.len());
+        let mut remaining = HashMap::with_capacity(entries.len());
         let mut dir_bases = HashMap::new();
         for (entry_path, entry_meta) in entries {
             if self.outbound_mode(checkout_id, &entry_path) != OutboundMode::Steady {
@@ -397,8 +404,10 @@ impl Slave {
                     },
                 );
             }
-            remaining.insert(entry_path.clone());
+            let transfer_id = self.alloc_transfer_id();
+            remaining.insert(transfer_id, entry_path.clone());
             msgs.push(ProtocolMessage::Delete {
+                transfer_id,
                 checkout_id: checkout_id.into(),
                 path: entry_path,
                 basis,

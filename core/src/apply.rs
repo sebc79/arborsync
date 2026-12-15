@@ -16,7 +16,7 @@ use crate::meta::{
     self, EntryKind, FileMetadata, Observation, VerifiedMetadata, hash_bytes, hash_file,
 };
 use crate::path::{CanonicalPath, RESERVED_TMP, confine_host, is_reserved_root_entry};
-use crate::protocol::{BulkEncoding, BulkHeader};
+use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
 /// Maximum symlink target size staged inline in RAM to avoid writing/fsyncing/re-reading
 /// a throwaway temp file during bulk verification.
@@ -164,6 +164,8 @@ fn sync_parent(path: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), Appl
 
 pub struct ApplyBulkJob<K> {
     key: K,
+    transfer_id: TransferId,
+    checkout_id: String,
     path: CanonicalPath,
     kind: EntryKind,
     encoding: BulkEncoding,
@@ -176,11 +178,16 @@ pub struct ApplyBulkJob<K> {
 pub enum ApplyBulkOutcome<K> {
     Ready {
         key: K,
+        transfer_id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
         verified: VerifiedContent,
         want_hash: ContentHash,
     },
     Failed {
         key: K,
+        transfer_id: TransferId,
+        checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
     },
@@ -206,6 +213,8 @@ impl<K> ApplyBulkJob<K> {
         };
         Ok(Self {
             key,
+            transfer_id: header.transfer_id,
+            checkout_id: header.checkout_id.clone(),
             path: header.path.clone(),
             kind,
             encoding: header.encoding,
@@ -286,11 +295,16 @@ impl<K> ApplyBulkJob<K> {
         match staged {
             Ok(verified) => ApplyBulkOutcome::Ready {
                 key: self.key,
+                transfer_id: self.transfer_id,
+                checkout_id: self.checkout_id,
+                path: self.path,
                 verified,
                 want_hash,
             },
             Err(_) => ApplyBulkOutcome::Failed {
                 key: self.key,
+                transfer_id: self.transfer_id,
+                checkout_id: self.checkout_id,
                 path: self.path,
                 want_hash,
             },
@@ -3418,6 +3432,7 @@ mod tests {
         let want = hash_bytes(target);
         let meta = FileMetadata::symlink(target.len() as u64, 1_700_000_000, 0o120777, want);
         let header = BulkHeader {
+            transfer_id: TransferId(1),
             path: CanonicalPath::parse("/link").unwrap(),
             checkout_id: "src".into(),
             want_hash: want,

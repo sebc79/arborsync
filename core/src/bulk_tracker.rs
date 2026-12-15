@@ -9,9 +9,10 @@ use crate::apply::{ApplyBulkOutcome, VerifiedContent};
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
-use crate::protocol::{BulkHeader, ProtocolMessage};
+use crate::protocol::{BulkHeader, ProtocolMessage, TransferFailure, TransferId};
 
 pub(crate) struct PendingEntry<M> {
+    pub transfer_id: TransferId,
     pub checkout_id: String,
     pub path: CanonicalPath,
     pub new: FileMetadata,
@@ -29,13 +30,25 @@ pub(crate) enum FinishDecision<K, M> {
         entry: PendingEntry<M>,
         verified: VerifiedContent,
     },
-    /// No matching pending entry (absent or `want_hash != pending.new.content_hash`).
+    /// No matching pending entry (absent or mismatched transfer/hash).
     /// Caller should check whether the live path already matches `want_hash`.
-    CheckLive { key: K, want_hash: ContentHash },
+    CheckLive {
+        #[allow(dead_code)]
+        key: K,
+        transfer_id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        want_hash: ContentHash,
+    },
     /// Reconstruction or hash check failed on first try; ask once for whole file.
     Retry(ProtocolMessage),
-    /// Terminal error (`size_mismatch`, `keep_live`, or `unknown_transfer`).
-    Error(ProtocolMessage),
+    /// Terminal failure (`SizeMismatch`, `KeepLive`, or `UnknownTransfer`).
+    Failed {
+        id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        failure: TransferFailure,
+    },
 }
 
 pub(crate) struct BulkApplyTracker<K, M> {
@@ -49,9 +62,11 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn track(
         &mut self,
         key: K,
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         new: FileMetadata,
@@ -61,6 +76,7 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         self.waiting.insert(
             key,
             PendingEntry {
+                transfer_id,
                 checkout_id,
                 path,
                 new,
@@ -76,67 +92,103 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         key: &K,
         header: &BulkHeader,
     ) -> Option<&PendingEntry<M>> {
-        self.waiting
-            .get(key)
-            .filter(|entry| entry.new.content_hash() == header.want_hash)
+        self.waiting.get(key).filter(|entry| {
+            entry.transfer_id == header.transfer_id
+                && entry.checkout_id == header.checkout_id
+                && entry.path == header.path
+                && entry.new.content_hash() == header.want_hash
+        })
     }
 
     pub(crate) fn finish(&mut self, outcome: ApplyBulkOutcome<K>) -> FinishDecision<K, M> {
         match outcome {
             ApplyBulkOutcome::Ready {
                 key,
+                transfer_id,
+                checkout_id,
+                path,
                 verified,
                 want_hash,
             } => {
                 let Some(pending) = self.waiting.get(&key) else {
-                    return FinishDecision::CheckLive { key, want_hash };
+                    return FinishDecision::CheckLive {
+                        key,
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        want_hash,
+                    };
                 };
-                if want_hash != pending.new.content_hash() {
-                    return FinishDecision::CheckLive { key, want_hash };
+                if pending.transfer_id != transfer_id
+                    || pending.checkout_id != checkout_id
+                    || pending.path != path
+                    || want_hash != pending.new.content_hash()
+                {
+                    return FinishDecision::CheckLive {
+                        key,
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        want_hash,
+                    };
                 }
                 if verified.len() != pending.new.size() {
+                    let id = pending.transfer_id;
+                    let checkout_id = pending.checkout_id.clone();
                     let path = pending.path.clone();
                     let want = pending.new.size();
                     let got = verified.len();
                     self.waiting.remove(&key);
-                    return FinishDecision::Error(ProtocolMessage::error(
-                        "size_mismatch",
-                        format!(
-                            "{}: verified {got} bytes, announced {want}",
-                            path.as_str()
-                        ),
-                    ));
+                    return FinishDecision::Failed {
+                        id,
+                        checkout_id,
+                        path,
+                        failure: TransferFailure::SizeMismatch { got, want },
+                    };
                 }
                 let entry = self.waiting.remove(&key).expect("pending");
                 FinishDecision::Commit { entry, verified }
             }
             ApplyBulkOutcome::Failed {
                 key,
+                transfer_id,
+                checkout_id,
                 path,
                 want_hash,
             } => {
                 let Some(pending) = self.waiting.get_mut(&key) else {
-                    return FinishDecision::Error(ProtocolMessage::error(
-                        "unknown_transfer",
-                        path.as_str(),
-                    ));
+                    return FinishDecision::Failed {
+                        id: transfer_id,
+                        checkout_id,
+                        path,
+                        failure: TransferFailure::UnknownTransfer,
+                    };
                 };
-                if want_hash != pending.new.content_hash() {
-                    return FinishDecision::Error(ProtocolMessage::error(
-                        "unknown_transfer",
-                        path.as_str(),
-                    ));
+                if pending.transfer_id != transfer_id
+                    || pending.checkout_id != checkout_id
+                    || pending.path != path
+                    || want_hash != pending.new.content_hash()
+                {
+                    return FinishDecision::Failed {
+                        id: transfer_id,
+                        checkout_id,
+                        path,
+                        failure: TransferFailure::UnknownTransfer,
+                    };
                 }
                 if pending.retried {
-                    self.waiting.remove(&key);
-                    return FinishDecision::Error(ProtocolMessage::error(
-                        "keep_live",
-                        path.as_str(),
-                    ));
+                    let entry = self.waiting.remove(&key).expect("pending");
+                    return FinishDecision::Failed {
+                        id: entry.transfer_id,
+                        checkout_id: entry.checkout_id,
+                        path: entry.path,
+                        failure: TransferFailure::KeepLive,
+                    };
                 }
                 pending.retried = true;
                 pending.asked_at = Instant::now();
                 FinishDecision::Retry(ProtocolMessage::SignatureRequest {
+                    transfer_id: pending.transfer_id,
                     checkout_id: pending.checkout_id.clone(),
                     path: pending.path.clone(),
                     want_hash: pending.new.content_hash(),
@@ -173,6 +225,10 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.waiting.keys()
     }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &PendingEntry<M>> {
+        self.waiting.values()
+    }
 }
 
 #[cfg(test)]
@@ -195,26 +251,20 @@ mod tests {
         let body = b"hello-world";
         let hash = hash_bytes(body);
         let meta = FileMetadata::file(body.len() as u64, 100, 0o100644, hash);
-        let key = ("src".to_string(), p("/src/a.txt"));
+        let id = TransferId(1);
 
-        let mut tracker: BulkApplyTracker<(String, CanonicalPath), u32> = BulkApplyTracker::new();
-        tracker.track(
-            key.clone(),
-            "src".into(),
-            p("/src/a.txt"),
-            meta,
-            7,
-            Instant::now(),
-        );
+        let mut tracker: BulkApplyTracker<TransferId, u32> = BulkApplyTracker::new();
+        tracker.track(id, id, "src".into(), p("/src/a.txt"), meta, 7, Instant::now());
 
         let header = BulkHeader {
+            transfer_id: id,
             path: p("/src/a.txt"),
             checkout_id: "src".into(),
             want_hash: hash,
             encoding: BulkEncoding::Whole,
             size: body.len() as u64,
         };
-        assert!(tracker.matching_pending(&key, &header).is_some());
+        assert!(tracker.matching_pending(&id, &header).is_some());
 
         let mut stage = BulkStage::create(dir.path()).unwrap();
         stage.write_all(body).unwrap();
@@ -222,7 +272,10 @@ mod tests {
         assert_eq!(verified.len(), body.len() as u64);
 
         match tracker.finish(ApplyBulkOutcome::Ready {
-            key: key.clone(),
+            key: id,
+            transfer_id: id,
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
             verified,
             want_hash: hash,
         }) {
@@ -241,11 +294,12 @@ mod tests {
         let body = b"hello";
         let hash = hash_bytes(body);
         let bogus_meta = FileMetadata::file(999, 100, 0o100644, hash);
-        let key = ("src".to_string(), p("/src/a.txt"));
+        let id = TransferId(1);
 
-        let mut tracker: BulkApplyTracker<(String, CanonicalPath), ()> = BulkApplyTracker::new();
+        let mut tracker: BulkApplyTracker<TransferId, ()> = BulkApplyTracker::new();
         tracker.track(
-            key.clone(),
+            id,
+            id,
             "src".into(),
             p("/src/a.txt"),
             bogus_meta,
@@ -258,14 +312,22 @@ mod tests {
         let verified = stage.finish(hash).unwrap();
 
         match tracker.finish(ApplyBulkOutcome::Ready {
-            key,
+            key: id,
+            transfer_id: id,
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
             verified,
             want_hash: hash,
         }) {
-            FinishDecision::Error(ProtocolMessage::Error { code, .. }) => {
-                assert_eq!(code, "size_mismatch");
+            FinishDecision::Failed {
+                id: fid,
+                failure: TransferFailure::SizeMismatch { got, want },
+                ..
+            } => {
+                assert_eq!(fid, id);
+                assert_eq!((got, want), (body.len() as u64, 999));
             }
-            _ => panic!("expected size_mismatch Error"),
+            _ => panic!("expected SizeMismatch Failed"),
         }
         assert_eq!(tracker.len(), 0);
     }
@@ -278,11 +340,12 @@ mod tests {
         let body2 = b"v2-newer";
         let hash2 = hash_bytes(body2);
         let meta2 = FileMetadata::file(body2.len() as u64, 200, 0o100644, hash2);
-        let key = ("src".to_string(), p("/src/a.txt"));
+        let id = TransferId(2);
 
-        let mut tracker: BulkApplyTracker<(String, CanonicalPath), ()> = BulkApplyTracker::new();
+        let mut tracker: BulkApplyTracker<TransferId, ()> = BulkApplyTracker::new();
         tracker.track(
-            key.clone(),
+            id,
+            id,
             "src".into(),
             p("/src/a.txt"),
             meta2,
@@ -295,7 +358,10 @@ mod tests {
         let verified1 = stage.finish(hash1).unwrap();
 
         match tracker.finish(ApplyBulkOutcome::Ready {
-            key: key.clone(),
+            key: id,
+            transfer_id: id,
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
             verified: verified1,
             want_hash: hash1,
         }) {
@@ -308,19 +374,23 @@ mod tests {
 
         // Stale failure for hash1 must not consume retry budget for hash2.
         match tracker.finish(ApplyBulkOutcome::Failed {
-            key: key.clone(),
+            key: id,
+            transfer_id: id,
+            checkout_id: "src".into(),
             path: p("/src/a.txt"),
             want_hash: hash1,
         }) {
-            FinishDecision::Error(ProtocolMessage::Error { code, .. }) => {
-                assert_eq!(code, "unknown_transfer");
-            }
-            _ => panic!("expected unknown_transfer"),
+            FinishDecision::Failed {
+                failure: TransferFailure::UnknownTransfer,
+                ..
+            } => {}
+            _ => panic!("expected UnknownTransfer"),
         }
-        assert!(!tracker.get(&key).unwrap().retried);
+        assert!(!tracker.get(&id).unwrap().retried);
 
-        // Real failure for hash2 retries once, then fails with keep_live.
+        // Real failure for hash2 retries once, then fails with KeepLive.
         let header2 = BulkHeader {
+            transfer_id: id,
             path: p("/src/a.txt"),
             checkout_id: "src".into(),
             want_hash: hash2,
@@ -328,7 +398,7 @@ mod tests {
             size: 3,
         };
         let job = ApplyBulkJob::prepare(
-            key.clone(),
+            id,
             &header2,
             crate::meta::EntryKind::File,
             dir.path().to_path_buf(),
@@ -339,26 +409,34 @@ mod tests {
         let outcome = job.run_slice(b"bad").unwrap();
         match tracker.finish(outcome) {
             FinishDecision::Retry(ProtocolMessage::SignatureRequest {
+                transfer_id,
                 want_hash,
                 signature,
                 ..
             }) => {
+                assert_eq!(transfer_id, id);
                 assert_eq!(want_hash, hash2);
                 assert!(signature.is_empty());
             }
             _ => panic!("expected Retry"),
         }
-        assert!(tracker.get(&key).unwrap().retried);
+        assert!(tracker.get(&id).unwrap().retried);
 
         match tracker.finish(ApplyBulkOutcome::Failed {
-            key,
+            key: id,
+            transfer_id: id,
+            checkout_id: "src".into(),
             path: p("/src/a.txt"),
             want_hash: hash2,
         }) {
-            FinishDecision::Error(ProtocolMessage::Error { code, .. }) => {
-                assert_eq!(code, "keep_live");
+            FinishDecision::Failed {
+                id: fid,
+                failure: TransferFailure::KeepLive,
+                ..
+            } => {
+                assert_eq!(fid, id);
             }
-            _ => panic!("expected keep_live"),
+            _ => panic!("expected KeepLive"),
         }
         assert_eq!(tracker.len(), 0);
     }

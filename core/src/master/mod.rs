@@ -28,7 +28,7 @@ use crate::inflight::Inflight;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
@@ -82,7 +82,7 @@ pub enum MasterStep {
     FulfillBulk(FulfillJob),
 }
 
-type PendingKey = ([u8; 32], String, CanonicalPath);
+type PendingKey = ([u8; 32], TransferId);
 
 pub type ApplyBulkPlan = apply::ApplyBulkPlan<PendingKey, Reply>;
 pub type ApplyBulkJob = apply::ApplyBulkJob<PendingKey>;
@@ -140,6 +140,7 @@ impl Fanout {
     fn to_message(&self, checkout_id: String, path: &CanonicalPath) -> ProtocolMessage {
         match self {
             Self::Announce { new, basis } => ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
                 checkout_id,
                 path: path.clone(),
                 new: new.clone(),
@@ -151,6 +152,7 @@ impl Fanout {
                 from_basis,
                 to_new,
             } => ProtocolMessage::Rename {
+                transfer_id: TransferId::NONE,
                 checkout_id,
                 from: from.clone(),
                 to: to.clone(),
@@ -182,6 +184,7 @@ struct MasterPendingMeta {
     authority: WriteAuthority,
     origin: Origin,
     previous: Option<FileMetadata>,
+    reply_id: TransferId,
 }
 
 pub struct Master {
@@ -192,6 +195,7 @@ pub struct Master {
     inflight: Inflight,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
     active_bulks: HashSet<PendingKey>,
+    next_transfer_id: u64,
     fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
     hashing: HashSet<HashKey>,
@@ -214,6 +218,7 @@ impl Master {
             inflight: Inflight::new(debounce),
             pending: BulkApplyTracker::new(),
             active_bulks: HashSet::new(),
+            next_transfer_id: 1,
             fulfilling: HashMap::new(),
             next_fulfill_id: 0,
             hashing: HashSet::new(),
@@ -237,6 +242,12 @@ impl Master {
         // on open drops those rows so the next reconcile can copy them back.
         master.rescan()?;
         Ok(master)
+    }
+
+    fn alloc_transfer_id(&mut self) -> TransferId {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        TransferId(id)
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<Reply, MasterError> {
@@ -269,6 +280,7 @@ impl Master {
                 self.status.outbound(
                     slave.as_deref(),
                     &ProtocolMessage::SignatureRequest {
+                        transfer_id: job.transfer_id,
                         checkout_id: job.checkout_id.clone(),
                         path: job.path.clone(),
                         want_hash: job.want_hash,
@@ -343,37 +355,48 @@ impl Master {
                 ))
             }
             ProtocolMessage::FileAnnounce {
+                transfer_id,
                 checkout_id,
                 path,
                 new,
                 basis,
             } => self.on_announce(
                 peer,
+                transfer_id,
                 checkout_id,
                 path,
                 new,
                 IncomingAuthority::SteadyCas(basis),
             ),
             ProtocolMessage::Delete {
+                transfer_id,
                 checkout_id,
                 path,
                 basis,
             } => self.on_delete(
                 peer,
+                transfer_id,
                 checkout_id,
                 path,
                 IncomingAuthority::SteadyCas(Some(basis)),
                 false,
             ),
             ProtocolMessage::Rename {
+                transfer_id,
                 checkout_id,
                 from,
                 to,
                 from_basis,
                 to_new,
-            } => Ok(MasterStep::Reply(
-                self.on_rename(peer, checkout_id, from, to, from_basis, to_new)?,
-            )),
+            } => Ok(MasterStep::Reply(self.on_rename(
+                peer,
+                transfer_id,
+                checkout_id,
+                from,
+                to,
+                from_basis,
+                to_new,
+            )?)),
             ProtocolMessage::Disconnect { .. } => {
                 match session_id {
                     Some(id) => self.detach_session(id, peer),
@@ -384,23 +407,29 @@ impl Master {
                     rate_limit: false,
                 }))
             }
-            ProtocolMessage::Error { code, message } => {
-                if matches!(code.as_str(), "missing_hash" | "wiping") {
-                    if let Ok(path) = CanonicalPath::parse(&message) {
-                        self.drop_pending_peer_path(peer, &path);
-                    }
+            ProtocolMessage::TransferResult(result) => {
+                if !result.id.is_none() {
+                    let key = (peer, result.id);
+                    self.pending.remove(&key);
+                    self.active_bulks.remove(&key);
                 }
-                let slave = self.status_slave(&peer);
-                self.status
-                    .error(slave.as_deref(), format!("error:{code}:{message}"));
                 Ok(MasterStep::Reply(Reply::Quiet))
             }
+            ProtocolMessage::Error { .. } => Ok(MasterStep::Reply(Reply::Quiet)),
             ProtocolMessage::SignatureRequest {
+                transfer_id,
                 checkout_id,
                 path,
                 want_hash,
                 signature,
-            } => self.on_signature_request(peer, checkout_id, path, want_hash, signature),
+            } => self.on_signature_request(
+                peer,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+                signature,
+            ),
             ProtocolMessage::RootReport {
                 checkout_id,
                 path,
@@ -425,24 +454,28 @@ impl Master {
                 self.on_epoch_report(peer, checkouts, claims)?,
             )),
             ProtocolMessage::RecoveryPush {
+                transfer_id,
                 checkout_id,
                 epoch_id,
                 path,
                 new,
             } => self.on_announce(
                 peer,
+                transfer_id,
                 checkout_id,
                 path,
                 new,
                 IncomingAuthority::Recovery(epoch_id),
             ),
             ProtocolMessage::RecoveryDelete {
+                transfer_id,
                 checkout_id,
                 epoch_id,
                 path,
                 recursive,
             } => self.on_delete(
                 peer,
+                transfer_id,
                 checkout_id,
                 path,
                 IncomingAuthority::Recovery(epoch_id),
@@ -733,24 +766,39 @@ impl Master {
     fn on_announce(
         &mut self,
         peer: [u8; 32],
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         new: FileMetadata,
         incoming: IncomingAuthority,
     ) -> Result<MasterStep, MasterError> {
-        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
-            Ok(pair) => pair,
-            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
-        };
-        let authority = match self.authorize_write(&session.slave, &checkout, &path, incoming) {
-            Ok(auth) => auth,
-            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
-        };
+        let (session, checkout) =
+            match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
+                Ok(pair) => pair,
+                Err(failure) => {
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
+                    )));
+                }
+            };
+        let authority =
+            match self.authorize_write_failure(&session.slave, &checkout, &path, incoming) {
+                Ok(auth) => auth,
+                Err(failure) => {
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
+                    )));
+                }
+            };
         if path.as_str() == "/" && !new.is_dir() {
-            return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
-                "invalid_root",
-                "cannot delete or replace root /",
-            ))));
+            return Ok(MasterStep::Reply(Reply::Send(
+                ProtocolMessage::transfer_failed(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    TransferFailure::InvalidRoot,
+                ),
+            )));
         }
 
         let current = self.meta(&path)?;
@@ -761,20 +809,26 @@ impl Master {
         let mut meta_only_update = false;
         match &authority {
             WriteAuthority::SteadyCas { basis } => {
-                if let Some(reject) =
-                    self.check_cas_replace(&checkout_id, &path, current.as_ref(), *basis, new.kind())?
-                {
+                if let Some(reject) = self.check_cas_replace(
+                    transfer_id,
+                    &checkout_id,
+                    &path,
+                    current.as_ref(),
+                    *basis,
+                    new.kind(),
+                )? {
                     return Ok(MasterStep::Reply(Reply::Send(reject)));
                 }
             }
             WriteAuthority::Recovery { .. } => {
                 if current.as_ref() == Some(&new) {
                     return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::CasAccept {
+                        ProtocolMessage::transfer_accepted(
+                            transfer_id,
                             checkout_id,
                             path,
-                            file_node: Some(file_node(&new)),
-                        },
+                            Some(file_node(&new)),
+                        ),
                     )));
                 }
                 if let Some((size, content_hash)) = new.content() {
@@ -790,8 +844,7 @@ impl Master {
         }
 
         if meta_only_update || new.is_dir() {
-            self.pending
-                .remove(&(peer, checkout_id.clone(), path.clone()));
+            self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
             let mutation = if meta_only_update {
                 apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone()))
             } else {
@@ -820,11 +873,14 @@ impl Master {
                     if meta_only_update {
                         None
                     } else {
-                        return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasReject {
-                            checkout_id,
-                            path,
-                            current: obs.into_meta(),
-                        })));
+                        return Ok(MasterStep::Reply(Reply::Send(
+                            ProtocolMessage::transfer_rejected(
+                                transfer_id,
+                                checkout_id,
+                                path,
+                                obs.into_meta(),
+                            ),
+                        )));
                     }
                 }
                 Err(err) => {
@@ -849,11 +905,12 @@ impl Master {
                     return Err(err);
                 }
                 return Ok(MasterStep::Reply(Reply::Send(
-                    ProtocolMessage::CasAccept {
+                    ProtocolMessage::transfer_accepted(
+                        transfer_id,
                         checkout_id,
                         path,
-                        file_node: Some(committed_node),
-                    },
+                        Some(committed_node),
+                    ),
                 )));
             }
         }
@@ -862,8 +919,16 @@ impl Master {
         let skip_live = current.as_ref().is_some_and(|live| live.kind() != new.kind());
         let want_hash = new.content_hash();
         let kind = new.kind();
+        self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
+        let pull_id = if !transfer_id.is_none() && self.pending.get(&(peer, transfer_id)).is_none()
+        {
+            transfer_id
+        } else {
+            self.alloc_transfer_id()
+        };
         self.pending.track(
-            (peer, checkout_id.clone(), path.clone()),
+            (peer, pull_id),
+            pull_id,
             checkout_id.clone(),
             path.clone(),
             new,
@@ -871,12 +936,14 @@ impl Master {
                 authority,
                 origin,
                 previous: current,
+                reply_id: transfer_id,
             },
             Instant::now(),
         );
         if skip_live || kind != EntryKind::File {
             return Ok(MasterStep::Reply(Reply::Send(
                 ProtocolMessage::SignatureRequest {
+                    transfer_id: pull_id,
                     checkout_id,
                     path,
                     want_hash,
@@ -885,6 +952,7 @@ impl Master {
             )));
         }
         Ok(MasterStep::Signature(SignatureJob {
+            transfer_id: pull_id,
             checkout_id,
             path,
             want_hash,
@@ -897,24 +965,39 @@ impl Master {
     fn on_delete(
         &mut self,
         peer: [u8; 32],
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         incoming: IncomingAuthority,
         recursive: bool,
     ) -> Result<MasterStep, MasterError> {
-        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
-            Ok(pair) => pair,
-            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
-        };
-        let authority = match self.authorize_write(&session.slave, &checkout, &path, incoming) {
-            Ok(auth) => auth,
-            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
-        };
+        let (session, checkout) =
+            match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
+                Ok(pair) => pair,
+                Err(failure) => {
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
+                    )));
+                }
+            };
+        let authority =
+            match self.authorize_write_failure(&session.slave, &checkout, &path, incoming) {
+                Ok(auth) => auth,
+                Err(failure) => {
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
+                    )));
+                }
+            };
         if path.as_str() == "/" {
-            return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
-                "invalid_root",
-                "cannot delete or replace root /",
-            ))));
+            return Ok(MasterStep::Reply(Reply::Send(
+                ProtocolMessage::transfer_failed(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    TransferFailure::InvalidRoot,
+                ),
+            )));
         }
         match authority {
             WriteAuthority::SteadyCas { .. } => {
@@ -926,36 +1009,34 @@ impl Master {
         let previous = match authority {
             WriteAuthority::SteadyCas { basis } => {
                 if let CasDecision::Reject { current } = decide_cas(current.as_ref(), basis, None) {
-                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasReject {
-                        checkout_id,
-                        path,
-                        current,
-                    })));
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_rejected(transfer_id, checkout_id, path, current),
+                    )));
                 }
                 if current.as_ref().is_some_and(FileMetadata::is_dir)
                     && self.dir_has_children(&path)?
                 {
-                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasReject {
-                        checkout_id,
-                        path,
-                        current,
-                    })));
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_rejected(transfer_id, checkout_id, path, current),
+                    )));
                 }
                 current.expect("delete CAS accepted a live path")
             }
             WriteAuthority::Recovery { .. } => {
                 let Some(previous) = current else {
-                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasAccept {
-                        checkout_id,
-                        path,
-                        file_node: None,
-                    })));
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None),
+                    )));
                 };
                 if previous.is_dir() && !recursive && self.dir_has_children(&path)? {
-                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
-                        "dir_not_empty",
-                        path.as_str(),
-                    ))));
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_failed(
+                            transfer_id,
+                            checkout_id,
+                            path,
+                            TransferFailure::DirNotEmpty,
+                        ),
+                    )));
                 }
                 previous
             }
@@ -974,14 +1055,18 @@ impl Master {
             apply::MutationResult::Applied(committed) => committed,
             apply::MutationResult::Diverged(obs) => {
                 return Ok(MasterStep::Reply(Reply::Send(match &authority {
-                    WriteAuthority::SteadyCas { .. } => ProtocolMessage::CasReject {
+                    WriteAuthority::SteadyCas { .. } => ProtocolMessage::transfer_rejected(
+                        transfer_id,
                         checkout_id,
                         path,
-                        current: obs.into_meta(),
-                    },
-                    WriteAuthority::Recovery { .. } => {
-                        ProtocolMessage::error("dir_not_empty", path.as_str())
-                    }
+                        obs.into_meta(),
+                    ),
+                    WriteAuthority::Recovery { .. } => ProtocolMessage::transfer_failed(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        TransferFailure::DirNotEmpty,
+                    ),
                 })));
             }
         };
@@ -998,11 +1083,7 @@ impl Master {
         let trash = committed
             .take_displaced()
             .map(apply::DisplacedEntry::into_trash_path);
-        let accept = ProtocolMessage::CasAccept {
-            checkout_id,
-            path,
-            file_node: None,
-        };
+        let accept = ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None);
         Ok(match trash {
             Some(trash) => MasterStep::ReclaimTrash {
                 reply: accept,
@@ -1082,6 +1163,7 @@ impl Master {
                     self.roster.push(
                         key,
                         ProtocolMessage::Delete {
+                            transfer_id: TransferId::NONE,
                             checkout_id,
                             path: path.clone(),
                             basis,
@@ -1098,6 +1180,7 @@ impl Master {
                                 self.roster.push(
                                     key,
                                     ProtocolMessage::Delete {
+                                        transfer_id: TransferId::NONE,
                                         checkout_id: checkout_id.clone(),
                                         path: entry_path.clone(),
                                         basis: file_node(entry_meta),
@@ -1112,42 +1195,61 @@ impl Master {
         }
     }
 
-    #[allow(clippy::result_large_err)]
-    fn authorize_write(
+    fn authorize_write_failure(
         &self,
         slave: &SlaveId,
         checkout: &CheckoutName,
         path: &CanonicalPath,
         incoming: IncomingAuthority,
-    ) -> Result<WriteAuthority, ProtocolMessage> {
+    ) -> Result<WriteAuthority, TransferFailure> {
         match incoming {
             IncomingAuthority::SteadyCas(basis) => {
-                if let Some(msg) = self.check_steady_write(slave, checkout, &[path]) {
-                    return Err(msg);
+                if let Some(failure) = self.check_steady_write_failure(slave, checkout, &[path]) {
+                    return Err(failure);
                 }
                 Ok(WriteAuthority::SteadyCas { basis })
             }
             IncomingAuthority::Recovery(epoch_id) => {
-                let prefix = self.check_recovery_source_write(slave, checkout, epoch_id, path)?;
+                let prefix =
+                    self.check_recovery_source_write_failure(slave, checkout, epoch_id, path)?;
                 Ok(WriteAuthority::Recovery { epoch_id, prefix })
             }
         }
     }
 
-    #[allow(clippy::result_large_err)]
-    pub(super) fn recheck_authority(
+    fn recheck_authority_failure(
         &self,
         slave: &SlaveId,
         checkout: &CheckoutName,
         path: &CanonicalPath,
         authority: &WriteAuthority,
-    ) -> Result<(), ProtocolMessage> {
+    ) -> Result<(), TransferFailure> {
         let incoming = match authority {
             WriteAuthority::SteadyCas { basis } => IncomingAuthority::SteadyCas(*basis),
             WriteAuthority::Recovery { epoch_id, .. } => IncomingAuthority::Recovery(*epoch_id),
         };
-        self.authorize_write(slave, checkout, path, incoming)
+        self.authorize_write_failure(slave, checkout, path, incoming)
             .map(|_| ())
+    }
+
+    fn check_session_path_failure(
+        &self,
+        peer: &[u8; 32],
+        checkout_id: &str,
+        path: &CanonicalPath,
+        check_reserved: bool,
+    ) -> Result<(Session, CheckoutName), TransferFailure> {
+        let checkout = CheckoutName::new(checkout_id);
+        let session = self
+            .live_checkout(peer, &checkout)
+            .map_err(NotSubscribed::into_failure)?;
+        if !session.central.covers(path) {
+            return Err(TransferFailure::OutsideCentral);
+        }
+        if check_reserved && path_is_reserved(&session.central, path) {
+            return Err(TransferFailure::ReservedName);
+        }
+        Ok((session, checkout))
     }
 
     #[allow(clippy::result_large_err)]
@@ -1176,6 +1278,7 @@ impl Master {
 
     fn check_cas_replace(
         &self,
+        transfer_id: TransferId,
         checkout_id: &str,
         path: &CanonicalPath,
         current: Option<&FileMetadata>,
@@ -1183,28 +1286,31 @@ impl Master {
         new_kind: EntryKind,
     ) -> Result<Option<ProtocolMessage>, MasterError> {
         if let CasDecision::Reject { current } = decide_cas(current, basis, Some(new_kind)) {
-            return Ok(Some(ProtocolMessage::CasReject {
-                checkout_id: checkout_id.into(),
-                path: path.clone(),
+            return Ok(Some(ProtocolMessage::transfer_rejected(
+                transfer_id,
+                checkout_id,
+                path.clone(),
                 current,
-            }));
+            )));
         }
         if current.is_some_and(FileMetadata::is_dir)
             && new_kind != EntryKind::Dir
             && self.dir_has_children(path)?
         {
-            return Ok(Some(ProtocolMessage::CasReject {
-                checkout_id: checkout_id.into(),
-                path: path.clone(),
-                current: current.cloned(),
-            }));
+            return Ok(Some(ProtocolMessage::transfer_rejected(
+                transfer_id,
+                checkout_id,
+                path.clone(),
+                current.cloned(),
+            )));
         }
         if self.has_non_dir_ancestor(path)? {
-            return Ok(Some(ProtocolMessage::CasReject {
-                checkout_id: checkout_id.into(),
-                path: path.clone(),
-                current: current.cloned(),
-            }));
+            return Ok(Some(ProtocolMessage::transfer_rejected(
+                transfer_id,
+                checkout_id,
+                path.clone(),
+                current.cloned(),
+            )));
         }
         Ok(None)
     }

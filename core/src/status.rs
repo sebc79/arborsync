@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{ProtocolMessage, TransferOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -454,8 +454,11 @@ fn error_since(current: &Option<ErrorRun>, mark: &Option<ErrorRun>) -> Option<La
 
 fn note_kind(flow: &mut Flow, msg: &ProtocolMessage) {
     match msg {
-        ProtocolMessage::CasAccept { .. } => flow.cas_accept += 1,
-        ProtocolMessage::CasReject { .. } => flow.cas_reject += 1,
+        ProtocolMessage::TransferResult(res) => match res.outcome {
+            TransferOutcome::Accepted(_) => flow.cas_accept += 1,
+            TransferOutcome::Rejected(_) => flow.cas_reject += 1,
+            TransferOutcome::Failed(_) => {}
+        },
         ProtocolMessage::RootReport { .. }
         | ProtocolMessage::RootAck { .. }
         | ProtocolMessage::RecoveryRootReport { .. } => flow.root += 1,
@@ -468,7 +471,11 @@ fn note_kind(flow: &mut Flow, msg: &ProtocolMessage) {
 
 fn error_reason(msg: &ProtocolMessage) -> Option<String> {
     match msg {
-        ProtocolMessage::CasReject { path, .. } => Some(format!("cas_reject:{}", path.as_str())),
+        ProtocolMessage::TransferResult(res) => match &res.outcome {
+            TransferOutcome::Accepted(_) => None,
+            TransferOutcome::Rejected(_) => Some(format!("cas_reject:{}", res.path.as_str())),
+            TransferOutcome::Failed(f) => Some(format!("error:{}:{}", f.code(), res.path.as_str())),
+        },
         ProtocolMessage::SubscribeReject { reason, .. } => {
             Some(format!("subscribe_reject:{reason}"))
         }

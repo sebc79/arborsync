@@ -1,15 +1,17 @@
 use std::time::Instant;
 
 use crate::apply;
-use crate::bulk_tracker::FinishDecision;
+use crate::bulk_tracker::{FinishDecision, PendingEntry};
 use crate::hash::ContentHash;
 use crate::merkle::file_node;
 use crate::path::{CanonicalPath, canonical_to_host};
-use crate::protocol::{BulkHeader, ProtocolMessage};
+use crate::protocol::{
+    BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+};
 
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Master, MasterError, MasterStep,
-    PendingKey, Reply, SignatureJob, WriteAuthority,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Master, MasterError,
+    MasterPendingMeta, MasterStep, PendingKey, Reply, SignatureJob, WriteAuthority,
 };
 
 impl Master {
@@ -39,10 +41,19 @@ impl Master {
     pub fn end_apply_bulk(&mut self, peer: [u8; 32], reply: &Reply) {
         let slave = self.status_slave(&peer);
         match reply {
-            Reply::Send(ProtocolMessage::CasAccept { .. }) => {
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Accepted(_),
+                ..
+            })) => {
                 self.status.apply_ok(slave.as_deref());
             }
-            Reply::Send(ProtocolMessage::Error { .. }) => {
+            Reply::Send(
+                ProtocolMessage::Error { .. }
+                | ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Failed(_),
+                    ..
+                }),
+            ) => {
                 self.status.apply_fail(slave.as_deref());
             }
             _ => {}
@@ -59,21 +70,41 @@ impl Master {
         header: BulkHeader,
     ) -> Result<ApplyBulkPlan, MasterError> {
         let (session, checkout) =
-            match self.check_session_path(&peer, &header.checkout_id, &header.path, true) {
+            match self.check_session_path_failure(&peer, &header.checkout_id, &header.path, true) {
                 Ok(pair) => pair,
-                Err(msg) => return Ok(ApplyBulkPlan::Done(Reply::Send(msg))),
+                Err(failure) => {
+                    return Ok(ApplyBulkPlan::Done(Reply::Send(
+                        ProtocolMessage::transfer_failed(
+                            header.transfer_id,
+                            header.checkout_id,
+                            header.path,
+                            failure,
+                        ),
+                    )));
+                }
             };
-        let key = (peer, header.checkout_id.clone(), header.path.clone());
+        let key = (peer, header.transfer_id);
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
-            if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&header.path]) {
-                return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
+            if let Some(failure) =
+                self.check_steady_write_failure(&session.slave, &checkout, &[&header.path])
+            {
+                return Ok(ApplyBulkPlan::Done(Reply::Send(
+                    ProtocolMessage::transfer_failed(
+                        header.transfer_id,
+                        header.checkout_id,
+                        header.path,
+                        failure,
+                    ),
+                )));
             }
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
+                header.transfer_id,
                 &header.checkout_id,
                 &header.path,
                 header.want_hash,
             )?));
         };
+        let reply_id = entry.extra.reply_id;
         let authority = entry.extra.authority.clone();
         let entry_kind = entry.new.kind();
         let kind_changed = entry
@@ -81,15 +112,22 @@ impl Master {
             .previous
             .as_ref()
             .is_some_and(|prev| prev.kind() != entry_kind);
-        if let Err(msg) =
-            self.recheck_authority(&session.slave, &checkout, &header.path, &authority)
+        if let Err(failure) =
+            self.recheck_authority_failure(&session.slave, &checkout, &header.path, &authority)
         {
             self.pending.remove(&key);
-            return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
+            return Ok(ApplyBulkPlan::Done(Reply::Send(
+                ProtocolMessage::transfer_failed(
+                    reply_id,
+                    header.checkout_id,
+                    header.path,
+                    failure,
+                ),
+            )));
         }
         let host = canonical_to_host(&self.central_root, &header.path);
         let job = ApplyBulkJob::prepare(
-            key.clone(),
+            key,
             &header,
             entry_kind,
             self.central_root.clone(),
@@ -109,40 +147,82 @@ impl Master {
         peer: [u8; 32],
         outcome: ApplyBulkOutcome,
     ) -> Result<Reply, MasterError> {
-        let (key_peer, checkout_id, path) = match &outcome {
-            ApplyBulkOutcome::Ready { key, .. } => (key.0, key.1.clone(), key.2.clone()),
-            ApplyBulkOutcome::Failed { key, .. } => (key.0, key.1.clone(), key.2.clone()),
+        let (key, transfer_id, checkout_id, path, want_hash) = match &outcome {
+            ApplyBulkOutcome::Ready {
+                key,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+                ..
+            }
+            | ApplyBulkOutcome::Failed {
+                key,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            } => (*key, *transfer_id, checkout_id.clone(), path.clone(), *want_hash),
         };
-        self.active_bulks
-            .remove(&(key_peer, checkout_id.clone(), path.clone()));
-        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
-            Ok(pair) => pair,
-            Err(msg) => return Ok(Reply::Send(msg)),
-        };
+        let key_peer = key.0;
+        self.active_bulks.remove(&key);
+        let (session, checkout) =
+            match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
+                Ok(pair) => pair,
+                Err(failure) => {
+                    return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        failure,
+                    )));
+                }
+            };
         if key_peer != peer {
             return match outcome {
                 ApplyBulkOutcome::Ready { want_hash, .. } => {
-                    self.accept_if_live_matches(&checkout_id, &path, want_hash)
+                    self.accept_if_live_matches(transfer_id, &checkout_id, &path, want_hash)
                 }
-                ApplyBulkOutcome::Failed { .. } => Ok(Reply::Send(ProtocolMessage::error(
-                    "unknown_transfer",
-                    path.as_str(),
-                ))),
+                ApplyBulkOutcome::Failed { .. } => Ok(Reply::Send(
+                    ProtocolMessage::transfer_failed(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        TransferFailure::UnknownTransfer,
+                    ),
+                )),
             };
         }
+        let matched_reply_id = self
+            .pending
+            .get(&key)
+            .filter(|entry| {
+                entry.transfer_id == transfer_id
+                    && entry.checkout_id == checkout_id
+                    && entry.path == path
+                    && entry.new.content_hash() == want_hash
+            })
+            .map(|entry| entry.extra.reply_id);
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
-                if let Err(msg) = self.recheck_authority(
+                let reply_id = entry.extra.reply_id;
+                if let Err(failure) = self.recheck_authority_failure(
                     &session.slave,
                     &checkout,
                     &entry.path,
                     &entry.extra.authority,
                 ) {
-                    return Ok(Reply::Send(msg));
+                    return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                        reply_id,
+                        entry.checkout_id,
+                        entry.path,
+                        failure,
+                    )));
                 }
                 let live = self.meta(&entry.path)?;
                 if let WriteAuthority::SteadyCas { basis } = entry.extra.authority {
                     if let Some(reject) = self.check_cas_replace(
+                        reply_id,
                         &entry.checkout_id,
                         &entry.path,
                         live.as_ref(),
@@ -174,11 +254,12 @@ impl Master {
                     Ok(apply::MutationResult::Applied(committed)) => committed,
                     Ok(apply::MutationResult::Diverged(obs)) => {
                         self.inflight.disarm(&entry.path);
-                        return Ok(Reply::Send(ProtocolMessage::CasReject {
-                            checkout_id: entry.checkout_id,
-                            path: entry.path,
-                            current: obs.into_meta(),
-                        }));
+                        return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                            reply_id,
+                            entry.checkout_id,
+                            entry.path,
+                            obs.into_meta(),
+                        )));
                     }
                     Err(err) => {
                         self.inflight.disarm(&entry.path);
@@ -206,21 +287,38 @@ impl Master {
                     self.inflight.disarm(&entry.path);
                     return Err(err);
                 }
-                Ok(Reply::Send(ProtocolMessage::CasAccept {
-                    checkout_id: entry.checkout_id,
-                    path: entry.path,
-                    file_node: Some(file_node(&entry.new)),
-                }))
+                Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+                    reply_id,
+                    entry.checkout_id,
+                    entry.path,
+                    Some(file_node(&entry.new)),
+                )))
             }
-            FinishDecision::CheckLive { key, want_hash } => {
-                self.accept_if_live_matches(&key.1, &key.2, want_hash)
-            }
-            FinishDecision::Retry(msg) | FinishDecision::Error(msg) => Ok(Reply::Send(msg)),
+            FinishDecision::CheckLive {
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+                ..
+            } => self.accept_if_live_matches(transfer_id, &checkout_id, &path, want_hash),
+            FinishDecision::Retry(msg) => Ok(Reply::Send(msg)),
+            FinishDecision::Failed {
+                id,
+                checkout_id,
+                path,
+                failure,
+            } => Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                matched_reply_id.unwrap_or(id),
+                checkout_id,
+                path,
+                failure,
+            ))),
         }
     }
 
     fn accept_if_live_matches(
         &self,
+        transfer_id: TransferId,
         checkout_id: &str,
         path: &CanonicalPath,
         want_hash: ContentHash,
@@ -228,16 +326,33 @@ impl Master {
         let host = canonical_to_host(&self.central_root, path);
         if apply::content_matches(&host, want_hash).map_err(MasterError::io(&host))? {
             let node = self.meta(path)?.as_ref().map(file_node);
-            return Ok(Reply::Send(ProtocolMessage::CasAccept {
-                checkout_id: checkout_id.into(),
-                path: path.clone(),
-                file_node: node,
-            }));
+            return Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+                transfer_id,
+                checkout_id,
+                path.clone(),
+                node,
+            )));
         }
-        Ok(Reply::Send(ProtocolMessage::error(
-            "unknown_transfer",
-            path.as_str(),
+        Ok(Reply::Send(ProtocolMessage::transfer_failed(
+            transfer_id,
+            checkout_id,
+            path.clone(),
+            TransferFailure::UnknownTransfer,
         )))
+    }
+
+    pub(super) fn retain_pending(
+        &mut self,
+        mut keep: impl FnMut(&PendingKey, &mut PendingEntry<MasterPendingMeta>) -> bool,
+    ) {
+        let active = &mut self.active_bulks;
+        self.pending.retain(|key, entry| {
+            let kept = keep(key, entry);
+            if !kept {
+                active.remove(key);
+            }
+            kept
+        });
     }
 
     /// Drop in-flight applies for `peer` without touching the roster.
@@ -245,22 +360,23 @@ impl Master {
     /// A replaced session must not call [`Self::disconnect`]: the new task may
     /// already own this peer. The old bulk is dead either way.
     pub fn drop_pending(&mut self, peer: [u8; 32]) {
-        self.pending.retain(|(p, _, _), _| *p != peer);
-        self.active_bulks.retain(|(p, _, _)| *p != peer);
+        self.pending.retain(|(p, _), _| *p != peer);
+        self.active_bulks.retain(|(p, _)| *p != peer);
     }
 
     pub(super) fn drop_pending_checkout(&mut self, peer: [u8; 32], checkout: &str) {
-        self.pending
-            .retain(|(p, ck, _), _| !(*p == peer && ck == checkout));
-        self.active_bulks
-            .retain(|(p, ck, _)| !(*p == peer && ck == checkout));
+        self.retain_pending(|(p, _), entry| !(*p == peer && entry.checkout_id == checkout));
     }
 
-    pub(super) fn drop_pending_peer_path(&mut self, peer: [u8; 32], path: &CanonicalPath) {
-        self.pending
-            .retain(|(p, _, pending_path), _| !(*p == peer && pending_path == path));
-        self.active_bulks
-            .retain(|(p, _, pending_path)| !(*p == peer && pending_path == path));
+    pub(super) fn drop_pending_peer_checkout_path(
+        &mut self,
+        peer: [u8; 32],
+        checkout: &str,
+        path: &CanonicalPath,
+    ) {
+        self.retain_pending(|(p, _), entry| {
+            !(*p == peer && entry.checkout_id == checkout && &entry.path == path)
+        });
     }
 
     pub(super) fn drop_pending_peer_checkout_under(
@@ -269,17 +385,13 @@ impl Master {
         checkout: &str,
         prefix: &CanonicalPath,
     ) {
-        self.pending
-            .retain(|(p, ck, pending_path), _| !(*p == peer && ck == checkout && prefix.covers(pending_path)));
-        self.active_bulks
-            .retain(|(p, ck, pending_path)| !(*p == peer && ck == checkout && prefix.covers(pending_path)));
+        self.retain_pending(|(p, _), entry| {
+            !(*p == peer && entry.checkout_id == checkout && prefix.covers(&entry.path))
+        });
     }
 
     pub(super) fn drop_pending_under(&mut self, prefix: &CanonicalPath) {
-        self.pending
-            .retain(|(_, _, pending_path), _| !prefix.covers(pending_path));
-        self.active_bulks
-            .retain(|(_, _, pending_path)| !prefix.covers(pending_path));
+        self.retain_pending(|_, entry| !prefix.covers(&entry.path));
     }
 
     /// Plan off-lock `SignatureRequest` re-asks for pending origin-bytes rows
@@ -300,7 +412,7 @@ impl Master {
                         && now.saturating_duration_since(row.asked_at) >= gap
                 })
             })
-            .cloned()
+            .copied()
             .collect();
         let mut jobs = Vec::with_capacity(due.len());
         for key in due {
@@ -308,6 +420,7 @@ impl Master {
                 continue;
             };
             row.asked_at = now;
+            let transfer_id = row.transfer_id;
             let kind = row.new.kind();
             let want_hash = row.new.content_hash();
             let checkout_id = row.checkout_id.clone();
@@ -321,6 +434,7 @@ impl Master {
             self.status.outbound(
                 Some(slave.as_str()),
                 &ProtocolMessage::SignatureRequest {
+                    transfer_id,
                     checkout_id: checkout_id.clone(),
                     path: path.clone(),
                     want_hash,
@@ -328,6 +442,7 @@ impl Master {
                 },
             );
             jobs.push(SignatureJob {
+                transfer_id,
                 checkout_id,
                 path,
                 want_hash,
@@ -354,15 +469,19 @@ impl Master {
     pub(super) fn on_signature_request(
         &self,
         peer: [u8; 32],
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
         signature: Vec<u8>,
     ) -> Result<MasterStep, MasterError> {
-        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
-            return Ok(MasterStep::Reply(Reply::Send(msg)));
+        if let Err(failure) = self.check_session_path_failure(&peer, &checkout_id, &path, true) {
+            return Ok(MasterStep::Reply(Reply::Send(
+                ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
+            )));
         }
         Ok(MasterStep::FulfillBulk(FulfillJob {
+            transfer_id,
             host: canonical_to_host(&self.central_root, &path),
             checkout_id,
             path,

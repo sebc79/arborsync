@@ -453,8 +453,8 @@ mod tests {
     use crate::meta::hash_bytes;
     use crate::path::CanonicalPath;
     use crate::protocol::{
-        BulkEncoding, BulkHeader, FrameError, ProtocolMessage, decode_control, encode_bulk,
-        encode_control,
+        BulkEncoding, BulkHeader, FrameError, ProtocolMessage, TransferId, decode_control,
+        encode_bulk, encode_control,
     };
     use crate::transfer::{
         BulkSource, MAX_DELTA_BYTES, MIN_DELTA_BASIS, PreparedFulfill, fulfill,
@@ -464,6 +464,7 @@ mod tests {
     #[tokio::test]
     async fn bulk_reader_rejects_trailing_bytes_in_header_and_after_body() {
         let header = BulkHeader {
+            transfer_id: TransferId(1),
             path: CanonicalPath::parse("/src/trail.txt").unwrap(),
             checkout_id: "src".into(),
             want_hash: hash_bytes(b"hello"),
@@ -512,6 +513,7 @@ mod tests {
         std::fs::write(&file_path, &body).unwrap();
 
         let prepared = match prepare_fulfill_host(
+            TransferId(1),
             "src".into(),
             CanonicalPath::parse("/src/big.bin").unwrap(),
             want_hash,
@@ -546,6 +548,7 @@ mod tests {
         let next_hash = hash_bytes(&next);
         let sig = signature_bytes(&basis).unwrap();
         let delta_xfer = fulfill(
+            TransferId(2),
             "src",
             CanonicalPath::parse("/src/delta.bin").unwrap(),
             next_hash,
@@ -604,6 +607,7 @@ mod tests {
 
         // Whole-file async receive stream-hashes incrementally without post-fsync re-read.
         let whole_hdr = BulkHeader {
+            transfer_id: TransferId(3),
             path: CanonicalPath::parse("/src/stream.bin").unwrap(),
             checkout_id: "src".into(),
             want_hash,

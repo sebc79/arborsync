@@ -8,7 +8,9 @@ use arborsync_core::hashing::{HashDone, HashKey, HashOutcome, HashPlan};
 use arborsync_core::merkle::{dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::{RESERVED_CONFLICTS, conflict_sidecar_path};
-use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::protocol::{
+    ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
+};
 use arborsync_core::slave::{
     DeleteAction, ReplicaAction, Reply, Slave, SlaveError, decide_incoming,
     decide_master_won_delete,
@@ -17,7 +19,8 @@ use arborsync_core::storage::CheckoutId;
 use arborsync_core::test_support::{
     MASTER_PIN as MASTER, MTIME, MemoryContent, SyncSandbox, alice_slave, announce, backup_slave,
     cas_accept, cas_reject, delete_msg, dir_child_dir, dir_file, dir_meta, dir_meta_at, fake_file,
-    file_meta, file_meta_at, mem_store, p, rename_msg, root_ack, symlink_meta, whole_header,
+    file_meta, file_meta_at, mem_store, msg_transfer_id, p, rename_msg, root_ack, symlink_meta,
+    whole_header, whole_header_id,
 };
 
 fn assert_sidecar(local: &std::path::Path, path: &str, expected: &[u8]) {
@@ -76,15 +79,19 @@ fn local_edit_announces_without_moving_last_synced() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     sandbox.tree(&slave.local("src")).file("hello.txt", b"typed");
 
-    assert!(matches!(
-        &slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap()[..],
-        [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None }]
-            if checkout_id == "src" && path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"typed")
-    ));
+    let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let id = match &out[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, checkout_id, path, new, basis: None }]
+            if checkout_id == "src" && path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"typed") =>
+        {
+            *transfer_id
+        }
+        other => panic!("expected FileAnnounce, got {other:?}"),
+    };
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), None);
 
     let node = file_node(&slave.meta("src", &p("/src/hello.txt")).unwrap().unwrap());
-    slave.send(cas_accept("src", "/src/hello.txt", Some(node)));
+    slave.send(cas_accept(id, "src", "/src/hello.txt", Some(node)));
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(node));
 }
 
@@ -181,10 +188,11 @@ fn cas_reject_sidecars_local_bytes_then_adopts_the_winner() {
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[b"master"]));
     let local = slave.local("src");
     sandbox.tree(&local).file("hello.txt", b"local");
-    slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let id = msg_transfer_id(&out[0]);
 
     let winner = file_meta(b"master");
-    slave.send(cas_reject("src", "/src/hello.txt", Some(winner.clone())));
+    slave.send(cas_reject(id, "src", "/src/hello.txt", Some(winner.clone())));
 
     let sc = conflict_sidecar_path(&local, &p("/src/hello.txt"), &hash_bytes(b"local"));
     assert_eq!(std::fs::read(&sc).unwrap(), b"local");
@@ -389,18 +397,20 @@ fn local_file_rename_announces_rename_and_cas_accepts_advance_last_synced() {
     let local = slave.local("src");
     std::fs::rename(local.join("old.txt"), local.join("new.txt")).unwrap();
     let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/old.txt"), to: p("/src/new.txt") }).unwrap();
-    assert!(matches!(
-        &out[..],
-        [ProtocolMessage::Rename { checkout_id, from, to, from_basis, to_new }]
+    let id = match &out[..] {
+        [ProtocolMessage::Rename { transfer_id, checkout_id, from, to, from_basis, to_new }]
             if checkout_id == "src" && from == &p("/src/old.txt") && to == &p("/src/new.txt")
-                && *from_basis == node && to_new.content_hash() == hash_bytes(b"moved")
-    ));
+                && *from_basis == node && to_new.content_hash() == hash_bytes(b"moved") =>
+        {
+            *transfer_id
+        }
+        other => panic!("expected Rename, got {other:?}"),
+    };
     assert_eq!(slave.last_synced("src", &p("/src/old.txt")).unwrap(), Some(node));
     assert_eq!(slave.last_synced("src", &p("/src/new.txt")).unwrap(), None);
 
     let to_node = file_node(&slave.meta("src", &p("/src/new.txt")).unwrap().unwrap());
-    slave.send(cas_accept("src", "/src/new.txt", Some(to_node)));
-    slave.send(cas_accept("src", "/src/old.txt", None));
+    slave.send(cas_accept(id, "src", "/src/new.txt", Some(to_node)));
     assert_eq!(slave.last_synced("src", &p("/src/old.txt")).unwrap(), None);
     assert_eq!(slave.last_synced("src", &p("/src/new.txt")).unwrap(), Some(to_node));
 }
@@ -510,7 +520,7 @@ fn hashed_siblings_announce_with_matching_index_rows() {
     let hashes: Vec<_> = out
         .iter()
         .map(|m| match m {
-            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None } => {
+            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. } => {
                 assert_eq!(checkout_id, "src");
                 (path.as_str(), new.content_hash())
             }
@@ -531,10 +541,11 @@ fn cas_reject_after_a_failed_rename_undo_clears_the_path_that_still_has_the_byte
     slave.seed_local_src("locked/old.txt", b"loser");
     let local = slave.local("src");
     std::fs::rename(local.join("locked/old.txt"), local.join("new.txt")).unwrap();
-    slave.note_local("src", LocalEvent::Renamed { from: p("/src/locked/old.txt"), to: p("/src/new.txt") }).unwrap();
+    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/locked/old.txt"), to: p("/src/new.txt") }).unwrap();
+    let id = msg_transfer_id(&out[0]);
     std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
 
-    slave.send(cas_reject("src", "/src/new.txt", None));
+    slave.send(cas_reject(id, "src", "/src/new.txt", None));
     std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!local.join("new.txt").exists());
     assert_sidecar(&local, "/src/new.txt", b"loser");
@@ -572,10 +583,11 @@ fn cas_reject_adopts_a_winner_of_a_different_kind() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let local = slave.local("src");
     sandbox.tree(&local).file("hello.txt", b"local");
-    slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let id = msg_transfer_id(&out[0]);
 
     let winner = dir_meta();
-    slave.send(cas_reject("src", "/src/hello.txt", Some(winner.clone())));
+    slave.send(cas_reject(id, "src", "/src/hello.txt", Some(winner.clone())));
     assert_sidecar(&local, "/src/hello.txt", b"local");
     assert!(local.join("hello.txt").is_dir());
     assert_eq!(slave.meta("src", &p("/src/hello.txt")).unwrap(), Some(winner));
@@ -713,9 +725,10 @@ fn cas_reject_on_rename_from_sidecars_moved_back_file() {
     let local = slave.local("src");
     slave.seed_remote_file("src", "/src/a.txt", v1);
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
-    slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let id = msg_transfer_id(&out[0]);
 
-    slave.send(cas_reject("src", "/src/a.txt", Some(file_meta_at(v2, MTIME + 1, 0o100644))));
+    slave.send(cas_reject(id, "src", "/src/a.txt", Some(file_meta_at(v2, MTIME + 1, 0o100644))));
     assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), v2);
     assert!(!local.join("b.txt").exists() && slave.meta("src", &p("/src/b.txt")).unwrap().is_none());
     assert_sidecar(&local, "/src/a.txt", v1);
@@ -729,9 +742,10 @@ fn cas_reject_on_rename_to_restores_from_and_adopts_winner_at_to() {
     let local = slave.local("src");
     slave.seed_remote_file("src", "/src/a.txt", v1);
     std::fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
-    slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
+    let id = msg_transfer_id(&out[0]);
 
-    slave.send(cas_reject("src", "/src/b.txt", Some(file_meta_at(winner, MTIME + 1, 0o100644))));
+    slave.send(cas_reject(id, "src", "/src/b.txt", Some(file_meta_at(winner, MTIME + 1, 0o100644))));
     assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), v1);
     assert_eq!(std::fs::read(local.join("b.txt")).unwrap(), winner);
     assert!(slave.meta("src", &p("/src/a.txt")).unwrap().is_some());
@@ -777,10 +791,17 @@ fn unreadable_file_on_watch_event_does_not_emit_delete() {
     let local = slave.local("src");
     sandbox.tree(&local).file("secret.txt", b"top-secret");
     sandbox.tree(&local).file("gated/inner.txt", b"inner-secret");
-    slave.rescan("src").unwrap();
+    let scanned = slave.rescan("src").unwrap();
     for path in ["/src/secret.txt", "/src/gated/inner.txt"] {
         let m = slave.meta("src", &p(path)).unwrap().unwrap();
-        slave.send(cas_accept("src", path, Some(file_node(&m))));
+        let id = scanned
+            .iter()
+            .find_map(|msg| match msg {
+                ProtocolMessage::FileAnnounce { transfer_id, path: mp, .. } if mp == &p(path) => Some(*transfer_id),
+                _ => None,
+            })
+            .expect("rescan announced path");
+        slave.send(cas_accept(id, "src", path, Some(file_node(&m))));
     }
 
     let secret_host = local.join("secret.txt");
@@ -852,10 +873,13 @@ fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
     let v1_meta = slave.seed_local_src("doc.txt", v1);
 
     let req = slave.send(announce("src", "/src/doc.txt", file_meta_at(v3, MTIME + 1, 0o100644), Some(file_node(&v1_meta))));
-    assert!(matches!(&req[..], [ProtocolMessage::SignatureRequest { .. }]));
+    let id = match &req[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
 
     std::fs::write(local.join("doc.txt"), v2).unwrap();
-    slave.apply_bulk(whole_header("src", "/src/doc.txt", v3), v3).unwrap();
+    slave.apply_bulk(whole_header_id(id, "src", "/src/doc.txt", v3), v3).unwrap();
     assert_eq!(std::fs::read(local.join("doc.txt")).unwrap(), v3);
     assert_sidecar(&local, "/src/doc.txt", v2);
 }
@@ -956,7 +980,14 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
     // 2. Local directory rename.
     std::fs::rename(local.join("moved"), local.join("local_moved")).unwrap();
     let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/moved"), to: p("/src/local_moved") }).unwrap();
-    assert!(matches!(&out[..], [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/moved") && to == &p("/src/local_moved")));
+    let id = match &out[..] {
+        [ProtocolMessage::Rename { transfer_id, from, to, .. }]
+            if from == &p("/src/moved") && to == &p("/src/local_moved") =>
+        {
+            *transfer_id
+        }
+        other => panic!("expected Rename, got {other:?}"),
+    };
     assert_eq!(slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(), None);
     assert_eq!(slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(), Some(file_node(&child_m)));
     assert_eq!(slave.meta("src", &p("/src/local_moved/nested/file.txt")).unwrap(), Some(child_m.clone()));
@@ -964,7 +995,7 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
     assert_eq!(store.get_dir_node(&ck, &p("/src/local_moved")).unwrap(), Some(exp_dir));
 
     // 3. CasReject on `to` undoes directory rename back to /src/moved.
-    slave.send(cas_reject("src", "/src/local_moved", Some(dir_meta_at(MTIME + 1, 0o040755))));
+    slave.send(cas_reject(id, "src", "/src/local_moved", Some(dir_meta_at(MTIME + 1, 0o040755))));
     assert_eq!(slave.meta("src", &p("/src/moved/nested/file.txt")).unwrap(), Some(child_m.clone()));
     assert_eq!(slave.last_synced("src", &p("/src/moved/nested/file.txt")).unwrap(), Some(file_node(&child_m)));
     assert_eq!(slave.last_synced("src", &p("/src/local_moved/nested/file.txt")).unwrap(), None);
@@ -983,7 +1014,10 @@ fn slave_on_rename_rejects_self_descendant_and_checks_live_meta_and_can_move_loc
     let dm = dir_meta();
     assert!(matches!(
         &slave.send(rename_msg("src", "/src/dir", "/src/dir/sub", file_node(&dm), dm))[..],
-        [ProtocolMessage::Error { code, .. }] if code == "invalid_rename"
+        [ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::InvalidRename),
+            ..
+        })]
     ));
 
     // 2. Apply arm where master renamed v2 while local holds v1: installs v2.
@@ -1011,11 +1045,12 @@ fn cas_reject_on_rename_from_with_failed_undo_targets_from_not_to() {
     slave.seed_local_src("locked/old.txt", b"loser");
     let local = slave.local("src");
     std::fs::rename(local.join("locked/old.txt"), local.join("new.txt")).unwrap();
-    slave.note_local("src", LocalEvent::Renamed { from: p("/src/locked/old.txt"), to: p("/src/new.txt") }).unwrap();
+    let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/locked/old.txt"), to: p("/src/new.txt") }).unwrap();
+    let id = msg_transfer_id(&out[0]);
     std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let winner = file_meta_at(b"winner", MTIME + 5, 0o100644);
-    let out = slave.send(cas_reject("src", "/src/locked/old.txt", Some(winner.clone())));
+    let out = slave.send(cas_reject(id, "src", "/src/locked/old.txt", Some(winner.clone())));
     std::fs::set_permissions(local.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(!local.join("new.txt").exists());
@@ -1119,10 +1154,10 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
     sandbox.tree(&local).mkdir("a/b");
 
     let first = slave.note_local("src", LocalEvent::Changed(p("/src/a"))).unwrap();
-    let (first_b, basis) = first
+    let (first_id, first_b, basis) = first
         .iter()
         .find_map(|m| match m {
-            ProtocolMessage::FileAnnounce { path, new, basis, .. } if path == &p("/src/a/b") => Some((new.clone(), *basis)),
+            ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. } if path == &p("/src/a/b") => Some((*transfer_id, new.clone(), *basis)),
             _ => None,
         })
         .expect("parent walk announces /src/a/b");
@@ -1133,7 +1168,7 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
     assert!(slave.note_local("src", LocalEvent::Changed(p("/src/a/b"))).unwrap().is_empty());
 
     let first_b_node = file_node(&first_b);
-    let follow = slave.send(cas_accept("src", "/src/a/b", Some(first_b_node)));
+    let follow = slave.send(cas_accept(first_id, "src", "/src/a/b", Some(first_b_node)));
     assert!(matches!(
         &follow[..],
         [ProtocolMessage::FileAnnounce { path, new, basis, .. }]

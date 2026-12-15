@@ -10,7 +10,8 @@ use crate::hash::ContentHash;
 use crate::meta::{self, EntryKind, hash_bytes};
 use crate::path::CanonicalPath;
 use crate::protocol::{
-    BulkEncoding, BulkHeader, MAX_CONTROL_FRAME, ProtocolMessage, encode_control,
+    BulkEncoding, BulkHeader, MAX_CONTROL_FRAME, ProtocolMessage, TransferFailure, TransferId,
+    TransferOutcome, TransferResult, encode_control,
 };
 
 pub use crate::apply::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan};
@@ -82,6 +83,7 @@ pub struct PreparedBulk {
 
 impl PreparedBulk {
     fn new(
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
@@ -91,6 +93,7 @@ impl PreparedBulk {
     ) -> Self {
         Self {
             header: BulkHeader {
+                transfer_id,
                 checkout_id,
                 path,
                 want_hash,
@@ -125,6 +128,7 @@ pub enum PreparedFulfill {
 /// Off-mutex bulk fulfill job produced by `Master` or `Slave`.
 #[derive(Clone, Debug)]
 pub struct FulfillJob {
+    pub transfer_id: TransferId,
     pub host: PathBuf,
     pub checkout_id: String,
     pub path: CanonicalPath,
@@ -137,6 +141,7 @@ impl FulfillJob {
     /// RAM. Intended to run on a blocking thread off the engine mutex.
     pub fn prepare_stream(self) -> io::Result<PreparedFulfill> {
         prepare_fulfill_host(
+            self.transfer_id,
             self.checkout_id,
             self.path,
             self.want_hash,
@@ -158,6 +163,7 @@ impl FulfillJob {
 /// Off-mutex signature generation job produced by `Master` or `Slave`.
 #[derive(Clone, Debug)]
 pub struct SignatureJob {
+    pub transfer_id: TransferId,
     pub checkout_id: String,
     pub path: CanonicalPath,
     pub want_hash: ContentHash,
@@ -169,6 +175,7 @@ pub struct SignatureJob {
 impl SignatureJob {
     pub fn try_build(self) -> io::Result<ProtocolMessage> {
         signature_request_for_host(
+            self.transfer_id,
             self.checkout_id,
             self.path,
             self.want_hash,
@@ -179,14 +186,19 @@ impl SignatureJob {
     }
 
     pub fn build(self) -> ProtocolMessage {
-        let (checkout_id, path, want_hash) =
-            (self.checkout_id.clone(), self.path.clone(), self.want_hash);
+        let (transfer_id, checkout_id, path, want_hash) = (
+            self.transfer_id,
+            self.checkout_id.clone(),
+            self.path.clone(),
+            self.want_hash,
+        );
         self.try_build().unwrap_or_else(|err| {
             log::warn!(
                 "signature generation failed for {}, asking for whole file: {err}",
                 path.as_str()
             );
             ProtocolMessage::SignatureRequest {
+                transfer_id,
                 checkout_id,
                 path,
                 want_hash,
@@ -309,6 +321,7 @@ pub fn patch_into_reader<R: io::Read + io::Seek, D: io::Read, W: io::Write>(
 }
 
 pub fn fulfill(
+    transfer_id: TransferId,
     checkout_id: impl Into<String>,
     path: CanonicalPath,
     want_hash: ContentHash,
@@ -325,6 +338,7 @@ pub fn fulfill(
     };
     Ok(BulkTransfer {
         header: BulkHeader {
+            transfer_id,
             checkout_id: checkout_id.into(),
             path,
             want_hash,
@@ -343,35 +357,41 @@ pub fn fulfill(
 /// the open `File` is rewound and returned in [`BulkSource::File`] so the
 /// transport can stream it directly in bounded chunks.
 pub fn prepare_fulfill_host(
+    transfer_id: TransferId,
     checkout_id: String,
     path: CanonicalPath,
     want_hash: ContentHash,
     signature: &[u8],
     host: &Path,
 ) -> io::Result<PreparedFulfill> {
-    let missing = || {
-        Ok(PreparedFulfill::Control(ProtocolMessage::error(
-            "missing_hash",
-            path.as_str(),
+    let missing = |checkout_id: String, path: CanonicalPath| {
+        Ok(PreparedFulfill::Control(ProtocolMessage::TransferResult(
+            TransferResult {
+                id: transfer_id,
+                checkout_id,
+                path,
+                outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+            },
         )))
     };
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
-        Err(err) if meta::is_absent_err(&err) => return missing(),
+        Err(err) if meta::is_absent_err(&err) => return missing(checkout_id, path),
         Err(err) => return Err(err),
     };
     if md.file_type().is_symlink() {
         let target = match fs::read_link(host) {
             Ok(target) => target,
-            Err(err) if meta::is_absent_err(&err) => return missing(),
+            Err(err) if meta::is_absent_err(&err) => return missing(checkout_id, path),
             Err(err) => return Err(err),
         };
         let bytes = target.as_os_str().as_bytes().to_vec();
         if hash_bytes(&bytes) != want_hash {
-            return missing();
+            return missing(checkout_id, path);
         }
         let size = bytes.len() as u64;
         return Ok(PreparedFulfill::Bulk(PreparedBulk::new(
+            transfer_id,
             checkout_id,
             path,
             want_hash,
@@ -381,23 +401,24 @@ pub fn prepare_fulfill_host(
         )));
     }
     if !md.file_type().is_file() {
-        return missing();
+        return missing(checkout_id, path);
     }
     let mut file = match apply::open_nofollow_nonblock(host) {
         Ok(file) => file,
-        Err(err) if meta::is_missing_or_non_regular(&err) => return missing(),
+        Err(err) if meta::is_missing_or_non_regular(&err) => return missing(checkout_id, path),
         Err(err) => return Err(err),
     };
     let mut hasher = blake3::Hasher::new();
     let len = io::copy(&mut file, &mut hasher)?;
     if ContentHash::from_bytes(*hasher.finalize().as_bytes()) != want_hash {
-        return missing();
+        return missing(checkout_id, path);
     }
     file.seek(SeekFrom::Start(0))?;
     if !signature.is_empty() {
         if let Some(delta) = try_delta_reader((&mut file).take(len), len, signature) {
             let size = delta.len() as u64;
             return Ok(PreparedFulfill::Bulk(PreparedBulk::new(
+                transfer_id,
                 checkout_id,
                 path,
                 want_hash,
@@ -409,6 +430,7 @@ pub fn prepare_fulfill_host(
         file.seek(SeekFrom::Start(0))?;
     }
     Ok(PreparedFulfill::Bulk(PreparedBulk::new(
+        transfer_id,
         checkout_id,
         path,
         want_hash,
@@ -418,7 +440,9 @@ pub fn prepare_fulfill_host(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn signature_request_for_host(
+    transfer_id: TransferId,
     checkout_id: impl Into<String>,
     path: CanonicalPath,
     want_hash: ContentHash,
@@ -436,6 +460,7 @@ pub(crate) fn signature_request_for_host(
         }
     };
     Ok(build_signature_request(
+        transfer_id,
         checkout_id.into(),
         path,
         want_hash,
@@ -445,6 +470,7 @@ pub(crate) fn signature_request_for_host(
 }
 
 pub fn signature_request(
+    transfer_id: TransferId,
     checkout_id: impl Into<String>,
     path: CanonicalPath,
     want_hash: ContentHash,
@@ -452,6 +478,7 @@ pub fn signature_request(
     live: Option<&[u8]>,
 ) -> ProtocolMessage {
     build_signature_request(
+        transfer_id,
         checkout_id.into(),
         path,
         want_hash,
@@ -461,6 +488,7 @@ pub fn signature_request(
 }
 
 fn build_signature_request<R: Read>(
+    transfer_id: TransferId,
     checkout_id: String,
     path: CanonicalPath,
     want_hash: ContentHash,
@@ -477,6 +505,7 @@ fn build_signature_request<R: Read>(
         _ => Vec::new(),
     };
     let mut msg = ProtocolMessage::SignatureRequest {
+        transfer_id,
         checkout_id,
         path,
         want_hash,
