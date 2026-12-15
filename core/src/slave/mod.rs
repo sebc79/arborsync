@@ -386,6 +386,10 @@ impl Slave {
         self.cfg.transport()
     }
 
+    pub fn pins_master(&self) -> &[[u8; 32]] {
+        self.cfg.pins_master()
+    }
+
     pub fn watched_checkouts(&self) -> Vec<(String, PathBuf, CanonicalPath)> {
         self.checkouts
             .iter()

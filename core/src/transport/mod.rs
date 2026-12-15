@@ -1,4 +1,5 @@
 mod tcp;
+mod tls;
 
 use std::collections::HashMap;
 use std::future::IntoFuture;
@@ -9,15 +10,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use quinn::{Endpoint, TransportConfig, VarInt};
-use quinn_hyphae::helper::{hyphae_client_endpoint, hyphae_server_endpoint};
-use quinn_hyphae::{HandshakeBuilder, HyphaePeerIdentity, RustCryptoBackend};
+use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
+use quinn::{Endpoint, EndpointConfig, TransportConfig, VarInt};
+use rustls_pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+pub use tls::{PeerAllowlist, extract_peer_pubkey};
+
 use crate::config::{MasterTransport, TransportKind};
-use crate::protocol::{
-    self, BulkHeader, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE, ProtocolMessage,
-};
+use crate::protocol::{self, BulkHeader, FrameError, MAX_CONTROL_FRAME, ProtocolMessage};
 use crate::transfer::{BulkSource, BulkTransfer, MAX_DELTA_BYTES, PreparedBulk};
 
 /// Chunk size used when streaming a regular file over a bulk stream.
@@ -29,8 +30,6 @@ const CONTROL_READ_CHUNK: usize = 8192;
 /// Capacity threshold above which an emptied control buffer shrinks back down.
 const CONTROL_SHRINK_CAP: usize = 64 * 1024;
 
-pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-
 pub(crate) const MAX_IDLE_MS: u32 = 30_000;
 pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
@@ -41,23 +40,66 @@ fn session_transport_config() -> Arc<TransportConfig> {
     Arc::new(cfg)
 }
 
-fn build_quic_endpoint(
+fn build_quic_server(
     addr: SocketAddr,
     secret: &[u8; 32],
-    server: bool,
+    allowlist: PeerAllowlist,
 ) -> Result<Endpoint, TransportError> {
     let socket = UdpSocket::bind(addr)?;
-    let config = HandshakeBuilder::new(NOISE_PATTERN)
-        .with_static_key(secret)
-        .with_prologue(PROTOCOL_PREAMBLE)
-        .build(RustCryptoBackend)
-        .map_err(|err| TransportError::Hyphae(err.to_string()))?;
-    let res = if server {
-        hyphae_server_endpoint(config, Some(session_transport_config()), socket)
+    let tls_cfg = tls::server_config(secret, allowlist, tls::ALPN_QUIC)?;
+    let crypto = QuicServerConfig::try_from(Arc::new(tls_cfg))
+        .map_err(|err| TransportError::Tls(err.to_string()))?;
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    server_cfg.transport_config(session_transport_config());
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| TransportError::Tls("no async runtime found".into()))?;
+    Endpoint::new(EndpointConfig::default(), Some(server_cfg), socket, runtime)
+        .map_err(TransportError::Bind)
+}
+
+fn build_quic_client(
+    addr: SocketAddr,
+    secret: &[u8; 32],
+    pinned_masters: &[[u8; 32]],
+) -> Result<Endpoint, TransportError> {
+    let socket = UdpSocket::bind(addr)?;
+    let tls_cfg = tls::client_config(secret, pinned_masters, tls::ALPN_QUIC)?;
+    let crypto = QuicClientConfig::try_from(Arc::new(tls_cfg))
+        .map_err(|err| TransportError::Tls(err.to_string()))?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
+    client_cfg.transport_config(session_transport_config());
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| TransportError::Tls("no async runtime found".into()))?;
+    let mut ep = Endpoint::new(EndpointConfig::default(), None, socket, runtime)
+        .map_err(TransportError::Bind)?;
+    ep.set_default_client_config(client_cfg);
+    Ok(ep)
+}
+
+fn map_quic_accept_err(err: quinn::ConnectionError) -> TransportError {
+    if matches!(
+        &err,
+        quinn::ConnectionError::TransportError(te)
+            if te.reason.contains("UnauthorizedPeerError")
+                || te.reason.contains("unknown static key")
+    ) {
+        TransportError::UnauthorizedPeer
     } else {
-        hyphae_client_endpoint(config, Some(session_transport_config()), socket)
-    };
-    res.map_err(|err| TransportError::Hyphae(err.to_string()))
+        TransportError::Connect(err.to_string())
+    }
+}
+
+fn verify_quic_alpn(conn: &quinn::Connection) -> Result<(), TransportError> {
+    let proto = conn
+        .handshake_data()
+        .and_then(|d| d.downcast::<HandshakeData>().ok())
+        .and_then(|d| d.protocol);
+    if proto.as_deref() == Some(tls::ALPN_QUIC) {
+        Ok(())
+    } else {
+        conn.close(0u32.into(), b"alpn mismatch");
+        Err(TransportError::Connect("ALPN protocol mismatch".into()))
+    }
 }
 
 pub fn stream_err(err: impl std::error::Error) -> TransportError {
@@ -75,11 +117,13 @@ pub fn stream_err(err: impl std::error::Error) -> TransportError {
 pub enum TransportError {
     #[error("bind: {0}")]
     Bind(#[from] io::Error),
-    #[error("hyphae: {0}")]
-    Hyphae(String),
+    #[error("tls: {0}")]
+    Tls(String),
     #[error("connect: {0}")]
     Connect(String),
-    #[error("peer identity missing after XX")]
+    #[error("unknown static key")]
+    UnauthorizedPeer,
+    #[error("peer identity missing after TLS handshake")]
     MissingIdentity,
     #[error("peer static key is not 32 bytes")]
     BadPeerKey,
@@ -174,10 +218,11 @@ impl Incoming {
 
     pub async fn accept(self) -> Result<Connection, TransportError> {
         match self {
-            Self::Quic(inc) => (*inc)
-                .await
-                .map(Connection::Quic)
-                .map_err(|err| TransportError::Connect(err.to_string())),
+            Self::Quic(inc) => {
+                let conn = (*inc).await.map_err(map_quic_accept_err)?;
+                verify_quic_alpn(&conn)?;
+                Ok(Connection::Quic(conn))
+            }
             Self::Tcp(inc) => inc.accept().await.map(Connection::Tcp),
         }
     }
@@ -249,21 +294,22 @@ impl Connection {
         }
     }
 
-    pub fn peer_static_key(&self) -> Result<[u8; 32], TransportError> {
+    pub fn peer_public_key(&self) -> Result<[u8; 32], TransportError> {
         match self {
             Self::Quic(conn) => {
-                let identity = conn
+                let certs = conn
                     .peer_identity()
                     .ok_or(TransportError::MissingIdentity)?
-                    .downcast::<HyphaePeerIdentity>()
+                    .downcast::<Vec<CertificateDer<'static>>>()
                     .map_err(|_| TransportError::MissingIdentity)?;
-                let raw = identity
-                    .remote_public
-                    .ok_or(TransportError::MissingIdentity)?;
-                <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| TransportError::BadPeerKey)
+                tls::extract_peer_pubkey(&certs).ok_or(TransportError::BadPeerKey)
             }
-            Self::Tcp(conn) => Ok(conn.peer_static_key()),
+            Self::Tcp(conn) => Ok(conn.peer_public_key()),
         }
+    }
+
+    pub fn peer_static_key(&self) -> Result<[u8; 32], TransportError> {
+        self.peer_public_key()
     }
 
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), TransportError> {
@@ -375,6 +421,17 @@ impl AsyncWrite for SendStream {
 pub enum RecvStream {
     Quic(quinn::RecvStream),
     Tcp(tcp::TcpRecvStream),
+}
+
+impl RecvStream {
+    pub fn stop(&mut self, code: u32) {
+        match self {
+            Self::Quic(recv) => {
+                let _ = recv.stop(code.into());
+            }
+            Self::Tcp(recv) => recv.stop(),
+        }
+    }
 }
 
 impl AsyncRead for RecvStream {
@@ -495,18 +552,22 @@ impl AttemptLimiter {
     }
 }
 
-fn bind_dual(addr: SocketAddr, secret: &[u8; 32]) -> Result<Listener, TransportError> {
+fn bind_dual(
+    addr: SocketAddr,
+    secret: &[u8; 32],
+    allowlist: PeerAllowlist,
+) -> Result<Listener, TransportError> {
     if addr.port() != 0 {
-        let tcp = tcp::TcpListenerEndpoint::bind(addr, secret)?;
-        let quic = build_quic_endpoint(addr, secret, true)?;
+        let tcp = tcp::TcpListenerEndpoint::bind(addr, secret, allowlist.clone())?;
+        let quic = build_quic_server(addr, secret, allowlist)?;
         return Ok(Listener::Dual { quic, tcp });
     }
     const MAX_PORT_TRIES: usize = 16;
     let mut last_err = None;
     for _ in 0..MAX_PORT_TRIES {
-        let tcp = tcp::TcpListenerEndpoint::bind(addr, secret)?;
+        let tcp = tcp::TcpListenerEndpoint::bind(addr, secret, allowlist.clone())?;
         let bound = tcp.local_addr()?;
-        match build_quic_endpoint(bound, secret, true) {
+        match build_quic_server(bound, secret, allowlist.clone()) {
             Ok(quic) => return Ok(Listener::Dual { quic, tcp }),
             Err(TransportError::Bind(err)) if err.kind() == io::ErrorKind::AddrInUse => {
                 last_err = Some(TransportError::Bind(err));
@@ -527,16 +588,23 @@ pub fn listen_with(
     mode: impl Into<MasterTransport>,
     addr: SocketAddr,
     secret: &[u8; 32],
+    allowlist: PeerAllowlist,
 ) -> Result<Listener, TransportError> {
     match mode.into() {
-        MasterTransport::Quic => Ok(Listener::Quic(build_quic_endpoint(addr, secret, true)?)),
-        MasterTransport::Tcp => Ok(Listener::Tcp(tcp::TcpListenerEndpoint::bind(addr, secret)?)),
-        MasterTransport::Both => bind_dual(addr, secret),
+        MasterTransport::Quic => Ok(Listener::Quic(build_quic_server(addr, secret, allowlist)?)),
+        MasterTransport::Tcp => Ok(Listener::Tcp(tcp::TcpListenerEndpoint::bind(
+            addr, secret, allowlist,
+        )?)),
+        MasterTransport::Both => bind_dual(addr, secret, allowlist),
     }
 }
 
-pub fn listen(addr: SocketAddr, secret: &[u8; 32]) -> Result<Listener, TransportError> {
-    listen_with(TransportKind::Quic, addr, secret)
+pub fn listen(
+    addr: SocketAddr,
+    secret: &[u8; 32],
+    allowlist: PeerAllowlist,
+) -> Result<Listener, TransportError> {
+    listen_with(TransportKind::Quic, addr, secret, allowlist)
 }
 
 pub fn client_bind_addr(target: SocketAddr) -> SocketAddr {
@@ -550,22 +618,27 @@ pub fn client_endpoint_with(
     kind: TransportKind,
     target: SocketAddr,
     secret: &[u8; 32],
+    pinned_masters: &[[u8; 32]],
 ) -> Result<ClientEndpoint, TransportError> {
     match kind {
-        TransportKind::Quic => Ok(ClientEndpoint::Quic(build_quic_endpoint(
+        TransportKind::Quic => Ok(ClientEndpoint::Quic(build_quic_client(
             client_bind_addr(target),
             secret,
-            false,
+            pinned_masters,
         )?)),
-        TransportKind::Tcp => Ok(ClientEndpoint::Tcp(tcp::TcpClientEndpoint::new(secret))),
+        TransportKind::Tcp => Ok(ClientEndpoint::Tcp(tcp::TcpClientEndpoint::new(
+            secret,
+            pinned_masters,
+        )?)),
     }
 }
 
 pub fn client_endpoint(
     target: SocketAddr,
     secret: &[u8; 32],
+    pinned_masters: &[[u8; 32]],
 ) -> Result<ClientEndpoint, TransportError> {
-    client_endpoint_with(TransportKind::Quic, target, secret)
+    client_endpoint_with(TransportKind::Quic, target, secret, pinned_masters)
 }
 
 pub async fn connect(
@@ -573,18 +646,21 @@ pub async fn connect(
     addr: SocketAddr,
 ) -> Result<Connection, TransportError> {
     match endpoint {
-        ClientEndpoint::Quic(ep) => ep
-            .connect(addr, "")
-            .map_err(|err| TransportError::Connect(err.to_string()))?
-            .await
-            .map(Connection::Quic)
-            .map_err(|err| TransportError::Connect(err.to_string())),
+        ClientEndpoint::Quic(ep) => {
+            let conn = ep
+                .connect(addr, tls::TLS_SERVER_NAME)
+                .map_err(|err| TransportError::Connect(err.to_string()))?
+                .await
+                .map_err(|err| TransportError::Connect(err.to_string()))?;
+            verify_quic_alpn(&conn)?;
+            Ok(Connection::Quic(conn))
+        }
         ClientEndpoint::Tcp(ep) => ep.connect(addr).await.map(Connection::Tcp),
     }
 }
 
 pub fn peer_static_key(conn: &Connection) -> Result<[u8; 32], TransportError> {
-    conn.peer_static_key()
+    conn.peer_public_key()
 }
 
 pub async fn open_control(conn: &Connection) -> Result<(SendStream, ControlReader), TransportError> {
@@ -617,23 +693,34 @@ pub async fn read_frame(recv: &mut ControlReader) -> Result<ProtocolMessage, Tra
     recv.read_control().await
 }
 
-pub async fn write_bulk(conn: &Connection, xfer: &BulkTransfer) -> Result<(), TransportError> {
-    if xfer.body.len() as u64 != xfer.header.size {
+async fn write_bulk_bytes<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    header: &BulkHeader,
+    bytes: &[u8],
+    chunk_size: usize,
+) -> Result<(), TransportError> {
+    if bytes.len() as u64 != header.size {
         return Err(TransportError::Frame(FrameError::BodySize {
-            got: xfer.body.len() as u64,
-            want: xfer.header.size,
+            got: bytes.len() as u64,
+            want: header.size,
         }));
     }
-    let header = protocol::bulk_header_frame(&xfer.header)?;
-    let mut send = conn.open_uni().await?;
-    send.write_all(&header).await?;
-    for chunk in xfer.body.chunks(protocol::MAX_BULK_CHUNK) {
-        send.write_all(&(chunk.len() as u32).to_be_bytes()).await?;
-        send.write_all(chunk).await?;
+    let header_bytes = protocol::bulk_header_frame(header)?;
+    send.write_all(&header_bytes).await.map_err(stream_err)?;
+    for chunk in bytes.chunks(chunk_size) {
+        send.write_all(&(chunk.len() as u32).to_be_bytes())
+            .await
+            .map_err(stream_err)?;
+        send.write_all(chunk).await.map_err(stream_err)?;
     }
-    send.flush().await.map_err(stream_err)?;
-    send.finish()?;
     Ok(())
+}
+
+pub async fn write_bulk(conn: &Connection, xfer: &BulkTransfer) -> Result<(), TransportError> {
+    let mut send = conn.open_uni().await?;
+    write_bulk_bytes(&mut send, &xfer.header, &xfer.body, protocol::MAX_BULK_CHUNK).await?;
+    send.flush().await.map_err(stream_err)?;
+    send.finish()
 }
 
 /// Stream a prepared bulk transfer (in-memory bytes or an open `File`) over a
@@ -646,8 +733,7 @@ pub async fn write_bulk_stream(
     match write_bulk_stream_into(&mut send, prepared).await {
         Ok(()) => {
             send.flush().await.map_err(stream_err)?;
-            send.finish()?;
-            Ok(())
+            send.finish()
         }
         Err(err) => {
             let _ = send.reset(0);
@@ -663,21 +749,7 @@ async fn write_bulk_stream_into<W: AsyncWrite + Unpin>(
     let PreparedBulk { header, body } = prepared;
     match body {
         BulkSource::Bytes(bytes) => {
-            if bytes.len() as u64 != header.size {
-                return Err(TransportError::Frame(FrameError::BodySize {
-                    got: bytes.len() as u64,
-                    want: header.size,
-                }));
-            }
-            let header_bytes = protocol::bulk_header_frame(&header)?;
-            send.write_all(&header_bytes).await.map_err(stream_err)?;
-            for chunk in bytes.chunks(STREAM_BULK_CHUNK) {
-                send.write_all(&(chunk.len() as u32).to_be_bytes())
-                    .await
-                    .map_err(stream_err)?;
-                send.write_all(chunk).await.map_err(stream_err)?;
-            }
-            Ok(())
+            write_bulk_bytes(send, &header, &bytes, STREAM_BULK_CHUNK).await
         }
         BulkSource::File(std_file) => {
             let header_bytes = protocol::bulk_header_frame(&header)?;
@@ -744,6 +816,20 @@ async fn read_bulk_header_from<R: AsyncRead + Unpin>(
     protocol::decode_bulk_header_payload(&payload).map_err(TransportError::Frame)
 }
 
+struct SyncWriteAdapter<'a, W>(&'a mut W);
+
+impl<W: std::io::Write> AsyncWrite for SyncWriteAdapter<'_, W> {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.get_mut().0.write(buf))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.get_mut().0.flush())
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.get_mut().0.flush())
+    }
+}
+
 /// Copy chunk frames into `dest`, using a fixed-size buffer and verifying clean
 /// EOF on `recv` once `size` bytes have been read.
 pub async fn copy_bulk_body(
@@ -759,37 +845,7 @@ async fn copy_bulk_body_sync_from<R: AsyncRead + Unpin>(
     size: u64,
     dest: &mut impl std::io::Write,
 ) -> Result<(), TransportError> {
-    let mut got = 0u64;
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
-    while got < size {
-        let mut chunk_len_bytes = [0u8; 4];
-        recv.read_exact(&mut chunk_len_bytes)
-            .await
-            .map_err(stream_err)?;
-        let n = protocol::chunk_len(u32::from_be_bytes(chunk_len_bytes))
-            .map_err(TransportError::Frame)?;
-        let end = got
-            .checked_add(n as u64)
-            .ok_or(TransportError::Frame(FrameError::BulkTooLarge))?;
-        if end > size {
-            return Err(TransportError::Frame(FrameError::BodySize {
-                got: end,
-                want: size,
-            }));
-        }
-        let mut rem = n;
-        while rem > 0 {
-            let take = rem.min(buf.len());
-            recv.read_exact(&mut buf[..take])
-                .await
-                .map_err(stream_err)?;
-            dest.write_all(&buf[..take])
-                .map_err(|err| TransportError::Stream(err.to_string()))?;
-            rem -= take;
-        }
-        got = end;
-    }
-    expect_clean_eof_from(recv).await
+    copy_bulk_body_async_from(recv, size, &mut SyncWriteAdapter(dest), None).await
 }
 
 /// Async variant of [`copy_bulk_body`] for `tokio::io::AsyncWrite` sinks such

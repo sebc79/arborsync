@@ -1,8 +1,8 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use x25519_dalek::StaticSecret;
 
 use crate::hash::SubtreeRoot;
 use crate::path::CanonicalPath;
@@ -18,10 +18,10 @@ impl EpochId {
     pub const ZERO: Self = Self([0; 16]);
 
     pub fn random() -> Self {
-        let secret = StaticSecret::random();
-        let hash = blake3::hash(secret.as_bytes());
         let mut out = [0u8; 16];
-        out.copy_from_slice(&hash.as_bytes()[..16]);
+        SystemRandom::new()
+            .fill(&mut out)
+            .expect("system CSPRNG failed");
         Self(out)
     }
 

@@ -2,8 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use thiserror::Error;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 #[derive(Debug, Error)]
 pub enum KeyError {
@@ -24,7 +25,13 @@ pub enum KeyError {
 }
 
 pub fn public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
-    *PublicKey::from(&StaticSecret::from(*secret)).as_bytes()
+    let keypair = Ed25519KeyPair::from_seed_unchecked(secret)
+        .expect("32-byte Ed25519 seed is always valid");
+    keypair
+        .public_key()
+        .as_ref()
+        .try_into()
+        .expect("Ed25519 public key is 32 bytes")
 }
 
 pub fn format_hex_key(bytes: &[u8; 32]) -> String {
@@ -66,8 +73,14 @@ const MAX_KEY_FILE_BYTES: u64 = 1024;
 
 pub fn write_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
     let path = path.as_ref();
-    let secret = StaticSecret::random();
-    let public = PublicKey::from(&secret);
+    let mut secret = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| KeyError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::other("system CSPRNG failed"),
+        })?;
+    let public = public_from_secret(&secret);
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -88,9 +101,7 @@ pub fn write_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
             }
         }
     })?;
-    let write_res = file
-        .write_all(secret.as_bytes())
-        .and_then(|()| file.sync_all());
+    let write_res = file.write_all(&secret).and_then(|()| file.sync_all());
     if let Err(source) = write_res {
         drop(file);
         let _ = fs::remove_file(path);
@@ -99,7 +110,7 @@ pub fn write_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {
             source,
         });
     }
-    Ok(*public.as_bytes())
+    Ok(public)
 }
 
 pub fn read_static_key(path: impl AsRef<Path>) -> Result<[u8; 32], KeyError> {

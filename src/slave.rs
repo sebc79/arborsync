@@ -739,14 +739,15 @@ async fn session(
     backoff: &mut ReconnectBackoff,
     shutdown: &mut crate::Shutdown,
 ) -> anyhow::Result<SessionExit> {
-    let (addr_text, transport_kind, subscribe, epoch_report, status_every) = slave
+    let (addr_text, transport_kind, pinned_masters, subscribe, epoch_report, status_every) = slave
         .call(|s| {
             let addr = s.master_addr().to_string();
             let kind = s.transport();
+            let pins = s.pins_master().to_vec();
             let sub = s.subscribe();
             let report = s.epoch_report();
             s.note_outbound(&report);
-            (addr, kind, sub, report, s.status_interval_seconds())
+            (addr, kind, pins, sub, report, s.status_interval_seconds())
         })
         .await;
     let addrs: Vec<SocketAddr> = tokio::select! {
@@ -763,7 +764,7 @@ async fn session(
     let (endpoint, conn) = tokio::select! {
         biased;
         _ = shutdown.recv() => return Ok(SessionExit::Shutdown),
-        connected = connect_any(transport_kind, &addrs, secret) => connected?,
+        connected = connect_any(transport_kind, &addrs, secret, &pinned_masters) => connected?,
     };
     let mut conn_guard = SessionConnGuard {
         endpoint: endpoint.clone(),
@@ -1090,10 +1091,11 @@ async fn connect_any(
     kind: TransportKind,
     addrs: &[SocketAddr],
     secret: &[u8; 32],
+    pinned_masters: &[[u8; 32]],
 ) -> anyhow::Result<(ClientEndpoint, Connection)> {
     let mut last_err = None;
     for &addr in addrs {
-        let endpoint = match client_endpoint_with(kind, addr, secret) {
+        let endpoint = match client_endpoint_with(kind, addr, secret, pinned_masters) {
             Ok(endpoint) => endpoint,
             Err(err) => {
                 last_err = Some(anyhow::Error::new(err).context(format!("bind for {addr}")));

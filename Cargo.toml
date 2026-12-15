@@ -17,21 +17,24 @@ clap = { version = "4", features = ["derive"] }
 copia = "0.3"
 env_logger = "0.11"
 filetime = "0.2"
+futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }
 libc = "0.2"
 log = "0.4"
 notify = "8"
 notify-debouncer-full = "0.5"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
-quinn-hyphae = "0.1.0-beta.0"
-hyphae-handshake = "0.1.0-beta.0"
-rand_core = { version = "0.6.4", features = ["getrandom"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 redb = "2"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
-x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 toml = "0.8"
+yamux = "0.13"
 
 [package]
 name = "arborsync"

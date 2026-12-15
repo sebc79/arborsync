@@ -16,7 +16,7 @@ use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::recovery::{EpochId, RecoveryPreview};
 use arborsync_core::transfer::{PreparedFulfill, SignatureJob};
 use arborsync_core::transport::{
-    self, AttemptLimiter, Connection, Incoming, SendStream, TransportError,
+    self, AttemptLimiter, Connection, Incoming, PeerAllowlist, SendStream, TransportError,
     copy_bulk_body_async, listen_with, read_bulk_header,
 };
 use arborsync_core::{LoadedMaster, ReloadError};
@@ -210,6 +210,11 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let listen_addr = cfg.listen_addr();
     let transport_kind = cfg.transport();
     let max_attempts = cfg.max_connection_attempts_per_minute();
+    let allowlist = PeerAllowlist::new(
+        cfg.slaves()
+            .iter()
+            .flat_map(|acl| acl.public_keys().iter().copied()),
+    );
 
     let (master, _actor_thread) =
         Actor::spawn("master-actor", MasterActorState::new(Master::open(cfg, store)?));
@@ -239,7 +244,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         }
     };
     log::info!("tune hashing.workers={workers} from={workers_spec}");
-    let endpoint = listen_with(transport_kind, listen_addr, &secret)?;
+    let endpoint = listen_with(transport_kind, listen_addr, &secret, allowlist.clone())?;
     log::info!("master transport {transport_kind}");
     log::info!(
         "master watching {} and listening on {}",
@@ -330,6 +335,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                 reload_master_from_disk(
                     &config_path,
                     &master,
+                    &allowlist,
                     &limiter,
                     &sessions,
                     &watch_handle,
@@ -457,6 +463,7 @@ async fn handle_master_control(
 async fn reload_master_from_disk(
     path: &Path,
     master: &MasterHandle,
+    allowlist: &PeerAllowlist,
     limiter: &Mutex<AttemptLimiter>,
     sessions: &Mutex<SessionTable>,
     watch_handle: &WatchHandle,
@@ -475,6 +482,11 @@ async fn reload_master_from_disk(
             return;
         }
     };
+    let next_keys: Vec<[u8; 32]> = next
+        .slaves()
+        .iter()
+        .flat_map(|acl| acl.public_keys().iter().copied())
+        .collect();
     let result = master
         .call(move |st| {
             let old_debounce = st.master.watcher_debounce_ms();
@@ -486,6 +498,7 @@ async fn reload_master_from_disk(
         .await;
     match result {
         Ok((plan, old_debounce, old_rescan)) => {
+            allowlist.replace(next_keys);
             limiter
                 .lock()
                 .expect("limiter")
@@ -539,6 +552,15 @@ async fn accept_session(
     }
     let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
         Ok(Ok(conn)) => conn,
+        Ok(Err(TransportError::UnauthorizedPeer)) => {
+            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
+            if allowed {
+                log::warn!("unknown static key from {ip}");
+            } else {
+                log::warn!("rate-limited unknown key from {ip}");
+            }
+            return Ok(());
+        }
         Ok(Err(err)) => {
             let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
             if allowed {

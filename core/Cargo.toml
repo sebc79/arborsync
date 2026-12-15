@@ -14,19 +14,22 @@ bincode.workspace = true
 blake3.workspace = true
 copia.workspace = true
 filetime.workspace = true
+futures-util.workspace = true
 libc.workspace = true
 log.workspace = true
 quinn.workspace = true
-quinn-hyphae.workspace = true
-hyphae-handshake.workspace = true
-rand_core.workspace = true
 redb.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
-x25519-dalek.workspace = true
+yamux.workspace = true
 
 [dev-dependencies]
 arborsync-core = { path = ".", features = ["test-support"] }
