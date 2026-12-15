@@ -76,6 +76,7 @@ impl HashPump {
             on_start(&need.key);
             let key = need.key.clone();
             let previous = need.previous.clone();
+            let generation = need.generation;
             let runner = Arc::clone(&self.runner);
             self.tasks.spawn(async move {
                 match tokio::task::spawn_blocking(move || runner(need)).await {
@@ -85,6 +86,7 @@ impl HashPump {
                         HashDone {
                             key,
                             previous,
+                            generation,
                             outcome: HashOutcome::Io(io::ErrorKind::Other),
                         }
                     }
@@ -158,6 +160,7 @@ mod tests {
             key: HashKey::Central(CanonicalPath::parse(&format!("/src/{name}")).unwrap()),
             host: PathBuf::from(name),
             previous: None,
+            generation: 0,
         }
     }
 
@@ -165,6 +168,7 @@ mod tests {
         HashDone {
             key: need.key,
             previous: need.previous,
+            generation: need.generation,
             outcome: HashOutcome::File(FileMetadata::file(
                 4,
                 1,

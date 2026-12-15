@@ -830,6 +830,7 @@ impl Master {
             });
             self.write_indexes(changes)?;
         }
+        self.invalidate_hash_prefix(prefix);
         Ok(())
     }
 
@@ -908,6 +909,7 @@ impl Master {
             .map_err(MasterError::index)?;
         let seq = mark.seq();
         self.recovery.marks.insert(req.prefix.clone(), mark);
+        self.invalidate_hash_prefix(&req.prefix);
 
         let source_peer = self.roster.peer_of(&source_slave_id);
         self.retain_pending(|(peer, _), entry| {
@@ -969,6 +971,7 @@ impl Master {
             _ => self.store.recovery_mark(prefix).map_err(MasterError::index)?,
         };
         let outcome = apply_abort_to_store(&self.store, prefix, mark, policy)?;
+        self.invalidate_hash_prefix(prefix);
         match &outcome {
             AbortOutcome::ClearedReplacing => {
                 self.recovery.marks.remove(prefix);

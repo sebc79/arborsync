@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
@@ -30,7 +30,8 @@ impl Master {
             return Ok(HashPlan::default());
         }
         let plan = match event {
-            LocalEvent::Changed(path) | LocalEvent::Metadata(path) => self.note_changed(path)?,
+            LocalEvent::Changed(path) => self.note_changed(path)?,
+            LocalEvent::Metadata(path) => self.note_changed_inner(path, false)?,
             LocalEvent::Removed(path) => {
                 let host = canonical_to_host(&self.central_root, &path);
                 if meta::still_present(&host).map_err(MasterError::io(&host))? {
@@ -66,6 +67,12 @@ impl Master {
         let mut recheck_seen: HashSet<CanonicalPath> = HashSet::new();
 
         for done in dones {
+            if done.generation != 0 {
+                if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+                    continue;
+                }
+                self.active_hash_gen.remove(&done.key);
+            }
             self.hashing.remove(&done.key);
             let HashKey::Central(path) = done.key else {
                 continue;
@@ -91,9 +98,6 @@ impl Master {
                         }
                         continue;
                     }
-                    if self.inflight.consume_if_echo(&path, &found.content_hash()) {
-                        continue;
-                    }
                     staged_paths.insert(path.clone());
                     staged.push(StagedLocal {
                         path,
@@ -112,9 +116,6 @@ impl Master {
                         if recheck_seen.insert(path.clone()) {
                             recheck.push(path);
                         }
-                        continue;
-                    }
-                    if self.inflight.is_armed(&path) {
                         continue;
                     }
                     let Some(previous) = current else {
@@ -249,11 +250,26 @@ impl Master {
     pub fn adopt_survey(&mut self, walk: CentralWalk) -> Result<HashPlan, MasterError> {
         self.apply_survey(&walk)?;
         let mut plan = HashPlan::default();
-        for need in walk.needs {
-            if !self.still_needs_hash(&need)? {
-                continue;
+        for mut need in walk.needs {
+            if let HashKey::Central(path) = &need.key {
+                if self.path_under_active_recovery(path) {
+                    continue;
+                }
+                let current = self.meta(path)?;
+                let host = canonical_to_host(&self.central_root, path);
+                match meta::inspect_for_hash(&host, current.as_ref())
+                    .map_err(MasterError::io(&host))?
+                {
+                    Inspected::NeedHash(_) => {
+                        need.previous = current;
+                    }
+                    Inspected::Ready(_) | Inspected::Absent | Inspected::Skipped => continue,
+                }
             }
+            let generation = self.alloc_hash_gen();
+            need.generation = generation;
             self.hashing.insert(need.key.clone());
+            self.active_hash_gen.insert(need.key.clone(), generation);
             plan.hash.push(need);
         }
         self.status.rescan(None);
@@ -344,19 +360,21 @@ impl Master {
         self.commit_staged_rows(staged, Some(&indexed), false)
     }
 
-    fn still_needs_hash(&self, need: &HashNeed) -> Result<bool, MasterError> {
-        let HashKey::Central(path) = &need.key else {
-            return Ok(true);
-        };
-        if self.path_under_active_recovery(path) {
-            return Ok(false);
-        }
-        let host = canonical_to_host(&self.central_root, path);
-        match meta::inspect_for_hash(&host, need.previous.as_ref())
-            .map_err(MasterError::io(&host))?
-        {
-            Inspected::NeedHash(_) => Ok(true),
-            Inspected::Ready(_) | Inspected::Absent | Inspected::Skipped => Ok(false),
+    fn enqueue_hash(
+        &mut self,
+        path: CanonicalPath,
+        host: PathBuf,
+        previous: Option<FileMetadata>,
+    ) -> HashNeed {
+        let key = HashKey::Central(path);
+        let generation = self.alloc_hash_gen();
+        self.hashing.insert(key.clone());
+        self.active_hash_gen.insert(key.clone(), generation);
+        HashNeed {
+            key,
+            host,
+            previous,
+            generation,
         }
     }
 
@@ -372,6 +390,14 @@ impl Master {
     }
 
     pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
+        self.note_changed_inner(path, true)
+    }
+
+    fn note_changed_inner(
+        &mut self,
+        path: CanonicalPath,
+        recurse_dirs: bool,
+    ) -> Result<HashPlan, MasterError> {
         if path.has_reserved_root_name() || self.path_under_active_recovery(&path) {
             return Ok(HashPlan::default());
         }
@@ -379,7 +405,7 @@ impl Master {
         let previous = self.meta(&path)?;
         match meta::inspect_for_hash(&host, previous.as_ref()).map_err(MasterError::io(&host))? {
             Inspected::Ready(found) => {
-                let walk = found.is_dir();
+                let walk = found.is_dir() && (recurse_dirs || previous.is_none());
                 self.note_present(path.clone(), found)?;
                 if walk {
                     self.plan_existing_children(&path)
@@ -392,18 +418,10 @@ impl Master {
                 Ok(HashPlan::default())
             }
             Inspected::Skipped => Ok(HashPlan::default()),
-            Inspected::NeedHash(host) => {
-                let key = HashKey::Central(path);
-                self.hashing.insert(key.clone());
-                Ok(HashPlan {
-                    send: Vec::new(),
-                    hash: vec![HashNeed {
-                        key,
-                        host,
-                        previous,
-                    }],
-                })
-            }
+            Inspected::NeedHash(host) => Ok(HashPlan {
+                send: Vec::new(),
+                hash: vec![self.enqueue_hash(path, host, previous)],
+            }),
         }
     }
 
@@ -430,9 +448,7 @@ impl Master {
                 {
                     Inspected::Ready(found) => {
                         let is_dir = found.is_dir();
-                        if !self.inflight.consume_if_echo(&child, &found.content_hash())
-                            && previous.as_ref() != Some(&found)
-                        {
+                        if previous.as_ref() != Some(&found) {
                             staged.push(StagedLocal {
                                 path: child,
                                 new: Some(found),
@@ -442,13 +458,7 @@ impl Master {
                         Ok(is_dir)
                     }
                     Inspected::NeedHash(host) => {
-                        let key = HashKey::Central(child);
-                        self.hashing.insert(key.clone());
-                        plan.hash.push(HashNeed {
-                            key,
-                            host,
-                            previous,
-                        });
+                        plan.hash.push(self.enqueue_hash(child, host, previous));
                         Ok(false)
                     }
                     Inspected::Absent | Inspected::Skipped => Ok(false),
@@ -464,9 +474,6 @@ impl Master {
         path: CanonicalPath,
         found: FileMetadata,
     ) -> Result<(), MasterError> {
-        if self.inflight.consume_if_echo(&path, &found.content_hash()) {
-            return Ok(());
-        }
         let current = self.meta(&path)?;
         if current.as_ref() == Some(&found) {
             return Ok(());
@@ -477,9 +484,6 @@ impl Master {
 
     pub(super) fn note_removed(&mut self, path: &CanonicalPath) -> Result<(), MasterError> {
         if path.as_str() == "/" || path.has_reserved_root_name() {
-            return Ok(());
-        }
-        if self.inflight.is_armed(path) {
             return Ok(());
         }
         let Some(previous) = self.meta(path)? else {
@@ -512,6 +516,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
             key: HashKey::Central(root_path.clone()),
             host,
             previous: root_prev,
+            generation: 0,
         }),
         Inspected::Absent | Inspected::Skipped => {}
     }
@@ -541,6 +546,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                         key: HashKey::Central(child),
                         host,
                         previous,
+                        generation: 0,
                     });
                     Ok(false)
                 }

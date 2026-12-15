@@ -675,6 +675,7 @@ impl Slave {
                     },
                     host,
                     previous,
+                    generation: 0,
                 }),
                 false,
             )),

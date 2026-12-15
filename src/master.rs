@@ -1268,11 +1268,13 @@ mod tests {
             key: HashKey::Central(p("/src/swap")),
             host: root.join("src/swap"),
             previous: None,
+            generation: 0,
         };
         let extra_need = HashNeed {
             key: HashKey::Central(p("/src/extra.txt")),
             host: root.join("src/extra.txt"),
             previous: None,
+            generation: 0,
         };
         super::submit_master_hashes(&tx, vec![stale_need, extra_need]);
         drop(tx);

@@ -83,6 +83,7 @@ impl Slave {
                     self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
                 } else {
                     self.write_last_synced(&checkout_id, &from, None, None)?;
+                    self.invalidate_hash_prefix(&checkout_id, &from);
                 }
                 if to_indexed.as_ref() != Some(&to_new) {
                     self.index_ancestors(&checkout_id, &to, index::LastSynced::AdoptLeaf)?;
@@ -94,6 +95,7 @@ impl Slave {
                         Some(file_node(&to_new)),
                         Some(to_new.content_hash()),
                     )?;
+                    self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
                 }
                 self.clear_convergence_cache(&checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
@@ -104,6 +106,7 @@ impl Slave {
                     self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
                 } else {
                     self.write_last_synced(&checkout_id, &from, None, None)?;
+                    self.invalidate_hash_prefix(&checkout_id, &from);
                 }
                 self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)
             }
@@ -148,24 +151,17 @@ impl Slave {
                 strip_central(&checkout.central, to)?,
             )
         };
-        self.checkout_mut(checkout_id)?
-            .inflight
-            .arm(to.clone(), to_new.inflight_hash());
         let committed = match apply::mutate_force_rename(
             &local,
             &from_rel,
             &to_rel,
             expected_from,
             to_new,
-        ) {
-            Ok(apply::RenameMutationResult::Applied(committed)) => committed,
-            Ok(apply::RenameMutationResult::DivergedFrom(_) | apply::RenameMutationResult::DivergedTo(_)) => {
-                self.checkout_mut(checkout_id)?.inflight.disarm(to);
+        )? {
+            apply::RenameMutationResult::Applied(committed) => committed,
+            apply::RenameMutationResult::DivergedFrom(_)
+            | apply::RenameMutationResult::DivergedTo(_) => {
                 return Ok(false);
-            }
-            Err(err) => {
-                self.checkout_mut(checkout_id)?.inflight.disarm(to);
-                return Err(err.into());
             }
         };
         if let Some(displaced_to) = committed.displaced() {
@@ -178,7 +174,6 @@ impl Slave {
                 SidecarPolicy::AlwaysIfDiffers,
             ) {
                 committed.rollback();
-                self.checkout_mut(checkout_id)?.inflight.disarm(to);
                 return Err(err);
             }
         }
@@ -190,7 +185,6 @@ impl Slave {
             });
         if let Err(err) = db_res {
             committed.rollback();
-            self.checkout_mut(checkout_id)?.inflight.disarm(to);
             return Err(err);
         }
         Ok(true)
@@ -219,7 +213,7 @@ impl Slave {
         if self.outbound_mode(checkout_id, &from) != OutboundMode::Steady
             || self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
         {
-            self.fallback_rename_dirty(checkout_id, from, to)?;
+            self.fallback_rename_dirty(checkout_id, from, to);
             return Ok(Vec::new());
         }
 
@@ -259,7 +253,7 @@ impl Slave {
             || !found.is_dir()
             || (found == from_prev && self.dir_index_matches_disk(checkout_id, &from, &host)?);
         if !same_content || !agreed_matches || !dir_matches {
-            self.fallback_rename_dirty(checkout_id, from, to)?;
+            self.fallback_rename_dirty(checkout_id, from, to);
             return Ok(Vec::new());
         }
 
@@ -303,13 +297,11 @@ impl Slave {
         checkout_id: &str,
         from: CanonicalPath,
         to: CanonicalPath,
-    ) -> Result<(), SlaveError> {
-        self.checkout_mut(checkout_id)?.inflight.disarm(&from);
+    ) {
         self.outbound
             .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
         self.outbound
             .mark_dirty(checkout_id, to, DirtyMode::CHANGED);
-        Ok(())
     }
 
     fn dir_index_matches_disk(

@@ -15,6 +15,7 @@ pub enum LastSynced {
     Keep,
 }
 
+#[derive(Clone, Copy)]
 pub struct LeafChange<'a> {
     pub path: &'a CanonicalPath,
     pub meta: Option<&'a FileMetadata>,

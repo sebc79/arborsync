@@ -155,14 +155,12 @@ impl Master {
                 )));
             }
         };
-        self.inflight.arm(to.clone(), to_new.inflight_hash());
         let origin = Origin::Slave {
             slave: session.slave,
             checkout,
         };
         if let Err(err) = self.commit_rename(&origin, &from, &to, &from_previous, &to_new) {
             committed.rollback();
-            self.inflight.disarm(&to);
             return Err(err);
         }
         Ok(Reply::Send(ProtocolMessage::transfer_accepted(
@@ -368,9 +366,6 @@ impl Master {
             }
             meta::Collected::Skipped => return Ok(HashPlan::default()),
         };
-        if self.inflight.consume_if_echo(&to, &found.content_hash()) {
-            return Ok(HashPlan::default());
-        }
         let same_content =
             found.kind() == from_previous.kind() && found.content() == from_previous.content();
         let dir_matches = if from_present && found.is_dir() {
@@ -379,7 +374,6 @@ impl Master {
             true
         };
         if !same_content || !dir_matches {
-            self.inflight.disarm(&from);
             let mut plan = if from_present {
                 self.note_changed(from)?
             } else {

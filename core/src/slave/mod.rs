@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::apply;
 use crate::bulk_tracker::BulkApplyTracker;
@@ -18,7 +18,6 @@ use crate::crawl::Crawl;
 use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::hashing::{HashKey, HashNeed};
 use crate::index;
-use crate::inflight::Inflight;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
 use crate::path::{
@@ -126,7 +125,6 @@ struct Checkout {
     id: CheckoutId,
     central: CanonicalPath,
     local: PathBuf,
-    inflight: Inflight,
     source_recovery: Option<SourceRecovery>,
     active_source_epoch: Option<(EpochId, u64)>,
     source_rescan_ready: bool,
@@ -142,14 +140,12 @@ impl Checkout {
         id: CheckoutId,
         central: CanonicalPath,
         local: PathBuf,
-        debounce: Duration,
         source_recovery: Option<SourceRecovery>,
     ) -> Self {
         Self {
             id,
             central,
             local,
-            inflight: Inflight::new(debounce),
             source_recovery,
             active_source_epoch: None,
             source_rescan_ready: false,
@@ -218,13 +214,14 @@ pub struct Slave {
     crawl: Crawl,
     hashing: HashSet<HashKey>,
     pending_hash: Vec<HashNeed>,
+    next_hash_gen: u64,
+    active_hash_gen: HashMap<HashKey, u64>,
     status: StatusLedger,
     subscribed: bool,
 }
 
 impl Slave {
     pub fn open(cfg: LoadedSlave, store: RedbStorage) -> Result<Self, SlaveError> {
-        let debounce = Duration::from_millis(cfg.watcher_debounce_ms());
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
             let local = apply::prepare_root(loaded.local())?;
@@ -237,7 +234,6 @@ impl Slave {
                     loaded.id().clone(),
                     loaded.central().clone(),
                     local,
-                    debounce,
                     source_recovery,
                 ),
             );
@@ -255,6 +251,8 @@ impl Slave {
             crawl: Crawl::default(),
             hashing: HashSet::new(),
             pending_hash: Vec::new(),
+            next_hash_gen: 1,
+            active_hash_gen: HashMap::new(),
             status: StatusLedger::default(),
             subscribed: false,
         };
@@ -278,6 +276,81 @@ impl Slave {
         TransferId(id)
     }
 
+    pub(super) fn alloc_hash_gen(&mut self) -> u64 {
+        let generation = self.next_hash_gen;
+        self.next_hash_gen = self.next_hash_gen.wrapping_add(1).max(1);
+        generation
+    }
+
+    fn invalidate_hash_matching(&mut self, mut pred: impl FnMut(&HashKey) -> bool) {
+        let mut dropped: Vec<(String, CanonicalPath)> = Vec::new();
+        self.active_hash_gen.retain(|key, _| {
+            if pred(key) {
+                self.hashing.remove(key);
+                if let HashKey::Checkout { id, path } = key {
+                    dropped.push((id.clone(), path.clone()));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.pending_hash.retain(|need| {
+            if pred(&need.key) {
+                self.hashing.remove(&need.key);
+                if let HashKey::Checkout { id, path } = &need.key {
+                    dropped.push((id.clone(), path.clone()));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for (id, path) in dropped {
+            self.outbound.release_hashing(&id, &path);
+            self.crawl.clear_awaiting_hash(&id, &path);
+        }
+    }
+
+    pub(super) fn invalidate_hash_for_write(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        is_dir: bool,
+    ) {
+        self.invalidate_hash_matching(|key| match key {
+            HashKey::Checkout { id, path: p } if id == checkout_id => {
+                if is_dir {
+                    p.covers(path)
+                } else {
+                    crate::recovery::prefixes_overlap(path, p)
+                }
+            }
+            _ => false,
+        });
+    }
+
+    pub(super) fn invalidate_hash_prefix(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
+        self.invalidate_hash_matching(|key| match key {
+            HashKey::Checkout { id, path: p } if id == checkout_id => {
+                crate::recovery::prefixes_overlap(prefix, p)
+            }
+            _ => false,
+        });
+    }
+
+    pub(super) fn invalidate_hash_checkout(&mut self, checkout_id: &str) {
+        self.invalidate_hash_matching(
+            |key| matches!(key, HashKey::Checkout { id, .. } if id == checkout_id),
+        );
+    }
+
+    pub(super) fn invalidate_all_hashes(&mut self) {
+        self.active_hash_gen.clear();
+        self.hashing.clear();
+        self.pending_hash.clear();
+    }
+
     pub fn pin_check(&self, peer: [u8; 32]) -> Result<(), Reply> {
         if self.cfg.pins_master().iter().any(|pin| pin == &peer) {
             Ok(())
@@ -297,8 +370,7 @@ impl Slave {
         self.pending_pulls.clear();
         self.outbound.clear_all();
         self.crawl.clear();
-        self.hashing.clear();
-        self.pending_hash.clear();
+        self.invalidate_all_hashes();
         for checkout in self.checkouts.values_mut() {
             checkout.clear_source_runtime();
             checkout.recovery_fences.clear();
@@ -435,7 +507,16 @@ impl Slave {
         ck: &CheckoutId,
         changes: impl IntoIterator<Item = index::LeafChange<'a>>,
     ) -> Result<(), SlaveError> {
-        index::commit_leaves(&self.store, ck, changes).map_err(SlaveError::index)
+        let changes: Vec<index::LeafChange<'a>> = changes.into_iter().collect();
+        index::commit_leaves(&self.store, ck, changes.iter().copied()).map_err(SlaveError::index)?;
+        let checkout_id = ck.as_str();
+        for change in &changes {
+            match change.meta {
+                Some(meta) => self.invalidate_hash_for_write(checkout_id, change.path, meta.is_dir()),
+                None => self.invalidate_hash_prefix(checkout_id, change.path),
+            }
+        }
+        Ok(())
     }
 
     fn rename_index(
@@ -447,7 +528,11 @@ impl Slave {
         last_synced: index::LastSynced,
     ) -> Result<(), SlaveError> {
         index::rename_subtree(&self.store, ck, from, to, to_new, last_synced)
-            .map_err(SlaveError::index)
+            .map_err(SlaveError::index)?;
+        let checkout_id = ck.as_str();
+        self.invalidate_hash_prefix(checkout_id, from);
+        self.invalidate_hash_prefix(checkout_id, to);
+        Ok(())
     }
 
     pub fn note_status_error(&mut self, slave: Option<&str>, reason: impl Into<String>) {
@@ -474,8 +559,6 @@ impl Slave {
 
     pub fn reload(&mut self, next: LoadedSlave) -> Result<SlaveReload, SlaveError> {
         let plan = self.cfg.plan_reload(&next)?;
-        let debounce = Duration::from_millis(next.watcher_debounce_ms());
-        let debounce_changed = next.watcher_debounce_ms() != self.cfg.watcher_debounce_ms();
 
         let mut next_locals: HashMap<String, PathBuf> = self
             .checkouts
@@ -502,7 +585,6 @@ impl Slave {
                     loaded.id().clone(),
                     loaded.central().clone(),
                     local,
-                    debounce,
                     source_recovery,
                 ),
             ));
@@ -522,19 +604,10 @@ impl Slave {
             self.pending_pulls.retain(|(checkout, _)| checkout != id);
             self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
-            self.hashing
-                .retain(|key| !matches!(key, HashKey::Checkout { id: cid, .. } if cid == id));
-            self.pending_hash.retain(
-                |need| !matches!(&need.key, HashKey::Checkout { id: cid, .. } if cid == id),
-            );
+            self.invalidate_hash_checkout(id);
         }
         for (id, checkout) in added {
             self.checkouts.insert(id, checkout);
-        }
-        if debounce_changed {
-            for checkout in self.checkouts.values_mut() {
-                checkout.inflight.set_window(debounce);
-            }
         }
 
         let pins_changed = self.cfg.pins_master() != next.pins_master();
@@ -764,6 +837,7 @@ impl Slave {
                         Some(file_node(&new)),
                         Some(new.content_hash()),
                     )?;
+                    self.invalidate_hash_for_write(&checkout_id, &path, new.is_dir());
                 }
                 self.clear_convergence_cache(&checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
@@ -879,6 +953,7 @@ impl Slave {
             self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf)?;
         } else {
             self.write_last_synced(&checkout_id, &path, None, None)?;
+            self.invalidate_hash_prefix(&checkout_id, &path);
         }
         self.clear_convergence_cache(&checkout_id);
         Ok(Reply::Send(self.pump_and_report()?))
@@ -1169,6 +1244,7 @@ impl Slave {
             TransferOutcome::Failed(failure) => match failure {
                 TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
                     self.outbound.drop_checkout(&checkout_id);
+                    self.invalidate_hash_checkout(&checkout_id);
                     Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
                 }
                 TransferFailure::Wiping => {
@@ -1285,23 +1361,16 @@ impl Slave {
         sidecar_policy: SidecarPolicy,
     ) -> Result<(), SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
-        self.checkout_mut(checkout_id)?
-            .inflight
-            .arm(path.clone(), new.inflight_hash());
         let prepared = apply::PreparedEntry::from_source(new.clone(), source);
         let committed = match apply::mutate(
             &local,
             &relative,
             apply::Mutation::ForceInstall(prepared),
             None,
-        ) {
-            Ok(apply::MutationResult::Applied(committed)) => committed,
-            Ok(apply::MutationResult::Diverged(_)) => {
+        )? {
+            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Diverged(_) => {
                 unreachable!("ForceInstall with prepared content never diverges")
-            }
-            Err(err) => {
-                self.checkout_mut(checkout_id)?.inflight.disarm(path);
-                return Err(err.into());
             }
         };
         if let Some(displaced) = committed.displaced() {
@@ -1314,7 +1383,6 @@ impl Slave {
                 sidecar_policy,
             ) {
                 committed.rollback();
-                self.checkout_mut(checkout_id)?.inflight.disarm(path);
                 return Err(err);
             }
         }
@@ -1324,7 +1392,6 @@ impl Slave {
             .and_then(|()| self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf));
         if let Err(err) = db_res {
             committed.rollback();
-            self.checkout_mut(checkout_id)?.inflight.disarm(path);
             return Err(err);
         }
         Ok(())
@@ -1378,29 +1445,18 @@ impl Slave {
         new: &FileMetadata,
     ) -> Result<bool, SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
-        self.checkout_mut(checkout_id)?
-            .inflight
-            .arm(path.clone(), new.inflight_hash());
         let committed = match apply::mutate(
             &local,
             &relative,
             apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone())),
             None,
-        ) {
-            Ok(apply::MutationResult::Applied(committed)) => committed,
-            Ok(apply::MutationResult::Diverged(_)) => {
-                self.checkout_mut(checkout_id)?.inflight.disarm(path);
-                return Ok(false);
-            }
-            Err(err) => {
-                self.checkout_mut(checkout_id)?.inflight.disarm(path);
-                return Err(err.into());
-            }
+        )? {
+            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Diverged(_) => return Ok(false),
         };
         let ck = self.checkout(checkout_id)?.id.clone();
         if let Err(err) = self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf) {
             committed.rollback();
-            self.checkout_mut(checkout_id)?.inflight.disarm(path);
             return Err(err);
         }
         Ok(true)

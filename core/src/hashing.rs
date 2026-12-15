@@ -16,12 +16,14 @@ pub struct HashNeed {
     pub key: HashKey,
     pub host: PathBuf,
     pub previous: Option<FileMetadata>,
+    pub generation: u64,
 }
 
 #[derive(Debug)]
 pub struct HashDone {
     pub key: HashKey,
     pub previous: Option<FileMetadata>,
+    pub generation: u64,
     pub outcome: HashOutcome,
 }
 
@@ -64,6 +66,7 @@ impl HashNeed {
         HashDone {
             key: self.key,
             previous: self.previous,
+            generation: self.generation,
             outcome,
         }
     }

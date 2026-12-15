@@ -247,25 +247,18 @@ impl Master {
                     },
                     WriteAuthority::Recovery { .. } => apply::Mutation::ForceInstall(prepared),
                 };
-                self.inflight
-                    .arm(entry.path.clone(), entry.new.inflight_hash());
-                let committed = match apply::mutate(&self.central_root, &entry.path, mutation, None)
-                {
-                    Ok(apply::MutationResult::Applied(committed)) => committed,
-                    Ok(apply::MutationResult::Diverged(obs)) => {
-                        self.inflight.disarm(&entry.path);
-                        return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
-                            reply_id,
-                            entry.checkout_id,
-                            entry.path,
-                            obs.into_meta(),
-                        )));
-                    }
-                    Err(err) => {
-                        self.inflight.disarm(&entry.path);
-                        return Err(err.into());
-                    }
-                };
+                let committed =
+                    match apply::mutate(&self.central_root, &entry.path, mutation, None)? {
+                        apply::MutationResult::Applied(committed) => committed,
+                        apply::MutationResult::Diverged(obs) => {
+                            return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                                reply_id,
+                                entry.checkout_id,
+                                entry.path,
+                                obs.into_meta(),
+                            )));
+                        }
+                    };
                 let db_res = self
                     .index_ancestors(&entry.path)
                     .and_then(|()| {
@@ -284,7 +277,6 @@ impl Master {
                     });
                 if let Err(err) = db_res {
                     committed.rollback();
-                    self.inflight.disarm(&entry.path);
                     return Err(err);
                 }
                 Ok(Reply::Send(ProtocolMessage::transfer_accepted(

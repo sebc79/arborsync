@@ -497,6 +497,7 @@ fn echo_of_an_applied_rename_does_not_reannounce() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let new = slave.seed_remote_file("src", "/src/old.txt", b"hello");
     slave.send(rename_msg("src", "/src/old.txt", "/src/new.txt", file_node(&new), new));
+    assert!(slave.note_local("src", LocalEvent::Renamed { from: p("/src/old.txt"), to: p("/src/new.txt") }).unwrap().is_empty());
     assert!(slave.note_local("src", LocalEvent::Changed(p("/src/new.txt"))).unwrap().is_empty());
 }
 
@@ -619,7 +620,7 @@ fn reload_overlap_failure_keeps_index_and_cfg() {
 }
 
 #[test]
-fn failed_apply_disarms_inflight() {
+fn failed_apply_does_not_suppress_subsequent_local_change() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[b"hello"]));
     let local = slave.local("src");
@@ -627,7 +628,8 @@ fn failed_apply_disarms_inflight() {
     std::fs::write(&blocker, b"unreadable-local").unwrap();
     std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    // Refuses to discard an unreadable local file, rolls it back intact, and disarms inflight.
+    // Refuses to discard an unreadable local file, rolls it back intact, and leaves
+    // the index untouched so subsequent local changes still announce.
     assert!(slave.handle(announce("src", "/src/hello.txt", file_meta(b"hello"), None)).is_err());
     std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(std::fs::read(&blocker).unwrap(), b"unreadable-local");
@@ -1063,10 +1065,13 @@ fn cas_reject_on_rename_from_with_failed_undo_targets_from_not_to() {
 }
 
 #[test]
-fn slave_note_removed_does_not_swallow_genuine_delete_while_inflight_armed() {
+fn slave_note_removed_does_not_swallow_genuine_delete_right_after_apply() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let meta = slave.seed_remote_file("src", "/src/fresh.txt", b"freshly-applied");
+
+    // A stale Removed while the file is still on disk matching the index is a no-op.
+    assert!(slave.note_local("src", LocalEvent::Removed(p("/src/fresh.txt"))).unwrap().is_empty());
 
     std::fs::remove_file(slave.local("src").join("fresh.txt")).unwrap();
     let out = slave.note_local("src", LocalEvent::Removed(p("/src/fresh.txt"))).unwrap();
@@ -1088,6 +1093,7 @@ fn slave_hash_outcome_absent_does_not_delete_concurrently_recreated_file() {
         .commit_hashed(HashDone {
             key: HashKey::Checkout { id: "src".into(), path: p("/src/f.txt") },
             previous: Some(v1_meta),
+            generation: 0,
             outcome: HashOutcome::Absent,
         })
         .unwrap();
@@ -1107,14 +1113,21 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
 
     sandbox.tree(&src_dir).file("a.txt", b"from-src");
     sandbox.tree(&docs_dir).file("b.txt", b"from-docs");
-    let mut needs = slave.plan_local("src", LocalEvent::Changed(p("/src/a.txt"))).unwrap().hash;
-    needs.extend(slave.plan_local("docs", LocalEvent::Changed(p("/docs/b.txt"))).unwrap().hash);
-    assert_eq!(needs.len(), 2);
+    let mut pre_reload = slave.plan_local("src", LocalEvent::Changed(p("/src/a.txt"))).unwrap().hash;
+    pre_reload.extend(slave.plan_local("docs", LocalEvent::Changed(p("/docs/b.txt"))).unwrap().hash);
+    assert_eq!(pre_reload.len(), 2);
 
     let next_cfg = sandbox.write_slave_checkouts("dev-alice", &[("docs", "/docs", &docs_dir)]);
     assert_eq!(slave.reload(LoadedSlave::load(&next_cfg).unwrap()).unwrap().removed, vec!["src".to_string()]);
 
-    let out = slave.commit_hashed_batch(needs.into_iter().map(|n| n.run())).unwrap();
+    // Pre-reload hashes are invalidated cleanly by the reload/reset without aborting.
+    assert!(slave.commit_hashed_batch(pre_reload.iter().cloned().map(|n| n.run())).unwrap().is_empty());
+
+    // A mixed batch carrying a stale hash for the removed checkout alongside a live
+    // post-reload hash skips `src` without aborting and commits `docs`.
+    let mut mixed = vec![pre_reload[0].clone()];
+    mixed.extend(slave.plan_local("docs", LocalEvent::Changed(p("/docs/b.txt"))).unwrap().hash);
+    let out = slave.commit_hashed_batch(mixed.into_iter().map(|n| n.run())).unwrap();
     assert!(matches!(
         &out[..],
         [ProtocolMessage::FileAnnounce { checkout_id, path, .. }] if checkout_id == "docs" && path == &p("/docs/b.txt")
@@ -1140,6 +1153,7 @@ fn commit_hashed_batch_deduplicates_identical_concurrent_hashes() {
     let make = || HashDone {
         key: HashKey::Checkout { id: "src".into(), path: p("/src/dup.txt") },
         previous: None,
+        generation: 0,
         outcome: HashOutcome::File(found.clone()),
     };
     let out = slave.commit_hashed_batch([make(), make()]).unwrap();

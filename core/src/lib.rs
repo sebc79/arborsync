@@ -5,7 +5,6 @@ mod apply;
 mod bulk_tracker;
 mod crawl;
 mod index;
-mod inflight;
 
 pub mod config;
 pub mod control;

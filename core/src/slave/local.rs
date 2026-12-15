@@ -57,6 +57,12 @@ impl Slave {
         let mut staged = Vec::new();
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
         for done in dones {
+            if done.generation != 0 {
+                if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+                    continue;
+                }
+                self.active_hash_gen.remove(&done.key);
+            }
             self.hashing.remove(&done.key);
             let HashKey::Checkout { id, path } = done.key else {
                 continue;
@@ -158,7 +164,7 @@ impl Slave {
         Ok(out)
     }
 
-    pub(super) fn enqueue_hash(&mut self, need: HashNeed) -> HashPlan {
+    pub(super) fn enqueue_hash(&mut self, mut need: HashNeed) -> HashPlan {
         if let HashKey::Checkout { ref id, ref path } = need.key {
             if !self.outbound.record_hashing(id, path.clone()) {
                 return HashPlan::default();
@@ -166,7 +172,10 @@ impl Slave {
         } else if self.hashing.contains(&need.key) {
             return HashPlan::default();
         }
+        let generation = self.alloc_hash_gen();
+        need.generation = generation;
         self.hashing.insert(need.key.clone());
+        self.active_hash_gen.insert(need.key.clone(), generation);
         HashPlan {
             send: Vec::new(),
             hash: vec![need],
@@ -244,12 +253,7 @@ impl Slave {
         found: FileMetadata,
     ) -> Result<Option<StagedAnnounce>, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
-        if is_reserved(&central, &path)
-            || self
-                .checkout_mut(checkout_id)?
-                .inflight
-                .consume_if_echo(&path, &found.content_hash())
-        {
+        if is_reserved(&central, &path) {
             return Ok(None);
         }
         let last_synced = self.last_synced(checkout_id, &path)?;
@@ -341,7 +345,6 @@ impl Slave {
         if meta::still_present(&host).map_err(SlaveError::io(&host))? {
             return Ok(Vec::new());
         }
-        self.checkout_mut(checkout_id)?.inflight.disarm(path);
         self.reconcile_delete(checkout_id, path)
     }
 

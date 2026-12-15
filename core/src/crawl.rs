@@ -153,6 +153,14 @@ impl Crawl {
         self.rescans.retain(|walk| walk.checkout_id != checkout_id);
     }
 
+    pub(crate) fn clear_awaiting_hash(&mut self, checkout_id: &str, path: &CanonicalPath) {
+        for walk in &mut self.rescans {
+            if walk.checkout_id == checkout_id {
+                walk.awaiting_hash.remove(path);
+            }
+        }
+    }
+
     pub(crate) fn push_page(&mut self, page: DirListPage) {
         self.pages.push_back(page);
     }
@@ -333,6 +341,7 @@ impl RescanWalk {
                     },
                     host,
                     previous: stat.prior,
+                    generation: 0,
                 })))
             }
             Inspected::Absent | Inspected::Skipped => Ok(None),

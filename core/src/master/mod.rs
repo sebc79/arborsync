@@ -24,7 +24,6 @@ use crate::config::{LoadedMaster, MasterReload, ReloadError};
 use crate::hash::FileNode;
 use crate::hashing::HashKey;
 use crate::index;
-use crate::inflight::Inflight;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
@@ -192,13 +191,14 @@ pub struct Master {
     store: RedbStorage,
     central_root: PathBuf,
     roster: Roster,
-    inflight: Inflight,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
     active_bulks: HashSet<PendingKey>,
     next_transfer_id: u64,
     fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
     hashing: HashSet<HashKey>,
+    next_hash_gen: u64,
+    active_hash_gen: HashMap<HashKey, u64>,
     status: StatusLedger,
     pending_notifies: HashMap<u64, Arc<Notify>>,
     recovery: recovery::RecoveryTracker,
@@ -209,19 +209,19 @@ impl Master {
         let central_root = apply::prepare_root(cfg.central_root())?;
         let recovery = recovery::RecoveryTracker::load(&store)?;
 
-        let debounce = Duration::from_millis(cfg.watcher_debounce_ms());
         let mut master = Self {
             cfg,
             store,
             central_root,
             roster: Roster::default(),
-            inflight: Inflight::new(debounce),
             pending: BulkApplyTracker::new(),
             active_bulks: HashSet::new(),
             next_transfer_id: 1,
             fulfilling: HashMap::new(),
             next_fulfill_id: 0,
             hashing: HashSet::new(),
+            next_hash_gen: 1,
+            active_hash_gen: HashMap::new(),
             status: StatusLedger::default(),
             pending_notifies: HashMap::new(),
             recovery,
@@ -248,6 +248,42 @@ impl Master {
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
         TransferId(id)
+    }
+
+    pub(super) fn alloc_hash_gen(&mut self) -> u64 {
+        let generation = self.next_hash_gen;
+        self.next_hash_gen = self.next_hash_gen.wrapping_add(1).max(1);
+        generation
+    }
+
+    pub(super) fn invalidate_hash_for_write(&mut self, path: &CanonicalPath, is_dir: bool) {
+        self.active_hash_gen.retain(|key, _| match key {
+            HashKey::Central(p) => {
+                let overlaps = if is_dir {
+                    p.covers(path)
+                } else {
+                    crate::recovery::prefixes_overlap(path, p)
+                };
+                if overlaps {
+                    self.hashing.remove(key);
+                }
+                !overlaps
+            }
+            HashKey::Checkout { .. } => true,
+        });
+    }
+
+    pub(super) fn invalidate_hash_prefix(&mut self, prefix: &CanonicalPath) {
+        self.active_hash_gen.retain(|key, _| match key {
+            HashKey::Central(p) => {
+                let overlaps = crate::recovery::prefixes_overlap(prefix, p);
+                if overlaps {
+                    self.hashing.remove(key);
+                }
+                !overlaps
+            }
+            HashKey::Checkout { .. } => true,
+        });
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<Reply, MasterError> {
@@ -686,12 +722,7 @@ impl Master {
 
     pub fn reload(&mut self, next: LoadedMaster) -> Result<MasterReload, ReloadError> {
         let mut plan = self.cfg.plan_reload(&next)?;
-        let debounce_changed = next.watcher_debounce_ms() != self.cfg.watcher_debounce_ms();
         self.cfg = next;
-        if debounce_changed {
-            self.inflight
-                .set_window(Duration::from_millis(self.cfg.watcher_debounce_ms()));
-        }
         let live: Vec<_> = self
             .roster
             .by_slave
@@ -822,6 +853,7 @@ impl Master {
             }
             WriteAuthority::Recovery { .. } => {
                 if current.as_ref() == Some(&new) {
+                    self.invalidate_hash_for_write(&path, new.is_dir());
                     return Ok(MasterStep::Reply(Reply::Send(
                         ProtocolMessage::transfer_accepted(
                             transfer_id,
@@ -865,11 +897,9 @@ impl Master {
                     }
                 }
             };
-            self.inflight.arm(path.clone(), new.inflight_hash());
-            let applied = match apply::mutate(&self.central_root, &path, mutation, None) {
-                Ok(apply::MutationResult::Applied(committed)) => Some(committed),
-                Ok(apply::MutationResult::Diverged(obs)) => {
-                    self.inflight.disarm(&path);
+            let applied = match apply::mutate(&self.central_root, &path, mutation, None)? {
+                apply::MutationResult::Applied(committed) => Some(committed),
+                apply::MutationResult::Diverged(obs) => {
                     if meta_only_update {
                         None
                     } else {
@@ -882,10 +912,6 @@ impl Master {
                             ),
                         )));
                     }
-                }
-                Err(err) => {
-                    self.inflight.disarm(&path);
-                    return Err(err.into());
                 }
             };
             if let Some(committed) = applied {
@@ -901,7 +927,6 @@ impl Master {
                     });
                 if let Err(err) = db_res {
                     committed.rollback();
-                    self.inflight.disarm(&path);
                     return Err(err);
                 }
                 return Ok(MasterStep::Reply(Reply::Send(
@@ -1024,6 +1049,7 @@ impl Master {
             }
             WriteAuthority::Recovery { .. } => {
                 let Some(previous) = current else {
+                    self.invalidate_hash_prefix(&path);
                     return Ok(MasterStep::Reply(Reply::Send(
                         ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None),
                     )));
@@ -1358,8 +1384,16 @@ impl Master {
         &mut self,
         changes: impl IntoIterator<Item = index::LeafChange<'a>>,
     ) -> Result<(), MasterError> {
-        index::commit_leaves(&self.store, &CheckoutId::master(), changes)
-            .map_err(MasterError::index)
+        let changes: Vec<index::LeafChange<'a>> = changes.into_iter().collect();
+        index::commit_leaves(&self.store, &CheckoutId::master(), changes.iter().copied())
+            .map_err(MasterError::index)?;
+        for change in &changes {
+            match change.meta {
+                Some(meta) => self.invalidate_hash_for_write(change.path, meta.is_dir()),
+                None => self.invalidate_hash_prefix(change.path),
+            }
+        }
+        Ok(())
     }
 
     fn rename_index(
@@ -1377,7 +1411,10 @@ impl Master {
             to_new,
             last_synced,
         )
-        .map_err(MasterError::index)
+        .map_err(MasterError::index)?;
+        self.invalidate_hash_prefix(from);
+        self.invalidate_hash_prefix(to);
+        Ok(())
     }
 
     fn fanout(&mut self, origin: &Origin, path: &CanonicalPath, payload: &Fanout) {

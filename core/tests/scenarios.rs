@@ -156,30 +156,62 @@ fn incoming_announce_sidecars_when_content_differs_and_meta_only_does_not() {
 }
 
 #[test]
-fn inflight_echo_survives_mtime_only_then_a_real_edit_announces() {
+fn unmodified_echo_is_silent_then_immediate_mtime_and_mode_edits_announce() {
+    use std::os::unix::fs::PermissionsExt;
+
     let sandbox = SyncSandbox::new();
     let hello = b"hello";
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let applied = slave.seed_remote_file("src", "/src/hello.txt", hello);
     let applied_node = file_node(&applied);
 
+    // Unmodified watcher echoes right after remote apply produce no announce.
+    assert!(slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap().is_empty());
+    assert!(slave.note_local("src", LocalEvent::Metadata(p("/src/hello.txt"))).unwrap().is_empty());
+
+    // An immediate mtime-only edit announces right away without any suppression window.
     let local = slave.local("src");
     sandbox.tree(&local).set_mtime_ns("hello.txt", MTIME + 1_000_000_000);
     let disk = collect_from_path(&local.join("hello.txt")).unwrap().unwrap();
     assert_eq!(disk.content_hash(), hash_bytes(hello));
     assert_ne!(file_node(&disk), applied_node);
-    assert!(slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap().is_empty());
+    let (mtime_id, mtime_node) = match &slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap()[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. }] => {
+            assert_eq!(path, &p("/src/hello.txt"));
+            assert_eq!(new.content_hash(), hash_bytes(hello));
+            assert_eq!(new.mtime_ns(), MTIME + 1_000_000_000);
+            assert_eq!(*basis, Some(applied_node));
+            (*transfer_id, file_node(new))
+        }
+        other => panic!("expected mtime FileAnnounce, got {other:?}"),
+    };
+    assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(applied_node));
+    slave.send(cas_accept(mtime_id, "src", "/src/hello.txt", Some(mtime_node)));
 
+    // An immediate chmod announces right away too.
+    std::fs::set_permissions(local.join("hello.txt"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (mode_id, mode_node) = match &slave.note_local("src", LocalEvent::Metadata(p("/src/hello.txt"))).unwrap()[..] {
+        [ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. }] => {
+            assert_eq!(path, &p("/src/hello.txt"));
+            assert_eq!(new.mode() & 0o7777, 0o700);
+            assert_eq!(*basis, Some(mtime_node));
+            (*transfer_id, file_node(new))
+        }
+        other => panic!("expected mode FileAnnounce, got {other:?}"),
+    };
+    slave.send(cas_accept(mode_id, "src", "/src/hello.txt", Some(mode_node)));
+
+    // And a content edit announces with the updated basis.
     sandbox.tree(&local).file("hello.txt", b"edited");
     match &slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap()[..] {
         [ProtocolMessage::FileAnnounce { path, new, basis, .. }] => {
             assert_eq!(path, &p("/src/hello.txt"));
             assert_eq!(new.content_hash(), hash_bytes(b"edited"));
-            assert_eq!(*basis, Some(applied_node));
+            assert_eq!(*basis, Some(mode_node));
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
     }
-    assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(applied_node));
+    assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(mode_node));
 }
 
 #[test]

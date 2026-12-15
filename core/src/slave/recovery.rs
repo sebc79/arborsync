@@ -77,6 +77,7 @@ impl Slave {
 
     fn fence_checkout(&mut self, checkout_id: &str, entry: RecoveryEntry) -> Result<(), SlaveError> {
         self.outbound.clear_under(checkout_id, &entry.prefix);
+        self.invalidate_hash_prefix(checkout_id, &entry.prefix);
         let checkout = self.checkout_mut(checkout_id)?;
         if let Some(slot) = checkout
             .recovery_fences
@@ -160,6 +161,7 @@ impl Slave {
             .map_err(SlaveError::index)?;
         self.clear_pending_under(checkout_id, &prefix);
         self.outbound.clear_under(checkout_id, &prefix);
+        self.invalidate_hash_prefix(checkout_id, &prefix);
 
         let checkout = self.checkout_mut(checkout_id)?;
         checkout.source_recovery = Some(sr.clone());
@@ -668,6 +670,10 @@ impl Slave {
             || self
                 .hashing
                 .iter()
+                .any(|k| matches!(k, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id))
+            || self
+                .active_hash_gen
+                .keys()
                 .any(|k| matches!(k, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id))
             || self.pending_hash.iter().any(
                 |n| matches!(&n.key, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id),

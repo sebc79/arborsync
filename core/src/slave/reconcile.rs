@@ -61,19 +61,7 @@ impl Slave {
 
     pub fn abort_rescan(&mut self, checkout_id: &str) {
         self.crawl.drop_rescan(checkout_id);
-        self.hashing
-            .retain(|key| !matches!(key, HashKey::Checkout { id, .. } if id == checkout_id));
-        let mut dropped = Vec::new();
-        self.pending_hash.retain(|need| match &need.key {
-            HashKey::Checkout { id, path } if id == checkout_id => {
-                dropped.push((id.clone(), path.clone()));
-                false
-            }
-            _ => true,
-        });
-        for (id, path) in dropped {
-            self.outbound.release_hashing(&id, &path);
-        }
+        self.invalidate_hash_checkout(checkout_id);
     }
 
     pub fn apply_rescan_stats(
@@ -202,6 +190,7 @@ impl Slave {
         self.pending.clear();
         self.pending_pulls.clear();
         self.outbound.clear_all();
+        self.invalidate_all_hashes();
         let ids = self.sorted_checkout_ids();
         for id in &ids {
             self.start_rescan(id)?;
@@ -546,7 +535,7 @@ impl Slave {
             });
         }
         if !changes.is_empty() {
-            index::commit_leaves(&self.store, &walk.ck, changes).map_err(SlaveError::index)?;
+            self.write_indexes(&walk.ck, changes)?;
         }
         let checkout_id = walk.checkout_id;
         let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;
@@ -682,7 +671,6 @@ impl Slave {
             WalkAction::AnnounceCreate | WalkAction::AnnounceCas => {
                 if master_child.is_none() && last_synced.is_some() && local_file == last_synced {
                     self.write_last_synced(checkout_id, &child_path, None, None)?;
-                    self.checkout_mut(checkout_id)?.inflight.disarm(&child_path);
                 }
                 let walk_dir = local_meta.as_ref().is_some_and(FileMetadata::is_dir);
                 if walk_dir {
@@ -758,6 +746,7 @@ impl Slave {
                             },
                             host,
                             previous: local_meta,
+                            generation: 0,
                         }));
                     }
                     Inspected::Absent => {

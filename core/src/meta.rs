@@ -178,10 +178,6 @@ impl FileMetadata {
         }
         self
     }
-
-    pub(crate) fn inflight_hash(&self) -> ContentHash {
-        self.content_hash()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

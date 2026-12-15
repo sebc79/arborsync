@@ -1000,15 +1000,16 @@ fn inbound_error_is_recorded_and_quiet() {
 }
 
 #[test]
-fn failed_publish_disarms_inflight() {
+fn failed_publish_does_not_suppress_subsequent_local_change() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[b"hello"]));
     master.sub_alice();
+    let _ = master.poll(ALICE);
     let blocker = sandbox.central_root().join("src/hello.txt");
     std::fs::create_dir_all(&blocker).unwrap();
 
     // Conditional create rejects an unindexed blocker directory with CasReject
-    // and disarms inflight so subsequent local changes still announce.
+    // and leaves the path unindexed so subsequent local changes still announce.
     let (rejected, current) = master.expect_cas_reject(
         ALICE,
         announce("src", "/src/hello.txt", file_meta(b"hello"), None),
@@ -1018,7 +1019,14 @@ fn failed_publish_disarms_inflight() {
     std::fs::remove_dir(&blocker).unwrap();
     sandbox.tree(&sandbox.central_root()).file("src/hello.txt", b"hello");
     let out = master.plan_local(LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
-    assert!(!out.send.is_empty() || !out.hash.is_empty());
+    assert_eq!(out.hash.len(), 1);
+    let dones: Vec<_> = out.hash.into_iter().map(|n| n.run()).collect();
+    assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
+    assert!(master.poll(ALICE).iter().any(|m| matches!(
+        m,
+        ProtocolMessage::FileAnnounce { path, new, .. }
+            if path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"hello")
+    )));
 }
 
 #[test]
@@ -1236,7 +1244,7 @@ fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
     std::fs::remove_file(root.join("src/f0.txt")).unwrap();
     sandbox.tree(&root).file("src/f5.txt", b"body-5");
     let f5_plan = master.plan_local(LocalEvent::Changed(p("/src/f5.txt"))).unwrap();
-    let mut mixed = vec![HashDone { key: HashKey::Central(p("/src/f0.txt")), previous: master.meta(&p("/src/f0.txt")).unwrap(), outcome: HashOutcome::Absent }];
+    let mut mixed = vec![HashDone { key: HashKey::Central(p("/src/f0.txt")), previous: master.meta(&p("/src/f0.txt")).unwrap(), generation: 0, outcome: HashOutcome::Absent }];
     mixed.extend(f5_plan.hash.into_iter().map(|n| n.run()));
     assert!(master.commit_hashed_batch(mixed).unwrap().hash.is_empty());
     assert!(master.meta(&p("/src/f0.txt")).unwrap().is_none());
@@ -1260,7 +1268,7 @@ fn commit_hashed_batch_returns_all_followup_hashes_when_file_becomes_dir() {
     for (f, b) in [("src/swap/a.txt", b"aaa".as_slice()), ("src/swap/b.txt", b"bbb"), ("src/swap/c.txt", b"ccc")] {
         sandbox.tree(&root).file(f, b);
     }
-    let follow = master.commit_hashed_batch([HashDone { key: HashKey::Central(p("/src/swap")), previous: None, outcome: HashOutcome::File(fake_file(9)) }]).unwrap();
+    let follow = master.commit_hashed_batch([HashDone { key: HashKey::Central(p("/src/swap")), previous: None, generation: 0, outcome: HashOutcome::File(fake_file(9)) }]).unwrap();
     assert_eq!(follow.hash.len(), 3);
     let dones: Vec<_> = follow.hash.into_iter().map(|n| { master.start_hashed(&n.key); n.run() }).collect();
     assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
@@ -1457,7 +1465,7 @@ fn master_hash_outcome_absent_verifies_disk_presence_and_previous_match() {
 
     // 1. Concurrent recreate on disk with stale HashOutcome::Absent.
     std::fs::write(root.join("src/f.txt"), b"recreated").unwrap();
-    let plan = master.commit_hashed(HashDone { key: HashKey::Central(p("/src/f.txt")), previous: Some(v1_m.clone()), outcome: HashOutcome::Absent }).unwrap();
+    let plan = master.commit_hashed(HashDone { key: HashKey::Central(p("/src/f.txt")), previous: Some(v1_m.clone()), generation: 0, outcome: HashOutcome::Absent }).unwrap();
     assert!(master.meta(&p("/src/f.txt")).unwrap().is_some() && master.poll(BACKUP).is_empty());
     assert_eq!(plan.hash.len(), 1);
     master.commit_hashed_batch(plan.hash.into_iter().map(|n| n.run())).unwrap();
@@ -1467,7 +1475,7 @@ fn master_hash_outcome_absent_verifies_disk_presence_and_previous_match() {
     // 2. Stale HashOutcome::Absent with old previous must not delete newer v2 row.
     let v2_m = master.meta(&p("/src/f.txt")).unwrap().unwrap();
     assert_ne!(v1_m, v2_m);
-    let _ = master.commit_hashed(HashDone { key: HashKey::Central(p("/src/f.txt")), previous: Some(v1_m), outcome: HashOutcome::Absent }).unwrap();
+    let _ = master.commit_hashed(HashDone { key: HashKey::Central(p("/src/f.txt")), previous: Some(v1_m), generation: 0, outcome: HashOutcome::Absent }).unwrap();
     assert_eq!(master.meta(&p("/src/f.txt")).unwrap(), Some(v2_m));
     assert!(master.poll(BACKUP).is_empty());
 }
