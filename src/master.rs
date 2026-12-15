@@ -13,7 +13,6 @@ use arborsync_core::master::{
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
-use arborsync_core::recovery::{EpochId, RecoveryPreview};
 use arborsync_core::transfer::{PreparedFulfill, SignatureJob};
 use arborsync_core::transport::{
     self, AttemptLimiter, Connection, Incoming, PeerAllowlist, SendStream, TransportError,
@@ -21,7 +20,7 @@ use arborsync_core::transport::{
 };
 use arborsync_core::{LoadedMaster, ReloadError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::actor::Actor;
@@ -35,33 +34,8 @@ const MAX_OUTBOUND_BULK: usize = 16;
 const MAX_SIGNATURES: usize = 16;
 const MAX_PREAUTH_ACCEPTS: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct MasterActorState {
-    master: Master,
-    preview_waiters: HashMap<EpochId, oneshot::Sender<RecoveryPreview>>,
-}
-
-impl MasterActorState {
-    fn new(master: Master) -> Self {
-        Self {
-            master,
-            preview_waiters: HashMap::new(),
-        }
-    }
-
-    fn deliver_preview_if_ready(&mut self, preview_id: EpochId) {
-        if let Some(waiter) = self.preview_waiters.remove(&preview_id) {
-            if let Some(preview) = self.master.take_recovery_preview(preview_id) {
-                let _ = waiter.send(preview);
-            } else {
-                self.preview_waiters.insert(preview_id, waiter);
-            }
-        }
-    }
-}
-
-type MasterHandle = Actor<MasterActorState>;
+type MasterHandle = Actor<Master>;
 
 struct ControlSocketGuard {
     socket: PathBuf,
@@ -189,7 +163,7 @@ impl Drop for SessionGuard {
         let session_id = self.session_id;
         let peer = self.peer;
         self.master
-            .send(move |st| st.master.detach_session(session_id, peer));
+            .send(move |st| st.detach_session(session_id, peer));
     }
 }
 
@@ -216,17 +190,16 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             .flat_map(|acl| acl.public_keys().iter().copied()),
     );
 
-    let (master, _actor_thread) =
-        Actor::spawn("master-actor", MasterActorState::new(Master::open(cfg, store)?));
+    let (master, _actor_thread) = Actor::spawn("master-actor", Master::open(cfg, store)?);
     let (socket, mode, workers, workers_spec, central_root, status_every) = master
         .call(|st| {
             (
-                st.master.control_socket().to_path_buf(),
-                st.master.control_socket_mode(),
-                st.master.tune().hashing_workers().get(),
-                st.master.tune().hashing_workers_spec().to_string(),
-                st.master.central_root().to_path_buf(),
-                st.master.status_interval_seconds(),
+                st.control_socket().to_path_buf(),
+                st.control_socket_mode(),
+                st.tune().hashing_workers().get(),
+                st.tune().hashing_workers_spec().to_string(),
+                st.central_root().to_path_buf(),
+                st.status_interval_seconds(),
             )
         })
         .await;
@@ -262,8 +235,8 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         loop {
             let Some((debounce, rescan_every)) = watched.call_blocking(|st| {
                 (
-                    Duration::from_millis(st.master.watcher_debounce_ms()),
-                    Duration::from_secs(st.master.rescan_interval_seconds()),
+                    Duration::from_millis(st.watcher_debounce_ms()),
+                    Duration::from_secs(st.rescan_interval_seconds()),
                 )
             }) else {
                 return;
@@ -327,7 +300,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                     {
                         log::warn!("{err:#}");
                         let msg = format!("{err:#}");
-                        master.send(move |st| st.master.note_status_error(None, msg));
+                        master.send(move |st| st.note_status_error(None, msg));
                     }
                 });
             }
@@ -373,17 +346,15 @@ async fn handle_master_control(
             source_slave,
             source_checkout,
             token,
-            hold,
             replace,
         } => {
             let res = master
-                .call(move |st| {
-                    st.master.start_recovery(StartRecoveryRequest {
+                .call(move |m| {
+                    m.start_recovery(StartRecoveryRequest {
                         prefix,
                         source_slave,
                         source_checkout,
                         token,
-                        hold,
                         replace,
                     })
                 })
@@ -396,57 +367,9 @@ async fn handle_master_control(
                 Err(err) => MasterControlResp::Error(err.to_string()),
             }
         }
-        MasterControlReq::PreviewRecovery {
-            prefix,
-            source_slave,
-            source_checkout,
-            token,
-        } => {
-            let registered = master
-                .call(move |st| {
-                    let preview_id = st.master.request_recovery_preview(
-                        prefix,
-                        source_slave,
-                        source_checkout,
-                        token,
-                    )?;
-                    let (tx, rx) = oneshot::channel();
-                    if let Some(preview) = st.master.take_recovery_preview(preview_id) {
-                        let _ = tx.send(preview);
-                    } else {
-                        st.preview_waiters.insert(preview_id, tx);
-                    }
-                    Ok::<_, arborsync_core::master::RecoveryControlError>((preview_id, rx))
-                })
-                .await;
-            let (preview_id, rx) = match registered {
-                Ok(pair) => pair,
-                Err(err) => return MasterControlResp::Error(err.to_string()),
-            };
-            match tokio::time::timeout(PREVIEW_TIMEOUT, rx).await {
-                Ok(Ok(preview)) => MasterControlResp::Preview(preview),
-                Ok(Err(_)) | Err(_) => {
-                    master.send(move |st| {
-                        st.preview_waiters.remove(&preview_id);
-                    });
-                    MasterControlResp::Error(
-                        "timed out waiting for preview from source slave".into(),
-                    )
-                }
-            }
-        }
-        MasterControlReq::FinishRecovery { prefix } => {
-            let res = master
-                .call(move |st| st.master.finish_recovery(&prefix))
-                .await;
-            match res {
-                Ok(view) => MasterControlResp::Finished(view),
-                Err(err) => MasterControlResp::Error(err.to_string()),
-            }
-        }
         MasterControlReq::AbortRecovery { prefix, policy } => {
             let res = master
-                .call(move |st| st.master.abort_recovery(&prefix, policy))
+                .call(move |m| m.abort_recovery(&prefix, policy))
                 .await;
             match res {
                 Ok(msg) => MasterControlResp::Aborted(msg),
@@ -454,8 +377,7 @@ async fn handle_master_control(
             }
         }
         MasterControlReq::RecoveryStatus => {
-            let status = master.call(|st| st.master.recovery_status()).await;
-            MasterControlResp::Status(status)
+            MasterControlResp::Status(master.call(|m| m.recovery_status()).await)
         }
     }
 }
@@ -489,9 +411,9 @@ async fn reload_master_from_disk(
         .collect();
     let result = master
         .call(move |st| {
-            let old_debounce = st.master.watcher_debounce_ms();
-            let old_rescan = st.master.rescan_interval_seconds();
-            st.master
+            let old_debounce = st.watcher_debounce_ms();
+            let old_rescan = st.rescan_interval_seconds();
+            st
                 .reload(next)
                 .map(|plan| (plan, old_debounce, old_rescan))
         })
@@ -525,11 +447,11 @@ async fn reload_master_from_disk(
 async fn emit_master_status(master: &MasterHandle) {
     let lines = master
         .call(|st| {
-            let period = st.master.status_interval_seconds();
+            let period = st.status_interval_seconds();
             if period == 0 {
                 Vec::new()
             } else {
-                st.master.take_status().lines(period)
+                st.take_status().lines(period)
             }
         })
         .await;
@@ -596,8 +518,8 @@ async fn accept_session(
     let (slave_id, max_connections) = master
         .call(move |st| {
             (
-                st.master.authorize_peer(&peer).map(str::to_owned),
-                st.master.max_connections() as usize,
+                st.authorize_peer(&peer).map(str::to_owned),
+                st.max_connections() as usize,
             )
         })
         .await;
@@ -654,8 +576,8 @@ async fn accept_session(
     let outbox_for_actor = Arc::clone(&outbox_notify);
     let reask_every = master
         .call(move |st| {
-            st.master.arm_session_notifies(session_id, outbox_for_actor);
-            st.master.reask_interval()
+            st.arm_session_notifies(session_id, outbox_for_actor);
+            st.reask_interval()
         })
         .await;
     let writer_master = master.clone();
@@ -673,7 +595,7 @@ async fn accept_session(
                 }
             }
             if large {
-                writer_master.send(move |st| st.master.set_writable(peer, true));
+                writer_master.send(move |st| st.set_writable(peer, true));
             }
         }
     });
@@ -755,8 +677,8 @@ async fn accept_session(
                     let header_for_prep = header.clone();
                     let plan = master_bg
                         .call(move |st| {
-                            st.master.begin_apply_bulk(peer, header_for_prep.size);
-                            st.master.prepare_apply_bulk(peer, header_for_prep)
+                            st.begin_apply_bulk(peer, header_for_prep.size);
+                            st.prepare_apply_bulk(peer, header_for_prep)
                         })
                         .await?;
                     let reply = match plan {
@@ -765,7 +687,7 @@ async fn accept_session(
                                 .await?;
                             master_bg
                                 .call(move |st| {
-                                    st.master.end_apply_bulk(peer, &reply);
+                                    st.end_apply_bulk(peer, &reply);
                                     reply
                                 })
                                 .await
@@ -783,15 +705,15 @@ async fn accept_session(
                                 Ok(outcome) => outcome,
                                 Err(err) => {
                                     master_bg.send(move |st| {
-                                        st.master.cancel_apply_bulk(&cancel_key);
+                                        st.cancel_apply_bulk(&cancel_key);
                                     });
                                     return Err(err.into());
                                 }
                             };
                             master_bg
                                 .call(move |st| {
-                                    let reply = st.master.finish_apply_bulk(peer, outcome)?;
-                                    st.master.end_apply_bulk(peer, &reply);
+                                    let reply = st.finish_apply_bulk(peer, outcome)?;
+                                    st.end_apply_bulk(peer, &reply);
                                     Ok::<_, MasterError>(reply)
                                 })
                                 .await?
@@ -815,8 +737,8 @@ async fn accept_session(
                 let (jobs, next_every) = master
                     .call(move |st| {
                         (
-                            st.master.plan_reask_idle(peer, Instant::now()),
-                            st.master.reask_interval(),
+                            st.plan_reask_idle(peer, Instant::now()),
+                            st.reask_interval(),
                         )
                     })
                     .await;
@@ -870,7 +792,7 @@ struct FulfillGuard {
 impl Drop for FulfillGuard {
     fn drop(&mut self) {
         let id = self.id;
-        self.master.send(move |st| st.master.end_fulfill(id));
+        self.master.send(move |st| st.end_fulfill(id));
     }
 }
 
@@ -882,22 +804,16 @@ impl SessionDrive<'_> {
         let peer = self.peer;
         let session_id = self.session_id;
         match msg {
-            ProtocolMessage::FileAnnounce {
-                checkout_id,
-                path,
-                new,
-                basis,
-            } => {
+            msg @ (ProtocolMessage::FileAnnounce { .. }
+            | ProtocolMessage::RecoveryPush { .. }) => {
                 let stop_rx = self.stop_rx.clone();
                 let plan = self
                     .master
-                    .call(move |st| {
+                    .call(move |m| {
                         if *stop_rx.borrow() {
                             return Ok(None);
                         }
-                        st.master
-                            .plan_announce(peer, checkout_id, path, new, basis)
-                            .map(Some)
+                        m.plan_announce(peer, msg).map(Some)
                     })
                     .await?;
                 let Some(plan) = plan else {
@@ -937,13 +853,10 @@ impl SessionDrive<'_> {
                         if *stop_rx.borrow() {
                             return Ok::<_, MasterError>(None);
                         }
-                        match st
-                            .master
-                            .plan_fulfill(peer, checkout_id, path, want_hash, signature)?
-                        {
+                        match st.plan_fulfill(peer, checkout_id, path, want_hash, signature)? {
                             FulfillPlan::Send(out) => Ok(Some((FulfillPlan::Send(out), None))),
                             job @ FulfillPlan::BulkHost { .. } => {
-                                let fulfill_id = st.master.begin_fulfill(peer);
+                                let fulfill_id = st.begin_fulfill(peer);
                                 Ok(Some((job, Some(fulfill_id))))
                             }
                         }
@@ -971,7 +884,7 @@ impl SessionDrive<'_> {
                             match tokio::task::spawn_blocking(move || job.prepare_stream()).await {
                                 Ok(Ok(PreparedFulfill::Bulk(prepared))) => {
                                     let bytes = prepared.header.size;
-                                    master.send(move |st| st.master.note_bulk_out(peer, bytes));
+                                    master.send(move |st| st.note_bulk_out(peer, bytes));
                                     if let Err(err) =
                                         transport::write_bulk_stream(&conn, prepared).await
                                     {
@@ -980,7 +893,7 @@ impl SessionDrive<'_> {
                                 }
                                 Ok(Ok(PreparedFulfill::Control(out))) => {
                                     let out_log = out.clone();
-                                    master.send(move |st| st.master.note_outbound(peer, &out_log));
+                                    master.send(move |st| st.note_outbound(peer, &out_log));
                                     if let Err(err) = enqueue_control(&write_tx, vec![out]) {
                                         log::warn!("master fulfill: {err:#}");
                                     }
@@ -993,86 +906,15 @@ impl SessionDrive<'_> {
                     }
                 }
             }
-            ProtocolMessage::Delete {
-                checkout_id,
-                path,
-                basis,
-            } => {
+            msg @ (ProtocolMessage::Delete { .. } | ProtocolMessage::RecoveryDelete { .. }) => {
                 let stop_rx = self.stop_rx.clone();
                 let prepared = self
                     .master
-                    .call(move |st| {
+                    .call(move |m| {
                         if *stop_rx.borrow() {
                             return Ok(None);
                         }
-                        st.master
-                            .prepare_delete(peer, checkout_id, path, basis)
-                            .map(Some)
-                    })
-                    .await?;
-                let Some(prepared) = prepared else {
-                    return Ok(true);
-                };
-                self.finish_prepared_delete(prepared).await
-            }
-            ProtocolMessage::RecoveryPush {
-                checkout_id,
-                epoch_id,
-                path,
-                new,
-            } => {
-                let stop_rx = self.stop_rx.clone();
-                let plan = self
-                    .master
-                    .call(move |st| {
-                        if *stop_rx.borrow() {
-                            return Ok(None);
-                        }
-                        st.master
-                            .plan_recovery_push(peer, checkout_id, epoch_id, path, new)
-                            .map(Some)
-                    })
-                    .await?;
-                let Some(plan) = plan else {
-                    return Ok(true);
-                };
-                match plan {
-                    AnnouncePlan::Reply(reply) => self.dispatch(reply).await,
-                    AnnouncePlan::Signature(job) => {
-                        let write_tx = self.write_tx.clone();
-                        let sem = self.sig_sem.clone();
-                        tokio::spawn(async move {
-                            let Ok(_permit) = sem.acquire_owned().await else {
-                                return;
-                            };
-                            match tokio::task::spawn_blocking(move || job.build()).await {
-                                Ok(msg) => {
-                                    let _ = enqueue_control(&write_tx, vec![msg]);
-                                }
-                                Err(err) => log::warn!("master recovery signature join: {err}"),
-                            }
-                        });
-                        flush_outbox(self.master, self.peer, self.write_tx).await?;
-                        Ok(false)
-                    }
-                }
-            }
-            ProtocolMessage::RecoveryDelete {
-                checkout_id,
-                epoch_id,
-                path,
-                recursive,
-            } => {
-                let stop_rx = self.stop_rx.clone();
-                let prepared = self
-                    .master
-                    .call(move |st| {
-                        if *stop_rx.borrow() {
-                            return Ok(None);
-                        }
-                        st.master
-                            .prepare_recovery_delete(peer, checkout_id, epoch_id, path, recursive)
-                            .map(Some)
+                        m.prepare_delete_msg(peer, msg).map(Some)
                     })
                     .await?;
                 let Some(prepared) = prepared else {
@@ -1081,22 +923,14 @@ impl SessionDrive<'_> {
                 self.finish_prepared_delete(prepared).await
             }
             other => {
-                let preview_id = match &other {
-                    ProtocolMessage::RecoveryPreviewResult { preview_id, .. } => Some(*preview_id),
-                    _ => None,
-                };
                 let stop_rx = self.stop_rx.clone();
                 let reply = self
                     .master
-                    .call(move |st| {
+                    .call(move |m| {
                         if *stop_rx.borrow() {
                             return Ok(None);
                         }
-                        let reply = st.master.handle_session(session_id, peer, other)?;
-                        if let Some(pid) = preview_id {
-                            st.deliver_preview_if_ready(pid);
-                        }
-                        Ok::<_, MasterError>(Some(reply))
+                        m.handle_session(session_id, peer, other).map(Some)
                     })
                     .await?;
                 let Some(reply) = reply else {
@@ -1138,7 +972,7 @@ impl SessionDrive<'_> {
                 let session_id = self.session_id;
                 let peer = self.peer;
                 self.master
-                    .call(move |st| st.master.detach_session(session_id, peer))
+                    .call(move |st| st.detach_session(session_id, peer))
                     .await;
                 Ok(true)
             }
@@ -1179,7 +1013,7 @@ async fn write_priority(
     master: &MasterHandle,
     peer: [u8; 32],
 ) -> Result<(), TransportError> {
-    let Some(priority) = master.try_call(move |st| st.master.poll_priority(peer)).await else {
+    let Some(priority) = master.try_call(move |st| st.poll_priority(peer)).await else {
         return Ok(());
     };
     for msg in priority {
@@ -1195,9 +1029,9 @@ async fn flush_outbox(
 ) -> anyhow::Result<()> {
     let pending = master
         .call(move |st| {
-            let pending = st.master.poll(peer);
+            let pending = st.poll(peer);
             if pending.len() > OUTBOX_BACKPRESSURE {
-                st.master.set_writable(peer, false);
+                st.set_writable(peer, false);
             }
             pending
         })
@@ -1223,14 +1057,14 @@ fn enqueue_control(
 fn rescan_off_lock(master: &MasterHandle) -> anyhow::Result<arborsync_core::HashPlan> {
     let Some((root, store)) = master.call_blocking(|st| {
         (
-            st.master.central_root().to_path_buf(),
-            st.master.storage_handle(),
+            st.central_root().to_path_buf(),
+            st.storage_handle(),
         )
     }) else {
         anyhow::bail!("master actor stopped");
     };
     let walk = survey_central(&root, &store)?;
-    let Some(res) = master.call_blocking(move |st| st.master.adopt_survey(walk)) else {
+    let Some(res) = master.call_blocking(move |st| st.adopt_survey(walk)) else {
         anyhow::bail!("master actor stopped");
     };
     Ok(res?)
@@ -1244,7 +1078,7 @@ fn watch_central(
     control: &mut WatchControl,
     hash_tx: &UnboundedSender<Vec<HashNeed>>,
 ) -> anyhow::Result<WatchCommand> {
-    let Some(root) = master.call_blocking(|st| st.master.central_root().to_path_buf()) else {
+    let Some(root) = master.call_blocking(|st| st.central_root().to_path_buf()) else {
         return Ok(WatchCommand::Stop);
     };
     crate::watch::run_watch_loop(
@@ -1259,7 +1093,7 @@ fn watch_central(
             let Some(res) = master.call_blocking(move |st| {
                 let mut hash = Vec::new();
                 for event in events {
-                    hash.extend(st.master.plan_local(event)?.hash);
+                    hash.extend(st.plan_local(event)?.hash);
                 }
                 Ok::<_, MasterError>(hash)
             }) else {
@@ -1303,7 +1137,7 @@ async fn run_master_hash_pump(
                 kick_master_hashes(&master, &mut pump).await;
                 if let Some(batch) = pump.take_ready_batch() {
                     let follow = master
-                        .try_call(move |st| st.master.commit_hashed_batch(batch))
+                        .try_call(move |st| st.commit_hashed_batch(batch))
                         .await;
                     match follow {
                         Some(Ok(plan)) => offer_master_hashes(&master, &mut pump, plan.hash).await,
@@ -1321,7 +1155,7 @@ async fn offer_master_hashes(master: &MasterHandle, pump: &mut HashPump, needs: 
         return;
     }
     let Some(cap) = master
-        .try_call(|st| st.master.tune().hashing_workers().get())
+        .try_call(|st| st.tune().hashing_workers().get())
         .await
     else {
         return;
@@ -1331,7 +1165,7 @@ async fn offer_master_hashes(master: &MasterHandle, pump: &mut HashPump, needs: 
     if !started.is_empty() {
         master.send(move |st| {
             for key in &started {
-                st.master.start_hashed(key);
+                st.start_hashed(key);
             }
         });
     }
@@ -1339,7 +1173,7 @@ async fn offer_master_hashes(master: &MasterHandle, pump: &mut HashPump, needs: 
 
 async fn kick_master_hashes(master: &MasterHandle, pump: &mut HashPump) {
     let Some(cap) = master
-        .try_call(|st| st.master.tune().hashing_workers().get())
+        .try_call(|st| st.tune().hashing_workers().get())
         .await
     else {
         return;
@@ -1349,7 +1183,7 @@ async fn kick_master_hashes(master: &MasterHandle, pump: &mut HashPump) {
     if !started.is_empty() {
         master.send(move |st| {
             for key in &started {
-                st.master.start_hashed(key);
+                st.start_hashed(key);
             }
         });
     }
@@ -1360,7 +1194,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{MasterActorState, MasterHandle, SessionGuard, SessionTable, enqueue_control};
+    use super::{MasterHandle, SessionGuard, SessionTable, enqueue_control};
     use crate::actor::Actor;
     use arborsync_core::LocalEvent;
     use arborsync_core::master::{Master, Reply};
@@ -1387,7 +1221,7 @@ mod tests {
     fn test_master() -> (SyncSandbox, MasterHandle) {
         let sandbox = SyncSandbox::new();
         let master = alice_master(&sandbox, MemoryContent::new()).into_inner();
-        let (handle, _thread) = Actor::spawn("test-master-actor", MasterActorState::new(master));
+        let (handle, _thread) = Actor::spawn("test-master-actor", master);
         (sandbox, handle)
     }
 
@@ -1414,17 +1248,17 @@ mod tests {
         let (guard, _stop_rx) = register_test_session(&sessions, &master, 1, "dev-alice", ALICE);
         master
             .call(|st| {
-                st.master
+                st
                     .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
             .unwrap();
-        assert_eq!(master.call(|st| st.master.take_status().connected).await, 1);
+        assert_eq!(master.call(|st| st.take_status().connected).await, 1);
 
         drop(guard);
 
         assert_eq!(
-            master.call(|st| st.master.take_status().connected).await,
+            master.call(|st| st.take_status().connected).await,
             0,
             "a finished session still counted as connected"
         );
@@ -1440,7 +1274,7 @@ mod tests {
         let (guard1, stop_rx1) = register_test_session(&sessions, &master, 1, "dev-alice", ALICE);
         master
             .call(|st| {
-                st.master
+                st
                     .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
@@ -1451,7 +1285,7 @@ mod tests {
         assert!(!*stop_rx2.borrow(), "new session must stay live");
         master
             .call(|st| {
-                st.master
+                st
                     .handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
@@ -1460,7 +1294,7 @@ mod tests {
         drop(guard1);
 
         assert_eq!(
-            master.call(|st| st.master.take_status().connected).await,
+            master.call(|st| st.take_status().connected).await,
             1,
             "the replacement was dropped with the old task"
         );
@@ -1472,7 +1306,7 @@ mod tests {
         }
 
         drop(guard2);
-        assert_eq!(master.call(|st| st.master.take_status().connected).await, 0);
+        assert_eq!(master.call(|st| st.take_status().connected).await, 0);
         assert!(sessions.lock().expect("sessions").by_id.is_empty());
     }
 
@@ -1483,7 +1317,7 @@ mod tests {
         let (guard1, _stop_rx1) = register_test_session(&sessions, &master, 1, "dev-alice", ALICE);
         master
             .call(|st| {
-                st.master
+                st
                     .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
@@ -1498,7 +1332,7 @@ mod tests {
         );
         match master
             .call(move |st| {
-                st.master.handle_session(
+                st.handle_session(
                     1,
                     ALICE,
                     ProtocolMessage::FileAnnounce {
@@ -1519,7 +1353,7 @@ mod tests {
         let (guard2, _stop_rx2) = register_test_session(&sessions, &master, 2, "dev-alice", ALICE);
         master
             .call(|st| {
-                st.master
+                st
                     .handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
@@ -1534,7 +1368,7 @@ mod tests {
         );
         match master
             .call(move |st| {
-                st.master.handle_session(
+                st.handle_session(
                     2,
                     ALICE,
                     ProtocolMessage::FileAnnounce {
@@ -1554,10 +1388,10 @@ mod tests {
 
         drop(guard1);
 
-        assert_eq!(master.call(|st| st.master.take_status().connected).await, 1);
+        assert_eq!(master.call(|st| st.take_status().connected).await, 1);
         match master
             .call(|st| {
-                st.master.apply_bulk(
+                st.apply_bulk(
                     ALICE,
                     BulkHeader {
                         path: p("/src/hello.txt"),
@@ -1581,7 +1415,7 @@ mod tests {
 
         match master
             .call(|st| {
-                st.master.apply_bulk(
+                st.apply_bulk(
                     ALICE,
                     BulkHeader {
                         path: p("/src/newer.txt"),
@@ -1614,29 +1448,29 @@ mod tests {
             let (_guard, _stop_rx) =
                 register_test_session(&sessions, &master, 10, "dev-alice", ALICE);
             master
-                .call(|st| st.master.arm_session_notifies(10, Arc::new(Notify::new())))
+                .call(|st| st.arm_session_notifies(10, Arc::new(Notify::new())))
                 .await;
-            assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 1);
+            assert_eq!(master.call(|st| st.pending_notify_count()).await, 1);
         }
         assert!(sessions.lock().expect("sessions").by_id.is_empty());
         assert!(sessions.lock().expect("sessions").active_by_slave.is_empty());
-        assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 0);
+        assert_eq!(master.call(|st| st.pending_notify_count()).await, 0);
 
         let (guard1, _stop_rx1) = register_test_session(&sessions, &master, 11, "dev-alice", ALICE);
         master
-            .call(|st| st.master.arm_session_notifies(11, Arc::new(Notify::new())))
+            .call(|st| st.arm_session_notifies(11, Arc::new(Notify::new())))
             .await;
         let (guard2, _stop_rx2) = register_test_session(&sessions, &master, 12, "dev-alice", ALICE);
         let outbox2 = Arc::new(Notify::new());
         let outbox2_clone = Arc::clone(&outbox2);
         master
-            .call(move |st| st.master.arm_session_notifies(12, outbox2_clone))
+            .call(move |st| st.arm_session_notifies(12, outbox2_clone))
             .await;
-        assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 2);
+        assert_eq!(master.call(|st| st.pending_notify_count()).await, 2);
 
         drop(guard1);
         assert_eq!(
-            master.call(|st| st.master.pending_notify_count()).await,
+            master.call(|st| st.pending_notify_count()).await,
             1,
             "dropping old session must only drop its own pending notifies"
         );
@@ -1647,12 +1481,12 @@ mod tests {
 
         master
             .call(|st| {
-                st.master
+                st
                     .handle_session(12, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
             .unwrap();
-        assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 0);
+        assert_eq!(master.call(|st| st.pending_notify_count()).await, 0);
         drop(guard2);
     }
 
@@ -1663,8 +1497,8 @@ mod tests {
         let outbox_clone = Arc::clone(&outbox_notify);
         master
             .call(move |st| {
-                st.master.arm_session_notifies(1, outbox_clone);
-                st.master
+                st.arm_session_notifies(1, outbox_clone);
+                st
                     .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
@@ -1682,7 +1516,7 @@ mod tests {
             .tree(&central_root)
             .file("src/wake.txt", b"hello-notify");
         master
-            .call(|st| st.master.note_local(LocalEvent::Changed(p("/src/wake.txt"))))
+            .call(|st| st.note_local(LocalEvent::Changed(p("/src/wake.txt"))))
             .await
             .unwrap();
 
@@ -1691,101 +1525,13 @@ mod tests {
             .expect("outbox_notify should wake waiting session immediately")
             .expect("waiter task");
 
-        let msgs = master.call(|st| st.master.poll(ALICE)).await;
+        let msgs = master.call(|st| st.poll(ALICE)).await;
         assert!(
             msgs.iter().any(|msg| matches!(
                 msg,
                 ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/wake.txt")
             )),
             "expected FileAnnounce for /src/wake.txt, got {msgs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn preview_waiter_wakes_immediately_via_oneshot_without_polling() {
-        use arborsync_core::control::{MasterControlReq, MasterControlResp};
-        use arborsync_core::recovery::{RecoveryClaim, WireRecoveryKind};
-
-        let (_sandbox, master) = test_master();
-        master
-            .call(|st| {
-                st.master
-                    .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))?;
-                st.master.handle_session(
-                    1,
-                    ALICE,
-                    ProtocolMessage::EpochReport {
-                        checkouts: Vec::new(),
-                        claims: vec![RecoveryClaim {
-                            checkout_id: "src".into(),
-                            prefix: p("/src"),
-                            token: "tok".into(),
-                        }],
-                    },
-                )
-            })
-            .await
-            .unwrap();
-        let _ = master.call(|st| st.master.poll(ALICE)).await;
-
-        let ctrl_master = master.clone();
-        let preview_task = tokio::spawn(async move {
-            super::handle_master_control(
-                ctrl_master,
-                MasterControlReq::PreviewRecovery {
-                    prefix: p("/src"),
-                    source_slave: "dev-alice".into(),
-                    source_checkout: "src".into(),
-                    token: Some("tok".into()),
-                },
-            )
-            .await
-        });
-
-        let preview_id = loop {
-            let outbox = master.call(|st| st.master.poll_priority(ALICE)).await;
-            if let Some(id) = outbox.into_iter().find_map(|msg| match msg {
-                ProtocolMessage::RecoveryState { entries } => {
-                    entries.into_iter().find_map(|entry| match entry.kind {
-                        WireRecoveryKind::Preview { preview_id, .. } => Some(preview_id),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            }) {
-                break id;
-            }
-            tokio::task::yield_now().await;
-        };
-
-        master
-            .call(move |st| {
-                st.master
-                    .handle_session(
-                        1,
-                        ALICE,
-                        ProtocolMessage::RecoveryPreviewResult {
-                            preview_id,
-                            checkout_id: "src".into(),
-                            prefix: p("/src"),
-                            creates: 1,
-                            replaces: 2,
-                            deletes: 3,
-                            sample: Vec::new(),
-                        },
-                    )
-                    .unwrap();
-                st.deliver_preview_if_ready(preview_id);
-            })
-            .await;
-
-        let resp = tokio::time::timeout(Duration::from_millis(500), preview_task)
-            .await
-            .expect("preview waiter must wake immediately on oneshot")
-            .expect("join");
-        assert!(
-            matches!(resp, MasterControlResp::Preview(_)),
-            "expected Preview response, got {resp:?}"
         );
     }
 
@@ -1850,7 +1596,7 @@ mod tests {
         let (sandbox, master) = test_master();
         master
             .call(|st| {
-                st.master
+                st
                     .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
             })
             .await
@@ -1858,10 +1604,10 @@ mod tests {
         let root = sandbox.central_root().to_path_buf();
         sandbox.tree(&root).file("src/swap", b"initial");
         master
-            .call(|st| st.master.note_local(LocalEvent::Changed(p("/src/swap"))))
+            .call(|st| st.note_local(LocalEvent::Changed(p("/src/swap"))))
             .await
             .unwrap();
-        let _ = master.call(|st| st.master.poll(ALICE)).await;
+        let _ = master.call(|st| st.poll(ALICE)).await;
 
         std::fs::remove_file(root.join("src/swap")).unwrap();
         for i in 0..4 {
@@ -1890,7 +1636,6 @@ mod tests {
         let (extra_hash, child_hashes, outbox) = master
             .call(|st| {
                 let extra_hash = st
-                    .master
                     .meta(&p("/src/extra.txt"))
                     .unwrap()
                     .unwrap()
@@ -1899,14 +1644,14 @@ mod tests {
                 for i in 0..4 {
                     let path = p(&format!("/src/swap/c{i}.txt"));
                     child_hashes.push(
-                        st.master
+                        st
                             .meta(&path)
                             .unwrap()
                             .unwrap_or_else(|| panic!("missing committed child {}", path.as_str()))
                             .content_hash,
                     );
                 }
-                let outbox = st.master.poll(ALICE);
+                let outbox = st.poll(ALICE);
                 (extra_hash, child_hashes, outbox)
             })
             .await;

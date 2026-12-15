@@ -5,7 +5,7 @@ use crate::merkle::DirChild;
 use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, EntryName};
 use crate::recovery::{
-    CheckoutEpochReport, ClearedEpoch, EpochId, PreviewChange, RecoveryClaim, RecoveryEntry,
+    CheckoutEpochReport, ClearedEpoch, EpochId, RecoveryClaim, RecoveryEntry,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -171,7 +171,7 @@ pub enum ProtocolMessage {
     Disconnect {
         reason: String,
     },
-    /// Master -> Slave: active recoveries, sealed epochs, aborts, or dry-run preview requests.
+    /// Master -> Slave: active recoveries, sealed epochs, or aborts.
     RecoveryState {
         entries: Vec<RecoveryEntry>,
     },
@@ -206,16 +206,6 @@ pub enum ProtocolMessage {
     EpochCleared {
         checkout_id: String,
         epochs: Vec<ClearedEpoch>,
-    },
-    /// Authoritative slave -> Master: result of a read-only dry-run recovery preview.
-    RecoveryPreviewResult {
-        checkout_id: String,
-        preview_id: EpochId,
-        prefix: CanonicalPath,
-        creates: u64,
-        replaces: u64,
-        deletes: u64,
-        sample: Vec<PreviewChange>,
     },
 }
 
@@ -343,7 +333,7 @@ pub fn encode_control(msg: &ProtocolMessage) -> Result<Vec<u8>, FrameError> {
     let mut frame = Vec::with_capacity(64);
     frame.extend_from_slice(&[0u8; 4]);
     let cfg = wire_bincode_config();
-    bincode::serde::encode_into_std_write(&PROTOCOL_VERSION, &mut frame, cfg)
+    bincode::serde::encode_into_std_write(PROTOCOL_VERSION, &mut frame, cfg)
         .map_err(|e| FrameError::Bincode(e.to_string()))?;
     bincode::serde::encode_into_std_write(msg, &mut frame, cfg)
         .map_err(|e| FrameError::Bincode(e.to_string()))?;

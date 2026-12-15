@@ -1,27 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
 
-use crate::apply;
+use crate::config::LoadedMaster;
 use crate::hash::SubtreeRoot;
 use crate::index;
-use crate::merkle::{empty_dir_node, file_node};
+use crate::merkle::empty_dir_node;
 use crate::meta::{self, EntryKind, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::protocol::ProtocolMessage;
 use crate::recovery::{
     AbortPolicy, CheckoutEpochReport, ClearedEpoch, EpochId, MasterRecoveryMark,
-    MasterRecoveryView, PreviewChange, RecoveryClaim, RecoveryEntry, RecoveryPhaseView,
-    RecoveryPreview, SealedEpoch, SlaveConvergenceView, SlaveEpochRecord, WireRecoveryKind,
-    prefixes_overlap, unix_now, valid_token,
+    MasterRecoveryView, RecoveryClaim, RecoveryEntry, RecoveryPhaseView, SealedEpoch,
+    SlaveConvergenceView, SlaveEpochRecord, prefixes_overlap, unix_now, valid_token,
 };
 use crate::storage::{CheckoutId, RedbStorage};
-use crate::transfer::SignatureJob;
 
-use super::roster::{CheckoutName, InterestKey, Origin, SlaveId};
-use super::{
-    AnnouncePlan, Master, MasterError, MasterPendingMeta, PreparedDelete, Reply, path_is_reserved,
-};
+use super::roster::{CheckoutName, SlaveId};
+use super::{Master, MasterError, Reply, WriteAuthority};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryControlError {
@@ -42,20 +37,10 @@ pub enum RecoveryControlError {
     OverlappingActive(String),
     #[error("no active recovery at {0}")]
     NotRecovering(String),
-    #[error("recovery at {prefix} has not converged yet ({reason})")]
-    NotConverged { prefix: String, reason: String },
     #[error(
         "recovery at {prefix} already applied {writes} change(s) to central; re-run abort with --seal-partial or --resume-steady"
     )]
     PartialAbortNeedsPolicy { prefix: String, writes: u64 },
-    #[error("source {slave}:{checkout} is not connected or has not armed recovery push for {prefix}")]
-    SourceNotArmed {
-        slave: String,
-        checkout: String,
-        prefix: String,
-    },
-    #[error("source {slave}:{checkout} token mismatch")]
-    TokenMismatch { slave: String, checkout: String },
     #[error(transparent)]
     Master(#[from] MasterError),
 }
@@ -66,7 +51,6 @@ pub struct StartRecoveryRequest {
     pub source_slave: String,
     pub source_checkout: String,
     pub token: Option<String>,
-    pub hold: bool,
     pub replace: bool,
 }
 
@@ -82,23 +66,15 @@ pub(super) struct RecoveryTracker {
     active_claims: HashMap<(SlaveId, CheckoutName), RecoveryClaim>,
     session_cleared: HashMap<(SlaveId, CheckoutName), HashMap<CanonicalPath, (EpochId, u64)>>,
     session_quarantined: HashMap<(SlaveId, CheckoutName), HashSet<CanonicalPath>>,
-    source_converged: HashMap<CanonicalPath, bool>,
-    pending_previews: HashMap<EpochId, PendingPreview>,
-    completed_previews: HashMap<EpochId, RecoveryPreview>,
-}
-
-struct PendingPreview {
-    prefix: CanonicalPath,
-    source_slave: SlaveId,
-    source_checkout: CheckoutName,
 }
 
 impl RecoveryTracker {
     pub(super) fn load(store: &RedbStorage) -> Result<Self, MasterError> {
-        let mut marks = BTreeMap::new();
-        for (prefix, mark) in store.recovery_marks().map_err(MasterError::index)? {
-            marks.insert(prefix, mark);
-        }
+        let marks = store
+            .recovery_marks()
+            .map_err(MasterError::index)?
+            .into_iter()
+            .collect();
         Ok(Self {
             marks,
             ..Self::default()
@@ -109,21 +85,6 @@ impl RecoveryTracker {
         self.active_claims.retain(|(s, _), _| s != slave);
         self.session_cleared.retain(|(s, _), _| s != slave);
         self.session_quarantined.retain(|(s, _), _| s != slave);
-        let reset: Vec<CanonicalPath> = self
-            .marks
-            .iter()
-            .filter_map(|(prefix, mark)| match mark {
-                MasterRecoveryMark::Recovering { source_slave, .. }
-                    if source_slave == slave.as_str() =>
-                {
-                    Some(prefix.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        for prefix in reset {
-            self.source_converged.remove(&prefix);
-        }
     }
 
     pub(super) fn on_checkout_dropped(&mut self, slave: &SlaveId, checkout: &CheckoutName) {
@@ -162,9 +123,9 @@ impl RecoveryTracker {
     }
 
     pub(super) fn has_active_overlapping(&self, path: &CanonicalPath) -> bool {
-        self.marks.iter().any(|(prefix, mark)| {
-            mark.is_recovering() && prefixes_overlap(prefix, path)
-        })
+        self.marks
+            .iter()
+            .any(|(prefix, mark)| mark.is_recovering() && prefixes_overlap(prefix, path))
     }
 
     pub(super) fn claim_matches(
@@ -174,13 +135,9 @@ impl RecoveryTracker {
         prefix: &CanonicalPath,
         expected_token: Option<&str>,
     ) -> bool {
-        let Some(claim) = self.active_claims.get(&(slave.clone(), checkout.clone())) else {
-            return false;
-        };
-        if &claim.prefix != prefix {
-            return false;
-        }
-        expected_token.is_none_or(|want| want == claim.token)
+        self.active_claims
+            .get(&(slave.clone(), checkout.clone()))
+            .is_some_and(|c| &c.prefix == prefix && expected_token.is_none_or(|t| t == c.token))
     }
 
     pub(super) fn active_recovery_summary(&self) -> Option<String> {
@@ -193,20 +150,149 @@ impl RecoveryTracker {
                     source_checkout,
                     ..
                 } => Some(format!(
-                    "{}({}:{})",
-                    prefix.as_str(),
-                    source_slave,
-                    source_checkout
+                    "{}({source_slave}:{source_checkout})",
+                    prefix.as_str()
                 )),
-                MasterRecoveryMark::Sealed(_) | MasterRecoveryMark::Replacing { .. } => None,
+                _ => None,
             })
             .collect();
-        if parts.is_empty() {
-            return None;
-        }
         parts.sort();
-        Some(parts.join(","))
+        (!parts.is_empty()).then(|| parts.join(","))
     }
+}
+
+enum AbortOutcome {
+    ClearedReplacing,
+    Transition {
+        aborted_seq: u64,
+        aborted_epoch_id: EpochId,
+        writes_applied: u64,
+        next_sealed: Option<SealedEpoch>,
+        sealed_partial: bool,
+    },
+}
+
+impl AbortOutcome {
+    fn message(&self, prefix: &CanonicalPath) -> String {
+        match self {
+            Self::ClearedReplacing => {
+                format!("cleared interrupted restore mark on {}", prefix.as_str())
+            }
+            Self::Transition {
+                aborted_seq,
+                writes_applied,
+                sealed_partial: true,
+                ..
+            } => format!(
+                "sealed partial recovery on {} at epoch {aborted_seq} ({writes_applied} writes applied)",
+                prefix.as_str()
+            ),
+            Self::Transition {
+                aborted_seq,
+                writes_applied,
+                sealed_partial: false,
+                ..
+            } => format!(
+                "aborted recovery on {} (epoch {aborted_seq}, {writes_applied} writes applied)",
+                prefix.as_str()
+            ),
+        }
+    }
+}
+
+fn apply_abort_to_store(
+    store: &RedbStorage,
+    prefix: &CanonicalPath,
+    mark: Option<MasterRecoveryMark>,
+    policy: AbortPolicy,
+) -> Result<AbortOutcome, RecoveryControlError> {
+    let Some(MasterRecoveryMark::Recovering {
+        seq,
+        epoch_id,
+        writes_applied,
+        previous_sealed,
+        ..
+    }) = mark
+    else {
+        if matches!(mark, Some(MasterRecoveryMark::Replacing { .. })) {
+            store
+                .delete_recovery_mark(prefix)
+                .map_err(MasterError::index)?;
+            return Ok(AbortOutcome::ClearedReplacing);
+        }
+        return Err(RecoveryControlError::NotRecovering(
+            prefix.as_str().to_string(),
+        ));
+    };
+
+    if writes_applied > 0 && policy == AbortPolicy::CleanOnly {
+        return Err(RecoveryControlError::PartialAbortNeedsPolicy {
+            prefix: prefix.as_str().to_string(),
+            writes: writes_applied,
+        });
+    }
+
+    if writes_applied > 0 && policy == AbortPolicy::SealPartial {
+        let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), prefix)
+            .map_err(MasterError::index)?;
+        let sealed = SealedEpoch {
+            seq,
+            epoch_id,
+            sealed_root,
+            sealed_at_unix: unix_now(),
+        };
+        store
+            .seal_recovery_epoch(prefix, &sealed, None)
+            .map_err(MasterError::index)?;
+        return Ok(AbortOutcome::Transition {
+            aborted_seq: seq,
+            aborted_epoch_id: epoch_id,
+            writes_applied,
+            next_sealed: Some(sealed),
+            sealed_partial: true,
+        });
+    }
+
+    match &previous_sealed {
+        Some(prev) => store
+            .put_recovery_mark(prefix, &MasterRecoveryMark::Sealed(prev.clone()))
+            .map_err(MasterError::index)?,
+        None => store
+            .delete_recovery_mark(prefix)
+            .map_err(MasterError::index)?,
+    }
+    Ok(AbortOutcome::Transition {
+        aborted_seq: seq,
+        aborted_epoch_id: epoch_id,
+        writes_applied,
+        next_sealed: previous_sealed,
+        sealed_partial: false,
+    })
+}
+
+/// Abort an active recovery (or clear an interrupted offline restore mark) directly
+/// in `store` while the master daemon is stopped.
+pub fn abort_recovery_offline(
+    store: &RedbStorage,
+    prefix: &CanonicalPath,
+    policy: AbortPolicy,
+) -> Result<String, RecoveryControlError> {
+    let mark = store.recovery_mark(prefix).map_err(MasterError::index)?;
+    Ok(apply_abort_to_store(store, prefix, mark, policy)?.message(prefix))
+}
+
+/// Build recovery status views directly from a persisted master index while offline.
+pub fn offline_recovery_status(
+    cfg: &LoadedMaster,
+    store: &RedbStorage,
+) -> Result<Vec<MasterRecoveryView>, MasterError> {
+    let marks = store
+        .recovery_marks()
+        .map_err(MasterError::index)?
+        .into_iter()
+        .collect();
+    let persisted = store.list_slave_epochs().map_err(MasterError::index)?;
+    Ok(build_master_views(cfg, &marks, &persisted, None))
 }
 
 impl Master {
@@ -227,22 +313,22 @@ impl Master {
                         format!("{} is under active recovery", prefix.as_str()),
                     ));
                 }
-                MasterRecoveryMark::Sealed(sealed) => {
+                MasterRecoveryMark::Sealed(sealed)
                     if !self
                         .recovery
-                        .is_cleared(slave, checkout, prefix, sealed.epoch_id, sealed.seq)
-                    {
-                        return Some(ProtocolMessage::error(
-                            "epoch_unapplied",
-                            format!(
-                                "{} requires recovery epoch {} ({})",
-                                prefix.as_str(),
-                                sealed.seq,
-                                sealed.epoch_id.short_hex()
-                            ),
-                        ));
-                    }
+                        .is_cleared(slave, checkout, prefix, sealed.epoch_id, sealed.seq) =>
+                {
+                    return Some(ProtocolMessage::error(
+                        "epoch_unapplied",
+                        format!(
+                            "{} requires recovery epoch {} ({})",
+                            prefix.as_str(),
+                            sealed.seq,
+                            sealed.epoch_id.short_hex()
+                        ),
+                    ));
                 }
+                MasterRecoveryMark::Sealed(_) => {}
             }
         }
         None
@@ -284,7 +370,11 @@ impl Master {
             if !prefix.covers(path) {
                 return Err(ProtocolMessage::error(
                     "outside_recovery_prefix",
-                    format!("{} is outside recovery prefix {}", path.as_str(), prefix.as_str()),
+                    format!(
+                        "{} is outside recovery prefix {}",
+                        path.as_str(),
+                        prefix.as_str()
+                    ),
                 ));
             }
             if !self
@@ -313,55 +403,36 @@ impl Master {
         slave: &SlaveId,
         checkouts: &HashMap<CheckoutName, CanonicalPath>,
     ) -> Vec<RecoveryEntry> {
-        let mut out = Vec::new();
-        for (prefix, mark) in &self.recovery.marks {
-            let overlaps = checkouts
-                .values()
-                .any(|central| prefixes_overlap(central, prefix));
-            if !overlaps {
-                continue;
-            }
-            let entry = match mark {
+        self.recovery
+            .marks
+            .iter()
+            .filter(|(prefix, _)| checkouts.values().any(|c| prefixes_overlap(c, prefix)))
+            .filter_map(|(prefix, mark)| match mark {
                 MasterRecoveryMark::Recovering {
                     seq,
                     epoch_id,
                     source_slave,
                     source_checkout,
                     token,
-                    hold,
                     ..
                 } => {
                     let ck = CheckoutName::new(source_checkout.as_str());
                     let granted = source_slave == slave.as_str()
-                        && checkouts
-                            .get(&ck)
-                            .is_some_and(|central| central.covers(prefix))
+                        && checkouts.get(&ck).is_some_and(|c| c.covers(prefix))
                         && self
                             .recovery
                             .claim_matches(slave, &ck, prefix, token.as_deref());
-                    RecoveryEntry {
-                        prefix: prefix.clone(),
-                        epoch_id: *epoch_id,
-                        seq: *seq,
-                        kind: WireRecoveryKind::Recovering {
-                            source_checkout: granted.then(|| source_checkout.clone()),
-                            hold: *hold,
-                        },
-                    }
+                    Some(RecoveryEntry::recovering(
+                        prefix.clone(),
+                        *epoch_id,
+                        *seq,
+                        granted.then(|| source_checkout.clone()),
+                    ))
                 }
-                MasterRecoveryMark::Replacing { .. } => continue,
-                MasterRecoveryMark::Sealed(sealed) => RecoveryEntry {
-                    prefix: prefix.clone(),
-                    epoch_id: sealed.epoch_id,
-                    seq: sealed.seq,
-                    kind: WireRecoveryKind::Sealed {
-                        sealed_root: sealed.sealed_root,
-                    },
-                },
-            };
-            out.push(entry);
-        }
-        out
+                MasterRecoveryMark::Sealed(s) => Some(RecoveryEntry::sealed(prefix.clone(), s)),
+                MasterRecoveryMark::Replacing { .. } => None,
+            })
+            .collect()
     }
 
     pub(super) fn on_epoch_report(
@@ -388,27 +459,25 @@ impl Master {
             } else {
                 self.recovery
                     .session_quarantined
-                    .insert(key.clone(), report.quarantined_prefixes.into_iter().collect());
+                    .insert(key, report.quarantined_prefixes.into_iter().collect());
             }
             for entry in report.applied {
-                if !prefixes_overlap(&central, &entry.prefix) {
-                    continue;
-                }
                 let Some(MasterRecoveryMark::Sealed(sealed)) =
                     self.recovery.marks.get(&entry.prefix)
                 else {
                     continue;
                 };
-                if sealed.epoch_id != entry.epoch_id || sealed.seq != entry.seq {
+                if !prefixes_overlap(&central, &entry.prefix)
+                    || sealed.epoch_id != entry.epoch_id
+                    || sealed.seq != entry.seq
+                {
                     continue;
                 }
-                let master_rec = self
+                let persisted = self
                     .store
                     .slave_epoch(slave.as_str(), ck.as_str(), &entry.prefix)
                     .map_err(MasterError::index)?;
-                if master_rec.is_some_and(|rec| {
-                    rec.epoch_id == sealed.epoch_id && rec.seq == sealed.seq
-                }) {
+                if persisted.is_some_and(|r| r.epoch_id == sealed.epoch_id && r.seq == sealed.seq) {
                     self.recovery.mark_cleared(
                         slave.clone(),
                         ck.clone(),
@@ -424,10 +493,11 @@ impl Master {
         let mut newly_granted = Vec::new();
         for claim in claims {
             let ck = CheckoutName::new(&claim.checkout_id);
-            let Some(central) = self.roster.checkout_central(&peer, &ck).cloned() else {
-                continue;
-            };
-            if !central.covers(&claim.prefix) {
+            if !self
+                .roster
+                .checkout_central(&peer, &ck)
+                .is_some_and(|c| c.covers(&claim.prefix))
+            {
                 continue;
             }
             let prefix = claim.prefix.clone();
@@ -440,7 +510,6 @@ impl Master {
                 source_slave,
                 source_checkout,
                 token,
-                hold,
                 ..
             }) = self.recovery.marks.get(&prefix).cloned()
             {
@@ -451,489 +520,33 @@ impl Master {
                         .claim_matches(&slave, &ck, &prefix, token.as_deref())
                 {
                     self.survey_prefix_for_recovery(&prefix)?;
-                    newly_granted.push(RecoveryEntry {
+                    newly_granted.push(RecoveryEntry::recovering(
                         prefix,
                         epoch_id,
                         seq,
-                        kind: WireRecoveryKind::Recovering {
-                            source_checkout: Some(source_checkout),
-                            hold,
-                        },
-                    });
+                        Some(source_checkout),
+                    ));
                 }
             }
         }
-        let lost_claims: Vec<CanonicalPath> = self
-            .recovery
-            .marks
-            .iter()
-            .filter_map(|(prefix, mark)| match mark {
-                MasterRecoveryMark::Recovering {
-                    source_slave,
-                    source_checkout,
-                    token,
-                    ..
-                } if source_slave == slave.as_str() => {
-                    let ck = CheckoutName::new(source_checkout.as_str());
-                    (!self
-                        .recovery
-                        .claim_matches(&slave, &ck, prefix, token.as_deref()))
-                    .then(|| prefix.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        for prefix in lost_claims {
-            self.recovery.source_converged.remove(&prefix);
-        }
 
-        if newly_granted.is_empty() {
-            Ok(Reply::Quiet)
+        Ok(if newly_granted.is_empty() {
+            Reply::Quiet
         } else {
-            Ok(Reply::Send(ProtocolMessage::RecoveryState {
+            Reply::Send(ProtocolMessage::RecoveryState {
                 entries: newly_granted,
-            }))
-        }
-    }
-
-    pub fn plan_recovery_push(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        new: FileMetadata,
-    ) -> Result<AnnouncePlan, MasterError> {
-        let slave = self.status_slave(&peer);
-        self.status.inbound(
-            slave.as_deref(),
-            &ProtocolMessage::RecoveryPush {
-                checkout_id: checkout_id.clone(),
-                epoch_id,
-                path: path.clone(),
-                new: new.clone(),
-            },
-        );
-        if self.cfg.acl_for_public_key(&peer).is_none() {
-            let reply = Reply::Hangup {
-                reason: "unknown static key".into(),
-                rate_limit: true,
-            };
-            self.record_reply(slave.as_deref(), &reply);
-            return Ok(AnnouncePlan::Reply(reply));
-        }
-        let plan = self.on_recovery_push_plan(peer, checkout_id, epoch_id, path, new)?;
-        match &plan {
-            AnnouncePlan::Reply(reply) => self.record_reply(slave.as_deref(), reply),
-            AnnouncePlan::Signature(job) => {
-                self.status.outbound(
-                    slave.as_deref(),
-                    &ProtocolMessage::SignatureRequest {
-                        checkout_id: job.checkout_id.clone(),
-                        path: job.path.clone(),
-                        want_hash: job.want_hash,
-                        signature: Vec::new(),
-                    },
-                );
-            }
-        }
-        Ok(plan)
-    }
-
-    pub(super) fn on_recovery_push(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        new: FileMetadata,
-    ) -> Result<ProtocolMessage, MasterError> {
-        match self.on_recovery_push_plan(peer, checkout_id, epoch_id, path, new)? {
-            AnnouncePlan::Reply(Reply::Send(msg)) => Ok(msg),
-            AnnouncePlan::Reply(_) => {
-                unreachable!("on_recovery_push_plan only produces Reply::Send")
-            }
-            AnnouncePlan::Signature(job) => {
-                let host = job.host.clone();
-                job.try_build().map_err(MasterError::io(&host))
-            }
-        }
-    }
-
-    fn on_recovery_push_plan(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        new: FileMetadata,
-    ) -> Result<AnnouncePlan, MasterError> {
-        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
-            Ok(pair) => pair,
-            Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
-        };
-        let recovery_prefix =
-            match self.check_recovery_source_write(&session.slave, &checkout, epoch_id, &path) {
-                Ok(prefix) => prefix,
-                Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
-            };
-        if path.as_str() == "/" && new.kind != EntryKind::Dir {
-            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
-                "invalid_root",
-                "cannot delete or replace root /",
-            ))));
-        }
-        if !new.is_valid() {
-            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
-                "invalid_metadata",
-                format!(
-                    "{}: directory must have zero size and zero hash",
-                    path.as_str()
-                ),
-            ))));
-        }
-
-        let current = self.meta(&path)?;
-        if current.as_ref() == Some(&new) {
-            return Ok(AnnouncePlan::Reply(Reply::Send(
-                ProtocolMessage::CasAccept {
-                    checkout_id,
-                    path,
-                    file_node: Some(file_node(&new)),
-                },
-            )));
-        }
-
-        let origin = Origin::Slave {
-            slave: session.slave.clone(),
-            checkout: checkout.clone(),
-        };
-
-        if new.kind != EntryKind::Dir
-            && current.as_ref().is_some_and(|live| {
-                live.kind == new.kind
-                    && live.size == new.size
-                    && live.content_hash == new.content_hash
             })
-        {
-            let host = canonical_to_host(&self.central_root, &path);
-            if apply::content_matches(&host, new.content_hash).map_err(MasterError::io(&host))? {
-                self.pending
-                    .remove(&(peer, checkout_id.clone(), path.clone()));
-                self.publish_with(&path, &new, |root| apply::apply_meta_live(root, &path, &new))?;
-                self.commit(&origin, &path, Some(&new), current.as_ref())?;
-                self.bump_recovery_writes(&recovery_prefix)?;
-                return Ok(AnnouncePlan::Reply(Reply::Send(
-                    ProtocolMessage::CasAccept {
-                        checkout_id,
-                        path,
-                        file_node: Some(file_node(&new)),
-                    },
-                )));
-            }
-        }
-
-        match new.kind {
-            EntryKind::Dir => {
-                self.pending
-                    .remove(&(peer, checkout_id.clone(), path.clone()));
-                self.publish_with(&path, &new, |root| {
-                    apply::replace_live(root, &path, &new, &[], current.as_ref())
-                })?;
-            }
-            EntryKind::File | EntryKind::Symlink => {
-                let host = canonical_to_host(&self.central_root, &path);
-                let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
-                let want_hash = new.content_hash;
-                let kind = new.kind;
-                self.pending.track(
-                    (peer, checkout_id.clone(), path.clone()),
-                    checkout_id.clone(),
-                    path.clone(),
-                    new,
-                    MasterPendingMeta {
-                        basis: None,
-                        origin,
-                        previous: current,
-                        recovery_epoch: Some((recovery_prefix, epoch_id)),
-                    },
-                    Instant::now(),
-                );
-                if skip_live || kind != EntryKind::File {
-                    return Ok(AnnouncePlan::Reply(Reply::Send(
-                        ProtocolMessage::SignatureRequest {
-                            checkout_id,
-                            path,
-                            want_hash,
-                            signature: Vec::new(),
-                        },
-                    )));
-                }
-                return Ok(AnnouncePlan::Signature(SignatureJob {
-                    checkout_id,
-                    path,
-                    want_hash,
-                    kind,
-                    host,
-                    skip_live,
-                }));
-            }
-        }
-
-        let committed = file_node(&new);
-        self.commit(&origin, &path, Some(&new), current.as_ref())?;
-        self.bump_recovery_writes(&recovery_prefix)?;
-        Ok(AnnouncePlan::Reply(Reply::Send(
-            ProtocolMessage::CasAccept {
-                checkout_id,
-                path,
-                file_node: Some(committed),
-            },
-        )))
-    }
-
-    pub(super) fn on_recovery_delete(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        recursive: bool,
-    ) -> Result<ProtocolMessage, MasterError> {
-        match self.classify_recovery_delete(peer, checkout_id, epoch_id, path, recursive)? {
-            RecoveryDeleteClass::Reply(msg) => Ok(msg),
-            RecoveryDeleteClass::Accepted {
-                recovery_prefix,
-                path,
-                previous,
-                accept,
-                origin,
-            } => {
-                let trash = apply::trash_live(&self.central_root, &path)?;
-                if let Err(err) = self
-                    .commit_recovery_delete(&origin, &path, &previous)
-                    .and_then(|()| self.bump_recovery_writes(&recovery_prefix))
-                {
-                    if let Some(trash) = trash.as_deref() {
-                        apply::restore_trash(&self.central_root, &path, trash);
-                    }
-                    return Err(err);
-                }
-                if let Some(trash) = trash {
-                    apply::remove_trash(&trash)?;
-                }
-                Ok(accept)
-            }
-        }
-    }
-
-    pub fn prepare_recovery_delete(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        recursive: bool,
-    ) -> Result<PreparedDelete, MasterError> {
-        let slave = self.status_slave(&peer);
-        self.status.inbound(
-            slave.as_deref(),
-            &ProtocolMessage::RecoveryDelete {
-                checkout_id: checkout_id.clone(),
-                epoch_id,
-                path: path.clone(),
-                recursive,
-            },
-        );
-        match self.classify_recovery_delete(peer, checkout_id, epoch_id, path, recursive)? {
-            RecoveryDeleteClass::Reply(msg) => {
-                self.record_reply(slave.as_deref(), &Reply::Send(msg.clone()));
-                Ok(PreparedDelete::Reply(msg))
-            }
-            RecoveryDeleteClass::Accepted {
-                recovery_prefix,
-                path,
-                previous,
-                accept,
-                origin,
-            } => {
-                let trash = apply::trash_live(&self.central_root, &path)?;
-                if let Err(err) = self
-                    .commit_recovery_delete(&origin, &path, &previous)
-                    .and_then(|()| self.bump_recovery_writes(&recovery_prefix))
-                {
-                    if let Some(trash) = trash.as_deref() {
-                        apply::restore_trash(&self.central_root, &path, trash);
-                    }
-                    return Err(err);
-                }
-                self.record_reply(slave.as_deref(), &Reply::Send(accept.clone()));
-                Ok(match trash {
-                    Some(trash) => PreparedDelete::Reclaim {
-                        reply: accept,
-                        trash,
-                    },
-                    None => PreparedDelete::Reply(accept),
-                })
-            }
-        }
-    }
-
-    fn classify_recovery_delete(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        recursive: bool,
-    ) -> Result<RecoveryDeleteClass, MasterError> {
-        let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
-            Ok(pair) => pair,
-            Err(msg) => return Ok(RecoveryDeleteClass::Reply(msg)),
-        };
-        let recovery_prefix =
-            match self.check_recovery_source_write(&session.slave, &checkout, epoch_id, &path) {
-                Ok(prefix) => prefix,
-                Err(msg) => return Ok(RecoveryDeleteClass::Reply(msg)),
-            };
-        if path.as_str() == "/" {
-            return Ok(RecoveryDeleteClass::Reply(ProtocolMessage::error(
-                "invalid_root",
-                "cannot delete or replace root /",
-            )));
-        }
-        self.drop_pending_under(&path);
-        let Some(previous) = self.meta(&path)? else {
-            return Ok(RecoveryDeleteClass::Reply(ProtocolMessage::CasAccept {
-                checkout_id,
-                path,
-                file_node: None,
-            }));
-        };
-        if previous.kind == EntryKind::Dir && !recursive && self.dir_has_children(&path)? {
-            return Ok(RecoveryDeleteClass::Reply(ProtocolMessage::error(
-                "dir_not_empty",
-                path.as_str(),
-            )));
-        }
-        let origin = Origin::Slave {
-            slave: session.slave,
-            checkout,
-        };
-        Ok(RecoveryDeleteClass::Accepted {
-            recovery_prefix,
-            path: path.clone(),
-            previous,
-            accept: ProtocolMessage::CasAccept {
-                checkout_id,
-                path,
-                file_node: None,
-            },
-            origin,
         })
     }
 
-    fn commit_recovery_delete(
-        &mut self,
-        origin: &Origin,
-        path: &CanonicalPath,
-        previous: &FileMetadata,
-    ) -> Result<(), MasterError> {
-        self.drop_pending_under(path);
-
-        let narrower_keys: Vec<InterestKey> = if previous.kind == EntryKind::Dir {
-            self.roster
-                .interested_under(path)
-                .into_iter()
-                .filter(|key| !origin.committed(key))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut narrower_entries = Vec::new();
-        if !narrower_keys.is_empty() {
-            narrower_entries = self
-                .store
-                .range_meta(&CheckoutId::master(), path)
-                .map_err(MasterError::index)?;
-            narrower_entries
-                .sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
-        }
-
-        self.write_index(path, None, index::LastSynced::AdoptLeaf)?;
-
-        let basis = file_node(previous);
-        for key in self.roster.interested(path) {
-            if origin.committed(&key) {
-                continue;
-            }
-            let Some(central) = self.roster.central_of(&key).cloned() else {
-                continue;
-            };
-            if path == &central {
-                if previous.kind == EntryKind::Dir {
-                    for (entry_path, entry_meta) in &narrower_entries {
-                        if central.covers(entry_path)
-                            && entry_path != &central
-                            && !path_is_reserved(&central, entry_path)
-                        {
-                            self.roster.push(
-                                &key,
-                                ProtocolMessage::Delete {
-                                    checkout_id: key.checkout.as_str().to_string(),
-                                    path: entry_path.clone(),
-                                    basis: file_node(entry_meta),
-                                },
-                            );
-                        }
-                    }
-                }
-            } else {
-                self.roster.push(
-                    &key,
-                    ProtocolMessage::Delete {
-                        checkout_id: key.checkout.as_str().to_string(),
-                        path: path.clone(),
-                        basis,
-                    },
-                );
-            }
-        }
-
-        for key in narrower_keys {
-            let Some(central) = self.roster.central_of(&key).cloned() else {
-                continue;
-            };
-            if &central == path {
-                continue;
-            }
-            for (entry_path, entry_meta) in &narrower_entries {
-                if central.covers(entry_path)
-                    && entry_path != &central
-                    && !path_is_reserved(&central, entry_path)
-                {
-                    self.roster.push(
-                        &key,
-                        ProtocolMessage::Delete {
-                            checkout_id: key.checkout.as_str().to_string(),
-                            path: entry_path.clone(),
-                            basis: file_node(entry_meta),
-                        },
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn bump_recovery_writes(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
-        let Some(mark) = self.recovery.marks.get_mut(prefix) else {
-            return Ok(());
-        };
-        if let MasterRecoveryMark::Recovering { writes_applied, .. } = mark {
-            *writes_applied = writes_applied.saturating_add(1);
+        if let Some(mark @ MasterRecoveryMark::Recovering { .. }) =
+            self.recovery.marks.get_mut(prefix)
+        {
+            if let MasterRecoveryMark::Recovering { writes_applied, .. } = mark {
+                *writes_applied = writes_applied.saturating_add(1);
+            }
             let snapshot = mark.clone();
-            self.recovery.source_converged.insert(prefix.clone(), false);
             self.store
                 .put_recovery_mark(prefix, &snapshot)
                 .map_err(MasterError::index)?;
@@ -957,23 +570,23 @@ impl Master {
         let master_root = index::subtree_root_opt(&self.store, &CheckoutId::master(), &path)
             .map_err(MasterError::index)?;
         let fallback_root = master_root.unwrap_or_else(|| empty_dir_node().into());
+        let root_ack = |matched| ProtocolMessage::RootAck {
+            checkout_id: checkout_id.clone(),
+            path: path.clone(),
+            matched,
+            master_root: fallback_root,
+        };
 
-        let found = self
+        let Some((prefix, mark)) = self
             .recovery
             .marks
             .iter()
-            .find(|(_, mark)| mark.epoch_id() == epoch_id)
-            .map(|(prefix, mark)| (prefix.clone(), mark.clone()));
-
-        let Some((prefix, mark)) = found else {
+            .find(|(_, m)| m.epoch_id() == epoch_id)
+            .map(|(p, m)| (p.clone(), m.clone()))
+        else {
             let matched =
                 index::roots_match_for_checkout(&session.central, &path, root, master_root);
-            return Ok(Reply::Send(ProtocolMessage::RootAck {
-                checkout_id,
-                path,
-                matched,
-                master_root: fallback_root,
-            }));
+            return Ok(Reply::Send(root_ack(matched)));
         };
 
         match mark {
@@ -981,79 +594,54 @@ impl Master {
                 source_slave,
                 source_checkout,
                 token,
-                hold,
                 ..
             } => {
                 let is_source = source_slave == session.slave.as_str()
                     && source_checkout == checkout.as_str()
                     && path == prefix
-                    && self
-                        .recovery
-                        .claim_matches(&session.slave, &checkout, &prefix, token.as_deref());
-                if !is_source {
-                    return Ok(Reply::Send(ProtocolMessage::RootAck {
-                        checkout_id,
-                        path,
-                        matched: false,
-                        master_root: fallback_root,
-                    }));
-                }
-
-                let busy = self.has_pending_overlapping(&prefix);
-                let matched = rescan_complete && !busy && root == master_root;
-                self.recovery.source_converged.insert(prefix.clone(), matched);
-
-                if matched && !hold {
+                    && self.recovery.claim_matches(
+                        &session.slave,
+                        &checkout,
+                        &prefix,
+                        token.as_deref(),
+                    );
+                let matched = is_source
+                    && rescan_complete
+                    && !self.has_pending_overlapping(&prefix)
+                    && root == master_root;
+                if matched {
                     self.seal_active_recovery(&prefix, master_root)?;
                 }
-                Ok(Reply::Send(ProtocolMessage::RootAck {
-                    checkout_id,
-                    path,
-                    matched,
-                    master_root: fallback_root,
-                }))
+                Ok(Reply::Send(root_ack(matched)))
             }
-            MasterRecoveryMark::Replacing { .. } => {
-                Ok(Reply::Send(ProtocolMessage::RootAck {
-                    checkout_id,
-                    path,
-                    matched: false,
-                    master_root: fallback_root,
-                }))
-            }
+            MasterRecoveryMark::Replacing { .. } => Ok(Reply::Send(root_ack(false))),
             MasterRecoveryMark::Sealed(sealed) => {
-                let matched = rescan_complete
-                    && index::roots_match_for_checkout(&session.central, &path, root, master_root);
-                if !matched {
-                    return Ok(Reply::Send(ProtocolMessage::RootAck {
-                        checkout_id,
-                        path,
-                        matched: false,
-                        master_root: fallback_root,
-                    }));
+                if !rescan_complete
+                    || !index::roots_match_for_checkout(&session.central, &path, root, master_root)
+                {
+                    return Ok(Reply::Send(root_ack(false)));
                 }
 
-                let mut cleared = Vec::new();
                 let now = unix_now();
                 let candidates: Vec<(CanonicalPath, SealedEpoch)> = self
                     .recovery
                     .marks
                     .iter()
                     .filter_map(|(ep_prefix, ep_mark)| match ep_mark {
-                        MasterRecoveryMark::Sealed(s) => {
-                            let covers_ep = path.covers(ep_prefix)
-                                || (path == session.central && ep_prefix.covers(&session.central));
-                            covers_ep.then(|| (ep_prefix.clone(), s.clone()))
+                        MasterRecoveryMark::Sealed(s)
+                            if (path.covers(ep_prefix)
+                                || (path == session.central
+                                    && ep_prefix.covers(&session.central)))
+                                && !(ep_prefix == &prefix && s.epoch_id != sealed.epoch_id) =>
+                        {
+                            Some((ep_prefix.clone(), s.clone()))
                         }
-                        MasterRecoveryMark::Recovering { .. }
-                        | MasterRecoveryMark::Replacing { .. } => None,
+                        _ => None,
                     })
                     .collect();
 
+                let mut cleared = Vec::with_capacity(candidates.len());
                 for (ep_prefix, ep_sealed) in candidates {
-                    if ep_prefix == prefix && ep_sealed.epoch_id != sealed.epoch_id {
-                        continue;
-                    }
                     self.store
                         .put_slave_epoch(
                             session.slave.as_str(),
@@ -1087,64 +675,20 @@ impl Master {
                     });
                 }
 
-                let ack = ProtocolMessage::RootAck {
-                    checkout_id: checkout_id.clone(),
-                    path,
-                    matched: true,
-                    master_root: fallback_root,
-                };
-                if cleared.is_empty() {
-                    Ok(Reply::Send(ack))
+                let ack = root_ack(true);
+                Ok(if cleared.is_empty() {
+                    Reply::Send(ack)
                 } else {
-                    Ok(Reply::SendMany(vec![
+                    Reply::SendMany(vec![
                         ProtocolMessage::EpochCleared {
                             checkout_id,
                             epochs: cleared,
                         },
                         ack,
-                    ]))
-                }
+                    ])
+                })
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn on_recovery_preview_result(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        preview_id: EpochId,
-        prefix: CanonicalPath,
-        creates: u64,
-        replaces: u64,
-        deletes: u64,
-        sample: Vec<PreviewChange>,
-    ) -> Result<Reply, MasterError> {
-        let Some(slave) = self.roster.slave_of(&peer).cloned() else {
-            return Ok(Reply::Quiet);
-        };
-        let Some(pending) = self.recovery.pending_previews.remove(&preview_id) else {
-            return Ok(Reply::Quiet);
-        };
-        if pending.source_slave != slave
-            || pending.source_checkout.as_str() != checkout_id
-            || pending.prefix != prefix
-        {
-            return Ok(Reply::Quiet);
-        }
-        self.recovery.completed_previews.insert(
-            preview_id,
-            RecoveryPreview {
-                prefix,
-                source_slave: slave.as_str().to_string(),
-                source_checkout: checkout_id,
-                creates,
-                replaces,
-                deletes,
-                sample,
-            },
-        );
-        Ok(Reply::Quiet)
     }
 
     fn seal_active_recovery(
@@ -1179,32 +723,20 @@ impl Master {
             )
             .map_err(MasterError::index)?;
 
-        let subsumed: Vec<CanonicalPath> = self
-            .recovery
-            .marks
-            .iter()
-            .filter_map(|(other_prefix, other_mark)| {
-                if other_prefix != prefix
-                    && prefix.covers(other_prefix)
-                    && matches!(other_mark, MasterRecoveryMark::Sealed(s) if s.seq < sealed.seq)
-                {
-                    Some(other_prefix.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for other in subsumed {
-            self.recovery.marks.remove(&other);
-        }
+        self.recovery.marks.retain(|other_prefix, other_mark| {
+            !(other_prefix != prefix
+                && prefix.covers(other_prefix)
+                && matches!(other_mark, MasterRecoveryMark::Sealed(s) if s.seq < sealed.seq))
+        });
         self.recovery
             .marks
             .insert(prefix.clone(), MasterRecoveryMark::Sealed(sealed.clone()));
-        self.recovery.source_converged.remove(prefix);
 
         let src_slave = SlaveId::new(source_slave);
         let src_ck = CheckoutName::new(source_checkout);
-        self.recovery.active_claims.remove(&(src_slave.clone(), src_ck.clone()));
+        self.recovery
+            .active_claims
+            .remove(&(src_slave.clone(), src_ck.clone()));
         self.recovery.mark_cleared(
             src_slave,
             src_ck,
@@ -1213,15 +745,8 @@ impl Master {
             sealed.seq,
         );
 
-        let entry = RecoveryEntry {
-            prefix: prefix.clone(),
-            epoch_id: sealed.epoch_id,
-            seq: sealed.seq,
-            kind: WireRecoveryKind::Sealed {
-                sealed_root: sealed.sealed_root,
-            },
-        };
-        self.broadcast_recovery_entry(prefix, |_| entry.clone());
+        let entry = RecoveryEntry::sealed(prefix.clone(), &sealed);
+        self.broadcast_recovery_entries(prefix, |_| vec![entry.clone()]);
         log::info!(
             "recovery sealed {} epoch={} ({})",
             prefix.as_str(),
@@ -1231,10 +756,10 @@ impl Master {
         Ok(sealed)
     }
 
-    fn broadcast_recovery_entry(
+    fn broadcast_recovery_entries(
         &mut self,
         prefix: &CanonicalPath,
-        build: impl Fn(&SlaveId) -> RecoveryEntry,
+        build: impl Fn(&SlaveId) -> Vec<RecoveryEntry>,
     ) {
         let targets: Vec<SlaveId> = self
             .roster
@@ -1248,13 +773,9 @@ impl Master {
             .map(|(id, _)| id.clone())
             .collect();
         for slave_id in targets {
-            let entry = build(&slave_id);
-            self.roster.push_priority(
-                &slave_id,
-                ProtocolMessage::RecoveryState {
-                    entries: vec![entry],
-                },
-            );
+            let entries = build(&slave_id);
+            self.roster
+                .push_priority(&slave_id, ProtocolMessage::RecoveryState { entries });
         }
     }
 
@@ -1262,21 +783,6 @@ impl Master {
         self.pending
             .keys()
             .any(|(_, _, path)| prefixes_overlap(prefix, path))
-    }
-
-    fn drop_non_source_pending(
-        &mut self,
-        prefix: &CanonicalPath,
-        source_slave: &SlaveId,
-        source_checkout: &CheckoutName,
-    ) {
-        let source_peer = self.roster.peer_of(source_slave);
-        self.pending.retain(|(peer, ck, path), _| {
-            if !prefixes_overlap(prefix, path) {
-                return true;
-            }
-            source_peer == Some(*peer) && ck == source_checkout.as_str()
-        });
     }
 
     fn survey_prefix_for_recovery(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
@@ -1288,7 +794,7 @@ impl Master {
             .map_err(MasterError::index)?
             .into_iter()
             .collect();
-        let mut live: BTreeMap<CanonicalPath, FileMetadata> = BTreeMap::new();
+        let mut live = BTreeMap::new();
         if let Some(meta) = collect_path_full(&root_host, indexed.get(prefix))? {
             let is_dir = meta.kind == EntryKind::Dir;
             live.insert(prefix.clone(), meta);
@@ -1316,10 +822,7 @@ impl Master {
         }
 
         let mut rows: Vec<(CanonicalPath, Option<FileMetadata>)> = Vec::new();
-        for path in indexed.keys() {
-            if live.contains_key(path) {
-                continue;
-            }
+        for path in indexed.keys().filter(|p| !live.contains_key(*p)) {
             let host = canonical_to_host(&self.central_root, path);
             if meta::probe_presence(&host).map_err(MasterError::io(&host))? == PathPresence::Gone {
                 rows.push((path.clone(), None));
@@ -1327,23 +830,16 @@ impl Master {
         }
         for (path, found) in &live {
             if indexed.get(path) != Some(found) {
+                self.index_ancestors(path)?;
                 rows.push((path.clone(), Some(found.clone())));
             }
         }
         if !rows.is_empty() {
-            for (path, meta) in &rows {
-                if meta.is_some() {
-                    self.index_ancestors(path)?;
-                }
-            }
-            let changes: Vec<index::LeafChange<'_>> = rows
-                .iter()
-                .map(|(path, meta)| index::LeafChange {
-                    path,
-                    meta: meta.as_ref(),
-                    last_synced: index::LastSynced::AdoptLeaf,
-                })
-                .collect();
+            let changes = rows.iter().map(|(path, meta)| index::LeafChange {
+                path,
+                meta: meta.as_ref(),
+                last_synced: index::LastSynced::AdoptLeaf,
+            });
             self.write_indexes(changes)?;
         }
         Ok(())
@@ -1386,20 +882,20 @@ impl Master {
             }
         }
 
-        let overlapping_active: Vec<CanonicalPath> = self
+        let overlapping: Vec<CanonicalPath> = self
             .recovery
             .marks
             .iter()
-            .filter(|(prefix, mark)| mark.is_recovering() && prefixes_overlap(prefix, &req.prefix))
-            .map(|(prefix, _)| prefix.clone())
+            .filter(|(p, m)| m.is_recovering() && prefixes_overlap(p, &req.prefix))
+            .map(|(p, _)| p.clone())
             .collect();
-        if !overlapping_active.is_empty() {
+        if !overlapping.is_empty() {
             if !req.replace {
                 return Err(RecoveryControlError::OverlappingActive(
-                    overlapping_active[0].as_str().to_string(),
+                    overlapping[0].as_str().to_string(),
                 ));
             }
-            for old_prefix in overlapping_active {
+            for old_prefix in overlapping {
                 let _ = self.abort_recovery(&old_prefix, AbortPolicy::ResumeSteady)?;
             }
         }
@@ -1409,7 +905,6 @@ impl Master {
             _ => None,
         };
         let epoch_id = EpochId::random();
-        let started_at_unix = unix_now();
         let mark = self
             .store
             .allocate_recovery_mark(&req.prefix, |seq| MasterRecoveryMark::Recovering {
@@ -1418,56 +913,52 @@ impl Master {
                 source_slave: req.source_slave.clone(),
                 source_checkout: req.source_checkout.clone(),
                 token: req.token.clone(),
-                hold: req.hold,
                 writes_applied: 0,
                 previous_sealed,
-                started_at_unix,
+                started_at_unix: unix_now(),
             })
             .map_err(MasterError::index)?;
         let seq = mark.seq();
         self.recovery.marks.insert(req.prefix.clone(), mark);
-        self.recovery.source_converged.insert(req.prefix.clone(), false);
 
-        self.drop_non_source_pending(&req.prefix, &source_slave_id, &source_ck_name);
+        let source_peer = self.roster.peer_of(&source_slave_id);
+        self.pending.retain(|(peer, ck, path), _| {
+            !prefixes_overlap(&req.prefix, path)
+                || (source_peer == Some(*peer) && ck == source_ck_name.as_str())
+        });
 
-        let source_already_armed = self.roster.by_slave.get(&source_slave_id).is_some_and(|live| {
-            live.checkouts
-                .get(&source_ck_name)
-                .is_some_and(|central| central.covers(&req.prefix))
-        }) && self.recovery.claim_matches(
-            &source_slave_id,
-            &source_ck_name,
-            &req.prefix,
-            req.token.as_deref(),
-        );
+        let source_already_armed = self
+            .roster
+            .by_slave
+            .get(&source_slave_id)
+            .and_then(|live| live.checkouts.get(&source_ck_name))
+            .is_some_and(|central| central.covers(&req.prefix))
+            && self.recovery.claim_matches(
+                &source_slave_id,
+                &source_ck_name,
+                &req.prefix,
+                req.token.as_deref(),
+            );
         if source_already_armed {
             self.survey_prefix_for_recovery(&req.prefix)?;
         }
 
-        let prefix = req.prefix.clone();
-        let source_checkout_str = req.source_checkout.clone();
-        let hold = req.hold;
-        self.broadcast_recovery_entry(&prefix, |slave_id| {
+        self.broadcast_recovery_entries(&req.prefix, |slave_id| {
             let granted = source_already_armed && slave_id == &source_slave_id;
-            RecoveryEntry {
-                prefix: prefix.clone(),
+            vec![RecoveryEntry::recovering(
+                req.prefix.clone(),
                 epoch_id,
                 seq,
-                kind: WireRecoveryKind::Recovering {
-                    source_checkout: granted.then(|| source_checkout_str.clone()),
-                    hold,
-                },
-            }
+                granted.then(|| req.source_checkout.clone()),
+            )]
         });
 
         log::info!(
-            "recovery started {} epoch={} ({}) source={}:{} armed={}",
+            "recovery started {} epoch={seq} ({}) source={}:{} armed={source_already_armed}",
             req.prefix.as_str(),
-            seq,
             epoch_id.short_hex(),
             req.source_slave,
             req.source_checkout,
-            source_already_armed
         );
         let view = self
             .recovery_status()
@@ -1480,492 +971,69 @@ impl Master {
         })
     }
 
-    pub fn request_recovery_preview(
-        &mut self,
-        prefix: CanonicalPath,
-        source_slave: String,
-        source_checkout: String,
-        token: Option<String>,
-    ) -> Result<EpochId, RecoveryControlError> {
-        let Some(acl) = self.cfg.acl_for_id(&source_slave) else {
-            return Err(RecoveryControlError::UnknownSlave(source_slave));
-        };
-        if !acl.allows_central(&prefix) {
-            return Err(RecoveryControlError::PrefixNotAllowed {
-                slave: source_slave,
-                prefix: prefix.as_str().to_string(),
-            });
-        }
-        let slave_id = SlaveId::new(&source_slave);
-        let ck_name = CheckoutName::new(&source_checkout);
-        let connected_covers = self
-            .roster
-            .by_slave
-            .get(&slave_id)
-            .and_then(|live| live.checkouts.get(&ck_name))
-            .is_some_and(|central| central.covers(&prefix));
-        if !connected_covers {
-            return Err(RecoveryControlError::SourceNotArmed {
-                slave: source_slave,
-                checkout: source_checkout,
-                prefix: prefix.as_str().to_string(),
-            });
-        }
-        let Some(claim) = self
-            .recovery
-            .active_claims
-            .get(&(slave_id.clone(), ck_name.clone()))
-        else {
-            return Err(RecoveryControlError::SourceNotArmed {
-                slave: source_slave,
-                checkout: source_checkout,
-                prefix: prefix.as_str().to_string(),
-            });
-        };
-        if claim.prefix != prefix {
-            return Err(RecoveryControlError::SourceNotArmed {
-                slave: source_slave,
-                checkout: source_checkout,
-                prefix: prefix.as_str().to_string(),
-            });
-        }
-        if let Some(want) = token.as_deref() {
-            if claim.token != want {
-                return Err(RecoveryControlError::TokenMismatch {
-                    slave: source_slave,
-                    checkout: source_checkout,
-                });
-            }
-        }
-
-        self.survey_prefix_for_recovery(&prefix)?;
-        let preview_id = EpochId::random();
-        self.recovery.pending_previews.insert(
-            preview_id,
-            PendingPreview {
-                prefix: prefix.clone(),
-                source_slave: slave_id.clone(),
-                source_checkout: ck_name,
-            },
-        );
-        self.roster.push_priority(
-            &slave_id,
-            ProtocolMessage::RecoveryState {
-                entries: vec![RecoveryEntry {
-                    prefix,
-                    epoch_id: preview_id,
-                    seq: 0,
-                    kind: WireRecoveryKind::Preview {
-                        preview_id,
-                        source_checkout,
-                    },
-                }],
-            },
-        );
-        Ok(preview_id)
-    }
-
-    pub fn take_recovery_preview(&mut self, preview_id: EpochId) -> Option<RecoveryPreview> {
-        self.recovery.completed_previews.remove(&preview_id)
-    }
-
-    pub fn finish_recovery(
-        &mut self,
-        prefix: &CanonicalPath,
-    ) -> Result<MasterRecoveryView, RecoveryControlError> {
-        let Some(MasterRecoveryMark::Recovering { .. }) = self.recovery.marks.get(prefix) else {
-            return Err(RecoveryControlError::NotRecovering(
-                prefix.as_str().to_string(),
-            ));
-        };
-        if self.has_pending_overlapping(prefix) {
-            return Err(RecoveryControlError::NotConverged {
-                prefix: prefix.as_str().to_string(),
-                reason: "pending bulk transfers still in flight".into(),
-            });
-        }
-        if !self
-            .recovery
-            .source_converged
-            .get(prefix)
-            .copied()
-            .unwrap_or(false)
-        {
-            return Err(RecoveryControlError::NotConverged {
-                prefix: prefix.as_str().to_string(),
-                reason: "authoritative slave root does not match central yet".into(),
-            });
-        }
-        let sealed_root = index::subtree_root_opt(&self.store, &CheckoutId::master(), prefix)
-            .map_err(MasterError::index)?;
-        self.seal_active_recovery(prefix, sealed_root)?;
-        Ok(self
-            .recovery_status()
-            .into_iter()
-            .find(|v| &v.prefix == prefix)
-            .expect("sealed recovery view"))
-    }
-
     pub fn abort_recovery(
         &mut self,
         prefix: &CanonicalPath,
         policy: AbortPolicy,
     ) -> Result<String, RecoveryControlError> {
-        let Some(MasterRecoveryMark::Recovering {
-            seq,
-            epoch_id,
-            writes_applied,
-            previous_sealed,
-            ..
-        }) = self.recovery.marks.get(prefix).cloned()
-        else {
-            if matches!(
-                self.store.recovery_mark(prefix).map_err(MasterError::index)?,
-                Some(MasterRecoveryMark::Replacing { .. })
-            ) {
-                self.store
-                    .delete_recovery_mark(prefix)
-                    .map_err(MasterError::index)?;
-                self.recovery.marks.remove(prefix);
-                return Ok(format!(
-                    "cleared interrupted restore mark on {}",
-                    prefix.as_str()
-                ));
-            }
-            return Err(RecoveryControlError::NotRecovering(
-                prefix.as_str().to_string(),
-            ));
+        let mark = match self.recovery.marks.get(prefix).cloned() {
+            Some(m @ MasterRecoveryMark::Recovering { .. }) => Some(m),
+            _ => self.store.recovery_mark(prefix).map_err(MasterError::index)?,
         };
-
-        if writes_applied > 0 && policy == AbortPolicy::CleanOnly {
-            return Err(RecoveryControlError::PartialAbortNeedsPolicy {
-                prefix: prefix.as_str().to_string(),
-                writes: writes_applied,
-            });
-        }
-
-        self.pending.retain(|_, row| {
-            !matches!(&row.extra.recovery_epoch, Some((_, id)) if *id == epoch_id)
-        });
-        self.recovery.source_converged.remove(prefix);
-
-        if writes_applied > 0 && policy == AbortPolicy::SealPartial {
-            let sealed_root = index::subtree_root_opt(&self.store, &CheckoutId::master(), prefix)
-                .map_err(MasterError::index)?;
-            let sealed = SealedEpoch {
-                seq,
-                epoch_id,
-                sealed_root,
-                sealed_at_unix: unix_now(),
-            };
-            self.store
-                .seal_recovery_epoch(prefix, &sealed, None)
-                .map_err(MasterError::index)?;
-            self.recovery
-                .marks
-                .insert(prefix.clone(), MasterRecoveryMark::Sealed(sealed.clone()));
-            let abort_entry = RecoveryEntry {
-                prefix: prefix.clone(),
-                epoch_id,
-                seq,
-                kind: WireRecoveryKind::Aborted,
-            };
-            let sealed_entry = RecoveryEntry {
-                prefix: prefix.clone(),
-                epoch_id,
-                seq,
-                kind: WireRecoveryKind::Sealed { sealed_root },
-            };
-            let targets: Vec<SlaveId> = self
-                .roster
-                .by_slave
-                .iter()
-                .filter(|(_, live)| {
-                    live.checkouts
-                        .values()
-                        .any(|central| prefixes_overlap(central, prefix))
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            for slave_id in targets {
-                self.roster.push_priority(
-                    &slave_id,
-                    ProtocolMessage::RecoveryState {
-                        entries: vec![abort_entry.clone(), sealed_entry.clone()],
-                    },
-                );
+        let outcome = apply_abort_to_store(&self.store, prefix, mark, policy)?;
+        match &outcome {
+            AbortOutcome::ClearedReplacing => {
+                self.recovery.marks.remove(prefix);
             }
-            log::warn!(
-                "recovery aborted with --seal-partial {} epoch={} ({writes_applied} writes)",
-                prefix.as_str(),
-                seq
-            );
-            return Ok(format!(
-                "sealed partial recovery on {} at epoch {} ({writes_applied} writes applied)",
-                prefix.as_str(),
-                seq
-            ));
-        }
-
-        match previous_sealed {
-            Some(prev) => {
-                self.store
-                    .put_recovery_mark(prefix, &MasterRecoveryMark::Sealed(prev.clone()))
-                    .map_err(MasterError::index)?;
-                self.recovery
-                    .marks
-                    .insert(prefix.clone(), MasterRecoveryMark::Sealed(prev.clone()));
-                let abort_entry = RecoveryEntry {
-                    prefix: prefix.clone(),
-                    epoch_id,
-                    seq,
-                    kind: WireRecoveryKind::Aborted,
-                };
-                let restore_prev = RecoveryEntry {
-                    prefix: prefix.clone(),
-                    epoch_id: prev.epoch_id,
-                    seq: prev.seq,
-                    kind: WireRecoveryKind::Sealed {
-                        sealed_root: prev.sealed_root,
-                    },
-                };
-                let targets: Vec<SlaveId> = self
-                    .roster
-                    .by_slave
-                    .iter()
-                    .filter(|(_, live)| {
-                        live.checkouts
-                            .values()
-                            .any(|central| prefixes_overlap(central, prefix))
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for slave_id in targets {
-                    self.roster.push_priority(
-                        &slave_id,
-                        ProtocolMessage::RecoveryState {
-                            entries: vec![abort_entry.clone(), restore_prev.clone()],
-                        },
+            AbortOutcome::Transition {
+                aborted_seq,
+                aborted_epoch_id,
+                writes_applied,
+                next_sealed,
+                sealed_partial,
+            } => {
+                self.pending.retain(|_, row| {
+                    !matches!(
+                        row.extra.authority,
+                        WriteAuthority::Recovery { epoch_id: id, .. } if id == *aborted_epoch_id
+                    )
+                });
+                let mut entries = vec![RecoveryEntry::aborted(
+                    prefix.clone(),
+                    *aborted_epoch_id,
+                    *aborted_seq,
+                )];
+                match next_sealed {
+                    Some(sealed) => {
+                        self.recovery
+                            .marks
+                            .insert(prefix.clone(), MasterRecoveryMark::Sealed(sealed.clone()));
+                        entries.push(RecoveryEntry::sealed(prefix.clone(), sealed));
+                    }
+                    None => {
+                        self.recovery.marks.remove(prefix);
+                    }
+                }
+                self.broadcast_recovery_entries(prefix, |_| entries.clone());
+                if *sealed_partial {
+                    log::warn!(
+                        "recovery aborted with --seal-partial {} epoch={aborted_seq} ({writes_applied} writes)",
+                        prefix.as_str(),
+                    );
+                } else {
+                    log::info!(
+                        "recovery aborted {} epoch={aborted_seq} writes_applied={writes_applied}",
+                        prefix.as_str(),
                     );
                 }
             }
-            None => {
-                self.store
-                    .delete_recovery_mark(prefix)
-                    .map_err(MasterError::index)?;
-                self.recovery.marks.remove(prefix);
-                let abort_entry = RecoveryEntry {
-                    prefix: prefix.clone(),
-                    epoch_id,
-                    seq,
-                    kind: WireRecoveryKind::Aborted,
-                };
-                self.broadcast_recovery_entry(prefix, |_| abort_entry.clone());
-            }
         }
-        log::info!(
-            "recovery aborted {} epoch={} writes_applied={}",
-            prefix.as_str(),
-            seq,
-            writes_applied
-        );
-        Ok(format!(
-            "aborted recovery on {} (epoch {}, {} writes applied)",
-            prefix.as_str(),
-            seq,
-            writes_applied
-        ))
+        Ok(outcome.message(prefix))
     }
 
     pub fn recovery_status(&self) -> Vec<MasterRecoveryView> {
-        let persisted_slaves = self.store.list_slave_epochs().unwrap_or_default();
-        let mut out = Vec::with_capacity(self.recovery.marks.len());
-        for (prefix, mark) in &self.recovery.marks {
-            let pending_bulks = self
-                .pending
-                .keys()
-                .filter(|(_, _, path)| prefixes_overlap(prefix, path))
-                .count();
-            let active_wipes = 0;
-            let (seq, epoch_id, phase, source_slave, source_checkout, hold, writes_applied) =
-                match mark {
-                    MasterRecoveryMark::Recovering {
-                        seq,
-                        epoch_id,
-                        source_slave,
-                        source_checkout,
-                        token,
-                        hold,
-                        writes_applied,
-                        ..
-                    } => {
-                        let s_id = SlaveId::new(source_slave.as_str());
-                        let s_ck = CheckoutName::new(source_checkout.as_str());
-                        let armed = self.roster.by_slave.contains_key(&s_id)
-                            && self.recovery.claim_matches(
-                                &s_id,
-                                &s_ck,
-                                prefix,
-                                token.as_deref(),
-                            );
-                        let converged = self
-                            .recovery
-                            .source_converged
-                            .get(prefix)
-                            .copied()
-                            .unwrap_or(false)
-                            && pending_bulks == 0
-                            && active_wipes == 0;
-                        let phase = if !armed {
-                            RecoveryPhaseView::WaitingForSource
-                        } else if converged {
-                            RecoveryPhaseView::Converged
-                        } else {
-                            RecoveryPhaseView::Syncing
-                        };
-                        (
-                            *seq,
-                            *epoch_id,
-                            phase,
-                            Some(source_slave.clone()),
-                            Some(source_checkout.clone()),
-                            *hold,
-                            *writes_applied,
-                        )
-                    }
-                    MasterRecoveryMark::Replacing { seq, epoch_id } => (
-                        *seq,
-                        *epoch_id,
-                        RecoveryPhaseView::Surveying,
-                        None,
-                        None,
-                        false,
-                        0,
-                    ),
-                    MasterRecoveryMark::Sealed(s) => (
-                        s.seq,
-                        s.epoch_id,
-                        RecoveryPhaseView::Sealed,
-                        None,
-                        None,
-                        false,
-                        0,
-                    ),
-                };
-
-            let mut slaves = Vec::new();
-            for acl in self.cfg.slaves() {
-                let covers_any = acl
-                    .allowed_prefixes()
-                    .iter()
-                    .any(|allowed| prefixes_overlap(allowed, prefix));
-                if !covers_any {
-                    continue;
-                }
-                let sid = SlaveId::new(acl.id());
-                let live = self.roster.by_slave.get(&sid);
-                let connected = live.is_some();
-                let is_source = source_slave.as_deref() == Some(acl.id());
-                let role = if is_source { "source" } else { "follower" }.to_string();
-
-                let mut cleared_seq = persisted_slaves
-                    .iter()
-                    .filter(|(s, _, p, _)| s == acl.id() && p == prefix)
-                    .map(|(_, _, _, rec)| rec.seq)
-                    .max();
-                let mut quarantined = false;
-                let mut all_overlapping_cleared = false;
-                let mut has_overlapping_checkout = false;
-
-                if let Some(live) = live {
-                    all_overlapping_cleared = true;
-                    for (ck, central) in &live.checkouts {
-                        if !prefixes_overlap(central, prefix) {
-                            continue;
-                        }
-                        has_overlapping_checkout = true;
-                        let key = (sid.clone(), ck.clone());
-                        if self
-                            .recovery
-                            .session_quarantined
-                            .get(&key)
-                            .is_some_and(|set| set.contains(prefix))
-                        {
-                            quarantined = true;
-                        }
-                        if let Some(rec) = self
-                            .recovery
-                            .session_cleared
-                            .get(&key)
-                            .and_then(|map| map.get(prefix))
-                        {
-                            cleared_seq = Some(cleared_seq.map_or(rec.1, |c| c.max(rec.1)));
-                        }
-                        if !self
-                            .recovery
-                            .is_cleared(&sid, ck, prefix, epoch_id, seq)
-                        {
-                            all_overlapping_cleared = false;
-                        }
-                    }
-                }
-
-                let state = if is_source {
-                    match phase {
-                        RecoveryPhaseView::WaitingForSource => {
-                            if connected {
-                                "connected (waiting for `recover push`)".into()
-                            } else {
-                                "offline (waiting for source)".into()
-                            }
-                        }
-                        RecoveryPhaseView::Converged => "converged (held)".into(),
-                        _ => "pushing".into(),
-                    }
-                } else if !connected {
-                    if cleared_seq == Some(seq) && matches!(mark, MasterRecoveryMark::Sealed(_)) {
-                        "offline (converged)".into()
-                    } else {
-                        "offline (fenced on reconnect)".into()
-                    }
-                } else if !has_overlapping_checkout {
-                    "connected (no overlapping checkout)".into()
-                } else if quarantined {
-                    "quarantined (non-empty fresh checkout; run `recover adopt-central`)".into()
-                } else if matches!(mark, MasterRecoveryMark::Recovering { .. }) {
-                    "fenced (receiving fanout)".into()
-                } else if all_overlapping_cleared {
-                    "converged".into()
-                } else {
-                    "converging (fenced)".into()
-                };
-
-                slaves.push(SlaveConvergenceView {
-                    slave_id: acl.id().to_string(),
-                    connected,
-                    role,
-                    state,
-                    cleared_seq,
-                    quarantined,
-                });
-            }
-            slaves.sort_by(|a, b| a.slave_id.cmp(&b.slave_id));
-
-            out.push(MasterRecoveryView {
-                prefix: prefix.clone(),
-                seq,
-                epoch_id,
-                phase,
-                source_slave,
-                source_checkout,
-                hold,
-                writes_applied,
-                pending_bulks,
-                active_wipes,
-                slaves,
-            });
-        }
-        out
+        let persisted = self.store.list_slave_epochs().unwrap_or_default();
+        build_master_views(&self.cfg, &self.recovery.marks, &persisted, Some(self))
     }
 
     pub fn active_recovery_summary(&self) -> Option<String> {
@@ -1973,15 +1041,162 @@ impl Master {
     }
 }
 
-enum RecoveryDeleteClass {
-    Reply(ProtocolMessage),
-    Accepted {
-        recovery_prefix: CanonicalPath,
-        path: CanonicalPath,
-        previous: FileMetadata,
-        accept: ProtocolMessage,
-        origin: Origin,
-    },
+fn build_master_views(
+    cfg: &LoadedMaster,
+    marks: &BTreeMap<CanonicalPath, MasterRecoveryMark>,
+    persisted_slaves: &[(String, String, CanonicalPath, SlaveEpochRecord)],
+    master: Option<&Master>,
+) -> Vec<MasterRecoveryView> {
+    marks
+        .iter()
+        .map(|(prefix, mark)| {
+            let pending_bulks = master.map_or(0, |m| {
+                m.pending
+                    .keys()
+                    .filter(|(_, _, path)| prefixes_overlap(prefix, path))
+                    .count()
+            });
+            let (seq, epoch_id, phase, source_slave, source_checkout, writes_applied) = match mark {
+                MasterRecoveryMark::Recovering {
+                    seq,
+                    epoch_id,
+                    source_slave,
+                    source_checkout,
+                    token,
+                    writes_applied,
+                    ..
+                } => {
+                    let armed = master.is_some_and(|m| {
+                        let sid = SlaveId::new(source_slave.as_str());
+                        let ck = CheckoutName::new(source_checkout.as_str());
+                        m.roster.by_slave.contains_key(&sid)
+                            && m.recovery
+                                .claim_matches(&sid, &ck, prefix, token.as_deref())
+                    });
+                    let phase = if armed {
+                        RecoveryPhaseView::Syncing
+                    } else {
+                        RecoveryPhaseView::WaitingForSource
+                    };
+                    (
+                        *seq,
+                        *epoch_id,
+                        phase,
+                        Some(source_slave.clone()),
+                        Some(source_checkout.clone()),
+                        *writes_applied,
+                    )
+                }
+                MasterRecoveryMark::Replacing { seq, epoch_id } => {
+                    (*seq, *epoch_id, RecoveryPhaseView::Surveying, None, None, 0)
+                }
+                MasterRecoveryMark::Sealed(s) => (
+                    s.seq,
+                    s.epoch_id,
+                    RecoveryPhaseView::Sealed,
+                    None,
+                    None,
+                    0,
+                ),
+            };
+
+            let mut slaves: Vec<SlaveConvergenceView> = cfg
+                .slaves()
+                .iter()
+                .filter(|acl| {
+                    acl.allowed_prefixes()
+                        .iter()
+                        .any(|p| prefixes_overlap(p, prefix))
+                })
+                .map(|acl| {
+                    let sid = SlaveId::new(acl.id());
+                    let live = master.and_then(|m| m.roster.by_slave.get(&sid));
+                    let connected = live.is_some();
+                    let is_source = source_slave.as_deref() == Some(acl.id());
+                    let mut cleared_seq = persisted_slaves
+                        .iter()
+                        .filter(|(s, _, p, _)| s == acl.id() && p == prefix)
+                        .map(|(_, _, _, rec)| rec.seq)
+                        .max();
+                    let (mut quarantined, mut has_overlap, mut all_cleared) =
+                        (false, false, connected);
+                    if let (Some(m), Some(live)) = (master, live) {
+                        for (ck, central) in &live.checkouts {
+                            if !prefixes_overlap(central, prefix) {
+                                continue;
+                            }
+                            has_overlap = true;
+                            let key = (sid.clone(), ck.clone());
+                            quarantined |= m
+                                .recovery
+                                .session_quarantined
+                                .get(&key)
+                                .is_some_and(|set| set.contains(prefix));
+                            if let Some(&(_, s)) = m
+                                .recovery
+                                .session_cleared
+                                .get(&key)
+                                .and_then(|map| map.get(prefix))
+                            {
+                                cleared_seq = Some(cleared_seq.map_or(s, |c| c.max(s)));
+                            }
+                            all_cleared &= m.recovery.is_cleared(&sid, ck, prefix, epoch_id, seq);
+                        }
+                    }
+                    let state = if is_source {
+                        match (master.is_some(), phase, connected) {
+                            (false, _, _) => "offline (source)",
+                            (true, RecoveryPhaseView::WaitingForSource, true) => {
+                                "connected (waiting for `recover push`)"
+                            }
+                            (true, RecoveryPhaseView::WaitingForSource, false) => {
+                                "offline (waiting for source)"
+                            }
+                            _ => "pushing",
+                        }
+                    } else if !connected {
+                        if cleared_seq == Some(seq) && matches!(mark, MasterRecoveryMark::Sealed(_))
+                        {
+                            "offline (converged)"
+                        } else {
+                            "offline (fenced on reconnect)"
+                        }
+                    } else if !has_overlap {
+                        "connected (no overlapping checkout)"
+                    } else if quarantined {
+                        "quarantined (non-empty fresh checkout; run `recover adopt-central`)"
+                    } else if mark.is_recovering() {
+                        "fenced (receiving fanout)"
+                    } else if all_cleared {
+                        "converged"
+                    } else {
+                        "converging (fenced)"
+                    };
+                    SlaveConvergenceView {
+                        slave_id: acl.id().to_string(),
+                        connected,
+                        role: if is_source { "source" } else { "follower" }.into(),
+                        state: state.into(),
+                        cleared_seq,
+                        quarantined,
+                    }
+                })
+                .collect();
+            slaves.sort_by(|a, b| a.slave_id.cmp(&b.slave_id));
+
+            MasterRecoveryView {
+                prefix: prefix.clone(),
+                seq,
+                epoch_id,
+                phase,
+                source_slave,
+                source_checkout,
+                writes_applied,
+                pending_bulks,
+                slaves,
+            }
+        })
+        .collect()
 }
 
 fn collect_path_full(

@@ -165,7 +165,7 @@ fn write_slave_config(
 }
 
 #[test]
-fn live_online_recovery_cli_dry_run_wait_propagation_and_fresh_quarantine() {
+fn live_online_recovery_cli_wait_propagation_and_fresh_quarantine() {
     let sandbox = SyncSandbox::new();
     let master_key = sandbox.path().join("master/master.key");
     let alice_key = sandbox.slave_root("dev-alice").join("slave.key");
@@ -319,28 +319,6 @@ fn live_online_recovery_cli_dry_run_wait_propagation_and_fresh_quarantine() {
     assert!(!alice_local.join("junk.txt").exists());
     fs::write(alice_local.join("alice_only.txt"), b"from-alice").unwrap();
     sleep(Duration::from_millis(250));
-
-    let preview_out = run_ok(&[
-        "recover",
-        "start",
-        "--config",
-        master_cfg_path.to_str().unwrap(),
-        "--slave",
-        "dev-alice",
-        "--checkout",
-        "src",
-        "--prefix",
-        "/src",
-        "--token",
-        &token,
-        "--dry-run",
-    ]);
-    assert!(
-        preview_out.contains("creates: 1") && preview_out.contains("replaces: 1"),
-        "unexpected preview output:\n{preview_out}"
-    );
-    assert_eq!(fs::read(central_src.join("shared.txt")).unwrap(), b"v2-corrupt");
-    assert!(!central_src.join("alice_only.txt").exists());
 
     let start_out = run_ok(&[
         "recover",

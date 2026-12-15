@@ -1,28 +1,23 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::config::LoadedSlave;
 use crate::crawl::STEP_BUDGET;
 use crate::index;
-use crate::merkle::{DirChild, file_node};
+use crate::merkle::file_node;
 use crate::meta::EntryKind;
-use crate::path::{
-    CanonicalPath, EntryName, canonical_to_host, is_reserved_root_entry, join_central,
-    strip_central,
-};
+use crate::path::{CanonicalPath, canonical_to_host, is_reserved_root_entry, strip_central};
 use crate::protocol::ProtocolMessage;
-use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
 use crate::recovery::{
     AppliedEpochEntry, AppliedEpochRecord, CheckoutEpochReport, ClearedEpoch, EpochId,
-    PreviewAction, PreviewChange, RecoveryClaim, RecoveryEntry, SlaveCheckoutRecoveryView,
-    SourceRecovery, WireRecoveryKind, prefixes_overlap, random_token, valid_token,
+    RecoveryClaim, RecoveryEntry, SlaveCheckoutRecoveryView, SourceRecovery, WireRecoveryKind,
+    prefixes_overlap, random_token, valid_token,
 };
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, RedbStorage};
 
-use super::{Reply, Slave, SlaveError, is_reserved};
-
-const MAX_PREVIEW_SAMPLE: usize = 200;
+use super::{Reply, Slave, SlaveError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutboundMode {
@@ -31,31 +26,73 @@ pub(super) enum OutboundMode {
     Suppress,
 }
 
-pub(super) struct ActivePreview {
-    pub(super) preview_id: EpochId,
-    pub(super) prefix: CanonicalPath,
-    pub(super) waiting_for_rescan: bool,
-    pub(super) in_flight_dirs: usize,
-    pub(super) creates: u64,
-    pub(super) replaces: u64,
-    pub(super) deletes: u64,
-    pub(super) sample: Vec<PreviewChange>,
+fn applied_epoch_entries(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+) -> Result<Vec<AppliedEpochEntry>, SlaveError> {
+    Ok(store
+        .list_applied_recovery(ck)
+        .map_err(SlaveError::index)?
+        .into_iter()
+        .map(|(prefix, rec)| AppliedEpochEntry {
+            prefix,
+            epoch_id: rec.epoch_id,
+            seq: rec.seq,
+        })
+        .collect())
 }
 
-impl ActivePreview {
-    fn record(&mut self, action: PreviewAction, path: CanonicalPath) {
-        match action {
-            PreviewAction::Create => self.creates = self.creates.saturating_add(1),
-            PreviewAction::Replace => self.replaces = self.replaces.saturating_add(1),
-            PreviewAction::Delete => self.deletes = self.deletes.saturating_add(1),
-        }
-        if self.sample.len() < MAX_PREVIEW_SAMPLE {
-            self.sample.push(PreviewChange { action, path });
-        }
+/// Build recovery status views directly from a slave config and optional persisted cache while offline.
+pub fn offline_recovery_status(
+    cfg: &LoadedSlave,
+    store: Option<&RedbStorage>,
+) -> Result<Vec<SlaveCheckoutRecoveryView>, SlaveError> {
+    let mut out = Vec::with_capacity(cfg.checkouts().len());
+    for ck in cfg.checkouts() {
+        let (source, applied_epochs) = match store {
+            Some(store) => (
+                store.source_recovery(ck.id()).map_err(SlaveError::index)?,
+                applied_epoch_entries(store, ck.id())?,
+            ),
+            None => (None, Vec::new()),
+        };
+        out.push(SlaveCheckoutRecoveryView {
+            checkout_id: ck.id().as_str().to_string(),
+            central: ck.central().clone(),
+            source,
+            fenced_prefixes: Vec::new(),
+            quarantined_prefixes: Vec::new(),
+            applied_epochs,
+        });
     }
+    out.sort_by(|a, b| a.checkout_id.cmp(&b.checkout_id));
+    Ok(out)
 }
 
 impl Slave {
+    fn record_outbound(&mut self, msgs: Vec<ProtocolMessage>) -> Vec<ProtocolMessage> {
+        for msg in &msgs {
+            self.status.outbound(None, msg);
+        }
+        msgs
+    }
+
+    fn fence_checkout(&mut self, checkout_id: &str, entry: RecoveryEntry) -> Result<(), SlaveError> {
+        self.outbound.clear_under(checkout_id, &entry.prefix);
+        let checkout = self.checkout_mut(checkout_id)?;
+        if let Some(slot) = checkout
+            .recovery_fences
+            .iter_mut()
+            .find(|e| e.prefix == entry.prefix)
+        {
+            *slot = entry;
+        } else {
+            checkout.recovery_fences.push(entry);
+        }
+        checkout.last_reported_convergence.clear();
+        Ok(())
+    }
+
     /// Build an `EpochReport` announcing this slave's persisted applied epochs,
     /// quarantined prefixes, and any locally armed authoritative source claims.
     pub fn epoch_report(&self) -> ProtocolMessage {
@@ -68,23 +105,12 @@ impl Slave {
             if self.denied_centrals.contains(&checkout.central) {
                 continue;
             }
-            let applied = self
-                .store
-                .list_applied_recovery(&checkout.id)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(prefix, rec)| AppliedEpochEntry {
-                    prefix,
-                    epoch_id: rec.epoch_id,
-                    seq: rec.seq,
-                })
-                .collect();
             let mut quarantined: Vec<CanonicalPath> =
                 checkout.quarantined_prefixes.iter().cloned().collect();
             quarantined.sort();
             checkouts.push(CheckoutEpochReport {
                 checkout_id: id.clone(),
-                applied,
+                applied: applied_epoch_entries(&self.store, &checkout.id).unwrap_or_default(),
                 quarantined_prefixes: quarantined,
             });
             if let Some(sr) = &checkout.source_recovery {
@@ -111,20 +137,17 @@ impl Slave {
         let prefix = prefix.unwrap_or_else(|| central.clone());
         if !central.covers(&prefix) {
             return Err(SlaveError::InvalidRecovery(format!(
-                "prefix {} is outside checkout {} central {}",
+                "prefix {} is outside checkout {checkout_id} central {}",
                 prefix.as_str(),
-                checkout_id,
                 central.as_str()
             )));
         }
         let token = match token {
+            Some(tok) if valid_token(&tok) => tok,
             Some(tok) => {
-                if !valid_token(&tok) {
-                    return Err(SlaveError::InvalidRecovery(format!(
-                        "invalid recovery token {tok}"
-                    )));
-                }
-                tok
+                return Err(SlaveError::InvalidRecovery(format!(
+                    "invalid recovery token {tok}"
+                )));
             }
             None => random_token(),
         };
@@ -137,28 +160,21 @@ impl Slave {
         self.store
             .put_source_recovery(&ck, &sr)
             .map_err(SlaveError::index)?;
-
         self.clear_pending_under(checkout_id, &prefix);
         self.outbound.clear_under(checkout_id, &prefix);
 
         let checkout = self.checkout_mut(checkout_id)?;
         checkout.source_recovery = Some(sr.clone());
-        checkout.active_source_epoch = None;
-        checkout.source_rescan_ready = false;
-        checkout.pending_recovery_ops.clear();
-        checkout.preview_walk = None;
-        checkout.last_reported_convergence.clear();
+        checkout.clear_source_runtime();
         checkout
             .quarantined_prefixes
             .retain(|q| !prefixes_overlap(&prefix, q));
 
-        let mut out = Vec::new();
-        if self.subscribed {
-            out.push(self.epoch_report());
-        }
-        for msg in &out {
-            self.status.outbound(None, msg);
-        }
+        let out = if self.subscribed {
+            self.record_outbound(vec![self.epoch_report()])
+        } else {
+            Vec::new()
+        };
         Ok((sr, out))
     }
 
@@ -176,25 +192,17 @@ impl Slave {
         {
             let checkout = self.checkout_mut(checkout_id)?;
             checkout.source_recovery = None;
-            checkout.active_source_epoch = None;
-            checkout.source_rescan_ready = false;
-            checkout.pending_recovery_ops.clear();
-            checkout.preview_walk = None;
-            checkout.last_reported_convergence.clear();
+            checkout.clear_source_runtime();
         }
         let mut out = Vec::new();
         if self.subscribed {
             out.push(self.epoch_report());
-            let convergence = self.maybe_emit_convergence_reports()?;
-            out.extend(convergence);
+            out.extend(self.maybe_emit_convergence_reports()?);
             if !self.is_central_covered_by_recovery(checkout_id) {
                 out.push(self.root_report(checkout_id, &ck, &central)?);
             }
         }
-        for msg in &out {
-            self.status.outbound(None, msg);
-        }
-        Ok((had, out))
+        Ok((had, self.record_outbound(out)))
     }
 
     /// Release quarantine on `checkout_id` (optionally scoped to `prefix`) and
@@ -206,15 +214,12 @@ impl Slave {
         sidecar: bool,
     ) -> Result<(usize, Vec<ProtocolMessage>), SlaveError> {
         let checkout = self.checkout_mut(checkout_id)?;
-        let released: Vec<CanonicalPath> = match &prefix {
-            Some(target) => checkout
-                .quarantined_prefixes
-                .iter()
-                .filter(|q| *q == target || prefixes_overlap(target, q))
-                .cloned()
-                .collect(),
-            None => checkout.quarantined_prefixes.iter().cloned().collect(),
-        };
+        let released: Vec<CanonicalPath> = checkout
+            .quarantined_prefixes
+            .iter()
+            .filter(|q| prefix.as_ref().is_none_or(|t| *q == t || prefixes_overlap(t, q)))
+            .cloned()
+            .collect();
         for p in &released {
             checkout.quarantined_prefixes.remove(p);
             if !sidecar {
@@ -228,49 +233,35 @@ impl Slave {
             out.push(self.epoch_report());
             out.extend(self.maybe_emit_convergence_reports()?);
         }
-        for msg in &out {
-            self.status.outbound(None, msg);
-        }
-        Ok((released.len(), out))
+        Ok((released.len(), self.record_outbound(out)))
     }
 
     pub fn recovery_status(&self) -> Vec<SlaveCheckoutRecoveryView> {
-        let mut out = Vec::new();
-        for id in self.sorted_checkout_ids() {
-            let Some(checkout) = self.checkouts.get(&id) else {
-                continue;
-            };
-            let mut fenced_prefixes: Vec<(CanonicalPath, u64)> = checkout
-                .recovery_fences
-                .iter()
-                .map(|e| (e.prefix.clone(), e.seq))
-                .collect();
-            fenced_prefixes.sort();
-            fenced_prefixes.dedup();
-            let mut quarantined_prefixes: Vec<CanonicalPath> =
-                checkout.quarantined_prefixes.iter().cloned().collect();
-            quarantined_prefixes.sort();
-            let applied_epochs = self
-                .store
-                .list_applied_recovery(&checkout.id)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(prefix, rec)| AppliedEpochEntry {
-                    prefix,
-                    epoch_id: rec.epoch_id,
-                    seq: rec.seq,
+        self.sorted_checkout_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let checkout = self.checkouts.get(&id)?;
+                let mut fenced_prefixes: Vec<_> = checkout
+                    .recovery_fences
+                    .iter()
+                    .map(|e| (e.prefix.clone(), e.seq))
+                    .collect();
+                fenced_prefixes.sort();
+                fenced_prefixes.dedup();
+                let mut quarantined_prefixes: Vec<_> =
+                    checkout.quarantined_prefixes.iter().cloned().collect();
+                quarantined_prefixes.sort();
+                Some(SlaveCheckoutRecoveryView {
+                    checkout_id: id,
+                    central: checkout.central.clone(),
+                    source: checkout.source_recovery.clone(),
+                    fenced_prefixes,
+                    quarantined_prefixes,
+                    applied_epochs: applied_epoch_entries(&self.store, &checkout.id)
+                        .unwrap_or_default(),
                 })
-                .collect();
-            out.push(SlaveCheckoutRecoveryView {
-                checkout_id: id,
-                central: checkout.central.clone(),
-                source: checkout.source_recovery.clone(),
-                fenced_prefixes,
-                quarantined_prefixes,
-                applied_epochs,
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     pub fn active_recovery_summary(&self) -> Option<String> {
@@ -297,32 +288,26 @@ impl Slave {
                     let state = match fence.kind {
                         WireRecoveryKind::Recovering { .. } => "fenced",
                         WireRecoveryKind::Sealed { .. } => "converging",
-                        _ => continue,
+                        WireRecoveryKind::Aborted => continue,
                     };
                     parts.push(format!("{id}:{}({state})", fence.prefix.as_str()));
                 }
             }
         }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join(","))
-        }
+        (!parts.is_empty()).then(|| parts.join(","))
     }
 
     pub(super) fn is_source_shielded(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout
-                .source_recovery
+        self.checkouts.get(checkout_id).is_some_and(|ck| {
+            ck.source_recovery
                 .as_ref()
                 .is_some_and(|sr| prefixes_overlap(&sr.prefix, path))
         })
     }
 
     pub(super) fn is_quarantined(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout
-                .quarantined_prefixes
+        self.checkouts.get(checkout_id).is_some_and(|ck| {
+            ck.quarantined_prefixes
                 .iter()
                 .any(|q| prefixes_overlap(q, path))
         })
@@ -333,20 +318,18 @@ impl Slave {
     }
 
     pub(super) fn is_fenced_follower(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout
-                .recovery_fences
+        self.checkouts.get(checkout_id).is_some_and(|ck| {
+            ck.recovery_fences
                 .iter()
-                .any(|entry| prefixes_overlap(&entry.prefix, path))
+                .any(|e| prefixes_overlap(&e.prefix, path))
         })
     }
 
     pub(super) fn suppress_sidecar(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout
-                .no_sidecar_prefixes
+        self.checkouts.get(checkout_id).is_some_and(|ck| {
+            ck.no_sidecar_prefixes
                 .iter()
-                .any(|p| p.covers(path) || path.covers(p))
+                .any(|p| prefixes_overlap(p, path))
         })
     }
 
@@ -364,7 +347,7 @@ impl Slave {
     pub(super) fn source_rescan_ready(&self, checkout_id: &str) -> bool {
         self.checkouts
             .get(checkout_id)
-            .is_some_and(|checkout| checkout.source_rescan_ready)
+            .is_some_and(|c| c.source_rescan_ready)
     }
 
     pub(super) fn outbound_mode(&self, checkout_id: &str, path: &CanonicalPath) -> OutboundMode {
@@ -373,43 +356,31 @@ impl Slave {
         };
         if let Some(sr) = &checkout.source_recovery {
             if sr.prefix.covers(path) {
-                if let Some((epoch_id, _)) = checkout.active_source_epoch {
-                    return OutboundMode::RecoveryPush(epoch_id);
-                }
-                return OutboundMode::Suppress;
+                return checkout
+                    .active_source_epoch
+                    .map_or(OutboundMode::Suppress, |(id, _)| {
+                        OutboundMode::RecoveryPush(id)
+                    });
             }
             if prefixes_overlap(&sr.prefix, path) {
                 return OutboundMode::Suppress;
             }
         }
         if self.is_quarantined(checkout_id, path) || self.is_fenced_follower(checkout_id, path) {
-            return OutboundMode::Suppress;
+            OutboundMode::Suppress
+        } else {
+            OutboundMode::Steady
         }
-        OutboundMode::Steady
     }
 
     pub(super) fn is_central_covered_by_recovery(&self, checkout_id: &str) -> bool {
-        let Some(checkout) = self.checkouts.get(checkout_id) else {
-            return false;
-        };
-        if checkout
-            .source_recovery
-            .as_ref()
-            .is_some_and(|sr| sr.prefix.covers(&checkout.central))
-        {
-            return true;
-        }
-        if checkout
-            .quarantined_prefixes
-            .iter()
-            .any(|q| q.covers(&checkout.central))
-        {
-            return true;
-        }
-        checkout
-            .recovery_fences
-            .iter()
-            .any(|e| e.prefix.covers(&checkout.central))
+        self.checkouts.get(checkout_id).is_some_and(|ck| {
+            ck.source_recovery
+                .as_ref()
+                .is_some_and(|sr| sr.prefix.covers(&ck.central))
+                || ck.quarantined_prefixes.iter().any(|q| q.covers(&ck.central))
+                || ck.recovery_fences.iter().any(|e| e.prefix.covers(&ck.central))
+        })
     }
 
     pub(super) fn clear_convergence_cache(&mut self, checkout_id: &str) {
@@ -447,85 +418,46 @@ impl Slave {
     ) -> Result<Reply, SlaveError> {
         let ids = self.sorted_checkout_ids();
         let mut need_epoch_report = false;
-        let mut kick_rescans: Vec<String> = Vec::new();
+        let mut kick_rescans = Vec::new();
 
         for entry in entries {
             match entry.kind {
-                WireRecoveryKind::Preview {
-                    preview_id,
-                    source_checkout,
-                } => {
-                    if let Some(checkout) = self.checkouts.get_mut(&source_checkout) {
-                        if checkout
-                            .source_recovery
-                            .as_ref()
-                            .is_some_and(|sr| sr.prefix == entry.prefix)
-                        {
-                            checkout.preview_walk = Some(ActivePreview {
-                                preview_id,
-                                prefix: entry.prefix.clone(),
-                                waiting_for_rescan: true,
-                                in_flight_dirs: 0,
-                                creates: 0,
-                                replaces: 0,
-                                deletes: 0,
-                                sample: Vec::new(),
-                            });
-                            kick_rescans.push(source_checkout);
-                        }
-                    }
-                }
                 WireRecoveryKind::Recovering {
                     ref source_checkout,
-                    ..
                 } => {
                     for id in &ids {
-                        let central = self.checkout(id)?.central.clone();
-                        if !prefixes_overlap(&central, &entry.prefix) {
+                        let c = self.checkout(id)?;
+                        if !prefixes_overlap(&c.central, &entry.prefix) {
                             continue;
                         }
-                        let is_granted_source = source_checkout.as_deref() == Some(id.as_str())
-                            && self
-                                .checkout(id)?
-                                .source_recovery
-                                .as_ref()
-                                .is_some_and(|sr| sr.prefix == entry.prefix);
-                        if is_granted_source {
-                            let ck = self.checkout(id)?.id.clone();
+                        let ck = c.id.clone();
+                        let sr_prefix = c.source_recovery.as_ref().map(|sr| sr.prefix.clone());
+                        if source_checkout.as_deref() == Some(id.as_str())
+                            && sr_prefix.as_ref() == Some(&entry.prefix)
+                        {
                             let updated_sr = {
                                 let checkout = self.checkout_mut(id)?;
-                                let mut sr =
-                                    checkout.source_recovery.clone().expect("checked above");
-                                sr.active_epoch_id = Some(entry.epoch_id);
-                                checkout.source_recovery = Some(sr.clone());
+                                checkout.clear_source_runtime();
                                 checkout.active_source_epoch = Some((entry.epoch_id, entry.seq));
-                                checkout.source_rescan_ready = false;
-                                checkout.pending_recovery_ops.clear();
-                                checkout.last_reported_convergence.clear();
-                                checkout
-                                    .recovery_fences
-                                    .retain(|f| f.prefix != entry.prefix);
-                                sr
+                                checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
+                                let sr = checkout.source_recovery.as_mut().expect("checked above");
+                                sr.active_epoch_id = Some(entry.epoch_id);
+                                sr.clone()
                             };
                             self.store
                                 .put_source_recovery(&ck, &updated_sr)
                                 .map_err(SlaveError::index)?;
                             self.clear_pending_under(id, &entry.prefix);
                             kick_rescans.push(id.clone());
-                        } else if self
-                            .checkout(id)?
-                            .source_recovery
+                        } else if sr_prefix
                             .as_ref()
-                            .is_some_and(|sr| prefixes_overlap(&sr.prefix, &entry.prefix))
+                            .is_some_and(|p| prefixes_overlap(p, &entry.prefix))
                         {
                             let checkout = self.checkout_mut(id)?;
                             checkout.active_source_epoch = None;
                             checkout.source_rescan_ready = false;
                         } else {
-                            self.outbound.clear_under(id, &entry.prefix);
-                            let checkout = self.checkout_mut(id)?;
-                            upsert_fence(&mut checkout.recovery_fences, entry.clone());
-                            checkout.last_reported_convergence.clear();
+                            self.fence_checkout(id, entry.clone())?;
                         }
                     }
                 }
@@ -535,23 +467,23 @@ impl Slave {
                         if !prefixes_overlap(&central, &entry.prefix) {
                             continue;
                         }
-                        let was_active_source = self
-                            .checkout(id)?
+                        let c = self.checkout(id)?;
+                        let was_active_source = c
                             .source_recovery
                             .as_ref()
                             .is_some_and(|sr| sr.prefix == entry.prefix)
-                            && self.checkout(id)?.active_source_epoch
-                                == Some((entry.epoch_id, entry.seq));
+                            && c.active_source_epoch == Some((entry.epoch_id, entry.seq));
+                        let shielded = c
+                            .source_recovery
+                            .as_ref()
+                            .is_some_and(|sr| prefixes_overlap(&sr.prefix, &entry.prefix));
                         if was_active_source {
+                            let rec = AppliedEpochRecord {
+                                epoch_id: entry.epoch_id,
+                                seq: entry.seq,
+                            };
                             self.store
-                                .put_applied_recovery(
-                                    &ck,
-                                    &entry.prefix,
-                                    AppliedEpochRecord {
-                                        epoch_id: entry.epoch_id,
-                                        seq: entry.seq,
-                                    },
-                                )
+                                .put_applied_recovery(&ck, &entry.prefix, rec)
                                 .map_err(SlaveError::index)?;
                             let local_root =
                                 index::subtree_root_opt(&self.store, &ck, &entry.prefix)
@@ -566,103 +498,75 @@ impl Slave {
                                 .map_err(SlaveError::index)?;
                             let checkout = self.checkout_mut(id)?;
                             checkout.source_recovery = None;
-                            checkout.active_source_epoch = None;
-                            checkout.source_rescan_ready = false;
-                            checkout.pending_recovery_ops.clear();
-                            checkout.last_reported_convergence.clear();
-                            checkout
-                                .recovery_fences
-                                .retain(|f| f.prefix != entry.prefix);
+                            checkout.clear_source_runtime();
+                            checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             continue;
                         }
-
+                        if shielded {
+                            continue;
+                        }
                         if self
-                            .checkout(id)?
-                            .source_recovery
-                            .as_ref()
-                            .is_some_and(|sr| prefixes_overlap(&sr.prefix, &entry.prefix))
-                        {
-                            continue;
-                        }
-
-                        let already_applied = self
                             .store
                             .applied_recovery(&ck, &entry.prefix)
                             .map_err(SlaveError::index)?
-                            .is_some_and(|rec| {
-                                rec.epoch_id == entry.epoch_id && rec.seq == entry.seq
-                            });
-                        if already_applied {
+                            .is_some_and(|r| r.epoch_id == entry.epoch_id && r.seq == entry.seq)
+                        {
                             let checkout = self.checkout_mut(id)?;
-                            checkout
-                                .recovery_fences
-                                .retain(|f| f.prefix != entry.prefix);
+                            checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             checkout.quarantined_prefixes.remove(&entry.prefix);
                             continue;
                         }
 
-                        self.outbound.clear_under(id, &entry.prefix);
-                        let checkout = self.checkout_mut(id)?;
-                        upsert_fence(&mut checkout.recovery_fences, entry.clone());
-                        checkout.last_reported_convergence.clear();
-
+                        self.fence_checkout(id, entry.clone())?;
                         let has_history = self
                             .store
                             .has_checkout_history_under(&ck, &entry.prefix)
                             .map_err(SlaveError::index)?;
-                        if !has_history {
-                            let inspect_path = if central.covers(&entry.prefix) {
-                                &entry.prefix
-                            } else {
-                                &central
-                            };
-                            if path_has_non_reserved_entries(&local, &central, inspect_path)? {
-                                let inserted = self
-                                    .checkout_mut(id)?
-                                    .quarantined_prefixes
-                                    .insert(entry.prefix.clone());
-                                if inserted {
-                                    log::warn!(
-                                        "quarantined checkout {} prefix {}: non-empty fresh checkout encountered sealed recovery epoch {} ({}); run `arborsync recover adopt-central --checkout {}` or `arborsync recover push --checkout {}`",
-                                        id,
-                                        entry.prefix.as_str(),
-                                        entry.seq,
-                                        entry.epoch_id.short_hex(),
-                                        id,
-                                        id
-                                    );
-                                    need_epoch_report = true;
-                                }
-                            }
+                        let inspect = if central.covers(&entry.prefix) {
+                            &entry.prefix
+                        } else {
+                            &central
+                        };
+                        if !has_history
+                            && path_has_non_reserved_entries(&local, &central, inspect)?
+                            && self
+                                .checkout_mut(id)?
+                                .quarantined_prefixes
+                                .insert(entry.prefix.clone())
+                        {
+                            log::warn!(
+                                "quarantined checkout {id} prefix {}: non-empty fresh checkout encountered sealed recovery epoch {} ({}); run `arborsync recover adopt-central --checkout {id}` or `arborsync recover push --checkout {id}`",
+                                entry.prefix.as_str(),
+                                entry.seq,
+                                entry.epoch_id.short_hex(),
+                            );
+                            need_epoch_report = true;
                         }
                     }
                 }
                 WireRecoveryKind::Aborted => {
                     for id in &ids {
                         let ck = self.checkout(id)?.id.clone();
-                        let mut updated_sr = None;
-                        {
+                        let updated_sr = {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| {
                                 !(f.prefix == entry.prefix
                                     && f.epoch_id == entry.epoch_id
                                     && matches!(f.kind, WireRecoveryKind::Recovering { .. }))
                             });
-                            if let Some(sr) = checkout.source_recovery.as_mut() {
-                                if sr.prefix == entry.prefix
+                            let matches_source = checkout.source_recovery.as_ref().is_some_and(|sr| {
+                                sr.prefix == entry.prefix
                                     && (checkout.active_source_epoch.map(|(eid, _)| eid)
                                         == Some(entry.epoch_id)
                                         || sr.active_epoch_id == Some(entry.epoch_id))
-                                {
-                                    sr.active_epoch_id = None;
-                                    checkout.active_source_epoch = None;
-                                    checkout.source_rescan_ready = false;
-                                    checkout.pending_recovery_ops.clear();
-                                    checkout.last_reported_convergence.clear();
-                                    updated_sr = Some(sr.clone());
-                                }
-                            }
-                        }
+                            });
+                            matches_source.then(|| {
+                                checkout.clear_source_runtime();
+                                let sr = checkout.source_recovery.as_mut().expect("checked");
+                                sr.active_epoch_id = None;
+                                sr.clone()
+                            })
+                        };
                         if let Some(sr) = updated_sr {
                             self.store
                                 .put_source_recovery(&ck, &sr)
@@ -719,10 +623,11 @@ impl Slave {
             checkout.no_sidecar_prefixes.remove(&ep.prefix);
             checkout.last_reported_convergence.clear();
         }
-        let mut out = Vec::new();
-        if self.subscribed {
-            out.extend(self.maybe_emit_convergence_reports()?);
-        }
+        let out = if self.subscribed {
+            self.maybe_emit_convergence_reports()?
+        } else {
+            Vec::new()
+        };
         Ok(Reply::Send(out))
     }
 
@@ -732,10 +637,7 @@ impl Slave {
         prefix: &CanonicalPath,
         overwrite_all: bool,
     ) -> Result<(), SlaveError> {
-        let entries = self
-            .store
-            .range_meta(ck, prefix)
-            .map_err(SlaveError::index)?;
+        let entries = self.store.range_meta(ck, prefix).map_err(SlaveError::index)?;
         let existing: HashSet<CanonicalPath> = if overwrite_all {
             HashSet::new()
         } else {
@@ -749,29 +651,27 @@ impl Slave {
         self.store
             .write_batch(|batch| {
                 for (path, meta) in &entries {
-                    if !overwrite_all && existing.contains(path) {
-                        continue;
+                    if overwrite_all || !existing.contains(path) {
+                        batch.put_last_synced(ck, path, file_node(meta), Some(meta.content_hash))?;
                     }
-                    batch.put_last_synced(ck, path, file_node(meta), Some(meta.content_hash))?;
                 }
                 Ok(())
             })
             .map_err(SlaveError::index)
     }
 
-    fn has_pending_for(&self, checkout_id: &str) -> bool {
-        self.pending.keys().any(|(cid, _)| cid == checkout_id)
+    fn checkout_busy(&self, checkout_id: &str) -> bool {
+        self.crawl.rescanning(checkout_id)
+            || self.crawl.has_pages()
+            || self.pending.keys().any(|(cid, _)| cid == checkout_id)
             || self.pending_pulls.iter().any(|(cid, _)| cid == checkout_id)
-    }
-
-    fn has_hashing_for(&self, checkout_id: &str) -> bool {
-        self.hashing
-            .iter()
-            .any(|k| matches!(k, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id))
             || self
-                .pending_hash
+                .hashing
                 .iter()
-                .any(|n| matches!(&n.key, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id))
+                .any(|k| matches!(k, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id))
+            || self.pending_hash.iter().any(
+                |n| matches!(&n.key, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id),
+            )
     }
 
     pub(super) fn maybe_emit_convergence_reports(
@@ -782,79 +682,41 @@ impl Slave {
         }
         let mut out = Vec::new();
         for id in self.sorted_checkout_ids() {
-            if self.crawl.rescanning(&id)
-                || self.crawl.has_pages()
-                || self.has_pending_for(&id)
-                || self.has_hashing_for(&id)
-            {
+            if self.checkout_busy(&id) {
                 continue;
             }
             let (ck, central) = self.checkout_id_central(&id)?;
-
-            let active_source = {
+            let mut targets = Vec::new();
+            {
                 let checkout = self.checkout(&id)?;
                 if checkout.source_rescan_ready && checkout.pending_recovery_ops.is_empty() {
-                    match (&checkout.source_recovery, checkout.active_source_epoch) {
-                        (Some(sr), Some((epoch_id, _))) => Some((sr.prefix.clone(), epoch_id)),
-                        _ => None,
+                    if let (Some(sr), Some((epoch_id, _))) =
+                        (&checkout.source_recovery, checkout.active_source_epoch)
+                    {
+                        targets.push((sr.prefix.clone(), epoch_id));
                     }
-                } else {
-                    None
                 }
-            };
-            if let Some((prefix, epoch_id)) = active_source {
-                let root = index::subtree_root_opt(&self.store, &ck, &prefix)
-                    .map_err(SlaveError::index)?;
-                let already = self
-                    .checkout(&id)?
-                    .last_reported_convergence
-                    .get(&(prefix.clone(), epoch_id))
-                    .copied();
-                if already != Some(root) {
-                    self.checkout_mut(&id)?
-                        .last_reported_convergence
-                        .insert((prefix.clone(), epoch_id), root);
-                    out.push(ProtocolMessage::RecoveryRootReport {
-                        checkout_id: id.clone(),
-                        epoch_id,
-                        path: prefix,
-                        root,
-                        rescan_complete: true,
-                    });
-                }
-            }
-
-            let sealed_targets: Vec<(CanonicalPath, EpochId)> = {
-                let checkout = self.checkout(&id)?;
-                checkout
-                    .recovery_fences
-                    .iter()
-                    .filter(|entry| {
-                        matches!(entry.kind, WireRecoveryKind::Sealed { .. })
-                            && !checkout.quarantined_prefixes.contains(&entry.prefix)
-                    })
-                    .map(|entry| {
+                for entry in &checkout.recovery_fences {
+                    if matches!(entry.kind, WireRecoveryKind::Sealed { .. })
+                        && !checkout.quarantined_prefixes.contains(&entry.prefix)
+                    {
                         let report_path = if central.covers(&entry.prefix) {
                             entry.prefix.clone()
                         } else {
                             central.clone()
                         };
-                        (report_path, entry.epoch_id)
-                    })
-                    .collect()
-            };
-            for (report_path, epoch_id) in sealed_targets {
+                        targets.push((report_path, entry.epoch_id));
+                    }
+                }
+            }
+            for (report_path, epoch_id) in targets {
                 let root = index::subtree_root_opt(&self.store, &ck, &report_path)
                     .map_err(SlaveError::index)?;
-                let already = self
-                    .checkout(&id)?
-                    .last_reported_convergence
-                    .get(&(report_path.clone(), epoch_id))
-                    .copied();
-                if already != Some(root) {
+                let key = (report_path.clone(), epoch_id);
+                if self.checkout(&id)?.last_reported_convergence.get(&key).copied() != Some(root) {
                     self.checkout_mut(&id)?
                         .last_reported_convergence
-                        .insert((report_path.clone(), epoch_id), root);
+                        .insert(key, root);
                     out.push(ProtocolMessage::RecoveryRootReport {
                         checkout_id: id.clone(),
                         epoch_id,
@@ -872,270 +734,19 @@ impl Slave {
     /// and record them on the status ledger.
     pub fn poll_convergence_reports(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let msgs = self.maybe_emit_convergence_reports()?;
-        for msg in &msgs {
-            self.status.outbound(None, msg);
-        }
-        Ok(msgs)
+        Ok(self.record_outbound(msgs))
     }
 
     pub(super) fn on_rescan_committed(
         &mut self,
         checkout_id: &str,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = Vec::new();
-        {
-            let checkout = self.checkout_mut(checkout_id)?;
-            if checkout.active_source_epoch.is_some() {
-                checkout.source_rescan_ready = true;
-            }
-            checkout.last_reported_convergence.clear();
+        let checkout = self.checkout_mut(checkout_id)?;
+        if checkout.active_source_epoch.is_some() {
+            checkout.source_rescan_ready = true;
         }
-        if let Some(msgs) = self.maybe_start_preview_after_rescan(checkout_id)? {
-            out.extend(msgs);
-        }
-        out.extend(self.maybe_emit_convergence_reports()?);
-        Ok(out)
-    }
-
-    fn maybe_start_preview_after_rescan(
-        &mut self,
-        checkout_id: &str,
-    ) -> Result<Option<Vec<ProtocolMessage>>, SlaveError> {
-        let prefix = {
-            let checkout = self.checkout_mut(checkout_id)?;
-            let Some(preview) = checkout.preview_walk.as_mut() else {
-                return Ok(None);
-            };
-            if !preview.waiting_for_rescan {
-                return Ok(None);
-            }
-            preview.waiting_for_rescan = false;
-            preview.in_flight_dirs = 1;
-            preview.prefix.clone()
-        };
-        Ok(Some(vec![ProtocolMessage::DirListRequest {
-            checkout_id: checkout_id.to_string(),
-            path: prefix,
-            after: None,
-        }]))
-    }
-
-    pub(super) fn try_handle_preview_dir_list(
-        &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        after: Option<&EntryName>,
-        entries: &[DirChild],
-        more: bool,
-    ) -> Result<Option<Vec<ProtocolMessage>>, SlaveError> {
-        let active = self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout.preview_walk.as_ref().is_some_and(|p| {
-                !p.waiting_for_rescan && p.in_flight_dirs > 0 && p.prefix.covers(path)
-            })
-        });
-        if !active {
-            return Ok(None);
-        }
-
-        let (ck, central) = self.checkout_id_central(checkout_id)?;
-        let page_end = entries
-            .last()
-            .map(|child| child.name().as_str().to_string());
-        let local = if more && page_end.is_none() {
-            Vec::new()
-        } else {
-            let until = more.then_some(page_end.as_deref()).flatten();
-            index::list_children_range(&self.store, &ck, path, after, until)
-                .map_err(SlaveError::index)?
-        };
-
-        let mut by_name: BTreeMap<String, (Option<DirChild>, Option<DirChild>)> = BTreeMap::new();
-        for child in local {
-            by_name.insert(child.name().as_str().to_string(), (Some(child), None));
-        }
-        for child in entries {
-            let key = child.name().as_str().to_string();
-            match by_name.entry(key) {
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    slot.get_mut().1 = Some(child.clone());
-                }
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((None, Some(child.clone())));
-                }
-            }
-        }
-
-        let mut send = Vec::new();
-        let mut child_dirs_to_list = Vec::new();
-        let mut creates_to_count = Vec::new();
-        let mut actions_to_record: Vec<(PreviewAction, CanonicalPath)> = Vec::new();
-
-        for (entry, (slave_child, master_child)) in by_name {
-            if after.is_some_and(|cursor| entry.as_str() <= cursor.as_str()) {
-                continue;
-            }
-            if more
-                && page_end
-                    .as_ref()
-                    .is_none_or(|end| entry.as_str() > end.as_str() && master_child.is_none())
-            {
-                continue;
-            }
-            let child_path = join_central(path, &entry)?;
-            if is_reserved(&central, &child_path) {
-                continue;
-            }
-            let local_meta = self.meta(checkout_id, &child_path)?;
-            let local_file = local_meta.as_ref().map(file_node);
-            match decide_under(
-                TreeAuthority::PushSource,
-                slave_child.as_ref(),
-                master_child.as_ref(),
-                None,
-                local_file,
-            ) {
-                WalkAction::Matched => {}
-                WalkAction::Recurse => {
-                    child_dirs_to_list.push(child_path);
-                }
-                WalkAction::AuthoritativePush => match master_child {
-                    None => {
-                        if matches!(slave_child, Some(DirChild::Directory { .. })) {
-                            creates_to_count.push(child_path);
-                        } else {
-                            actions_to_record.push((PreviewAction::Create, child_path));
-                        }
-                    }
-                    Some(_) => {
-                        actions_to_record.push((PreviewAction::Replace, child_path.clone()));
-                        if matches!(slave_child, Some(DirChild::Directory { .. })) {
-                            creates_to_count.push(child_path);
-                        }
-                    }
-                },
-                WalkAction::AuthoritativeDelete => {
-                    if matches!(master_child, Some(DirChild::Directory { .. })) {
-                        actions_to_record.push((PreviewAction::Delete, child_path.clone()));
-                        child_dirs_to_list.push(child_path);
-                    } else {
-                        actions_to_record.push((PreviewAction::Delete, child_path));
-                    }
-                }
-                WalkAction::Pull
-                | WalkAction::AnnounceCreate
-                | WalkAction::AnnounceCas
-                | WalkAction::DropLocal => {}
-            }
-        }
-
-        let mut extra_creates: Vec<CanonicalPath> = Vec::new();
-        for dir in creates_to_count {
-            let rows = self
-                .store
-                .range_meta(&ck, &dir)
-                .map_err(SlaveError::index)?;
-            for (p, meta) in rows {
-                if !is_reserved(&central, &p) && (p == dir || meta.kind != EntryKind::Dir) {
-                    extra_creates.push(p);
-                }
-            }
-        }
-
-        if more {
-            if let Some(last) = page_end.and_then(|s| EntryName::parse(&s).ok()) {
-                send.push(ProtocolMessage::DirListRequest {
-                    checkout_id: checkout_id.to_string(),
-                    path: path.clone(),
-                    after: Some(last),
-                });
-            }
-        }
-
-        let finished_msg = {
-            let checkout = self.checkout_mut(checkout_id)?;
-            let preview = checkout.preview_walk.as_mut().expect("checked active");
-            for (action, p) in actions_to_record {
-                preview.record(action, p);
-            }
-            for p in extra_creates {
-                preview.record(PreviewAction::Create, p);
-            }
-            if !more {
-                preview.in_flight_dirs = preview.in_flight_dirs.saturating_sub(1);
-            }
-            for dir in child_dirs_to_list {
-                preview.in_flight_dirs += 1;
-                send.push(ProtocolMessage::DirListRequest {
-                    checkout_id: checkout_id.to_string(),
-                    path: dir,
-                    after: None,
-                });
-            }
-            if preview.in_flight_dirs == 0 {
-                let done = checkout.preview_walk.take().expect("active preview");
-                Some(ProtocolMessage::RecoveryPreviewResult {
-                    checkout_id: checkout_id.to_string(),
-                    preview_id: done.preview_id,
-                    prefix: done.prefix,
-                    creates: done.creates,
-                    replaces: done.replaces,
-                    deletes: done.deletes,
-                    sample: done.sample,
-                })
-            } else {
-                None
-            }
-        };
-        if let Some(msg) = finished_msg {
-            send.push(msg);
-        }
-        Ok(Some(send))
-    }
-
-    pub(super) fn try_handle_preview_file_announce(
-        &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        new: &crate::meta::FileMetadata,
-    ) -> Result<Option<Vec<ProtocolMessage>>, SlaveError> {
-        let active = self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout
-                .preview_walk
-                .as_ref()
-                .is_some_and(|p| !p.waiting_for_rescan && p.in_flight_dirs > 0 && &p.prefix == path)
-        });
-        if !active {
-            return Ok(None);
-        }
-        let local = self.meta(checkout_id, path)?;
-        let done = {
-            let checkout = self.checkout_mut(checkout_id)?;
-            let preview = checkout.preview_walk.as_mut().expect("checked active");
-            match local {
-                None => preview.record(PreviewAction::Delete, path.clone()),
-                Some(ref m) if m != new => preview.record(PreviewAction::Replace, path.clone()),
-                Some(_) => {}
-            }
-            preview.in_flight_dirs = preview.in_flight_dirs.saturating_sub(1);
-            if preview.in_flight_dirs == 0 {
-                checkout.preview_walk.take()
-            } else {
-                None
-            }
-        };
-        let mut out = Vec::new();
-        if let Some(done) = done {
-            out.push(ProtocolMessage::RecoveryPreviewResult {
-                checkout_id: checkout_id.to_string(),
-                preview_id: done.preview_id,
-                prefix: done.prefix,
-                creates: done.creates,
-                replaces: done.replaces,
-                deletes: done.deletes,
-                sample: done.sample,
-            });
-        }
-        Ok(Some(out))
+        checkout.last_reported_convergence.clear();
+        self.maybe_emit_convergence_reports()
     }
 
     pub(super) fn handle_recovery_root_ack_mismatch(
@@ -1144,13 +755,11 @@ impl Slave {
         path: &CanonicalPath,
     ) -> Result<Option<Vec<ProtocolMessage>>, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
-
         if self.is_quarantined(checkout_id, path) {
             return Ok(Some(Vec::new()));
         }
 
-        let source_info = self.checkout(checkout_id)?.source_recovery.clone();
-        if let Some(sr) = source_info {
+        if let Some(sr) = self.checkout(checkout_id)?.source_recovery.clone() {
             if sr.prefix == *path {
                 let Some((epoch_id, _)) = self.checkout(checkout_id)?.active_source_epoch else {
                     return Ok(Some(Vec::new()));
@@ -1158,9 +767,8 @@ impl Slave {
                 if !self.source_rescan_ready(checkout_id) {
                     return Ok(Some(Vec::new()));
                 }
-                let local_meta = self.meta(checkout_id, path)?;
                 let mut out = Vec::new();
-                match local_meta {
+                match self.meta(checkout_id, path)? {
                     None if path.as_str() != "/" => {
                         self.note_recovery_op_started(checkout_id, path.clone());
                         out.push(ProtocolMessage::RecoveryDelete {
@@ -1170,17 +778,9 @@ impl Slave {
                             recursive: true,
                         });
                     }
-                    Some(meta) if meta.kind != EntryKind::Dir => {
-                        self.note_recovery_op_started(checkout_id, path.clone());
-                        out.push(ProtocolMessage::RecoveryPush {
-                            checkout_id: checkout_id.to_string(),
-                            epoch_id,
-                            path: path.clone(),
-                            new: meta,
-                        });
-                    }
                     Some(meta) => {
-                        if path.as_str() != "/" {
+                        let is_dir = meta.kind == EntryKind::Dir;
+                        if !is_dir || path.as_str() != "/" {
                             self.note_recovery_op_started(checkout_id, path.clone());
                             out.push(ProtocolMessage::RecoveryPush {
                                 checkout_id: checkout_id.to_string(),
@@ -1189,19 +789,19 @@ impl Slave {
                                 new: meta,
                             });
                         }
-                        out.push(ProtocolMessage::DirListRequest {
-                            checkout_id: checkout_id.to_string(),
-                            path: path.clone(),
-                            after: None,
-                        });
+                        if is_dir {
+                            out.push(ProtocolMessage::DirListRequest {
+                                checkout_id: checkout_id.to_string(),
+                                path: path.clone(),
+                                after: None,
+                            });
+                        }
                     }
-                    None => {
-                        out.push(ProtocolMessage::DirListRequest {
-                            checkout_id: checkout_id.to_string(),
-                            path: path.clone(),
-                            after: None,
-                        });
-                    }
+                    None => out.push(ProtocolMessage::DirListRequest {
+                        checkout_id: checkout_id.to_string(),
+                        path: path.clone(),
+                        after: None,
+                    }),
                 }
                 return Ok(Some(out));
             }
@@ -1225,7 +825,6 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
-        entries_empty: bool,
     ) -> Result<(), SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
         if *path == central || self.is_inbound_blocked(checkout_id, path) {
@@ -1240,35 +839,21 @@ impl Slave {
                     }
                 )
         });
-        if !sealed_present && entries_empty {
-            return Ok(());
-        }
         if !sealed_present {
             return Ok(());
         }
-        let local_meta = self.meta(checkout_id, path)?;
-        match local_meta {
+        match self.meta(checkout_id, path)? {
             Some(ref m) if m.kind == EntryKind::Dir => {}
-            Some(ref m) => {
-                self.sidecar_diverged(checkout_id, path)?;
-                self.remove_path(checkout_id, path, Some(m))?;
-                self.ensure_local_dir(checkout_id, path)?;
-                self.clear_convergence_cache(checkout_id);
-            }
-            None => {
+            other => {
+                if let Some(ref m) = other {
+                    self.sidecar_diverged(checkout_id, path)?;
+                    self.remove_path(checkout_id, path, Some(m))?;
+                }
                 self.ensure_local_dir(checkout_id, path)?;
                 self.clear_convergence_cache(checkout_id);
             }
         }
         Ok(())
-    }
-}
-
-fn upsert_fence(fences: &mut Vec<RecoveryEntry>, entry: RecoveryEntry) {
-    if let Some(slot) = fences.iter_mut().find(|e| e.prefix == entry.prefix) {
-        *slot = entry;
-    } else {
-        fences.push(entry);
     }
 }
 
@@ -1290,8 +875,7 @@ fn path_has_non_reserved_entries(
     let is_checkout_root = relative.as_str() == "/";
     for entry in fs::read_dir(&host).map_err(SlaveError::io(&host))? {
         let entry = entry.map_err(SlaveError::io(&host))?;
-        let name = entry.file_name();
-        if is_checkout_root && name.to_str().is_some_and(is_reserved_root_entry) {
+        if is_checkout_root && entry.file_name().to_str().is_some_and(is_reserved_root_entry) {
             continue;
         }
         return Ok(true);

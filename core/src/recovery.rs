@@ -97,7 +97,6 @@ pub enum MasterRecoveryMark {
         source_slave: String,
         source_checkout: String,
         token: Option<String>,
-        hold: bool,
         writes_applied: u64,
         previous_sealed: Option<SealedEpoch>,
         started_at_unix: u64,
@@ -164,7 +163,6 @@ pub enum WireRecoveryKind {
     /// a follower.
     Recovering {
         source_checkout: Option<String>,
-        hold: bool,
     },
     /// Sealed epoch. Followers that have not cleared `(epoch_id, seq)` must
     /// converge under `TreeAuthority::Restore` (or quarantine if fresh & non-empty).
@@ -172,11 +170,6 @@ pub enum WireRecoveryKind {
     /// Active recovery aborted before sealing. Followers lift the temporary
     /// fence; the source checkout keeps its local push-only shield until cancelled.
     Aborted,
-    /// Read-only dry-run preview requested from `source_checkout`.
-    Preview {
-        preview_id: EpochId,
-        source_checkout: String,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +178,42 @@ pub struct RecoveryEntry {
     pub epoch_id: EpochId,
     pub seq: u64,
     pub kind: WireRecoveryKind,
+}
+
+impl RecoveryEntry {
+    pub fn recovering(
+        prefix: CanonicalPath,
+        epoch_id: EpochId,
+        seq: u64,
+        source_checkout: Option<String>,
+    ) -> Self {
+        Self {
+            prefix,
+            epoch_id,
+            seq,
+            kind: WireRecoveryKind::Recovering { source_checkout },
+        }
+    }
+
+    pub fn sealed(prefix: CanonicalPath, sealed: &SealedEpoch) -> Self {
+        Self {
+            prefix,
+            epoch_id: sealed.epoch_id,
+            seq: sealed.seq,
+            kind: WireRecoveryKind::Sealed {
+                sealed_root: sealed.sealed_root,
+            },
+        }
+    }
+
+    pub fn aborted(prefix: CanonicalPath, epoch_id: EpochId, seq: u64) -> Self {
+        Self {
+            prefix,
+            epoch_id,
+            seq,
+            kind: WireRecoveryKind::Aborted,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,30 +244,6 @@ pub struct ClearedEpoch {
     pub seq: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PreviewAction {
-    Create,
-    Replace,
-    Delete,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviewChange {
-    pub path: CanonicalPath,
-    pub action: PreviewAction,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryPreview {
-    pub prefix: CanonicalPath,
-    pub source_slave: String,
-    pub source_checkout: String,
-    pub creates: u64,
-    pub replaces: u64,
-    pub deletes: u64,
-    pub sample: Vec<PreviewChange>,
-}
-
 /// Resolution policy when aborting an active recovery that has already written to central.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AbortPolicy {
@@ -256,7 +261,6 @@ pub enum RecoveryPhaseView {
     WaitingForSource,
     Surveying,
     Syncing,
-    Converged,
     Sealed,
 }
 
@@ -266,7 +270,6 @@ impl RecoveryPhaseView {
             Self::WaitingForSource => "waiting-for-source",
             Self::Surveying => "surveying",
             Self::Syncing => "syncing",
-            Self::Converged => "converged",
             Self::Sealed => "sealed",
         }
     }
@@ -292,10 +295,8 @@ pub struct MasterRecoveryView {
     pub phase: RecoveryPhaseView,
     pub source_slave: Option<String>,
     pub source_checkout: Option<String>,
-    pub hold: bool,
     pub writes_applied: u64,
     pub pending_bulks: usize,
-    pub active_wipes: usize,
     pub slaves: Vec<SlaveConvergenceView>,
 }
 

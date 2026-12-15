@@ -36,11 +36,14 @@ use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, PreparedFulfill, SignatureJob};
 use crate::tune::Tune;
 
-use roster::{NotSubscribed, Roster, Session};
+use roster::{InterestKey, NotSubscribed, Roster, Session};
 
 pub use crate::apply::{ApplyError, BulkStage, VerifiedContent};
 pub use local::{CentralWalk, recompute_index, survey_central};
-pub use recovery::{RecoveryControlError, StartRecoveryOutcome, StartRecoveryRequest};
+pub use recovery::{
+    RecoveryControlError, StartRecoveryOutcome, StartRecoveryRequest, abort_recovery_offline,
+    offline_recovery_status,
+};
 pub use roster::{CheckoutName, Origin, SlaveId};
 
 #[derive(Debug)]
@@ -202,22 +205,27 @@ impl Fanout {
     }
 }
 
-struct MasterPendingMeta {
-    /// Basis from the announce. Checked again at bulk finish against the live node.
-    basis: Option<FileNode>,
-    origin: Origin,
-    previous: Option<FileMetadata>,
-    recovery_epoch: Option<(CanonicalPath, EpochId)>,
+#[derive(Clone, Debug)]
+pub(super) enum WriteAuthority {
+    SteadyCas {
+        basis: Option<FileNode>,
+    },
+    Recovery {
+        epoch_id: EpochId,
+        prefix: CanonicalPath,
+    },
 }
 
-enum DeleteClass {
-    Reply(ProtocolMessage),
-    Accepted {
-        path: CanonicalPath,
-        previous: FileMetadata,
-        accept: ProtocolMessage,
-        origin: Origin,
-    },
+#[derive(Clone, Copy, Debug)]
+enum IncomingAuthority {
+    SteadyCas(Option<FileNode>),
+    Recovery(EpochId),
+}
+
+struct MasterPendingMeta {
+    authority: WriteAuthority,
+    origin: Origin,
+    previous: Option<FileMetadata>,
 }
 
 pub struct Master {
@@ -338,7 +346,7 @@ impl Master {
                 checkout_id,
                 path,
                 new,
-                basis,
+                IncomingAuthority::SteadyCas(basis),
             )?)),
             ProtocolMessage::Delete {
                 checkout_id,
@@ -348,7 +356,8 @@ impl Master {
                 peer,
                 checkout_id,
                 path,
-                basis,
+                IncomingAuthority::SteadyCas(Some(basis)),
+                false,
             )?)),
             ProtocolMessage::Rename {
                 checkout_id,
@@ -414,23 +423,23 @@ impl Master {
                 epoch_id,
                 path,
                 new,
-            } => Ok(Reply::Send(self.on_recovery_push(
+            } => Ok(Reply::Send(self.on_announce(
                 peer,
                 checkout_id,
-                epoch_id,
                 path,
                 new,
+                IncomingAuthority::Recovery(epoch_id),
             )?)),
             ProtocolMessage::RecoveryDelete {
                 checkout_id,
                 epoch_id,
                 path,
                 recursive,
-            } => Ok(Reply::Send(self.on_recovery_delete(
+            } => Ok(Reply::Send(self.on_delete(
                 peer,
                 checkout_id,
-                epoch_id,
                 path,
+                IncomingAuthority::Recovery(epoch_id),
                 recursive,
             )?)),
             ProtocolMessage::RecoveryRootReport {
@@ -446,24 +455,6 @@ impl Master {
                 path,
                 root,
                 rescan_complete,
-            ),
-            ProtocolMessage::RecoveryPreviewResult {
-                checkout_id,
-                preview_id,
-                prefix,
-                creates,
-                replaces,
-                deletes,
-                sample,
-            } => self.on_recovery_preview_result(
-                peer,
-                checkout_id,
-                preview_id,
-                prefix,
-                creates,
-                replaces,
-                deletes,
-                sample,
             ),
             other => Ok(Reply::Send(ProtocolMessage::error(
                 "unsupported",
@@ -660,7 +651,7 @@ impl Master {
             self.inflight
                 .set_window(Duration::from_millis(self.cfg.watcher_debounce_ms()));
         }
-        let live: Vec<(SlaveId, [u8; 32], Vec<(CheckoutName, CanonicalPath)>)> = self
+        let live: Vec<_> = self
             .roster
             .by_slave
             .iter()
@@ -672,7 +663,7 @@ impl Master {
                         .checkouts
                         .iter()
                         .map(|(checkout, central)| (checkout.clone(), central.clone()))
-                        .collect(),
+                        .collect::<Vec<_>>(),
                 )
             })
             .collect();
@@ -731,26 +722,15 @@ impl Master {
             .map_err(MasterError::index)
     }
 
-    /// Handle `FileAnnounce` under the mutex, deferring Copia signature
-    /// generation to an off-lock [`SignatureJob`] when a live basis exists.
+    /// Handle `FileAnnounce` or `RecoveryPush` under the mutex, deferring Copia
+    /// signature generation to an off-lock [`SignatureJob`] when a live basis exists.
     pub fn plan_announce(
         &mut self,
         peer: [u8; 32],
-        checkout_id: String,
-        path: CanonicalPath,
-        new: FileMetadata,
-        basis: Option<FileNode>,
+        msg: ProtocolMessage,
     ) -> Result<AnnouncePlan, MasterError> {
         let slave = self.status_slave(&peer);
-        self.status.inbound(
-            slave.as_deref(),
-            &ProtocolMessage::FileAnnounce {
-                checkout_id: checkout_id.clone(),
-                path: path.clone(),
-                new: new.clone(),
-                basis,
-            },
-        );
+        self.status.inbound(slave.as_deref(), &msg);
         if self.cfg.acl_for_public_key(&peer).is_none() {
             let reply = Reply::Hangup {
                 reason: "unknown static key".into(),
@@ -759,7 +739,26 @@ impl Master {
             self.record_reply(slave.as_deref(), &reply);
             return Ok(AnnouncePlan::Reply(reply));
         }
-        let plan = self.on_announce_plan(peer, checkout_id, path, new, basis)?;
+        let (checkout_id, path, new, incoming) = match msg {
+            ProtocolMessage::FileAnnounce {
+                checkout_id,
+                path,
+                new,
+                basis,
+            } => (checkout_id, path, new, IncomingAuthority::SteadyCas(basis)),
+            ProtocolMessage::RecoveryPush {
+                checkout_id,
+                epoch_id,
+                path,
+                new,
+            } => (checkout_id, path, new, IncomingAuthority::Recovery(epoch_id)),
+            other => {
+                let reply = Reply::Send(ProtocolMessage::error("unsupported", format!("{other:?}")));
+                self.record_reply(slave.as_deref(), &reply);
+                return Ok(AnnouncePlan::Reply(reply));
+            }
+        };
+        let plan = self.on_announce_plan(peer, checkout_id, path, new, incoming)?;
         match &plan {
             AnnouncePlan::Reply(reply) => self.record_reply(slave.as_deref(), reply),
             AnnouncePlan::Signature(job) => {
@@ -783,9 +782,9 @@ impl Master {
         checkout_id: String,
         path: CanonicalPath,
         new: FileMetadata,
-        basis: Option<FileNode>,
+        incoming: IncomingAuthority,
     ) -> Result<ProtocolMessage, MasterError> {
-        match self.on_announce_plan(peer, checkout_id, path, new, basis)? {
+        match self.on_announce_plan(peer, checkout_id, path, new, incoming)? {
             AnnouncePlan::Reply(Reply::Send(msg)) => Ok(msg),
             AnnouncePlan::Reply(_) => unreachable!("on_announce_plan only produces Reply::Send"),
             AnnouncePlan::Signature(job) => {
@@ -801,15 +800,16 @@ impl Master {
         checkout_id: String,
         path: CanonicalPath,
         new: FileMetadata,
-        basis: Option<FileNode>,
+        incoming: IncomingAuthority,
     ) -> Result<AnnouncePlan, MasterError> {
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
             Ok(pair) => pair,
             Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
         };
-        if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&path]) {
-            return Ok(AnnouncePlan::Reply(Reply::Send(msg)));
-        }
+        let authority = match self.authorize_write(&session.slave, &checkout, &path, incoming) {
+            Ok(auth) => auth,
+            Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
+        };
         if path.as_str() == "/" && new.kind != EntryKind::Dir {
             return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
                 "invalid_root",
@@ -827,75 +827,101 @@ impl Master {
         }
 
         let current = self.meta(&path)?;
-        if let Some(reject) =
-            self.check_cas_replace(&checkout_id, &path, current.as_ref(), basis, new.kind)?
-        {
-            return Ok(AnnouncePlan::Reply(Reply::Send(reject)));
-        }
-
-        match new.kind {
-            EntryKind::Dir => {
-                self.pending
-                    .remove(&(peer, checkout_id.clone(), path.clone()));
-                self.publish_with(&path, &new, |root| {
-                    apply::replace_live(root, &path, &new, &[], current.as_ref())
-                })?;
-            }
-            EntryKind::File | EntryKind::Symlink => {
-                let host = canonical_to_host(&self.central_root, &path);
-                let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
-                let want_hash = new.content_hash;
-                let kind = new.kind;
-                self.pending.track(
-                    (peer, checkout_id.clone(), path.clone()),
-                    checkout_id.clone(),
-                    path.clone(),
-                    new,
-                    MasterPendingMeta {
-                        basis,
-                        origin: Origin::Slave {
-                            slave: session.slave,
-                            checkout,
-                        },
-                        previous: current,
-                        recovery_epoch: None,
-                    },
-                    Instant::now(),
-                );
-                if skip_live || kind != EntryKind::File {
-                    return Ok(AnnouncePlan::Reply(Reply::Send(
-                        ProtocolMessage::SignatureRequest {
-                            checkout_id,
-                            path,
-                            want_hash,
-                            signature: Vec::new(),
-                        },
-                    )));
-                }
-                return Ok(AnnouncePlan::Signature(SignatureJob {
-                    checkout_id,
-                    path,
-                    want_hash,
-                    kind,
-                    host,
-                    skip_live,
-                }));
-            }
-        }
-
-        let committed = file_node(&new);
         let origin = Origin::Slave {
             slave: session.slave,
             checkout,
         };
-        self.commit(&origin, &path, Some(&new), current.as_ref())?;
-        Ok(AnnouncePlan::Reply(Reply::Send(
-            ProtocolMessage::CasAccept {
-                checkout_id,
-                path,
-                file_node: Some(committed),
+        let mut meta_only_update = false;
+        match &authority {
+            WriteAuthority::SteadyCas { basis } => {
+                if let Some(reject) =
+                    self.check_cas_replace(&checkout_id, &path, current.as_ref(), *basis, new.kind)?
+                {
+                    return Ok(AnnouncePlan::Reply(Reply::Send(reject)));
+                }
+            }
+            WriteAuthority::Recovery { .. } => {
+                if current.as_ref() == Some(&new) {
+                    return Ok(AnnouncePlan::Reply(Reply::Send(
+                        ProtocolMessage::CasAccept {
+                            checkout_id,
+                            path,
+                            file_node: Some(file_node(&new)),
+                        },
+                    )));
+                }
+                if new.kind != EntryKind::Dir
+                    && current.as_ref().is_some_and(|live| {
+                        live.kind == new.kind
+                            && live.size == new.size
+                            && live.content_hash == new.content_hash
+                    })
+                {
+                    let host = canonical_to_host(&self.central_root, &path);
+                    meta_only_update = apply::content_matches(&host, new.content_hash)
+                        .map_err(MasterError::io(&host))?;
+                }
+            }
+        }
+
+        if meta_only_update || new.kind == EntryKind::Dir {
+            self.pending
+                .remove(&(peer, checkout_id.clone(), path.clone()));
+            self.publish_with(&path, &new, |root| {
+                if meta_only_update {
+                    apply::apply_meta_live(root, &path, &new)
+                } else {
+                    apply::replace_live(root, &path, &new, &[], current.as_ref())
+                }
+            })?;
+            let committed = file_node(&new);
+            self.commit(&origin, &path, Some(&new), current.as_ref())?;
+            if let WriteAuthority::Recovery { ref prefix, .. } = authority {
+                self.bump_recovery_writes(prefix)?;
+            }
+            return Ok(AnnouncePlan::Reply(Reply::Send(
+                ProtocolMessage::CasAccept {
+                    checkout_id,
+                    path,
+                    file_node: Some(committed),
+                },
+            )));
+        }
+
+        let host = canonical_to_host(&self.central_root, &path);
+        let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
+        let want_hash = new.content_hash;
+        let kind = new.kind;
+        self.pending.track(
+            (peer, checkout_id.clone(), path.clone()),
+            checkout_id.clone(),
+            path.clone(),
+            new,
+            MasterPendingMeta {
+                authority,
+                origin,
+                previous: current,
             },
-        )))
+            Instant::now(),
+        );
+        if skip_live || kind != EntryKind::File {
+            return Ok(AnnouncePlan::Reply(Reply::Send(
+                ProtocolMessage::SignatureRequest {
+                    checkout_id,
+                    path,
+                    want_hash,
+                    signature: Vec::new(),
+                },
+            )));
+        }
+        Ok(AnnouncePlan::Signature(SignatureJob {
+            checkout_id,
+            path,
+            want_hash,
+            kind,
+            host,
+            skip_live,
+        }))
     }
 
     fn on_delete(
@@ -903,27 +929,14 @@ impl Master {
         peer: [u8; 32],
         checkout_id: String,
         path: CanonicalPath,
-        basis: FileNode,
+        incoming: IncomingAuthority,
+        recursive: bool,
     ) -> Result<ProtocolMessage, MasterError> {
-        match self.classify_delete(peer, checkout_id, path, basis)? {
-            DeleteClass::Reply(msg) => Ok(msg),
-            DeleteClass::Accepted {
-                path,
-                previous,
-                accept,
-                origin,
-            } => {
-                let trash = apply::trash_live(&self.central_root, &path)?;
-                if let Err(err) = self.commit(&origin, &path, None, Some(&previous)) {
-                    if let Some(trash) = trash.as_deref() {
-                        apply::restore_trash(&self.central_root, &path, trash);
-                    }
-                    return Err(err);
-                }
-                if let Some(trash) = trash {
-                    apply::remove_trash(&trash)?;
-                }
-                Ok(accept)
+        match self.run_delete(peer, checkout_id, path, incoming, recursive)? {
+            PreparedDelete::Reply(msg) => Ok(msg),
+            PreparedDelete::Reclaim { reply, trash } => {
+                apply::remove_trash(&trash)?;
+                Ok(reply)
             }
         }
     }
@@ -938,102 +951,268 @@ impl Master {
         path: CanonicalPath,
         basis: FileNode,
     ) -> Result<PreparedDelete, MasterError> {
-        let slave = self.status_slave(&peer);
-        self.status.inbound(
-            slave.as_deref(),
-            &ProtocolMessage::Delete {
-                checkout_id: checkout_id.clone(),
-                path: path.clone(),
+        self.prepare_delete_msg(
+            peer,
+            ProtocolMessage::Delete {
+                checkout_id,
+                path,
                 basis,
             },
-        );
-        match self.classify_delete(peer, checkout_id, path, basis)? {
-            DeleteClass::Reply(msg) => {
-                self.record_reply(slave.as_deref(), &Reply::Send(msg.clone()));
-                Ok(PreparedDelete::Reply(msg))
-            }
-            DeleteClass::Accepted {
-                path,
-                previous,
-                accept,
-                origin,
-            } => {
-                let trash = apply::trash_live(&self.central_root, &path)?;
-                if let Err(err) = self.commit(&origin, &path, None, Some(&previous)) {
-                    if let Some(trash) = trash.as_deref() {
-                        apply::restore_trash(&self.central_root, &path, trash);
-                    }
-                    return Err(err);
-                }
-                self.record_reply(slave.as_deref(), &Reply::Send(accept.clone()));
-                Ok(match trash {
-                    Some(trash) => PreparedDelete::Reclaim {
-                        reply: accept,
-                        trash,
-                    },
-                    None => PreparedDelete::Reply(accept),
-                })
-            }
-        }
+        )
     }
 
-    fn classify_delete(
+    /// Handle `Delete` or `RecoveryDelete` with off-actor trash reclamation.
+    pub fn prepare_delete_msg(
+        &mut self,
+        peer: [u8; 32],
+        msg: ProtocolMessage,
+    ) -> Result<PreparedDelete, MasterError> {
+        let slave = self.status_slave(&peer);
+        self.status.inbound(slave.as_deref(), &msg);
+        let (checkout_id, path, incoming, recursive) = match msg {
+            ProtocolMessage::Delete {
+                checkout_id,
+                path,
+                basis,
+            } => (
+                checkout_id,
+                path,
+                IncomingAuthority::SteadyCas(Some(basis)),
+                false,
+            ),
+            ProtocolMessage::RecoveryDelete {
+                checkout_id,
+                epoch_id,
+                path,
+                recursive,
+            } => (
+                checkout_id,
+                path,
+                IncomingAuthority::Recovery(epoch_id),
+                recursive,
+            ),
+            other => {
+                let err = ProtocolMessage::error("unsupported", format!("{other:?}"));
+                self.record_reply(slave.as_deref(), &Reply::Send(err.clone()));
+                return Ok(PreparedDelete::Reply(err));
+            }
+        };
+        let prepared = self.run_delete(peer, checkout_id, path, incoming, recursive)?;
+        let reply = match &prepared {
+            PreparedDelete::Reply(msg) | PreparedDelete::Reclaim { reply: msg, .. } => msg.clone(),
+        };
+        self.record_reply(slave.as_deref(), &Reply::Send(reply));
+        Ok(prepared)
+    }
+
+    fn run_delete(
         &mut self,
         peer: [u8; 32],
         checkout_id: String,
         path: CanonicalPath,
-        basis: FileNode,
-    ) -> Result<DeleteClass, MasterError> {
+        incoming: IncomingAuthority,
+        recursive: bool,
+    ) -> Result<PreparedDelete, MasterError> {
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
             Ok(pair) => pair,
-            Err(msg) => return Ok(DeleteClass::Reply(msg)),
+            Err(msg) => return Ok(PreparedDelete::Reply(msg)),
         };
-        if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&path]) {
-            return Ok(DeleteClass::Reply(msg));
-        }
+        let authority = match self.authorize_write(&session.slave, &checkout, &path, incoming) {
+            Ok(auth) => auth,
+            Err(msg) => return Ok(PreparedDelete::Reply(msg)),
+        };
         if path.as_str() == "/" {
-            return Ok(DeleteClass::Reply(ProtocolMessage::error(
+            return Ok(PreparedDelete::Reply(ProtocolMessage::error(
                 "invalid_root",
                 "cannot delete or replace root /",
             )));
         }
-        self.drop_pending_peer_checkout_under(peer, &checkout_id, &path);
+        match authority {
+            WriteAuthority::SteadyCas { .. } => {
+                self.drop_pending_peer_checkout_under(peer, &checkout_id, &path);
+            }
+            WriteAuthority::Recovery { .. } => self.drop_pending_under(&path),
+        }
         let current = self.meta(&path)?;
-        if let CasDecision::Reject { current } = decide_cas(current.as_ref(), Some(basis), None) {
-            return Ok(DeleteClass::Reply(ProtocolMessage::CasReject {
-                checkout_id,
-                path,
-                current,
-            }));
-        }
-        if current
-            .as_ref()
-            .is_some_and(|meta| meta.kind == EntryKind::Dir)
-            && self.dir_has_children(&path)?
-        {
-            return Ok(DeleteClass::Reply(ProtocolMessage::CasReject {
-                checkout_id,
-                path,
-                current,
-            }));
-        }
-        let previous = current.expect("delete CAS accepted a live path");
+        let previous = match authority {
+            WriteAuthority::SteadyCas { basis } => {
+                if let CasDecision::Reject { current } = decide_cas(current.as_ref(), basis, None) {
+                    return Ok(PreparedDelete::Reply(ProtocolMessage::CasReject {
+                        checkout_id,
+                        path,
+                        current,
+                    }));
+                }
+                if current
+                    .as_ref()
+                    .is_some_and(|meta| meta.kind == EntryKind::Dir)
+                    && self.dir_has_children(&path)?
+                {
+                    return Ok(PreparedDelete::Reply(ProtocolMessage::CasReject {
+                        checkout_id,
+                        path,
+                        current,
+                    }));
+                }
+                current.expect("delete CAS accepted a live path")
+            }
+            WriteAuthority::Recovery { .. } => {
+                let Some(previous) = current else {
+                    return Ok(PreparedDelete::Reply(ProtocolMessage::CasAccept {
+                        checkout_id,
+                        path,
+                        file_node: None,
+                    }));
+                };
+                if previous.kind == EntryKind::Dir && !recursive && self.dir_has_children(&path)? {
+                    return Ok(PreparedDelete::Reply(ProtocolMessage::error(
+                        "dir_not_empty",
+                        path.as_str(),
+                    )));
+                }
+                previous
+            }
+        };
         let origin = Origin::Slave {
             slave: session.slave,
             checkout,
         };
-        Ok(DeleteClass::Accepted {
-            path: path.clone(),
-            previous,
-            accept: ProtocolMessage::CasAccept {
-                checkout_id,
-                path,
-                file_node: None,
+        let trash = apply::trash_live(&self.central_root, &path)?;
+        let committed = self
+            .commit_delete(&origin, &path, &previous, &authority)
+            .and_then(|()| match &authority {
+                WriteAuthority::Recovery { prefix, .. } => self.bump_recovery_writes(prefix),
+                WriteAuthority::SteadyCas { .. } => Ok(()),
+            });
+        if let Err(err) = committed {
+            if let Some(trash) = trash.as_deref() {
+                apply::restore_trash(&self.central_root, &path, trash);
+            }
+            return Err(err);
+        }
+        let accept = ProtocolMessage::CasAccept {
+            checkout_id,
+            path,
+            file_node: None,
+        };
+        Ok(match trash {
+            Some(trash) => PreparedDelete::Reclaim {
+                reply: accept,
+                trash,
             },
-            origin,
+            None => PreparedDelete::Reply(accept),
         })
     }
 
+    fn commit_delete(
+        &mut self,
+        origin: &Origin,
+        path: &CanonicalPath,
+        previous: &FileMetadata,
+        authority: &WriteAuthority,
+    ) -> Result<(), MasterError> {
+        if !matches!(authority, WriteAuthority::Recovery { .. }) || previous.kind != EntryKind::Dir
+        {
+            return self.commit(origin, path, None, Some(previous));
+        }
+        self.drop_pending_under(path);
+        let narrower_keys: Vec<InterestKey> = self
+            .roster
+            .interested_under(path)
+            .into_iter()
+            .filter(|key| !origin.committed(key))
+            .collect();
+        let narrower_entries = if narrower_keys.is_empty() {
+            Vec::new()
+        } else {
+            let mut entries = self
+                .store
+                .range_meta(&CheckoutId::master(), path)
+                .map_err(MasterError::index)?;
+            entries.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
+            entries
+        };
+
+        self.write_index(path, None, index::LastSynced::AdoptLeaf)?;
+
+        let basis = file_node(previous);
+        for key in self.roster.interested(path) {
+            if origin.committed(&key) {
+                continue;
+            }
+            if self.roster.central_of(&key).is_some_and(|c| c != path) {
+                self.roster.push(
+                    &key,
+                    ProtocolMessage::Delete {
+                        checkout_id: key.checkout.as_str().to_string(),
+                        path: path.clone(),
+                        basis,
+                    },
+                );
+            }
+        }
+        for key in narrower_keys {
+            let Some(central) = self.roster.central_of(&key).cloned() else {
+                continue;
+            };
+            for (entry_path, entry_meta) in &narrower_entries {
+                if central.covers(entry_path)
+                    && entry_path != &central
+                    && !path_is_reserved(&central, entry_path)
+                {
+                    self.roster.push(
+                        &key,
+                        ProtocolMessage::Delete {
+                            checkout_id: key.checkout.as_str().to_string(),
+                            path: entry_path.clone(),
+                            basis: file_node(entry_meta),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn authorize_write(
+        &self,
+        slave: &SlaveId,
+        checkout: &CheckoutName,
+        path: &CanonicalPath,
+        incoming: IncomingAuthority,
+    ) -> Result<WriteAuthority, ProtocolMessage> {
+        match incoming {
+            IncomingAuthority::SteadyCas(basis) => {
+                if let Some(msg) = self.check_steady_write(slave, checkout, &[path]) {
+                    return Err(msg);
+                }
+                Ok(WriteAuthority::SteadyCas { basis })
+            }
+            IncomingAuthority::Recovery(epoch_id) => {
+                let prefix = self.check_recovery_source_write(slave, checkout, epoch_id, path)?;
+                Ok(WriteAuthority::Recovery { epoch_id, prefix })
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn recheck_authority(
+        &self,
+        slave: &SlaveId,
+        checkout: &CheckoutName,
+        path: &CanonicalPath,
+        authority: &WriteAuthority,
+    ) -> Result<(), ProtocolMessage> {
+        let incoming = match authority {
+            WriteAuthority::SteadyCas { basis } => IncomingAuthority::SteadyCas(*basis),
+            WriteAuthority::Recovery { epoch_id, .. } => IncomingAuthority::Recovery(*epoch_id),
+        };
+        self.authorize_write(slave, checkout, path, incoming)
+            .map(|_| ())
+    }
+
+    #[allow(clippy::result_large_err)]
     fn check_session_path(
         &self,
         peer: &[u8; 32],

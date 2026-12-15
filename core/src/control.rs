@@ -12,7 +12,7 @@ use tokio::net::UnixListener;
 
 use crate::path::CanonicalPath;
 use crate::recovery::{
-    AbortPolicy, MasterRecoveryView, RecoveryPreview, SlaveCheckoutRecoveryView, SourceRecovery,
+    AbortPolicy, MasterRecoveryView, SlaveCheckoutRecoveryView, SourceRecovery,
 };
 
 const CONTROL_MAGIC: &[u8; 4] = b"asc1";
@@ -52,17 +52,7 @@ pub enum MasterControlReq {
         source_slave: String,
         source_checkout: String,
         token: Option<String>,
-        hold: bool,
         replace: bool,
-    },
-    PreviewRecovery {
-        prefix: CanonicalPath,
-        source_slave: String,
-        source_checkout: String,
-        token: Option<String>,
-    },
-    FinishRecovery {
-        prefix: CanonicalPath,
     },
     AbortRecovery {
         prefix: CanonicalPath,
@@ -77,8 +67,6 @@ pub enum MasterControlResp {
         view: MasterRecoveryView,
         source_already_armed: bool,
     },
-    Preview(RecoveryPreview),
-    Finished(MasterRecoveryView),
     Aborted(String),
     Status(Vec<MasterRecoveryView>),
     Error(String),

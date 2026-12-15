@@ -10,7 +10,7 @@ use crate::transfer;
 
 use super::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillPlan, Master, MasterError, PendingKey,
-    PreparedFulfill, Reply, SignatureJob,
+    PreparedFulfill, Reply, SignatureJob, WriteAuthority,
 };
 
 impl FulfillPlan {
@@ -111,22 +111,15 @@ impl Master {
                 header.want_hash,
             )?));
         };
-        let recovery_epoch = entry.extra.recovery_epoch.clone();
+        let authority = entry.extra.authority.clone();
         let entry_kind = entry.new.kind;
         let kind_changed = entry
             .extra
             .previous
             .as_ref()
             .is_some_and(|prev| prev.kind != entry_kind);
-        if let Some((_, epoch_id)) = recovery_epoch {
-            if let Err(msg) =
-                self.check_recovery_source_write(&session.slave, &checkout, epoch_id, &header.path)
-            {
-                self.pending.remove(&key);
-                return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
-            }
-        } else if let Some(msg) =
-            self.check_steady_write(&session.slave, &checkout, &[&header.path])
+        if let Err(msg) =
+            self.recheck_authority(&session.slave, &checkout, &header.path, &authority)
         {
             self.pending.remove(&key);
             return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
@@ -176,32 +169,21 @@ impl Master {
         }
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
-                let recovery_prefix =
-                    if let Some((ref prefix, epoch_id)) = entry.extra.recovery_epoch {
-                        if let Err(msg) = self.check_recovery_source_write(
-                            &session.slave,
-                            &checkout,
-                            epoch_id,
-                            &entry.path,
-                        ) {
-                            return Ok(Reply::Send(msg));
-                        }
-                        Some(prefix.clone())
-                    } else {
-                        if let Some(msg) =
-                            self.check_steady_write(&session.slave, &checkout, &[&entry.path])
-                        {
-                            return Ok(Reply::Send(msg));
-                        }
-                        None
-                    };
+                if let Err(msg) = self.recheck_authority(
+                    &session.slave,
+                    &checkout,
+                    &entry.path,
+                    &entry.extra.authority,
+                ) {
+                    return Ok(Reply::Send(msg));
+                }
                 let live = self.meta(&entry.path)?;
-                if recovery_prefix.is_none() {
+                if let WriteAuthority::SteadyCas { basis } = entry.extra.authority {
                     if let Some(reject) = self.check_cas_replace(
                         &entry.checkout_id,
                         &entry.path,
                         live.as_ref(),
-                        entry.extra.basis,
+                        basis,
                         entry.new.kind,
                     )? {
                         return Ok(Reply::Send(reject));
@@ -222,8 +204,8 @@ impl Master {
                     Some(&entry.new),
                     live.as_ref(),
                 )?;
-                if let Some(prefix) = recovery_prefix {
-                    self.bump_recovery_writes(&prefix)?;
+                if let WriteAuthority::Recovery { ref prefix, .. } = entry.extra.authority {
+                    self.bump_recovery_writes(prefix)?;
                 }
                 Ok(Reply::Send(ProtocolMessage::CasAccept {
                     checkout_id: entry.checkout_id,

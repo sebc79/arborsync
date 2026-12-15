@@ -37,6 +37,7 @@ use outbound::{DirtyMode, OutboundState, RejectedClaim};
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
 pub use bulk::{fulfill_from_host, prepare_fulfill_from_host};
+pub use recovery::offline_recovery_status;
 
 struct StagedAnnounce {
     checkout_id: String,
@@ -186,9 +187,7 @@ pub fn decide_rename(
         None => RenameAction::CreateAtTo,
         Some(from) => {
             let live = file_node(from);
-            if live == from_basis || last_synced_from == Some(live) {
-                RenameAction::Apply
-            } else if from.kind == EntryKind::Dir {
+            if live == from_basis || last_synced_from == Some(live) || from.kind == EntryKind::Dir {
                 RenameAction::Apply
             } else {
                 RenameAction::SidecarThenApply
@@ -209,8 +208,39 @@ struct Checkout {
     recovery_fences: Vec<RecoveryEntry>,
     quarantined_prefixes: HashSet<CanonicalPath>,
     no_sidecar_prefixes: HashSet<CanonicalPath>,
-    preview_walk: Option<recovery::ActivePreview>,
     last_reported_convergence: HashMap<(CanonicalPath, EpochId), Option<SubtreeRoot>>,
+}
+
+impl Checkout {
+    fn new(
+        id: CheckoutId,
+        central: CanonicalPath,
+        local: PathBuf,
+        debounce: Duration,
+        source_recovery: Option<SourceRecovery>,
+    ) -> Self {
+        Self {
+            id,
+            central,
+            local,
+            inflight: Inflight::new(debounce),
+            source_recovery,
+            active_source_epoch: None,
+            source_rescan_ready: false,
+            pending_recovery_ops: HashSet::new(),
+            recovery_fences: Vec::new(),
+            quarantined_prefixes: HashSet::new(),
+            no_sidecar_prefixes: HashSet::new(),
+            last_reported_convergence: HashMap::new(),
+        }
+    }
+
+    pub(super) fn clear_source_runtime(&mut self) {
+        self.active_source_epoch = None;
+        self.source_rescan_ready = false;
+        self.pending_recovery_ops.clear();
+        self.last_reported_convergence.clear();
+    }
 }
 
 struct SlavePendingMeta {
@@ -263,21 +293,13 @@ impl Slave {
                 .map_err(SlaveError::index)?;
             checkouts.insert(
                 loaded.id().as_str().to_string(),
-                Checkout {
-                    id: loaded.id().clone(),
-                    central: loaded.central().clone(),
+                Checkout::new(
+                    loaded.id().clone(),
+                    loaded.central().clone(),
                     local,
-                    inflight: Inflight::new(debounce),
+                    debounce,
                     source_recovery,
-                    active_source_epoch: None,
-                    source_rescan_ready: false,
-                    pending_recovery_ops: HashSet::new(),
-                    recovery_fences: Vec::new(),
-                    quarantined_prefixes: HashSet::new(),
-                    no_sidecar_prefixes: HashSet::new(),
-                    preview_walk: None,
-                    last_reported_convergence: HashMap::new(),
-                },
+                ),
             );
         }
         reject_resolved_overlap(&checkouts)?;
@@ -328,14 +350,10 @@ impl Slave {
         self.hashing.clear();
         self.pending_hash.clear();
         for checkout in self.checkouts.values_mut() {
-            checkout.active_source_epoch = None;
-            checkout.source_rescan_ready = false;
-            checkout.pending_recovery_ops.clear();
+            checkout.clear_source_runtime();
             checkout.recovery_fences.clear();
             checkout.quarantined_prefixes.clear();
             checkout.no_sidecar_prefixes.clear();
-            checkout.preview_walk = None;
-            checkout.last_reported_convergence.clear();
         }
     }
 
@@ -521,21 +539,13 @@ impl Slave {
                 .map_err(SlaveError::index)?;
             added.push((
                 id.clone(),
-                Checkout {
-                    id: loaded.id().clone(),
-                    central: loaded.central().clone(),
+                Checkout::new(
+                    loaded.id().clone(),
+                    loaded.central().clone(),
                     local,
-                    inflight: Inflight::new(debounce),
+                    debounce,
                     source_recovery,
-                    active_source_epoch: None,
-                    source_rescan_ready: false,
-                    pending_recovery_ops: HashSet::new(),
-                    recovery_fences: Vec::new(),
-                    quarantined_prefixes: HashSet::new(),
-                    no_sidecar_prefixes: HashSet::new(),
-                    preview_walk: None,
-                    last_reported_convergence: HashMap::new(),
-                },
+                ),
             ));
         }
         reject_resolved_locals(&next_locals)?;
@@ -795,9 +805,6 @@ impl Slave {
     ) -> Result<HandlePlan, SlaveError> {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
-        }
-        if let Some(msgs) = self.try_handle_preview_file_announce(&checkout_id, &path, &new)? {
-            return Ok(HandlePlan::Reply(Reply::Send(msgs)));
         }
         if self.is_inbound_blocked(&checkout_id, &path) {
             self.pending_pulls

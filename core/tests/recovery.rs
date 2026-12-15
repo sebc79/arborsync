@@ -418,7 +418,6 @@ fn full_online_recovery_handles_stale_last_synced_deletes_kind_changes_0555_and_
             source_slave: "dev-alice".into(),
             source_checkout: "src".into(),
             token: Some(sr.token.clone()),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -497,7 +496,6 @@ fn two_key_master_first_token_mismatch_and_non_authoritative_fencing() {
             source_slave: "dev-alice".into(),
             source_checkout: "src".into(),
             token: Some("rec-deadbeef".into()),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -619,7 +617,6 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
             source_slave: "dev-alice".into(),
             source_checkout: "src".into(),
             token: Some(sr.token),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -770,7 +767,6 @@ fn fresh_checkout_quarantines_non_empty_and_auto_pulls_empty() {
             source_slave: "dev-alice".into(),
             source_checkout: "src".into(),
             token: Some(sr.token),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -890,7 +886,6 @@ fn empty_dir_and_absent_prefix_converge_across_central_and_follower() {
             source_slave: "dev-alice".into(),
             source_checkout: "all".into(),
             token: Some(sr.token),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -924,7 +919,6 @@ fn empty_dir_and_absent_prefix_converge_across_central_and_follower() {
             source_slave: "dev-alice".into(),
             source_checkout: "all".into(),
             token: Some(sr2.token),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -941,7 +935,7 @@ fn empty_dir_and_absent_prefix_converge_across_central_and_follower() {
 }
 
 #[test]
-fn dry_run_preview_hold_finish_and_abort_policies() {
+fn recovery_abort_policies_and_partial_seal() {
     let sandbox = SyncSandbox::new();
     let mut master = make_cluster(&sandbox, &[]);
     let mut peers = vec![
@@ -961,6 +955,7 @@ fn dry_run_preview_hold_finish_and_abort_policies() {
 
     let central = master.central_root().to_path_buf();
     let alice_local = peers[0].slave.checkout_local("src").unwrap().to_path_buf();
+    let backup_local = peers[1].slave.checkout_local("src").unwrap().to_path_buf();
 
     sandbox.tree(&central).file("src/replace.txt", b"old");
     sandbox.tree(&central).file("src/delete.txt", b"gone");
@@ -977,27 +972,13 @@ fn dry_run_preview_hold_finish_and_abort_policies() {
     sandbox.tree(&alice_local).file("create.txt", b"new");
     sandbox.tree(&alice_local).file("replace.txt", b"good");
 
-    let preview_id = master
-        .request_recovery_preview(p("/src"), "dev-alice".into(), "src".into(), Some(sr.token.clone()))
-        .unwrap();
-    pump_cluster(&mut master, &mut peers);
-    let preview = master
-        .take_recovery_preview(preview_id)
-        .expect("preview result");
-    assert_eq!(preview.creates, 1);
-    assert_eq!(preview.replaces, 1);
-    assert_eq!(preview.deletes, 1);
-    assert_eq!(fs::read(central.join("src/replace.txt")).unwrap(), b"old");
-    assert!(central.join("src/delete.txt").exists());
-    assert!(!central.join("src/create.txt").exists());
-
+    // Clean abort before any writes land succeeds and leaves source shield intact.
     master
         .start_recovery(StartRecoveryRequest {
             prefix: p("/src"),
             source_slave: "dev-alice".into(),
             source_checkout: "src".into(),
             token: Some("rec-ffffffff".into()),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -1007,61 +988,72 @@ fn dry_run_preview_hold_finish_and_abort_policies() {
     assert!(master.recovery_status().is_empty());
     assert!(peers[0].slave.recovery_status()[0].source.is_some());
 
-    master
+    // Once a write lands during recovery, CleanOnly refuses; ResumeSteady releases the lock.
+    let started = master
         .start_recovery(StartRecoveryRequest {
             prefix: p("/src"),
             source_slave: "dev-alice".into(),
             source_checkout: "src".into(),
             token: Some(sr.token.clone()),
-            hold: true,
             replace: false,
         })
         .unwrap();
-    pump_cluster(&mut master, &mut peers);
-    assert_eq!(
-        master.recovery_status()[0].phase,
-        RecoveryPhaseView::Converged
-    );
+    let dir_meta = arborsync_core::meta::FileMetadata::directory(1_700_000_000_000, 0o040755);
+    let reply = master
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryPush {
+                checkout_id: "src".into(),
+                epoch_id: started.view.epoch_id,
+                path: p("/src/partial_dir"),
+                new: dir_meta.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        reply,
+        MasterReply::Send(ProtocolMessage::CasAccept { .. })
+    ));
     assert!(matches!(
         master.abort_recovery(&p("/src"), AbortPolicy::CleanOnly),
-        Err(RecoveryControlError::PartialAbortNeedsPolicy { .. })
+        Err(RecoveryControlError::PartialAbortNeedsPolicy { writes: 1, .. })
     ));
-
-    let finished = master.finish_recovery(&p("/src")).unwrap();
-    assert_eq!(finished.phase, RecoveryPhaseView::Sealed);
-    pump_cluster(&mut master, &mut peers);
-    assert!(peers[0].slave.recovery_status()[0].source.is_none());
-    assert!(
-        master.recovery_status()[0]
-            .slaves
-            .iter()
-            .all(|s| s.state == "converged")
-    );
-
-    let (sr2, arm_msgs2) = peers[0]
-        .slave
-        .arm_source_recovery("src", Some(p("/src")), None)
-        .unwrap();
-    for m in arm_msgs2 {
-        let _ = master.handle(ALICE, m).unwrap();
-    }
-    sandbox.tree(&alice_local).file("partial.txt", b"p1");
     master
+        .abort_recovery(&p("/src"), AbortPolicy::ResumeSteady)
+        .unwrap();
+    assert!(master.recovery_status().is_empty());
+
+    // SealPartial seals the partial state as a new epoch and leaves source shield until cancelled.
+    let started2 = master
         .start_recovery(StartRecoveryRequest {
             prefix: p("/src"),
             source_slave: "dev-alice".into(),
             source_checkout: "src".into(),
-            token: Some(sr2.token),
-            hold: true,
+            token: Some(sr.token),
             replace: false,
         })
         .unwrap();
-    pump_cluster(&mut master, &mut peers);
+    let reply = master
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryDelete {
+                checkout_id: "src".into(),
+                epoch_id: started2.view.epoch_id,
+                path: p("/src/delete.txt"),
+                recursive: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        reply,
+        MasterReply::Send(ProtocolMessage::CasAccept { file_node: None, .. })
+    ));
     master
         .abort_recovery(&p("/src"), AbortPolicy::SealPartial)
         .unwrap();
     pump_cluster(&mut master, &mut peers);
     assert_eq!(master.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+    assert!(!backup_local.join("delete.txt").exists());
     assert!(peers[0].slave.recovery_status()[0].source.is_some());
     let (had, _) = peers[0].slave.cancel_source_recovery("src").unwrap();
     assert!(had);
@@ -1101,7 +1093,6 @@ fn master_restart_mid_recovery_subsumption_and_backpressure_catchup() {
             source_slave: "dev-alice".into(),
             source_checkout: "all".into(),
             token: Some(sr.token),
-            hold: false,
             replace: false,
         })
         .unwrap();
@@ -1143,7 +1134,6 @@ fn master_restart_mid_recovery_subsumption_and_backpressure_catchup() {
             source_slave: "dev-alice".into(),
             source_checkout: "all".into(),
             token: Some(sr_root.token),
-            hold: false,
             replace: false,
         })
         .unwrap();

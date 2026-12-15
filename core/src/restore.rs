@@ -10,9 +10,12 @@ use crate::apply;
 use crate::index::{self, LastSynced, LeafChange};
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
-use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
+use crate::path::{
+    CanonicalPath, PathError, canonical_to_host, confine_host, local_paths_overlap,
+    resolve_existing_ancestor, strip_central,
+};
 use crate::recovery::{EpochId, MasterRecoveryMark, SealedEpoch, unix_now};
-use crate::storage::{CheckoutId, RedbStorage};
+use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreAction {
@@ -64,7 +67,7 @@ pub enum RestoreError {
     #[error(transparent)]
     Apply(#[from] apply::ApplyError),
     #[error("index: {0}")]
-    Index(String),
+    Index(#[from] RedbStoreError),
     #[error("source {} is not a directory", .0.display())]
     SourceNotDirectory(PathBuf),
     #[error("source {} overlaps restore target {}", source_dir.display(), target.display())]
@@ -81,10 +84,6 @@ fn io_at(path: &Path, source: io::Error) -> RestoreError {
     }
 }
 
-fn index_err(err: impl std::fmt::Display) -> RestoreError {
-    RestoreError::Index(err.to_string())
-}
-
 /// Compare `source` with the central tree under `prefix`. `source` is that prefix.
 pub fn plan_prefix(
     central_root: &Path,
@@ -95,53 +94,50 @@ pub fn plan_prefix(
 }
 
 /// What `restore` would change that a slave holding `source` would otherwise pull.
-///
-/// The slave's live tree is `source`, and `last_synced` matches those files.
-/// A path only in `source` is `AnnounceCreate` (a push), so it is not listed.
-/// A path only on central is a pull (`delete`). A file or symlink whose
-/// `FileNode` differs is a pull (`replace`). Two directories are not a pull.
-/// Reconcile recurses on their child hash. No pulls is an empty vec, including
-/// when the only differences are pushes.
 pub fn pretend_lines(
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
 ) -> Result<Vec<String>, RestoreError> {
     let (from_source, on_central) = collect_pair(central_root, source, prefix)?;
-    let mut paths: BTreeSet<CanonicalPath> = from_source.keys().cloned().collect();
-    paths.extend(on_central.keys().cloned());
+    let paths: BTreeSet<&CanonicalPath> = from_source.keys().chain(on_central.keys()).collect();
     Ok(paths
         .into_iter()
-        .filter_map(|path| pull_line(&path, on_central.get(&path), from_source.get(&path)))
+        .filter_map(|path| match (from_source.get(path), on_central.get(path)) {
+            (None, Some(_)) => Some(format!("delete {}", path.as_str())),
+            (Some(src), Some(live))
+                if !(src.kind == EntryKind::Dir && live.kind == EntryKind::Dir)
+                    && file_node(src) != file_node(live) =>
+            {
+                Some(format!("replace {}", path.as_str()))
+            }
+            _ => None,
+        })
         .collect())
 }
 
-fn pull_line(
-    path: &CanonicalPath,
-    central: Option<&FileMetadata>,
-    source: Option<&FileMetadata>,
-) -> Option<String> {
-    match (source, central) {
-        (None, Some(_)) => Some(format!("delete {}", path.as_str())),
-        (Some(src), Some(live)) if src.kind == EntryKind::Dir && live.kind == EntryKind::Dir => {
-            None
-        }
-        (Some(src), Some(live)) if file_node(src) != file_node(live) => {
-            Some(format!("replace {}", path.as_str()))
-        }
-        _ => None,
+fn require_source_dir(source: &Path) -> Result<(), RestoreError> {
+    if !fs::symlink_metadata(source)
+        .map_err(|err| io_at(source, err))?
+        .is_dir()
+    {
+        return Err(RestoreError::SourceNotDirectory(source.to_path_buf()));
     }
+    Ok(())
 }
+
+type TreeManifest = BTreeMap<CanonicalPath, FileMetadata>;
 
 fn collect_pair(
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
-) -> Result<(BTreeMap<CanonicalPath, FileMetadata>, BTreeMap<CanonicalPath, FileMetadata>), RestoreError> {
+) -> Result<(TreeManifest, TreeManifest), RestoreError> {
     require_source_dir(source)?;
-    let from_source = collect_tree(source, prefix)?;
-    let on_central = collect_tree(&canonical_to_host(central_root, prefix), prefix)?;
-    Ok((from_source, on_central))
+    Ok((
+        collect_tree(source, prefix)?,
+        collect_tree(&canonical_to_host(central_root, prefix), prefix)?,
+    ))
 }
 
 fn diff_trees(
@@ -150,28 +146,29 @@ fn diff_trees(
     prefix: &CanonicalPath,
 ) -> Result<(Vec<RestoreChange>, BTreeMap<CanonicalPath, FileMetadata>), RestoreError> {
     let (from_source, on_central) = collect_pair(central_root, source, prefix)?;
-    let mut changes = Vec::new();
-    for (path, meta) in &from_source {
-        match on_central.get(path) {
-            None => changes.push(RestoreChange {
+    let mut changes: Vec<RestoreChange> = from_source
+        .iter()
+        .filter_map(|(path, meta)| match on_central.get(path) {
+            None => Some(RestoreChange {
                 path: path.clone(),
                 action: RestoreAction::Copy,
             }),
-            Some(live) if live != meta => changes.push(RestoreChange {
+            Some(live) if live != meta => Some(RestoreChange {
                 path: path.clone(),
                 action: RestoreAction::Replace,
             }),
-            Some(_) => {}
-        }
-    }
-    for path in on_central.keys() {
-        if !from_source.contains_key(path) {
-            changes.push(RestoreChange {
-                path: path.clone(),
-                action: RestoreAction::Delete,
-            });
-        }
-    }
+            Some(_) => None,
+        })
+        .chain(
+            on_central
+                .keys()
+                .filter(|path| !from_source.contains_key(*path))
+                .map(|path| RestoreChange {
+                    path: path.clone(),
+                    action: RestoreAction::Delete,
+                }),
+        )
+        .collect();
     changes.sort_by(|left, right| left.path.cmp(&right.path));
     Ok((changes, from_source))
 }
@@ -184,20 +181,30 @@ pub fn restore_prefix(
     prefix: &CanonicalPath,
 ) -> Result<RestoreOutcome, RestoreError> {
     require_source_dir(source)?;
-    reject_overlapping_source(central_root, source, prefix)?;
+    let canon_source = fs::canonicalize(source).map_err(|err| io_at(source, err))?;
+    let target_host = canonical_to_host(central_root, prefix);
+    let canon_target =
+        resolve_existing_ancestor(&target_host).map_err(|err| io_at(&target_host, err))?;
+    if local_paths_overlap(&canon_source, &canon_target) {
+        return Err(RestoreError::SourceOverlapsTarget {
+            source_dir: canon_source,
+            target: canon_target,
+        });
+    }
+
     let (changes, manifest) = diff_trees(central_root, source, prefix)?;
-    let copied = count(&changes, RestoreAction::Copy);
-    let replaced = count(&changes, RestoreAction::Replace);
-    let deleted = count(&changes, RestoreAction::Delete);
+    let count = |action| changes.iter().filter(|c| c.action == action).count() as u64;
+    let (copied, replaced, deleted) = (
+        count(RestoreAction::Copy),
+        count(RestoreAction::Replace),
+        count(RestoreAction::Delete),
+    );
     let walk_node = index::manifest_dir_node(prefix, &manifest);
-    let walk_root = crate::hash::SubtreeRoot::from(walk_node);
-    let mark = store.recovery_mark(prefix).map_err(index_err)?;
-    let indexed_node = store
-        .get_dir_node(&CheckoutId::master(), prefix)
-        .map_err(index_err)?;
+    let mark = store.recovery_mark(prefix)?;
+    let indexed_node = store.get_dir_node(&CheckoutId::master(), prefix)?;
 
     if let Some(MasterRecoveryMark::Sealed(sealed)) = &mark {
-        if sealed.sealed_root == Some(walk_root)
+        if sealed.sealed_root == Some(walk_node.into())
             && changes.is_empty()
             && indexed_node == Some(walk_node)
         {
@@ -220,24 +227,20 @@ pub fn restore_prefix(
                 .allocate_recovery_mark(prefix, |seq| MasterRecoveryMark::Replacing {
                     seq,
                     epoch_id,
-                })
-                .map_err(index_err)?;
+                })?;
             (allocated.seq(), epoch_id)
         }
     };
     let committed = apply_disk(central_root, source, prefix, &changes, &manifest)?;
     commit_manifest(store, central_root, prefix, &committed)?;
-    let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), prefix)
-        .map_err(index_err)?;
+    let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), prefix)?;
     let sealed = SealedEpoch {
         seq: generation,
         epoch_id,
         sealed_root,
         sealed_at_unix: unix_now(),
     };
-    store
-        .seal_recovery_epoch(prefix, &sealed, None)
-        .map_err(index_err)?;
+    store.seal_recovery_epoch(prefix, &sealed, None)?;
     Ok(RestoreOutcome {
         prefix: prefix.clone(),
         generation,
@@ -248,45 +251,13 @@ pub fn restore_prefix(
     })
 }
 
-fn count(changes: &[RestoreChange], action: RestoreAction) -> u64 {
-    changes
-        .iter()
-        .filter(|change| change.action == action)
-        .count() as u64
-}
-
-fn require_source_dir(source: &Path) -> Result<(), RestoreError> {
-    let meta = fs::symlink_metadata(source).map_err(|err| io_at(source, err))?;
-    if !meta.is_dir() {
-        return Err(RestoreError::SourceNotDirectory(source.to_path_buf()));
-    }
-    Ok(())
-}
-
-fn reject_overlapping_source(
-    central_root: &Path,
-    source: &Path,
-    prefix: &CanonicalPath,
-) -> Result<(), RestoreError> {
-    let canon_source = fs::canonicalize(source).map_err(|err| io_at(source, err))?;
-    let target_host = canonical_to_host(central_root, prefix);
-    let canon_target = crate::path::resolve_existing_ancestor(&target_host)
-        .map_err(|err| io_at(&target_host, err))?;
-    if crate::path::local_paths_overlap(&canon_source, &canon_target) {
-        return Err(RestoreError::SourceOverlapsTarget {
-            source_dir: canon_source,
-            target: canon_target,
-        });
-    }
-    Ok(())
-}
-
 fn collect_tree(
     host_root: &Path,
     prefix: &CanonicalPath,
 ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
     let mut out = BTreeMap::new();
-    let Some(root_meta) = meta::collect_from_path(host_root).map_err(|err| io_at(host_root, err))?
+    let Some(root_meta) =
+        meta::collect_from_path(host_root).map_err(|err| io_at(host_root, err))?
     else {
         return Ok(out);
     };
@@ -303,8 +274,8 @@ fn collect_tree(
             io_at,
             RestoreError::from,
             |child, host_child| {
-                let Some(meta) =
-                    meta::collect_from_path(&host_child).map_err(|err| io_at(&host_child, err))?
+                let Some(meta) = meta::collect_from_path(&host_child)
+                    .map_err(|err| io_at(&host_child, err))?
                 else {
                     return Ok(false);
                 };
@@ -317,29 +288,11 @@ fn collect_tree(
     Ok(out)
 }
 
-struct WidenGuard {
-    restored: Vec<(PathBuf, u32)>,
-}
-
-impl WidenGuard {
-    fn new() -> Self {
-        Self {
-            restored: Vec::new(),
-        }
-    }
-
-    fn record(&mut self, path: PathBuf, orig_mode: u32) {
-        self.restored.push((path, orig_mode));
-    }
-
-    fn disarm(&mut self) {
-        self.restored.clear();
-    }
-}
+struct WidenGuard(Vec<(PathBuf, u32)>);
 
 impl Drop for WidenGuard {
     fn drop(&mut self) {
-        for (path, orig_mode) in self.restored.drain(..).rev() {
+        for (path, orig_mode) in self.0.drain(..).rev() {
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig_mode));
         }
     }
@@ -351,30 +304,17 @@ fn widen_readonly_dirs(
     changes: &[RestoreChange],
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
 ) -> Result<WidenGuard, RestoreError> {
-    let mut dirs: BTreeSet<CanonicalPath> = BTreeSet::new();
-    dirs.insert(prefix.clone());
-    for change in changes {
-        dirs.insert(change.path.clone());
-        for anc in change.path.ancestors() {
-            if prefix.covers(&anc) {
-                dirs.insert(anc);
-            }
-        }
-    }
-    for (path, meta) in manifest {
-        if meta.kind == EntryKind::Dir {
+    let mut dirs = BTreeSet::from([prefix.clone()]);
+    for path in changes.iter().map(|c| &c.path).chain(manifest.keys()) {
+        if manifest.get(path).is_none_or(|m| m.kind == EntryKind::Dir) {
             dirs.insert(path.clone());
         }
-        for anc in path.ancestors() {
-            if prefix.covers(&anc) {
-                dirs.insert(anc);
-            }
-        }
+        dirs.extend(path.ancestors().filter(|anc| prefix.covers(anc)));
     }
     let mut ordered: Vec<CanonicalPath> = dirs.into_iter().collect();
     ordered.sort_by(|a, b| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
 
-    let mut guard = WidenGuard::new();
+    let mut guard = WidenGuard(Vec::new());
     for dir in ordered {
         let host = confine_host(central_root, &dir)?;
         match fs::symlink_metadata(&host) {
@@ -383,7 +323,7 @@ fn widen_readonly_dirs(
                 if (mode & 0o700) != 0o700 {
                     fs::set_permissions(&host, fs::Permissions::from_mode(mode | 0o700))
                         .map_err(|err| io_at(&host, err))?;
-                    guard.record(host, mode);
+                    guard.0.push((host, mode));
                 }
             }
             Ok(_) => {}
@@ -403,51 +343,40 @@ fn apply_disk(
 ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
     let mut widen_guard = widen_readonly_dirs(central_root, prefix, changes, manifest)?;
     let mut dirty_dirs = apply::DirSyncBatch::default();
-    let mut deletes: Vec<&RestoreChange> = changes
+
+    let mut deletes: Vec<&CanonicalPath> = changes
         .iter()
-        .filter(|change| change.action == RestoreAction::Delete)
+        .filter(|c| c.action == RestoreAction::Delete)
+        .map(|c| &c.path)
         .collect();
-    deletes.sort_by_key(|change| std::cmp::Reverse(change.path.depth()));
-    for change in deletes {
-        apply::remove_live_deferred(central_root, &change.path, &mut dirty_dirs)?;
+    deletes.sort_by_key(|p| std::cmp::Reverse(p.depth()));
+    for path in deletes {
+        apply::remove_live_deferred(central_root, path, &mut dirty_dirs)?;
     }
 
-    let mut writes: Vec<&RestoreChange> = changes
+    let mut writes: Vec<&CanonicalPath> = changes
         .iter()
-        .filter(|change| change.action != RestoreAction::Delete)
+        .filter(|c| c.action != RestoreAction::Delete)
+        .map(|c| &c.path)
         .collect();
-    writes.sort_by_key(|change| change.path.depth());
-    for change in writes {
-        let Some(meta) = manifest.get(&change.path) else {
-            return Err(RestoreError::Index(format!(
-                "missing manifest row {}",
-                change.path.as_str()
-            )));
-        };
-        install(
-            central_root,
-            source,
-            prefix,
-            &change.path,
-            meta,
-            &mut dirty_dirs,
-        )?;
+    writes.sort_by_key(|p| p.depth());
+    for path in writes {
+        let meta = manifest.get(path).expect("write change exists in manifest");
+        install(central_root, source, prefix, path, meta, &mut dirty_dirs)?;
     }
     dirty_dirs.sync_all()?;
 
     let mut committed = BTreeMap::new();
+    let mut dirs = Vec::new();
     for (path, meta) in manifest {
-        if meta.kind != EntryKind::Dir {
+        if meta.kind == EntryKind::Dir {
+            dirs.push((path, meta));
+        } else {
             let host = confine_host(central_root, path)?;
             let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
             committed.insert(path.clone(), live);
         }
     }
-
-    let mut dirs: Vec<(&CanonicalPath, &FileMetadata)> = manifest
-        .iter()
-        .filter(|(_, meta)| meta.kind == EntryKind::Dir)
-        .collect();
     dirs.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
     for (path, meta) in dirs {
         apply::mkdir_live_deferred(central_root, path, meta, &mut dirty_dirs)?;
@@ -455,7 +384,7 @@ fn apply_disk(
         let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
         committed.insert(path.clone(), live);
     }
-    widen_guard.disarm();
+    widen_guard.0.clear();
     dirty_dirs.sync_all()?;
     Ok(committed)
 }
@@ -508,10 +437,6 @@ fn install(
     Ok(())
 }
 
-fn reserved_kept(prefix: &CanonicalPath, path: &CanonicalPath) -> bool {
-    prefix.as_str() == "/" && path.has_reserved_root_name()
-}
-
 fn commit_manifest(
     store: &RedbStorage,
     central_root: &Path,
@@ -519,16 +444,13 @@ fn commit_manifest(
     manifest: &BTreeMap<CanonicalPath, FileMetadata>,
 ) -> Result<(), RestoreError> {
     let ck = CheckoutId::master();
-    let indexed: BTreeMap<CanonicalPath, FileMetadata> = store
-        .range_meta(&ck, prefix)
-        .map_err(index_err)?
-        .into_iter()
-        .collect();
+    let indexed: BTreeMap<CanonicalPath, FileMetadata> =
+        store.range_meta(&ck, prefix)?.into_iter().collect();
     let mut rows: Vec<(CanonicalPath, Option<FileMetadata>)> = Vec::new();
     let mut ancestors: Vec<CanonicalPath> = prefix.ancestors().collect();
     ancestors.reverse();
     for dir in ancestors {
-        if store.get_meta(&ck, &dir).map_err(index_err)?.is_some() {
+        if store.get_meta(&ck, &dir)?.is_some() {
             continue;
         }
         let host = canonical_to_host(central_root, &dir);
@@ -538,16 +460,15 @@ fn commit_manifest(
         rows.push((dir, Some(found)));
     }
     for path in indexed.keys() {
-        if manifest.contains_key(path) || reserved_kept(prefix, path) {
-            continue;
+        let reserved = prefix.as_str() == "/" && path.has_reserved_root_name();
+        if !manifest.contains_key(path) && !reserved {
+            rows.push((path.clone(), None));
         }
-        rows.push((path.clone(), None));
     }
     for (path, meta) in manifest {
-        if indexed.get(path) == Some(meta) {
-            continue;
+        if indexed.get(path) != Some(meta) {
+            rows.push((path.clone(), Some(meta.clone())));
         }
-        rows.push((path.clone(), Some(meta.clone())));
     }
     let changes: Vec<LeafChange<'_>> = rows
         .iter()
@@ -558,9 +479,9 @@ fn commit_manifest(
         })
         .collect();
     if !changes.is_empty() {
-        index::commit_leaves(store, &ck, changes).map_err(index_err)?;
+        index::commit_leaves(store, &ck, changes)?;
     }
-    index::repair_dir_nodes_with_ancestors(store, &ck, prefix).map_err(index_err)?;
+    index::repair_dir_nodes_with_ancestors(store, &ck, prefix)?;
     Ok(())
 }
 

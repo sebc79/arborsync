@@ -3,22 +3,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use arborsync_core::LoadedSlave;
 use arborsync_core::control::{
     MasterControlReq, MasterControlResp, SlaveControlReq, SlaveControlResp, send_master_control,
     send_slave_control,
 };
+use arborsync_core::master::{abort_recovery_offline, offline_recovery_status as master_offline_status};
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::recovery::{
-    AbortPolicy, AppliedEpochEntry, MasterRecoveryMark, MasterRecoveryView, PreviewAction,
-    RecoveryPhaseView, RecoveryPreview, SealedEpoch, SlaveCheckoutRecoveryView, SourceRecovery,
-    master_subtree_root_opt, random_token, unix_now, valid_token,
+    AbortPolicy, MasterRecoveryView, RecoveryPhaseView, SlaveCheckoutRecoveryView, SourceRecovery,
+    random_token, valid_token,
 };
+use arborsync_core::slave::offline_recovery_status as slave_offline_status;
 use arborsync_core::storage::RedbStorage;
-use arborsync_core::{LoadedMaster, LoadedSlave};
 use clap::Subcommand;
 
-const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
-const PREVIEW_CONTROL_TIMEOUT: Duration = Duration::from_secs(35);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Subcommand, Debug)]
@@ -75,13 +75,7 @@ pub enum RecoverAction {
         /// Confirmation token printed by `arborsync recover push`
         #[arg(long)]
         token: Option<String>,
-        /// Preview changes from the armed source without mutating central
-        #[arg(long)]
-        dry_run: bool,
-        /// Pause after convergence instead of auto-sealing (seal manually with `recover finish`)
-        #[arg(long)]
-        hold: bool,
-        /// Block until central converges (and seals, unless `--hold`)
+        /// Block until central converges and seals
         #[arg(long)]
         wait: bool,
         /// With `--wait`, also wait until all connected non-quarantined slaves converge
@@ -93,13 +87,6 @@ pub enum RecoverAction {
         /// Timeout in seconds when `--wait` is passed (0 = wait forever)
         #[arg(long, default_value_t = 0)]
         timeout: u64,
-    },
-    /// Seal a converged recovery that was started with `--hold`
-    Finish {
-        #[arg(long)]
-        config: Option<PathBuf>,
-        #[arg(long, default_value = "/", value_parser = parse_prefix)]
-        prefix: CanonicalPath,
     },
     /// Abort an active recovery (or clear an interrupted offline restore mark)
     Abort {
@@ -164,26 +151,52 @@ pub fn run(action: RecoverAction) -> anyhow::Result<()> {
             checkout,
             prefix,
             token,
-            dry_run,
-            hold,
             wait,
             include_connected_slaves,
             replace,
             timeout,
-        } => cmd_start(
-            resolve_opt(config),
-            slave,
-            checkout,
-            prefix,
-            token,
-            dry_run,
-            hold,
-            wait,
-            include_connected_slaves,
-            replace,
-            timeout,
-        ),
-        RecoverAction::Finish { config, prefix } => cmd_finish(resolve_opt(config), prefix),
+        } => {
+            let (_, cfg) = crate::load_master_config(resolve_opt(config))?;
+            let req = MasterControlReq::StartRecovery {
+                prefix: prefix.clone(),
+                source_slave: slave.clone(),
+                source_checkout: checkout.clone(),
+                token: token.clone(),
+                replace,
+            };
+            let (view, armed) = match call_master(cfg.control_socket(), &req)? {
+                MasterControlResp::Started {
+                    view,
+                    source_already_armed,
+                } => (view, source_already_armed),
+                other => bail!("unexpected control response: {other:?}"),
+            };
+            println!(
+                "recovery started on {} (epoch {}, id {}, source {}:{})",
+                view.prefix.as_str(),
+                view.seq,
+                view.epoch_id.short_hex(),
+                slave,
+                checkout
+            );
+            if !armed {
+                println!("waiting for source slave to arm recovery push. On {slave}, run:");
+                let tok_flag = token.map_or(String::new(), |t| format!(" --token {t}"));
+                println!(
+                    "  arborsync recover push --checkout {checkout} --prefix {}{tok_flag}",
+                    view.prefix.as_str()
+                );
+            }
+            if wait {
+                wait_on_master(
+                    cfg.control_socket(),
+                    &prefix,
+                    include_connected_slaves,
+                    timeout,
+                )?;
+            }
+            Ok(())
+        }
         RecoverAction::Abort {
             config,
             prefix,
@@ -205,12 +218,15 @@ pub fn run(action: RecoverAction) -> anyhow::Result<()> {
             prefix,
             include_connected_slaves,
             timeout,
-        } => cmd_wait(
-            resolve_opt(config),
-            prefix,
-            include_connected_slaves,
-            timeout,
-        ),
+        } => {
+            let (_, cfg) = crate::load_master_config(resolve_opt(config))?;
+            wait_on_master(
+                cfg.control_socket(),
+                &prefix,
+                include_connected_slaves,
+                timeout,
+            )
+        }
         RecoverAction::Epochs { config } => cmd_epochs(resolve_opt(config)),
     }
 }
@@ -220,16 +236,48 @@ fn resolve_opt(explicit: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 fn default_slave_config_path() -> PathBuf {
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".config/arborsync/slave.toml"),
-        None => PathBuf::from("/nonexistent/slave.toml"),
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/arborsync/slave.toml"))
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/slave.toml"))
+}
+
+fn load_slave_config(config: Option<PathBuf>) -> anyhow::Result<LoadedSlave> {
+    let path = config.unwrap_or_else(default_slave_config_path);
+    LoadedSlave::load(&path).with_context(|| format!("load {}", path.display()))
+}
+
+fn call_master(socket: &Path, req: &MasterControlReq) -> anyhow::Result<MasterControlResp> {
+    match send_master_control(socket, req, CONTROL_TIMEOUT).with_context(|| {
+        format!(
+            "contact master control socket {} (is the master daemon running?)",
+            socket.display()
+        )
+    })? {
+        MasterControlResp::Error(msg) => bail!("{msg}"),
+        resp => Ok(resp),
     }
 }
 
-fn load_slave_config(config: Option<PathBuf>) -> anyhow::Result<(PathBuf, LoadedSlave)> {
-    let path = config.unwrap_or_else(default_slave_config_path);
-    let cfg = LoadedSlave::load(&path).with_context(|| format!("load {}", path.display()))?;
-    Ok((path, cfg))
+fn try_master(socket: &Path, req: &MasterControlReq) -> anyhow::Result<Option<MasterControlResp>> {
+    match send_master_control(socket, req, CONTROL_TIMEOUT) {
+        Ok(MasterControlResp::Error(msg)) => bail!("{msg}"),
+        Ok(resp) => Ok(Some(resp)),
+        Err(err) if err.is_offline() => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("contact master control socket {}", socket.display()))
+        }
+    }
+}
+
+fn try_slave(socket: &Path, req: &SlaveControlReq) -> anyhow::Result<Option<SlaveControlResp>> {
+    match send_slave_control(socket, req, CONTROL_TIMEOUT) {
+        Ok(SlaveControlResp::Error(msg)) => bail!("{msg}"),
+        Ok(resp) => Ok(Some(resp)),
+        Err(err) if err.is_offline() => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("contact slave control socket {}", socket.display()))
+        }
+    }
 }
 
 fn cmd_push(
@@ -238,11 +286,11 @@ fn cmd_push(
     prefix: Option<CanonicalPath>,
     token: Option<String>,
 ) -> anyhow::Result<()> {
-    let (_, cfg) = load_slave_config(config)?;
+    let cfg = load_slave_config(config)?;
     let loaded_ck = cfg
         .checkout(&checkout)
         .with_context(|| format!("unknown checkout {checkout} in slave config"))?;
-    let eff_prefix = prefix.clone().unwrap_or_else(|| loaded_ck.central().clone());
+    let eff_prefix = prefix.unwrap_or_else(|| loaded_ck.central().clone());
     if !loaded_ck.central().covers(&eff_prefix) {
         bail!(
             "prefix {} is outside checkout {} central {}",
@@ -251,10 +299,8 @@ fn cmd_push(
             loaded_ck.central().as_str()
         );
     }
-    if let Some(ref tok) = token {
-        if !valid_token(tok) {
-            bail!("invalid recovery token {tok}");
-        }
+    if token.as_deref().is_some_and(|tok| !valid_token(tok)) {
+        bail!("invalid recovery token {}", token.unwrap_or_default());
     }
 
     let req = SlaveControlReq::ArmPush {
@@ -262,16 +308,14 @@ fn cmd_push(
         prefix: Some(eff_prefix.clone()),
         token: token.clone(),
     };
-    let (sr, offline) = match send_slave_control(cfg.control_socket(), &req, DEFAULT_CONTROL_TIMEOUT)
-    {
-        Ok(SlaveControlResp::Armed(sr)) => (sr, false),
-        Ok(SlaveControlResp::Error(msg)) => bail!("{msg}"),
-        Ok(other) => bail!("unexpected control response: {other:?}"),
-        Err(err) if err.is_offline() => {
+    let (sr, offline) = match try_slave(cfg.control_socket(), &req)? {
+        Some(SlaveControlResp::Armed(sr)) => (sr, false),
+        Some(other) => bail!("unexpected control response: {other:?}"),
+        None => {
             let store = crate::open_db(cfg.db_path(), "cache")?;
             let sr = SourceRecovery {
-                checkout_id: checkout.clone(),
-                prefix: eff_prefix.clone(),
+                checkout_id: checkout,
+                prefix: eff_prefix,
                 token: token.unwrap_or_else(random_token),
                 active_epoch_id: None,
             };
@@ -280,28 +324,23 @@ fn cmd_push(
                 .context("persist source recovery in cache.redb")?;
             (sr, true)
         }
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("contact slave control socket {}", cfg.control_socket().display())
-            });
-        }
     };
 
-    println!("armed authoritative recovery push");
-    println!("  slave:    {}", cfg.slave_id());
-    println!("  checkout: {}", sr.checkout_id);
-    println!("  prefix:   {}", sr.prefix.as_str());
-    println!("  token:    {}", sr.token);
+    println!(
+        "armed authoritative recovery push\n  slave:    {}\n  checkout: {}\n  prefix:   {}\n  token:    {}",
+        cfg.slave_id(),
+        sr.checkout_id,
+        sr.prefix.as_str(),
+        sr.token
+    );
     if offline {
-        println!("  note:     slave daemon is offline; shield persisted in cache.redb and takes effect on start");
+        println!(
+            "  note:     slave daemon is offline; shield persisted in cache.redb and takes effect on start"
+        );
     }
     println!(
-        "central changes overlapping {} will be refused until recovery seals or is cancelled.",
-        sr.prefix.as_str()
-    );
-    println!("next, run on master:");
-    println!(
-        "  arborsync recover start --slave {} --checkout {} --prefix {} --token {}",
+        "central changes overlapping {} will be refused until recovery seals or is cancelled.\nnext, run on master:\n  arborsync recover start --slave {} --checkout {} --prefix {} --token {}",
+        sr.prefix.as_str(),
         cfg.slave_id(),
         sr.checkout_id,
         sr.prefix.as_str(),
@@ -311,36 +350,31 @@ fn cmd_push(
 }
 
 fn cmd_cancel(config: Option<PathBuf>, checkout: String) -> anyhow::Result<()> {
-    let (_, cfg) = load_slave_config(config)?;
+    let cfg = load_slave_config(config)?;
     let loaded_ck = cfg
         .checkout(&checkout)
         .with_context(|| format!("unknown checkout {checkout} in slave config"))?;
 
-    let req = SlaveControlReq::CancelPush {
-        checkout_id: checkout.clone(),
+    let (had, offline) = match try_slave(
+        cfg.control_socket(),
+        &SlaveControlReq::CancelPush {
+            checkout_id: checkout.clone(),
+        },
+    )? {
+        Some(SlaveControlResp::Cancelled(had)) => (had, false),
+        Some(other) => bail!("unexpected control response: {other:?}"),
+        None => {
+            let store = crate::open_db(cfg.db_path(), "cache")?;
+            let had = store
+                .source_recovery(loaded_ck.id())
+                .context("read source recovery")?
+                .is_some();
+            store
+                .delete_source_recovery(loaded_ck.id())
+                .context("delete source recovery")?;
+            (had, true)
+        }
     };
-    let (had, offline) =
-        match send_slave_control(cfg.control_socket(), &req, DEFAULT_CONTROL_TIMEOUT) {
-            Ok(SlaveControlResp::Cancelled(had)) => (had, false),
-            Ok(SlaveControlResp::Error(msg)) => bail!("{msg}"),
-            Ok(other) => bail!("unexpected control response: {other:?}"),
-            Err(err) if err.is_offline() => {
-                let store = crate::open_db(cfg.db_path(), "cache")?;
-                let had = store
-                    .source_recovery(loaded_ck.id())
-                    .context("read source recovery")?
-                    .is_some();
-                store
-                    .delete_source_recovery(loaded_ck.id())
-                    .context("delete source recovery")?;
-                (had, true)
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("contact slave control socket {}", cfg.control_socket().display())
-                });
-            }
-        };
 
     if had {
         println!(
@@ -359,7 +393,7 @@ fn cmd_adopt_central(
     prefix: Option<CanonicalPath>,
     sidecar: bool,
 ) -> anyhow::Result<()> {
-    let (_, cfg) = load_slave_config(config)?;
+    let cfg = load_slave_config(config)?;
     if cfg.checkout(&checkout).is_none() {
         bail!("unknown checkout {checkout} in slave config");
     }
@@ -368,159 +402,29 @@ fn cmd_adopt_central(
         prefix,
         sidecar,
     };
-    match send_slave_control(cfg.control_socket(), &req, DEFAULT_CONTROL_TIMEOUT).with_context(
-        || {
-            format!(
-                "contact slave control socket {} (is the slave daemon running?)",
-                cfg.control_socket().display()
-            )
-        },
-    )? {
+    let resp = try_slave(cfg.control_socket(), &req)?.with_context(|| {
+        format!(
+            "contact slave control socket {} (is the slave daemon running?)",
+            cfg.control_socket().display()
+        )
+    })?;
+    match resp {
         SlaveControlResp::Adopted(0) => {
             println!("checkout {checkout} has no quarantined prefixes");
         }
         SlaveControlResp::Adopted(n) => {
+            let mode = if sidecar {
+                "conflicting local files saved to .arborsync-conflicts/"
+            } else {
+                "sidecars disabled"
+            };
             println!(
-                "released quarantine on {n} prefix(es) for checkout {checkout}; adopting central tree ({})",
-                if sidecar {
-                    "conflicting local files saved to .arborsync-conflicts/"
-                } else {
-                    "sidecars disabled"
-                }
+                "released quarantine on {n} prefix(es) for checkout {checkout}; adopting central tree ({mode})"
             );
         }
-        SlaveControlResp::Error(msg) => bail!("{msg}"),
         other => bail!("unexpected control response: {other:?}"),
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_start(
-    config: Option<PathBuf>,
-    slave: String,
-    checkout: String,
-    prefix: CanonicalPath,
-    token: Option<String>,
-    dry_run: bool,
-    hold: bool,
-    wait: bool,
-    include_connected_slaves: bool,
-    replace: bool,
-    timeout: u64,
-) -> anyhow::Result<()> {
-    let (_, cfg) = crate::load_master_config(config)?;
-    if dry_run {
-        let req = MasterControlReq::PreviewRecovery {
-            prefix,
-            source_slave: slave,
-            source_checkout: checkout,
-            token,
-        };
-        match send_master_control(cfg.control_socket(), &req, PREVIEW_CONTROL_TIMEOUT)
-            .with_context(|| {
-                format!(
-                    "contact master control socket {} (is the master daemon running?)",
-                    cfg.control_socket().display()
-                )
-            })? {
-            MasterControlResp::Preview(preview) => {
-                print_preview(&preview);
-                return Ok(());
-            }
-            MasterControlResp::Error(msg) => bail!("{msg}"),
-            other => bail!("unexpected control response: {other:?}"),
-        }
-    }
-
-    let req = MasterControlReq::StartRecovery {
-        prefix: prefix.clone(),
-        source_slave: slave.clone(),
-        source_checkout: checkout.clone(),
-        token: token.clone(),
-        hold,
-        replace,
-    };
-    let (view, armed) = match send_master_control(
-        cfg.control_socket(),
-        &req,
-        DEFAULT_CONTROL_TIMEOUT,
-    )
-    .with_context(|| {
-        format!(
-            "contact master control socket {} (is the master daemon running?)",
-            cfg.control_socket().display()
-        )
-    })? {
-        MasterControlResp::Started {
-            view,
-            source_already_armed,
-        } => (view, source_already_armed),
-        MasterControlResp::Error(msg) => bail!("{msg}"),
-        other => bail!("unexpected control response: {other:?}"),
-    };
-
-    println!(
-        "recovery started on {} (epoch {}, id {}, source {}:{})",
-        view.prefix.as_str(),
-        view.seq,
-        view.epoch_id.short_hex(),
-        slave,
-        checkout
-    );
-    if !armed {
-        println!("waiting for source slave to arm recovery push. On {slave}, run:");
-        match token {
-            Some(tok) => println!(
-                "  arborsync recover push --checkout {checkout} --prefix {} --token {tok}",
-                view.prefix.as_str()
-            ),
-            None => println!(
-                "  arborsync recover push --checkout {checkout} --prefix {}",
-                view.prefix.as_str()
-            ),
-        }
-    }
-    if hold {
-        println!(
-            "hold enabled: recovery will pause after convergence until you run `arborsync recover finish --prefix {}`",
-            view.prefix.as_str()
-        );
-    }
-    if wait {
-        wait_on_master(
-            cfg.control_socket(),
-            &prefix,
-            include_connected_slaves,
-            timeout,
-        )?;
-    }
-    Ok(())
-}
-
-fn cmd_finish(config: Option<PathBuf>, prefix: CanonicalPath) -> anyhow::Result<()> {
-    let (_, cfg) = crate::load_master_config(config)?;
-    let req = MasterControlReq::FinishRecovery { prefix };
-    match send_master_control(cfg.control_socket(), &req, DEFAULT_CONTROL_TIMEOUT).with_context(
-        || {
-            format!(
-                "contact master control socket {} (is the master daemon running?)",
-                cfg.control_socket().display()
-            )
-        },
-    )? {
-        MasterControlResp::Finished(view) => {
-            println!(
-                "recovery sealed on {} at epoch {} ({})",
-                view.prefix.as_str(),
-                view.seq,
-                view.epoch_id.short_hex()
-            );
-            Ok(())
-        }
-        MasterControlResp::Error(msg) => bail!("{msg}"),
-        other => bail!("unexpected control response: {other:?}"),
-    }
 }
 
 fn cmd_abort(
@@ -533,110 +437,19 @@ fn cmd_abort(
         prefix: prefix.clone(),
         policy,
     };
-    match send_master_control(cfg.control_socket(), &req, DEFAULT_CONTROL_TIMEOUT) {
-        Ok(MasterControlResp::Aborted(msg)) => {
-            println!("{msg}");
-            Ok(())
-        }
-        Ok(MasterControlResp::Error(msg)) => bail!("{msg}"),
-        Ok(other) => bail!("unexpected control response: {other:?}"),
-        Err(err) if err.is_offline() => {
-            let msg = abort_master_offline(cfg.db_path(), &prefix, policy)?;
-            println!("{msg} (master daemon offline)");
-            Ok(())
-        }
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "contact master control socket {}",
-                cfg.control_socket().display()
-            )
-        }),
-    }
-}
-
-fn abort_master_offline(
-    db_path: &Path,
-    prefix: &CanonicalPath,
-    policy: AbortPolicy,
-) -> anyhow::Result<String> {
-    let store = RedbStorage::open_existing(db_path)
-        .with_context(|| format!("open master index {}", db_path.display()))?;
-    match store.recovery_mark(prefix).context("read recovery mark")? {
-        Some(MasterRecoveryMark::Recovering {
-            seq,
-            epoch_id,
-            writes_applied,
-            previous_sealed,
-            ..
-        }) => {
-            if writes_applied > 0 && policy == AbortPolicy::CleanOnly {
-                bail!(
-                    "recovery at {} already applied {} change(s) to central; re-run abort with --seal-partial or --resume-steady",
-                    prefix.as_str(),
-                    writes_applied
-                );
-            }
-            if writes_applied > 0 && policy == AbortPolicy::SealPartial {
-                let sealed_root = master_subtree_root_opt(&store, prefix)
-                    .context("read master subtree root")?;
-                let sealed = SealedEpoch {
-                    seq,
-                    epoch_id,
-                    sealed_root,
-                    sealed_at_unix: unix_now(),
-                };
-                store
-                    .seal_recovery_epoch(prefix, &sealed, None)
-                    .context("seal partial recovery")?;
-                return Ok(format!(
-                    "sealed partial recovery on {} at epoch {} ({writes_applied} writes applied)",
-                    prefix.as_str(),
-                    seq
-                ));
-            }
-            match previous_sealed {
-                Some(prev) => store
-                    .put_recovery_mark(prefix, &MasterRecoveryMark::Sealed(prev))
-                    .context("restore previous sealed epoch")?,
-                None => store
-                    .delete_recovery_mark(prefix)
-                    .context("delete recovery mark")?,
-            }
-            Ok(format!(
-                "aborted recovery on {} (epoch {}, {} writes applied)",
-                prefix.as_str(),
-                seq,
-                writes_applied
-            ))
-        }
-        Some(MasterRecoveryMark::Replacing { .. }) => {
-            store
-                .delete_recovery_mark(prefix)
-                .context("clear replacing restore mark")?;
-            Ok(format!(
-                "cleared interrupted restore mark on {}",
-                prefix.as_str()
-            ))
-        }
-        _ => {
-            bail!("no active recovery at {}", prefix.as_str());
+    match try_master(cfg.control_socket(), &req)? {
+        Some(MasterControlResp::Aborted(msg)) => println!("{msg}"),
+        Some(other) => bail!("unexpected control response: {other:?}"),
+        None => {
+            let store = RedbStorage::open_existing(cfg.db_path())
+                .with_context(|| format!("open master index {}", cfg.db_path().display()))?;
+            println!(
+                "{} (master daemon offline)",
+                abort_recovery_offline(&store, &prefix, policy)?
+            );
         }
     }
-}
-
-fn cmd_wait(
-    config: Option<PathBuf>,
-    prefix: CanonicalPath,
-    include_connected_slaves: bool,
-    timeout: u64,
-) -> anyhow::Result<()> {
-    let (_, cfg) = crate::load_master_config(config)?;
-    wait_on_master(
-        cfg.control_socket(),
-        &prefix,
-        include_connected_slaves,
-        timeout,
-    )
+    Ok(())
 }
 
 fn wait_on_master(
@@ -648,64 +461,45 @@ fn wait_on_master(
     let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
     let mut last_line = String::new();
     loop {
-        let views = match send_master_control(
-            socket,
-            &MasterControlReq::RecoveryStatus,
-            DEFAULT_CONTROL_TIMEOUT,
-        )
-        .with_context(|| format!("contact master control socket {}", socket.display()))?
-        {
+        let views = match call_master(socket, &MasterControlReq::RecoveryStatus)? {
             MasterControlResp::Status(views) => views,
-            MasterControlResp::Error(msg) => bail!("{msg}"),
             other => bail!("unexpected control response: {other:?}"),
         };
         let Some(view) = views.iter().find(|v| &v.prefix == prefix) else {
             bail!("no recovery record found for {}", prefix.as_str());
         };
         let line = format!(
-            "prefix={} epoch={} phase={} writes={} pending_bulks={} active_wipes={}",
+            "prefix={} epoch={} phase={} writes={} pending_bulks={}",
             view.prefix.as_str(),
             view.seq,
             view.phase.as_str(),
             view.writes_applied,
-            view.pending_bulks,
-            view.active_wipes
+            view.pending_bulks
         );
         if line != last_line {
             println!("{line}");
             last_line = line;
         }
-
-        let central_done = match view.phase {
-            RecoveryPhaseView::Sealed => true,
-            RecoveryPhaseView::Converged if view.hold => true,
-            _ => false,
-        };
-        if central_done {
-            if !include_connected_slaves || view.hold {
-                print_master_view(view);
-                return Ok(());
-            }
-            let all_connected_done = view.slaves.iter().all(|s| {
-                !s.connected
-                    || s.quarantined
-                    || s.state == "converged"
-                    || s.state == "connected (no overlapping checkout)"
-            });
-            if all_connected_done {
-                print_master_view(view);
-                return Ok(());
-            }
+        let done = view.phase == RecoveryPhaseView::Sealed
+            && (!include_connected_slaves
+                || view.slaves.iter().all(|s| {
+                    !s.connected
+                        || s.quarantined
+                        || matches!(
+                            s.state.as_str(),
+                            "converged" | "connected (no overlapping checkout)"
+                        )
+                }));
+        if done {
+            print_master_view(view);
+            return Ok(());
         }
-
-        if let Some(deadline) = deadline {
-            if Instant::now() >= deadline {
-                print_master_view(view);
-                bail!(
-                    "timed out waiting for recovery on {} to converge",
-                    prefix.as_str()
-                );
-            }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            print_master_view(view);
+            bail!(
+                "timed out waiting for recovery on {} to converge",
+                prefix.as_str()
+            );
         }
         std::thread::sleep(WAIT_POLL_INTERVAL);
     }
@@ -713,108 +507,57 @@ fn wait_on_master(
 
 fn cmd_epochs(config: Option<PathBuf>) -> anyhow::Result<()> {
     let (_, cfg) = crate::load_master_config(config)?;
-    match send_master_control(
-        cfg.control_socket(),
-        &MasterControlReq::RecoveryStatus,
-        DEFAULT_CONTROL_TIMEOUT,
-    ) {
-        Ok(MasterControlResp::Status(views)) => {
-            print_master_views(&views, false);
-            Ok(())
-        }
-        Ok(MasterControlResp::Error(msg)) => bail!("{msg}"),
-        Ok(other) => bail!("unexpected control response: {other:?}"),
-        Err(err) if err.is_offline() => {
-            let views = offline_master_views(&cfg)?;
+    match try_master(cfg.control_socket(), &MasterControlReq::RecoveryStatus)? {
+        Some(MasterControlResp::Status(views)) => print_master_views(&views, false),
+        Some(other) => bail!("unexpected control response: {other:?}"),
+        None => {
+            let views = match open_snapshot(cfg.db_path())? {
+                Some(snap) => master_offline_status(&cfg, &snap.store)?,
+                None => Vec::new(),
+            };
             print_master_views(&views, true);
-            Ok(())
         }
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "contact master control socket {}",
-                cfg.control_socket().display()
-            )
-        }),
     }
+    Ok(())
 }
 
 fn cmd_status(config: Option<PathBuf>) -> anyhow::Result<()> {
-    let config_path = match config {
-        Some(p) => p,
-        None => {
-            let master_default = PathBuf::from(crate::DEFAULT_MASTER_CONFIG);
-            if master_default.exists() {
-                master_default
-            } else {
-                default_slave_config_path()
-            }
+    let config_path = config.unwrap_or_else(|| {
+        let master_default = PathBuf::from(crate::DEFAULT_MASTER_CONFIG);
+        if master_default.exists() {
+            master_default
+        } else {
+            default_slave_config_path()
         }
-    };
+    });
     let text = fs::read_to_string(&config_path)
         .with_context(|| format!("read {}", config_path.display()))?;
     let table: toml::Table = toml::from_str(&text).context("parse TOML config")?;
-    let is_master = table.contains_key("central_root");
-    let is_slave = table.contains_key("slave_id");
-    match (is_master, is_slave) {
+    match (
+        table.contains_key("central_root"),
+        table.contains_key("slave_id"),
+    ) {
         (true, false) => cmd_epochs(Some(config_path)),
         (false, true) => {
             let cfg = LoadedSlave::load(&config_path)
                 .with_context(|| format!("load {}", config_path.display()))?;
-            match send_slave_control(
-                cfg.control_socket(),
-                &SlaveControlReq::RecoveryStatus,
-                DEFAULT_CONTROL_TIMEOUT,
-            ) {
-                Ok(SlaveControlResp::Status(views)) => {
-                    print_slave_views(cfg.slave_id(), &views, false);
-                    Ok(())
+            match try_slave(cfg.control_socket(), &SlaveControlReq::RecoveryStatus)? {
+                Some(SlaveControlResp::Status(views)) => {
+                    print_slave_views(cfg.slave_id(), &views, false)
                 }
-                Ok(SlaveControlResp::Error(msg)) => bail!("{msg}"),
-                Ok(other) => bail!("unexpected control response: {other:?}"),
-                Err(err) if err.is_offline() => {
-                    let views = offline_slave_views(&cfg)?;
+                Some(other) => bail!("unexpected control response: {other:?}"),
+                None => {
+                    let snap = open_snapshot(cfg.db_path())?;
+                    let views = slave_offline_status(&cfg, snap.as_ref().map(|s| &s.store))?;
                     print_slave_views(cfg.slave_id(), &views, true);
-                    Ok(())
                 }
-                Err(err) => Err(err).with_context(|| {
-                    format!(
-                        "contact slave control socket {}",
-                        cfg.control_socket().display()
-                    )
-                }),
             }
+            Ok(())
         }
         _ => bail!(
             "{} is neither a master nor a slave config",
             config_path.display()
         ),
-    }
-}
-
-fn print_preview(preview: &RecoveryPreview) {
-    println!(
-        "dry-run recovery preview for {} from {}:{}",
-        preview.prefix.as_str(),
-        preview.source_slave,
-        preview.source_checkout
-    );
-    println!(
-        "  creates: {}  replaces: {}  deletes: {}",
-        preview.creates, preview.replaces, preview.deletes
-    );
-    if preview.sample.is_empty() {
-        println!("  central already matches authoritative slave");
-        return;
-    }
-    let total = preview.creates + preview.replaces + preview.deletes;
-    println!("  changes (showing {} of {total}):", preview.sample.len());
-    for change in &preview.sample {
-        let verb = match change.action {
-            PreviewAction::Create => "create ",
-            PreviewAction::Replace => "replace",
-            PreviewAction::Delete => "delete ",
-        };
-        println!("    {verb} {}", change.path.as_str());
     }
 }
 
@@ -842,13 +585,10 @@ fn print_master_view(view: &MasterRecoveryView) {
     if let (Some(slave), Some(ck)) = (&view.source_slave, &view.source_checkout) {
         print!(" source={slave}:{ck}");
     }
-    if view.hold {
-        print!(" hold=true");
-    }
     if view.phase != RecoveryPhaseView::Sealed {
         print!(
-            " writes={} pending_bulks={} active_wipes={}",
-            view.writes_applied, view.pending_bulks, view.active_wipes
+            " writes={} pending_bulks={}",
+            view.writes_applied, view.pending_bulks
         );
     }
     println!();
@@ -860,6 +600,13 @@ fn print_master_view(view: &MasterRecoveryView) {
             "  slave={} role={} connected={} cleared_epoch={} state={}",
             s.slave_id, s.role, s.connected, cleared, s.state
         );
+    }
+}
+
+fn print_joined<T>(label: &str, items: &[T], fmt: impl Fn(&T) -> String) {
+    if !items.is_empty() {
+        let joined = items.iter().map(fmt).collect::<Vec<_>>().join(", ");
+        println!("  {label}={joined}");
     }
 }
 
@@ -881,39 +628,20 @@ fn print_slave_views(slave_id: &str, views: &[SlaveCheckoutRecoveryView], offlin
                 "armed"
             };
             println!(
-                "  source_push={} prefix={} token={}",
-                state,
+                "  source_push={state} prefix={} token={}",
                 sr.prefix.as_str(),
                 sr.token
             );
         }
-        if !view.quarantined_prefixes.is_empty() {
-            let list = view
-                .quarantined_prefixes
-                .iter()
-                .map(|p| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("  quarantined={list}");
-        }
-        if !view.fenced_prefixes.is_empty() {
-            let list = view
-                .fenced_prefixes
-                .iter()
-                .map(|(p, seq)| format!("{}@{seq}", p.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("  fenced={list}");
-        }
-        if !view.applied_epochs.is_empty() {
-            let list = view
-                .applied_epochs
-                .iter()
-                .map(|e| format!("{}@{}({})", e.prefix.as_str(), e.seq, e.epoch_id.short_hex()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("  applied_epochs={list}");
-        }
+        print_joined("quarantined", &view.quarantined_prefixes, |p| {
+            p.as_str().to_string()
+        });
+        print_joined("fenced", &view.fenced_prefixes, |(p, seq)| {
+            format!("{}@{seq}", p.as_str())
+        });
+        print_joined("applied_epochs", &view.applied_epochs, |e| {
+            format!("{}@{}({})", e.prefix.as_str(), e.seq, e.epoch_id.short_hex())
+        });
     }
 }
 
@@ -948,144 +676,4 @@ fn open_snapshot(db: &Path) -> anyhow::Result<Option<Snapshot>> {
         }
         Err(err) => Err(err).with_context(|| format!("open index {}", db.display())),
     }
-}
-
-fn offline_master_views(cfg: &LoadedMaster) -> anyhow::Result<Vec<MasterRecoveryView>> {
-    let Some(snap) = open_snapshot(cfg.db_path())? else {
-        return Ok(Vec::new());
-    };
-    let marks = snap
-        .store
-        .recovery_marks()
-        .context("read recovery marks")?;
-    let slave_epochs = snap
-        .store
-        .list_slave_epochs()
-        .context("read slave epochs")?;
-    let mut out = Vec::new();
-    for (prefix, mark) in marks {
-        let (seq, epoch_id, phase, source_slave, source_checkout, hold, writes_applied) =
-            match mark {
-                MasterRecoveryMark::Recovering {
-                    seq,
-                    epoch_id,
-                    source_slave,
-                    source_checkout,
-                    hold,
-                    writes_applied,
-                    ..
-                } => (
-                    seq,
-                    epoch_id,
-                    RecoveryPhaseView::WaitingForSource,
-                    Some(source_slave),
-                    Some(source_checkout),
-                    hold,
-                    writes_applied,
-                ),
-                MasterRecoveryMark::Replacing { seq, epoch_id } => (
-                    seq,
-                    epoch_id,
-                    RecoveryPhaseView::Surveying,
-                    None,
-                    None,
-                    false,
-                    0,
-                ),
-                MasterRecoveryMark::Sealed(s) => (
-                    s.seq,
-                    s.epoch_id,
-                    RecoveryPhaseView::Sealed,
-                    None,
-                    None,
-                    false,
-                    0,
-                ),
-            };
-        let mut slaves = Vec::new();
-        for acl in cfg.slaves() {
-            if !acl
-                .allowed_prefixes()
-                .iter()
-                .any(|p| arborsync_core::recovery::prefixes_overlap(p, &prefix))
-            {
-                continue;
-            }
-            let cleared_seq = slave_epochs
-                .iter()
-                .filter(|(s, _, p, _)| s == acl.id() && p == &prefix)
-                .map(|(_, _, _, rec)| rec.seq)
-                .max();
-            let is_source = source_slave.as_deref() == Some(acl.id());
-            let role = if is_source { "source" } else { "follower" }.to_string();
-            let state = if is_source {
-                "offline (source)".to_string()
-            } else if cleared_seq == Some(seq) && phase == RecoveryPhaseView::Sealed {
-                "offline (converged)".to_string()
-            } else {
-                "offline (fenced on reconnect)".to_string()
-            };
-            slaves.push(arborsync_core::recovery::SlaveConvergenceView {
-                slave_id: acl.id().to_string(),
-                connected: false,
-                role,
-                state,
-                cleared_seq,
-                quarantined: false,
-            });
-        }
-        slaves.sort_by(|a, b| a.slave_id.cmp(&b.slave_id));
-        out.push(MasterRecoveryView {
-            prefix,
-            seq,
-            epoch_id,
-            phase,
-            source_slave,
-            source_checkout,
-            hold,
-            writes_applied,
-            pending_bulks: 0,
-            active_wipes: 0,
-            slaves,
-        });
-    }
-    Ok(out)
-}
-
-fn offline_slave_views(cfg: &LoadedSlave) -> anyhow::Result<Vec<SlaveCheckoutRecoveryView>> {
-    let snap = open_snapshot(cfg.db_path())?;
-    let mut out = Vec::new();
-    for ck in cfg.checkouts() {
-        let (source, applied_epochs) = match &snap {
-            Some(snap) => {
-                let source = snap
-                    .store
-                    .source_recovery(ck.id())
-                    .context("read source recovery")?;
-                let applied = snap
-                    .store
-                    .list_applied_recovery(ck.id())
-                    .context("read applied recovery")?
-                    .into_iter()
-                    .map(|(prefix, rec)| AppliedEpochEntry {
-                        prefix,
-                        epoch_id: rec.epoch_id,
-                        seq: rec.seq,
-                    })
-                    .collect();
-                (source, applied)
-            }
-            None => (None, Vec::new()),
-        };
-        out.push(SlaveCheckoutRecoveryView {
-            checkout_id: ck.id().as_str().to_string(),
-            central: ck.central().clone(),
-            source,
-            fenced_prefixes: Vec::new(),
-            quarantined_prefixes: Vec::new(),
-            applied_epochs,
-        });
-    }
-    out.sort_by(|a, b| a.checkout_id.cmp(&b.checkout_id));
-    Ok(out)
 }

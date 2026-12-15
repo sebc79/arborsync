@@ -1424,7 +1424,6 @@ impl Outbound {
                 ProtocolMessage::SignatureRequest { .. }
                     | ProtocolMessage::EpochReport { .. }
                     | ProtocolMessage::RecoveryRootReport { .. }
-                    | ProtocolMessage::RecoveryPreviewResult { .. }
             ) {
                 &self.urgent_tx
             } else {

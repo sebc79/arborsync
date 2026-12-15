@@ -301,14 +301,9 @@ impl Slave {
         entries: Vec<DirChild>,
         more: bool,
     ) -> Result<Reply, SlaveError> {
-        if let Some(msgs) =
-            self.try_handle_preview_dir_list(&checkout_id, &path, after.as_ref(), &entries, more)?
-        {
-            return Ok(Reply::Send(msgs));
-        }
         self.pending_pulls
             .remove(&(checkout_id.clone(), path.clone()));
-        self.maybe_materialize_sealed_dir(&checkout_id, &path, entries.is_empty())?;
+        self.maybe_materialize_sealed_dir(&checkout_id, &path)?;
         let ck = self.checkout(&checkout_id)?.id.clone();
         let page_end = entries
             .last()
