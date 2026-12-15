@@ -192,7 +192,7 @@ pub struct Master {
     central_root: PathBuf,
     roster: Roster,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
-    active_bulks: HashSet<PendingKey>,
+    active_bulks: HashMap<PendingKey, CanonicalPath>,
     next_transfer_id: u64,
     fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
@@ -215,7 +215,7 @@ impl Master {
             central_root,
             roster: Roster::default(),
             pending: BulkApplyTracker::new(),
-            active_bulks: HashSet::new(),
+            active_bulks: HashMap::new(),
             next_transfer_id: 1,
             fulfilling: HashMap::new(),
             next_fulfill_id: 0,
@@ -841,6 +841,7 @@ impl Master {
             checkout,
         };
         let mut meta_only_update = false;
+        let mut disk_skip_live = false;
         match &authority {
             WriteAuthority::SteadyCas { basis } => {
                 if let Some(reject) = self.check_cas_replace(
@@ -856,23 +857,63 @@ impl Master {
             }
             WriteAuthority::Recovery { .. } => {
                 if current.as_ref() == Some(&new) {
-                    self.invalidate_hash_for_write(&path, new.is_dir());
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_accepted(
-                            transfer_id,
-                            checkout_id,
-                            path,
-                            Some(file_node(&new)),
-                        ),
-                    )));
-                }
-                if let Some((size, content_hash)) = new.content() {
+                    if let Ok(host) = confine_host(&self.central_root, &path) {
+                        match meta::observe_path(&host).map_err(MasterError::io(&host))? {
+                            meta::Observation::Present(verified)
+                                if apply::ExpectedEntry::from_meta(&new).matches(&verified) =>
+                            {
+                                self.invalidate_hash_for_write(&path, new.is_dir());
+                                return Ok(MasterStep::Reply(Reply::Send(
+                                    ProtocolMessage::transfer_accepted(
+                                        transfer_id,
+                                        checkout_id,
+                                        path,
+                                        Some(file_node(&new)),
+                                    ),
+                                )));
+                            }
+                            meta::Observation::Present(verified) => {
+                                if verified.kind() != new.kind() {
+                                    disk_skip_live = true;
+                                } else if new.content().is_some()
+                                    && verified.content() == new.content()
+                                {
+                                    meta_only_update = true;
+                                }
+                            }
+                            meta::Observation::Absent => {}
+                            meta::Observation::Unreadable => {
+                                disk_skip_live = true;
+                            }
+                        }
+                    } else {
+                        disk_skip_live = true;
+                    }
+                } else if let Some((size, content_hash)) = new.content() {
                     if current.as_ref().is_some_and(|live| {
                         live.kind() == new.kind() && live.content() == Some((size, content_hash))
                     }) {
-                        let host = canonical_to_host(&self.central_root, &path);
-                        meta_only_update = apply::content_matches(&host, content_hash)
-                            .map_err(MasterError::io(&host))?;
+                        if let Ok(host) = confine_host(&self.central_root, &path) {
+                            match meta::observe_path(&host).map_err(MasterError::io(&host))? {
+                                meta::Observation::Present(verified)
+                                    if verified.kind() == new.kind()
+                                        && verified.content() == Some((size, content_hash)) =>
+                                {
+                                    meta_only_update = true;
+                                }
+                                meta::Observation::Present(verified)
+                                    if verified.kind() != new.kind() =>
+                                {
+                                    disk_skip_live = true;
+                                }
+                                meta::Observation::Unreadable => {
+                                    disk_skip_live = true;
+                                }
+                                meta::Observation::Present(_) | meta::Observation::Absent => {}
+                            }
+                        } else {
+                            disk_skip_live = true;
+                        }
                     }
                 }
             }
@@ -956,7 +997,8 @@ impl Master {
         }
 
         let host = canonical_to_host(&self.central_root, &path);
-        let skip_live = current.as_ref().is_some_and(|live| live.kind() != new.kind());
+        let skip_live =
+            disk_skip_live || current.as_ref().is_some_and(|live| live.kind() != new.kind());
         let want_hash = new.content_hash();
         let kind = new.kind();
         self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
@@ -1060,26 +1102,50 @@ impl Master {
                         ProtocolMessage::transfer_rejected(transfer_id, checkout_id, path, current),
                     )));
                 }
-                current.expect("delete CAS accepted a live path")
+                Some(current.expect("delete CAS accepted a live path"))
             }
             WriteAuthority::Recovery { .. } => {
-                let Some(previous) = current else {
-                    self.invalidate_hash_prefix(&path);
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None),
-                    )));
-                };
-                if previous.is_dir() && !recursive && self.dir_has_children(&path)? {
-                    return Ok(MasterStep::Reply(Reply::Send(
-                        ProtocolMessage::transfer_failed(
-                            transfer_id,
-                            checkout_id,
-                            path,
-                            TransferFailure::DirNotEmpty,
-                        ),
-                    )));
+                if let Some(previous) = current {
+                    if previous.is_dir() && !recursive && self.dir_has_children(&path)? {
+                        return Ok(MasterStep::Reply(Reply::Send(
+                            ProtocolMessage::transfer_failed(
+                                transfer_id,
+                                checkout_id,
+                                path,
+                                TransferFailure::DirNotEmpty,
+                            ),
+                        )));
+                    }
+                    Some(previous)
+                } else {
+                    let has_indexed_children = self.dir_has_children(&path)?;
+                    if !recursive && has_indexed_children {
+                        return Ok(MasterStep::Reply(Reply::Send(
+                            ProtocolMessage::transfer_failed(
+                                transfer_id,
+                                checkout_id,
+                                path,
+                                TransferFailure::DirNotEmpty,
+                            ),
+                        )));
+                    }
+                    let host = canonical_to_host(&self.central_root, &path);
+                    if !has_indexed_children
+                        && meta::probe_presence(&host).map_err(MasterError::io(&host))?
+                            == meta::PathPresence::Gone
+                    {
+                        self.invalidate_hash_prefix(&path);
+                        return Ok(MasterStep::Reply(Reply::Send(
+                            ProtocolMessage::transfer_accepted(
+                                transfer_id,
+                                checkout_id,
+                                path,
+                                None,
+                            ),
+                        )));
+                    }
+                    None
                 }
-                previous
             }
         };
         let origin = Origin::Slave {
@@ -1088,7 +1154,11 @@ impl Master {
         };
         let mutation = match &authority {
             WriteAuthority::SteadyCas { .. } => apply::Mutation::Remove {
-                expected: apply::ExpectedEntry::from_meta(&previous),
+                expected: apply::ExpectedEntry::from_meta(
+                    previous
+                        .as_ref()
+                        .expect("SteadyCas delete has indexed previous"),
+                ),
             },
             WriteAuthority::Recovery { .. } => apply::Mutation::ForceRemove { recursive },
         };
@@ -1123,7 +1193,7 @@ impl Master {
                 })));
             }
         };
-        if let Err(err) = self.commit_applied_remove(&origin, &path, &previous, &authority) {
+        if let Err(err) = self.commit_applied_remove(&origin, &path, previous.as_ref(), &authority) {
             if let Err(rb_err) = validated.rollback() {
                 log::error!("master delete rollback failed after {err}: {rb_err}");
             }
@@ -1207,21 +1277,29 @@ impl Master {
         &mut self,
         origin: &Origin,
         path: &CanonicalPath,
-        previous: &FileMetadata,
+        previous: Option<&FileMetadata>,
         authority: &WriteAuthority,
     ) -> Result<(), MasterError> {
-        let keys = self.delete_interest_keys(path, previous.is_dir());
-        let need_descendants =
-            previous.is_dir() && self.has_descendant_delete_interest(origin, path);
-        let descendants = if need_descendants {
-            let mut entries = self
-                .store
-                .range_meta(&CheckoutId::master(), path)
-                .map_err(MasterError::index)?;
-            entries.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
-            entries
-        } else {
-            Vec::new()
+        let (keys, descendants) = match previous {
+            Some(prev) => {
+                let keys = self.delete_interest_keys(path, prev.is_dir());
+                let need_descendants =
+                    prev.is_dir() && self.has_descendant_delete_interest(origin, path);
+                let descendants = if need_descendants {
+                    let mut entries = self
+                        .store
+                        .range_meta(&CheckoutId::master(), path)
+                        .map_err(MasterError::index)?;
+                    entries.sort_by(|(a, _), (b, _)| {
+                        b.depth().cmp(&a.depth()).then_with(|| a.cmp(b))
+                    });
+                    entries
+                } else {
+                    Vec::new()
+                };
+                (keys, descendants)
+            }
+            None => (Vec::new(), Vec::new()),
         };
 
         let updated_mark = index::commit_leaves_with_hook(
@@ -1246,7 +1324,9 @@ impl Master {
         if let (WriteAuthority::Recovery { prefix, .. }, Some(mark)) = (authority, updated_mark) {
             self.recovery.marks.insert(prefix.clone(), mark);
         }
-        self.fanout_remove(origin, path, previous, &keys, &descendants);
+        if let Some(prev) = previous {
+            self.fanout_remove(origin, path, prev, &keys, &descendants);
+        }
         Ok(())
     }
 
@@ -1544,7 +1624,7 @@ impl Master {
             (None, Some(previous)) => self.commit_applied_remove(
                 origin,
                 path,
-                previous,
+                Some(previous),
                 &WriteAuthority::SteadyCas { basis: None },
             ),
             (None, None) => {

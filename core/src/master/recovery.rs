@@ -1,12 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
+use crate::apply;
 use crate::config::LoadedMaster;
 use crate::hash::SubtreeRoot;
+use crate::hashing::HashKey;
 use crate::index;
 use crate::merkle::empty_dir_node;
 use crate::meta::{self, FileMetadata, Inspected, Observation, PathPresence};
-use crate::path::{CanonicalPath, canonical_to_host, confine_host};
+use crate::path::{
+    CanonicalPath, canonical_to_host, confine_host, is_reserved_root_entry, join_central,
+};
 use crate::protocol::{ProtocolMessage, TransferFailure};
 use crate::recovery::{
     AbortPolicy, CheckoutEpochReport, ClearedEpoch, EpochId, MasterRecoveryMark,
@@ -699,12 +705,11 @@ impl Master {
         };
         let master_root = index::subtree_root_opt(&self.store, &CheckoutId::master(), &path)
             .map_err(MasterError::index)?;
-        let fallback_root = master_root.unwrap_or_else(|| empty_dir_node().into());
-        let root_ack = |matched| ProtocolMessage::RootAck {
+        let root_ack = |matched, current_root: Option<SubtreeRoot>| ProtocolMessage::RootAck {
             checkout_id: checkout_id.clone(),
             path: path.clone(),
             matched,
-            master_root: fallback_root,
+            master_root: current_root.unwrap_or_else(|| empty_dir_node().into()),
         };
 
         let Some((prefix, mark)) = self
@@ -715,7 +720,7 @@ impl Master {
             .map(|(p, m)| (p.clone(), m.clone()))
         else {
             let matched = roots_match_for_checkout(&session.central, &path, root, master_root);
-            return Ok(Reply::Send(root_ack(matched)));
+            return Ok(Reply::Send(root_ack(matched, master_root)));
         };
 
         match mark {
@@ -734,21 +739,29 @@ impl Master {
                         &prefix,
                         token.as_deref(),
                     );
-                let matched = is_source
-                    && rescan_complete
-                    && !self.has_pending_overlapping(&prefix)
-                    && root == master_root;
-                if matched {
-                    self.seal_active_recovery(&prefix, master_root)?;
+                if !is_source
+                    || !rescan_complete
+                    || self.has_outstanding_work_overlapping(&prefix)
+                    || root != master_root
+                {
+                    return Ok(Reply::Send(root_ack(false, master_root)));
                 }
-                Ok(Reply::Send(root_ack(matched)))
+                let verifiable = self.verify_and_reconcile_prefix_for_seal(&prefix)?;
+                let actual_root =
+                    index::subtree_root_opt(&self.store, &CheckoutId::master(), &prefix)
+                        .map_err(MasterError::index)?;
+                let matched = verifiable && root == actual_root;
+                if matched {
+                    self.seal_active_recovery(&prefix, actual_root)?;
+                }
+                Ok(Reply::Send(root_ack(matched, actual_root)))
             }
-            MasterRecoveryMark::Replacing { .. } => Ok(Reply::Send(root_ack(false))),
+            MasterRecoveryMark::Replacing { .. } => Ok(Reply::Send(root_ack(false, master_root))),
             MasterRecoveryMark::Sealed(sealed) => {
                 if !rescan_complete
                     || !roots_match_for_checkout(&session.central, &path, root, master_root)
                 {
-                    return Ok(Reply::Send(root_ack(false)));
+                    return Ok(Reply::Send(root_ack(false, master_root)));
                 }
 
                 let now = unix_now();
@@ -804,7 +817,7 @@ impl Master {
                     });
                 }
 
-                let ack = root_ack(true);
+                let ack = root_ack(true, master_root);
                 Ok(if cleared.is_empty() {
                     Reply::Send(ack)
                 } else {
@@ -908,10 +921,220 @@ impl Master {
         }
     }
 
-    pub(super) fn has_pending_overlapping(&self, prefix: &CanonicalPath) -> bool {
-        self.pending
+    pub(super) fn has_outstanding_work_overlapping(&self, prefix: &CanonicalPath) -> bool {
+        if self
+            .pending
             .values()
             .any(|entry| prefixes_overlap(prefix, &entry.path))
+        {
+            return true;
+        }
+        if self
+            .active_bulks
+            .values()
+            .any(|path| prefixes_overlap(prefix, path))
+        {
+            return true;
+        }
+        self.active_hash_gen.keys().any(|key| match key {
+            HashKey::Central(path) => prefixes_overlap(prefix, path),
+            HashKey::Checkout { .. } => false,
+        })
+    }
+
+    /// Walk `central_root/prefix` directly on disk without reusing cached hashes,
+    /// reconcile any discrepancies into the master index, and return `true` iff
+    /// every entry under `prefix` was verifiable (no unreadable/special files,
+    /// unreadable directories, non-UTF-8 filenames, symlink ancestors, or
+    /// concurrent disappearances).
+    fn verify_and_reconcile_prefix_for_seal(
+        &mut self,
+        prefix: &CanonicalPath,
+    ) -> Result<bool, MasterError> {
+        let mut saw_unverifiable = false;
+        let mut live: BTreeMap<CanonicalPath, meta::VerifiedMetadata> = BTreeMap::new();
+        let mut pending_dirs: Vec<CanonicalPath> = Vec::new();
+        let prefix_absent_by_ancestor;
+
+        match resolve_prefix_root(&self.central_root, prefix)? {
+            PrefixRootState::Unverifiable => {
+                self.invalidate_hash_prefix(prefix);
+                return Ok(false);
+            }
+            PrefixRootState::Absent => {
+                prefix_absent_by_ancestor = true;
+            }
+            PrefixRootState::Ready(prefix_host) => {
+                prefix_absent_by_ancestor = false;
+                match meta::observe_path(&prefix_host).map_err(MasterError::io(&prefix_host))? {
+                    Observation::Present(verified) => {
+                        let is_dir = verified.is_dir();
+                        live.insert(prefix.clone(), verified);
+                        if is_dir {
+                            pending_dirs.push(prefix.clone());
+                        }
+                    }
+                    Observation::Absent => {}
+                    Observation::Unreadable => {
+                        log::warn!(
+                            "recovery seal blocked: unverifiable prefix {}",
+                            prefix_host.display()
+                        );
+                        saw_unverifiable = true;
+                    }
+                }
+            }
+        }
+
+        while let Some(dir) = pending_dirs.pop() {
+            let dir_host = canonical_to_host(&self.central_root, &dir);
+            let at_root = dir.as_str() == "/";
+            let read_dir = match fs::read_dir(&dir_host) {
+                Ok(rd) => rd,
+                Err(err) if meta::is_absent_err(&err) => {
+                    log::warn!(
+                        "recovery seal blocked: directory vanished during verification: {}",
+                        dir_host.display()
+                    );
+                    saw_unverifiable = true;
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!(
+                        "recovery seal blocked: cannot read directory {}: {err}",
+                        dir_host.display()
+                    );
+                    saw_unverifiable = true;
+                    continue;
+                }
+                Err(err) => return Err(MasterError::io(&dir_host)(err)),
+            };
+            for entry in read_dir {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        log::warn!(
+                            "recovery seal blocked: unreadable directory entry under {}: {err}",
+                            dir_host.display()
+                        );
+                        saw_unverifiable = true;
+                        continue;
+                    }
+                    Err(err) => return Err(MasterError::io(&dir_host)(err)),
+                };
+                let raw = entry.file_name();
+                let Some(name) = raw.to_str() else {
+                    log::warn!(
+                        "recovery seal blocked: non-UTF-8 entry under {}",
+                        dir_host.display()
+                    );
+                    saw_unverifiable = true;
+                    continue;
+                };
+                if at_root && is_reserved_root_entry(name) {
+                    continue;
+                }
+                let child = match join_central(&dir, name) {
+                    Ok(child) => child,
+                    Err(err) => {
+                        log::warn!(
+                            "recovery seal blocked: non-canonical entry {:?} under {}: {err}",
+                            name,
+                            dir_host.display()
+                        );
+                        saw_unverifiable = true;
+                        continue;
+                    }
+                };
+                let child_host = entry.path();
+                match meta::observe_path(&child_host).map_err(MasterError::io(&child_host))? {
+                    Observation::Present(verified) => {
+                        let is_dir = verified.is_dir();
+                        live.insert(child.clone(), verified);
+                        if is_dir {
+                            pending_dirs.push(child);
+                        }
+                    }
+                    Observation::Unreadable => {
+                        log::warn!(
+                            "recovery seal blocked: unverifiable entry {}",
+                            child_host.display()
+                        );
+                        saw_unverifiable = true;
+                    }
+                    Observation::Absent => {
+                        log::warn!(
+                            "recovery seal blocked: entry vanished during verification: {}",
+                            child_host.display()
+                        );
+                        saw_unverifiable = true;
+                    }
+                }
+            }
+        }
+
+        let ck = CheckoutId::master();
+        let indexed: BTreeMap<CanonicalPath, FileMetadata> = self
+            .store
+            .range_meta(&ck, prefix)
+            .map_err(MasterError::index)?
+            .into_iter()
+            .collect();
+
+        let mut rows: Vec<(CanonicalPath, Option<FileMetadata>)> = Vec::new();
+        for path in indexed.keys().filter(|p| !live.contains_key(*p)) {
+            if path.as_str() == "/" {
+                continue;
+            }
+            if prefix_absent_by_ancestor {
+                rows.push((path.clone(), None));
+                continue;
+            }
+            let host = canonical_to_host(&self.central_root, path);
+            match meta::probe_presence(&host).map_err(MasterError::io(&host))? {
+                PathPresence::Gone => rows.push((path.clone(), None)),
+                PathPresence::Here | PathPresence::Unreadable => {
+                    saw_unverifiable = true;
+                }
+            }
+        }
+
+        let mut missing_ancestors: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
+        let mut collected_ancestors = false;
+        for (path, verified) in &live {
+            let matches_indexed = indexed
+                .get(path)
+                .is_some_and(|cur| apply::ExpectedEntry::from_meta(cur).matches(verified));
+            if !matches_indexed {
+                if !collected_ancestors {
+                    missing_ancestors = self.collect_missing_ancestors(prefix)?;
+                    collected_ancestors = true;
+                }
+                rows.push((path.clone(), Some(verified.as_meta().clone())));
+            }
+        }
+
+        if !missing_ancestors.is_empty() || !rows.is_empty() {
+            let mut changes: Vec<index::LeafChange<'_>> =
+                Vec::with_capacity(missing_ancestors.len() + rows.len());
+            for (dir, found) in &missing_ancestors {
+                changes.push(index::LeafChange {
+                    path: dir,
+                    meta: Some(found),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                });
+            }
+            for (path, meta) in &rows {
+                changes.push(index::LeafChange {
+                    path,
+                    meta: meta.as_ref(),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                });
+            }
+            self.write_indexes(changes)?;
+        }
+        self.invalidate_hash_prefix(prefix);
+        Ok(!saw_unverifiable)
     }
 
     fn survey_prefix_for_recovery(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
@@ -1331,6 +1554,41 @@ fn build_master_views(
         .collect()
 }
 
+enum PrefixRootState {
+    Ready(PathBuf),
+    Absent,
+    Unverifiable,
+}
+
+fn resolve_prefix_root(
+    central_root: &Path,
+    prefix: &CanonicalPath,
+) -> Result<PrefixRootState, MasterError> {
+    let relative = prefix.as_str().trim_start_matches('/');
+    if relative.is_empty() {
+        return Ok(PrefixRootState::Ready(central_root.to_path_buf()));
+    }
+    let mut current = central_root.to_path_buf();
+    let parts: Vec<&str> = relative.split('/').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        let next = current.join(part);
+        if i + 1 == parts.len() {
+            return Ok(PrefixRootState::Ready(next));
+        }
+        match fs::symlink_metadata(&next) {
+            Ok(md) if md.file_type().is_symlink() => return Ok(PrefixRootState::Unverifiable),
+            Ok(md) if md.file_type().is_dir() => current = next,
+            Ok(_) => return Ok(PrefixRootState::Absent),
+            Err(err) if meta::is_absent_err(&err) => return Ok(PrefixRootState::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(PrefixRootState::Unverifiable);
+            }
+            Err(err) => return Err(MasterError::io(&next)(err)),
+        }
+    }
+    Ok(PrefixRootState::Ready(current))
+}
+
 fn collect_path_full(
     host: &Path,
     previous: Option<&FileMetadata>,
@@ -1339,5 +1597,94 @@ fn collect_path_full(
         Inspected::Ready(meta) => Ok(Some(meta)),
         Inspected::NeedHash(p) => meta::collect_from_path(&p).map_err(MasterError::io(&p)),
         Inspected::Absent | Inspected::Skipped => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ProtocolMessage;
+    use crate::test_support::{ALICE, MemoryContent, SyncSandbox, p, two_slave_master};
+
+    #[test]
+    fn recovery_cannot_seal_while_central_hash_gen_overlaps_prefix() {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_alice();
+        m.seed_file(ALICE, "src", "/src/keep.txt", b"v1");
+
+        let token = "rec-hashgen1".to_string();
+        let started = m
+            .start_recovery(StartRecoveryRequest {
+                prefix: p("/src"),
+                source_slave: "dev-alice".into(),
+                source_checkout: "src".into(),
+                token: Some(token.clone()),
+                replace: false,
+            })
+            .unwrap();
+        let epoch_id = started.view.epoch_id;
+        let _ = m
+            .handle(
+                ALICE,
+                ProtocolMessage::EpochReport {
+                    checkouts: vec![],
+                    claims: vec![RecoveryClaim {
+                        checkout_id: "src".into(),
+                        prefix: p("/src"),
+                        token,
+                    }],
+                },
+            )
+            .unwrap();
+
+        let root = index::subtree_root_opt(&m.store, &CheckoutId::master(), &p("/src")).unwrap();
+        // Inject an outstanding central hash overlapping `/src`.
+        let key = HashKey::Central(p("/src/keep.txt"));
+        m.active_hash_gen.insert(key.clone(), 42);
+
+        let reply = m
+            .handle(
+                ALICE,
+                ProtocolMessage::RecoveryRootReport {
+                    checkout_id: "src".into(),
+                    epoch_id,
+                    path: p("/src"),
+                    root,
+                    rescan_complete: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                reply,
+                Reply::Send(ProtocolMessage::RootAck { matched: false, .. })
+            ),
+            "expected RootAck(matched=false) while central hash overlaps prefix, got {reply:?}"
+        );
+        assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+
+        // Once the central hash completes, sealing succeeds.
+        m.active_hash_gen.remove(&key);
+        let reply = m
+            .handle(
+                ALICE,
+                ProtocolMessage::RecoveryRootReport {
+                    checkout_id: "src".into(),
+                    epoch_id,
+                    path: p("/src"),
+                    root,
+                    rescan_complete: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                reply,
+                Reply::Send(ProtocolMessage::RootAck { matched: true, .. })
+            ),
+            "expected RootAck(matched=true) after central hash drains, got {reply:?}"
+        );
+        assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
     }
 }

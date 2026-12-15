@@ -134,7 +134,7 @@ impl Master {
             &host,
             kind_changed,
         )?;
-        self.active_bulks.insert(key);
+        self.active_bulks.insert(key, header.path);
         Ok(ApplyBulkPlan::Reconstruct(job))
     }
 
@@ -358,7 +358,7 @@ impl Master {
     /// already own this peer. The old bulk is dead either way.
     pub fn drop_pending(&mut self, peer: [u8; 32]) {
         self.pending.retain(|(p, _), _| *p != peer);
-        self.active_bulks.retain(|(p, _)| *p != peer);
+        self.active_bulks.retain(|(p, _), _| *p != peer);
     }
 
     pub(super) fn drop_pending_checkout(&mut self, peer: [u8; 32], checkout: &str) {
@@ -405,7 +405,7 @@ impl Master {
             .filter(|&key| {
                 self.pending.get(key).is_some_and(|row| {
                     key.0 == peer
-                        && !self.active_bulks.contains(key)
+                        && !self.active_bulks.contains_key(key)
                         && now.saturating_duration_since(row.asked_at) >= gap
                 })
             })

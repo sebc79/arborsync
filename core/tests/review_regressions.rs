@@ -1172,3 +1172,726 @@ fn non_utf8_child_survives() {
         "file inside non-UTF-8 subdir inside deleted dir must survive in .arborsync-conflicts"
     );
 }
+
+fn start_armed_src_recovery(
+    m: &mut TestMaster,
+    prefix: &str,
+    token: &str,
+) -> arborsync_core::recovery::EpochId {
+    use arborsync_core::master::StartRecoveryRequest;
+    use arborsync_core::recovery::RecoveryClaim;
+    let started = m
+        .start_recovery(StartRecoveryRequest {
+            prefix: p(prefix),
+            source_slave: "dev-alice".into(),
+            source_checkout: "src".into(),
+            token: Some(token.into()),
+            replace: false,
+        })
+        .unwrap();
+    let _ = m
+        .handle(
+            ALICE,
+            ProtocolMessage::EpochReport {
+                checkouts: vec![],
+                claims: vec![RecoveryClaim {
+                    checkout_id: "src".into(),
+                    prefix: p(prefix),
+                    token: token.into(),
+                }],
+            },
+        )
+        .unwrap();
+    started.view.epoch_id
+}
+
+#[test]
+fn recovery_delete_without_index() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.seed_file(ALICE, "src", "/src/keep.txt", b"keep");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-delnoix1");
+    assert_eq!(m.recovery_status()[0].writes_applied, 0);
+
+    // Deleting a path genuinely absent from both index and disk is a no-op
+    // and must not bump writes_applied.
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryDelete {
+            transfer_id: TransferId(1),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/never_existed"),
+            recursive: false,
+        },
+    );
+    assert_eq!(m.recovery_status()[0].writes_applied, 0);
+
+    // Plant an unindexed file and unindexed directories after the initial survey.
+    let f = s.central_root().join("src/unindexed");
+    fs::write(&f, b"stray-unindexed").unwrap();
+    assert_eq!(m.meta(&p("/src/unindexed")).unwrap(), None);
+
+    let nonempty = s.central_root().join("src/unindexed_dir");
+    fs::create_dir(&nonempty).unwrap();
+    let nonempty_child = nonempty.join("child.txt");
+    fs::write(&nonempty_child, b"child").unwrap();
+    assert_eq!(m.meta(&p("/src/unindexed_dir")).unwrap(), None);
+
+    let empty_dir = s.central_root().join("src/unindexed_empty");
+    fs::create_dir(&empty_dir).unwrap();
+    assert_eq!(m.meta(&p("/src/unindexed_empty")).unwrap(), None);
+
+    // Non-recursive delete on an unindexed non-empty dir must return DirNotEmpty,
+    // keep the child intact, and leave writes_applied == 0.
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryDelete {
+                transfer_id: TransferId(2),
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src/unindexed_dir"),
+                recursive: false,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::DirNotEmpty),
+            ..
+        })) => {}
+        other => panic!("expected DirNotEmpty for unindexed non-empty dir, got {other:?}"),
+    }
+    assert_eq!(fs::read(&nonempty_child).unwrap(), b"child");
+    assert_eq!(m.recovery_status()[0].writes_applied, 0);
+
+    // RecoveryDelete on an unindexed file MUST remove it from disk and bump writes_applied.
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryDelete {
+            transfer_id: TransferId(3),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/unindexed"),
+            recursive: false,
+        },
+    );
+    assert!(!f.exists(), "unindexed file must be removed on RecoveryDelete");
+    assert_eq!(m.meta(&p("/src/unindexed")).unwrap(), None);
+    assert_eq!(m.recovery_status()[0].writes_applied, 1);
+
+    // Recursive delete removes the unindexed non-empty directory tree.
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryDelete {
+            transfer_id: TransferId(4),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/unindexed_dir"),
+            recursive: true,
+        },
+    );
+    assert!(!nonempty.exists());
+    assert_eq!(m.recovery_status()[0].writes_applied, 2);
+
+    // Non-recursive delete removes an unindexed empty directory via rmdir.
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryDelete {
+            transfer_id: TransferId(5),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/unindexed_empty"),
+            recursive: false,
+        },
+    );
+    assert!(!empty_dir.exists());
+    assert_eq!(m.recovery_status()[0].writes_applied, 3);
+
+    // Sealing now succeeds cleanly with no leftover unindexed files on disk.
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. }) => {}
+        other => panic!("expected RootAck(matched=true), got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+    assert!(!f.exists());
+}
+
+#[test]
+fn recovery_cannot_seal_when_unindexed_central_file_exists_at_seal_time() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.seed_file(ALICE, "src", "/src/keep.txt", b"keep");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-sealstr1");
+    let stale_root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    // Plant an unindexed file on central directly before sealing.
+    let stray = s.central_root().join("src/stray.txt");
+    fs::write(&stray, b"stray-at-seal").unwrap();
+    assert_eq!(m.meta(&p("/src/stray.txt")).unwrap(), None);
+
+    // Reporting the stale root must NOT seal and must reconcile the stray file into the index.
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root: stale_root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck {
+            matched: false,
+            master_root,
+            ..
+        }) => {
+            assert_ne!(Some(master_root), stale_root);
+        }
+        other => panic!("expected RootAck(matched=false), got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+    let indexed_stray = m
+        .meta(&p("/src/stray.txt"))
+        .unwrap()
+        .expect("pre-seal survey must index stray central file");
+    assert_eq!(indexed_stray.content_hash(), hash_bytes(b"stray-at-seal"));
+
+    // Deleting the stray file and re-reporting the root now seals cleanly.
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryDelete {
+            transfer_id: TransferId(10),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/stray.txt"),
+            recursive: false,
+        },
+    );
+    assert!(!stray.exists());
+
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root: stale_root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. }) => {}
+        other => panic!("expected RootAck(matched=true) after deleting stray, got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+    assert!(!stray.exists());
+}
+
+#[test]
+fn recovery_push_verifies_disk_when_index_appears_matching() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::{Master, Reply as MasterReply};
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let seeded = m.seed_file(ALICE, "src", P, b"abc");
+    let seeded_dir = m.seed_dir(ALICE, "src", "/src/d");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-pushvrf1");
+
+    // Overwrite central/src/x directly on disk with b"xyz" preserving exact size and mtime.
+    let f = s.central_root().join("src/x");
+    let orig_mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+    fs::write(&f, b"xyz").unwrap();
+    filetime::set_file_mtime(&f, orig_mtime).unwrap();
+    assert_eq!(m.meta(&p(P)).unwrap(), Some(seeded.clone()));
+
+    // Bypass TestMaster auto-bulk to assert Master does NOT short-circuit Accepted.
+    let sig_id = match Master::handle(
+        &mut m,
+        ALICE,
+        ProtocolMessage::RecoveryPush {
+            transfer_id: TransferId(20),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p(P),
+            new: seeded.clone(),
+        },
+    )
+    .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::SignatureRequest {
+            transfer_id,
+            want_hash,
+            ..
+        }) => {
+            assert_eq!(want_hash, hash_bytes(b"abc"));
+            transfer_id
+        }
+        other => panic!("expected SignatureRequest when disk diverges from stale index, got {other:?}"),
+    };
+
+    // Completing bulk restores b"abc" on disk.
+    match m
+        .apply_bulk(ALICE, whole_header_id(sig_id, "src", P, b"abc"), b"abc")
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        })) => {}
+        other => panic!("expected Accepted after bulk apply, got {other:?}"),
+    }
+    assert_eq!(fs::read(&f).unwrap(), b"abc");
+    assert_eq!(m.recovery_status()[0].writes_applied, 1);
+
+    // Also verify RecoveryPush for a directory whose index matches while disk dir is missing.
+    let dir_host = s.central_root().join("src/d");
+    fs::remove_dir(&dir_host).unwrap();
+    assert!(!dir_host.exists());
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryPush {
+            transfer_id: TransferId(21),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/d"),
+            new: seeded_dir,
+        },
+    );
+    assert!(dir_host.is_dir(), "missing indexed directory must be restored on RecoveryPush");
+    assert_eq!(m.recovery_status()[0].writes_applied, 2);
+
+    // Sealing now succeeds cleanly.
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. }) => {}
+        other => panic!("expected RootAck(matched=true), got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+}
+
+#[test]
+fn recovery_cannot_seal_while_pending_transfer_or_central_hash_is_outstanding() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::{ApplyBulkPlan, Master, Reply as MasterReply};
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.seed_file(ALICE, "src", "/src/keep.txt", b"v1");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-pending1");
+    let pre_root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    // Start a RecoveryPush that leaves an unfinished pending transfer under /src.
+    let sig_id = match Master::handle(
+        &mut m,
+        ALICE,
+        ProtocolMessage::RecoveryPush {
+            transfer_id: TransferId(30),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/pending.txt"),
+            new: file_meta(b"incoming"),
+        },
+    )
+    .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+
+    // Must NOT seal while the transfer is in `master.pending`.
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root: pre_root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. }) => {}
+        other => panic!("expected RootAck(matched=false) while transfer pending, got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+
+    // Move the transfer into active_bulks (off-actor reconstruction in flight); must STILL refuse seal.
+    let job = match m
+        .prepare_apply_bulk(
+            ALICE,
+            whole_header_id(sig_id, "src", "/src/pending.txt", b"incoming"),
+        )
+        .unwrap()
+    {
+        ApplyBulkPlan::Reconstruct(job) => job,
+        ApplyBulkPlan::Done(other) => panic!("expected Reconstruct job, got Done({other:?})"),
+    };
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root: pre_root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. }) => {}
+        other => panic!("expected RootAck(matched=false) while bulk active, got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+
+    // Complete the bulk transfer, then re-send RecoveryRootReport -> seals cleanly.
+    let mut stage = job.open_stage().unwrap();
+    std::io::Write::write_all(&mut stage, b"incoming").unwrap();
+    let outcome = job.complete_whole(stage);
+    match m.finish_apply_bulk(ALICE, outcome).unwrap() {
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        })) => {}
+        other => panic!("expected Accepted after finish_apply_bulk, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(s.central_root().join("src/pending.txt")).unwrap(),
+        b"incoming"
+    );
+
+    let post_root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root: post_root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. }) => {}
+        other => panic!("expected RootAck(matched=true) after transfer completes, got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+}
+
+#[test]
+fn recovery_seal_rejects_unverifiable_entries_same_mtime_corruption_and_unindexed_absent_prefix() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let seeded = m.seed_file(ALICE, "src", "/src/keep.txt", b"v1");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-unverif1");
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    // 1. A special file (FIFO) under /src blocks sealing even though index matches root.
+    let fifo = s.central_root().join("src/stray.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. }) => {}
+        other => panic!("expected RootAck(matched=false) with FIFO on central, got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+    // RecoveryDelete removes even an unindexed FIFO cleanly.
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryDelete {
+            transfer_id: TransferId(40),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/stray.fifo"),
+            recursive: false,
+        },
+    );
+    assert!(fs::symlink_metadata(&fifo).is_err());
+
+    // 2. An unreadable 0o000 file under /src also blocks sealing (when non-root) and
+    //    can be deleted by RecoveryDelete without being indexed.
+    if unsafe { libc::geteuid() } != 0 {
+        let locked = s.central_root().join("src/locked.txt");
+        fs::write(&locked, b"secret").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        match m
+            .handle(
+                ALICE,
+                ProtocolMessage::RecoveryRootReport {
+                    checkout_id: "src".into(),
+                    epoch_id,
+                    path: p("/src"),
+                    root,
+                    rescan_complete: true,
+                },
+            )
+            .unwrap()
+        {
+            MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. }) => {}
+            other => panic!("expected RootAck(matched=false) with 0o000 file, got {other:?}"),
+        }
+        assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+
+        m.expect_cas_accept(
+            ALICE,
+            ProtocolMessage::RecoveryDelete {
+                transfer_id: TransferId(41),
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src/locked.txt"),
+                recursive: false,
+            },
+        );
+        assert!(fs::symlink_metadata(&locked).is_err());
+    }
+
+    // 3. Same-size, same-mtime central corruption is caught by the final verified survey
+    //    even without an intervening RecoveryPush.
+    let keep_host = s.central_root().join("src/keep.txt");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&keep_host).unwrap());
+    fs::write(&keep_host, b"v2").unwrap();
+    filetime::set_file_mtime(&keep_host, orig_mtime).unwrap();
+
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck {
+            matched: false,
+            master_root,
+            ..
+        }) => {
+            assert_ne!(Some(master_root), root);
+        }
+        other => panic!("expected RootAck(matched=false) on same-mtime corruption, got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+    assert_eq!(
+        m.meta(&p("/src/keep.txt")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"v2")
+    );
+
+    // Restore b"v1" and seal `/src`.
+    m.offer(b"v1");
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryPush {
+            transfer_id: TransferId(42),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/keep.txt"),
+            new: seeded,
+        },
+    );
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. }) => {}
+        other => panic!("expected RootAck(matched=true) after restoring v1, got {other:?}"),
+    }
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+
+    // 4. Absent-prefix recovery (`root: None`) must NOT seal if an unindexed empty directory
+    //    exists at the prefix on central disk.
+    let epoch_sub = start_armed_src_recovery(&mut m, "/src/sub", "rec-abssub01");
+    let sub_host = s.central_root().join("src/sub");
+    fs::create_dir(&sub_host).unwrap();
+    assert_eq!(m.meta(&p("/src/sub")).unwrap(), None);
+
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id: epoch_sub,
+                path: p("/src/sub"),
+                root: None,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. }) => {}
+        other => panic!("expected RootAck(matched=false) for unindexed empty prefix dir, got {other:?}"),
+    }
+    assert!(
+        m.meta(&p("/src/sub"))
+            .unwrap()
+            .is_some_and(|meta| meta.is_dir())
+    );
+    assert_eq!(
+        m.recovery_status()
+            .into_iter()
+            .find(|v| v.prefix == p("/src/sub"))
+            .unwrap()
+            .phase,
+        RecoveryPhaseView::Syncing
+    );
+
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryDelete {
+            transfer_id: TransferId(43),
+            checkout_id: "src".into(),
+            epoch_id: epoch_sub,
+            path: p("/src/sub"),
+            recursive: true,
+        },
+    );
+    assert!(!sub_host.exists());
+    match m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id: epoch_sub,
+                path: p("/src/sub"),
+                root: None,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    {
+        MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. }) => {}
+        other => panic!("expected RootAck(matched=true) after deleting /src/sub, got {other:?}"),
+    }
+    assert_eq!(
+        m.recovery_status()
+            .into_iter()
+            .find(|v| v.prefix == p("/src/sub"))
+            .unwrap()
+            .phase,
+        RecoveryPhaseView::Sealed
+    );
+}
