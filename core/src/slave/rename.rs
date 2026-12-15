@@ -26,12 +26,14 @@ impl Slave {
         to_new: FileMetadata,
     ) -> Result<SlaveStep, SlaveError> {
         let central = self.checkout(&checkout_id)?.central.clone();
+        let from_policy = self.path_policy(&checkout_id, &from);
+        let to_policy = self.path_policy(&checkout_id, &to);
         if from == central
             || to == central
             || self.reserved_inbound(&checkout_id, &from)?
             || self.reserved_inbound(&checkout_id, &to)?
-            || self.is_inbound_blocked(&checkout_id, &from)
-            || self.is_inbound_blocked(&checkout_id, &to)
+            || from_policy.inbound_blocked
+            || to_policy.inbound_blocked
         {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
@@ -56,11 +58,10 @@ impl Slave {
         let from_obs = self.observe_live(&checkout_id, &from)?;
         let to_indexed = self.meta(&checkout_id, &to)?;
         let to_obs = self.observe_live(&checkout_id, &to)?;
-        if !self.suppress_sidecar(&checkout_id, &from) && matches!(from_obs, Observation::Unreadable)
-        {
+        if !from_policy.suppress_sidecar && matches!(from_obs, Observation::Unreadable) {
             return Err(self.unreadable_err(&checkout_id, &from)?);
         }
-        if !self.suppress_sidecar(&checkout_id, &to) && matches!(to_obs, Observation::Unreadable) {
+        if !to_policy.suppress_sidecar && matches!(to_obs, Observation::Unreadable) {
             return Err(self.unreadable_err(&checkout_id, &to)?);
         }
         let from_live = from_obs.as_meta();

@@ -357,11 +357,12 @@ impl Slave {
             return Ok(Vec::new());
         };
         let ck = self.checkout(checkout_id)?.id.clone();
-        match self.outbound_mode(checkout_id, path) {
+        let policy = self.path_policy(checkout_id, path);
+        match policy.outbound {
             OutboundMode::RecoveryPush(epoch_id) => {
                 let recursive = previous.is_dir();
                 self.write_index(&ck, path, None, index::LastSynced::Keep)?;
-                if self.source_rescan_ready(checkout_id) {
+                if policy.can_emit_recovery_delete {
                     let transfer_id = self.alloc_transfer_id();
                     self.note_recovery_op_started(checkout_id, transfer_id);
                     return Ok(vec![ProtocolMessage::RecoveryDelete {

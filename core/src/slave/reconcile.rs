@@ -242,24 +242,6 @@ impl Slave {
         })
     }
 
-    pub(super) fn authority_for(&self, checkout_id: &str, path: &CanonicalPath) -> TreeAuthority {
-        if self.active_source_for(checkout_id, path).is_some()
-            && self.source_rescan_ready(checkout_id)
-        {
-            return TreeAuthority::PushSource;
-        }
-        if self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout
-                .recovery_fences
-                .iter()
-                .any(|fence| fence.prefix.covers(path))
-        }) {
-            TreeAuthority::Restore
-        } else {
-            TreeAuthority::Steady
-        }
-    }
-
     pub(super) fn on_root_ack(
         &mut self,
         checkout_id: &str,
@@ -615,17 +597,16 @@ impl Slave {
         if is_reserved(&central, &child_path) {
             return Ok(HashPlan::default());
         }
-        if self.is_quarantined(checkout_id, &child_path)
+        let policy = self.path_policy(checkout_id, &child_path);
+        if policy.quarantined
             || self
                 .outbound
                 .has_subtree_rename_or_delete(checkout_id, &child_path)
         {
             return Ok(HashPlan::default());
         }
-        let authority = self.authority_for(checkout_id, &child_path);
-        if self.is_source_shielded(checkout_id, &child_path)
-            && authority != TreeAuthority::PushSource
-        {
+        let authority = policy.tree_authority;
+        if policy.source_shielded && authority != TreeAuthority::PushSource {
             return Ok(HashPlan::default());
         }
         let last_synced = self.last_synced(checkout_id, &child_path)?;
@@ -689,7 +670,7 @@ impl Slave {
                 self.clear_convergence_cache(checkout_id);
             }
             WalkAction::AuthoritativePush => {
-                let Some(epoch_id) = self.active_source_for(checkout_id, &child_path) else {
+                let Some(epoch_id) = policy.active_source_epoch else {
                     return Ok(plan);
                 };
                 let host = self.host_for(checkout_id, &child_path)?;
@@ -770,9 +751,12 @@ impl Slave {
                 }
             }
             WalkAction::AuthoritativeDelete => {
-                let Some(epoch_id) = self.active_source_for(checkout_id, &child_path) else {
+                let Some(epoch_id) = policy.active_source_epoch else {
                     return Ok(plan);
                 };
+                if !policy.can_emit_recovery_delete {
+                    return Ok(plan);
+                }
                 let host = self.host_for(checkout_id, &child_path)?;
                 if meta::still_present(&host).map_err(SlaveError::io(&host))? {
                     plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);

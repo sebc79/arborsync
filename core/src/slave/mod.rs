@@ -35,6 +35,7 @@ use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
 use outbound::{DirCasBasis, DirtyMode, OutboundState, ResolvedClaim};
+use recovery::SourceState;
 
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -125,10 +126,7 @@ struct Checkout {
     id: CheckoutId,
     central: CanonicalPath,
     local: PathBuf,
-    source_recovery: Option<SourceRecovery>,
-    active_source_epoch: Option<(EpochId, u64)>,
-    source_rescan_ready: bool,
-    pending_recovery_ops: HashSet<TransferId>,
+    source_state: SourceState,
     recovery_fences: Vec<RecoveryEntry>,
     quarantined_prefixes: HashSet<CanonicalPath>,
     no_sidecar_prefixes: HashSet<CanonicalPath>,
@@ -146,10 +144,7 @@ impl Checkout {
             id,
             central,
             local,
-            source_recovery,
-            active_source_epoch: None,
-            source_rescan_ready: false,
-            pending_recovery_ops: HashSet::new(),
+            source_state: SourceState::from_option(source_recovery),
             recovery_fences: Vec::new(),
             quarantined_prefixes: HashSet::new(),
             no_sidecar_prefixes: HashSet::new(),
@@ -158,9 +153,7 @@ impl Checkout {
     }
 
     pub(super) fn clear_source_runtime(&mut self) {
-        self.active_source_epoch = None;
-        self.source_rescan_ready = false;
-        self.pending_recovery_ops.clear();
+        self.source_state.clear_runtime();
         self.last_reported_convergence.clear();
     }
 }
@@ -798,7 +791,8 @@ impl Slave {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
-        if self.is_inbound_blocked(&checkout_id, &path) {
+        let policy = self.path_policy(&checkout_id, &path);
+        if policy.inbound_blocked {
             self.pending_pulls
                 .remove(&(checkout_id.clone(), path.clone()));
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
@@ -808,14 +802,11 @@ impl Slave {
             .remove(&(checkout_id.clone(), path.clone()));
         let indexed = self.meta(&checkout_id, &path)?;
         let live_obs = self.observe_live(&checkout_id, &path)?;
-        if matches!(live_obs, Observation::Unreadable) && !self.suppress_sidecar(&checkout_id, &path)
-        {
+        if matches!(live_obs, Observation::Unreadable) && !policy.suppress_sidecar {
             return Err(self.unreadable_err(&checkout_id, &path)?);
         }
         let current = live_obs.as_meta();
-        let effective_basis = if (was_pending_pull || self.is_fenced_follower(&checkout_id, &path))
-            && basis.is_none()
-        {
+        let effective_basis = if (was_pending_pull || policy.fenced_follower) && basis.is_none() {
             self.last_synced(&checkout_id, &path)?
         } else {
             basis
@@ -880,7 +871,8 @@ impl Slave {
         if self.reserved_inbound(&checkout_id, &path)? {
             return Ok(Reply::Send(Vec::new()));
         }
-        if self.is_inbound_blocked(&checkout_id, &path) {
+        let policy = self.path_policy(&checkout_id, &path);
+        if policy.inbound_blocked {
             return Ok(Reply::Send(Vec::new()));
         }
         self.clear_pending_under(&checkout_id, &path);
@@ -900,7 +892,7 @@ impl Slave {
             apply::MutationResult::Diverged(_) => unreachable!("recursive ForceRemove never diverges"),
         };
         if let Some(displaced) = committed.displaced() {
-            if !self.suppress_sidecar(&checkout_id, &path) {
+            if !policy.suppress_sidecar {
                 let preserve_res = (|| -> Result<(), SlaveError> {
                     match displaced.observe().map_err(SlaveError::io(displaced.tmp_path()))? {
                         Observation::Absent => Ok(()),

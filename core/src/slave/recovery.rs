@@ -13,15 +13,288 @@ use crate::recovery::{
     RecoveryClaim, RecoveryEntry, SlaveCheckoutRecoveryView, SourceRecovery, WireRecoveryKind,
     prefixes_overlap, random_token, valid_token,
 };
+use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
-use super::{Reply, Slave, SlaveError};
+use super::{Checkout, Reply, Slave, SlaveError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutboundMode {
     Steady,
     RecoveryPush(EpochId),
     Suppress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SourceEpoch {
+    pub(super) id: EpochId,
+    pub(super) seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SourceState {
+    Inactive,
+    Armed(SourceRecovery),
+    Scanning {
+        source: SourceRecovery,
+        epoch: SourceEpoch,
+        pending: HashSet<TransferId>,
+    },
+    Publishing {
+        source: SourceRecovery,
+        epoch: SourceEpoch,
+        pending: HashSet<TransferId>,
+    },
+}
+
+impl SourceState {
+    pub(super) fn from_option(source: Option<SourceRecovery>) -> Self {
+        match source {
+            Some(sr) => Self::Armed(sr),
+            None => Self::Inactive,
+        }
+    }
+
+    pub(super) fn arm(&mut self, source: SourceRecovery) {
+        *self = Self::Armed(source);
+    }
+
+    pub(super) fn disarm(&mut self) {
+        *self = Self::Inactive;
+    }
+
+    /// Activate `epoch` when armed, entering `Scanning` with empty `pending`
+    /// unless already active on the exact same `epoch` (preserving `Scanning` /
+    /// `Publishing` and any in-flight `pending` ops). Returns `false` when
+    /// `Inactive`.
+    pub(super) fn activate_epoch(&mut self, epoch: SourceEpoch) -> bool {
+        match std::mem::replace(self, Self::Inactive) {
+            Self::Inactive => false,
+            Self::Scanning {
+                mut source,
+                epoch: cur,
+                pending,
+            } if cur == epoch => {
+                source.active_epoch_id = Some(epoch.id);
+                *self = Self::Scanning {
+                    source,
+                    epoch: cur,
+                    pending,
+                };
+                true
+            }
+            Self::Publishing {
+                mut source,
+                epoch: cur,
+                pending,
+            } if cur == epoch => {
+                source.active_epoch_id = Some(epoch.id);
+                *self = Self::Publishing {
+                    source,
+                    epoch: cur,
+                    pending,
+                };
+                true
+            }
+            Self::Armed(mut source)
+            | Self::Scanning { mut source, .. }
+            | Self::Publishing { mut source, .. } => {
+                source.active_epoch_id = Some(epoch.id);
+                *self = Self::Scanning {
+                    source,
+                    epoch,
+                    pending: HashSet::new(),
+                };
+                true
+            }
+        }
+    }
+
+    /// Promote `Scanning` -> `Publishing`, carrying over any in-flight `pending`
+    /// recovery operations so convergence is not reported prematurely. No-op
+    /// returning `false` in every other state.
+    pub(super) fn mark_rescan_ready(&mut self) -> bool {
+        match std::mem::replace(self, Self::Inactive) {
+            Self::Scanning {
+                source,
+                epoch,
+                pending,
+            } => {
+                *self = Self::Publishing {
+                    source,
+                    epoch,
+                    pending,
+                };
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+
+    /// Demote active runtime state (`Scanning` / `Publishing`) back to
+    /// `Armed(source)`, dropping runtime epoch and pending ops while keeping
+    /// the armed shield. Keeps `Armed` / `Inactive`.
+    pub(super) fn clear_runtime(&mut self) {
+        match std::mem::replace(self, Self::Inactive) {
+            Self::Inactive => {}
+            Self::Armed(source)
+            | Self::Scanning { source, .. }
+            | Self::Publishing { source, .. } => {
+                *self = Self::Armed(source);
+            }
+        }
+    }
+
+    pub(super) fn note_op_started(&mut self, id: TransferId) {
+        match self {
+            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
+                pending.insert(id);
+            }
+            Self::Inactive | Self::Armed(_) => {}
+        }
+    }
+
+    pub(super) fn note_op_finished(&mut self, id: TransferId) -> bool {
+        match self {
+            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
+                pending.remove(&id)
+            }
+            Self::Inactive | Self::Armed(_) => false,
+        }
+    }
+
+    pub(super) fn source(&self) -> Option<&SourceRecovery> {
+        match self {
+            Self::Inactive => None,
+            Self::Armed(source)
+            | Self::Scanning { source, .. }
+            | Self::Publishing { source, .. } => Some(source),
+        }
+    }
+
+    pub(super) fn source_mut(&mut self) -> Option<&mut SourceRecovery> {
+        match self {
+            Self::Inactive => None,
+            Self::Armed(source)
+            | Self::Scanning { source, .. }
+            | Self::Publishing { source, .. } => Some(source),
+        }
+    }
+
+    pub(super) fn active_epoch(&self) -> Option<(&SourceRecovery, SourceEpoch)> {
+        match self {
+            Self::Scanning { source, epoch, .. } | Self::Publishing { source, epoch, .. } => {
+                Some((source, *epoch))
+            }
+            Self::Inactive | Self::Armed(_) => None,
+        }
+    }
+
+    pub(super) fn is_publishing(&self) -> bool {
+        matches!(self, Self::Publishing { .. })
+    }
+
+    pub(super) fn has_pending_ops(&self) -> bool {
+        self.pending_ops_len() > 0
+    }
+
+    pub(super) fn pending_ops_len(&self) -> usize {
+        match self {
+            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => pending.len(),
+            Self::Inactive | Self::Armed(_) => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PathPolicy {
+    pub(super) source_shielded: bool,
+    pub(super) active_source_epoch: Option<EpochId>,
+    pub(super) source_publishing: bool,
+    pub(super) fenced_follower: bool,
+    pub(super) quarantined: bool,
+    pub(super) inbound_blocked: bool,
+    pub(super) suppress_sidecar: bool,
+    pub(super) outbound: OutboundMode,
+    pub(super) tree_authority: TreeAuthority,
+    pub(super) can_emit_recovery_delete: bool,
+}
+
+impl PathPolicy {
+    pub(super) const STEADY: Self = Self {
+        source_shielded: false,
+        active_source_epoch: None,
+        source_publishing: false,
+        fenced_follower: false,
+        quarantined: false,
+        inbound_blocked: false,
+        suppress_sidecar: false,
+        outbound: OutboundMode::Steady,
+        tree_authority: TreeAuthority::Steady,
+        can_emit_recovery_delete: false,
+    };
+}
+
+impl Checkout {
+    pub(super) fn path_policy(&self, path: &CanonicalPath) -> PathPolicy {
+        let source_shielded = self
+            .source_state
+            .source()
+            .is_some_and(|sr| prefixes_overlap(&sr.prefix, path));
+        let active_source_epoch = self
+            .source_state
+            .active_epoch()
+            .and_then(|(sr, epoch)| sr.prefix.covers(path).then_some(epoch.id));
+        let source_publishing =
+            active_source_epoch.is_some() && self.source_state.is_publishing();
+        let fenced_follower = self
+            .recovery_fences
+            .iter()
+            .any(|e| prefixes_overlap(&e.prefix, path));
+        let restore_covered = self
+            .recovery_fences
+            .iter()
+            .any(|e| e.prefix.covers(path));
+        let quarantined = self
+            .quarantined_prefixes
+            .iter()
+            .any(|q| prefixes_overlap(q, path));
+        let inbound_blocked = source_shielded || quarantined;
+        let suppress_sidecar = self
+            .no_sidecar_prefixes
+            .iter()
+            .any(|p| prefixes_overlap(p, path));
+        let outbound = if let Some(epoch_id) = active_source_epoch {
+            OutboundMode::RecoveryPush(epoch_id)
+        } else if source_shielded || quarantined || fenced_follower {
+            OutboundMode::Suppress
+        } else {
+            OutboundMode::Steady
+        };
+        let tree_authority = if source_publishing {
+            TreeAuthority::PushSource
+        } else if restore_covered {
+            TreeAuthority::Restore
+        } else {
+            TreeAuthority::Steady
+        };
+        let can_emit_recovery_delete = source_publishing && path.as_str() != "/";
+        PathPolicy {
+            source_shielded,
+            active_source_epoch,
+            source_publishing,
+            fenced_follower,
+            quarantined,
+            inbound_blocked,
+            suppress_sidecar,
+            outbound,
+            tree_authority,
+            can_emit_recovery_delete,
+        }
+    }
 }
 
 fn applied_epoch_entries(
@@ -112,7 +385,7 @@ impl Slave {
                 applied: applied_epoch_entries(&self.store, &checkout.id).unwrap_or_default(),
                 quarantined_prefixes: quarantined,
             });
-            if let Some(sr) = &checkout.source_recovery {
+            if let Some(sr) = checkout.source_state.source() {
                 claims.push(RecoveryClaim {
                     checkout_id: id,
                     prefix: sr.prefix.clone(),
@@ -164,8 +437,8 @@ impl Slave {
         self.invalidate_hash_prefix(checkout_id, &prefix);
 
         let checkout = self.checkout_mut(checkout_id)?;
-        checkout.source_recovery = Some(sr.clone());
-        checkout.clear_source_runtime();
+        checkout.source_state.arm(sr.clone());
+        checkout.last_reported_convergence.clear();
         checkout
             .quarantined_prefixes
             .retain(|q| !prefixes_overlap(&prefix, q));
@@ -185,14 +458,14 @@ impl Slave {
         checkout_id: &str,
     ) -> Result<(bool, Vec<ProtocolMessage>), SlaveError> {
         let (ck, central) = self.checkout_id_central(checkout_id)?;
-        let had = self.checkout(checkout_id)?.source_recovery.is_some();
+        let had = self.checkout(checkout_id)?.source_state.source().is_some();
         self.store
             .delete_source_recovery(&ck)
             .map_err(SlaveError::index)?;
         {
             let checkout = self.checkout_mut(checkout_id)?;
-            checkout.source_recovery = None;
-            checkout.clear_source_runtime();
+            checkout.source_state.disarm();
+            checkout.last_reported_convergence.clear();
         }
         let mut out = Vec::new();
         if self.subscribed {
@@ -254,7 +527,7 @@ impl Slave {
                 Some(SlaveCheckoutRecoveryView {
                     checkout_id: id,
                     central: checkout.central.clone(),
-                    source: checkout.source_recovery.clone(),
+                    source: checkout.source_state.source().cloned(),
                     fenced_prefixes,
                     quarantined_prefixes,
                     applied_epochs: applied_epoch_entries(&self.store, &checkout.id)
@@ -270,8 +543,8 @@ impl Slave {
             let Some(checkout) = self.checkouts.get(&id) else {
                 continue;
             };
-            if let Some(sr) = &checkout.source_recovery {
-                let state = if checkout.active_source_epoch.is_some() {
+            if let Some(sr) = checkout.source_state.source() {
+                let state = if checkout.source_state.active_epoch().is_some() {
                     "pushing"
                 } else {
                     "armed"
@@ -297,86 +570,28 @@ impl Slave {
         (!parts.is_empty()).then(|| parts.join(","))
     }
 
-    pub(super) fn is_source_shielded(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|ck| {
-            ck.source_recovery
-                .as_ref()
-                .is_some_and(|sr| prefixes_overlap(&sr.prefix, path))
-        })
-    }
-
-    pub(super) fn is_quarantined(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|ck| {
-            ck.quarantined_prefixes
-                .iter()
-                .any(|q| prefixes_overlap(q, path))
-        })
+    pub(super) fn path_policy(&self, checkout_id: &str, path: &CanonicalPath) -> PathPolicy {
+        self.checkouts
+            .get(checkout_id)
+            .map_or(PathPolicy::STEADY, |ck| ck.path_policy(path))
     }
 
     pub(super) fn is_inbound_blocked(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.is_source_shielded(checkout_id, path) || self.is_quarantined(checkout_id, path)
-    }
-
-    pub(super) fn is_fenced_follower(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|ck| {
-            ck.recovery_fences
-                .iter()
-                .any(|e| prefixes_overlap(&e.prefix, path))
-        })
+        self.path_policy(checkout_id, path).inbound_blocked
     }
 
     pub(super) fn suppress_sidecar(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|ck| {
-            ck.no_sidecar_prefixes
-                .iter()
-                .any(|p| prefixes_overlap(p, path))
-        })
-    }
-
-    pub(super) fn active_source_for(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Option<EpochId> {
-        let checkout = self.checkouts.get(checkout_id)?;
-        let (epoch_id, _) = checkout.active_source_epoch?;
-        let sr = checkout.source_recovery.as_ref()?;
-        sr.prefix.covers(path).then_some(epoch_id)
-    }
-
-    pub(super) fn source_rescan_ready(&self, checkout_id: &str) -> bool {
-        self.checkouts
-            .get(checkout_id)
-            .is_some_and(|c| c.source_rescan_ready)
+        self.path_policy(checkout_id, path).suppress_sidecar
     }
 
     pub(super) fn outbound_mode(&self, checkout_id: &str, path: &CanonicalPath) -> OutboundMode {
-        let Some(checkout) = self.checkouts.get(checkout_id) else {
-            return OutboundMode::Steady;
-        };
-        if let Some(sr) = &checkout.source_recovery {
-            if sr.prefix.covers(path) {
-                return checkout
-                    .active_source_epoch
-                    .map_or(OutboundMode::Suppress, |(id, _)| {
-                        OutboundMode::RecoveryPush(id)
-                    });
-            }
-            if prefixes_overlap(&sr.prefix, path) {
-                return OutboundMode::Suppress;
-            }
-        }
-        if self.is_quarantined(checkout_id, path) || self.is_fenced_follower(checkout_id, path) {
-            OutboundMode::Suppress
-        } else {
-            OutboundMode::Steady
-        }
+        self.path_policy(checkout_id, path).outbound
     }
 
     pub(super) fn is_central_covered_by_recovery(&self, checkout_id: &str) -> bool {
         self.checkouts.get(checkout_id).is_some_and(|ck| {
-            ck.source_recovery
-                .as_ref()
+            ck.source_state
+                .source()
                 .is_some_and(|sr| sr.prefix.covers(&ck.central))
                 || ck.quarantined_prefixes.iter().any(|q| q.covers(&ck.central))
                 || ck.recovery_fences.iter().any(|e| e.prefix.covers(&ck.central))
@@ -391,14 +606,14 @@ impl Slave {
 
     pub(super) fn note_recovery_op_started(&mut self, checkout_id: &str, id: TransferId) {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            checkout.pending_recovery_ops.insert(id);
+            checkout.source_state.note_op_started(id);
             checkout.last_reported_convergence.clear();
         }
     }
 
     pub(super) fn note_recovery_op_finished(&mut self, checkout_id: &str, id: TransferId) -> bool {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            if checkout.pending_recovery_ops.remove(&id) {
+            if checkout.source_state.note_op_finished(id) {
                 checkout.last_reported_convergence.clear();
                 return true;
             }
@@ -425,31 +640,47 @@ impl Slave {
                             continue;
                         }
                         let ck = c.id.clone();
-                        let sr_prefix = c.source_recovery.as_ref().map(|sr| sr.prefix.clone());
+                        let sr_prefix = c.source_state.source().map(|sr| sr.prefix.clone());
                         if source_checkout.as_deref() == Some(id.as_str())
                             && sr_prefix.as_ref() == Some(&entry.prefix)
                         {
-                            let updated_sr = {
+                            let epoch = SourceEpoch {
+                                id: entry.epoch_id,
+                                seq: entry.seq,
+                            };
+                            let (updated_sr, need_rescan, is_new_epoch) = {
                                 let checkout = self.checkout_mut(id)?;
-                                checkout.clear_source_runtime();
-                                checkout.active_source_epoch = Some((entry.epoch_id, entry.seq));
+                                let was_same_epoch = checkout
+                                    .source_state
+                                    .active_epoch()
+                                    .is_some_and(|(_, cur)| cur == epoch);
+                                let activated = checkout.source_state.activate_epoch(epoch);
+                                debug_assert!(activated, "sr_prefix was checked above");
                                 checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
-                                let sr = checkout.source_recovery.as_mut().expect("checked above");
-                                sr.active_epoch_id = Some(entry.epoch_id);
-                                sr.clone()
+                                checkout.last_reported_convergence.clear();
+                                let sr = checkout
+                                    .source_state
+                                    .source()
+                                    .expect("checked above")
+                                    .clone();
+                                let need_rescan = !checkout.source_state.is_publishing();
+                                (sr, need_rescan, !was_same_epoch)
                             };
                             self.store
                                 .put_source_recovery(&ck, &updated_sr)
                                 .map_err(SlaveError::index)?;
-                            self.clear_pending_under(id, &entry.prefix);
-                            kick_rescans.push(id.clone());
+                            if is_new_epoch {
+                                self.clear_pending_under(id, &entry.prefix);
+                            }
+                            if need_rescan {
+                                kick_rescans.push(id.clone());
+                            }
                         } else if sr_prefix
                             .as_ref()
                             .is_some_and(|p| prefixes_overlap(p, &entry.prefix))
                         {
                             let checkout = self.checkout_mut(id)?;
-                            checkout.active_source_epoch = None;
-                            checkout.source_rescan_ready = false;
+                            checkout.clear_source_runtime();
                         } else {
                             self.fence_checkout(id, entry.clone())?;
                         }
@@ -462,15 +693,15 @@ impl Slave {
                             continue;
                         }
                         let c = self.checkout(id)?;
+                        let sealed_epoch = SourceEpoch {
+                            id: entry.epoch_id,
+                            seq: entry.seq,
+                        };
                         let was_active_source = c
-                            .source_recovery
-                            .as_ref()
-                            .is_some_and(|sr| sr.prefix == entry.prefix)
-                            && c.active_source_epoch == Some((entry.epoch_id, entry.seq));
-                        let shielded = c
-                            .source_recovery
-                            .as_ref()
-                            .is_some_and(|sr| prefixes_overlap(&sr.prefix, &entry.prefix));
+                            .source_state
+                            .active_epoch()
+                            .is_some_and(|(sr, ep)| sr.prefix == entry.prefix && ep == sealed_epoch);
+                        let shielded = c.path_policy(&entry.prefix).source_shielded;
                         if was_active_source {
                             let rec = AppliedEpochRecord {
                                 epoch_id: entry.epoch_id,
@@ -491,8 +722,8 @@ impl Slave {
                                 .delete_source_recovery(&ck)
                                 .map_err(SlaveError::index)?;
                             let checkout = self.checkout_mut(id)?;
-                            checkout.source_recovery = None;
-                            checkout.clear_source_runtime();
+                            checkout.source_state.disarm();
+                            checkout.last_reported_convergence.clear();
                             checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             continue;
                         }
@@ -548,15 +779,18 @@ impl Slave {
                                     && f.epoch_id == entry.epoch_id
                                     && matches!(f.kind, WireRecoveryKind::Recovering { .. }))
                             });
-                            let matches_source = checkout.source_recovery.as_ref().is_some_and(|sr| {
+                            let matches_source = checkout.source_state.source().is_some_and(|sr| {
                                 sr.prefix == entry.prefix
-                                    && (checkout.active_source_epoch.map(|(eid, _)| eid)
+                                    && (checkout
+                                        .source_state
+                                        .active_epoch()
+                                        .map(|(_, ep)| ep.id)
                                         == Some(entry.epoch_id)
                                         || sr.active_epoch_id == Some(entry.epoch_id))
                             });
                             matches_source.then(|| {
                                 checkout.clear_source_runtime();
-                                let sr = checkout.source_recovery.as_mut().expect("checked");
+                                let sr = checkout.source_state.source_mut().expect("checked");
                                 sr.active_epoch_id = None;
                                 sr.clone()
                             })
@@ -695,11 +929,10 @@ impl Slave {
             let mut targets = Vec::new();
             {
                 let checkout = self.checkout(&id)?;
-                if checkout.source_rescan_ready && checkout.pending_recovery_ops.is_empty() {
-                    if let (Some(sr), Some((epoch_id, _))) =
-                        (&checkout.source_recovery, checkout.active_source_epoch)
-                    {
-                        targets.push((sr.prefix.clone(), epoch_id));
+                if checkout.source_state.is_publishing() && !checkout.source_state.has_pending_ops()
+                {
+                    if let Some((sr, epoch)) = checkout.source_state.active_epoch() {
+                        targets.push((sr.prefix.clone(), epoch.id));
                     }
                 }
                 for entry in &checkout.recovery_fences {
@@ -748,9 +981,7 @@ impl Slave {
         checkout_id: &str,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let checkout = self.checkout_mut(checkout_id)?;
-        if checkout.active_source_epoch.is_some() {
-            checkout.source_rescan_ready = true;
-        }
+        checkout.source_state.mark_rescan_ready();
         checkout.last_reported_convergence.clear();
         self.maybe_emit_convergence_reports()
     }
@@ -761,71 +992,73 @@ impl Slave {
         path: &CanonicalPath,
     ) -> Result<Option<Vec<ProtocolMessage>>, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
-        if self.is_quarantined(checkout_id, path) {
+        let policy = self.path_policy(checkout_id, path);
+        if policy.quarantined {
             return Ok(Some(Vec::new()));
         }
 
-        if let Some(sr) = self.checkout(checkout_id)?.source_recovery.clone() {
-            if sr.prefix == *path {
-                let Some((epoch_id, _)) = self.checkout(checkout_id)?.active_source_epoch else {
-                    return Ok(Some(Vec::new()));
-                };
-                if !self.source_rescan_ready(checkout_id) {
-                    return Ok(Some(Vec::new()));
+        if self
+            .checkout(checkout_id)?
+            .source_state
+            .source()
+            .is_some_and(|sr| sr.prefix == *path)
+        {
+            let Some(epoch_id) = policy.active_source_epoch else {
+                return Ok(Some(Vec::new()));
+            };
+            if !policy.source_publishing {
+                return Ok(Some(Vec::new()));
+            }
+            let mut out = Vec::new();
+            match self.meta(checkout_id, path)? {
+                None if policy.can_emit_recovery_delete => {
+                    let transfer_id = self.alloc_transfer_id();
+                    self.note_recovery_op_started(checkout_id, transfer_id);
+                    out.push(ProtocolMessage::RecoveryDelete {
+                        transfer_id,
+                        checkout_id: checkout_id.to_string(),
+                        epoch_id,
+                        path: path.clone(),
+                        recursive: true,
+                    });
                 }
-                let mut out = Vec::new();
-                match self.meta(checkout_id, path)? {
-                    None if path.as_str() != "/" => {
+                Some(meta) => {
+                    let is_dir = meta.is_dir();
+                    if !is_dir || path.as_str() != "/" {
                         let transfer_id = self.alloc_transfer_id();
                         self.note_recovery_op_started(checkout_id, transfer_id);
-                        out.push(ProtocolMessage::RecoveryDelete {
+                        out.push(ProtocolMessage::RecoveryPush {
                             transfer_id,
                             checkout_id: checkout_id.to_string(),
                             epoch_id,
                             path: path.clone(),
-                            recursive: true,
+                            new: meta,
                         });
                     }
-                    Some(meta) => {
-                        let is_dir = meta.is_dir();
-                        if !is_dir || path.as_str() != "/" {
-                            let transfer_id = self.alloc_transfer_id();
-                            self.note_recovery_op_started(checkout_id, transfer_id);
-                            out.push(ProtocolMessage::RecoveryPush {
-                                transfer_id,
-                                checkout_id: checkout_id.to_string(),
-                                epoch_id,
-                                path: path.clone(),
-                                new: meta,
-                            });
-                        }
-                        if is_dir {
-                            out.push(ProtocolMessage::DirListRequest {
-                                checkout_id: checkout_id.to_string(),
-                                path: path.clone(),
-                                after: None,
-                            });
-                        }
+                    if is_dir {
+                        out.push(ProtocolMessage::DirListRequest {
+                            checkout_id: checkout_id.to_string(),
+                            path: path.clone(),
+                            after: None,
+                        });
                     }
-                    None => out.push(ProtocolMessage::DirListRequest {
-                        checkout_id: checkout_id.to_string(),
-                        path: path.clone(),
-                        after: None,
-                    }),
                 }
-                return Ok(Some(out));
+                None => out.push(ProtocolMessage::DirListRequest {
+                    checkout_id: checkout_id.to_string(),
+                    path: path.clone(),
+                    after: None,
+                }),
             }
+            return Ok(Some(out));
         }
 
         let sealed_absent = self.checkout(checkout_id)?.recovery_fences.iter().any(|e| {
             e.prefix == *path && matches!(e.kind, WireRecoveryKind::Sealed { sealed_root: None })
         });
-        if sealed_absent && *path != central {
-            if self.meta(checkout_id, path)?.is_some() {
-                self.drop_local(checkout_id, path)?;
-                self.clear_convergence_cache(checkout_id);
-                return Ok(Some(self.maybe_emit_convergence_reports()?));
-            }
+        if sealed_absent && *path != central && self.meta(checkout_id, path)?.is_some() {
+            self.drop_local(checkout_id, path)?;
+            self.clear_convergence_cache(checkout_id);
+            return Ok(Some(self.maybe_emit_convergence_reports()?));
         }
 
         Ok(None)
@@ -890,4 +1123,584 @@ fn path_has_non_reserved_entries(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn p(raw: &str) -> CanonicalPath {
+        CanonicalPath::parse(raw).expect("valid canonical path")
+    }
+
+    fn epoch(byte: u8, seq: u64) -> SourceEpoch {
+        SourceEpoch {
+            id: EpochId::from_bytes([byte; 16]),
+            seq,
+        }
+    }
+
+    fn source_recovery(prefix: &str) -> SourceRecovery {
+        SourceRecovery {
+            checkout_id: "ck".into(),
+            prefix: p(prefix),
+            token: "rec-test".into(),
+            active_epoch_id: None,
+        }
+    }
+
+    fn make_checkout(central: &str, source: Option<SourceRecovery>) -> Checkout {
+        Checkout::new(
+            CheckoutId::new("ck"),
+            p(central),
+            PathBuf::from("/tmp/arborsync-test-unused"),
+            source,
+        )
+    }
+
+    fn recovering_fence(prefix: &str, ep: SourceEpoch) -> RecoveryEntry {
+        RecoveryEntry::recovering(p(prefix), ep.id, ep.seq, None)
+    }
+
+    fn sealed_fence(prefix: &str, ep: SourceEpoch) -> RecoveryEntry {
+        RecoveryEntry {
+            prefix: p(prefix),
+            epoch_id: ep.id,
+            seq: ep.seq,
+            kind: WireRecoveryKind::Sealed { sealed_root: None },
+        }
+    }
+
+    #[test]
+    fn source_state_transitions_and_pending_carryover() {
+        let sr = source_recovery("/src");
+        let ep1 = epoch(0x11, 1);
+        let t1 = TransferId(1);
+        let t2 = TransferId(2);
+        let t3 = TransferId(3);
+
+        // Inactive baseline and no-ops.
+        let mut state = SourceState::from_option(None);
+        assert_eq!(state, SourceState::Inactive);
+        assert!(state.source().is_none());
+        assert!(state.active_epoch().is_none());
+        assert!(!state.is_publishing());
+        assert!(!state.has_pending_ops());
+        assert_eq!(state.pending_ops_len(), 0);
+        assert!(!state.activate_epoch(ep1));
+        assert!(!state.mark_rescan_ready());
+        state.note_op_started(t1);
+        assert!(!state.has_pending_ops());
+        assert!(!state.note_op_finished(t1));
+        state.clear_runtime();
+        assert_eq!(state, SourceState::Inactive);
+
+        // Arming (and from_option(Some)).
+        assert_eq!(
+            SourceState::from_option(Some(sr.clone())),
+            SourceState::Armed(sr.clone())
+        );
+        state.arm(sr.clone());
+        assert_eq!(state, SourceState::Armed(sr.clone()));
+        assert_eq!(state.source(), Some(&sr));
+        assert!(state.active_epoch().is_none());
+        assert!(!state.is_publishing());
+        assert!(!state.mark_rescan_ready());
+        state.note_op_started(t1);
+        assert!(!state.has_pending_ops());
+        assert!(!state.note_op_finished(t1));
+        state.clear_runtime();
+        assert_eq!(state, SourceState::Armed(sr.clone()));
+
+        // Armed -> Scanning with pending ops pipelined during rescan.
+        assert!(state.activate_epoch(ep1));
+        assert!(!state.is_publishing());
+        assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep1));
+        assert_eq!(state.source().and_then(|s| s.active_epoch_id), Some(ep1.id));
+        state.note_op_started(t1);
+        state.note_op_started(t2);
+        assert!(state.has_pending_ops());
+        assert_eq!(state.pending_ops_len(), 2);
+
+        // Re-activating the same epoch keeps Scanning and pending ops intact.
+        assert!(state.activate_epoch(ep1));
+        assert!(!state.is_publishing());
+        assert_eq!(state.pending_ops_len(), 2);
+
+        assert!(state.note_op_finished(t1));
+        assert!(!state.note_op_finished(t1));
+        assert_eq!(state.pending_ops_len(), 1);
+
+        // Scanning -> Publishing carries remaining pending ops seamlessly.
+        assert!(state.mark_rescan_ready());
+        assert!(state.is_publishing());
+        assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep1));
+        assert!(state.has_pending_ops());
+        assert_eq!(state.pending_ops_len(), 1);
+
+        // mark_rescan_ready and same-epoch activate_epoch are no-ops on Publishing.
+        assert!(!state.mark_rescan_ready());
+        assert!(state.activate_epoch(ep1));
+        assert!(state.is_publishing());
+        assert_eq!(state.pending_ops_len(), 1);
+
+        // Pending ops can start and finish while Publishing.
+        state.note_op_started(t3);
+        assert_eq!(state.pending_ops_len(), 2);
+        assert!(state.note_op_finished(t2));
+        assert!(state.note_op_finished(t3));
+        assert!(!state.has_pending_ops());
+        assert_eq!(state.pending_ops_len(), 0);
+
+        // clear_runtime demotes Publishing -> Armed and preserves source shield.
+        state.note_op_started(t1);
+        state.clear_runtime();
+        assert!(matches!(state, SourceState::Armed(_)));
+        assert!(state.active_epoch().is_none());
+        assert!(!state.is_publishing());
+        assert!(!state.has_pending_ops());
+        assert_eq!(state.source().map(|s| &s.prefix), Some(&p("/src")));
+        assert_eq!(state.source().and_then(|s| s.active_epoch_id), Some(ep1.id));
+
+        // clear_runtime demotes Scanning -> Armed dropping pending ops.
+        assert!(state.activate_epoch(ep1));
+        state.note_op_started(t2);
+        assert_eq!(state.pending_ops_len(), 1);
+        state.clear_runtime();
+        assert!(matches!(state, SourceState::Armed(_)));
+        assert_eq!(state.pending_ops_len(), 0);
+
+        // disarm transitions any active or armed state to Inactive.
+        assert!(state.activate_epoch(ep1));
+        assert!(state.mark_rescan_ready());
+        state.disarm();
+        assert_eq!(state, SourceState::Inactive);
+        assert!(state.source().is_none());
+    }
+
+    #[test]
+    fn source_state_switching_epoch_resets_to_scanning_with_empty_pending() {
+        let ep1 = epoch(0x11, 1);
+        let ep1_seq2 = epoch(0x11, 2);
+        let ep2 = epoch(0x22, 3);
+        let mut state = SourceState::from_option(Some(source_recovery("/src")));
+
+        // Scanning(ep1) with pending -> Scanning(ep1_seq2) resets pending.
+        assert!(state.activate_epoch(ep1));
+        state.note_op_started(TransferId(10));
+        state.note_op_started(TransferId(11));
+        assert_eq!(state.pending_ops_len(), 2);
+
+        assert!(state.activate_epoch(ep1_seq2));
+        assert!(!state.is_publishing());
+        assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep1_seq2));
+        assert_eq!(state.pending_ops_len(), 0);
+
+        // Publishing(ep1_seq2) with pending -> Scanning(ep2) demotes and clears pending.
+        state.note_op_started(TransferId(12));
+        assert!(state.mark_rescan_ready());
+        assert!(state.is_publishing());
+        assert_eq!(state.pending_ops_len(), 1);
+
+        assert!(state.activate_epoch(ep2));
+        assert!(!state.is_publishing());
+        assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep2));
+        assert_eq!(state.source().and_then(|s| s.active_epoch_id), Some(ep2.id));
+        assert_eq!(state.pending_ops_len(), 0);
+    }
+
+    #[test]
+    fn path_policy_across_all_source_states_and_path_positions() {
+        let ep = epoch(0xaa, 4);
+        let prefix = p("/src/sub");
+        let child = p("/src/sub/file.txt");
+        let ancestor = p("/src");
+        let sibling = p("/docs/readme.md");
+
+        // 1. Inactive: steady everywhere.
+        let mut ck = make_checkout("/", None);
+        for path in [&prefix, &child, &ancestor, &sibling] {
+            assert_eq!(ck.path_policy(path), PathPolicy::STEADY);
+        }
+
+        // 2. Armed: shields overlapping paths (prefix, child, ancestor); sibling stays steady.
+        ck.source_state.arm(source_recovery("/src/sub"));
+        for path in [&prefix, &child, &ancestor] {
+            assert_eq!(
+                ck.path_policy(path),
+                PathPolicy {
+                    source_shielded: true,
+                    active_source_epoch: None,
+                    source_publishing: false,
+                    fenced_follower: false,
+                    quarantined: false,
+                    inbound_blocked: true,
+                    suppress_sidecar: false,
+                    outbound: OutboundMode::Suppress,
+                    tree_authority: TreeAuthority::Steady,
+                    can_emit_recovery_delete: false,
+                }
+            );
+        }
+        assert_eq!(ck.path_policy(&sibling), PathPolicy::STEADY);
+
+        // 3. Scanning: covered paths allow RecoveryPush but NOT PushSource or RecoveryDelete.
+        assert!(ck.source_state.activate_epoch(ep));
+        for path in [&prefix, &child] {
+            assert_eq!(
+                ck.path_policy(path),
+                PathPolicy {
+                    source_shielded: true,
+                    active_source_epoch: Some(ep.id),
+                    source_publishing: false,
+                    fenced_follower: false,
+                    quarantined: false,
+                    inbound_blocked: true,
+                    suppress_sidecar: false,
+                    outbound: OutboundMode::RecoveryPush(ep.id),
+                    tree_authority: TreeAuthority::Steady,
+                    can_emit_recovery_delete: false,
+                }
+            );
+        }
+        // Ancestor is still shielded & suppressed (not covered by /src/sub).
+        assert_eq!(
+            ck.path_policy(&ancestor),
+            PathPolicy {
+                source_shielded: true,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: false,
+                quarantined: false,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Steady,
+                can_emit_recovery_delete: false,
+            }
+        );
+        assert_eq!(ck.path_policy(&sibling), PathPolicy::STEADY);
+
+        // 4. Publishing: covered non-root paths gain PushSource and can_emit_recovery_delete.
+        assert!(ck.source_state.mark_rescan_ready());
+        for path in [&prefix, &child] {
+            assert_eq!(
+                ck.path_policy(path),
+                PathPolicy {
+                    source_shielded: true,
+                    active_source_epoch: Some(ep.id),
+                    source_publishing: true,
+                    fenced_follower: false,
+                    quarantined: false,
+                    inbound_blocked: true,
+                    suppress_sidecar: false,
+                    outbound: OutboundMode::RecoveryPush(ep.id),
+                    tree_authority: TreeAuthority::PushSource,
+                    can_emit_recovery_delete: true,
+                }
+            );
+        }
+        assert_eq!(
+            ck.path_policy(&ancestor),
+            PathPolicy {
+                source_shielded: true,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: false,
+                quarantined: false,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Steady,
+                can_emit_recovery_delete: false,
+            }
+        );
+        assert_eq!(ck.path_policy(&sibling), PathPolicy::STEADY);
+
+        // Root "/" cannot emit RecoveryDelete even when Publishing covers "/".
+        let mut root_ck = make_checkout("/", Some(source_recovery("/")));
+        assert!(root_ck.source_state.activate_epoch(ep));
+        assert!(root_ck.source_state.mark_rescan_ready());
+        let root_policy = root_ck.path_policy(&p("/"));
+        assert!(root_policy.source_publishing);
+        assert_eq!(root_policy.tree_authority, TreeAuthority::PushSource);
+        assert_eq!(root_policy.outbound, OutboundMode::RecoveryPush(ep.id));
+        assert!(!root_policy.can_emit_recovery_delete);
+        assert!(root_ck.path_policy(&p("/top.txt")).can_emit_recovery_delete);
+    }
+
+    #[test]
+    fn path_policy_follower_fences_recovering_and_sealed() {
+        let ep = epoch(0xbb, 7);
+        for fence in [
+            recovering_fence("/src/sub", ep),
+            sealed_fence("/src/sub", ep),
+        ] {
+            let mut ck = make_checkout("/", None);
+            ck.recovery_fences.push(fence);
+
+            // Covered prefix & descendant: fenced_follower, outbound Suppress, Restore authority, inbound allowed.
+            for path in [p("/src/sub"), p("/src/sub/a.txt")] {
+                assert_eq!(
+                    ck.path_policy(&path),
+                    PathPolicy {
+                        source_shielded: false,
+                        active_source_epoch: None,
+                        source_publishing: false,
+                        fenced_follower: true,
+                        quarantined: false,
+                        inbound_blocked: false,
+                        suppress_sidecar: false,
+                        outbound: OutboundMode::Suppress,
+                        tree_authority: TreeAuthority::Restore,
+                        can_emit_recovery_delete: false,
+                    }
+                );
+            }
+
+            // Strict ancestor: overlaps fence (so fenced_follower & outbound Suppress),
+            // but NOT covered by fence (so tree_authority remains Steady).
+            for path in [p("/src"), p("/")] {
+                assert_eq!(
+                    ck.path_policy(&path),
+                    PathPolicy {
+                        source_shielded: false,
+                        active_source_epoch: None,
+                        source_publishing: false,
+                        fenced_follower: true,
+                        quarantined: false,
+                        inbound_blocked: false,
+                        suppress_sidecar: false,
+                        outbound: OutboundMode::Suppress,
+                        tree_authority: TreeAuthority::Steady,
+                        can_emit_recovery_delete: false,
+                    }
+                );
+            }
+
+            // Disjoint siblings stay completely steady.
+            for path in [p("/src/other"), p("/docs/a.txt")] {
+                assert_eq!(ck.path_policy(&path), PathPolicy::STEADY);
+            }
+        }
+    }
+
+    #[test]
+    fn path_policy_precedence_between_source_state_and_overlapping_fences() {
+        let src_ep = epoch(0x11, 2);
+        let fence_ep = epoch(0x22, 1);
+
+        let mut ck = make_checkout("/", None);
+        // Enclosing sealed fence on /src plus nested recovering fence on /src/sub/nested.
+        ck.recovery_fences.push(sealed_fence("/src", fence_ep));
+        ck.recovery_fences
+            .push(recovering_fence("/src/sub/nested", fence_ep));
+
+        let covered = p("/src/sub/nested/f.txt");
+        let source_ancestor = p("/src");
+        let fenced_sibling = p("/src/other.txt");
+        let root = p("/");
+
+        // Armed on /src/sub: source shield blocks inbound on /src/sub/** and /src and /.
+        ck.source_state.arm(source_recovery("/src/sub"));
+        assert_eq!(
+            ck.path_policy(&covered),
+            PathPolicy {
+                source_shielded: true,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: true,
+                quarantined: false,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Restore,
+                can_emit_recovery_delete: false,
+            }
+        );
+        // Sibling inside /src fence is NOT shielded by /src/sub.
+        let sib = ck.path_policy(&fenced_sibling);
+        assert!(!sib.source_shielded);
+        assert!(!sib.inbound_blocked);
+        assert!(sib.fenced_follower);
+        assert_eq!(sib.outbound, OutboundMode::Suppress);
+        assert_eq!(sib.tree_authority, TreeAuthority::Restore);
+
+        // Scanning on /src/sub: RecoveryPush takes precedence over fence Suppress,
+        // while tree_authority stays Restore and RecoveryDelete stays forbidden.
+        assert!(ck.source_state.activate_epoch(src_ep));
+        assert_eq!(
+            ck.path_policy(&covered),
+            PathPolicy {
+                source_shielded: true,
+                active_source_epoch: Some(src_ep.id),
+                source_publishing: false,
+                fenced_follower: true,
+                quarantined: false,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::RecoveryPush(src_ep.id),
+                tree_authority: TreeAuthority::Restore,
+                can_emit_recovery_delete: false,
+            }
+        );
+
+        // Publishing on /src/sub: PushSource and can_emit_recovery_delete win over fences.
+        assert!(ck.source_state.mark_rescan_ready());
+        assert_eq!(
+            ck.path_policy(&covered),
+            PathPolicy {
+                source_shielded: true,
+                active_source_epoch: Some(src_ep.id),
+                source_publishing: true,
+                fenced_follower: true,
+                quarantined: false,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::RecoveryPush(src_ep.id),
+                tree_authority: TreeAuthority::PushSource,
+                can_emit_recovery_delete: true,
+            }
+        );
+        // Strict ancestor /src is shielded by /src/sub and covered by /src fence.
+        assert_eq!(
+            ck.path_policy(&source_ancestor),
+            PathPolicy {
+                source_shielded: true,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: true,
+                quarantined: false,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Restore,
+                can_emit_recovery_delete: false,
+            }
+        );
+        // Root "/" overlaps both /src/sub and /src but is covered by neither.
+        assert_eq!(
+            ck.path_policy(&root),
+            PathPolicy {
+                source_shielded: true,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: true,
+                quarantined: false,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Steady,
+                can_emit_recovery_delete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn path_policy_quarantines_no_sidecar_and_mixed_prefixes() {
+        let ep_src = epoch(0x31, 5);
+        let ep_docs = epoch(0x32, 6);
+        let ep_data = epoch(0x33, 7);
+
+        let mut ck = make_checkout("/", Some(source_recovery("/src")));
+        assert!(ck.source_state.activate_epoch(ep_src));
+        assert!(ck.source_state.mark_rescan_ready());
+
+        // /docs: adopted sealed follower without sidecars.
+        ck.recovery_fences.push(sealed_fence("/docs", ep_docs));
+        ck.no_sidecar_prefixes.insert(p("/docs"));
+
+        // /data/sub: quarantined sealed follower.
+        ck.recovery_fences.push(sealed_fence("/data/sub", ep_data));
+        ck.quarantined_prefixes.insert(p("/data/sub"));
+
+        // /qonly: quarantine alone (no fence) still blocks inbound and suppresses outbound.
+        ck.quarantined_prefixes.insert(p("/qonly"));
+
+        // Source subtree.
+        let src_pol = ck.path_policy(&p("/src/main.rs"));
+        assert!(src_pol.source_shielded);
+        assert!(src_pol.source_publishing);
+        assert!(src_pol.inbound_blocked);
+        assert!(!src_pol.fenced_follower);
+        assert!(!src_pol.quarantined);
+        assert!(!src_pol.suppress_sidecar);
+        assert_eq!(src_pol.outbound, OutboundMode::RecoveryPush(ep_src.id));
+        assert_eq!(src_pol.tree_authority, TreeAuthority::PushSource);
+        assert!(src_pol.can_emit_recovery_delete);
+
+        // Adopted sealed subtree with no_sidecar_prefixes.
+        assert_eq!(
+            ck.path_policy(&p("/docs/guide.md")),
+            PathPolicy {
+                source_shielded: false,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: true,
+                quarantined: false,
+                inbound_blocked: false,
+                suppress_sidecar: true,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Restore,
+                can_emit_recovery_delete: false,
+            }
+        );
+
+        // Quarantined + sealed subtree.
+        assert_eq!(
+            ck.path_policy(&p("/data/sub/blob")),
+            PathPolicy {
+                source_shielded: false,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: true,
+                quarantined: true,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Restore,
+                can_emit_recovery_delete: false,
+            }
+        );
+        // Ancestor /data overlaps both quarantine and fence on /data/sub.
+        assert_eq!(
+            ck.path_policy(&p("/data")),
+            PathPolicy {
+                source_shielded: false,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: true,
+                quarantined: true,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Steady,
+                can_emit_recovery_delete: false,
+            }
+        );
+        // Sibling /data/other is completely unaffected.
+        assert_eq!(ck.path_policy(&p("/data/other")), PathPolicy::STEADY);
+
+        // Quarantine alone (no fence).
+        assert_eq!(
+            ck.path_policy(&p("/qonly/file")),
+            PathPolicy {
+                source_shielded: false,
+                active_source_epoch: None,
+                source_publishing: false,
+                fenced_follower: false,
+                quarantined: true,
+                inbound_blocked: true,
+                suppress_sidecar: false,
+                outbound: OutboundMode::Suppress,
+                tree_authority: TreeAuthority::Steady,
+                can_emit_recovery_delete: false,
+            }
+        );
+
+        // Unrelated steady subtree.
+        assert_eq!(ck.path_policy(&p("/misc/notes.txt")), PathPolicy::STEADY);
+    }
 }
