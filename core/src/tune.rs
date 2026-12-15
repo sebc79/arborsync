@@ -231,10 +231,7 @@ impl<'de> Deserialize<'de> for WorkerCountSpec {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
-    use crate::bottleneck::{Stage, Waiting};
 
     fn admission(n: usize) -> FulfillAdmission {
         FulfillAdmission::new(FulfillCap(
@@ -262,20 +259,5 @@ mod tests {
     fn missing_size_is_not_treated_as_large() {
         let hop = admission(4);
         assert!(hop.admits(1, true, None));
-    }
-
-    #[test]
-    fn kick_picks_the_oldest_small_ask_from_cached_sizes() {
-        let origin = Instant::now();
-        let hop = admission(4);
-        let mut parked: Waiting<u32, Option<u64>> = Waiting::new(Stage::FulfillParked);
-        parked.insert(0, Some(FulfillAdmission::LARGE_BYTES), origin);
-        for i in 1..=22_000 {
-            parked.insert(i, Some(1), origin + Duration::from_micros(u64::from(i)));
-        }
-        let key = parked
-            .oldest_key_where(|_, size| hop.admits(1, true, *size))
-            .copied();
-        assert_eq!(key, Some(1));
     }
 }

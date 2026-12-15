@@ -7,17 +7,16 @@ mod crawl;
 mod index;
 mod inflight;
 
-pub mod bottleneck;
 pub mod config;
 pub mod control;
 pub mod hash;
 pub mod hashing;
+pub mod kernel;
 pub mod keys;
 pub mod master;
 pub mod merkle;
 pub mod meta;
 pub mod path;
-pub mod peers;
 pub mod protocol;
 pub mod reconcile;
 pub mod recovery;
@@ -30,6 +29,7 @@ pub mod transport;
 pub mod tune;
 pub mod watch;
 
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 pub use config::{

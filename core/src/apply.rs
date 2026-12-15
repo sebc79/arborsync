@@ -1,10 +1,10 @@
-use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsStr;
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -316,49 +316,6 @@ impl<K> ApplyBulkJob<K> {
     }
 }
 
-/// Whole-file (or symlink target) bytes for an accepted CAS.
-pub trait ContentHook {
-    fn fetch(&mut self, want: ContentHash) -> ContentBytes;
-}
-
-pub enum ContentBytes {
-    Whole(Vec<u8>),
-    /// Reply with `SignatureRequest` and write nothing.
-    AskSender,
-}
-
-#[derive(Default)]
-pub struct MemoryContent {
-    bodies: HashMap<ContentHash, Vec<u8>>,
-}
-
-impl MemoryContent {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn offer(&mut self, hash: ContentHash, bytes: Vec<u8>) {
-        self.bodies.insert(hash, bytes);
-    }
-}
-
-impl ContentHook for MemoryContent {
-    fn fetch(&mut self, want: ContentHash) -> ContentBytes {
-        match self.bodies.get(&want) {
-            Some(bytes) => ContentBytes::Whole(bytes.clone()),
-            None => ContentBytes::AskSender,
-        }
-    }
-}
-
-pub struct WholeFileLater;
-
-impl ContentHook for WholeFileLater {
-    fn fetch(&mut self, _want: ContentHash) -> ContentBytes {
-        ContentBytes::AskSender
-    }
-}
-
 enum VerifiedBacking {
     File(PathBuf),
     Bytes(Vec<u8>),
@@ -557,7 +514,7 @@ impl VerifiedContent {
 }
 
 struct WidenParentGuard {
-    dir: PathBuf,
+    dir_fd: OwnedFd,
     orig_mode: u32,
 }
 
@@ -574,8 +531,9 @@ impl WidenParentGuard {
             return Ok(None);
         }
         let orig = make_dir_owner_rwx(dir)?;
+        let dir_fd = open_dir_nofollow(dir)?;
         Ok(Some(Self {
-            dir: dir.to_path_buf(),
+            dir_fd,
             orig_mode: orig,
         }))
     }
@@ -583,7 +541,7 @@ impl WidenParentGuard {
 
 impl Drop for WidenParentGuard {
     fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.dir, Permissions::from_mode(self.orig_mode));
+        let _ = unsafe { libc::fchmod(self.dir_fd.as_raw_fd(), self.orig_mode as libc::mode_t) };
     }
 }
 
@@ -1069,8 +1027,75 @@ pub fn rename_live(
     }
 }
 
+static NEXT_TRASH_ID: AtomicU64 = AtomicU64::new(0);
+
 pub fn remove_live(central_root: &Path, path: &CanonicalPath) -> Result<(), ApplyError> {
     remove_live_inner(central_root, path, None)
+}
+
+/// Atomically move `path` out of the live namespace into `root/.arborsync-tmp/`
+/// and fsync its parent directory so the deletion is crash-durable before any
+/// index commit or `CasAccept`. Returns `Ok(None)` when `path` is already
+/// absent on disk, or `Ok(Some(trash_path))` for background reclamation via
+/// [`remove_trash`].
+pub fn trash_live(root: &Path, path: &CanonicalPath) -> Result<Option<PathBuf>, ApplyError> {
+    if path.as_str() == "/" {
+        return Err(ApplyError::EscapesRoot);
+    }
+    let host = host_in_root(root, path)?;
+    let tmp_dir = root.join(RESERVED_TMP);
+    fs::create_dir_all(&tmp_dir).map_err(at(&tmp_dir))?;
+    let trash = tmp_dir.join(format!(
+        "trash-{}-{}",
+        std::process::id(),
+        NEXT_TRASH_ID.fetch_add(1, Ordering::Relaxed),
+    ));
+    let _widen_parent = host
+        .parent()
+        .map(WidenParentGuard::widen_if_needed)
+        .transpose()?
+        .flatten();
+    match fs::rename(&host, &trash) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let md = match fs::symlink_metadata(&host) {
+                Ok(md) => md,
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(meta_err) => return Err(at(&host)(meta_err)),
+            };
+            if !md.file_type().is_dir() {
+                return Err(at(&host)(err));
+            }
+            let _ = make_dir_owner_rwx(&host)?;
+            match fs::rename(&host, &trash) {
+                Ok(()) => {}
+                Err(retry_err) if retry_err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(retry_err) => return Err(at(&host)(retry_err)),
+            }
+        }
+        Err(err) => return Err(at(&host)(err)),
+    }
+    sync_or_defer_parent(&host, None)?;
+    Ok(Some(trash))
+}
+
+/// Recursively remove an isolated trash path created by [`trash_live`].
+pub fn remove_trash(trash: &Path) -> Result<(), ApplyError> {
+    remove_path_tree(trash, false, true)
+}
+
+/// Best-effort rollback of a [`trash_live`] move when the subsequent index commit fails.
+pub(crate) fn restore_trash(root: &Path, path: &CanonicalPath, trash: &Path) {
+    if let Ok(host) = host_in_root(root, path) {
+        let _widen = host
+            .parent()
+            .map(WidenParentGuard::widen_if_needed)
+            .transpose()
+            .ok()
+            .flatten();
+        let _ = fs::rename(trash, &host);
+    }
 }
 
 pub(crate) fn remove_live_deferred(
@@ -1104,54 +1129,326 @@ fn is_permission_denied(err: &ApplyError) -> bool {
     matches!(err, ApplyError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied)
 }
 
-fn open_dir_nofollow_and_read(path: &Path) -> Result<fs::ReadDir, ApplyError> {
-    // Reject symlink races with O_NOFOLLOW | O_DIRECTORY before listing entries.
-    let _guard = OpenOptions::new()
+fn clear_errno() {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+/// Read all entry names (excluding `.` and `..`) directly from an already-open
+/// `O_NOFOLLOW | O_DIRECTORY` descriptor via `dup` + `fdopendir` + `readdir`,
+/// eliminating any path-re-resolution TOCTOU window.
+fn read_dir_names_fd(dir_fd: RawFd, display_path: &Path) -> Result<Vec<CString>, ApplyError> {
+    let dup_fd = unsafe { libc::dup(dir_fd) };
+    if dup_fd < 0 {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(at(display_path)(err));
+    }
+    let stream = DirStream(dir_ptr);
+    let mut names = Vec::new();
+    loop {
+        clear_errno();
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(at(display_path)(err));
+            }
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(c_name.to_owned());
+    }
+    Ok(names)
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, ApplyError> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(path)
+        .map(OwnedFd::from)
         .map_err(|err| {
             if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
                 ApplyError::EscapesRoot
             } else {
                 at(path)(err)
             }
-        })?;
-    fs::read_dir(path).map_err(at(path))
+        })
+}
+
+fn open_child_dir_nofollow(
+    parent_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<OwnedFd, ApplyError> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Err(ApplyError::EscapesRoot);
+        }
+        return Err(at(display_path)(err));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn fchmod_owner_rwx(fd: RawFd, display_path: &Path) -> Result<u32, ApplyError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    let orig = (st.st_mode as u32) & 0o7777;
+    if unsafe { libc::fchmod(fd, (orig | 0o700) as libc::mode_t) } != 0 {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    Ok(orig)
 }
 
 fn make_dir_owner_rwx(dir: &Path) -> Result<u32, ApplyError> {
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(dir)
-    {
-        Ok(fd) => {
-            let orig = fd.metadata().map_err(at(dir))?.mode() & 0o7777;
-            let new_mode = orig | 0o700;
-            let rc = unsafe { libc::fchmod(fd.as_raw_fd(), new_mode as libc::mode_t) };
-            if rc != 0 {
-                return Err(at(dir)(io::Error::last_os_error()));
+    match open_dir_nofollow(dir) {
+        Ok(fd) => fchmod_owner_rwx(fd.as_raw_fd(), dir),
+        Err(err) if is_permission_denied(&err) => {
+            if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+                if !parent.as_os_str().is_empty() {
+                    let c_name =
+                        CString::new(name.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+                    match open_dir_nofollow(parent) {
+                        Ok(parent_fd) => {
+                            return make_child_dir_owner_rwx(parent_fd.as_raw_fd(), &c_name, dir);
+                        }
+                        Err(parent_err) if is_permission_denied(&parent_err) => {}
+                        Err(parent_err) => return Err(parent_err),
+                    }
+                }
             }
-            Ok(orig)
+            let c_path = CString::new(dir.as_os_str().as_bytes())
+                .map_err(|_| ApplyError::EscapesRoot)?;
+            make_child_dir_owner_rwx(libc::AT_FDCWD, &c_path, dir)
         }
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let md = fs::symlink_metadata(dir).map_err(at(dir))?;
-            if !md.file_type().is_dir() {
-                return Err(ApplyError::EscapesRoot);
-            }
-            let orig = md.mode() & 0o7777;
-            fs::set_permissions(dir, Permissions::from_mode(orig | 0o700)).map_err(at(dir))?;
-            Ok(orig)
-        }
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
-            Err(ApplyError::EscapesRoot)
-        }
-        Err(err) => Err(at(dir)(err)),
+        Err(err) => Err(err),
     }
 }
 
-fn remove_path_tree(path: &Path, skip_reserved: bool, remove_self: bool) -> Result<(), ApplyError> {
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn make_child_dir_owner_rwx(
+    parent_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<u32, ApplyError> {
+    // Open with O_PATH | O_NOFOLLOW | O_DIRECTORY so this succeeds on 0o000
+    // directories while atomically rejecting symlinks and non-directories.
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Err(ApplyError::EscapesRoot);
+        }
+        return Err(at(display_path)(err));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(ApplyError::EscapesRoot);
+    }
+    let orig = (st.st_mode as u32) & 0o7777;
+    let new_mode = (orig | 0o700) as libc::mode_t;
+
+    // Chmod the already-pinned O_PATH inode through /proc/self/fd (zero TOCTOU).
+    let proc_path = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .expect("numeric fd path contains no NUL bytes");
+    if unsafe { libc::chmod(proc_path.as_ptr(), new_mode) } == 0 {
+        return Ok(orig);
+    }
+    let proc_err = io::Error::last_os_error();
+    if matches!(
+        proc_err.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES)
+    ) {
+        // Fallback when /proc is absent: never pass flags 0 (which follows symlinks).
+        if unsafe {
+            libc::fchmodat(
+                parent_fd,
+                name.as_ptr(),
+                new_mode,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            return Ok(orig);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP)) {
+            return Err(ApplyError::EscapesRoot);
+        }
+        return Err(at(display_path)(err));
+    }
+    Err(at(display_path)(proc_err))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn make_child_dir_owner_rwx(
+    parent_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<u32, ApplyError> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(ApplyError::EscapesRoot);
+    }
+    let orig = (st.st_mode as u32) & 0o7777;
+    // Pass AT_SYMLINK_NOFOLLOW so even if `name` is swapped to a symlink between
+    // `fstatat` and `fchmodat`, the symlink target is never chmodded, and the
+    // following `openat(..., O_NOFOLLOW | O_DIRECTORY)` rejects it with ELOOP.
+    if unsafe {
+        libc::fchmodat(
+            parent_fd,
+            name.as_ptr(),
+            (orig | 0o700) as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP)) {
+            return Err(ApplyError::EscapesRoot);
+        }
+        return Err(at(display_path)(err));
+    }
+    Ok(orig)
+}
+
+fn remove_dir_contents_fd(
+    dir_fd: RawFd,
+    display_path: &Path,
+    skip_reserved: bool,
+    orig_mode: &mut Option<u32>,
+) -> Result<(), ApplyError> {
+    let names = read_dir_names_fd(dir_fd, display_path)?;
+    for c_name in names {
+        let name_os = OsStr::from_bytes(c_name.as_bytes());
+        if skip_reserved && name_os.to_str().is_some_and(is_reserved_root_entry) {
+            continue;
+        }
+        let child_display = display_path.join(name_os);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+            != 0
+        {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(at(&child_display)(err));
+        }
+
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        if is_dir {
+            let mut child_orig: Option<u32> = None;
+            let child_fd = match open_child_dir_nofollow(dir_fd, &c_name, &child_display) {
+                Ok(fd) => fd,
+                Err(err) if is_permission_denied(&err) => {
+                    child_orig = Some(make_child_dir_owner_rwx(dir_fd, &c_name, &child_display)?);
+                    open_child_dir_nofollow(dir_fd, &c_name, &child_display)?
+                }
+                Err(ApplyError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let res = remove_dir_contents_fd(
+                child_fd.as_raw_fd(),
+                &child_display,
+                false,
+                &mut child_orig,
+            );
+            if res.is_err() {
+                if let Some(mode) = child_orig {
+                    let _ = unsafe { libc::fchmod(child_fd.as_raw_fd(), mode as libc::mode_t) };
+                }
+                return res;
+            }
+            drop(child_fd);
+        }
+
+        let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
+        if unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), flags) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::PermissionDenied && orig_mode.is_none() {
+                *orig_mode = Some(fchmod_owner_rwx(dir_fd, display_path)?);
+                if unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), flags) } != 0 {
+                    let retry_err = io::Error::last_os_error();
+                    if retry_err.kind() != io::ErrorKind::NotFound {
+                        return Err(at(&child_display)(retry_err));
+                    }
+                }
+            } else {
+                return Err(at(&child_display)(err));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_path_tree(
+    path: &Path,
+    skip_reserved: bool,
+    remove_self: bool,
+) -> Result<(), ApplyError> {
     let md = match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(at(path)(err)),
@@ -1167,60 +1464,25 @@ fn remove_path_tree(path: &Path, skip_reserved: bool, remove_self: bool) -> Resu
     }
 
     let mut orig_mode: Option<u32> = None;
-    let read_dir = match open_dir_nofollow_and_read(path) {
-        Ok(rd) => rd,
+    let dir_fd = match open_dir_nofollow(path) {
+        Ok(fd) => fd,
         Err(err) if is_permission_denied(&err) => {
             orig_mode = Some(make_dir_owner_rwx(path)?);
-            open_dir_nofollow_and_read(path)?
+            open_dir_nofollow(path)?
+        }
+        Err(ApplyError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(());
         }
         Err(err) => return Err(err),
     };
 
-    let mut loop_res = Ok(());
-    for entry in read_dir {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                loop_res = Err(at(path)(err));
-                break;
-            }
-        };
-        if skip_reserved
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(is_reserved_root_entry)
-        {
-            continue;
-        }
-        let child_path = entry.path();
-        if let Err(err) = remove_path_tree(&child_path, false, true) {
-            if is_permission_denied(&err) && orig_mode.is_none() {
-                match make_dir_owner_rwx(path) {
-                    Ok(mode) => {
-                        orig_mode = Some(mode);
-                        if let Err(retry_err) = remove_path_tree(&child_path, false, true) {
-                            loop_res = Err(retry_err);
-                            break;
-                        }
-                    }
-                    Err(chmod_err) => {
-                        loop_res = Err(chmod_err);
-                        break;
-                    }
-                }
-            } else {
-                loop_res = Err(err);
-                break;
-            }
-        }
-    }
-
+    let loop_res = remove_dir_contents_fd(dir_fd.as_raw_fd(), path, skip_reserved, &mut orig_mode);
     if let Some(mode) = orig_mode {
         if !remove_self || loop_res.is_err() {
-            let _ = fs::set_permissions(path, Permissions::from_mode(mode));
+            let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) };
         }
     }
+    drop(dir_fd);
     loop_res?;
 
     if remove_self {
@@ -1742,5 +2004,131 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&ro_dir).unwrap().mode() & 0o777, 0o555);
 
         fs::set_permissions(&ro_dir, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn trash_live_handles_readonly_dir_in_readonly_parent_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("root")).unwrap();
+        let parent = root.join("ro_parent");
+        let child_dir = parent.join("ro_child");
+        fs::create_dir_all(&child_dir).unwrap();
+        fs::write(child_dir.join("inner.txt"), b"locked").unwrap();
+        let target_outside = base.path().join("outside.txt");
+        fs::write(&target_outside, b"must-survive").unwrap();
+        symlink(&target_outside, parent.join("link")).unwrap();
+
+        fs::set_permissions(&child_dir, Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&parent, Permissions::from_mode(0o555)).unwrap();
+
+        // Trash the symlink without touching its external target.
+        let link_trash = trash_live(&root, &CanonicalPath::parse("/ro_parent/link").unwrap())
+            .unwrap()
+            .expect("symlink trashed");
+        assert!(fs::symlink_metadata(parent.join("link")).is_err());
+        assert_eq!(fs::symlink_metadata(&parent).unwrap().mode() & 0o777, 0o555);
+        remove_trash(&link_trash).unwrap();
+        assert_eq!(fs::read(&target_outside).unwrap(), b"must-survive");
+
+        // Trash the read-only directory inside a read-only parent.
+        let dir_trash = trash_live(&root, &CanonicalPath::parse("/ro_parent/ro_child").unwrap())
+            .unwrap()
+            .expect("dir trashed");
+        assert!(!child_dir.exists());
+        assert_eq!(fs::symlink_metadata(&parent).unwrap().mode() & 0o777, 0o555);
+        assert!(dir_trash.join("inner.txt").is_file());
+        remove_trash(&dir_trash).unwrap();
+        assert!(!dir_trash.exists());
+
+        // Trashing a missing path is an Ok(None) no-op.
+        assert!(
+            trash_live(&root, &CanonicalPath::parse("/ro_parent/missing").unwrap())
+                .unwrap()
+                .is_none()
+        );
+
+        fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn make_child_dir_owner_rwx_and_make_dir_owner_rwx_never_chmod_symlink_target() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let outside_dir = base.path().join("outside_dir");
+        let outside_file = base.path().join("outside.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(&outside_file, b"keep-mode").unwrap();
+        fs::set_permissions(&outside_dir, Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&outside_file, Permissions::from_mode(0o400)).unwrap();
+
+        let dir_link = root.join("dir_link");
+        let file_link = root.join("file_link");
+        symlink(&outside_dir, &dir_link).unwrap();
+        symlink(&outside_file, &file_link).unwrap();
+
+        let root_fd = open_dir_nofollow(&root).unwrap();
+        let c_dir_link = CString::new("dir_link").unwrap();
+        let c_file_link = CString::new("file_link").unwrap();
+
+        assert!(matches!(
+            make_child_dir_owner_rwx(root_fd.as_raw_fd(), &c_dir_link, &dir_link),
+            Err(ApplyError::EscapesRoot)
+        ));
+        assert!(matches!(
+            make_child_dir_owner_rwx(root_fd.as_raw_fd(), &c_file_link, &file_link),
+            Err(ApplyError::EscapesRoot)
+        ));
+        assert!(matches!(
+            make_dir_owner_rwx(&dir_link),
+            Err(ApplyError::EscapesRoot)
+        ));
+        assert!(matches!(
+            make_dir_owner_rwx(&file_link),
+            Err(ApplyError::EscapesRoot)
+        ));
+
+        assert_eq!(
+            fs::symlink_metadata(&outside_dir).unwrap().mode() & 0o777,
+            0o500,
+            "external symlink target directory mode must not be widened"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&outside_file).unwrap().mode() & 0o777,
+            0o400,
+            "external symlink target file mode must not be widened"
+        );
+
+        fs::set_permissions(&outside_dir, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&outside_file, Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn remove_live_cleans_nested_0000_directory_inside_readonly_parent() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("root")).unwrap();
+        let ro_parent = root.join("ro_parent");
+        let locked = ro_parent.join("locked");
+        let inner = locked.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("leaf.txt"), b"trapped").unwrap();
+
+        // Strip all permissions on both nested directories and make the parent read-only.
+        fs::set_permissions(&inner, Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&ro_parent, Permissions::from_mode(0o555)).unwrap();
+
+        remove_live(&root, &CanonicalPath::parse("/ro_parent/locked").unwrap()).unwrap();
+
+        assert!(fs::symlink_metadata(&locked).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&ro_parent).unwrap().mode() & 0o777,
+            0o555,
+            "readonly parent mode must be restored via fd-pinned fchmod"
+        );
+
+        fs::set_permissions(&ro_parent, Permissions::from_mode(0o755)).unwrap();
     }
 }

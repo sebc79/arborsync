@@ -229,8 +229,6 @@ impl DaemonPair {
             watcher_debounce_ms: 200,
             rescan_interval_seconds: 3600,
             status_interval_seconds: 0,
-            peer_socket: None,
-            peer_socket_mode: None,
             control_socket: None,
             control_socket_mode: None,
             checkouts: vec![CheckoutConfig {
@@ -552,8 +550,6 @@ fn mixed_quic_and_tcp_slaves_sync_through_one_master() {
             watcher_debounce_ms: 200,
             rescan_interval_seconds: 3600,
             status_interval_seconds: 0,
-            peer_socket: None,
-            peer_socket_mode: None,
             control_socket: None,
             control_socket_mode: None,
             checkouts: vec![CheckoutConfig {

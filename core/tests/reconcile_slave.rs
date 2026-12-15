@@ -5,12 +5,28 @@ use arborsync_core::keys::format_hex_key;
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{self, FileMetadata, hash_bytes};
 use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
-use arborsync_core::protocol::{CheckoutAck, ProtocolMessage, RestoreEpoch};
-use arborsync_core::slave::{MemoryContent, RescanStat, Slave};
+use arborsync_core::protocol::{CheckoutAck, ProtocolMessage};
+use arborsync_core::recovery::{
+    AppliedEpochRecord, ClearedEpoch, EpochId, RecoveryEntry, WireRecoveryKind,
+};
+
+fn sealed_epoch(prefix: &str, epoch_id: EpochId, seq: u64) -> ProtocolMessage {
+    ProtocolMessage::RecoveryState {
+        entries: vec![RecoveryEntry {
+            prefix: p(prefix),
+            epoch_id,
+            seq,
+            kind: WireRecoveryKind::Sealed {
+                sealed_root: Some(empty_dir_node().into()),
+            },
+        }],
+    }
+}
+use arborsync_core::slave::{RescanStat, Slave};
 use arborsync_core::storage::CheckoutId;
 use arborsync_core::test_support::{
-    MASTER_PIN, MTIME, SyncSandbox, alice_slave, mem_store, name, p, slave_send as send,
-    slave_send_and_drain as send_and_drain,
+    MASTER_PIN, MTIME, MemoryContent, SyncSandbox, TestSlave, alice_slave, mem_store, name, p,
+    slave_send as send, slave_send_and_drain as send_and_drain,
 };
 
 fn subscribe_ack() -> ProtocolMessage {
@@ -717,16 +733,7 @@ fn dir_list_under_an_unapplied_epoch_drops_the_local_file() {
             })
             .unwrap(),
     );
-    send(
-        slave
-            .handle(ProtocolMessage::RestoreEpochs {
-                epochs: vec![RestoreEpoch {
-                    prefix: p("/src"),
-                    generation: 1,
-                }],
-            })
-            .unwrap(),
-    );
+    send(slave.handle(sealed_epoch("/src", EpochId::random(), 1)).unwrap());
 
     let reply = slave
         .handle(ProtocolMessage::DirListResponse {
@@ -767,21 +774,19 @@ fn a_matched_root_ack_stores_the_generation_so_the_file_stays() {
             })
             .unwrap(),
     );
-    let epochs = ProtocolMessage::RestoreEpochs {
-        epochs: vec![RestoreEpoch {
-            prefix: p("/src"),
-            generation: 1,
-        }],
-    };
+    let epoch_id = EpochId::random();
+    let epochs = sealed_epoch("/src", epoch_id, 1);
     send(slave.handle(epochs.clone()).unwrap());
     assert_eq!(
         send(
             slave
-                .handle(ProtocolMessage::RootAck {
+                .handle(ProtocolMessage::EpochCleared {
                     checkout_id: "src".into(),
-                    path: p("/src"),
-                    matched: true,
-                    master_root: empty_dir_node().into(),
+                    epochs: vec![ClearedEpoch {
+                        prefix: p("/src"),
+                        epoch_id,
+                        seq: 1,
+                    }],
                 })
                 .unwrap()
         ),
@@ -834,16 +839,7 @@ fn dir_list_outside_the_epoch_still_announces_with_basis_none() {
             })
             .unwrap(),
     );
-    send(
-        slave
-            .handle(ProtocolMessage::RestoreEpochs {
-                epochs: vec![RestoreEpoch {
-                    prefix: p("/other"),
-                    generation: 1,
-                }],
-            })
-            .unwrap(),
-    );
+    send(slave.handle(sealed_epoch("/other", EpochId::random(), 1)).unwrap());
 
     let reply = slave
         .handle(ProtocolMessage::DirListResponse {
@@ -1114,7 +1110,7 @@ fn a_write_after_rescan_keeps_last_synced_when_a_sibling_was_deleted() {
 }
 
 fn accept_local_file(
-    slave: &mut Slave<MemoryContent>,
+    slave: &mut Slave,
     local: &std::path::Path,
     name: &str,
     bytes: &[u8],
@@ -1224,7 +1220,7 @@ fn subscribe_ack_repairs_a_stale_parent_before_listing() {
         vec![format_hex_key(&MASTER_PIN)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let mut slave = Slave::open(cfg, store, MemoryContent::new()).unwrap();
+    let mut slave = Slave::open(cfg, store).unwrap();
     send(slave.handle(subscribe_ack()).unwrap());
 
     let listed = send(
@@ -1477,16 +1473,10 @@ fn restore_drop_local_sidecars_unsynced_file() {
         .unwrap();
     assert_eq!(slave.last_synced("src", &p("/src/notes.txt")).unwrap(), None);
 
-    send(
-        slave
-            .handle(ProtocolMessage::RestoreEpochs {
-                epochs: vec![RestoreEpoch {
-                    prefix: p("/src"),
-                    generation: 1,
-                }],
-            })
-            .unwrap(),
-    );
+    send(slave.handle(sealed_epoch("/src", EpochId::random(), 1)).unwrap());
+    // An unsynced checkout with local files is quarantined until adopt_central releases it.
+    let (released, _) = slave.adopt_central("src", None, true).unwrap();
+    assert_eq!(released, 1);
     send(
         slave
             .handle(ProtocolMessage::DirListResponse {
@@ -1548,16 +1538,7 @@ fn restore_drop_local_sidecars_modified_and_unsynced_files_inside_dir() {
         .note_local("src", LocalEvent::Changed(p("/src/folder/sub/new.txt")))
         .unwrap();
 
-    send(
-        slave
-            .handle(ProtocolMessage::RestoreEpochs {
-                epochs: vec![RestoreEpoch {
-                    prefix: p("/src"),
-                    generation: 1,
-                }],
-            })
-            .unwrap(),
-    );
+    send(slave.handle(sealed_epoch("/src", EpochId::random(), 1)).unwrap());
     send(
         slave
             .handle(ProtocolMessage::DirListResponse {
@@ -1650,7 +1631,7 @@ fn matched_root_ack_on_one_checkout_does_not_mark_epoch_applied_for_overlapping_
     let mut bodies = MemoryContent::new();
     bodies.offer(hash, old.to_vec());
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let mut slave = Slave::open(cfg, mem_store(), bodies).unwrap();
+    let mut slave = TestSlave::new(Slave::open(cfg, mem_store()).unwrap(), bodies);
 
     // `bak` holds /src/old.txt (synced before the restore); `src` does not.
     send(
@@ -1671,22 +1652,20 @@ fn matched_root_ack_on_one_checkout_does_not_mark_epoch_applied_for_overlapping_
             .is_file()
     );
 
-    let epochs = ProtocolMessage::RestoreEpochs {
-        epochs: vec![RestoreEpoch {
-            prefix: p("/src"),
-            generation: 1,
-        }],
-    };
+    let epoch_id = EpochId::random();
+    let epochs = sealed_epoch("/src", epoch_id, 1);
     send(slave.handle(epochs.clone()).unwrap());
 
-    // `src` matches master immediately and acknowledges generation 1.
+    // `src` matches master immediately and is cleared for epoch 1.
     send(
         slave
-            .handle(ProtocolMessage::RootAck {
+            .handle(ProtocolMessage::EpochCleared {
                 checkout_id: "src".into(),
-                path: p("/src"),
-                matched: true,
-                master_root: empty_dir_node().into(),
+                epochs: vec![ClearedEpoch {
+                    prefix: p("/src"),
+                    epoch_id,
+                    seq: 1,
+                }],
             })
             .unwrap(),
     );
@@ -2102,7 +2081,10 @@ fn restore_authority_blocks_announces_and_defers_epoch_seal_until_rescan_finishe
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
-    let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone(), bodies).unwrap();
+    let mut slave = TestSlave::new(
+        Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone()).unwrap(),
+        bodies,
+    );
     let local = slave.checkout_local("src").unwrap().to_path_buf();
     let ck = CheckoutId::new("src");
 
@@ -2120,15 +2102,11 @@ fn restore_authority_blocks_announces_and_defers_epoch_seal_until_rescan_finishe
     std::fs::write(local.join("a.txt"), b"offline-edit-v2").unwrap();
     std::fs::write(local.join("offline.txt"), b"offline-only").unwrap();
 
-    // Reconnect: receive RestoreEpochs [/src @ gen 1] then SubscribeAck.
+    // Reconnect: receive RecoveryState [/src @ seq 1] then SubscribeAck.
+    let epoch_id = EpochId::random();
     let _ = slave.subscribe();
     let _ = slave
-        .handle(ProtocolMessage::RestoreEpochs {
-            epochs: vec![RestoreEpoch {
-                prefix: p("/src"),
-                generation: 1,
-            }],
-        })
+        .handle(sealed_epoch("/src", epoch_id, 1))
         .unwrap();
     let ack_reply = slave
         .handle(ProtocolMessage::SubscribeAck {
@@ -2151,7 +2129,7 @@ fn restore_authority_blocks_announces_and_defers_epoch_seal_until_rescan_finishe
     );
 
     // Rescan is still awaiting hash jobs for offline edits!
-    // An early RootAck(matched: true) MUST NOT seal put_applied_epoch while rescanning.
+    // An early RootAck(matched: true) MUST NOT clear applied_recovery while rescanning.
     let jobs = slave.take_hash_jobs();
     assert!(!jobs.is_empty(), "expected pending rescan hash jobs");
     let _ = slave
@@ -2163,9 +2141,9 @@ fn restore_authority_blocks_announces_and_defers_epoch_seal_until_rescan_finishe
         })
         .unwrap();
     assert_eq!(
-        store.applied_epoch(&ck, &p("/src")).unwrap(),
+        store.applied_recovery(&ck, &p("/src")).unwrap(),
         None,
-        "on_root_ack must not seal applied_epoch while rescan is still in progress"
+        "on_root_ack must not seal applied_recovery while rescan is still in progress"
     );
 
     // Local watch events under Restore authority must also not emit announces/deletes/renames.
@@ -2215,21 +2193,30 @@ fn restore_authority_blocks_announces_and_defers_epoch_seal_until_rescan_finishe
         "finish_crawl under Restore must not emit FileAnnounce: {crawl_out:?}"
     );
     assert!(
-        crawl_out
-            .iter()
-            .any(|m| matches!(m, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src"))
+        crawl_out.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RecoveryRootReport { checkout_id, .. }
+                | ProtocolMessage::RootReport { checkout_id, .. }
+                if checkout_id == "src"
+        )),
+        "expected convergence report from finish_crawl, got {crawl_out:?}"
     );
 
-    // Once rescan is complete, RootAck(matched: true) seals the epoch.
+    // Once rescan is complete, master confirms clearance via EpochCleared.
     let _ = slave
-        .handle(ProtocolMessage::RootAck {
+        .handle(ProtocolMessage::EpochCleared {
             checkout_id: "src".into(),
-            path: p("/src"),
-            matched: true,
-            master_root: empty_dir_node().into(),
+            epochs: vec![ClearedEpoch {
+                prefix: p("/src"),
+                epoch_id,
+                seq: 1,
+            }],
         })
         .unwrap();
-    assert_eq!(store.applied_epoch(&ck, &p("/src")).unwrap(), Some(1));
+    assert_eq!(
+        store.applied_recovery(&ck, &p("/src")).unwrap(),
+        Some(AppliedEpochRecord { epoch_id, seq: 1 })
+    );
 }
 
 #[test]
@@ -2256,12 +2243,7 @@ fn multi_checkout_subscribe_ack_emits_no_duplicate_root_reports() {
         ],
         vec![format_hex_key(&MASTER_PIN)],
     );
-    let mut slave = Slave::open(
-        LoadedSlave::load(&cfg_path).unwrap(),
-        mem_store(),
-        MemoryContent::new(),
-    )
-    .unwrap();
+    let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap();
     let _ = slave.subscribe();
     let reply = slave
         .handle(ProtocolMessage::SubscribeAck {

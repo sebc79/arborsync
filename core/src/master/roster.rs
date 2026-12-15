@@ -1,12 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 
 use tokio::sync::Notify;
 
-use crate::bottleneck::{Stage, Waiting};
 use crate::path::CanonicalPath;
-use crate::peers::PeerView;
 use crate::protocol::ProtocolMessage;
 
 /// Checkout id on the wire. Distinct from [`crate::storage::CheckoutId`], the index namespace.
@@ -60,23 +57,14 @@ impl Origin {
     }
 }
 
-pub(super) struct SessionNotifies {
-    pub(super) directory: Arc<Notify>,
-    pub(super) outbox: Arc<Notify>,
-}
-
 pub(super) struct LiveSlave {
     pub(super) peer: [u8; 32],
     pub(super) session_id: Option<u64>,
     pub(super) checkouts: HashMap<CheckoutName, CanonicalPath>,
     pub(super) priority: Vec<ProtocolMessage>,
-    pub(super) outbox: Waiting<u64, ProtocolMessage>,
-    pub(super) next_seq: u64,
+    pub(super) outbox: VecDeque<ProtocolMessage>,
     pub(super) writable: bool,
     pub(super) generation: u64,
-    pub(super) directory: Option<PeerView>,
-    pub(super) published: Option<PeerView>,
-    pub(super) directory_notify: Arc<Notify>,
     pub(super) outbox_notify: Arc<Notify>,
 }
 
@@ -100,7 +88,7 @@ impl Roster {
         slave: SlaveId,
         checkouts: HashMap<CheckoutName, CanonicalPath>,
         session_id: Option<u64>,
-        notifies: Option<SessionNotifies>,
+        outbox_notify: Option<Arc<Notify>>,
     ) -> Installed {
         let dropped_slave = self.by_peer.get(&peer).cloned().filter(|id| id != &slave);
         let mut generation = self
@@ -117,10 +105,7 @@ impl Roster {
             .by_slave
             .get(&slave)
             .filter(|live| live.session_id == session_id)
-            .map(|live| SessionNotifies {
-                directory: Arc::clone(&live.directory_notify),
-                outbox: Arc::clone(&live.outbox_notify),
-            });
+            .map(|live| Arc::clone(&live.outbox_notify));
         let displaced_peer = self
             .by_slave
             .get(&slave)
@@ -139,13 +124,9 @@ impl Roster {
                     checkout: checkout.clone(),
                 });
         }
-        let SessionNotifies {
-            directory: directory_notify,
-            outbox: outbox_notify,
-        } = notifies.or(reused).unwrap_or_else(|| SessionNotifies {
-            directory: Arc::new(Notify::new()),
-            outbox: Arc::new(Notify::new()),
-        });
+        let outbox_notify = outbox_notify
+            .or(reused)
+            .unwrap_or_else(|| Arc::new(Notify::new()));
         self.by_peer.insert(peer, slave.clone());
         self.by_slave.insert(
             slave,
@@ -154,13 +135,9 @@ impl Roster {
                 session_id,
                 checkouts,
                 priority: Vec::new(),
-                outbox: Waiting::new(Stage::Fanout),
-                next_seq: 0,
+                outbox: VecDeque::new(),
                 writable: true,
                 generation,
-                directory: None,
-                published: None,
-                directory_notify,
                 outbox_notify,
             },
         );
@@ -260,8 +237,7 @@ impl Roster {
             return;
         };
         if live.writable {
-            live.outbox.insert(live.next_seq, msg, Instant::now());
-            live.next_seq += 1;
+            live.outbox.push_back(msg);
             live.outbox_notify.notify_one();
         }
     }
@@ -273,7 +249,6 @@ impl Roster {
             return;
         };
         live.priority.push(msg);
-        live.directory_notify.notify_one();
         live.outbox_notify.notify_one();
     }
 
@@ -298,7 +273,7 @@ impl Roster {
         match self.by_slave.get_mut(&slave) {
             Some(live) => {
                 let mut msgs = std::mem::take(&mut live.priority);
-                msgs.extend(live.outbox.drain_ordered());
+                msgs.extend(live.outbox.drain(..));
                 msgs
             }
             None => Vec::new(),
@@ -329,11 +304,6 @@ impl Roster {
     pub(super) fn session_id(&self, peer: &[u8; 32]) -> Option<u64> {
         let slave = self.by_peer.get(peer)?;
         self.by_slave.get(slave)?.session_id
-    }
-
-    pub(super) fn take_directory(&mut self, peer: &[u8; 32]) -> Option<PeerView> {
-        let slave = self.by_peer.get(peer).cloned()?;
-        self.by_slave.get_mut(&slave)?.directory.take()
     }
 }
 

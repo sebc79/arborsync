@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
 use crate::path::CanonicalPath;
-use crate::peers::bind_unix_socket_with_mode;
 use crate::recovery::{
     AbortPolicy, MasterRecoveryView, RecoveryPreview, SlaveCheckoutRecoveryView, SourceRecovery,
 };
@@ -288,3 +288,27 @@ async fn read_req_async<Req: DeserializeOwned>(
         })?;
     decode_payload(&payload)
 }
+
+fn bind_unix_socket_with_mode(socket: &Path, mode: u32) -> io::Result<StdUnixListener> {
+    let parent = socket.parent().unwrap_or_else(|| Path::new("."));
+    let name = socket
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("control.sock");
+    let pid = std::process::id();
+    let seq = SOCKET_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = parent.join(format!(".{name}.tmp-{pid}-{seq}"));
+    let _ = std::fs::remove_file(&temp);
+    let listener = StdUnixListener::bind(&temp)?;
+    if let Err(err) = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp, socket) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(listener)
+}
+
+static SOCKET_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

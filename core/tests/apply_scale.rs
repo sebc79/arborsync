@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use arborsync_core::hash::ContentHash;
-use arborsync_core::master::{Master, Reply, WholeFileLater};
+use arborsync_core::master::{Master, Reply};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::path::CanonicalPath;
@@ -25,14 +25,14 @@ fn subscribe() -> ProtocolMessage {
     test_support::subscribe("dev-alice", &[("src", "/src")])
 }
 
-fn open_master(sandbox: &SyncSandbox) -> Master<WholeFileLater> {
+fn open_master(sandbox: &SyncSandbox) -> Master {
     let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
     let store = RedbStorage::open(&sandbox.master_db()).unwrap();
-    Master::open(cfg, store, WholeFileLater).unwrap()
+    Master::open(cfg, store).unwrap()
 }
 
-fn apply_one(master: &mut Master<WholeFileLater>, path: CanonicalPath, body: &[u8]) {
+fn apply_one(master: &mut Master, path: CanonicalPath, body: &[u8]) {
     let hash = hash_bytes(body);
     let new = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash);
     match master

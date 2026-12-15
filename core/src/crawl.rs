@@ -301,7 +301,7 @@ impl RescanWalk {
     pub(crate) fn apply_stated(
         &mut self,
         stated: RescanStated,
-    ) -> Result<Option<Walked>, WalkError<io::Error>> {
+    ) -> Result<Option<Walked>, WalkError<crate::storage::RedbStoreError>> {
         self.inflight_stat = self.inflight_stat.saturating_sub(1);
         let RescanStated { stat, result } = stated;
         let inspected = result.map_err(|source| WalkError::Io {

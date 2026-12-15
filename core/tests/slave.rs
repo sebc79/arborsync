@@ -11,11 +11,11 @@ use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::{RESERVED_CONFLICTS, conflict_sidecar_path};
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
-    DeleteAction, MemoryContent, ReplicaAction, Reply, Slave, SlaveError, decide_incoming,
+    DeleteAction, ReplicaAction, Reply, Slave, SlaveError, decide_incoming,
     decide_master_won_delete,
 };
 use arborsync_core::test_support::{
-    MASTER_PIN as MASTER, MTIME, SyncSandbox, alice_slave, mem_store, p,
+    MASTER_PIN as MASTER, MTIME, MemoryContent, SyncSandbox, TestSlave, alice_slave, mem_store, p,
 };
 
 fn file(byte: u8) -> FileMetadata {
@@ -581,7 +581,7 @@ fn reload_rejects_slave_id_change_and_keeps_checkouts() {
     assert_eq!(slave.checkout_local("src"), Some(src.as_path()));
 }
 
-fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<MemoryContent> {
+fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> TestSlave {
     let overlap = sandbox.overlap_backup_slave();
     let cfg_path = sandbox.write_slave_config(
         "backup-1",
@@ -600,7 +600,7 @@ fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<MemoryCon
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    Slave::open(cfg, mem_store(), bodies).unwrap()
+    TestSlave::new(Slave::open(cfg, mem_store()).unwrap(), bodies)
 }
 
 #[test]
@@ -632,7 +632,7 @@ fn symlink_resolved_local_overlap_fails_at_open() {
             let b_path = std::path::PathBuf::from(&b);
             assert!(a_path.ends_with("real") || b_path.ends_with("real"));
         }
-        Ok(cfg) => match Slave::open(cfg, mem_store(), MemoryContent::new()) {
+        Ok(cfg) => match Slave::open(cfg, mem_store()) {
             Err(SlaveError::Config(arborsync_core::ConfigError::LocalOverlap { a, b })) => {
                 assert_ne!(a, b);
             }
@@ -1589,7 +1589,7 @@ fn open_rescans_when_checkout_root_is_dirty() {
     store
         .write_batch(|batch| batch.put_dir_node(&ck, &p("/"), DirNode::from_bytes([0xAB; 32])))
         .unwrap();
-    let slave = Slave::open(cfg, store, MemoryContent::new()).unwrap();
+    let slave = Slave::open(cfg, store).unwrap();
     let found = slave.meta("src", &p("/src/hello.txt")).unwrap();
     assert!(
         found.is_some(),
@@ -2197,7 +2197,6 @@ fn incoming_delete_sidecars_unindexed_local_edit() {
 #[test]
 fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
     use arborsync_core::protocol::{BulkEncoding, BulkHeader};
-    use arborsync_core::slave::WholeFileLater;
 
     let sandbox = SyncSandbox::new();
     let local = sandbox.add_checkout("dev-alice", "src");
@@ -2211,7 +2210,7 @@ fn mid_bulk_pull_local_edit_is_sidecared_before_overwrite() {
         vec![format_hex_key(&MASTER)],
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
-    let mut slave = Slave::open(cfg, mem_store(), WholeFileLater).unwrap();
+    let mut slave = Slave::open(cfg, mem_store()).unwrap();
     let local = slave.checkout_local("src").unwrap().to_path_buf();
 
     let v1 = b"v1-synced";
@@ -2475,8 +2474,10 @@ fn directory_rename_remaps_descendants_and_last_synced_without_rehashing() {
     );
     let store = mem_store();
     let ck = CheckoutId::new("src");
-    let mut slave =
-        Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone(), bodies).unwrap();
+    let mut slave = TestSlave::new(
+        Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone()).unwrap(),
+        bodies,
+    );
 
     let dir_meta = FileMetadata::directory(MTIME, 0o040755);
     let nested_meta = FileMetadata::directory(MTIME, 0o040755);
@@ -2896,12 +2897,7 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
         ],
         vec![format_hex_key(&MASTER)],
     );
-    let mut slave = Slave::open(
-        LoadedSlave::load(&cfg_path).unwrap(),
-        mem_store(),
-        MemoryContent::new(),
-    )
-    .unwrap();
+    let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap();
 
     sandbox.tree(&src_dir).file("a.txt", b"from-src");
     sandbox.tree(&docs_dir).file("b.txt", b"from-docs");

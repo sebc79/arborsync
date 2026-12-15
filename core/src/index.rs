@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::{Bound, ControlFlow};
+use std::ops::ControlFlow;
 
 use crate::hash::{DirNode, SubtreeRoot};
-use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node, hash_dir_entry};
+use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, EntryName, join_central, strip_central};
 use crate::storage::{
@@ -21,145 +21,17 @@ pub struct LeafChange<'a> {
     pub last_synced: LastSynced,
 }
 
-type DirEntries = BTreeMap<EntryName, (EntryKind, [u8; 32])>;
-
-/// Direct children of each loaded directory. Lives across `commit_leaf_with`
-/// calls so later ancestor hashes do not re-query storage.
-#[derive(Clone, Debug, Default)]
-pub struct DirChildren {
-    by_parent: BTreeMap<CanonicalPath, DirEntries>,
-}
-
-impl DirChildren {
-    pub fn clear(&mut self) {
-        self.by_parent.clear();
-    }
-
-    fn ensure_loaded(
-        &mut self,
-        txn: &RedbReadTxn,
-        ck: &CheckoutId,
-        dir: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        if self.by_parent.contains_key(dir) {
-            return Ok(());
-        }
-        let mut kids = DirEntries::new();
-        for (path, meta) in txn.range_meta_children(ck, dir, None)? {
-            let Ok(name) = EntryName::parse(path.name()) else {
-                continue;
-            };
-            let node = match meta.kind {
-                EntryKind::File | EntryKind::Symlink => *file_node(&meta).as_bytes(),
-                EntryKind::Dir => *txn
-                    .get_dir_node(ck, &path)?
-                    .unwrap_or_else(empty_dir_node)
-                    .as_bytes(),
-            };
-            kids.insert(name, (meta.kind, node));
-        }
-        self.by_parent.insert(dir.clone(), kids);
-        Ok(())
-    }
-
-    fn kind_of(&self, path: &CanonicalPath) -> Option<EntryKind> {
-        let parent = path.parent()?;
-        let name = EntryName::parse(path.name()).ok()?;
-        self.by_parent
-            .get(&parent)
-            .and_then(|kids| kids.get(&name))
-            .map(|(kind, _)| *kind)
-    }
-
-    fn apply(&mut self, path: &CanonicalPath, meta: Option<&FileMetadata>) {
-        match meta {
-            Some(meta) if meta.kind == EntryKind::Dir => {
-                if let (Some(parent), Ok(name)) = (path.parent(), EntryName::parse(path.name())) {
-                    if let Some(kids) = self.by_parent.get_mut(&parent) {
-                        if kids.get(&name).map(|(k, _)| *k) != Some(EntryKind::Dir) {
-                            kids.insert(name, (EntryKind::Dir, *empty_dir_node().as_bytes()));
-                        }
-                    }
-                }
-                self.by_parent.entry(path.clone()).or_default();
-            }
-            Some(meta) => {
-                self.drop_subtree(path);
-                if let (Some(parent), Ok(name)) = (path.parent(), EntryName::parse(path.name())) {
-                    if let Some(kids) = self.by_parent.get_mut(&parent) {
-                        kids.insert(name, (meta.kind, *file_node(meta).as_bytes()));
-                    }
-                }
-            }
-            None => {
-                self.drop_subtree(path);
-                if let (Some(parent), Ok(name)) = (path.parent(), EntryName::parse(path.name())) {
-                    if let Some(kids) = self.by_parent.get_mut(&parent) {
-                        kids.remove(&name);
-                    }
-                }
-            }
-        }
-    }
-
-    fn drop_subtree(&mut self, prefix: &CanonicalPath) {
-        if prefix.as_str() == "/" {
-            self.by_parent.clear();
-            return;
-        }
-        self.by_parent.remove(prefix);
-        let mut start = String::with_capacity(prefix.as_str().len() + 1);
-        start.push_str(prefix.as_str());
-        start.push('/');
-        let mut end = String::with_capacity(prefix.as_str().len() + 1);
-        end.push_str(prefix.as_str());
-        end.push('0');
-        let doomed: Vec<CanonicalPath> = self
-            .by_parent
-            .range::<str, _>((Bound::Included(start.as_str()), Bound::Excluded(end.as_str())))
-            .map(|(dir, _)| dir.clone())
-            .collect();
-        for dir in doomed {
-            self.by_parent.remove(&dir);
-        }
-    }
-
-    fn hash_dir(&self, dir: &CanonicalPath) -> DirNode {
-        let Some(kids) = self.by_parent.get(dir) else {
-            return empty_dir_node();
-        };
-        let mut hasher = blake3::Hasher::new();
-        for (name, (kind, node)) in kids {
-            hash_dir_entry(&mut hasher, *kind, name, node);
-        }
-        DirNode::from_bytes(*hasher.finalize().as_bytes())
-    }
-
-    fn set_child_node(&mut self, parent: &CanonicalPath, child: &CanonicalPath, node: DirNode) {
-        let (Some(kids), Ok(name)) = (
-            self.by_parent.get_mut(parent),
-            EntryName::parse(child.name()),
-        ) else {
-            return;
-        };
-        if let Some((_, slot)) = kids.get_mut(&name) {
-            *slot = *node.as_bytes();
-        }
-    }
-}
-
-/// Commit one leaf and every directory hash it changes in a single batch.
+/// Commit one leaf and every directory hash it changes in a single write transaction.
 /// `leaf` of `None` removes the path and, for a directory, everything under it.
 #[cfg(test)]
-pub fn commit_leaf_with(
+pub fn commit_leaf(
     store: &RedbStorage,
     ck: &CheckoutId,
     path: &CanonicalPath,
     leaf: Option<&FileMetadata>,
     last_synced: LastSynced,
-    cache: &mut DirChildren,
 ) -> Result<(), RedbStoreError> {
-    commit_leaves_with(
+    commit_leaves(
         store,
         ck,
         [LeafChange {
@@ -167,49 +39,21 @@ pub fn commit_leaf_with(
             meta: leaf,
             last_synced,
         }],
-        cache,
     )
 }
 
-/// Commit many leaves and recompute each dirty directory once.
+/// Commit many leaves and recompute each dirty directory once inside a single
+/// ACID write transaction backed by the parent-indexed `CHILDREN` table.
 pub fn commit_leaves<'a>(
     store: &RedbStorage,
     ck: &CheckoutId,
     changes: impl IntoIterator<Item = LeafChange<'a>>,
 ) -> Result<(), RedbStoreError> {
-    commit_leaves_with(store, ck, changes, &mut DirChildren::default())
-}
-
-struct CacheGuard<'a> {
-    cache: &'a mut DirChildren,
-    armed: bool,
-}
-
-impl<'a> CacheGuard<'a> {
-    fn new(cache: &'a mut DirChildren) -> Self {
-        Self { cache, armed: true }
+    let changes: Vec<LeafChange<'a>> = changes.into_iter().collect();
+    if changes.is_empty() {
+        return Ok(());
     }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CacheGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cache.clear();
-        }
-    }
-}
-
-pub fn commit_leaves_with<'a>(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    changes: impl IntoIterator<Item = LeafChange<'a>>,
-    cache: &mut DirChildren,
-) -> Result<(), RedbStoreError> {
-    commit_leaves_with_hook(store, ck, changes, cache, |_| Ok(()))
+    store.write_batch(|batch| apply_leaves_in_batch(batch, ck, &changes))
 }
 
 fn remap_prefix(
@@ -227,68 +71,67 @@ fn remap_prefix(
 /// Atomically remap `from` (and any indexed descendants when `to_new` is a
 /// directory) to `to` in a single write transaction, moving descendant
 /// `last_synced` rows and updating all affected `DIR_NODES` and ancestors.
-pub fn rename_subtree_with(
+pub fn rename_subtree(
     store: &RedbStorage,
     ck: &CheckoutId,
     from: &CanonicalPath,
     to: &CanonicalPath,
     to_new: &FileMetadata,
     last_synced: LastSynced,
-    cache: &mut DirChildren,
 ) -> Result<(), RedbStoreError> {
-    let read_txn = store.begin_read()?;
-    let purge_to = to != from
-        && (read_txn.get_meta(ck, to)?.is_some()
-            || (to_new.kind == EntryKind::Dir && last_synced == LastSynced::AdoptLeaf));
-    let (descendant_meta, descendant_last_synced) = if to_new.kind == EntryKind::Dir {
-        let metas: Vec<(CanonicalPath, FileMetadata)> = read_txn
-            .range_meta(ck, from)?
-            .into_iter()
-            .filter(|(path, _)| path != from)
-            .map(|(old_path, meta)| (remap_prefix(from, to, &old_path), meta))
-            .collect();
-        let synced: Vec<(CanonicalPath, CanonicalPath, LastSyncedRow)> = read_txn
-            .range_last_synced(ck, from)?
-            .into_iter()
-            .filter(|(path, _)| path != from)
-            .map(|(old_path, row)| {
-                let new_path = remap_prefix(from, to, &old_path);
-                (old_path, new_path, row)
-            })
-            .collect();
-        (metas, synced)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    drop(read_txn);
+    store.write_batch(|batch| {
+        let purge_to = to != from
+            && (batch.get_meta(ck, to)?.is_some()
+                || (to_new.kind == EntryKind::Dir && last_synced == LastSynced::AdoptLeaf));
+        let (descendant_meta, descendant_last_synced) = if to_new.kind == EntryKind::Dir {
+            let metas: Vec<(CanonicalPath, FileMetadata)> = batch
+                .range_meta(ck, from)?
+                .into_iter()
+                .filter(|(path, _)| path != from)
+                .map(|(old_path, meta)| (remap_prefix(from, to, &old_path), meta))
+                .collect();
+            let synced: Vec<(CanonicalPath, CanonicalPath, LastSyncedRow)> = batch
+                .range_last_synced(ck, from)?
+                .into_iter()
+                .filter(|(path, _)| path != from)
+                .map(|(old_path, row)| {
+                    let new_path = remap_prefix(from, to, &old_path);
+                    (old_path, new_path, row)
+                })
+                .collect();
+            (metas, synced)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
-    let mut changes: Vec<LeafChange<'_>> = Vec::with_capacity(descendant_meta.len() + 3);
-    changes.push(LeafChange {
-        path: from,
-        meta: None,
-        last_synced,
-    });
-    if purge_to {
+        let mut changes: Vec<LeafChange<'_>> = Vec::with_capacity(descendant_meta.len() + 3);
         changes.push(LeafChange {
-            path: to,
+            path: from,
             meta: None,
             last_synced,
         });
-    }
-    changes.push(LeafChange {
-        path: to,
-        meta: Some(to_new),
-        last_synced,
-    });
-    for (new_path, meta) in &descendant_meta {
+        if purge_to {
+            changes.push(LeafChange {
+                path: to,
+                meta: None,
+                last_synced,
+            });
+        }
         changes.push(LeafChange {
-            path: new_path,
-            meta: Some(meta),
-            last_synced: LastSynced::Keep,
+            path: to,
+            meta: Some(to_new),
+            last_synced,
         });
-    }
+        for (new_path, meta) in &descendant_meta {
+            changes.push(LeafChange {
+                path: new_path,
+                meta: Some(meta),
+                last_synced: LastSynced::Keep,
+            });
+        }
 
-    commit_leaves_with_hook(store, ck, changes, cache, |batch| {
+        apply_leaves_in_batch(batch, ck, &changes)?;
+
         if last_synced == LastSynced::Keep {
             for (old_path, _, _) in &descendant_last_synced {
                 batch.del_last_synced(ck, old_path)?;
@@ -301,90 +144,84 @@ pub fn rename_subtree_with(
     })
 }
 
-fn commit_leaves_with_hook<'a>(
-    store: &RedbStorage,
+fn apply_leaves_in_batch<'a>(
+    batch: &mut RedbWriteBatch<'_>,
     ck: &CheckoutId,
-    changes: impl IntoIterator<Item = LeafChange<'a>>,
-    cache: &mut DirChildren,
-    before_commit: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<(), RedbStoreError>,
+    changes: &[LeafChange<'a>],
 ) -> Result<(), RedbStoreError> {
-    let changes: Vec<LeafChange<'a>> = changes.into_iter().collect();
     if changes.is_empty() {
         return Ok(());
     }
 
     let mut dirty = HashSet::new();
-    for change in &changes {
+    for change in changes {
         if matches!(change.meta, Some(meta) if meta.kind == EntryKind::Dir) {
             dirty.insert(change.path.clone());
         }
         dirty.extend(change.path.ancestors());
     }
 
-    let read_txn = store.begin_read()?;
-    for dir in &dirty {
-        cache.ensure_loaded(&read_txn, ck, dir)?;
+    for change in changes {
+        apply_leaf(batch, ck, change)?;
     }
 
     let mut dirty: Vec<CanonicalPath> = dirty.into_iter().collect();
     dirty.sort_by_key(|path| std::cmp::Reverse(path.depth()));
-    #[cfg(debug_assertions)]
-    let mut written = Vec::with_capacity(dirty.len());
 
-    let mut guard = CacheGuard::new(cache);
-    store.write_batch(|batch| {
-        for change in &changes {
-            let was_dir = if change.path.as_str() == "/" {
-                matches!(read_txn.get_meta(ck, change.path)?, Some(old) if old.kind == EntryKind::Dir)
-            } else {
-                guard.cache.kind_of(change.path) == Some(EntryKind::Dir)
-            };
-            apply_leaf(&read_txn, batch, ck, change, was_dir)?;
-            guard.cache.apply(change.path, change.meta);
-        }
-
-        for dir in dirty {
-            let is_live_dir = dir.as_str() == "/"
-                || guard.cache.kind_of(&dir) == Some(EntryKind::Dir)
-                || (guard.cache.kind_of(&dir).is_none()
-                    && guard
-                        .cache
-                        .by_parent
-                        .get(&dir)
-                        .is_some_and(|kids| !kids.is_empty()));
-            if is_live_dir {
-                let node = guard.cache.hash_dir(&dir);
-                if let Some(parent) = dir.parent() {
-                    guard.cache.set_child_node(&parent, &dir, node);
-                }
-                batch.put_dir_node(ck, &dir, node)?;
-                #[cfg(debug_assertions)]
-                written.push(dir);
-            } else {
-                batch.del_dir_node(ck, &dir)?;
+    for dir in dirty {
+        let is_live_dir = if dir.as_str() == "/" {
+            true
+        } else {
+            match batch.entry_kind(ck, &dir)? {
+                Some(EntryKind::Dir) => true,
+                Some(_) => false,
+                None => batch.dir_has_children(ck, &dir)?,
             }
+        };
+        if is_live_dir {
+            let node = batch.hash_dir_from_children(ck, &dir)?;
+            batch.put_dir_node(ck, &dir, node)?;
+        } else {
+            batch.del_dir_node(ck, &dir)?;
         }
-        before_commit(batch)?;
-        Ok(())
-    })?;
-    guard.disarm();
-    drop(read_txn);
-
-    #[cfg(debug_assertions)]
-    debug_check_committed_dirs(store, ck, &written);
+    }
     Ok(())
 }
 
-#[cfg(debug_assertions)]
-fn debug_check_committed_dirs(store: &RedbStorage, ck: &CheckoutId, dirs: &[CanonicalPath]) {
-    match committed_dirs_match(store, ck, dirs) {
-        Ok(true) => {}
-        Ok(false) => panic!("committed DirNode does not match a recompute from children"),
-        Err(err) => panic!("committed DirNode recompute failed: {err}"),
+fn apply_leaf(
+    batch: &mut RedbWriteBatch<'_>,
+    ck: &CheckoutId,
+    change: &LeafChange<'_>,
+) -> Result<(), RedbStoreError> {
+    match change.meta {
+        Some(meta) => {
+            if meta.kind != EntryKind::Dir
+                && batch.entry_kind(ck, change.path)? == Some(EntryKind::Dir)
+            {
+                let kept = match change.last_synced {
+                    LastSynced::Keep => batch.get_last_synced_row(ck, change.path)?,
+                    LastSynced::AdoptLeaf => None,
+                };
+                batch.purge_prefix(ck, change.path)?;
+                if let Some(row) = kept {
+                    batch.put_last_synced(ck, change.path, row.node, row.content_hash)?;
+                }
+            }
+            batch.put_meta(ck, change.path, meta)?;
+            if change.last_synced == LastSynced::AdoptLeaf {
+                batch.put_last_synced(ck, change.path, file_node(meta), Some(meta.content_hash))?;
+            }
+        }
+        None if change.last_synced == LastSynced::Keep => {
+            batch.del_meta_prefix(ck, change.path)?;
+            batch.del_dir_prefix(ck, change.path)?;
+        }
+        None => batch.purge_prefix(ck, change.path)?,
     }
+    Ok(())
 }
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(test)]
 fn committed_dirs_match(
     store: &RedbStorage,
     ck: &CheckoutId,
@@ -479,39 +316,6 @@ pub fn root_is_dirty(store: &RedbStorage, ck: &CheckoutId) -> Result<bool, RedbS
     let root = CanonicalPath::root();
     let recomputed = recompute(&txn, ck, &root, &HashMap::new())?;
     Ok(txn.get_dir_node(ck, &root)? != Some(recomputed))
-}
-
-fn apply_leaf(
-    read_txn: &RedbReadTxn,
-    batch: &mut RedbWriteBatch<'_>,
-    ck: &CheckoutId,
-    change: &LeafChange<'_>,
-    was_dir: bool,
-) -> Result<(), RedbStoreError> {
-    match change.meta {
-        Some(meta) => {
-            if meta.kind != EntryKind::Dir && was_dir {
-                let kept = match change.last_synced {
-                    LastSynced::Keep => read_txn.get_last_synced_row(ck, change.path)?,
-                    LastSynced::AdoptLeaf => None,
-                };
-                batch.purge_prefix(ck, change.path)?;
-                if let Some(row) = kept {
-                    batch.put_last_synced(ck, change.path, row.node, row.content_hash)?;
-                }
-            }
-            batch.put_meta(ck, change.path, meta)?;
-            if change.last_synced == LastSynced::AdoptLeaf {
-                batch.put_last_synced(ck, change.path, file_node(meta), Some(meta.content_hash))?;
-            }
-        }
-        None if change.last_synced == LastSynced::Keep => {
-            batch.del_meta_prefix(ck, change.path)?;
-            batch.del_dir_prefix(ck, change.path)?;
-        }
-        None => batch.purge_prefix(ck, change.path)?,
-    }
-    Ok(())
 }
 
 /// Rewrite directory hashes that do not match their indexed children.
@@ -632,13 +436,12 @@ pub(crate) fn manifest_dir_node(
     computed.get(prefix).copied().unwrap_or_else(empty_dir_node)
 }
 
+type ParentMetaMap<'a> = HashMap<CanonicalPath, Vec<(&'a CanonicalPath, &'a FileMetadata)>>;
+
 fn group_by_parent<'a>(
     root: &CanonicalPath,
     rows: impl Iterator<Item = (&'a CanonicalPath, &'a FileMetadata)>,
-) -> (
-    HashMap<CanonicalPath, Vec<(&'a CanonicalPath, &'a FileMetadata)>>,
-    Vec<CanonicalPath>,
-) {
+) -> (ParentMetaMap<'a>, Vec<CanonicalPath>) {
     let mut by_parent: HashMap<CanonicalPath, Vec<(&'a CanonicalPath, &'a FileMetadata)>> =
         HashMap::new();
     let mut dirs = Vec::new();
@@ -718,45 +521,12 @@ pub(crate) fn dir_has_children(
     ck: &CheckoutId,
     dir: &CanonicalPath,
 ) -> Result<bool, RedbStoreError> {
-    let txn = store.begin_read()?;
-    let mut found = false;
-    txn.visit_meta_children(ck, dir, None, |_, _| {
-        found = true;
-        Ok(ControlFlow::Break(()))
-    })?;
-    Ok(found)
-}
-
-fn meta_to_dir_child(
-    txn: &RedbReadTxn,
-    ck: &CheckoutId,
-    path: &CanonicalPath,
-    meta: &FileMetadata,
-) -> Result<Option<DirChild>, RedbStoreError> {
-    let Ok(name) = EntryName::parse(path.name()) else {
-        return Ok(None);
-    };
-    Ok(Some(match meta.kind {
-        EntryKind::File => DirChild::File {
-            name,
-            node: file_node(meta),
-        },
-        EntryKind::Symlink => DirChild::Symlink {
-            name,
-            node: file_node(meta),
-        },
-        EntryKind::Dir => DirChild::Directory {
-            name,
-            node: txn
-                .get_dir_node(ck, path)?
-                .unwrap_or_else(empty_dir_node),
-        },
-    }))
+    store.begin_read()?.dir_has_children(ck, dir)
 }
 
 /// Cursor-based page of direct children strictly after `after`, stopping as
 /// soon as the next entry would exceed `max_payload` (setting `more = true`
-/// via 1-entry lookahead).
+/// via 1-entry lookahead). Reads directly from the parent-indexed `CHILDREN` table.
 pub(crate) fn list_children_page(
     store: &RedbStorage,
     ck: &CheckoutId,
@@ -769,10 +539,7 @@ pub(crate) fn list_children_page(
     let mut entries = Vec::new();
     let mut entries_bytes = 0usize;
     let mut more = false;
-    txn.visit_meta_children(ck, dir, after, |path, meta| {
-        let Some(child) = meta_to_dir_child(&txn, ck, &path, &meta)? else {
-            return Ok(ControlFlow::Continue(()));
-        };
+    txn.visit_dir_children(ck, dir, after, |child| {
         let child_len = crate::protocol::dir_entry_wire_len(&child);
         let next_bytes = entries_bytes + child_len;
         let next_n = entries.len() + 1;
@@ -799,13 +566,11 @@ pub(crate) fn list_children_range(
 ) -> Result<Vec<DirChild>, RedbStoreError> {
     let txn = store.begin_read()?;
     let mut entries = Vec::new();
-    txn.visit_meta_children(ck, dir, after, |path, meta| {
-        if until_inclusive.is_some_and(|end| path.name().as_bytes() > end.as_bytes()) {
+    txn.visit_dir_children(ck, dir, after, |child| {
+        if until_inclusive.is_some_and(|end| child.name().as_str().as_bytes() > end.as_bytes()) {
             return Ok(ControlFlow::Break(()));
         }
-        if let Some(child) = meta_to_dir_child(&txn, ck, &path, &meta)? {
-            entries.push(child);
-        }
+        entries.push(child);
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(entries)
@@ -825,37 +590,11 @@ mod tests {
         FileMetadata::directory(0, 0o040755)
     }
 
-    fn commit_cold(
-        store: &RedbStorage,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        leaf: Option<&FileMetadata>,
-        last_synced: LastSynced,
-    ) -> Result<(), RedbStoreError> {
-        commit_leaf_with(store, ck, path, leaf, last_synced, &mut DirChildren::default())
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "committed DirNode does not match a recompute from children")]
-    fn a_cached_child_missing_from_meta_fails_the_post_commit_check() {
-        let store = mem_store();
-        let ck = CheckoutId::master();
-        let mut cache = DirChildren::default();
-        let mut kids = DirEntries::new();
-        kids.insert(EntryName::parse("ghost.txt").unwrap(), (EntryKind::File, [9; 32]));
-        cache.by_parent.insert(CanonicalPath::root(), kids);
-        let path = p("/real.txt");
-        let meta = file(1);
-        commit_leaf_with(&store, &ck, &path, Some(&meta), LastSynced::AdoptLeaf, &mut cache)
-            .unwrap();
-    }
-
     #[test]
     fn a_committed_file_matches_a_recompute_from_children() {
         let store = mem_store();
         let ck = CheckoutId::new("src");
-        commit_cold(&store, &ck, &p("/src/foo.rs"), Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &p("/src/foo.rs"), Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
         assert!(committed_dirs_match(&store, &ck, &[CanonicalPath::root(), p("/src")]).unwrap());
     }
 
@@ -865,11 +604,11 @@ mod tests {
         let ck = CheckoutId::new("src");
         let path = p("/src/foo.rs");
         let first = file(1);
-        commit_cold(&store, &ck, &path, Some(&first), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &path, Some(&first), LastSynced::AdoptLeaf).unwrap();
         let committed = store.get_last_synced(&ck, &path).unwrap().unwrap();
 
         let edited = file(2);
-        commit_cold(&store, &ck, &path, Some(&edited), LastSynced::Keep).unwrap();
+        commit_leaf(&store, &ck, &path, Some(&edited), LastSynced::Keep).unwrap();
         assert_eq!(store.get_meta(&ck, &path).unwrap().unwrap(), edited);
         assert_eq!(store.get_last_synced(&ck, &path).unwrap(), Some(committed));
         assert_eq!(
@@ -885,11 +624,11 @@ mod tests {
         let ck = CheckoutId::new("src");
         let path = p("/src/nested");
         let dir = dir_meta();
-        commit_cold(&store, &ck, &path, Some(&dir), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &path, Some(&dir), LastSynced::AdoptLeaf).unwrap();
         assert_eq!(store.get_last_synced(&ck, &path).unwrap(), Some(file_node(&dir)));
 
         let edited = FileMetadata::directory(1, 0o040700);
-        commit_cold(&store, &ck, &path, Some(&edited), LastSynced::Keep).unwrap();
+        commit_leaf(&store, &ck, &path, Some(&edited), LastSynced::Keep).unwrap();
         assert_eq!(store.get_meta(&ck, &path).unwrap().unwrap(), edited);
         assert_eq!(store.get_last_synced(&ck, &path).unwrap(), Some(file_node(&dir)));
     }
@@ -900,19 +639,16 @@ mod tests {
         let ck = CheckoutId::new("src");
         let dir_path = p("/src/nested");
         let child = p("/src/nested/child.txt");
-        let mut cache = DirChildren::default();
-        commit_leaf_with(&store, &ck, &dir_path, Some(&dir_meta()), LastSynced::AdoptLeaf, &mut cache)
-            .unwrap();
-        commit_leaf_with(&store, &ck, &child, Some(&file(1)), LastSynced::AdoptLeaf, &mut cache)
-            .unwrap();
-        commit_leaf_with(&store, &ck, &dir_path, Some(&file(2)), LastSynced::AdoptLeaf, &mut cache)
-            .unwrap();
+        commit_leaf(&store, &ck, &dir_path, Some(&dir_meta()), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &child, Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &dir_path, Some(&file(2)), LastSynced::AdoptLeaf).unwrap();
         assert_eq!(store.get_meta(&ck, &child).unwrap(), None);
         assert_eq!(store.get_meta(&ck, &dir_path).unwrap().unwrap(), file(2));
-        commit_leaf_with(&store, &ck, &p("/src/other.txt"), Some(&file(3)), LastSynced::AdoptLeaf, &mut cache)
+        commit_leaf(&store, &ck, &p("/src/other.txt"), Some(&file(3)), LastSynced::AdoptLeaf)
             .unwrap();
         assert_eq!(store.get_meta(&ck, &dir_path).unwrap().unwrap(), file(2));
         assert_eq!(store.get_meta(&ck, &p("/src/other.txt")).unwrap().unwrap(), file(3));
+        assert!(committed_dirs_match(&store, &ck, &[p("/"), p("/src")]).unwrap());
     }
 
     #[test]
@@ -923,9 +659,9 @@ mod tests {
         let file_path = p("/src/a");
         let link_path = p("/src/link");
         let link = FileMetadata::symlink(4, 0, 0o120777, ContentHash::from_bytes([9; 32]));
-        commit_cold(&store, &ck, &dir, Some(&dir_meta()), LastSynced::AdoptLeaf).unwrap();
-        commit_cold(&store, &ck, &file_path, Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
-        commit_cold(&store, &ck, &link_path, Some(&link), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &dir, Some(&dir_meta()), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &file_path, Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &link_path, Some(&link), LastSynced::AdoptLeaf).unwrap();
         let good = store.get_dir_node(&ck, &dir).unwrap().unwrap();
         let synced = store.get_last_synced(&ck, &file_path).unwrap();
         assert!(!repair_dir_nodes(&store, &ck, &dir).unwrap());
@@ -943,9 +679,8 @@ mod tests {
     }
 
     #[test]
-    fn commit_leaves_and_cached_commits_match_cold_commits() {
-        let cold = mem_store();
-        let hot = mem_store();
+    fn commit_leaves_matches_individual_commits() {
+        let individual = mem_store();
         let batched = mem_store();
         let ck = CheckoutId::new("src");
         let dir = p("/src");
@@ -954,12 +689,9 @@ mod tests {
             .map(|i| (p(&format!("/src/f{i:02}")), file(i as u8 + 1)))
             .collect();
 
-        commit_cold(&cold, &ck, &dir, Some(&d), LastSynced::Keep).unwrap();
-        let mut cache = DirChildren::default();
-        commit_leaf_with(&hot, &ck, &dir, Some(&d), LastSynced::Keep, &mut cache).unwrap();
+        commit_leaf(&individual, &ck, &dir, Some(&d), LastSynced::Keep).unwrap();
         for (path, meta) in &files {
-            commit_cold(&cold, &ck, path, Some(meta), LastSynced::Keep).unwrap();
-            commit_leaf_with(&hot, &ck, path, Some(meta), LastSynced::Keep, &mut cache).unwrap();
+            commit_leaf(&individual, &ck, path, Some(meta), LastSynced::Keep).unwrap();
         }
 
         let mut changes = vec![LeafChange {
@@ -974,11 +706,18 @@ mod tests {
         }));
         commit_leaves(&batched, &ck, changes).unwrap();
 
-        for store in [&hot, &batched] {
-            assert_eq!(cold.range_meta(&ck, &p("/")).unwrap(), store.range_meta(&ck, &p("/")).unwrap());
-            assert_eq!(cold.get_dir_node(&ck, &dir).unwrap(), store.get_dir_node(&ck, &dir).unwrap());
-            assert_eq!(cold.get_dir_node(&ck, &p("/")).unwrap(), store.get_dir_node(&ck, &p("/")).unwrap());
-        }
+        assert_eq!(
+            individual.range_meta(&ck, &p("/")).unwrap(),
+            batched.range_meta(&ck, &p("/")).unwrap()
+        );
+        assert_eq!(
+            individual.get_dir_node(&ck, &dir).unwrap(),
+            batched.get_dir_node(&ck, &dir).unwrap()
+        );
+        assert_eq!(
+            individual.get_dir_node(&ck, &p("/")).unwrap(),
+            batched.get_dir_node(&ck, &p("/")).unwrap()
+        );
     }
 
     #[test]
@@ -1014,21 +753,20 @@ mod tests {
     }
 
     #[test]
-    fn cached_utf8_order_and_delete_match_dir_node() {
+    fn utf8_order_and_delete_match_dir_node() {
         let store = mem_store();
         let ck = CheckoutId::new("src");
         let dir = p("/src");
-        let mut cache = DirChildren::default();
-        commit_leaf_with(&store, &ck, &dir, Some(&dir_meta()), LastSynced::Keep, &mut cache).unwrap();
+        commit_leaf(&store, &ck, &dir, Some(&dir_meta()), LastSynced::Keep).unwrap();
         for (path, m) in [
             ("/src/ζed", file(2)),
             ("/src/alpha", file(1)),
             ("/src/alpha", file(9)),
             ("/src/mid", file(5)),
         ] {
-            commit_leaf_with(&store, &ck, &p(path), Some(&m), LastSynced::Keep, &mut cache).unwrap();
+            commit_leaf(&store, &ck, &p(path), Some(&m), LastSynced::Keep).unwrap();
         }
-        commit_leaf_with(&store, &ck, &p("/src/mid"), None, LastSynced::Keep, &mut cache).unwrap();
+        commit_leaf(&store, &ck, &p("/src/mid"), None, LastSynced::Keep).unwrap();
 
         assert_eq!(
             store.get_dir_node(&ck, &dir).unwrap(),
@@ -1040,15 +778,16 @@ mod tests {
     }
 
     #[test]
-    fn directory_cache_loads_only_direct_children() {
+    fn list_children_returns_only_direct_children() {
         let store = mem_store();
         let ck = CheckoutId::master();
         let src = p("/src");
         let d = dir_meta();
-        commit_cold(&store, &ck, &src, Some(&d), LastSynced::Keep).unwrap();
-        commit_cold(&store, &ck, &p("/src/a"), Some(&d), LastSynced::Keep).unwrap();
-        commit_cold(&store, &ck, &p("/src/a/nested.txt"), Some(&file(1)), LastSynced::Keep).unwrap();
-        commit_cold(&store, &ck, &p("/src/b.txt"), Some(&file(2)), LastSynced::Keep).unwrap();
+        commit_leaf(&store, &ck, &src, Some(&d), LastSynced::Keep).unwrap();
+        commit_leaf(&store, &ck, &p("/src/a"), Some(&d), LastSynced::Keep).unwrap();
+        commit_leaf(&store, &ck, &p("/src/a/nested.txt"), Some(&file(1)), LastSynced::Keep)
+            .unwrap();
+        commit_leaf(&store, &ck, &p("/src/b.txt"), Some(&file(2)), LastSynced::Keep).unwrap();
 
         let names: Vec<_> = list_children(&store, &ck, &src)
             .unwrap()
@@ -1056,19 +795,10 @@ mod tests {
             .map(|c| c.name().as_str().to_string())
             .collect();
         assert_eq!(names, ["a", "b.txt"]);
-
-        let mut cache = DirChildren::default();
-        let read_txn = store.begin_read().unwrap();
-        cache.ensure_loaded(&read_txn, &ck, &src).unwrap();
-        let kids = cache.by_parent.get(&src).expect("src loaded");
-        assert_eq!(
-            kids.keys().map(|n| n.as_str()).collect::<Vec<_>>(),
-            ["a", "b.txt"]
-        );
     }
 
     #[test]
-    fn dir_to_file_to_dir_drops_cached_descendants_even_when_parent_was_not_cached() {
+    fn dir_to_file_to_dir_drops_descendants_cleanly() {
         let store = mem_store();
         let ck = CheckoutId::new("src");
         let d = dir_meta();
@@ -1077,28 +807,20 @@ mod tests {
         let ghost = p("/src/a/sub/ghost.txt");
         let sibling_dir = p("/src/a-2");
 
-        commit_cold(&store, &ck, &p("/src"), Some(&d), LastSynced::AdoptLeaf).unwrap();
-        commit_cold(&store, &ck, &dir, Some(&d), LastSynced::AdoptLeaf).unwrap();
-        commit_cold(&store, &ck, &sub, Some(&d), LastSynced::AdoptLeaf).unwrap();
-        commit_cold(&store, &ck, &ghost, Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
-        commit_cold(&store, &ck, &sibling_dir, Some(&d), LastSynced::AdoptLeaf).unwrap();
-        commit_cold(&store, &ck, &p("/src/a-2/keep.txt"), Some(&file(9)), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &p("/src"), Some(&d), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &dir, Some(&d), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &sub, Some(&d), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &ghost, Some(&file(1)), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &sibling_dir, Some(&d), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &p("/src/a-2/keep.txt"), Some(&file(9)), LastSynced::AdoptLeaf)
+            .unwrap();
 
-        let mut cache = DirChildren::default();
-        {
-            let read_txn = store.begin_read().unwrap();
-            cache.ensure_loaded(&read_txn, &ck, &sub).unwrap();
-            cache.ensure_loaded(&read_txn, &ck, &sibling_dir).unwrap();
-        }
-        assert!(!cache.by_parent.contains_key(&dir));
-        assert!(cache.by_parent.contains_key(&sub));
+        commit_leaf(&store, &ck, &dir, Some(&file(2)), LastSynced::AdoptLeaf).unwrap();
+        assert!(!dir_has_children(&store, &ck, &sub).unwrap());
+        assert!(dir_has_children(&store, &ck, &sibling_dir).unwrap());
 
-        commit_leaf_with(&store, &ck, &dir, Some(&file(2)), LastSynced::AdoptLeaf, &mut cache).unwrap();
-        assert!(!cache.by_parent.contains_key(&sub));
-        assert!(cache.by_parent.contains_key(&sibling_dir));
-
-        commit_leaf_with(&store, &ck, &dir, Some(&d), LastSynced::AdoptLeaf, &mut cache).unwrap();
-        commit_leaf_with(&store, &ck, &sub, Some(&d), LastSynced::AdoptLeaf, &mut cache).unwrap();
+        commit_leaf(&store, &ck, &dir, Some(&d), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &sub, Some(&d), LastSynced::AdoptLeaf).unwrap();
         assert_eq!(store.get_dir_node(&ck, &sub).unwrap(), Some(empty_dir_node()));
         assert!(committed_dirs_match(&store, &ck, &[p("/"), p("/src"), dir, sub, sibling_dir]).unwrap());
     }
@@ -1113,9 +835,8 @@ mod tests {
         let replaced_child = p("/src/replaced/child.txt");
         let deleted = p("/src/deleted");
         let deleted_child = p("/src/deleted/child.txt");
-        let mut cache = DirChildren::default();
 
-        commit_leaves_with(
+        commit_leaves(
             &store,
             &ck,
             [
@@ -1125,15 +846,13 @@ mod tests {
                 LeafChange { path: &deleted, meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
                 LeafChange { path: &deleted_child, meta: Some(&file(2)), last_synced: LastSynced::AdoptLeaf },
             ],
-            &mut cache,
         )
         .unwrap();
         assert!(store.get_dir_node(&ck, &replaced).unwrap().is_some());
         assert!(store.get_dir_node(&ck, &deleted).unwrap().is_some());
 
-        // Replace `replaced` with a file and delete `deleted` + its child in the same batch.
         let replacement_file = file(9);
-        commit_leaves_with(
+        commit_leaves(
             &store,
             &ck,
             [
@@ -1142,7 +861,6 @@ mod tests {
                 LeafChange { path: &deleted, meta: None, last_synced: LastSynced::AdoptLeaf },
                 LeafChange { path: &deleted_child, meta: None, last_synced: LastSynced::AdoptLeaf },
             ],
-            &mut cache,
         )
         .unwrap();
 
@@ -1160,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_commit_invalidates_dir_children_cache() {
+    fn failed_write_batch_rolls_back_all_tables_atomically() {
         let store = mem_store();
         let ck = CheckoutId::new("src");
         let d = dir_meta();
@@ -1168,43 +886,40 @@ mod tests {
         let a = p("/src/a.txt");
         let b = p("/src/b.txt");
         let c = p("/src/c.txt");
-        let mut cache = DirChildren::default();
 
-        commit_leaves_with(
+        commit_leaves(
             &store,
             &ck,
             [
                 LeafChange { path: &src, meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
                 LeafChange { path: &a, meta: Some(&file(1)), last_synced: LastSynced::AdoptLeaf },
             ],
-            &mut cache,
         )
         .unwrap();
         let before = store.get_dir_node(&ck, &src).unwrap();
 
-        // Inject a failure after cache mutations have run and before commit completes.
         let b_meta = file(2);
-        let err = commit_leaves_with_hook(
-            &store,
-            &ck,
-            [LeafChange {
-                path: &b,
-                meta: Some(&b_meta),
-                last_synced: LastSynced::AdoptLeaf,
-            }],
-            &mut cache,
-            |_| Err(RedbStoreError::Bincode("injected mid-batch failure".into())),
-        )
-        .unwrap_err();
+        let err = store
+            .write_batch(|batch| {
+                apply_leaves_in_batch(
+                    batch,
+                    &ck,
+                    &[LeafChange {
+                        path: &b,
+                        meta: Some(&b_meta),
+                        last_synced: LastSynced::AdoptLeaf,
+                    }],
+                )?;
+                Err::<(), _>(RedbStoreError::Bincode("injected mid-batch failure".into()))
+            })
+            .unwrap_err();
         assert!(err.to_string().contains("injected mid-batch failure"));
 
-        // DB rolled back and cache was invalidated rather than staying poisoned with `b.txt`.
         assert_eq!(store.get_meta(&ck, &b).unwrap(), None);
         assert_eq!(store.get_dir_node(&ck, &src).unwrap(), before);
-        assert!(cache.by_parent.is_empty());
+        assert_eq!(list_children(&store, &ck, &src).unwrap().len(), 1);
 
-        // Subsequent commit using the same cache reloads cleanly from DB and matches recompute.
-        commit_leaf_with(&store, &ck, &c, Some(&file(3)), LastSynced::AdoptLeaf, &mut cache).unwrap();
+        commit_leaf(&store, &ck, &c, Some(&file(3)), LastSynced::AdoptLeaf).unwrap();
         assert_eq!(store.get_meta(&ck, &b).unwrap(), None);
         assert_eq!(
             store.get_dir_node(&ck, &src).unwrap(),

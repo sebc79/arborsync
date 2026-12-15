@@ -1,23 +1,19 @@
 use std::collections::HashMap;
-use std::time::Instant;
 
-use crate::apply::ContentHook;
 use crate::hash::SubtreeRoot;
 use crate::index;
 use crate::keys::format_hex_key;
 use crate::meta::EntryKind;
 use crate::path::{CanonicalPath, EntryName};
-use crate::peers::PeerName;
 use crate::protocol::{
-    CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, RestoreEpoch,
-    dir_list_fixed_payload_len,
+    CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, dir_list_fixed_payload_len,
 };
 use crate::storage::CheckoutId;
 
 use super::roster::{CheckoutName, SlaveId};
 use super::{Master, MasterError, Reply};
 
-impl<C: ContentHook> Master<C> {
+impl Master {
     pub(super) fn on_subscribe(
         &mut self,
         session_id: Option<u64>,
@@ -73,16 +69,7 @@ impl<C: ContentHook> Master<C> {
         }
         if let Some(dropped) = installed.dropped_slave {
             self.recovery.on_slave_disconnected(&dropped);
-            if let Some(name) = PeerName::parse(dropped.as_str()) {
-                self.board.note_disconnect(&name);
-            }
         }
-        if let Some(name) = PeerName::parse(slave.as_str()) {
-            if let Some(generation) = self.roster.generation(&peer) {
-                self.board.note_session(&name, generation, Instant::now());
-            }
-        }
-        self.publish_peers(Instant::now());
         let mut acks = Vec::with_capacity(checkouts.len());
         for checkout in checkouts {
             acks.push(CheckoutAck {
@@ -98,22 +85,11 @@ impl<C: ContentHook> Master<C> {
         }
         let ack = ProtocolMessage::SubscribeAck { checkouts: acks };
         let recovery_entries = self.recovery_entries_for_slave(&slave, &live);
-        let epochs = self
-            .store
-            .restore_epochs()
-            .map_err(MasterError::index)?
-            .into_iter()
-            .filter(|(prefix, _)| !self.recovery.marks.contains_key(prefix))
-            .map(|(prefix, generation)| RestoreEpoch { prefix, generation })
-            .collect::<Vec<_>>();
         let mut msgs = Vec::new();
         if !recovery_entries.is_empty() {
             msgs.push(ProtocolMessage::RecoveryState {
                 entries: recovery_entries,
             });
-        }
-        if !epochs.is_empty() {
-            msgs.push(ProtocolMessage::RestoreEpochs { epochs });
         }
         msgs.push(ack);
         if msgs.len() == 1 {

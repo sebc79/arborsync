@@ -29,14 +29,12 @@ const TCP_PROLOGUE: &[u8] = b"arborsync-tcp-v1";
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const GOAWAY_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 
-const MAX_TCP_DATAGRAM: usize = 1200;
 const MAX_DATA_CHUNK: usize = 32 * 1024;
 const CONTROL_STREAM_WINDOW: usize = 2 * 1024 * 1024;
 const BULK_STREAM_WINDOW: usize = 1024 * 1024;
 const CONTROL_SEND_BUF_CAP: usize = 2 * 1024 * 1024;
 const BULK_SEND_BUF_CAP: usize = 256 * 1024;
 const MAX_INBOUND_UNI_STREAMS: usize = 256;
-const MAX_DATAGRAM_QUEUE: usize = 16;
 const MAX_GOAWAY_REASON: usize = 256;
 
 /// 1-byte frame type + 4-byte stream id + payload.
@@ -49,7 +47,6 @@ const FRAME_DATA: u8 = 3;
 const FRAME_FIN: u8 = 4;
 const FRAME_RESET: u8 = 5;
 const FRAME_WINDOW_UPDATE: u8 = 6;
-const FRAME_DATAGRAM: u8 = 7;
 const FRAME_PING: u8 = 8;
 const FRAME_PONG: u8 = 9;
 const FRAME_GOAWAY: u8 = 10;
@@ -548,10 +545,7 @@ struct MuxState {
 
     urgent_frames: VecDeque<(u8, u32, Vec<u8>)>,
     pending_pong: Option<u64>,
-    pending_datagrams_out: VecDeque<Vec<u8>>,
     ready_bulk_streams: VecDeque<u32>,
-
-    inbound_datagrams: VecDeque<Vec<u8>>,
 }
 
 impl MuxState {
@@ -572,9 +566,7 @@ impl MuxState {
             outbound: HashMap::new(),
             urgent_frames: VecDeque::new(),
             pending_pong: None,
-            pending_datagrams_out: VecDeque::new(),
             ready_bulk_streams: VecDeque::new(),
-            inbound_datagrams: VecDeque::new(),
         }
     }
 
@@ -695,7 +687,6 @@ struct MuxInner {
     control_notify: Notify,
     incoming_uni_notify: Notify,
     uni_credit_notify: Notify,
-    datagram_notify: Notify,
     close_notify: Notify,
 }
 
@@ -759,7 +750,6 @@ impl MuxInner {
         self.control_notify.notify_waiters();
         self.incoming_uni_notify.notify_waiters();
         self.uni_credit_notify.notify_waiters();
-        self.datagram_notify.notify_waiters();
         self.close_notify.notify_waiters();
     }
 
@@ -788,9 +778,6 @@ impl MuxInner {
         if let Some((ft, sid, payload)) = state.urgent_frames.pop_front() {
             return WriterAction::Frame(ft, sid, payload);
         }
-        if let Some(dgram) = state.pending_datagrams_out.pop_front() {
-            return WriterAction::Frame(FRAME_DATAGRAM, 0, dgram);
-        }
         if let Some(frame) = state.pop_outbound_frame(0) {
             return WriterAction::Frame(frame.0, frame.1, frame.2);
         }
@@ -818,7 +805,6 @@ impl MuxInner {
         let mut wake_control = false;
         let mut wake_uni = false;
         let mut wake_uni_credit = false;
-        let mut wake_dgram = false;
         let mut fail_msg: Option<String> = None;
 
         {
@@ -969,17 +955,6 @@ impl MuxInner {
                         }
                     }
                 }
-                FRAME_DATAGRAM => {
-                    if stream_id != 0 || payload.len() > MAX_TCP_DATAGRAM {
-                        fail_msg = Some("invalid Datagram frame".into());
-                    } else {
-                        if state.inbound_datagrams.len() >= MAX_DATAGRAM_QUEUE {
-                            state.inbound_datagrams.pop_front();
-                        }
-                        state.inbound_datagrams.push_back(payload);
-                        wake_dgram = true;
-                    }
-                }
                 FRAME_PING => {
                     if stream_id != 0 || payload.len() != 8 {
                         fail_msg = Some("malformed Ping frame".into());
@@ -1026,9 +1001,6 @@ impl MuxInner {
         }
         if wake_uni_credit {
             self.uni_credit_notify.notify_waiters();
-        }
-        if wake_dgram {
-            self.datagram_notify.notify_one();
         }
         true
     }
@@ -1180,7 +1152,6 @@ impl TcpConnection {
             control_notify: Notify::new(),
             incoming_uni_notify: Notify::new(),
             uni_credit_notify: Notify::new(),
-            datagram_notify: Notify::new(),
             close_notify: Notify::new(),
         });
 
@@ -1326,43 +1297,6 @@ impl TcpConnection {
             }
             notified.await;
         }
-    }
-
-    pub fn send_datagram(&self, bytes: &[u8]) -> bool {
-        if bytes.len() > MAX_TCP_DATAGRAM {
-            return false;
-        }
-        let queued = {
-            let mut state = self.inner.state.lock().expect("mux state");
-            if state.closed || state.pending_datagrams_out.len() >= MAX_DATAGRAM_QUEUE {
-                return false;
-            }
-            state.pending_datagrams_out.push_back(bytes.to_vec());
-            true
-        };
-        if queued {
-            self.inner.writer_notify.notify_one();
-        }
-        queued
-    }
-
-    pub async fn recv_datagram(&self) -> Vec<u8> {
-        loop {
-            let notified = self.inner.datagram_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut state = self.inner.state.lock().expect("mux state");
-                if let Some(frame) = state.inbound_datagrams.pop_front() {
-                    return frame;
-                }
-                if state.closed {
-                    break;
-                }
-            }
-            notified.await;
-        }
-        std::future::pending().await
     }
 }
 
@@ -1836,7 +1770,6 @@ mod tests {
             control_notify: Notify::new(),
             incoming_uni_notify: Notify::new(),
             uni_credit_notify: Notify::new(),
-            datagram_notify: Notify::new(),
             close_notify: Notify::new(),
         });
         let conn = TcpConnection {

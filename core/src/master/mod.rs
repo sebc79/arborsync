@@ -10,7 +10,7 @@ mod recovery;
 mod rename;
 mod roster;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::apply;
-use crate::bottleneck::{Gauge, Stage, Waiting};
 use crate::bulk_tracker::BulkApplyTracker;
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
 use crate::hash::{ContentHash, FileNode};
@@ -30,21 +29,16 @@ use crate::inflight::Inflight;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
-use crate::peers::{self, Pace, PeerName, PeerView, QueueDepth};
 use crate::protocol::ProtocolMessage;
 use crate::recovery::EpochId;
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
-use crate::storage::{CheckoutId, RedbStorage};
+use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, PreparedFulfill, SignatureJob};
 use crate::tune::Tune;
-use crate::watch::LocalEvent;
 
-use roster::{NotSubscribed, Roster, Session, SessionNotifies};
+use roster::{NotSubscribed, Roster, Session};
 
-pub use crate::apply::{
-    ApplyError, BulkStage, ContentBytes, ContentHook, MemoryContent, VerifiedContent,
-    WholeFileLater,
-};
+pub use crate::apply::{ApplyError, BulkStage, VerifiedContent};
 pub use local::{CentralWalk, recompute_index, survey_central};
 pub use recovery::{RecoveryControlError, StartRecoveryOutcome, StartRecoveryRequest};
 pub use roster::{CheckoutName, Origin, SlaveId};
@@ -62,26 +56,20 @@ pub enum Reply {
     Bulk(BulkTransfer),
 }
 
-/// `Reclaim` means the index commit and `CasAccept` already happened. The
-/// caller deletes the live tree, then [`Master::finish_wipe`].
+/// Result of handling a slave delete or recovery delete on master.
+///
+/// When `Reclaim` is returned, the live entry has ALREADY been atomically moved
+/// out of the live tree into `.arborsync-tmp/` and parent-fsynced before the
+/// index commit and `CasAccept`. The caller only needs to remove the isolated
+/// `trash` path on a background thread; a crash before background cleanup
+/// completes cannot resurrect the deleted path because startup wipes
+/// `.arborsync-tmp/`.
 #[derive(Debug)]
 pub enum PreparedDelete {
     Reply(ProtocolMessage),
-    Later {
-        checkout_id: String,
-        path: CanonicalPath,
-        basis: FileNode,
-    },
-    LaterRecovery {
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        recursive: bool,
-    },
     Reclaim {
         reply: ProtocolMessage,
-        root: PathBuf,
-        path: CanonicalPath,
+        trash: PathBuf,
     },
 }
 
@@ -118,16 +106,18 @@ pub enum MasterError {
     #[error(transparent)]
     Apply(#[from] apply::ApplyError),
     #[error("index: {0}")]
-    Index(Box<dyn std::error::Error + Send + Sync>),
+    Index(#[from] RedbStoreError),
     #[error("central_root holds a name that is not a canonical path component: {0}")]
     BadHostName(#[from] PathError),
     #[error("finish arborsync restore before starting the master. Still replacing {0}")]
     RestoreIncomplete(String),
+    #[error("{0}")]
+    InvalidRecovery(String),
 }
 
 impl MasterError {
-    fn index<E: std::error::Error + Send + Sync + 'static>(err: E) -> Self {
-        Self::Index(Box::new(err))
+    fn index(err: RedbStoreError) -> Self {
+        Self::Index(err)
     }
 
     fn io(path: &std::path::Path) -> impl Fn(io::Error) -> Self + '_ {
@@ -220,30 +210,6 @@ struct MasterPendingMeta {
     recovery_epoch: Option<(CanonicalPath, EpochId)>,
 }
 
-struct WipeSet {
-    paths: Vec<CanonicalPath>,
-}
-
-impl WipeSet {
-    fn overlaps(&self, path: &CanonicalPath) -> bool {
-        self.paths
-            .iter()
-            .any(|wipe| wipe.covers(path) || path.covers(wipe))
-    }
-
-    fn covers(&self, path: &CanonicalPath) -> bool {
-        self.paths.iter().any(|wipe| wipe.covers(path))
-    }
-
-    fn start(&mut self, path: CanonicalPath) {
-        self.paths.push(path);
-    }
-
-    fn finish(&mut self, path: &CanonicalPath) {
-        self.paths.retain(|wipe| wipe != path);
-    }
-}
-
 enum DeleteClass {
     Reply(ProtocolMessage),
     Accepted {
@@ -254,28 +220,24 @@ enum DeleteClass {
     },
 }
 
-pub struct Master<C: ContentHook> {
+pub struct Master {
     cfg: LoadedMaster,
     store: RedbStorage,
     central_root: PathBuf,
     roster: Roster,
     inflight: Inflight,
-    bodies: C,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
-    fulfilling: Waiting<u64, [u8; 32]>,
+    active_bulks: HashSet<PendingKey>,
+    fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
-    hashing: Waiting<HashKey, ()>,
-    dirs: index::DirChildren,
+    hashing: HashSet<HashKey>,
     status: StatusLedger,
-    wipes: WipeSet,
-    wipe_ready: Arc<Notify>,
-    board: peers::PeerBoard,
-    pending_notifies: HashMap<u64, SessionNotifies>,
+    pending_notifies: HashMap<u64, Arc<Notify>>,
     recovery: recovery::RecoveryTracker,
 }
 
-impl<C: ContentHook> Master<C> {
-    pub fn open(cfg: LoadedMaster, store: RedbStorage, bodies: C) -> Result<Self, MasterError> {
+impl Master {
+    pub fn open(cfg: LoadedMaster, store: RedbStorage) -> Result<Self, MasterError> {
         let central_root = apply::prepare_root(cfg.central_root())?;
         let recovery = recovery::RecoveryTracker::load(&store)?;
 
@@ -286,20 +248,15 @@ impl<C: ContentHook> Master<C> {
             central_root,
             roster: Roster::default(),
             inflight: Inflight::new(debounce),
-            bodies,
             pending: BulkApplyTracker::new(),
-            fulfilling: Waiting::new(Stage::FulfillRead),
+            active_bulks: HashSet::new(),
+            fulfilling: HashMap::new(),
             next_fulfill_id: 0,
-            hashing: Waiting::new(Stage::Hashing),
-            dirs: index::DirChildren::default(),
+            hashing: HashSet::new(),
             status: StatusLedger::default(),
-            wipes: WipeSet { paths: Vec::new() },
-            wipe_ready: Arc::new(Notify::new()),
-            board: peers::PeerBoard::default(),
             pending_notifies: HashMap::new(),
             recovery,
         };
-        master.sync_board();
         let replacing = master
             .store
             .replacing_prefixes()
@@ -519,30 +476,12 @@ impl<C: ContentHook> Master<C> {
         self.cfg.tune()
     }
 
-    /// A slave's own verdict, off the session's datagram channel. Garbage, an
-    /// unknown peer, and an old sequence are all dropped in silence. Nothing
-    /// here can fail a session.
-    pub fn observe_gauge(&mut self, peer: [u8; 32], frame: &[u8]) {
-        let Some(gauge) = Gauge::decode(frame) else {
-            return;
-        };
-        let Some(slave) = self.live_slave_id(&peer) else {
-            return;
-        };
-        self.status.observe_gauge(&slave, gauge, Instant::now());
-    }
-
     pub fn disconnect(&mut self, peer: [u8; 32]) {
         if let Some(slave_id) = self.roster.slave_of(&peer).cloned() {
             self.recovery.on_slave_disconnected(&slave_id);
-            self.status.forget_gauge(slave_id.as_str());
-            if let Some(name) = PeerName::parse(slave_id.as_str()) {
-                self.board.note_disconnect(&name);
-            }
         }
         self.roster.disconnect_peer(&peer);
         self.drop_pending(peer);
-        self.publish_peers(Instant::now());
     }
 
     /// Detach a session by its unique connection `session_id`.
@@ -639,9 +578,11 @@ impl<C: ContentHook> Master<C> {
             .by_slave
             .iter()
             .map(|(id, session)| {
-                let oldest = self.pending.oldest_where(|key, _| key.0 == session.peer);
-                let pending = oldest.as_ref().map_or(0, |wait| wait.depth);
-                let fulfilling = self.fulfilling.oldest_where(|_, p| *p == session.peer);
+                let pending = self
+                    .pending
+                    .keys()
+                    .filter(|key| key.0 == session.peer)
+                    .count();
                 PeerLive {
                     slave_id: id.as_str().to_string(),
                     checkouts: session.checkouts.len(),
@@ -651,19 +592,10 @@ impl<C: ContentHook> Master<C> {
                         writable: session.writable,
                         ..Queues::default()
                     },
-                    waits: [oldest, session.outbox.oldest(), fulfilling]
-                        .into_iter()
-                        .flatten()
-                        .map(|wait| wait.about(id.as_str()))
-                        .collect(),
                 }
             })
             .collect();
-        let mut status = self.status.take_master(
-            live,
-            self.hashing.oldest().into_iter().collect(),
-            self.cfg.status_interval_seconds(),
-        );
+        let mut status = self.status.take_master(live);
         status.recovery = self.active_recovery_summary();
         status
     }
@@ -685,7 +617,7 @@ impl<C: ContentHook> Master<C> {
     pub fn begin_fulfill(&mut self, peer: [u8; 32]) -> u64 {
         let id = self.next_fulfill_id;
         self.next_fulfill_id = self.next_fulfill_id.wrapping_add(1);
-        self.fulfilling.insert(id, peer, Instant::now());
+        self.fulfilling.insert(id, peer);
         id
     }
 
@@ -748,10 +680,6 @@ impl<C: ContentHook> Master<C> {
         for (slave, peer, checkouts) in live {
             if self.authorize_peer(&peer).is_none() {
                 self.recovery.on_slave_disconnected(&slave);
-                self.status.forget_gauge(slave.as_str());
-                if let Some(name) = PeerName::parse(slave.as_str()) {
-                    self.board.note_disconnect(&name);
-                }
                 drop_peers.push(peer);
                 plan.drop_slave_ids.push(slave.as_str().to_string());
                 self.roster.forget(&slave);
@@ -773,95 +701,19 @@ impl<C: ContentHook> Master<C> {
         plan.drop_peers = drop_peers;
         plan.drop_slave_ids.sort();
         plan.drop_slave_ids.dedup();
-        self.sync_board();
-        self.publish_peers(Instant::now());
         Ok(plan)
     }
 
-    pub fn arm_session_notifies(
-        &mut self,
-        session_id: u64,
-        directory: Arc<Notify>,
-        outbox: Arc<Notify>,
-    ) {
-        self.pending_notifies
-            .insert(session_id, SessionNotifies { directory, outbox });
+    pub fn arm_session_notifies(&mut self, session_id: u64, outbox: Arc<Notify>) {
+        self.pending_notifies.insert(session_id, outbox);
     }
 
     pub fn pending_notify_count(&self) -> usize {
         self.pending_notifies.len()
     }
 
-    pub fn wipe_ready(&self) -> Arc<Notify> {
-        Arc::clone(&self.wipe_ready)
-    }
-
     pub fn session_generation(&self, peer: &[u8; 32]) -> Option<u64> {
         self.roster.generation(peer)
-    }
-
-    pub fn observe_peer_report(
-        &mut self,
-        peer: [u8; 32],
-        generation: u64,
-        seq: u64,
-        pace: Pace,
-        depth: u32,
-    ) {
-        let Some(id) = self.live_slave_id(&peer) else {
-            return;
-        };
-        let Some(name) = PeerName::parse(&id) else {
-            return;
-        };
-        let changed = self.board.observe_report(
-            &name,
-            generation,
-            peers::SelfReport {
-                seq,
-                pace,
-                depth: QueueDepth::from_units(depth as usize),
-            },
-            Instant::now(),
-        );
-        if changed {
-            self.publish_peers(Instant::now());
-        }
-    }
-
-    pub fn publish_peers(&mut self, now: Instant) {
-        if self.roster.by_slave.is_empty() {
-            return;
-        }
-        let views = self.board.views(now);
-        for (id, live) in &mut self.roster.by_slave {
-            let Some(name) = PeerName::parse(id.as_str()) else {
-                continue;
-            };
-            let Some(view) = views.get(&name) else {
-                continue;
-            };
-            if live.published.as_ref() == Some(view) {
-                continue;
-            }
-            live.published = Some(view.clone());
-            live.directory = Some(view.clone());
-            live.directory_notify.notify_one();
-        }
-    }
-
-    pub fn poll_peer_directory(&mut self, peer: [u8; 32]) -> Option<PeerView> {
-        self.roster.take_directory(&peer)
-    }
-
-    fn sync_board(&mut self) {
-        let ids: Vec<PeerName> = self
-            .cfg
-            .slaves()
-            .iter()
-            .filter_map(|acl| PeerName::parse(acl.id()))
-            .collect();
-        self.board.sync_acl(&ids);
     }
 
     pub fn max_connections(&self) -> u32 {
@@ -973,12 +825,6 @@ impl<C: ContentHook> Master<C> {
                 ),
             ))));
         }
-        if self.overlaps_wipe(&path) {
-            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
-                "wiping",
-                path.as_str(),
-            ))));
-        }
 
         let current = self.meta(&path)?;
         if let Some(reject) =
@@ -995,55 +841,46 @@ impl<C: ContentHook> Master<C> {
                     apply::replace_live(root, &path, &new, &[], current.as_ref())
                 })?;
             }
-            EntryKind::File | EntryKind::Symlink => match self.bodies.fetch(new.content_hash) {
-                ContentBytes::AskSender => {
-                    let host = canonical_to_host(&self.central_root, &path);
-                    let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
-                    let want_hash = new.content_hash;
-                    let kind = new.kind;
-                    self.pending.track(
-                        (peer, checkout_id.clone(), path.clone()),
-                        checkout_id.clone(),
-                        path.clone(),
-                        new,
-                        MasterPendingMeta {
-                            basis,
-                            origin: Origin::Slave {
-                                slave: session.slave,
-                                checkout,
-                            },
-                            previous: current,
-                            recovery_epoch: None,
+            EntryKind::File | EntryKind::Symlink => {
+                let host = canonical_to_host(&self.central_root, &path);
+                let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
+                let want_hash = new.content_hash;
+                let kind = new.kind;
+                self.pending.track(
+                    (peer, checkout_id.clone(), path.clone()),
+                    checkout_id.clone(),
+                    path.clone(),
+                    new,
+                    MasterPendingMeta {
+                        basis,
+                        origin: Origin::Slave {
+                            slave: session.slave,
+                            checkout,
                         },
-                        Instant::now(),
-                    );
-                    if skip_live || kind != EntryKind::File {
-                        return Ok(AnnouncePlan::Reply(Reply::Send(
-                            ProtocolMessage::SignatureRequest {
-                                checkout_id,
-                                path,
-                                want_hash,
-                                signature: Vec::new(),
-                            },
-                        )));
-                    }
-                    return Ok(AnnouncePlan::Signature(SignatureJob {
-                        checkout_id,
-                        path,
-                        want_hash,
-                        kind,
-                        host,
-                        skip_live,
-                    }));
+                        previous: current,
+                        recovery_epoch: None,
+                    },
+                    Instant::now(),
+                );
+                if skip_live || kind != EntryKind::File {
+                    return Ok(AnnouncePlan::Reply(Reply::Send(
+                        ProtocolMessage::SignatureRequest {
+                            checkout_id,
+                            path,
+                            want_hash,
+                            signature: Vec::new(),
+                        },
+                    )));
                 }
-                ContentBytes::Whole(body) => {
-                    self.pending
-                        .remove(&(peer, checkout_id.clone(), path.clone()));
-                    self.publish_with(&path, &new, |root| {
-                        apply::replace_live(root, &path, &new, &body, current.as_ref())
-                    })?;
-                }
-            },
+                return Ok(AnnouncePlan::Signature(SignatureJob {
+                    checkout_id,
+                    path,
+                    want_hash,
+                    kind,
+                    host,
+                    skip_live,
+                }));
+            }
         }
 
         let committed = file_node(&new);
@@ -1068,9 +905,6 @@ impl<C: ContentHook> Master<C> {
         path: CanonicalPath,
         basis: FileNode,
     ) -> Result<ProtocolMessage, MasterError> {
-        if self.overlaps_wipe(&path) {
-            return Ok(ProtocolMessage::error("wiping", path.as_str()));
-        }
         match self.classify_delete(peer, checkout_id, path, basis)? {
             DeleteClass::Reply(msg) => Ok(msg),
             DeleteClass::Accepted {
@@ -1079,17 +913,24 @@ impl<C: ContentHook> Master<C> {
                 accept,
                 origin,
             } => {
-                apply::remove_live(&self.central_root, &path)?;
-                self.commit(&origin, &path, None, Some(&previous))?;
+                let trash = apply::trash_live(&self.central_root, &path)?;
+                if let Err(err) = self.commit(&origin, &path, None, Some(&previous)) {
+                    if let Some(trash) = trash.as_deref() {
+                        apply::restore_trash(&self.central_root, &path, trash);
+                    }
+                    return Err(err);
+                }
+                if let Some(trash) = trash {
+                    apply::remove_trash(&trash)?;
+                }
                 Ok(accept)
             }
         }
     }
 
-    /// Accept a slave delete in the index and leave the live tree for the caller.
-    ///
-    /// `Later` means `path` overlaps a reclaim already in progress. The caller
-    /// retries the same `Delete` after [`Master::finish_wipe`].
+    /// Atomically move the live entry into `.arborsync-tmp/` (crash-durable before
+    /// the index commit), commit the delete, and return any isolated trash path
+    /// for asynchronous reclamation via [`reclaim_trash`].
     pub fn prepare_delete(
         &mut self,
         peer: [u8; 32],
@@ -1106,13 +947,6 @@ impl<C: ContentHook> Master<C> {
                 basis,
             },
         );
-        if self.overlaps_wipe(&path) {
-            return Ok(PreparedDelete::Later {
-                checkout_id,
-                path,
-                basis,
-            });
-        }
         match self.classify_delete(peer, checkout_id, path, basis)? {
             DeleteClass::Reply(msg) => {
                 self.record_reply(slave.as_deref(), &Reply::Send(msg.clone()));
@@ -1124,41 +958,22 @@ impl<C: ContentHook> Master<C> {
                 accept,
                 origin,
             } => {
-                self.wipes.start(path.clone());
+                let trash = apply::trash_live(&self.central_root, &path)?;
                 if let Err(err) = self.commit(&origin, &path, None, Some(&previous)) {
-                    self.wipes.finish(&path);
-                    self.wipe_ready.notify_waiters();
+                    if let Some(trash) = trash.as_deref() {
+                        apply::restore_trash(&self.central_root, &path, trash);
+                    }
                     return Err(err);
                 }
                 self.record_reply(slave.as_deref(), &Reply::Send(accept.clone()));
-                Ok(PreparedDelete::Reclaim {
-                    reply: accept,
-                    root: self.central_root.clone(),
-                    path,
+                Ok(match trash {
+                    Some(trash) => PreparedDelete::Reclaim {
+                        reply: accept,
+                        trash,
+                    },
+                    None => PreparedDelete::Reply(accept),
                 })
             }
-        }
-    }
-
-    pub fn finish_wipe(&mut self, path: &CanonicalPath) {
-        self.wipes.finish(path);
-        self.wipe_ready.notify_waiters();
-    }
-
-    pub fn overlaps_wipe(&self, path: &CanonicalPath) -> bool {
-        self.wipes.overlaps(path)
-    }
-
-    fn inside_wipe(&self, path: &CanonicalPath) -> bool {
-        self.wipes.covers(path)
-    }
-
-    fn event_inside_wipe(&self, event: &LocalEvent) -> bool {
-        match event {
-            LocalEvent::Changed(path) | LocalEvent::Metadata(path) | LocalEvent::Removed(path) => {
-                self.inside_wipe(path)
-            }
-            LocalEvent::Renamed { from, to } => self.inside_wipe(from) || self.inside_wipe(to),
         }
     }
 
@@ -1267,7 +1082,26 @@ impl<C: ContentHook> Master<C> {
                 current: current.cloned(),
             }));
         }
+        if self.has_non_dir_ancestor(path)? {
+            return Ok(Some(ProtocolMessage::CasReject {
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
+                current: current.cloned(),
+            }));
+        }
         Ok(None)
+    }
+
+    pub(super) fn has_non_dir_ancestor(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
+        for anc in path.ancestors() {
+            if anc.as_str() == "/" {
+                continue;
+            }
+            if self.meta(&anc)?.is_some_and(|m| m.kind != EntryKind::Dir) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn live_checkout(
@@ -1301,13 +1135,8 @@ impl<C: ContentHook> Master<C> {
         &mut self,
         changes: impl IntoIterator<Item = index::LeafChange<'a>>,
     ) -> Result<(), MasterError> {
-        index::commit_leaves_with(
-            &self.store,
-            &CheckoutId::master(),
-            changes,
-            &mut self.dirs,
-        )
-        .map_err(MasterError::index)
+        index::commit_leaves(&self.store, &CheckoutId::master(), changes)
+            .map_err(MasterError::index)
     }
 
     fn rename_index(
@@ -1317,14 +1146,13 @@ impl<C: ContentHook> Master<C> {
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
     ) -> Result<(), MasterError> {
-        index::rename_subtree_with(
+        index::rename_subtree(
             &self.store,
             &CheckoutId::master(),
             from,
             to,
             to_new,
             last_synced,
-            &mut self.dirs,
         )
         .map_err(MasterError::index)
     }
@@ -1369,6 +1197,7 @@ impl<C: ContentHook> Master<C> {
     fn index_ancestors(&mut self, path: &CanonicalPath) -> Result<(), MasterError> {
         let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
         ancestors.reverse();
+        let mut missing: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
         for dir in ancestors {
             if self.meta(&dir)?.is_some() {
                 continue;
@@ -1379,7 +1208,18 @@ impl<C: ContentHook> Master<C> {
             else {
                 continue;
             };
-            self.write_index(&dir, Some(&found), index::LastSynced::AdoptLeaf)?;
+            missing.push((dir, found));
+        }
+        if !missing.is_empty() {
+            let changes: Vec<index::LeafChange<'_>> = missing
+                .iter()
+                .map(|(dir, found)| index::LeafChange {
+                    path: dir,
+                    meta: Some(found),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                })
+                .collect();
+            self.write_indexes(changes)?;
         }
         Ok(())
     }
@@ -1401,8 +1241,8 @@ impl<C: ContentHook> Master<C> {
     }
 }
 
-pub fn reclaim_tree(root: &Path, path: &CanonicalPath) -> Result<(), MasterError> {
-    apply::remove_live(root, path)?;
+pub fn reclaim_trash(trash: &Path) -> Result<(), MasterError> {
+    apply::remove_trash(trash)?;
     Ok(())
 }
 
@@ -1434,23 +1274,20 @@ mod tests {
 
         let store = mem_store();
         let ck = CheckoutId::master();
-        let mut cache = index::DirChildren::default();
-        index::commit_leaf_with(
+        index::commit_leaf(
             &store,
             &ck,
             &src,
             Some(&src_meta),
             index::LastSynced::AdoptLeaf,
-            &mut cache,
         )
         .unwrap();
-        index::commit_leaf_with(
+        index::commit_leaf(
             &store,
             &ck,
             &file_path,
             Some(&file_meta),
             index::LastSynced::AdoptLeaf,
-            &mut cache,
         )
         .unwrap();
         let good = store.get_dir_node(&ck, &src).unwrap().unwrap();
@@ -1474,12 +1311,7 @@ mod tests {
             public_keys: vec![format_hex_key(&[0xA1; 32])],
             allowed_prefixes: vec!["/src".into()],
         }]);
-        let master = Master::open(
-            LoadedMaster::load(&cfg_path).unwrap(),
-            store,
-            MemoryContent::new(),
-        )
-        .unwrap();
+        let master = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
         assert_eq!(master.store.get_dir_node(&ck, &src).unwrap(), Some(good));
     }
 }

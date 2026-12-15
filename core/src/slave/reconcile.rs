@@ -1,8 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::time::Instant;
 
-use crate::apply::{self, ContentHook};
+use crate::apply;
 use crate::crawl::{
     DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked,
 };
@@ -13,14 +12,14 @@ use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::{
     CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
 };
-use crate::protocol::{ProtocolMessage, RestoreEpoch};
+use crate::protocol::ProtocolMessage;
 use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
 
 use super::outbound::{DirtyMode, LockKind};
 use super::{Reply, Slave, SlaveError, is_reserved};
 
-impl<C: ContentHook> Slave<C> {
+impl Slave {
     pub fn crawl_pending(&self) -> bool {
         self.crawl.pending()
     }
@@ -63,7 +62,7 @@ impl<C: ContentHook> Slave<C> {
     pub fn abort_rescan(&mut self, checkout_id: &str) {
         self.crawl.drop_rescan(checkout_id);
         self.hashing
-            .retain(|key, _| !matches!(key, HashKey::Checkout { id, .. } if id == checkout_id));
+            .retain(|key| !matches!(key, HashKey::Checkout { id, .. } if id == checkout_id));
         let mut dropped = Vec::new();
         self.pending_hash.retain(|need| match &need.key {
             HashKey::Checkout { id, path } if id == checkout_id => {
@@ -210,7 +209,6 @@ impl<C: ContentHook> Slave<C> {
             // The listing then never opens that parent, so a slave-only file stays
             // put until this rescan finishes. Rewrite those hashes before the report.
             index::repair_dir_nodes(&self.store, &ck, &central).map_err(SlaveError::index)?;
-            self.dirs.remove(&ck);
             self.start_rescan(id)?;
         }
         let plan = self.step_crawl(STEP_BUDGET)?;
@@ -243,79 +241,6 @@ impl<C: ContentHook> Slave<C> {
             if !self.is_central_covered_by_recovery(id) {
                 out.push(self.root_report(id, &ck, &central)?);
             }
-            out.extend(self.epoch_reports(id, &central, &ck)?);
-        }
-        Ok(out)
-    }
-
-    pub(super) fn on_restore_epochs(
-        &mut self,
-        epochs: Vec<RestoreEpoch>,
-    ) -> Result<Reply, SlaveError> {
-        let ids = self.sorted_checkout_ids();
-        for id in &ids {
-            let (ck, central) = self.checkout_id_central(id)?;
-            let mut kept = Vec::new();
-            for epoch in &epochs {
-                if !central.covers(&epoch.prefix) && !epoch.prefix.covers(&central) {
-                    continue;
-                }
-                if self.is_source_shielded(id, &epoch.prefix) {
-                    continue;
-                }
-                let stored = self
-                    .store
-                    .applied_epoch(&ck, &epoch.prefix)
-                    .map_err(SlaveError::index)?;
-                if stored.is_none_or(|generation| epoch.generation > generation) {
-                    kept.push(epoch.clone());
-                }
-            }
-            self.checkout_mut(id)?.unapplied_epochs = kept;
-        }
-        if !self.subscribed {
-            return Ok(Reply::Send(Vec::new()));
-        }
-        let mut out = Vec::new();
-        for id in &ids {
-            let (ck, central, unapplied) = {
-                let checkout = self.checkout(id)?;
-                (
-                    checkout.id.clone(),
-                    checkout.central.clone(),
-                    checkout.unapplied_epochs.clone(),
-                )
-            };
-            let mut reported = HashSet::new();
-            for epoch in &unapplied {
-                let report_path = if central.covers(&epoch.prefix) {
-                    &epoch.prefix
-                } else {
-                    &central
-                };
-                if reported.insert(report_path.clone()) {
-                    out.push(self.root_report(id, &ck, report_path)?);
-                }
-            }
-        }
-        Ok(Reply::Send(out))
-    }
-
-    fn epoch_reports(
-        &self,
-        checkout_id: &str,
-        central: &CanonicalPath,
-        ck: &CheckoutId,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = Vec::new();
-        let Some(checkout) = self.checkouts.get(checkout_id) else {
-            return Ok(out);
-        };
-        for epoch in &checkout.unapplied_epochs {
-            if epoch.prefix == *central || !central.covers(&epoch.prefix) {
-                continue;
-            }
-            out.push(self.root_report(checkout_id, ck, &epoch.prefix)?);
         }
         Ok(out)
     }
@@ -341,27 +266,14 @@ impl<C: ContentHook> Slave<C> {
         }
         if self.checkouts.get(checkout_id).is_some_and(|checkout| {
             checkout
-                .unapplied_epochs
+                .recovery_fences
                 .iter()
-                .any(|epoch| epoch.prefix.covers(path))
-                || checkout
-                    .recovery_fences
-                    .iter()
-                    .any(|fence| fence.prefix.covers(path))
+                .any(|fence| fence.prefix.covers(path))
         }) {
             TreeAuthority::Restore
         } else {
             TreeAuthority::Steady
         }
-    }
-
-    pub(super) fn overlaps_unapplied_epoch(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts.get(checkout_id).is_some_and(|checkout| {
-            checkout
-                .unapplied_epochs
-                .iter()
-                .any(|epoch| epoch.prefix.covers(path) || path.covers(&epoch.prefix))
-        })
     }
 
     pub(super) fn on_root_ack(
@@ -370,31 +282,8 @@ impl<C: ContentHook> Slave<C> {
         path: CanonicalPath,
         matched: bool,
     ) -> Result<Reply, SlaveError> {
-        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        let (_ck, central) = self.checkout_id_central(checkout_id)?;
         if matched {
-            if self.crawl.rescanning(checkout_id) {
-                return Ok(Reply::Send(Vec::new()));
-            }
-            let completed = {
-                let checkout = self.checkout_mut(checkout_id)?;
-                let mut done = Vec::new();
-                checkout.unapplied_epochs.retain(|epoch| {
-                    let covered = path.covers(&epoch.prefix)
-                        || (path == central && epoch.prefix.covers(&central));
-                    if covered {
-                        done.push(epoch.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                done
-            };
-            for epoch in completed {
-                self.store
-                    .put_applied_epoch(&ck, &epoch.prefix, epoch.generation)
-                    .map_err(SlaveError::index)?;
-            }
             return Ok(Reply::Send(Vec::new()));
         }
         if let Some(msgs) = self.handle_recovery_root_ack_mismatch(checkout_id, &path)? {
@@ -665,7 +554,6 @@ impl<C: ContentHook> Slave<C> {
             index::commit_leaves(&self.store, &walk.ck, changes).map_err(SlaveError::index)?;
             index::repair_dir_nodes(&self.store, &walk.ck, &walk.central)
                 .map_err(SlaveError::index)?;
-            self.dirs.remove(&walk.ck);
         }
         let checkout_id = walk.checkout_id;
         let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;
@@ -794,11 +682,8 @@ impl<C: ContentHook> Slave<C> {
                     self.ensure_local_dir(checkout_id, &child_path)?;
                     self.clear_convergence_cache(checkout_id);
                 } else {
-                    self.pending_pulls.insert(
-                        (checkout_id.into(), child_path.clone()),
-                        (),
-                        Instant::now(),
-                    );
+                    self.pending_pulls
+                        .insert((checkout_id.into(), child_path.clone()));
                 }
                 plan.send.push(dir_list_request(checkout_id, child_path));
             }
@@ -934,9 +819,7 @@ impl<C: ContentHook> Slave<C> {
     }
 }
 
-fn into_slave_walk_err<E: std::error::Error + Send + Sync + 'static>(
-    err: WalkError<E>,
-) -> SlaveError {
+fn into_slave_walk_err(err: WalkError<crate::storage::RedbStoreError>) -> SlaveError {
     match err {
         WalkError::Io { path, source } => SlaveError::Io { path, source },
         WalkError::Index(err) => SlaveError::index(err),

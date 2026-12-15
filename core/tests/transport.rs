@@ -2,42 +2,25 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use arborsync_core::LoadedMaster;
-use arborsync_core::bottleneck::{Gauge, Stage};
 use arborsync_core::config::{MasterTransport, SlaveAcl, TransportKind};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::keys::{format_hex_key, public_from_secret, write_static_key};
-use arborsync_core::master::{Master, MemoryContent, Reply};
+use arborsync_core::master::{Master, Reply};
 use arborsync_core::meta::{FileMetadata, hash_bytes};
 use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage, encode_control};
 use arborsync_core::slave::Slave;
-use arborsync_core::test_support::{SyncSandbox, mem_store, p};
+use arborsync_core::test_support::{MemoryContent, SyncSandbox, mem_store, p};
 use arborsync_core::transfer::BulkTransfer;
 use arborsync_core::transport::{
-    self, AttemptLimiter, SessionFrame, client_endpoint, client_endpoint_with, connect, listen,
-    listen_with,
+    self, AttemptLimiter, client_endpoint, client_endpoint_with, connect, listen, listen_with,
 };
 
 fn write_key(dir: &std::path::Path, name: &str) -> [u8; 32] {
     write_static_key(dir.join(name)).unwrap()
 }
 
-fn gauge() -> Gauge {
-    Gauge {
-        seq: 7,
-        stage: Some(Stage::FulfillParked),
-        age_ms: 41_000,
-        depth: 3,
-        parked: 3,
-        sending: 1,
-        pending: 118,
-    }
-}
-
 async fn read_file(recv: &mut transport::ControlReader) -> ProtocolMessage {
-    match transport::read_frame(recv).await.unwrap() {
-        SessionFrame::File(msg) => msg,
-        other => panic!("expected File frame, got {other:?}"),
-    }
+    transport::read_frame(recv).await.unwrap()
 }
 
 #[test]
@@ -102,7 +85,7 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
         allowed_prefixes: vec!["/src".into()],
     }]);
     let master_cfg = LoadedMaster::load(sandbox.master_config_path()).unwrap();
-    let mut master = Master::open(master_cfg, mem_store(), MemoryContent::new()).unwrap();
+    let mut master = Master::open(master_cfg, mem_store()).unwrap();
 
     let local = sandbox.add_checkout("dev-alice", "src");
     let slave_cfg = sandbox.write_slave_config(
@@ -117,7 +100,6 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
     let mut slave = Slave::open(
         arborsync_core::LoadedSlave::load(&slave_cfg).unwrap(),
         mem_store(),
-        MemoryContent::new(),
     )
     .unwrap();
 
@@ -136,7 +118,7 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
     let conn = connect(&client, addr).await.unwrap();
     slave.pin_check(transport::peer_static_key(&conn).unwrap()).unwrap();
     let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
-    transport::write_frame(&mut send, &SessionFrame::File(slave.subscribe()))
+    transport::write_frame(&mut send, &slave.subscribe())
         .await
         .unwrap();
 
@@ -147,7 +129,7 @@ async fn subscribe_over_xx_acks_a_pinned_slave() {
             assert_eq!(checkouts[0].id, "src");
             transport::write_frame(
                 &mut server_send,
-                &SessionFrame::File(ProtocolMessage::SubscribeAck { checkouts }),
+                &ProtocolMessage::SubscribeAck { checkouts },
             )
             .await
             .unwrap();
@@ -216,9 +198,9 @@ async fn quic_bulk_two_megabytes_after_control_open() {
         let _ = read_file(&mut recv).await;
         transport::write_frame(
             &mut send,
-            &SessionFrame::File(ProtocolMessage::Disconnect {
+            &ProtocolMessage::Disconnect {
                 reason: "ack".into(),
-            }),
+            },
         )
         .await
         .unwrap();
@@ -229,9 +211,9 @@ async fn quic_bulk_two_megabytes_after_control_open() {
     let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
     transport::write_frame(
         &mut send,
-        &SessionFrame::File(ProtocolMessage::Disconnect {
+        &ProtocolMessage::Disconnect {
             reason: "hi".into(),
-        }),
+        },
     )
     .await
     .unwrap();
@@ -374,54 +356,7 @@ async fn quic_control_survives_select_cancel_mid_frame() {
         .expect("control read timed out")
         .unwrap()
         .unwrap();
-    assert_eq!(got, SessionFrame::File(msg));
-}
-
-#[tokio::test]
-async fn quic_datagram_roundtrip_carries_a_gauge() {
-    let dir = tempfile::tempdir().unwrap();
-    write_key(dir.path(), "master.key");
-    write_key(dir.path(), "slave.key");
-    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
-    let slave_secret = arborsync_core::read_static_key(dir.path().join("slave.key")).unwrap();
-
-    let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
-    let addr = server.local_addr().unwrap();
-    let client = client_endpoint(addr, &slave_secret).unwrap();
-    let incoming = tokio::spawn(async move {
-        let connecting = server.accept().await.expect("accept");
-        connecting.await.expect("handshake")
-    });
-    let client_conn = connect(&client, addr).await.unwrap();
-    let server_conn = incoming.await.unwrap();
-
-    assert!(transport::send_datagram(&client_conn, &gauge().encode()));
-    let frame = tokio::time::timeout(Duration::from_secs(5), transport::recv_datagram(&server_conn))
-        .await
-        .expect("datagram");
-    assert_eq!(Gauge::decode(&frame), Some(gauge()));
-}
-
-#[tokio::test]
-async fn a_frame_too_large_for_the_path_is_refused_without_an_error() {
-    let dir = tempfile::tempdir().unwrap();
-    write_key(dir.path(), "master.key");
-    write_key(dir.path(), "slave.key");
-    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
-    let slave_secret = arborsync_core::read_static_key(dir.path().join("slave.key")).unwrap();
-
-    let server = listen(SocketAddr::from(([127, 0, 0, 1], 0)), &master_secret).unwrap();
-    let addr = server.local_addr().unwrap();
-    let client = client_endpoint(addr, &slave_secret).unwrap();
-    let incoming = tokio::spawn(async move {
-        let connecting = server.accept().await.expect("accept");
-        connecting.await.expect("handshake")
-    });
-    let client_conn = connect(&client, addr).await.unwrap();
-    let _server_conn = incoming.await.unwrap();
-
-    let oversized = vec![0u8; 64 * 1024];
-    assert!(!transport::send_datagram(&client_conn, &oversized));
+    assert_eq!(got, msg);
 }
 
 #[tokio::test]
@@ -721,7 +656,7 @@ async fn tcp_subscribe_over_xx_acks_a_pinned_slave() {
         allowed_prefixes: vec!["/src".into()],
     }]);
     let master_cfg = LoadedMaster::load(sandbox.master_config_path()).unwrap();
-    let mut master = Master::open(master_cfg, mem_store(), MemoryContent::new()).unwrap();
+    let mut master = Master::open(master_cfg, mem_store()).unwrap();
 
     let local = sandbox.add_checkout("dev-alice", "src");
     let slave_cfg = sandbox.write_slave_config(
@@ -736,7 +671,6 @@ async fn tcp_subscribe_over_xx_acks_a_pinned_slave() {
     let mut slave = Slave::open(
         arborsync_core::LoadedSlave::load(&slave_cfg).unwrap(),
         mem_store(),
-        MemoryContent::new(),
     )
     .unwrap();
 
@@ -762,7 +696,7 @@ async fn tcp_subscribe_over_xx_acks_a_pinned_slave() {
         .pin_check(transport::peer_static_key(&conn).unwrap())
         .unwrap();
     let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
-    transport::write_frame(&mut send, &SessionFrame::File(slave.subscribe()))
+    transport::write_frame(&mut send, &slave.subscribe())
         .await
         .unwrap();
 
@@ -773,7 +707,7 @@ async fn tcp_subscribe_over_xx_acks_a_pinned_slave() {
             assert_eq!(checkouts[0].id, "src");
             transport::write_frame(
                 &mut server_send,
-                &SessionFrame::File(ProtocolMessage::SubscribeAck { checkouts }),
+                &ProtocolMessage::SubscribeAck { checkouts },
             )
             .await
             .unwrap();
@@ -978,43 +912,7 @@ async fn tcp_control_survives_select_cancel_mid_frame() {
         .expect("control read timed out")
         .unwrap()
         .unwrap();
-    assert_eq!(got, SessionFrame::File(msg));
-}
-
-#[tokio::test]
-async fn tcp_datagram_roundtrip_and_oversized_refusal() {
-    let dir = tempfile::tempdir().unwrap();
-    write_key(dir.path(), "master.key");
-    write_key(dir.path(), "slave.key");
-    let master_secret = arborsync_core::read_static_key(dir.path().join("master.key")).unwrap();
-    let slave_secret = arborsync_core::read_static_key(dir.path().join("slave.key")).unwrap();
-
-    let server = listen_with(
-        TransportKind::Tcp,
-        SocketAddr::from(([127, 0, 0, 1], 0)),
-        &master_secret,
-    )
-    .unwrap();
-    let addr = server.local_addr().unwrap();
-    let client = client_endpoint_with(TransportKind::Tcp, addr, &slave_secret).unwrap();
-    let incoming = tokio::spawn(async move {
-        let connecting = server.accept().await.expect("accept");
-        connecting.await.expect("handshake")
-    });
-    let client_conn = connect(&client, addr).await.unwrap();
-    let server_conn = incoming.await.unwrap();
-
-    assert!(transport::send_datagram(&client_conn, &gauge().encode()));
-    let frame = tokio::time::timeout(
-        Duration::from_secs(5),
-        transport::recv_datagram(&server_conn),
-    )
-    .await
-    .expect("datagram");
-    assert_eq!(Gauge::decode(&frame), Some(gauge()));
-
-    let oversized = vec![0u8; 64 * 1024];
-    assert!(!transport::send_datagram(&client_conn, &oversized));
+    assert_eq!(got, msg);
 }
 
 #[tokio::test]
@@ -1394,9 +1292,9 @@ async fn tcp_concurrent_bidirectional_bulk_and_control_never_deadlocks() {
             for i in 0..20 {
                 transport::write_frame(
                     &mut client_ctrl_tx,
-                    &SessionFrame::File(ProtocolMessage::Disconnect {
+                    &ProtocolMessage::Disconnect {
                         reason: format!("c-{i}"),
-                    }),
+                    },
                 )
                 .await
                 .unwrap();
@@ -1421,9 +1319,9 @@ async fn tcp_concurrent_bidirectional_bulk_and_control_never_deadlocks() {
                 );
                 transport::write_frame(
                     &mut server_ctrl_tx,
-                    &SessionFrame::File(ProtocolMessage::Disconnect {
+                    &ProtocolMessage::Disconnect {
                         reason: format!("s-{i}"),
-                    }),
+                    },
                 )
                 .await
                 .unwrap();
@@ -1538,9 +1436,9 @@ async fn dual_listener_accepts_both_quic_and_tcp_clients_concurrently() {
                 let msg = read_file(&mut recv).await;
                 transport::write_frame(
                     &mut send,
-                    &SessionFrame::File(ProtocolMessage::Disconnect {
+                    &ProtocolMessage::Disconnect {
                         reason: format!("ack-{kind}"),
-                    }),
+                    },
                 )
                 .await
                 .unwrap();
@@ -1575,9 +1473,9 @@ async fn dual_listener_accepts_both_quic_and_tcp_clients_concurrently() {
         let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
         transport::write_frame(
             &mut send,
-            &SessionFrame::File(ProtocolMessage::Disconnect {
+            &ProtocolMessage::Disconnect {
                 reason: label.into(),
-            }),
+            },
         )
         .await
         .unwrap();

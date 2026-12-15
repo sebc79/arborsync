@@ -1,11 +1,11 @@
 //! Shared pending bulk-apply tracking, retry, and verification state machine
 //! used by both [`crate::master::Master`] and [`crate::slave::Slave`].
 
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::Instant;
 
 use crate::apply::{ApplyBulkOutcome, VerifiedContent};
-use crate::bottleneck::{Stage, Wait, Waiting};
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
@@ -39,13 +39,13 @@ pub(crate) enum FinishDecision<K, M> {
 }
 
 pub(crate) struct BulkApplyTracker<K, M> {
-    waiting: Waiting<K, PendingEntry<M>>,
+    waiting: HashMap<K, PendingEntry<M>>,
 }
 
 impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     pub(crate) fn new() -> Self {
         Self {
-            waiting: Waiting::new(Stage::OriginBytes),
+            waiting: HashMap::new(),
         }
     }
 
@@ -68,7 +68,6 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                 retried: false,
                 asked_at: now,
             },
-            now,
         );
     }
 
@@ -173,17 +172,6 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.waiting.keys()
-    }
-
-    pub(crate) fn oldest(&self) -> Option<Wait> {
-        self.waiting.oldest()
-    }
-
-    pub(crate) fn oldest_where(
-        &self,
-        matches: impl FnMut(&K, &PendingEntry<M>) -> bool,
-    ) -> Option<Wait> {
-        self.waiting.oldest_where(matches)
     }
 }
 

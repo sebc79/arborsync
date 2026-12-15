@@ -33,19 +33,6 @@ impl EpochId {
         &self.0
     }
 
-    /// Deterministic migration ID for a legacy `restore_epochs` row so an
-    /// upgraded master assigns a stable ID to pre-existing sealed restores.
-    pub fn legacy_migration(prefix: &CanonicalPath, generation: u64) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"arborsync-legacy-restore-epoch-v1\0");
-        hasher.update(prefix.as_str().as_bytes());
-        hasher.update(&generation.to_le_bytes());
-        let hash = hasher.finalize();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&hash.as_bytes()[..16]);
-        Self(out)
-    }
-
     pub fn to_hex(self) -> String {
         encode_hex(&self.0)
     }
@@ -98,6 +85,12 @@ pub struct SealedEpoch {
 /// Persisted per-prefix recovery record on the master.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MasterRecoveryMark {
+    /// Offline `arborsync restore` in flight; master refuses to start until
+    /// re-run completes or the mark is explicitly cleared.
+    Replacing {
+        seq: u64,
+        epoch_id: EpochId,
+    },
     Recovering {
         seq: u64,
         epoch_id: EpochId,
@@ -115,20 +108,24 @@ pub enum MasterRecoveryMark {
 impl MasterRecoveryMark {
     pub fn seq(&self) -> u64 {
         match self {
-            Self::Recovering { seq, .. } => *seq,
+            Self::Replacing { seq, .. } | Self::Recovering { seq, .. } => *seq,
             Self::Sealed(s) => s.seq,
         }
     }
 
     pub fn epoch_id(&self) -> EpochId {
         match self {
-            Self::Recovering { epoch_id, .. } => *epoch_id,
+            Self::Replacing { epoch_id, .. } | Self::Recovering { epoch_id, .. } => *epoch_id,
             Self::Sealed(s) => s.epoch_id,
         }
     }
 
     pub fn is_recovering(&self) -> bool {
         matches!(self, Self::Recovering { .. })
+    }
+
+    pub fn is_replacing(&self) -> bool {
+        matches!(self, Self::Replacing { .. })
     }
 }
 
@@ -356,18 +353,5 @@ mod tests {
         assert!(valid_token(&t1));
         assert!(!valid_token(""));
         assert!(!valid_token("bad token"));
-    }
-
-    #[test]
-    fn legacy_migration_id_is_deterministic() {
-        let p = CanonicalPath::parse("/src").unwrap();
-        assert_eq!(
-            EpochId::legacy_migration(&p, 3),
-            EpochId::legacy_migration(&p, 3)
-        );
-        assert_ne!(
-            EpochId::legacy_migration(&p, 3),
-            EpochId::legacy_migration(&p, 4)
-        );
     }
 }

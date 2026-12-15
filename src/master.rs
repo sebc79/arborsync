@@ -1,30 +1,30 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use arborsync_core::ReloadError;
 use arborsync_core::control::{self, MasterControlReq, MasterControlResp};
-use arborsync_core::hashing::HashNeed;
+use arborsync_core::hashing::{HashKey, HashNeed};
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::master::{
-    AnnouncePlan, ApplyBulkPlan, ContentHook, FulfillPlan, Master, MasterError, PreparedDelete,
-    Reply, StartRecoveryRequest, WholeFileLater, reclaim_tree, survey_central,
+    AnnouncePlan, ApplyBulkPlan, FulfillPlan, Master, MasterError, PreparedDelete, Reply,
+    StartRecoveryRequest, reclaim_trash, survey_central,
 };
 use arborsync_core::path::host_to_canonical;
-use arborsync_core::peers::report_period;
 use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::recovery::{EpochId, RecoveryPreview};
 use arborsync_core::transfer::{PreparedFulfill, SignatureJob};
 use arborsync_core::transport::{
-    self, AttemptLimiter, Connection, Incoming, SendStream, SessionFrame, TransportError,
+    self, AttemptLimiter, Connection, Incoming, SendStream, TransportError,
     copy_bulk_body_async, listen_with, read_bulk_header,
 };
-use arborsync_core::LoadedMaster;
-use tokio::sync::{Notify, Semaphore};
+use arborsync_core::{LoadedMaster, ReloadError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
+use crate::actor::Actor;
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
@@ -37,7 +37,31 @@ const MAX_PREAUTH_ACCEPTS: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
-type SharedMaster = Arc<Mutex<Master<WholeFileLater>>>;
+struct MasterActorState {
+    master: Master,
+    preview_waiters: HashMap<EpochId, oneshot::Sender<RecoveryPreview>>,
+}
+
+impl MasterActorState {
+    fn new(master: Master) -> Self {
+        Self {
+            master,
+            preview_waiters: HashMap::new(),
+        }
+    }
+
+    fn deliver_preview_if_ready(&mut self, preview_id: EpochId) {
+        if let Some(waiter) = self.preview_waiters.remove(&preview_id) {
+            if let Some(preview) = self.master.take_recovery_preview(preview_id) {
+                let _ = waiter.send(preview);
+            } else {
+                self.preview_waiters.insert(preview_id, waiter);
+            }
+        }
+    }
+}
+
+type MasterHandle = Actor<MasterActorState>;
 
 struct ControlSocketGuard {
     socket: PathBuf,
@@ -134,17 +158,17 @@ impl SessionTable {
     }
 }
 
-struct SessionGuard<C: ContentHook = WholeFileLater> {
+struct SessionGuard {
     sessions: Arc<Mutex<SessionTable>>,
-    master: Arc<Mutex<Master<C>>>,
+    master: MasterHandle,
     session_id: u64,
     peer: [u8; 32],
 }
 
-impl<C: ContentHook> SessionGuard<C> {
+impl SessionGuard {
     fn new(
         sessions: Arc<Mutex<SessionTable>>,
-        master: Arc<Mutex<Master<C>>>,
+        master: MasterHandle,
         session_id: u64,
         peer: [u8; 32],
     ) -> Self {
@@ -157,14 +181,15 @@ impl<C: ContentHook> SessionGuard<C> {
     }
 }
 
-impl<C: ContentHook> Drop for SessionGuard<C> {
+impl Drop for SessionGuard {
     fn drop(&mut self) {
         if let Ok(mut table) = self.sessions.lock() {
             table.remove(self.session_id);
         }
-        if let Ok(mut master) = self.master.lock() {
-            master.detach_session(self.session_id, self.peer);
-        }
+        let session_id = self.session_id;
+        let peer = self.peer;
+        self.master
+            .send(move |st| st.master.detach_session(session_id, peer));
     }
 }
 
@@ -186,15 +211,25 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let transport_kind = cfg.transport();
     let max_attempts = cfg.max_connection_attempts_per_minute();
 
-    let master = Arc::new(Mutex::new(Master::open(cfg, store, WholeFileLater)?));
+    let (master, _actor_thread) =
+        Actor::spawn("master-actor", MasterActorState::new(Master::open(cfg, store)?));
+    let (socket, mode, workers, workers_spec, central_root, status_every) = master
+        .call(|st| {
+            (
+                st.master.control_socket().to_path_buf(),
+                st.master.control_socket_mode(),
+                st.master.tune().hashing_workers().get(),
+                st.master.tune().hashing_workers_spec().to_string(),
+                st.master.central_root().to_path_buf(),
+                st.master.status_interval_seconds(),
+            )
+        })
+        .await;
+
     let _control_socket = {
-        let guard = master.lock().expect("master");
-        let socket = guard.control_socket().to_path_buf();
-        let mode = guard.control_socket_mode();
-        drop(guard);
-        let ctrl_master = Arc::clone(&master);
+        let ctrl_master = master.clone();
         match control::serve_control(socket.clone(), mode, move |req| {
-            handle_master_control(Arc::clone(&ctrl_master), req)
+            handle_master_control(ctrl_master.clone(), req)
         }) {
             Ok(task) => Some(ControlSocketGuard { socket, task }),
             Err(err) => {
@@ -203,19 +238,12 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
             }
         }
     };
-    {
-        let guard = master.lock().expect("master");
-        log::info!(
-            "tune hashing.workers={} from={}",
-            guard.tune().hashing_workers().get(),
-            guard.tune().hashing_workers_spec()
-        );
-    }
+    log::info!("tune hashing.workers={workers} from={workers_spec}");
     let endpoint = listen_with(transport_kind, listen_addr, &secret)?;
     log::info!("master transport {transport_kind}");
     log::info!(
         "master watching {} and listening on {}",
-        master.lock().expect("master").central_root().display(),
+        central_root.display(),
         endpoint.local_addr()?
     );
 
@@ -227,12 +255,13 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let watch_thread = std::thread::spawn(move || {
         let mut rescan_on_arm = true;
         loop {
-            let (debounce, rescan_every) = {
-                let guard = watched.lock().expect("master");
+            let Some((debounce, rescan_every)) = watched.call_blocking(|st| {
                 (
-                    Duration::from_millis(guard.watcher_debounce_ms()),
-                    Duration::from_secs(guard.rescan_interval_seconds()),
+                    Duration::from_millis(st.master.watcher_debounce_ms()),
+                    Duration::from_secs(st.master.rescan_interval_seconds()),
                 )
+            }) else {
+                return;
             };
             match watch_central(
                 &watched,
@@ -264,10 +293,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let sessions = Arc::new(Mutex::new(SessionTable::default()));
     let preauth_sem = Arc::new(Semaphore::new(MAX_PREAUTH_ACCEPTS));
     let mut reload = ReloadTrigger::new(config_path.clone())?;
-    let status_every = master.lock().expect("master").status_interval_seconds();
     let mut status_clock = crate::status::Clock::new(status_every);
-    let mut peer_clock = tokio::time::interval(report_period());
-    peer_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -295,10 +321,8 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                             .await
                     {
                         log::warn!("{err:#}");
-                        master
-                            .lock()
-                            .expect("master")
-                            .note_status_error(None, format!("{err:#}"));
+                        let msg = format!("{err:#}");
+                        master.send(move |st| st.master.note_status_error(None, msg));
                     }
                 });
             }
@@ -310,13 +334,11 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                     &sessions,
                     &watch_handle,
                     &mut status_clock,
-                );
+                )
+                .await;
             }
             _ = status_clock.tick() => {
-                emit_master_status(&master);
-            }
-            _ = peer_clock.tick() => {
-                master.lock().expect("master").publish_peers(Instant::now());
+                emit_master_status(&master).await;
             }
         }
     }
@@ -331,11 +353,12 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         log::warn!("master watch thread panicked: {err:?}");
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), hash_pump).await;
+    drop(master);
     Ok(())
 }
 
 async fn handle_master_control(
-    master: SharedMaster,
+    master: MasterHandle,
     req: MasterControlReq,
 ) -> MasterControlResp {
     match req {
@@ -347,14 +370,18 @@ async fn handle_master_control(
             hold,
             replace,
         } => {
-            let res = master.lock().expect("master").start_recovery(StartRecoveryRequest {
-                prefix,
-                source_slave,
-                source_checkout,
-                token,
-                hold,
-                replace,
-            });
+            let res = master
+                .call(move |st| {
+                    st.master.start_recovery(StartRecoveryRequest {
+                        prefix,
+                        source_slave,
+                        source_checkout,
+                        token,
+                        hold,
+                        replace,
+                    })
+                })
+                .await;
             match res {
                 Ok(outcome) => MasterControlResp::Started {
                     view: outcome.view,
@@ -369,70 +396,96 @@ async fn handle_master_control(
             source_checkout,
             token,
         } => {
-            let preview_id = match master.lock().expect("master").request_recovery_preview(
-                prefix,
-                source_slave,
-                source_checkout,
-                token,
-            ) {
-                Ok(id) => id,
+            let registered = master
+                .call(move |st| {
+                    let preview_id = st.master.request_recovery_preview(
+                        prefix,
+                        source_slave,
+                        source_checkout,
+                        token,
+                    )?;
+                    let (tx, rx) = oneshot::channel();
+                    if let Some(preview) = st.master.take_recovery_preview(preview_id) {
+                        let _ = tx.send(preview);
+                    } else {
+                        st.preview_waiters.insert(preview_id, tx);
+                    }
+                    Ok::<_, arborsync_core::master::RecoveryControlError>((preview_id, rx))
+                })
+                .await;
+            let (preview_id, rx) = match registered {
+                Ok(pair) => pair,
                 Err(err) => return MasterControlResp::Error(err.to_string()),
             };
-            let deadline = tokio::time::Instant::now() + PREVIEW_TIMEOUT;
-            loop {
-                if let Some(preview) = master
-                    .lock()
-                    .expect("master")
-                    .take_recovery_preview(preview_id)
-                {
-                    return MasterControlResp::Preview(preview);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return MasterControlResp::Error(
+            match tokio::time::timeout(PREVIEW_TIMEOUT, rx).await {
+                Ok(Ok(preview)) => MasterControlResp::Preview(preview),
+                Ok(Err(_)) | Err(_) => {
+                    master.send(move |st| {
+                        st.preview_waiters.remove(&preview_id);
+                    });
+                    MasterControlResp::Error(
                         "timed out waiting for preview from source slave".into(),
-                    );
+                    )
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
         MasterControlReq::FinishRecovery { prefix } => {
-            match master.lock().expect("master").finish_recovery(&prefix) {
+            let res = master
+                .call(move |st| st.master.finish_recovery(&prefix))
+                .await;
+            match res {
                 Ok(view) => MasterControlResp::Finished(view),
                 Err(err) => MasterControlResp::Error(err.to_string()),
             }
         }
         MasterControlReq::AbortRecovery { prefix, policy } => {
-            match master.lock().expect("master").abort_recovery(&prefix, policy) {
+            let res = master
+                .call(move |st| st.master.abort_recovery(&prefix, policy))
+                .await;
+            match res {
                 Ok(msg) => MasterControlResp::Aborted(msg),
                 Err(err) => MasterControlResp::Error(err.to_string()),
             }
         }
         MasterControlReq::RecoveryStatus => {
-            MasterControlResp::Status(master.lock().expect("master").recovery_status())
+            let status = master.call(|st| st.master.recovery_status()).await;
+            MasterControlResp::Status(status)
         }
     }
 }
 
-fn reload_master_from_disk(
+async fn reload_master_from_disk(
     path: &Path,
-    master: &SharedMaster,
+    master: &MasterHandle,
     limiter: &Mutex<AttemptLimiter>,
     sessions: &Mutex<SessionTable>,
     watch_handle: &WatchHandle,
     status_clock: &mut crate::status::Clock,
 ) {
-    let next = match LoadedMaster::load(path) {
-        Ok(cfg) => cfg,
+    let path_buf = path.to_path_buf();
+    let loaded = tokio::task::spawn_blocking(move || LoadedMaster::load(&path_buf)).await;
+    let next = match loaded {
+        Ok(Ok(cfg)) => cfg,
+        Ok(Err(err)) => {
+            log::warn!("reload {}: {err}", path.display());
+            return;
+        }
         Err(err) => {
             log::warn!("reload {}: {err}", path.display());
             return;
         }
     };
-    let mut guard = master.lock().expect("master");
-    let old_debounce = guard.watcher_debounce_ms();
-    let old_rescan = guard.rescan_interval_seconds();
-    match guard.reload(next) {
-        Ok(plan) => {
+    let result = master
+        .call(move |st| {
+            let old_debounce = st.master.watcher_debounce_ms();
+            let old_rescan = st.master.rescan_interval_seconds();
+            st.master
+                .reload(next)
+                .map(|plan| (plan, old_debounce, old_rescan))
+        })
+        .await;
+    match result {
+        Ok((plan, old_debounce, old_rescan)) => {
             limiter
                 .lock()
                 .expect("limiter")
@@ -444,7 +497,6 @@ fn reload_master_from_disk(
             {
                 watch_handle.restart();
             }
-            drop(guard);
             let mut live = sessions.lock().expect("sessions");
             for id in &plan.drop_slave_ids {
                 log::info!("acl reload closed {id}");
@@ -457,13 +509,18 @@ fn reload_master_from_disk(
     }
 }
 
-fn emit_master_status(master: &SharedMaster) {
-    let mut guard = master.lock().expect("master");
-    let period = guard.status_interval_seconds();
-    if period == 0 {
-        return;
-    }
-    for line in guard.take_status().lines(period) {
+async fn emit_master_status(master: &MasterHandle) {
+    let lines = master
+        .call(|st| {
+            let period = st.master.status_interval_seconds();
+            if period == 0 {
+                Vec::new()
+            } else {
+                st.master.take_status().lines(period)
+            }
+        })
+        .await;
+    for line in lines {
         log::info!("{line}");
     }
 }
@@ -471,7 +528,7 @@ fn emit_master_status(master: &SharedMaster) {
 async fn accept_session(
     incoming: Incoming,
     preauth_permit: tokio::sync::OwnedSemaphorePermit,
-    master: SharedMaster,
+    master: MasterHandle,
     limiter: Arc<Mutex<AttemptLimiter>>,
     sessions: Arc<Mutex<SessionTable>>,
 ) -> anyhow::Result<()> {
@@ -514,11 +571,14 @@ async fn accept_session(
             return Ok(());
         }
     };
-    let slave_id = master
-        .lock()
-        .expect("master")
-        .authorize_peer(&peer)
-        .map(str::to_owned);
+    let (slave_id, max_connections) = master
+        .call(move |st| {
+            (
+                st.master.authorize_peer(&peer).map(str::to_owned),
+                st.master.max_connections() as usize,
+            )
+        })
+        .await;
     let Some(slave_id) = slave_id else {
         let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
         if allowed {
@@ -533,19 +593,13 @@ async fn accept_session(
     let session_id = conn.stable_id();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let _session_guard = {
-        let max = master.lock().expect("master").max_connections() as usize;
         let mut live = sessions.lock().expect("sessions");
-        if !live.can_admit(&slave_id, max) {
+        if !live.can_admit(&slave_id, max_connections) {
             conn.close(b"max connections");
             return Ok(());
         }
         live.register(session_id, slave_id.clone(), stop_tx, Some(conn.clone()));
-        SessionGuard::new(
-            Arc::clone(&sessions),
-            Arc::clone(&master),
-            session_id,
-            peer,
-        )
+        SessionGuard::new(Arc::clone(&sessions), master.clone(), session_id, peer)
     };
 
     let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
@@ -574,52 +628,30 @@ async fn accept_session(
     };
     let (write_tx, mut write_rx) = unbounded_channel::<Vec<ProtocolMessage>>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
-    let directory_notify = Arc::new(Notify::new());
     let outbox_notify = Arc::new(Notify::new());
-    let (wipe_ready, reask_every) = {
-        let mut guard = master.lock().expect("master");
-        guard.arm_session_notifies(
-            session_id,
-            Arc::clone(&directory_notify),
-            Arc::clone(&outbox_notify),
-        );
-        (guard.wipe_ready(), guard.reask_interval())
-    };
+    let outbox_for_actor = Arc::clone(&outbox_notify);
+    let reask_every = master
+        .call(move |st| {
+            st.master.arm_session_notifies(session_id, outbox_for_actor);
+            st.master.reask_interval()
+        })
+        .await;
     let writer_master = master.clone();
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = directory_notify.notified() => {
-                    if let Err(err) = write_directory(&mut send, &writer_master, peer).await {
-                        let _ = write_err_tx.send(err);
-                        return;
-                    }
+        while let Some(batch) = write_rx.recv().await {
+            if let Err(err) = write_priority(&mut send, &writer_master, peer).await {
+                let _ = write_err_tx.send(err);
+                return;
+            }
+            let large = batch.len() > OUTBOX_BACKPRESSURE;
+            for msg in batch {
+                if let Err(err) = transport::write_frame(&mut send, &msg).await {
+                    let _ = write_err_tx.send(err);
+                    return;
                 }
-                batch = write_rx.recv() => {
-                    let Some(batch) = batch else {
-                        return;
-                    };
-                    if let Err(err) = write_directory(&mut send, &writer_master, peer).await {
-                        let _ = write_err_tx.send(err);
-                        return;
-                    }
-                    let large = batch.len() > OUTBOX_BACKPRESSURE;
-                    for msg in batch {
-                        if let Err(err) =
-                            transport::write_frame(&mut send, &SessionFrame::File(msg)).await
-                        {
-                            let _ = write_err_tx.send(err);
-                            return;
-                        }
-                    }
-                    if large {
-                        writer_master
-                            .lock()
-                            .expect("master")
-                            .set_writable(peer, true);
-                    }
-                }
+            }
+            if large {
+                writer_master.send(move |st| st.master.set_writable(peer, true));
             }
         }
     });
@@ -629,7 +661,6 @@ async fn accept_session(
     let outbound_bulk_sem = Arc::new(Semaphore::new(MAX_OUTBOUND_BULK));
     let sig_sem = Arc::new(Semaphore::new(MAX_SIGNATURES));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
-    let mut parked: VecDeque<ProtocolMessage> = VecDeque::new();
     let drive = SessionDrive {
         master: &master,
         session_id,
@@ -643,7 +674,7 @@ async fn accept_session(
         sig_sem: &sig_sem,
         stop_rx: stop_rx.clone(),
     };
-    let mut generation = loop {
+    loop {
         if *stop_rx.borrow() {
             return Ok(());
         }
@@ -666,39 +697,19 @@ async fn accept_session(
                 }
             }
         };
-        match frame {
-            Ok(SessionFrame::File(msg)) => {
-                if !matches!(msg, ProtocolMessage::Subscribe { .. }) {
-                    conn.close(b"expected subscribe");
-                    anyhow::bail!("expected Subscribe from {slave_id}");
-                }
-                if drive.drive_control(&mut parked, msg).await? {
-                    return Ok(());
-                }
-                break master
-                    .lock()
-                    .expect("master")
-                    .session_generation(&peer)
-                    .unwrap_or(0);
-            }
-            Ok(SessionFrame::Report { .. }) | Ok(SessionFrame::Directory(_)) => {
-                log::warn!("master ignored pre-subscribe peer frame from {slave_id}");
-            }
-            Err(err) if crate::is_bad_peer(&err) => {
-                log::warn!("skipped peer frame: {err}");
-            }
-            Err(err) => return Err(err.into()),
+        let msg = frame?;
+        if !matches!(msg, ProtocolMessage::Subscribe { .. }) {
+            conn.close(b"expected subscribe");
+            anyhow::bail!("expected Subscribe from {slave_id}");
         }
-    };
+        if drive.drive_control(msg).await? {
+            return Ok(());
+        }
+        break;
+    }
     drop(preauth_permit);
     loop {
         if *stop_rx.borrow() {
-            break;
-        }
-        let wipe_notified = wipe_ready.notified();
-        tokio::pin!(wipe_notified);
-        wipe_notified.as_mut().enable();
-        if drive.drain_parked(&mut parked).await? {
             break;
         }
         tokio::select! {
@@ -708,38 +719,9 @@ async fn accept_session(
                 }
             }
             frame = transport::read_frame(&mut recv) => {
-                match frame {
-                    Ok(SessionFrame::File(msg)) => {
-                        let subscribed = matches!(msg, ProtocolMessage::Subscribe { .. });
-                        if control_waits(&master, &msg) {
-                            parked.push_back(msg);
-                        } else if drive.drive_control(&mut parked, msg).await? {
-                            break;
-                        }
-                        if subscribed {
-                            generation = master
-                                .lock()
-                                .expect("master")
-                                .session_generation(&peer)
-                                .unwrap_or(0);
-                        }
-                    }
-                    Ok(SessionFrame::Report { seq, pace, depth }) => {
-                        master.lock().expect("master").observe_peer_report(
-                            peer,
-                            generation,
-                            seq,
-                            pace,
-                            depth.get(),
-                        );
-                    }
-                    Ok(SessionFrame::Directory(_)) => {
-                        log::warn!("master ignored a peer directory");
-                    }
-                    Err(err) if crate::is_bad_peer(&err) => {
-                        log::warn!("skipped peer frame: {err}");
-                    }
-                    Err(err) => return Err(err.into()),
+                let msg = frame?;
+                if drive.drive_control(msg).await? {
+                    break;
                 }
             }
             incoming = transport::accept_bulk_with_permit(&conn, &inbound_bulk_sem) => {
@@ -748,43 +730,49 @@ async fn accept_session(
                 bulk_in.spawn(async move {
                     let _permit = permit;
                     let header = read_bulk_header(&mut recv).await?;
-                    let master_prep = master_bg.clone();
                     let header_for_prep = header.clone();
-                    let plan = tokio::task::spawn_blocking(move || {
-                        let mut guard = master_prep.lock().expect("master");
-                        guard.begin_apply_bulk(peer, header_for_prep.size);
-                        guard.prepare_apply_bulk(peer, header_for_prep)
-                    })
-                    .await
-                    .map_err(|err| anyhow::anyhow!("master prepare bulk join: {err}"))??;
+                    let plan = master_bg
+                        .call(move |st| {
+                            st.master.begin_apply_bulk(peer, header_for_prep.size);
+                            st.master.prepare_apply_bulk(peer, header_for_prep)
+                        })
+                        .await?;
                     let reply = match plan {
                         ApplyBulkPlan::Done(reply) => {
                             copy_bulk_body_async(&mut recv, header.size, &mut tokio::io::sink())
                                 .await?;
-                            let master_end = master_bg.clone();
-                            tokio::task::spawn_blocking(move || {
-                                master_end
-                                    .lock()
-                                    .expect("master")
-                                    .end_apply_bulk(peer, &reply);
-                                reply
-                            })
-                            .await
-                            .map_err(|err| anyhow::anyhow!("master end bulk join: {err}"))?
+                            master_bg
+                                .call(move |st| {
+                                    st.master.end_apply_bulk(peer, &reply);
+                                    reply
+                                })
+                                .await
                         }
                         ApplyBulkPlan::Reconstruct(job) => {
-                            let outcome =
-                                transport::receive_bulk_outcome(&mut recv, header.size, job)
-                                    .await?;
-                            let master_fin = master_bg.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let mut guard = master_fin.lock().expect("master");
-                                let reply = guard.finish_apply_bulk(peer, outcome)?;
-                                guard.end_apply_bulk(peer, &reply);
-                                Ok::<_, MasterError>(reply)
-                            })
+                            let cancel_key =
+                                (peer, header.checkout_id.clone(), header.path.clone());
+                            let outcome = match transport::receive_bulk_outcome(
+                                &mut recv,
+                                header.size,
+                                job,
+                            )
                             .await
-                            .map_err(|err| anyhow::anyhow!("master finish bulk join: {err}"))??
+                            {
+                                Ok(outcome) => outcome,
+                                Err(err) => {
+                                    master_bg.send(move |st| {
+                                        st.master.cancel_apply_bulk(&cancel_key);
+                                    });
+                                    return Err(err.into());
+                                }
+                            };
+                            master_bg
+                                .call(move |st| {
+                                    let reply = st.master.finish_apply_bulk(peer, outcome)?;
+                                    st.master.end_apply_bulk(peer, &reply);
+                                    Ok::<_, MasterError>(reply)
+                                })
+                                .await?
                         }
                     };
                     Ok(reply)
@@ -793,23 +781,23 @@ async fn accept_session(
             Some(joined) = bulk_in.join_next(), if !bulk_in.is_empty() => {
                 let reply = joined
                     .map_err(|err| anyhow::anyhow!("master bulk task join: {err}"))??;
-                if drive.dispatch(reply)? {
+                if drive.dispatch(reply).await? {
                     break;
                 }
             }
-            frame = transport::recv_datagram(&conn) => {
-                master.lock().expect("master").observe_gauge(peer, &frame);
-            }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
             _ = outbox_notify.notified() => {
-                flush_outbox(&master, peer, &write_tx)?;
+                flush_outbox(&master, peer, &write_tx).await?;
             }
-            _ = &mut wipe_notified, if !parked.is_empty() => {}
             _ = &mut reask_sleep => {
-                let (jobs, next_every) = {
-                    let mut guard = master.lock().expect("master");
-                    (guard.plan_reask_idle(peer, Instant::now()), guard.reask_interval())
-                };
+                let (jobs, next_every) = master
+                    .call(move |st| {
+                        (
+                            st.master.plan_reask_idle(peer, Instant::now()),
+                            st.master.reask_interval(),
+                        )
+                    })
+                    .await;
                 reask_sleep
                     .as_mut()
                     .reset(tokio::time::Instant::now() + next_every);
@@ -839,7 +827,7 @@ async fn accept_session(
 }
 
 struct SessionDrive<'a> {
-    master: &'a SharedMaster,
+    master: &'a MasterHandle,
     session_id: u64,
     peer: [u8; 32],
     slave_id: &'a str,
@@ -853,55 +841,24 @@ struct SessionDrive<'a> {
 }
 
 struct FulfillGuard {
-    master: SharedMaster,
+    master: MasterHandle,
     id: u64,
 }
 
 impl Drop for FulfillGuard {
     fn drop(&mut self) {
-        self.master.lock().expect("master").end_fulfill(self.id);
-    }
-}
-
-fn control_waits(master: &SharedMaster, msg: &ProtocolMessage) -> bool {
-    let guard = master.lock().expect("master");
-    match msg {
-        ProtocolMessage::FileAnnounce { path, .. }
-        | ProtocolMessage::Delete { path, .. }
-        | ProtocolMessage::RecoveryPush { path, .. }
-        | ProtocolMessage::RecoveryDelete { path, .. } => guard.overlaps_wipe(path),
-        ProtocolMessage::Rename { from, to, .. } => {
-            guard.overlaps_wipe(from) || guard.overlaps_wipe(to)
-        }
-        _ => false,
+        let id = self.id;
+        self.master.send(move |st| st.master.end_fulfill(id));
     }
 }
 
 impl SessionDrive<'_> {
-    async fn drain_parked(&self, parked: &mut VecDeque<ProtocolMessage>) -> anyhow::Result<bool> {
-        let mut index = 0;
-        while index < parked.len() {
-            if control_waits(self.master, &parked[index]) {
-                index += 1;
-                continue;
-            }
-            let msg = parked.remove(index).expect("parked index");
-            if self.drive_control(parked, msg).await? {
-                return Ok(true);
-            }
+    async fn drive_control(&self, msg: ProtocolMessage) -> anyhow::Result<bool> {
+        if *self.stop_rx.borrow() {
+            return Ok(true);
         }
-        Ok(false)
-    }
-
-    async fn drive_control(
-        &self,
-        parked: &mut VecDeque<ProtocolMessage>,
-        msg: ProtocolMessage,
-    ) -> anyhow::Result<bool> {
-        if control_waits(self.master, &msg) {
-            parked.push_back(msg);
-            return Ok(false);
-        }
+        let peer = self.peer;
+        let session_id = self.session_id;
         match msg {
             ProtocolMessage::FileAnnounce {
                 checkout_id,
@@ -909,15 +866,23 @@ impl SessionDrive<'_> {
                 new,
                 basis,
             } => {
-                let plan = {
-                    let mut guard = self.master.lock().expect("master");
-                    if *self.stop_rx.borrow() {
-                        return Ok(true);
-                    }
-                    guard.plan_announce(self.peer, checkout_id, path, new, basis)?
+                let stop_rx = self.stop_rx.clone();
+                let plan = self
+                    .master
+                    .call(move |st| {
+                        if *stop_rx.borrow() {
+                            return Ok(None);
+                        }
+                        st.master
+                            .plan_announce(peer, checkout_id, path, new, basis)
+                            .map(Some)
+                    })
+                    .await?;
+                let Some(plan) = plan else {
+                    return Ok(true);
                 };
                 match plan {
-                    AnnouncePlan::Reply(reply) => self.dispatch(reply),
+                    AnnouncePlan::Reply(reply) => self.dispatch(reply).await,
                     AnnouncePlan::Signature(job) => {
                         let write_tx = self.write_tx.clone();
                         let sem = self.sig_sem.clone();
@@ -932,7 +897,7 @@ impl SessionDrive<'_> {
                                 Err(err) => log::warn!("master signature join: {err}"),
                             }
                         });
-                        flush_outbox(self.master, self.peer, self.write_tx)?;
+                        flush_outbox(self.master, self.peer, self.write_tx).await?;
                         Ok(false)
                     }
                 }
@@ -943,22 +908,36 @@ impl SessionDrive<'_> {
                 want_hash,
                 signature,
             } => {
-                let plan = {
-                    let mut guard = self.master.lock().expect("master");
-                    if *self.stop_rx.borrow() {
-                        return Ok(true);
-                    }
-                    guard.plan_fulfill(self.peer, checkout_id, path, want_hash, signature)?
+                let stop_rx = self.stop_rx.clone();
+                let plan = self
+                    .master
+                    .call(move |st| {
+                        if *stop_rx.borrow() {
+                            return Ok::<_, MasterError>(None);
+                        }
+                        match st
+                            .master
+                            .plan_fulfill(peer, checkout_id, path, want_hash, signature)?
+                        {
+                            FulfillPlan::Send(out) => Ok(Some((FulfillPlan::Send(out), None))),
+                            job @ FulfillPlan::BulkHost { .. } => {
+                                let fulfill_id = st.master.begin_fulfill(peer);
+                                Ok(Some((job, Some(fulfill_id))))
+                            }
+                        }
+                    })
+                    .await?;
+                let Some((plan, fulfill_id)) = plan else {
+                    return Ok(true);
                 };
                 match plan {
-                    FulfillPlan::Send(out) => self.dispatch(Reply::Send(out)),
+                    FulfillPlan::Send(out) => self.dispatch(Reply::Send(out)).await,
                     job @ FulfillPlan::BulkHost { .. } => {
                         let conn = self.conn.clone();
                         let write_tx = self.write_tx.clone();
                         let master = self.master.clone();
-                        let peer = self.peer;
                         let sem = self.outbound_bulk_sem.clone();
-                        let fulfill_id = master.lock().expect("master").begin_fulfill(peer);
+                        let fulfill_id = fulfill_id.expect("fulfill id");
                         tokio::spawn(async move {
                             let _guard = FulfillGuard {
                                 master: master.clone(),
@@ -970,7 +949,7 @@ impl SessionDrive<'_> {
                             match tokio::task::spawn_blocking(move || job.prepare_stream()).await {
                                 Ok(Ok(PreparedFulfill::Bulk(prepared))) => {
                                     let bytes = prepared.header.size;
-                                    master.lock().expect("master").note_bulk_out(peer, bytes);
+                                    master.send(move |st| st.master.note_bulk_out(peer, bytes));
                                     if let Err(err) =
                                         transport::write_bulk_stream(&conn, prepared).await
                                     {
@@ -978,7 +957,8 @@ impl SessionDrive<'_> {
                                     }
                                 }
                                 Ok(Ok(PreparedFulfill::Control(out))) => {
-                                    master.lock().expect("master").note_outbound(peer, &out);
+                                    let out_log = out.clone();
+                                    master.send(move |st| st.master.note_outbound(peer, &out_log));
                                     if let Err(err) = enqueue_control(&write_tx, vec![out]) {
                                         log::warn!("master fulfill: {err:#}");
                                     }
@@ -996,58 +976,22 @@ impl SessionDrive<'_> {
                 path,
                 basis,
             } => {
-                let prepared = {
-                    let mut guard = self.master.lock().expect("master");
-                    if *self.stop_rx.borrow() {
-                        return Ok(true);
-                    }
-                    guard.prepare_delete(self.peer, checkout_id, path, basis)?
+                let stop_rx = self.stop_rx.clone();
+                let prepared = self
+                    .master
+                    .call(move |st| {
+                        if *stop_rx.borrow() {
+                            return Ok(None);
+                        }
+                        st.master
+                            .prepare_delete(peer, checkout_id, path, basis)
+                            .map(Some)
+                    })
+                    .await?;
+                let Some(prepared) = prepared else {
+                    return Ok(true);
                 };
-                match prepared {
-                    PreparedDelete::Later {
-                        checkout_id,
-                        path,
-                        basis,
-                    } => {
-                        parked.push_back(ProtocolMessage::Delete {
-                            checkout_id,
-                            path,
-                            basis,
-                        });
-                        Ok(false)
-                    }
-                    PreparedDelete::LaterRecovery {
-                        checkout_id,
-                        epoch_id,
-                        path,
-                        recursive,
-                    } => {
-                        parked.push_back(ProtocolMessage::RecoveryDelete {
-                            checkout_id,
-                            epoch_id,
-                            path,
-                            recursive,
-                        });
-                        Ok(false)
-                    }
-                    PreparedDelete::Reply(out) => self.dispatch(Reply::Send(out)),
-                    PreparedDelete::Reclaim { reply, root, path } => {
-                        let hangup = self.dispatch(Reply::Send(reply))?;
-                        let master = self.master.clone();
-                        let logged = path.clone();
-                        tokio::spawn(async move {
-                            match tokio::task::spawn_blocking(move || reclaim_tree(&root, &path))
-                                .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.as_str()),
-                                Err(err) => log::warn!("reclaim {}: {err}", logged.as_str()),
-                            }
-                            master.lock().expect("master").finish_wipe(&logged);
-                        });
-                        Ok(hangup)
-                    }
-                }
+                self.finish_prepared_delete(prepared).await
             }
             ProtocolMessage::RecoveryPush {
                 checkout_id,
@@ -1055,15 +999,23 @@ impl SessionDrive<'_> {
                 path,
                 new,
             } => {
-                let plan = {
-                    let mut guard = self.master.lock().expect("master");
-                    if *self.stop_rx.borrow() {
-                        return Ok(true);
-                    }
-                    guard.plan_recovery_push(self.peer, checkout_id, epoch_id, path, new)?
+                let stop_rx = self.stop_rx.clone();
+                let plan = self
+                    .master
+                    .call(move |st| {
+                        if *stop_rx.borrow() {
+                            return Ok(None);
+                        }
+                        st.master
+                            .plan_recovery_push(peer, checkout_id, epoch_id, path, new)
+                            .map(Some)
+                    })
+                    .await?;
+                let Some(plan) = plan else {
+                    return Ok(true);
                 };
                 match plan {
-                    AnnouncePlan::Reply(reply) => self.dispatch(reply),
+                    AnnouncePlan::Reply(reply) => self.dispatch(reply).await,
                     AnnouncePlan::Signature(job) => {
                         let write_tx = self.write_tx.clone();
                         let sem = self.sig_sem.clone();
@@ -1078,7 +1030,7 @@ impl SessionDrive<'_> {
                                 Err(err) => log::warn!("master recovery signature join: {err}"),
                             }
                         });
-                        flush_outbox(self.master, self.peer, self.write_tx)?;
+                        flush_outbox(self.master, self.peer, self.write_tx).await?;
                         Ok(false)
                     }
                 }
@@ -1089,79 +1041,69 @@ impl SessionDrive<'_> {
                 path,
                 recursive,
             } => {
-                let prepared = {
-                    let mut guard = self.master.lock().expect("master");
-                    if *self.stop_rx.borrow() {
-                        return Ok(true);
-                    }
-                    guard.prepare_recovery_delete(
-                        self.peer,
-                        checkout_id,
-                        epoch_id,
-                        path,
-                        recursive,
-                    )?
+                let stop_rx = self.stop_rx.clone();
+                let prepared = self
+                    .master
+                    .call(move |st| {
+                        if *stop_rx.borrow() {
+                            return Ok(None);
+                        }
+                        st.master
+                            .prepare_recovery_delete(peer, checkout_id, epoch_id, path, recursive)
+                            .map(Some)
+                    })
+                    .await?;
+                let Some(prepared) = prepared else {
+                    return Ok(true);
                 };
-                match prepared {
-                    PreparedDelete::Later {
-                        checkout_id,
-                        path,
-                        basis,
-                    } => {
-                        parked.push_back(ProtocolMessage::Delete {
-                            checkout_id,
-                            path,
-                            basis,
-                        });
-                        Ok(false)
-                    }
-                    PreparedDelete::LaterRecovery {
-                        checkout_id,
-                        epoch_id,
-                        path,
-                        recursive,
-                    } => {
-                        parked.push_back(ProtocolMessage::RecoveryDelete {
-                            checkout_id,
-                            epoch_id,
-                            path,
-                            recursive,
-                        });
-                        Ok(false)
-                    }
-                    PreparedDelete::Reply(out) => self.dispatch(Reply::Send(out)),
-                    PreparedDelete::Reclaim { reply, root, path } => {
-                        let hangup = self.dispatch(Reply::Send(reply))?;
-                        let master = self.master.clone();
-                        let logged = path.clone();
-                        tokio::spawn(async move {
-                            match tokio::task::spawn_blocking(move || reclaim_tree(&root, &path))
-                                .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.as_str()),
-                                Err(err) => log::warn!("reclaim {}: {err}", logged.as_str()),
-                            }
-                            master.lock().expect("master").finish_wipe(&logged);
-                        });
-                        Ok(hangup)
-                    }
-                }
+                self.finish_prepared_delete(prepared).await
             }
             other => {
-                let reply = {
-                    let mut guard = self.master.lock().expect("master");
-                    if *self.stop_rx.borrow() {
-                        return Ok(true);
-                    }
-                    guard.handle_session(self.session_id, self.peer, other)?
+                let preview_id = match &other {
+                    ProtocolMessage::RecoveryPreviewResult { preview_id, .. } => Some(*preview_id),
+                    _ => None,
                 };
-                self.dispatch(reply)
+                let stop_rx = self.stop_rx.clone();
+                let reply = self
+                    .master
+                    .call(move |st| {
+                        if *stop_rx.borrow() {
+                            return Ok(None);
+                        }
+                        let reply = st.master.handle_session(session_id, peer, other)?;
+                        if let Some(pid) = preview_id {
+                            st.deliver_preview_if_ready(pid);
+                        }
+                        Ok::<_, MasterError>(Some(reply))
+                    })
+                    .await?;
+                let Some(reply) = reply else {
+                    return Ok(true);
+                };
+                self.dispatch(reply).await
             }
         }
     }
 
-    fn dispatch(&self, reply: Reply) -> anyhow::Result<bool> {
+    async fn finish_prepared_delete(&self, prepared: PreparedDelete) -> anyhow::Result<bool> {
+        match prepared {
+            PreparedDelete::Reply(out) => self.dispatch(Reply::Send(out)).await,
+            PreparedDelete::Reclaim { reply, trash } => {
+                let hangup = self.dispatch(Reply::Send(reply)).await?;
+                tokio::spawn(async move {
+                    let logged = trash.clone();
+                    match tokio::task::spawn_blocking(move || reclaim_trash(&trash)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.display()),
+                        Err(err) => log::warn!("reclaim {}: {err}", logged.display()),
+                    }
+                });
+                Ok(hangup)
+            }
+        }
+    }
+
+    async fn dispatch(&self, reply: Reply) -> anyhow::Result<bool> {
         match reply {
             Reply::Hangup { reason, rate_limit } => {
                 if rate_limit {
@@ -1171,24 +1113,25 @@ impl SessionDrive<'_> {
                         .allow(self.ip, Instant::now());
                 }
                 log::info!("hangup {}: {reason}", self.slave_id);
+                let session_id = self.session_id;
+                let peer = self.peer;
                 self.master
-                    .lock()
-                    .expect("master")
-                    .detach_session(self.session_id, self.peer);
+                    .call(move |st| st.master.detach_session(session_id, peer))
+                    .await;
                 Ok(true)
             }
             Reply::Quiet => {
-                flush_outbox(self.master, self.peer, self.write_tx)?;
+                flush_outbox(self.master, self.peer, self.write_tx).await?;
                 Ok(false)
             }
             Reply::Send(out) => {
                 enqueue_control(self.write_tx, vec![out])?;
-                flush_outbox(self.master, self.peer, self.write_tx)?;
+                flush_outbox(self.master, self.peer, self.write_tx).await?;
                 Ok(false)
             }
             Reply::SendMany(msgs) => {
                 enqueue_control(self.write_tx, msgs)?;
-                flush_outbox(self.master, self.peer, self.write_tx)?;
+                flush_outbox(self.master, self.peer, self.write_tx).await?;
                 Ok(false)
             }
             Reply::Bulk(xfer) => {
@@ -1202,42 +1145,43 @@ impl SessionDrive<'_> {
                         log::warn!("master bulk send: {err:#}");
                     }
                 });
-                flush_outbox(self.master, self.peer, self.write_tx)?;
+                flush_outbox(self.master, self.peer, self.write_tx).await?;
                 Ok(false)
             }
         }
     }
 }
 
-async fn write_directory(
+async fn write_priority(
     send: &mut SendStream,
-    master: &SharedMaster,
+    master: &MasterHandle,
     peer: [u8; 32],
 ) -> Result<(), TransportError> {
-    let (view, priority) = {
-        let mut guard = master.lock().expect("master");
-        (guard.poll_peer_directory(peer), guard.poll_priority(peer))
+    let Some(priority) = master.try_call(move |st| st.master.poll_priority(peer)).await else {
+        return Ok(());
     };
-    if let Some(view) = view {
-        transport::write_frame(send, &SessionFrame::Directory(view)).await?;
-    }
     for msg in priority {
-        transport::write_frame(send, &SessionFrame::File(msg)).await?;
+        transport::write_frame(send, &msg).await?;
     }
     Ok(())
 }
 
-fn flush_outbox(
-    master: &SharedMaster,
+async fn flush_outbox(
+    master: &MasterHandle,
     peer: [u8; 32],
     write_tx: &UnboundedSender<Vec<ProtocolMessage>>,
 ) -> anyhow::Result<()> {
-    let pending = master.lock().expect("master").poll(peer);
+    let pending = master
+        .call(move |st| {
+            let pending = st.master.poll(peer);
+            if pending.len() > OUTBOX_BACKPRESSURE {
+                st.master.set_writable(peer, false);
+            }
+            pending
+        })
+        .await;
     if pending.is_empty() {
         return Ok(());
-    }
-    if pending.len() > OUTBOX_BACKPRESSURE {
-        master.lock().expect("master").set_writable(peer, false);
     }
     enqueue_control(write_tx, pending)
 }
@@ -1254,24 +1198,33 @@ fn enqueue_control(
         .map_err(|_| anyhow::anyhow!("control writer closed"))
 }
 
-fn rescan_off_lock(master: &SharedMaster) -> anyhow::Result<arborsync_core::HashPlan> {
-    let (root, store) = {
-        let guard = master.lock().expect("master");
-        (guard.central_root().to_path_buf(), guard.storage_handle())
+fn rescan_off_lock(master: &MasterHandle) -> anyhow::Result<arborsync_core::HashPlan> {
+    let Some((root, store)) = master.call_blocking(|st| {
+        (
+            st.master.central_root().to_path_buf(),
+            st.master.storage_handle(),
+        )
+    }) else {
+        anyhow::bail!("master actor stopped");
     };
     let walk = survey_central(&root, &store)?;
-    Ok(master.lock().expect("master").adopt_survey(walk)?)
+    let Some(res) = master.call_blocking(move |st| st.master.adopt_survey(walk)) else {
+        anyhow::bail!("master actor stopped");
+    };
+    Ok(res?)
 }
 
 fn watch_central(
-    master: &SharedMaster,
+    master: &MasterHandle,
     debounce: Duration,
     rescan_every: Duration,
     rescan_on_arm: bool,
     control: &mut WatchControl,
     hash_tx: &UnboundedSender<Vec<HashNeed>>,
 ) -> anyhow::Result<WatchCommand> {
-    let root = master.lock().expect("master").central_root().to_path_buf();
+    let Some(root) = master.call_blocking(|st| st.master.central_root().to_path_buf()) else {
+        return Ok(WatchCommand::Stop);
+    };
     crate::watch::run_watch_loop(
         &root,
         debounce,
@@ -1281,14 +1234,16 @@ fn watch_central(
         control,
         |host| host_to_canonical(&root, host).ok(),
         |events| {
-            let mut hash = Vec::new();
-            {
-                let mut guard = master.lock().expect("master");
+            let Some(res) = master.call_blocking(move |st| {
+                let mut hash = Vec::new();
                 for event in events {
-                    hash.extend(guard.plan_local(event)?.hash);
+                    hash.extend(st.master.plan_local(event)?.hash);
                 }
-            }
-            submit_master_hashes(hash_tx, hash);
+                Ok::<_, MasterError>(hash)
+            }) else {
+                return Ok(());
+            };
+            submit_master_hashes(hash_tx, res?);
             Ok(())
         },
         || {
@@ -1307,8 +1262,8 @@ fn submit_master_hashes(hash_tx: &UnboundedSender<Vec<HashNeed>>, needs: Vec<Has
     }
 }
 
-async fn run_master_hash_pump<C: ContentHook>(
-    master: Arc<Mutex<Master<C>>>,
+async fn run_master_hash_pump(
+    master: MasterHandle,
     mut needs_rx: UnboundedReceiver<Vec<HashNeed>>,
 ) {
     let mut pump = HashPump::new();
@@ -1317,18 +1272,21 @@ async fn run_master_hash_pump<C: ContentHook>(
         tokio::select! {
             maybe_needs = needs_rx.recv(), if rx_open => {
                 match maybe_needs {
-                    Some(needs) => offer_master_hashes(&master, &mut pump, needs),
+                    Some(needs) => offer_master_hashes(&master, &mut pump, needs).await,
                     None => rx_open = false,
                 }
             }
             Some(first) = pump.next_done(), if pump.has_inflight() => {
                 pump.absorb_ready(first);
-                kick_master_hashes(&master, &mut pump);
+                kick_master_hashes(&master, &mut pump).await;
                 if let Some(batch) = pump.take_ready_batch() {
-                    let follow = master.lock().expect("master").commit_hashed_batch(batch);
+                    let follow = master
+                        .try_call(move |st| st.master.commit_hashed_batch(batch))
+                        .await;
                     match follow {
-                        Ok(plan) => offer_master_hashes(&master, &mut pump, plan.hash),
-                        Err(err) => log::warn!("commit hashed batch: {err}"),
+                        Some(Ok(plan)) => offer_master_hashes(&master, &mut pump, plan.hash).await,
+                        Some(Err(err)) => log::warn!("commit hashed batch: {err}"),
+                        None => break,
                     }
                 }
             }
@@ -1336,23 +1294,43 @@ async fn run_master_hash_pump<C: ContentHook>(
     }
 }
 
-fn offer_master_hashes<C: ContentHook>(
-    master: &Mutex<Master<C>>,
-    pump: &mut HashPump,
-    needs: Vec<HashNeed>,
-) {
+async fn offer_master_hashes(master: &MasterHandle, pump: &mut HashPump, needs: Vec<HashNeed>) {
     if needs.is_empty() {
         return;
     }
-    let mut guard = master.lock().expect("master");
-    let cap = guard.tune().hashing_workers().get();
-    pump.offer(needs, cap, |key| guard.start_hashed(key));
+    let Some(cap) = master
+        .try_call(|st| st.master.tune().hashing_workers().get())
+        .await
+    else {
+        return;
+    };
+    let mut started: Vec<HashKey> = Vec::new();
+    pump.offer(needs, cap, |key| started.push(key.clone()));
+    if !started.is_empty() {
+        master.send(move |st| {
+            for key in &started {
+                st.master.start_hashed(key);
+            }
+        });
+    }
 }
 
-fn kick_master_hashes<C: ContentHook>(master: &Mutex<Master<C>>, pump: &mut HashPump) {
-    let mut guard = master.lock().expect("master");
-    let cap = guard.tune().hashing_workers().get();
-    pump.kick(cap, |key| guard.start_hashed(key));
+async fn kick_master_hashes(master: &MasterHandle, pump: &mut HashPump) {
+    let Some(cap) = master
+        .try_call(|st| st.master.tune().hashing_workers().get())
+        .await
+    else {
+        return;
+    };
+    let mut started: Vec<HashKey> = Vec::new();
+    pump.kick(cap, |key| started.push(key.clone()));
+    if !started.is_empty() {
+        master.send(move |st| {
+            for key in &started {
+                st.master.start_hashed(key);
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1360,12 +1338,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{SessionGuard, SessionTable, enqueue_control};
+    use super::{MasterActorState, MasterHandle, SessionGuard, SessionTable, enqueue_control};
+    use crate::actor::Actor;
     use arborsync_core::LocalEvent;
-    use arborsync_core::master::{Master, MemoryContent, Reply};
+    use arborsync_core::master::{Master, Reply};
     use arborsync_core::meta::{FileMetadata, hash_bytes};
     use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage};
-    use arborsync_core::test_support::{ALICE, MTIME, SyncSandbox, alice_master, p, subscribe};
+    use arborsync_core::test_support::{
+        ALICE, MTIME, MemoryContent, SyncSandbox, alice_master, p, subscribe,
+    };
     use tokio::sync::Notify;
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -1381,52 +1362,47 @@ mod tests {
         );
     }
 
-    fn test_master() -> (SyncSandbox, Arc<Mutex<Master<MemoryContent>>>) {
+    fn test_master() -> (SyncSandbox, MasterHandle) {
         let sandbox = SyncSandbox::new();
-        let master = alice_master(&sandbox, MemoryContent::new());
-        (sandbox, Arc::new(Mutex::new(master)))
+        let master = alice_master(&sandbox, MemoryContent::new()).into_inner();
+        let (handle, _thread) = Actor::spawn("test-master-actor", MasterActorState::new(master));
+        (sandbox, handle)
     }
 
     fn register_test_session(
         sessions: &Arc<Mutex<SessionTable>>,
-        master: &Arc<Mutex<Master<MemoryContent>>>,
+        master: &MasterHandle,
         session_id: u64,
         slave_id: &str,
         peer: [u8; 32],
-    ) -> (
-        SessionGuard<MemoryContent>,
-        tokio::sync::watch::Receiver<bool>,
-    ) {
+    ) -> (SessionGuard, tokio::sync::watch::Receiver<bool>) {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         sessions
             .lock()
             .expect("sessions")
             .register(session_id, slave_id.to_owned(), stop_tx, None);
-        let guard = SessionGuard::new(
-            Arc::clone(sessions),
-            Arc::clone(master),
-            session_id,
-            peer,
-        );
+        let guard = SessionGuard::new(Arc::clone(sessions), master.clone(), session_id, peer);
         (guard, stop_rx)
     }
 
-    #[test]
-    fn ending_a_session_drops_the_slave_from_the_roster() {
+    #[tokio::test]
+    async fn ending_a_session_drops_the_slave_from_the_roster() {
         let (_sandbox, master) = test_master();
         let sessions = Arc::new(Mutex::new(SessionTable::default()));
         let (guard, _stop_rx) = register_test_session(&sessions, &master, 1, "dev-alice", ALICE);
         master
-            .lock()
-            .expect("master")
-            .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .call(|st| {
+                st.master
+                    .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
             .unwrap();
-        assert_eq!(master.lock().expect("master").take_status().connected, 1);
+        assert_eq!(master.call(|st| st.master.take_status().connected).await, 1);
 
         drop(guard);
 
         assert_eq!(
-            master.lock().expect("master").take_status().connected,
+            master.call(|st| st.master.take_status().connected).await,
             0,
             "a finished session still counted as connected"
         );
@@ -1435,31 +1411,34 @@ mod tests {
         assert!(table.active_by_slave.is_empty());
     }
 
-    #[test]
-    fn a_replaced_session_keeps_the_new_roster_entry() {
+    #[tokio::test]
+    async fn a_replaced_session_keeps_the_new_roster_entry() {
         let (_sandbox, master) = test_master();
         let sessions = Arc::new(Mutex::new(SessionTable::default()));
         let (guard1, stop_rx1) = register_test_session(&sessions, &master, 1, "dev-alice", ALICE);
         master
-            .lock()
-            .expect("master")
-            .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .call(|st| {
+                st.master
+                    .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
             .unwrap();
 
         let (guard2, stop_rx2) = register_test_session(&sessions, &master, 2, "dev-alice", ALICE);
         assert!(*stop_rx1.borrow(), "old session must be signaled replaced");
         assert!(!*stop_rx2.borrow(), "new session must stay live");
         master
-            .lock()
-            .expect("master")
-            .handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .call(|st| {
+                st.master
+                    .handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
             .unwrap();
 
-        // Dropping the old session after replacement must keep the new session everywhere.
         drop(guard1);
 
         assert_eq!(
-            master.lock().expect("master").take_status().connected,
+            master.call(|st| st.master.take_status().connected).await,
             1,
             "the replacement was dropped with the old task"
         );
@@ -1471,19 +1450,21 @@ mod tests {
         }
 
         drop(guard2);
-        assert_eq!(master.lock().expect("master").take_status().connected, 0);
+        assert_eq!(master.call(|st| st.master.take_status().connected).await, 0);
         assert!(sessions.lock().expect("sessions").by_id.is_empty());
     }
 
-    #[test]
-    fn a_replaced_session_drops_that_peers_pending() {
+    #[tokio::test]
+    async fn a_replaced_session_drops_that_peers_pending() {
         let (sandbox, master) = test_master();
         let sessions = Arc::new(Mutex::new(SessionTable::default()));
         let (guard1, _stop_rx1) = register_test_session(&sessions, &master, 1, "dev-alice", ALICE);
         master
-            .lock()
-            .expect("master")
-            .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .call(|st| {
+                st.master
+                    .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
             .unwrap();
 
         let old_body = b"old-pending-bytes";
@@ -1494,31 +1475,32 @@ mod tests {
             hash_bytes(old_body),
         );
         match master
-            .lock()
-            .expect("master")
-            .handle_session(
-                1,
-                ALICE,
-                ProtocolMessage::FileAnnounce {
-                    checkout_id: "src".into(),
-                    path: p("/src/hello.txt"),
-                    new: old_meta,
-                    basis: None,
-                },
-            )
+            .call(move |st| {
+                st.master.handle_session(
+                    1,
+                    ALICE,
+                    ProtocolMessage::FileAnnounce {
+                        checkout_id: "src".into(),
+                        path: p("/src/hello.txt"),
+                        new: old_meta,
+                        basis: None,
+                    },
+                )
+            })
+            .await
             .unwrap()
         {
             Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
             other => panic!("expected SignatureRequest, got {other:?}"),
         }
 
-        // Session 2 replaces session 1, subscribes (dropping session 1's pending),
-        // and starts its own pending transfer for `/src/newer.txt`.
         let (guard2, _stop_rx2) = register_test_session(&sessions, &master, 2, "dev-alice", ALICE);
         master
-            .lock()
-            .expect("master")
-            .handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .call(|st| {
+                st.master
+                    .handle_session(2, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
             .unwrap();
 
         let new_body = b"new-pending-bytes";
@@ -1529,42 +1511,43 @@ mod tests {
             hash_bytes(new_body),
         );
         match master
-            .lock()
-            .expect("master")
-            .handle_session(
-                2,
-                ALICE,
-                ProtocolMessage::FileAnnounce {
-                    checkout_id: "src".into(),
-                    path: p("/src/newer.txt"),
-                    new: new_meta,
-                    basis: None,
-                },
-            )
+            .call(move |st| {
+                st.master.handle_session(
+                    2,
+                    ALICE,
+                    ProtocolMessage::FileAnnounce {
+                        checkout_id: "src".into(),
+                        path: p("/src/newer.txt"),
+                        new: new_meta,
+                        basis: None,
+                    },
+                )
+            })
+            .await
             .unwrap()
         {
             Reply::Send(ProtocolMessage::SignatureRequest { .. }) => {}
             other => panic!("expected SignatureRequest, got {other:?}"),
         }
 
-        // Dropping session 1 now must NOT evict session 2 or clobber session 2's pending transfer.
         drop(guard1);
 
-        assert_eq!(master.lock().expect("master").take_status().connected, 1);
+        assert_eq!(master.call(|st| st.master.take_status().connected).await, 1);
         match master
-            .lock()
-            .expect("master")
-            .apply_bulk(
-                ALICE,
-                BulkHeader {
-                    path: p("/src/hello.txt"),
-                    checkout_id: "src".into(),
-                    want_hash: hash_bytes(old_body),
-                    encoding: BulkEncoding::Whole,
-                    size: old_body.len() as u64,
-                },
-                old_body,
-            )
+            .call(|st| {
+                st.master.apply_bulk(
+                    ALICE,
+                    BulkHeader {
+                        path: p("/src/hello.txt"),
+                        checkout_id: "src".into(),
+                        want_hash: hash_bytes(old_body),
+                        encoding: BulkEncoding::Whole,
+                        size: old_body.len() as u64,
+                    },
+                    old_body,
+                )
+            })
+            .await
             .unwrap()
         {
             Reply::Send(ProtocolMessage::Error { code, .. }) => {
@@ -1575,19 +1558,20 @@ mod tests {
         assert!(!sandbox.central_root().join("src/hello.txt").exists());
 
         match master
-            .lock()
-            .expect("master")
-            .apply_bulk(
-                ALICE,
-                BulkHeader {
-                    path: p("/src/newer.txt"),
-                    checkout_id: "src".into(),
-                    want_hash: hash_bytes(new_body),
-                    encoding: BulkEncoding::Whole,
-                    size: new_body.len() as u64,
-                },
-                new_body,
-            )
+            .call(|st| {
+                st.master.apply_bulk(
+                    ALICE,
+                    BulkHeader {
+                        path: p("/src/newer.txt"),
+                        checkout_id: "src".into(),
+                        want_hash: hash_bytes(new_body),
+                        encoding: BulkEncoding::Whole,
+                        size: new_body.len() as u64,
+                    },
+                    new_body,
+                )
+            })
+            .await
             .unwrap()
         {
             Reply::Send(ProtocolMessage::CasAccept { path, .. }) => {
@@ -1599,45 +1583,38 @@ mod tests {
         drop(guard2);
     }
 
-    #[test]
-    fn early_session_drop_cleans_up_table_and_pending_notifies_without_stealing() {
+    #[tokio::test]
+    async fn early_session_drop_cleans_up_table_and_pending_notifies_without_stealing() {
         let (_sandbox, master) = test_master();
         let sessions = Arc::new(Mutex::new(SessionTable::default()));
 
-        // Early drop (e.g., accept_control error before subscribe) cleans up both table and pending_notifies.
         {
-            let (_guard, _stop_rx) = register_test_session(&sessions, &master, 10, "dev-alice", ALICE);
-            master.lock().expect("master").arm_session_notifies(
-                10,
-                Arc::new(Notify::new()),
-                Arc::new(Notify::new()),
-            );
-            assert_eq!(master.lock().expect("master").pending_notify_count(), 1);
+            let (_guard, _stop_rx) =
+                register_test_session(&sessions, &master, 10, "dev-alice", ALICE);
+            master
+                .call(|st| st.master.arm_session_notifies(10, Arc::new(Notify::new())))
+                .await;
+            assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 1);
         }
         assert!(sessions.lock().expect("sessions").by_id.is_empty());
         assert!(sessions.lock().expect("sessions").active_by_slave.is_empty());
-        assert_eq!(master.lock().expect("master").pending_notify_count(), 0);
+        assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 0);
 
-        // Replacement arms notifies before old session drops: dropping old session must not steal new notifies.
         let (guard1, _stop_rx1) = register_test_session(&sessions, &master, 11, "dev-alice", ALICE);
-        master.lock().expect("master").arm_session_notifies(
-            11,
-            Arc::new(Notify::new()),
-            Arc::new(Notify::new()),
-        );
+        master
+            .call(|st| st.master.arm_session_notifies(11, Arc::new(Notify::new())))
+            .await;
         let (guard2, _stop_rx2) = register_test_session(&sessions, &master, 12, "dev-alice", ALICE);
-        let dir2 = Arc::new(Notify::new());
         let outbox2 = Arc::new(Notify::new());
-        master.lock().expect("master").arm_session_notifies(
-            12,
-            Arc::clone(&dir2),
-            Arc::clone(&outbox2),
-        );
-        assert_eq!(master.lock().expect("master").pending_notify_count(), 2);
+        let outbox2_clone = Arc::clone(&outbox2);
+        master
+            .call(move |st| st.master.arm_session_notifies(12, outbox2_clone))
+            .await;
+        assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 2);
 
         drop(guard1);
         assert_eq!(
-            master.lock().expect("master").pending_notify_count(),
+            master.call(|st| st.master.pending_notify_count()).await,
             1,
             "dropping old session must only drop its own pending notifies"
         );
@@ -1647,26 +1624,29 @@ mod tests {
         );
 
         master
-            .lock()
-            .expect("master")
-            .handle_session(12, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .call(|st| {
+                st.master
+                    .handle_session(12, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
             .unwrap();
-        assert_eq!(master.lock().expect("master").pending_notify_count(), 0);
+        assert_eq!(master.call(|st| st.master.pending_notify_count()).await, 0);
         drop(guard2);
     }
 
     #[tokio::test]
     async fn outbox_notify_wakes_waiting_session_immediately_on_enqueue() {
         let (sandbox, master) = test_master();
-        let dir_notify = Arc::new(Notify::new());
         let outbox_notify = Arc::new(Notify::new());
-        {
-            let mut guard = master.lock().expect("master");
-            guard.arm_session_notifies(1, Arc::clone(&dir_notify), Arc::clone(&outbox_notify));
-            guard
-                .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
-                .unwrap();
-        }
+        let outbox_clone = Arc::clone(&outbox_notify);
+        master
+            .call(move |st| {
+                st.master.arm_session_notifies(1, outbox_clone);
+                st.master
+                    .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
+            .unwrap();
 
         let waiter_notify = Arc::clone(&outbox_notify);
         let waiter = tokio::spawn(async move {
@@ -1680,9 +1660,8 @@ mod tests {
             .tree(&central_root)
             .file("src/wake.txt", b"hello-notify");
         master
-            .lock()
-            .expect("master")
-            .note_local(LocalEvent::Changed(p("/src/wake.txt")))
+            .call(|st| st.master.note_local(LocalEvent::Changed(p("/src/wake.txt"))))
+            .await
             .unwrap();
 
         tokio::time::timeout(Duration::from_millis(500), waiter)
@@ -1690,7 +1669,7 @@ mod tests {
             .expect("outbox_notify should wake waiting session immediately")
             .expect("waiter task");
 
-        let msgs = master.lock().expect("master").poll(ALICE);
+        let msgs = master.call(|st| st.master.poll(ALICE)).await;
         assert!(
             msgs.iter().any(|msg| matches!(
                 msg,
@@ -1701,26 +1680,145 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_wipe_ready_wakes_all_waiting_sessions() {
+    async fn preview_waiter_wakes_immediately_via_oneshot_without_polling() {
+        use arborsync_core::control::{MasterControlReq, MasterControlResp};
+        use arborsync_core::recovery::{RecoveryClaim, WireRecoveryKind};
+
         let (_sandbox, master) = test_master();
-        let ready_a = master.lock().expect("master").wipe_ready();
-        let ready_b = master.lock().expect("master").wipe_ready();
-
-        let fut_a = ready_a.notified();
-        let fut_b = ready_b.notified();
-        tokio::pin!(fut_a);
-        tokio::pin!(fut_b);
-        fut_a.as_mut().enable();
-        fut_b.as_mut().enable();
-
-        master.lock().expect("master").finish_wipe(&p("/src/wiped"));
-
-        tokio::time::timeout(Duration::from_millis(200), fut_a)
+        master
+            .call(|st| {
+                st.master
+                    .handle_session(1, ALICE, subscribe("dev-alice", &[("src", "/src")]))?;
+                st.master.handle_session(
+                    1,
+                    ALICE,
+                    ProtocolMessage::EpochReport {
+                        checkouts: Vec::new(),
+                        claims: vec![RecoveryClaim {
+                            checkout_id: "src".into(),
+                            prefix: p("/src"),
+                            token: "tok".into(),
+                        }],
+                    },
+                )
+            })
             .await
-            .expect("session A should wake on finish_wipe");
-        tokio::time::timeout(Duration::from_millis(200), fut_b)
+            .unwrap();
+        let _ = master.call(|st| st.master.poll(ALICE)).await;
+
+        let ctrl_master = master.clone();
+        let preview_task = tokio::spawn(async move {
+            super::handle_master_control(
+                ctrl_master,
+                MasterControlReq::PreviewRecovery {
+                    prefix: p("/src"),
+                    source_slave: "dev-alice".into(),
+                    source_checkout: "src".into(),
+                    token: Some("tok".into()),
+                },
+            )
             .await
-            .expect("session B should wake on finish_wipe");
+        });
+
+        let preview_id = loop {
+            let outbox = master.call(|st| st.master.poll_priority(ALICE)).await;
+            if let Some(id) = outbox.into_iter().find_map(|msg| match msg {
+                ProtocolMessage::RecoveryState { entries } => {
+                    entries.into_iter().find_map(|entry| match entry.kind {
+                        WireRecoveryKind::Preview { preview_id, .. } => Some(preview_id),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            }) {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        master
+            .call(move |st| {
+                st.master
+                    .handle_session(
+                        1,
+                        ALICE,
+                        ProtocolMessage::RecoveryPreviewResult {
+                            preview_id,
+                            checkout_id: "src".into(),
+                            prefix: p("/src"),
+                            creates: 1,
+                            replaces: 2,
+                            deletes: 3,
+                            sample: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                st.deliver_preview_if_ready(preview_id);
+            })
+            .await;
+
+        let resp = tokio::time::timeout(Duration::from_millis(500), preview_task)
+            .await
+            .expect("preview waiter must wake immediately on oneshot")
+            .expect("join");
+        assert!(
+            matches!(resp, MasterControlResp::Preview(_)),
+            "expected Preview response, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn atomic_delete_isolates_trash_before_accept_and_prevents_resurrection_on_restart() {
+        use arborsync_core::LoadedMaster;
+        use arborsync_core::keys::format_hex_key;
+        use arborsync_core::master::PreparedDelete;
+        use arborsync_core::merkle::file_node;
+        use arborsync_core::meta::FileMetadata;
+        use arborsync_core::storage::RedbStorage;
+
+        let sandbox = SyncSandbox::new();
+        let db_path = sandbox.tmp.path().join("master.redb");
+        let cfg_path = sandbox.write_master_config(vec![arborsync_core::config::SlaveAcl {
+            id: "dev-alice".into(),
+            public_keys: vec![format_hex_key(&ALICE)],
+            allowed_prefixes: vec!["/src".into()],
+        }]);
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut master = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+        master
+            .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .unwrap();
+        let dir = FileMetadata::directory(1, 0o040755);
+        master
+            .handle(
+                ALICE,
+                ProtocolMessage::FileAnnounce {
+                    checkout_id: "src".into(),
+                    path: p("/src/big"),
+                    new: dir.clone(),
+                    basis: None,
+                },
+            )
+            .unwrap();
+        std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
+        std::fs::write(sandbox.central_root().join("src/big/leaf/f.txt"), b"bye").unwrap();
+
+        let PreparedDelete::Reclaim { reply, trash } = master
+            .prepare_delete(ALICE, "src".into(), p("/src/big"), file_node(&dir))
+            .unwrap()
+        else {
+            panic!("expected Reclaim");
+        };
+        assert!(matches!(reply, ProtocolMessage::CasAccept { file_node: None, .. }));
+        assert!(!sandbox.central_root().join("src/big").exists());
+        assert!(trash.join("leaf/f.txt").is_file());
+
+        drop(master);
+        let store2 = RedbStorage::open(&db_path).unwrap();
+        let master2 = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store2).unwrap();
+        assert!(!sandbox.central_root().join("src/big").exists());
+        assert!(!trash.exists(), "startup wipe_tmp must clean leftover trash");
+        assert!(master2.meta(&p("/src/big")).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1729,21 +1827,20 @@ mod tests {
 
         let (sandbox, master) = test_master();
         master
-            .lock()
-            .expect("master")
-            .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .call(|st| {
+                st.master
+                    .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            })
+            .await
             .unwrap();
         let root = sandbox.central_root().to_path_buf();
         sandbox.tree(&root).file("src/swap", b"initial");
         master
-            .lock()
-            .expect("master")
-            .note_local(LocalEvent::Changed(p("/src/swap")))
+            .call(|st| st.master.note_local(LocalEvent::Changed(p("/src/swap"))))
+            .await
             .unwrap();
-        let _ = master.lock().expect("master").poll(ALICE);
+        let _ = master.call(|st| st.master.poll(ALICE)).await;
 
-        // Replace `/src/swap` on disk with a directory containing 4 files, then
-        // feed a stale HashNeed (previous = None) plus another file into the pump.
         std::fs::remove_file(root.join("src/swap")).unwrap();
         for i in 0..4 {
             sandbox
@@ -1766,25 +1863,36 @@ mod tests {
         super::submit_master_hashes(&tx, vec![stale_need, extra_need]);
         drop(tx);
 
-        super::run_master_hash_pump(Arc::clone(&master), rx).await;
+        super::run_master_hash_pump(master.clone(), rx).await;
 
-        let mut guard = master.lock().expect("master");
-        assert_eq!(
-            guard.meta(&p("/src/extra.txt")).unwrap().unwrap().content_hash,
-            hash_bytes(b"extra")
-        );
-        for i in 0..4 {
-            let path = p(&format!("/src/swap/c{i}.txt"));
-            assert_eq!(
-                guard
-                    .meta(&path)
+        let (extra_hash, child_hashes, outbox) = master
+            .call(|st| {
+                let extra_hash = st
+                    .master
+                    .meta(&p("/src/extra.txt"))
                     .unwrap()
-                    .unwrap_or_else(|| panic!("missing committed child {}", path.as_str()))
-                    .content_hash,
-                hash_bytes(format!("child-{i}").as_bytes())
-            );
+                    .unwrap()
+                    .content_hash;
+                let mut child_hashes = Vec::new();
+                for i in 0..4 {
+                    let path = p(&format!("/src/swap/c{i}.txt"));
+                    child_hashes.push(
+                        st.master
+                            .meta(&path)
+                            .unwrap()
+                            .unwrap_or_else(|| panic!("missing committed child {}", path.as_str()))
+                            .content_hash,
+                    );
+                }
+                let outbox = st.master.poll(ALICE);
+                (extra_hash, child_hashes, outbox)
+            })
+            .await;
+
+        assert_eq!(extra_hash, hash_bytes(b"extra"));
+        for (i, h) in child_hashes.into_iter().enumerate() {
+            assert_eq!(h, hash_bytes(format!("child-{i}").as_bytes()));
         }
-        let outbox = guard.poll(ALICE);
         let mut announced: Vec<String> = outbox
             .into_iter()
             .filter_map(|msg| match msg {

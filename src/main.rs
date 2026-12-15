@@ -1,3 +1,4 @@
+mod actor;
 mod cli;
 mod hash_pump;
 mod keygen;
@@ -14,8 +15,6 @@ mod watch;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use arborsync_core::protocol::FrameError;
-use arborsync_core::transport::TransportError;
 use arborsync_core::{LoadedMaster, RedbStorage};
 use clap::Parser;
 
@@ -36,10 +35,6 @@ pub(crate) fn open_db(path: &Path, label: &str) -> anyhow::Result<RedbStorage> {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     RedbStorage::open(path).with_context(|| format!("open {label} {}", path.display()))
-}
-
-pub(crate) fn is_bad_peer(err: &TransportError) -> bool {
-    matches!(err, TransportError::Frame(FrameError::BadPeer))
 }
 
 pub(crate) struct Shutdown {

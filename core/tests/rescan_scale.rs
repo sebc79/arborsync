@@ -7,7 +7,7 @@ use arborsync_core::keys::format_hex_key;
 use arborsync_core::merkle::empty_dir_node;
 use arborsync_core::path::CanonicalPath;
 use arborsync_core::protocol::ProtocolMessage;
-use arborsync_core::slave::{MemoryContent, Slave};
+use arborsync_core::slave::Slave;
 use arborsync_core::test_support::{MASTER_PIN, SyncSandbox, slave_send as send};
 use arborsync_core::{LoadedSlave, RedbStorage};
 
@@ -27,7 +27,7 @@ fn write_files(local: &Path, n: usize) {
     }
 }
 
-fn open_slave(sandbox: &SyncSandbox) -> Slave<MemoryContent> {
+fn open_slave(sandbox: &SyncSandbox) -> Slave {
     let local = sandbox.add_checkout("dev-alice", "src");
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
@@ -40,7 +40,7 @@ fn open_slave(sandbox: &SyncSandbox) -> Slave<MemoryContent> {
     );
     let cfg = LoadedSlave::load(&cfg_path).unwrap();
     let store = RedbStorage::open(&sandbox.slave_db("dev-alice")).unwrap();
-    Slave::open(cfg, store, MemoryContent::new()).unwrap()
+    Slave::open(cfg, store).unwrap()
 }
 
 fn measure(n: usize) {

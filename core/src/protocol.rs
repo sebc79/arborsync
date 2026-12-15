@@ -34,8 +34,6 @@ pub enum FrameError {
     Bincode(String),
     #[error("bulk body length {got} does not match header size {want}")]
     BodySize { got: u64, want: u64 },
-    #[error("peer frame was malformed")]
-    BadPeer,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -173,11 +171,7 @@ pub enum ProtocolMessage {
     Disconnect {
         reason: String,
     },
-    RestoreEpochs {
-        epochs: Vec<RestoreEpoch>,
-    },
     /// Master -> Slave: active recoveries, sealed epochs, aborts, or dry-run preview requests.
-    /// Appended after `RestoreEpochs` so discriminants 0..=15 stay valid.
     RecoveryState {
         entries: Vec<RecoveryEntry>,
     },
@@ -232,13 +226,6 @@ impl ProtocolMessage {
             message: message.into(),
         }
     }
-}
-
-/// One prefix the master restored, and the generation slaves have to apply.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RestoreEpoch {
-    pub prefix: CanonicalPath,
-    pub generation: u64,
 }
 
 fn wire_bincode_config() -> impl bincode::config::Config {
@@ -333,16 +320,6 @@ pub fn page_dir_list(
         entries,
         more,
     }
-}
-
-pub(crate) fn frame_payload(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
-    if payload.len() > MAX_CONTROL_FRAME {
-        return Err(FrameError::TooLarge);
-    }
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    Ok(frame)
 }
 
 pub(crate) fn split_frame(buf: &[u8]) -> Result<(&[u8], usize), FrameError> {

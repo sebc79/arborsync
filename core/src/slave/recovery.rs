@@ -3,7 +3,6 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::apply::ContentHook;
 use crate::crawl::STEP_BUDGET;
 use crate::index;
 use crate::merkle::{DirChild, file_node};
@@ -56,7 +55,7 @@ impl ActivePreview {
     }
 }
 
-impl<C: ContentHook> Slave<C> {
+impl Slave {
     /// Build an `EpochReport` announcing this slave's persisted applied epochs,
     /// quarantined prefixes, and any locally armed authoritative source claims.
     pub fn epoch_report(&self) -> ProtocolMessage {
@@ -152,9 +151,6 @@ impl<C: ContentHook> Slave<C> {
         checkout
             .quarantined_prefixes
             .retain(|q| !prefixes_overlap(&prefix, q));
-        checkout
-            .unapplied_epochs
-            .retain(|e| !prefixes_overlap(&prefix, &e.prefix));
 
         let mut out = Vec::new();
         if self.subscribed {
@@ -386,10 +382,7 @@ impl<C: ContentHook> Slave<C> {
                 return OutboundMode::Suppress;
             }
         }
-        if self.is_quarantined(checkout_id, path)
-            || self.is_fenced_follower(checkout_id, path)
-            || self.overlaps_unapplied_epoch(checkout_id, path)
-        {
+        if self.is_quarantined(checkout_id, path) || self.is_fenced_follower(checkout_id, path) {
             return OutboundMode::Suppress;
         }
         OutboundMode::Steady
@@ -768,12 +761,12 @@ impl<C: ContentHook> Slave<C> {
 
     fn has_pending_for(&self, checkout_id: &str) -> bool {
         self.pending.keys().any(|(cid, _)| cid == checkout_id)
-            || self.pending_pulls.keys().any(|(cid, _)| cid == checkout_id)
+            || self.pending_pulls.iter().any(|(cid, _)| cid == checkout_id)
     }
 
     fn has_hashing_for(&self, checkout_id: &str) -> bool {
         self.hashing
-            .keys()
+            .iter()
             .any(|k| matches!(k, crate::hashing::HashKey::Checkout { id, .. } if id == checkout_id))
             || self
                 .pending_hash

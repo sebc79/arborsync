@@ -1,9 +1,10 @@
-use arborsync_core::master::{Master, MemoryContent, Reply};
+use arborsync_core::master::Reply;
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::protocol::{BulkEncoding, ProtocolMessage};
-use arborsync_core::slave::Slave;
-use arborsync_core::test_support::{self, ALICE, MTIME, SyncSandbox, p};
+use arborsync_core::test_support::{
+    self, ALICE, MTIME, MemoryContent, SyncSandbox, TestMaster, TestSlave, p,
+};
 use arborsync_core::transfer::{
     MIN_DELTA_BASIS, ask_kind, delta_bytes, fulfill, patch_bytes, signature_bytes,
 };
@@ -12,11 +13,11 @@ fn subscribe() -> ProtocolMessage {
     test_support::subscribe("dev-alice", &[("src", "/src")])
 }
 
-fn alice_master(sandbox: &SyncSandbox) -> Master<MemoryContent> {
+fn alice_master(sandbox: &SyncSandbox) -> TestMaster {
     test_support::alice_master(sandbox, MemoryContent::new())
 }
 
-fn alice_slave(sandbox: &SyncSandbox) -> Slave<MemoryContent> {
+fn alice_slave(sandbox: &SyncSandbox) -> TestSlave {
     test_support::alice_slave(sandbox, MemoryContent::new())
 }
 
@@ -422,26 +423,13 @@ fn slave_does_not_echo_unknown_transfer() {
     }
 }
 
-fn master_pending_count(master: &mut Master<MemoryContent>, slave_id: &str) -> usize {
+fn master_pending_count(master: &mut TestMaster, slave_id: &str) -> usize {
     master
         .take_status()
         .slaves
         .into_iter()
         .find(|peer| peer.slave_id == slave_id)
         .map_or(0, |peer| peer.queues.pending)
-}
-
-fn observe_idle_gauge(master: &mut Master<MemoryContent>, peer: [u8; 32], seq: u32) {
-    let gauge = arborsync_core::bottleneck::Gauge {
-        seq,
-        stage: None,
-        age_ms: 0,
-        depth: 0,
-        parked: 0,
-        sending: 0,
-        pending: 0,
-    };
-    master.observe_gauge(peer, &gauge.encode());
 }
 
 #[test]
@@ -528,12 +516,12 @@ fn master_prepare_apply_bulk_enforces_acl_before_pending_or_live_match() {
         ApplyBulkPlan::Reconstruct(_) => panic!("expected reserved_name, got Reconstruct"),
     }
 
-    // Even when a wipe is active on /secret, Alice must still get outside_central (not wiping).
+    // Even after Backup deletes /secret/key.txt, Alice must still get outside_central.
     master
         .handle(BACKUP, test_support::subscribe("backup-1", &[("bak", "/")]))
         .unwrap();
     let secret_meta = master.meta(&p("/secret/key.txt")).unwrap().unwrap();
-    let arborsync_core::master::PreparedDelete::Reclaim { root, path, .. } = master
+    let arborsync_core::master::PreparedDelete::Reclaim { trash, .. } = master
         .prepare_delete(
             BACKUP,
             "bak".into(),
@@ -561,14 +549,13 @@ fn master_prepare_apply_bulk_enforces_acl_before_pending_or_live_match() {
             assert_eq!(code, "outside_central");
         }
         ApplyBulkPlan::Done(other) => {
-            panic!("expected outside_central during foreign wipe, got {other:?}")
+            panic!("expected outside_central after foreign delete, got {other:?}")
         }
         ApplyBulkPlan::Reconstruct(_) => {
-            panic!("expected outside_central during foreign wipe, got Reconstruct")
+            panic!("expected outside_central after foreign delete, got Reconstruct")
         }
     }
-    arborsync_core::master::reclaim_tree(&root, &path).unwrap();
-    master.finish_wipe(&path);
+    arborsync_core::master::reclaim_trash(&trash).unwrap();
 }
 
 #[test]
@@ -1061,7 +1048,7 @@ fn master_cleans_up_pending_on_error_delete_rename_reload_resubscribe_and_dir_an
     let mut master = alice_master(&sandbox);
     master.handle(ALICE, subscribe()).unwrap();
 
-    let park = |master: &mut Master<MemoryContent>, path: &str, bytes: &[u8]| {
+    let park = |master: &mut TestMaster, path: &str, bytes: &[u8]| {
         let meta = FileMetadata::file(bytes.len() as u64, MTIME, 0o100644, hash_bytes(bytes));
         match master
             .handle(
@@ -1089,7 +1076,6 @@ fn master_cleans_up_pending_on_error_delete_rename_reload_resubscribe_and_dir_an
         .handle(ALICE, ProtocolMessage::error("missing_hash", "/src/gone.txt"))
         .unwrap();
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 0);
-    observe_idle_gauge(&mut master, ALICE, 1);
     assert!(master.reask_idle(ALICE, later()).is_empty());
 
     // 2. Delete clears pending (even when the uncommitted file gets CasReject on delete).
@@ -1106,7 +1092,6 @@ fn master_cleans_up_pending_on_error_delete_rename_reload_resubscribe_and_dir_an
         )
         .unwrap();
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 0);
-    observe_idle_gauge(&mut master, ALICE, 2);
     assert!(master.reask_idle(ALICE, later()).is_empty());
 
     // 3. Rename clears pending covering `from` or `to`.
@@ -1145,7 +1130,6 @@ fn master_cleans_up_pending_on_error_delete_rename_reload_resubscribe_and_dir_an
         other => panic!("expected CasAccept for dir, got {other:?}"),
     }
     assert_eq!(master_pending_count(&mut master, "dev-alice"), 0);
-    observe_idle_gauge(&mut master, ALICE, 3);
     assert!(master.reask_idle(ALICE, later()).is_empty());
 
     // 5. Resubscribe clears pending.
@@ -1180,8 +1164,8 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox);
 
-    let queues = |slave: &mut Slave<MemoryContent>| slave.take_status(LinkState::offline(0)).queues;
-    let park_pending = |slave: &mut Slave<MemoryContent>, path: &str, bytes: &[u8]| {
+    let queues = |slave: &mut TestSlave| slave.take_status(LinkState::offline(0)).queues;
+    let park_pending = |slave: &mut TestSlave, path: &str, bytes: &[u8]| {
         let meta = FileMetadata::file(bytes.len() as u64, MTIME, 0o100644, hash_bytes(bytes));
         match slave
             .handle(ProtocolMessage::FileAnnounce {
@@ -1200,7 +1184,7 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
         }
         meta
     };
-    let park_pull = |slave: &mut Slave<MemoryContent>, entry: &str, bytes: &[u8]| {
+    let park_pull = |slave: &mut TestSlave, entry: &str, bytes: &[u8]| {
         let meta = FileMetadata::file(bytes.len() as u64, MTIME, 0o100644, hash_bytes(bytes));
         slave
             .handle(ProtocolMessage::DirListResponse {
@@ -1459,8 +1443,11 @@ fn patch_into_rejects_delta_exceeding_max_delta_bytes() {
 }
 
 #[test]
-fn master_fulfill_metrics_and_bottleneck_gauge_are_recorded() {
-    use arborsync_core::bottleneck::Bottleneck;
+fn master_fulfill_metrics_are_recorded_and_reask_is_protocol_driven() {
+    use std::time::{Duration, Instant};
+
+    use arborsync_core::master::ApplyBulkPlan;
+    use arborsync_core::protocol::BulkHeader;
 
     let sandbox = SyncSandbox::new();
     let mut master = alice_master(&sandbox);
@@ -1472,13 +1459,46 @@ fn master_fulfill_metrics_and_bottleneck_gauge_are_recorded() {
     let status = master.take_status();
     assert_eq!(status.flow.bulk_out, 1);
     assert_eq!(status.flow.bytes_out, 4096);
+    master.end_fulfill(id);
+
+    // Protocol-driven reask: works with zero telemetry/gauges and skips active bulk streams.
+    let body = b"reask-body";
+    let meta = FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body));
+    let _ = master
+        .handle(
+            ALICE,
+            ProtocolMessage::FileAnnounce {
+                checkout_id: "src".into(),
+                path: p("/src/reask.txt"),
+                new: meta.clone(),
+                basis: None,
+            },
+        )
+        .unwrap();
+    let later = Instant::now() + Duration::from_secs(60);
+    assert_eq!(master.reask_idle(ALICE, later).len(), 1);
+
+    // While a bulk stream is actively being prepared/received, reask_idle skips it.
+    let plan = master
+        .prepare_apply_bulk(
+            ALICE,
+            BulkHeader {
+                checkout_id: "src".into(),
+                path: p("/src/reask.txt"),
+                want_hash: meta.content_hash,
+                encoding: BulkEncoding::Whole,
+                size: body.len() as u64,
+            },
+        )
+        .unwrap();
+    assert!(matches!(plan, ApplyBulkPlan::Reconstruct(_)));
+    let even_later = later + Duration::from_secs(60);
     assert!(
-        matches!(status.bottleneck, Bottleneck::At { stage, .. } if stage == arborsync_core::bottleneck::Stage::FulfillRead),
-        "expected FulfillRead bottleneck while fulfilling, got {:?}",
-        status.bottleneck
+        master.reask_idle(ALICE, even_later).is_empty(),
+        "must not re-ask while bulk stream is actively receiving"
     );
 
-    master.end_fulfill(id);
-    let idle = master.take_status();
-    assert_eq!(idle.bottleneck, Bottleneck::None);
+    // If the bulk stream aborts before finishing, canceling re-enables re-ask.
+    master.cancel_apply_bulk(&(ALICE, "src".into(), p("/src/reask.txt")));
+    assert_eq!(master.reask_idle(ALICE, even_later).len(), 1);
 }

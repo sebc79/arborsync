@@ -15,7 +15,6 @@ use quinn_hyphae::{HandshakeBuilder, HyphaePeerIdentity, RustCryptoBackend};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::config::{MasterTransport, TransportKind};
-use crate::peers;
 use crate::protocol::{
     self, BulkHeader, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE, ProtocolMessage,
 };
@@ -29,8 +28,6 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 const CONTROL_READ_CHUNK: usize = 8192;
 /// Capacity threshold above which an emptied control buffer shrinks back down.
 const CONTROL_SHRINK_CAP: usize = 64 * 1024;
-
-pub use crate::peers::SessionFrame;
 
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
@@ -602,21 +599,22 @@ pub async fn accept_control(
     Ok((send, ControlReader::new(recv)))
 }
 
-pub async fn write_frame(send: &mut SendStream, frame: &SessionFrame) -> Result<(), TransportError> {
-    let bytes = match peers::encode_session(frame) {
+pub async fn write_frame(
+    send: &mut SendStream,
+    msg: &ProtocolMessage,
+) -> Result<(), TransportError> {
+    let bytes = match protocol::encode_control(msg) {
         Ok(bytes) => bytes,
         Err(err) => {
-            if let SessionFrame::File(msg) = frame {
-                log::warn!("encode_control failed ({err}) for {}", control_summary(msg));
-            }
+            log::warn!("encode_control failed ({err}) for {}", control_summary(msg));
             return Err(TransportError::Frame(err));
         }
     };
     send.write_all(&bytes).await
 }
 
-pub async fn read_frame(recv: &mut ControlReader) -> Result<SessionFrame, TransportError> {
-    recv.read_session().await
+pub async fn read_frame(recv: &mut ControlReader) -> Result<ProtocolMessage, TransportError> {
+    recv.read_control().await
 }
 
 pub async fn write_bulk(conn: &Connection, xfer: &BulkTransfer) -> Result<(), TransportError> {
@@ -726,31 +724,6 @@ pub async fn accept_bulk_with_permit(
         .map_err(|_| TransportError::Closed)?;
     let recv = conn.accept_uni().await?;
     Ok((recv, permit))
-}
-
-/// Diagnostics beside the session, never inside it. `false` means the peer
-/// cannot take this frame, which is a missing measurement and not an error.
-pub fn send_datagram(conn: &Connection, bytes: &[u8]) -> bool {
-    match conn {
-        Connection::Quic(conn) => {
-            if conn.max_datagram_size().is_none_or(|max| max < bytes.len()) {
-                return false;
-            }
-            conn.send_datagram(bytes.to_vec().into()).is_ok()
-        }
-        Connection::Tcp(conn) => conn.send_datagram(bytes),
-    }
-}
-
-/// Pends forever when datagrams fail or close, so a `select!` arm stays inert.
-pub async fn recv_datagram(conn: &Connection) -> Vec<u8> {
-    match conn {
-        Connection::Quic(conn) => match conn.read_datagram().await {
-            Ok(frame) => frame.to_vec(),
-            Err(_) => std::future::pending().await,
-        },
-        Connection::Tcp(conn) => conn.recv_datagram().await,
-    }
 }
 
 pub async fn read_bulk_header(recv: &mut RecvStream) -> Result<BulkHeader, TransportError> {
@@ -1078,9 +1051,11 @@ impl ControlReader {
         }
     }
 
-    async fn read_session(&mut self) -> Result<SessionFrame, TransportError> {
+    async fn read_control(&mut self) -> Result<ProtocolMessage, TransportError> {
         self.buf
-            .read_prefixed_with(&mut self.stream, peers::decode_session)
+            .read_prefixed_with(&mut self.stream, |frame| {
+                protocol::decode_control(frame).map(|(msg, _)| msg)
+            })
             .await
     }
 }
@@ -1371,26 +1346,23 @@ mod attempt_limiter_tests {
     #[tokio::test]
     async fn control_buffer_reads_multiple_frames_with_cursor_and_shrinks_after_large_frame() {
         use super::{CONTROL_SHRINK_CAP, ControlBuffer};
-        use crate::peers::{SessionFrame, decode_session, encode_session};
-        use crate::protocol::ProtocolMessage;
+        use crate::protocol::{ProtocolMessage, decode_control, encode_control};
 
         // 1. Multiple small frames coalesced in a single buffer advance `pos` without shifting.
         let mut stream_bytes = Vec::new();
-        let msgs: Vec<SessionFrame> = (0..12)
-            .map(|i| {
-                SessionFrame::File(ProtocolMessage::Disconnect {
-                    reason: format!("msg-{i}"),
-                })
+        let msgs: Vec<ProtocolMessage> = (0..12)
+            .map(|i| ProtocolMessage::Disconnect {
+                reason: format!("msg-{i}"),
             })
             .collect();
-        for frame in &msgs {
-            stream_bytes.extend_from_slice(&encode_session(frame).unwrap());
+        for msg in &msgs {
+            stream_bytes.extend_from_slice(&encode_control(msg).unwrap());
         }
         let mut reader = ControlBuffer::new();
         let mut cursor = std::io::Cursor::new(stream_bytes);
         for (i, expected) in msgs.iter().enumerate() {
             let raw = reader.read_prefixed(&mut cursor).await.unwrap();
-            assert_eq!(decode_session(&raw).unwrap(), *expected);
+            assert_eq!(decode_control(&raw).unwrap().0, *expected);
             if i + 1 < msgs.len() {
                 assert!(
                     reader.pos > 0,
@@ -1402,23 +1374,23 @@ mod attempt_limiter_tests {
         assert!(reader.pending.is_empty());
 
         // 2. Large frame expands buffer, then shrinks back to CONTROL_SHRINK_CAP once consumed.
-        let big = SessionFrame::File(ProtocolMessage::Disconnect {
+        let big = ProtocolMessage::Disconnect {
             reason: "L".repeat(256 * 1024),
-        });
-        let small = SessionFrame::File(ProtocolMessage::Disconnect {
+        };
+        let small = ProtocolMessage::Disconnect {
             reason: "after-big".into(),
-        });
-        let mut wire = encode_session(&big).unwrap();
-        wire.extend_from_slice(&encode_session(&small).unwrap());
+        };
+        let mut wire = encode_control(&big).unwrap();
+        wire.extend_from_slice(&encode_control(&small).unwrap());
         let mut cursor = std::io::Cursor::new(wire);
 
         let got_big = reader
-            .read_prefixed_with(&mut cursor, decode_session)
+            .read_prefixed_with(&mut cursor, |buf| decode_control(buf).map(|(m, _)| m))
             .await
             .unwrap();
         assert_eq!(got_big, big);
         let got_small = reader
-            .read_prefixed_with(&mut cursor, decode_session)
+            .read_prefixed_with(&mut cursor, |buf| decode_control(buf).map(|(m, _)| m))
             .await
             .unwrap();
         assert_eq!(got_small, small);

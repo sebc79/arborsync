@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::apply::{self, ContentBytes, ContentHook};
+use crate::apply;
 use crate::hash::SubtreeRoot;
 use crate::index;
 use crate::merkle::{empty_dir_node, file_node};
@@ -198,7 +198,7 @@ impl RecoveryTracker {
                     source_slave,
                     source_checkout
                 )),
-                MasterRecoveryMark::Sealed(_) => None,
+                MasterRecoveryMark::Sealed(_) | MasterRecoveryMark::Replacing { .. } => None,
             })
             .collect();
         if parts.is_empty() {
@@ -209,7 +209,7 @@ impl RecoveryTracker {
     }
 }
 
-impl<C: ContentHook> Master<C> {
+impl Master {
     pub(super) fn check_steady_write(
         &self,
         slave: &SlaveId,
@@ -221,7 +221,7 @@ impl<C: ContentHook> Master<C> {
                 continue;
             }
             match mark {
-                MasterRecoveryMark::Recovering { .. } => {
+                MasterRecoveryMark::Recovering { .. } | MasterRecoveryMark::Replacing { .. } => {
                     return Some(ProtocolMessage::error(
                         "recovery_in_progress",
                         format!("{} is under active recovery", prefix.as_str()),
@@ -349,6 +349,7 @@ impl<C: ContentHook> Master<C> {
                         },
                     }
                 }
+                MasterRecoveryMark::Replacing { .. } => continue,
                 MasterRecoveryMark::Sealed(sealed) => RecoveryEntry {
                     prefix: prefix.clone(),
                     epoch_id: sealed.epoch_id,
@@ -591,12 +592,6 @@ impl<C: ContentHook> Master<C> {
                 ),
             ))));
         }
-        if self.overlaps_wipe(&path) {
-            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
-                "wiping",
-                path.as_str(),
-            ))));
-        }
 
         let current = self.meta(&path)?;
         if current.as_ref() == Some(&new) {
@@ -646,52 +641,43 @@ impl<C: ContentHook> Master<C> {
                     apply::replace_live(root, &path, &new, &[], current.as_ref())
                 })?;
             }
-            EntryKind::File | EntryKind::Symlink => match self.bodies.fetch(new.content_hash) {
-                ContentBytes::AskSender => {
-                    let host = canonical_to_host(&self.central_root, &path);
-                    let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
-                    let want_hash = new.content_hash;
-                    let kind = new.kind;
-                    self.pending.track(
-                        (peer, checkout_id.clone(), path.clone()),
-                        checkout_id.clone(),
-                        path.clone(),
-                        new,
-                        MasterPendingMeta {
-                            basis: None,
-                            origin,
-                            previous: current,
-                            recovery_epoch: Some((recovery_prefix, epoch_id)),
+            EntryKind::File | EntryKind::Symlink => {
+                let host = canonical_to_host(&self.central_root, &path);
+                let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
+                let want_hash = new.content_hash;
+                let kind = new.kind;
+                self.pending.track(
+                    (peer, checkout_id.clone(), path.clone()),
+                    checkout_id.clone(),
+                    path.clone(),
+                    new,
+                    MasterPendingMeta {
+                        basis: None,
+                        origin,
+                        previous: current,
+                        recovery_epoch: Some((recovery_prefix, epoch_id)),
+                    },
+                    Instant::now(),
+                );
+                if skip_live || kind != EntryKind::File {
+                    return Ok(AnnouncePlan::Reply(Reply::Send(
+                        ProtocolMessage::SignatureRequest {
+                            checkout_id,
+                            path,
+                            want_hash,
+                            signature: Vec::new(),
                         },
-                        Instant::now(),
-                    );
-                    if skip_live || kind != EntryKind::File {
-                        return Ok(AnnouncePlan::Reply(Reply::Send(
-                            ProtocolMessage::SignatureRequest {
-                                checkout_id,
-                                path,
-                                want_hash,
-                                signature: Vec::new(),
-                            },
-                        )));
-                    }
-                    return Ok(AnnouncePlan::Signature(SignatureJob {
-                        checkout_id,
-                        path,
-                        want_hash,
-                        kind,
-                        host,
-                        skip_live,
-                    }));
+                    )));
                 }
-                ContentBytes::Whole(body) => {
-                    self.pending
-                        .remove(&(peer, checkout_id.clone(), path.clone()));
-                    self.publish_with(&path, &new, |root| {
-                        apply::replace_live(root, &path, &new, &body, current.as_ref())
-                    })?;
-                }
-            },
+                return Ok(AnnouncePlan::Signature(SignatureJob {
+                    checkout_id,
+                    path,
+                    want_hash,
+                    kind,
+                    host,
+                    skip_live,
+                }));
+            }
         }
 
         let committed = file_node(&new);
@@ -714,9 +700,6 @@ impl<C: ContentHook> Master<C> {
         path: CanonicalPath,
         recursive: bool,
     ) -> Result<ProtocolMessage, MasterError> {
-        if self.overlaps_wipe(&path) {
-            return Ok(ProtocolMessage::error("wiping", path.as_str()));
-        }
         match self.classify_recovery_delete(peer, checkout_id, epoch_id, path, recursive)? {
             RecoveryDeleteClass::Reply(msg) => Ok(msg),
             RecoveryDeleteClass::Accepted {
@@ -726,9 +709,19 @@ impl<C: ContentHook> Master<C> {
                 accept,
                 origin,
             } => {
-                apply::remove_live(&self.central_root, &path)?;
-                self.commit_recovery_delete(&origin, &path, &previous)?;
-                self.bump_recovery_writes(&recovery_prefix)?;
+                let trash = apply::trash_live(&self.central_root, &path)?;
+                if let Err(err) = self
+                    .commit_recovery_delete(&origin, &path, &previous)
+                    .and_then(|()| self.bump_recovery_writes(&recovery_prefix))
+                {
+                    if let Some(trash) = trash.as_deref() {
+                        apply::restore_trash(&self.central_root, &path, trash);
+                    }
+                    return Err(err);
+                }
+                if let Some(trash) = trash {
+                    apply::remove_trash(&trash)?;
+                }
                 Ok(accept)
             }
         }
@@ -752,14 +745,6 @@ impl<C: ContentHook> Master<C> {
                 recursive,
             },
         );
-        if self.overlaps_wipe(&path) {
-            return Ok(PreparedDelete::LaterRecovery {
-                checkout_id,
-                epoch_id,
-                path,
-                recursive,
-            });
-        }
         match self.classify_recovery_delete(peer, checkout_id, epoch_id, path, recursive)? {
             RecoveryDeleteClass::Reply(msg) => {
                 self.record_reply(slave.as_deref(), &Reply::Send(msg.clone()));
@@ -772,20 +757,23 @@ impl<C: ContentHook> Master<C> {
                 accept,
                 origin,
             } => {
-                self.wipes.start(path.clone());
+                let trash = apply::trash_live(&self.central_root, &path)?;
                 if let Err(err) = self
                     .commit_recovery_delete(&origin, &path, &previous)
                     .and_then(|()| self.bump_recovery_writes(&recovery_prefix))
                 {
-                    self.wipes.finish(&path);
-                    self.wipe_ready.notify_waiters();
+                    if let Some(trash) = trash.as_deref() {
+                        apply::restore_trash(&self.central_root, &path, trash);
+                    }
                     return Err(err);
                 }
                 self.record_reply(slave.as_deref(), &Reply::Send(accept.clone()));
-                Ok(PreparedDelete::Reclaim {
-                    reply: accept,
-                    root: self.central_root.clone(),
-                    path,
+                Ok(match trash {
+                    Some(trash) => PreparedDelete::Reclaim {
+                        reply: accept,
+                        trash,
+                    },
+                    None => PreparedDelete::Reply(accept),
                 })
             }
         }
@@ -1011,7 +999,7 @@ impl<C: ContentHook> Master<C> {
                     }));
                 }
 
-                let busy = self.has_pending_overlapping(&prefix) || self.overlaps_wipe(&prefix);
+                let busy = self.has_pending_overlapping(&prefix);
                 let matched = rescan_complete && !busy && root == master_root;
                 self.recovery.source_converged.insert(prefix.clone(), matched);
 
@@ -1022,6 +1010,14 @@ impl<C: ContentHook> Master<C> {
                     checkout_id,
                     path,
                     matched,
+                    master_root: fallback_root,
+                }))
+            }
+            MasterRecoveryMark::Replacing { .. } => {
+                Ok(Reply::Send(ProtocolMessage::RootAck {
+                    checkout_id,
+                    path,
+                    matched: false,
                     master_root: fallback_root,
                 }))
             }
@@ -1049,7 +1045,8 @@ impl<C: ContentHook> Master<C> {
                                 || (path == session.central && ep_prefix.covers(&session.central));
                             covers_ep.then(|| (ep_prefix.clone(), s.clone()))
                         }
-                        MasterRecoveryMark::Recovering { .. } => None,
+                        MasterRecoveryMark::Recovering { .. }
+                        | MasterRecoveryMark::Replacing { .. } => None,
                     })
                     .collect();
 
@@ -1163,9 +1160,10 @@ impl<C: ContentHook> Master<C> {
             ..
         }) = self.recovery.marks.get(prefix).cloned()
         else {
-            return Err(MasterError::Index(
-                format!("no active recovery at {}", prefix.as_str()).into(),
-            ));
+            return Err(MasterError::InvalidRecovery(format!(
+                "no active recovery at {}",
+                prefix.as_str()
+            )));
         };
         let sealed = SealedEpoch {
             seq,
@@ -1586,12 +1584,6 @@ impl<C: ContentHook> Master<C> {
                 reason: "pending bulk transfers still in flight".into(),
             });
         }
-        if self.overlaps_wipe(prefix) {
-            return Err(RecoveryControlError::NotConverged {
-                prefix: prefix.as_str().to_string(),
-                reason: "directory deletes still reclaiming".into(),
-            });
-        }
         if !self
             .recovery
             .source_converged
@@ -1628,14 +1620,15 @@ impl<C: ContentHook> Master<C> {
         }) = self.recovery.marks.get(prefix).cloned()
         else {
             if matches!(
-                self.store.restore_mark(prefix).map_err(MasterError::index)?,
-                Some(crate::storage::RestoreMark::Replacing { .. })
+                self.store.recovery_mark(prefix).map_err(MasterError::index)?,
+                Some(MasterRecoveryMark::Replacing { .. })
             ) {
                 self.store
-                    .delete_restore_mark(prefix)
+                    .delete_recovery_mark(prefix)
                     .map_err(MasterError::index)?;
+                self.recovery.marks.remove(prefix);
                 return Ok(format!(
-                    "cleared interrupted legacy restore mark on {}",
+                    "cleared interrupted restore mark on {}",
                     prefix.as_str()
                 ));
             }
@@ -1793,12 +1786,7 @@ impl<C: ContentHook> Master<C> {
                 .keys()
                 .filter(|(_, _, path)| prefixes_overlap(prefix, path))
                 .count();
-            let active_wipes = self
-                .wipes
-                .paths
-                .iter()
-                .filter(|wipe| prefixes_overlap(prefix, wipe))
-                .count();
+            let active_wipes = 0;
             let (seq, epoch_id, phase, source_slave, source_checkout, hold, writes_applied) =
                 match mark {
                     MasterRecoveryMark::Recovering {
@@ -1845,6 +1833,15 @@ impl<C: ContentHook> Master<C> {
                             *writes_applied,
                         )
                     }
+                    MasterRecoveryMark::Replacing { seq, epoch_id } => (
+                        *seq,
+                        *epoch_id,
+                        RecoveryPhaseView::Surveying,
+                        None,
+                        None,
+                        false,
+                        0,
+                    ),
                     MasterRecoveryMark::Sealed(s) => (
                         s.seq,
                         s.epoch_id,

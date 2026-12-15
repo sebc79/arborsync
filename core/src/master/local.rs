@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
 
-use crate::apply::ContentHook;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
@@ -25,9 +23,9 @@ struct StagedLocal {
     previous: Option<FileMetadata>,
 }
 
-impl<C: ContentHook> Master<C> {
+impl Master {
     pub fn plan_local(&mut self, event: LocalEvent) -> Result<HashPlan, MasterError> {
-        if self.event_inside_wipe(&event) || self.event_under_active_recovery(&event) {
+        if self.event_under_active_recovery(&event) {
             self.status.local(None);
             return Ok(HashPlan::default());
         }
@@ -72,7 +70,7 @@ impl<C: ContentHook> Master<C> {
             let HashKey::Central(path) = done.key else {
                 continue;
             };
-            if self.inside_wipe(&path) || self.path_under_active_recovery(&path) {
+            if self.path_under_active_recovery(&path) {
                 continue;
             }
             if staged_paths.contains(&path) {
@@ -138,7 +136,7 @@ impl<C: ContentHook> Master<C> {
 
         self.commit_staged_local(staged)?;
         for path in recheck {
-            if !self.inside_wipe(&path) && !self.path_under_active_recovery(&path) {
+            if !self.path_under_active_recovery(&path) {
                 plan.append(self.note_changed(path)?);
             }
         }
@@ -207,12 +205,8 @@ impl<C: ContentHook> Master<C> {
     }
 
     fn repair_dir_nodes(&mut self) -> Result<(), MasterError> {
-        let changed =
-            index::repair_dir_nodes(&self.store, &CheckoutId::master(), &CanonicalPath::root())
-                .map_err(MasterError::index)?;
-        if changed {
-            self.dirs = index::DirChildren::default();
-        }
+        index::repair_dir_nodes(&self.store, &CheckoutId::master(), &CanonicalPath::root())
+            .map_err(MasterError::index)?;
         Ok(())
     }
 
@@ -228,7 +222,7 @@ impl<C: ContentHook> Master<C> {
             if !self.still_needs_hash(&need)? {
                 continue;
             }
-            self.hashing.insert(need.key.clone(), (), Instant::now());
+            self.hashing.insert(need.key.clone());
             plan.hash.push(need);
         }
         self.status.rescan(None);
@@ -260,8 +254,7 @@ impl<C: ContentHook> Master<C> {
         };
 
         for (path, previous) in &indexed {
-            if self.inside_wipe(path)
-                || self.path_under_active_recovery(path)
+            if self.path_under_active_recovery(path)
                 || walk.ready.contains_key(path)
                 || hashing.contains(path)
                 || ancestor_removed(path, &removed_dirs)
@@ -283,7 +276,7 @@ impl<C: ContentHook> Master<C> {
         }
 
         for (path, found) in &walk.ready {
-            if self.inside_wipe(path) || self.path_under_active_recovery(path) {
+            if self.path_under_active_recovery(path) {
                 continue;
             }
             let current = indexed.get(path);
@@ -354,7 +347,7 @@ impl<C: ContentHook> Master<C> {
         let HashKey::Central(path) = &need.key else {
             return Ok(true);
         };
-        if self.inside_wipe(path) || self.path_under_active_recovery(path) {
+        if self.path_under_active_recovery(path) {
             return Ok(false);
         }
         let host = canonical_to_host(&self.central_root, path);
@@ -400,7 +393,7 @@ impl<C: ContentHook> Master<C> {
             Inspected::Skipped => Ok(HashPlan::default()),
             Inspected::NeedHash(host) => {
                 let key = HashKey::Central(path);
-                self.hashing.insert(key.clone(), (), Instant::now());
+                self.hashing.insert(key.clone());
                 Ok(HashPlan {
                     send: Vec::new(),
                     hash: vec![HashNeed {
@@ -418,6 +411,7 @@ impl<C: ContentHook> Master<C> {
         dir: &CanonicalPath,
     ) -> Result<HashPlan, MasterError> {
         let mut plan = HashPlan::default();
+        let mut staged: Vec<StagedLocal> = Vec::new();
         let root = self.central_root.clone();
         crate::crawl::walk_children(
             &root,
@@ -435,12 +429,20 @@ impl<C: ContentHook> Master<C> {
                 {
                     Inspected::Ready(found) => {
                         let is_dir = found.kind == EntryKind::Dir;
-                        self.note_present(child, found)?;
+                        if !self.inflight.consume_if_echo(&child, &found.content_hash)
+                            && previous.as_ref() != Some(&found)
+                        {
+                            staged.push(StagedLocal {
+                                path: child,
+                                new: Some(found),
+                                previous,
+                            });
+                        }
                         Ok(is_dir)
                     }
                     Inspected::NeedHash(host) => {
                         let key = HashKey::Central(child);
-                        self.hashing.insert(key.clone(), (), Instant::now());
+                        self.hashing.insert(key.clone());
                         plan.hash.push(HashNeed {
                             key,
                             host,
@@ -452,6 +454,7 @@ impl<C: ContentHook> Master<C> {
                 }
             },
         )?;
+        self.commit_staged_local(staged)?;
         Ok(plan)
     }
 

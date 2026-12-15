@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::apply::{self, ContentHook};
+use crate::apply;
 use crate::bulk_tracker::FinishDecision;
 use crate::hash::ContentHash;
 use crate::merkle::file_node;
@@ -49,7 +49,7 @@ impl FulfillPlan {
     }
 }
 
-impl<C: ContentHook> Master<C> {
+impl Master {
     pub fn apply_bulk(
         &mut self,
         peer: [u8; 32],
@@ -101,13 +101,6 @@ impl<C: ContentHook> Master<C> {
                 Err(msg) => return Ok(ApplyBulkPlan::Done(Reply::Send(msg))),
             };
         let key = (peer, header.checkout_id.clone(), header.path.clone());
-        if self.overlaps_wipe(&header.path) {
-            self.pending.remove(&key);
-            return Ok(ApplyBulkPlan::Done(Reply::Send(ProtocolMessage::error(
-                "wiping",
-                header.path.as_str(),
-            ))));
-        }
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
             if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&header.path]) {
                 return Ok(ApplyBulkPlan::Done(Reply::Send(msg)));
@@ -140,14 +133,19 @@ impl<C: ContentHook> Master<C> {
         }
         let host = canonical_to_host(&self.central_root, &header.path);
         let job = ApplyBulkJob::prepare(
-            key,
+            key.clone(),
             &header,
             entry_kind,
             self.central_root.clone(),
             &host,
             kind_changed,
         )?;
+        self.active_bulks.insert(key);
         Ok(ApplyBulkPlan::Reconstruct(job))
+    }
+
+    pub fn cancel_apply_bulk(&mut self, key: &PendingKey) {
+        self.active_bulks.remove(key);
     }
 
     pub fn finish_apply_bulk(
@@ -159,14 +157,12 @@ impl<C: ContentHook> Master<C> {
             ApplyBulkOutcome::Ready { key, .. } => (key.0, key.1.clone(), key.2.clone()),
             ApplyBulkOutcome::Failed { key, .. } => (key.0, key.1.clone(), key.2.clone()),
         };
+        self.active_bulks
+            .remove(&(key_peer, checkout_id.clone(), path.clone()));
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
             Ok(pair) => pair,
             Err(msg) => return Ok(Reply::Send(msg)),
         };
-        if self.overlaps_wipe(&path) {
-            self.pending.remove(&(key_peer, checkout_id, path.clone()));
-            return Ok(Reply::Send(ProtocolMessage::error("wiping", path.as_str())));
-        }
         if key_peer != peer {
             return match outcome {
                 ApplyBulkOutcome::Ready { want_hash, .. } => {
@@ -269,16 +265,21 @@ impl<C: ContentHook> Master<C> {
     /// already own this peer. The old bulk is dead either way.
     pub fn drop_pending(&mut self, peer: [u8; 32]) {
         self.pending.retain(|(p, _, _), _| *p != peer);
+        self.active_bulks.retain(|(p, _, _)| *p != peer);
     }
 
     pub(super) fn drop_pending_checkout(&mut self, peer: [u8; 32], checkout: &str) {
         self.pending
             .retain(|(p, ck, _), _| !(*p == peer && ck == checkout));
+        self.active_bulks
+            .retain(|(p, ck, _)| !(*p == peer && ck == checkout));
     }
 
     pub(super) fn drop_pending_peer_path(&mut self, peer: [u8; 32], path: &CanonicalPath) {
         self.pending
             .retain(|(p, _, pending_path), _| !(*p == peer && pending_path == path));
+        self.active_bulks
+            .retain(|(p, _, pending_path)| !(*p == peer && pending_path == path));
     }
 
     pub(super) fn drop_pending_peer_checkout_under(
@@ -289,35 +290,36 @@ impl<C: ContentHook> Master<C> {
     ) {
         self.pending
             .retain(|(p, ck, pending_path), _| !(*p == peer && ck == checkout && prefix.covers(pending_path)));
+        self.active_bulks
+            .retain(|(p, ck, pending_path)| !(*p == peer && ck == checkout && prefix.covers(pending_path)));
     }
 
     pub(super) fn drop_pending_under(&mut self, prefix: &CanonicalPath) {
         self.pending
             .retain(|(_, _, pending_path), _| !prefix.covers(pending_path));
+        self.active_bulks
+            .retain(|(_, _, pending_path)| !prefix.covers(pending_path));
     }
 
-    /// Plan off-lock `SignatureRequest` re-asks when this peer's gauge is fresh,
-    /// idle, and the origin-bytes row is older than one status interval.
+    /// Plan off-lock `SignatureRequest` re-asks for pending origin-bytes rows
+    /// that have no active bulk stream in flight and have waited at least one
+    /// re-ask interval. Pure protocol-level liveness: independent of telemetry.
     pub fn plan_reask_idle(&mut self, peer: [u8; 32], now: Instant) -> Vec<SignatureJob> {
         let Some(slave) = self.live_slave_id(&peer) else {
             return Vec::new();
         };
-        let interval = self.cfg.status_interval_seconds();
-        if !self.status.peer_idle_fulfill(&slave, now, interval) {
-            return Vec::new();
-        }
         let gap = self.reask_interval();
         let due: Vec<PendingKey> = self
             .pending
             .keys()
-            .cloned()
-            .filter(|key| {
+            .filter(|&key| {
                 self.pending.get(key).is_some_and(|row| {
                     key.0 == peer
-                        && !self.overlaps_wipe(&row.path)
+                        && !self.active_bulks.contains(key)
                         && now.saturating_duration_since(row.asked_at) >= gap
                 })
             })
+            .cloned()
             .collect();
         let mut jobs = Vec::with_capacity(due.len());
         for key in due {
@@ -408,12 +410,6 @@ impl<C: ContentHook> Master<C> {
     ) -> Result<FulfillPlan, MasterError> {
         if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
             return Ok(FulfillPlan::Send(msg));
-        }
-        if self.inside_wipe(&path) {
-            return Ok(FulfillPlan::Send(ProtocolMessage::error(
-                "missing_hash",
-                path.as_str(),
-            )));
         }
         Ok(FulfillPlan::BulkHost {
             host: canonical_to_host(&self.central_root, &path),

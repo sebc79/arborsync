@@ -1,13 +1,13 @@
 use arborsync_core::LocalEvent;
-use arborsync_core::master::{MemoryContent, Reply as MasterReply};
+use arborsync_core::master::Reply as MasterReply;
 use arborsync_core::merkle::{empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, collect_from_path, hash_bytes};
 use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path};
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::Reply as SlaveReply;
 use arborsync_core::test_support::{
-    ALICE, BACKUP, MTIME, SyncSandbox, alice_slave, backup_slave, master_send as master_msg, p,
-    slave_send as slave_msgs, subscribe, two_slave_master,
+    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, alice_slave, backup_slave,
+    master_send as master_msg, p, slave_send as slave_msgs, subscribe, two_slave_master,
 };
 
 fn file_meta(bytes: &[u8], mode: u32) -> FileMetadata {
@@ -1021,8 +1021,8 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
 }
 
 fn drive_slave_master(
-    master: &mut arborsync_core::master::Master<arborsync_core::master::WholeFileLater>,
-    slave: &mut arborsync_core::slave::Slave<arborsync_core::slave::WholeFileLater>,
+    master: &mut arborsync_core::master::Master,
+    slave: &mut arborsync_core::slave::Slave,
     initial_from_slave: Vec<ProtocolMessage>,
 ) -> (Vec<ProtocolMessage>, Vec<ProtocolMessage>) {
     use std::collections::VecDeque;
@@ -1086,8 +1086,8 @@ fn drive_slave_master(
 fn dir_rename_and_recreate_in_same_debounce_window_preserves_new_files() {
     use arborsync_core::config::{CheckoutConfig, LoadedMaster, LoadedSlave, SlaveAcl};
     use arborsync_core::keys::format_hex_key;
-    use arborsync_core::master::{Master, WholeFileLater as MasterLater};
-    use arborsync_core::slave::{Slave, WholeFileLater as SlaveLater};
+    use arborsync_core::master::Master;
+    use arborsync_core::slave::Slave;
     use arborsync_core::test_support::{MASTER_PIN, mem_store};
 
     let sandbox = SyncSandbox::new();
@@ -1096,12 +1096,7 @@ fn dir_rename_and_recreate_in_same_debounce_window_preserves_new_files() {
         public_keys: vec![format_hex_key(&ALICE)],
         allowed_prefixes: vec!["/src".into()],
     }]);
-    let mut master = Master::open(
-        LoadedMaster::load(&master_cfg).unwrap(),
-        mem_store(),
-        MasterLater,
-    )
-    .unwrap();
+    let mut master = Master::open(LoadedMaster::load(&master_cfg).unwrap(), mem_store()).unwrap();
 
     let local = sandbox.add_checkout("dev-alice", "src");
     let slave_cfg = sandbox.write_slave_config(
@@ -1113,12 +1108,7 @@ fn dir_rename_and_recreate_in_same_debounce_window_preserves_new_files() {
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
-    let mut slave = Slave::open(
-        LoadedSlave::load(&slave_cfg).unwrap(),
-        mem_store(),
-        SlaveLater,
-    )
-    .unwrap();
+    let mut slave = Slave::open(LoadedSlave::load(&slave_cfg).unwrap(), mem_store()).unwrap();
 
     let sub = slave.subscribe();
     let (rejects, errors) = drive_slave_master(&mut master, &mut slave, vec![sub]);
@@ -1265,14 +1255,14 @@ fn dir_rename_and_recreate_in_same_debounce_window_preserves_new_files() {
 
 fn setup_whole_file_pair() -> (
     SyncSandbox,
-    arborsync_core::master::Master<arborsync_core::master::WholeFileLater>,
-    arborsync_core::slave::Slave<arborsync_core::slave::WholeFileLater>,
+    arborsync_core::master::Master,
+    arborsync_core::slave::Slave,
     std::path::PathBuf,
 ) {
     use arborsync_core::config::{CheckoutConfig, LoadedMaster, LoadedSlave, SlaveAcl};
     use arborsync_core::keys::format_hex_key;
-    use arborsync_core::master::{Master, WholeFileLater as MasterLater};
-    use arborsync_core::slave::{Slave, WholeFileLater as SlaveLater};
+    use arborsync_core::master::Master;
+    use arborsync_core::slave::Slave;
     use arborsync_core::test_support::{MASTER_PIN, mem_store};
 
     let sandbox = SyncSandbox::new();
@@ -1281,12 +1271,7 @@ fn setup_whole_file_pair() -> (
         public_keys: vec![format_hex_key(&ALICE)],
         allowed_prefixes: vec!["/src".into()],
     }]);
-    let mut master = Master::open(
-        LoadedMaster::load(&master_cfg).unwrap(),
-        mem_store(),
-        MasterLater,
-    )
-    .unwrap();
+    let mut master = Master::open(LoadedMaster::load(&master_cfg).unwrap(), mem_store()).unwrap();
 
     let local = sandbox.add_checkout("dev-alice", "src");
     let slave_cfg = sandbox.write_slave_config(
@@ -1298,12 +1283,7 @@ fn setup_whole_file_pair() -> (
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
-    let mut slave = Slave::open(
-        LoadedSlave::load(&slave_cfg).unwrap(),
-        mem_store(),
-        SlaveLater,
-    )
-    .unwrap();
+    let mut slave = Slave::open(LoadedSlave::load(&slave_cfg).unwrap(), mem_store()).unwrap();
 
     let sub = slave.subscribe();
     let (rejects, errors) = drive_slave_master(&mut master, &mut slave, vec![sub]);
@@ -1313,8 +1293,8 @@ fn setup_whole_file_pair() -> (
 }
 
 fn assert_roots_converged(
-    master: &mut arborsync_core::master::Master<arborsync_core::master::WholeFileLater>,
-    slave: &mut arborsync_core::slave::Slave<arborsync_core::slave::WholeFileLater>,
+    master: &mut arborsync_core::master::Master,
+    slave: &mut arborsync_core::slave::Slave,
     label: &str,
 ) {
     let report = slave

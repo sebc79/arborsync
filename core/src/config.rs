@@ -126,12 +126,6 @@ pub struct SlaveConfig {
     pub rescan_interval_seconds: u64,
     #[serde(default = "default_status_seconds")]
     pub status_interval_seconds: u64,
-    /// Unix socket for the co-located peer query. Omitted means `peers.sock` beside `db_path`.
-    #[serde(default)]
-    pub peer_socket: Option<String>,
-    /// Octal mode for `peer_socket`. Omitted means `660`.
-    #[serde(default)]
-    pub peer_socket_mode: Option<String>,
     /// Unix socket for local admin/recovery commands. Omitted means `control.sock` beside `db_path`.
     #[serde(default)]
     pub control_socket: Option<String>,
@@ -254,7 +248,7 @@ pub enum ConfigError {
     InflightOutOfRange { value: u16 },
     #[error("{field} is not valid on {role}")]
     TuneNotOnRole { field: String, role: &'static str },
-    #[error("peer_socket_mode {value} is not an octal mode 000..=777")]
+    #[error("socket mode {value} is not an octal mode 000..=777")]
     BadSocketMode { value: String },
 }
 
@@ -329,8 +323,6 @@ pub struct LoadedSlave {
     watcher_debounce_ms: u64,
     rescan_interval_seconds: u64,
     status_interval_seconds: u64,
-    peer_socket: PathBuf,
-    peer_socket_mode: u32,
     control_socket: PathBuf,
     control_socket_mode: u32,
     max_checkouts_per_slave: u32,
@@ -527,8 +519,6 @@ impl LoadedSlave {
         pub fn watcher_debounce_ms(&self) -> u64 { self.watcher_debounce_ms }
         pub fn rescan_interval_seconds(&self) -> u64 { self.rescan_interval_seconds }
         pub fn status_interval_seconds(&self) -> u64 { self.status_interval_seconds }
-        pub fn peer_socket(&self) -> &Path { &self.peer_socket }
-        pub fn peer_socket_mode(&self) -> u32 { self.peer_socket_mode }
         pub fn control_socket(&self) -> &Path { &self.control_socket }
         pub fn control_socket_mode(&self) -> u32 { self.control_socket_mode }
         pub fn max_checkouts_per_slave(&self) -> u32 { self.max_checkouts_per_slave }
@@ -552,8 +542,6 @@ impl LoadedSlave {
             ("db_path", self.db_path != next.db_path),
             ("slave_key_path", self.slave_key_path != next.slave_key_path),
             ("slave_id", self.slave_id != next.slave_id),
-            ("peer_socket", self.peer_socket != next.peer_socket),
-            ("peer_socket_mode", self.peer_socket_mode != next.peer_socket_mode),
             ("control_socket", self.control_socket != next.control_socket),
             ("control_socket_mode", self.control_socket_mode != next.control_socket_mode),
         ])?;
@@ -726,14 +714,6 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
         seen_pins.insert(k)
     })?;
     let db_path = expand_host_path("db_path", &config.db_path)?;
-    let peer_socket = match config.peer_socket {
-        Some(raw) => expand_host_path("peer_socket", &raw)?,
-        None => db_path
-            .parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .join("peers.sock"),
-    };
-    let peer_socket_mode = check_socket_mode_default(config.peer_socket_mode.as_deref(), 0o660)?;
     let control_socket = match config.control_socket {
         Some(raw) => expand_host_path("control_socket", &raw)?,
         None => db_path
@@ -803,8 +783,6 @@ fn project_slave(config: SlaveConfig) -> Result<LoadedSlave, ConfigError> {
         watcher_debounce_ms: config.watcher_debounce_ms,
         rescan_interval_seconds: config.rescan_interval_seconds,
         status_interval_seconds: config.status_interval_seconds,
-        peer_socket,
-        peer_socket_mode,
         control_socket,
         control_socket_mode,
         max_checkouts_per_slave: config.max_checkouts_per_slave,

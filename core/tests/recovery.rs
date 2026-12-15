@@ -5,17 +5,16 @@ use arborsync_core::LocalEvent;
 use arborsync_core::config::{CheckoutConfig, LoadedMaster, LoadedSlave, SlaveAcl, SlaveConfig};
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{
-    Master, MemoryContent, RecoveryControlError, Reply as MasterReply, StartRecoveryRequest,
-    WholeFileLater,
+    Master, RecoveryControlError, Reply as MasterReply, StartRecoveryRequest,
 };
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{FileMetadata, hash_bytes};
-use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage, RestoreEpoch};
+use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage};
 use arborsync_core::recovery::{AbortPolicy, RecoveryPhaseView};
 use arborsync_core::slave::{Reply as SlaveReply, Slave};
 use arborsync_core::storage::RedbStorage;
 use arborsync_core::test_support::{
-    ALICE, BACKUP, MTIME, SyncSandbox, alice_slave, p, two_slave_master,
+    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, alice_slave, p, two_slave_master,
 };
 use arborsync_core::tune::TuneSpec;
 
@@ -29,15 +28,15 @@ fn file_meta(bytes: &[u8]) -> FileMetadata {
 
 struct Peer {
     key: [u8; 32],
-    slave: Slave<WholeFileLater>,
+    slave: Slave,
 }
 
-fn pump_cluster(master: &mut Master<WholeFileLater>, peers: &mut [Peer]) {
+fn pump_cluster(master: &mut Master, peers: &mut [Peer]) {
     pump_with_seed(master, peers, Vec::new());
 }
 
 fn send_and_pump(
-    master: &mut Master<WholeFileLater>,
+    master: &mut Master,
     peers: &mut [Peer],
     idx: usize,
     msgs: Vec<ProtocolMessage>,
@@ -47,7 +46,7 @@ fn send_and_pump(
 }
 
 fn pump_with_seed(
-    master: &mut Master<WholeFileLater>,
+    master: &mut Master,
     peers: &mut [Peer],
     mut to_master: Vec<(usize, ProtocolMessage)>,
 ) {
@@ -145,7 +144,7 @@ fn pump_with_seed(
     }
 }
 
-fn connect_peer(master: &mut Master<WholeFileLater>, peer: &mut Peer) {
+fn connect_peer(master: &mut Master, peer: &mut Peer) {
     let sub = peer.slave.subscribe();
     let report = peer.slave.epoch_report();
     send_and_pump(master, std::slice::from_mut(peer), 0, vec![sub, report]);
@@ -154,7 +153,7 @@ fn connect_peer(master: &mut Master<WholeFileLater>, peer: &mut Peer) {
 fn make_cluster(
     sandbox: &SyncSandbox,
     extra_slaves: &[(&str, [u8; 32], &[&str])],
-) -> Master<WholeFileLater> {
+) -> Master {
     let mut acls = vec![
         SlaveAcl {
             id: "dev-alice".into(),
@@ -176,14 +175,14 @@ fn make_cluster(
     }
     let cfg_path = sandbox.write_master_config(acls);
     let store = RedbStorage::open(&sandbox.master_db()).unwrap();
-    Master::open(LoadedMaster::load(&cfg_path).unwrap(), store, WholeFileLater).unwrap()
+    Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap()
 }
 
 fn open_custom_slave(
     sandbox: &SyncSandbox,
     slave_id: &str,
     checkouts: &[(&str, &str)],
-) -> Slave<WholeFileLater> {
+) -> Slave {
     let mut cfgs = Vec::new();
     for (ck_id, central) in checkouts {
         let local = sandbox.add_checkout(slave_id, ck_id);
@@ -210,8 +209,6 @@ fn open_custom_slave(
         rescan_interval_seconds: 3600,
         status_interval_seconds: 0,
         max_checkouts_per_slave: 100,
-        peer_socket: None,
-        peer_socket_mode: None,
         control_socket: None,
         control_socket_mode: None,
         checkouts: cfgs,
@@ -221,7 +218,7 @@ fn open_custom_slave(
     fs::write(&cfg_path, slave_cfg.to_toml().unwrap()).unwrap();
     fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
     let store = RedbStorage::open(&sandbox.slave_db(slave_id)).unwrap();
-    Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store, WholeFileLater).unwrap()
+    Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store).unwrap()
 }
 
 #[test]
@@ -299,10 +296,12 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
     assert_eq!(fs::read(local.join("keep.txt")).unwrap(), b"authoritative");
 
     let _ = slave
-        .handle(ProtocolMessage::RestoreEpochs {
-            epochs: vec![RestoreEpoch {
+        .handle(ProtocolMessage::RecoveryState {
+            entries: vec![arborsync_core::recovery::RecoveryEntry {
                 prefix: p("/src"),
-                generation: 99,
+                epoch_id: arborsync_core::recovery::EpochId::random(),
+                seq: 99,
+                kind: arborsync_core::recovery::WireRecoveryKind::Sealed { sealed_root: None },
             }],
         })
         .unwrap();
@@ -1111,7 +1110,6 @@ fn master_restart_mid_recovery_subsumption_and_backpressure_catchup() {
     let mut master = Master::open(
         LoadedMaster::load(sandbox.master_config_path()).unwrap(),
         RedbStorage::open(&sandbox.master_db()).unwrap(),
-        WholeFileLater,
     )
     .unwrap();
     assert_eq!(

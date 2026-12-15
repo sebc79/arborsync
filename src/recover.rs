@@ -13,7 +13,7 @@ use arborsync_core::recovery::{
     RecoveryPhaseView, RecoveryPreview, SealedEpoch, SlaveCheckoutRecoveryView, SourceRecovery,
     master_subtree_root_opt, random_token, unix_now, valid_token,
 };
-use arborsync_core::storage::{RedbStorage, RestoreMark};
+use arborsync_core::storage::RedbStorage;
 use arborsync_core::{LoadedMaster, LoadedSlave};
 use clap::Subcommand;
 
@@ -609,19 +609,16 @@ fn abort_master_offline(
                 writes_applied
             ))
         }
+        Some(MasterRecoveryMark::Replacing { .. }) => {
+            store
+                .delete_recovery_mark(prefix)
+                .context("clear replacing restore mark")?;
+            Ok(format!(
+                "cleared interrupted restore mark on {}",
+                prefix.as_str()
+            ))
+        }
         _ => {
-            if matches!(
-                store.restore_mark(prefix).context("read restore mark")?,
-                Some(RestoreMark::Replacing { .. })
-            ) {
-                store
-                    .delete_restore_mark(prefix)
-                    .context("clear replacing restore mark")?;
-                return Ok(format!(
-                    "cleared interrupted legacy restore mark on {}",
-                    prefix.as_str()
-                ));
-            }
             bail!("no active recovery at {}", prefix.as_str());
         }
     }
@@ -985,6 +982,15 @@ fn offline_master_views(cfg: &LoadedMaster) -> anyhow::Result<Vec<MasterRecovery
                     Some(source_checkout),
                     hold,
                     writes_applied,
+                ),
+                MasterRecoveryMark::Replacing { seq, epoch_id } => (
+                    seq,
+                    epoch_id,
+                    RecoveryPhaseView::Surveying,
+                    None,
+                    None,
+                    false,
+                    0,
                 ),
                 MasterRecoveryMark::Sealed(s) => (
                     s.seq,

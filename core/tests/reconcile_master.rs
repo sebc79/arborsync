@@ -1,16 +1,19 @@
 use arborsync_core::LoadedMaster;
 use arborsync_core::LocalEvent;
 use arborsync_core::hash::DirNode;
-use arborsync_core::master::{Master, MemoryContent, Reply};
+use arborsync_core::master::{Master, Reply};
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, hash_bytes};
-use arborsync_core::protocol::{ProtocolMessage, RestoreEpoch};
-use arborsync_core::storage::RestoreMark;
+use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::recovery::{
+    EpochId, MasterRecoveryMark, SealedEpoch, WireRecoveryKind,
+};
 use arborsync_core::test_support::{
-    self, ALICE, SyncSandbox, master_send as send, mem_store, name, p, slave_acl,
+    self, ALICE, MemoryContent, SyncSandbox, TestMaster, master_send as send, mem_store, name, p,
+    slave_acl,
 };
 
-fn alice_master(sandbox: &SyncSandbox) -> Master<MemoryContent> {
+fn alice_master(sandbox: &SyncSandbox) -> TestMaster {
     test_support::alice_master(sandbox, MemoryContent::new())
 }
 
@@ -183,37 +186,33 @@ fn dir_list_request_on_a_file_returns_file_announce() {
 fn subscribe_with_a_stored_epoch_sends_epochs_before_ack() {
     let sandbox = SyncSandbox::new();
     let store = mem_store();
+    let epoch_id = EpochId::random();
     store
-        .put_restore_mark(
+        .put_recovery_mark(
             &p("/src"),
-            RestoreMark::Sealed {
-                generation: 4,
-                dir_node: DirNode::ZERO,
-            },
+            &MasterRecoveryMark::Sealed(SealedEpoch {
+                seq: 4,
+                epoch_id,
+                sealed_root: Some(arborsync_core::SubtreeRoot::from(DirNode::ZERO)),
+                sealed_at_unix: 100,
+            }),
         )
         .unwrap();
     let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
-    let mut master = Master::open(
-        LoadedMaster::load(&cfg_path).unwrap(),
-        store,
-        MemoryContent::new(),
-    )
-    .unwrap();
+    let mut master = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
     match master.handle(ALICE, subscribe()).unwrap() {
         Reply::SendMany(msgs) => match &msgs[..] {
             [
-                ProtocolMessage::RestoreEpochs { epochs },
+                ProtocolMessage::RecoveryState { entries },
                 ProtocolMessage::SubscribeAck { .. },
             ] => {
-                assert_eq!(
-                    epochs,
-                    &vec![RestoreEpoch {
-                        prefix: p("/src"),
-                        generation: 4,
-                    }]
-                );
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].prefix, p("/src"));
+                assert_eq!(entries[0].seq, 4);
+                assert_eq!(entries[0].epoch_id, epoch_id);
+                assert!(matches!(entries[0].kind, WireRecoveryKind::Sealed { .. }));
             }
-            other => panic!("expected RestoreEpochs then SubscribeAck, got {other:?}"),
+            other => panic!("expected RecoveryState then SubscribeAck, got {other:?}"),
         },
         other => panic!("expected SendMany, got {other:?}"),
     }

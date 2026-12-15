@@ -8,16 +8,16 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
 use arborsync_core::master::{
-    CasDecision, CentralWalk, Master, MemoryContent, PreparedDelete, Reply, WholeFileLater,
-    decide_cas, reclaim_tree,
+    CasDecision, CentralWalk, Master, PreparedDelete, Reply, decide_cas, reclaim_trash,
 };
 use arborsync_core::merkle::{self, DirChild, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
 use arborsync_core::protocol::{BulkEncoding, BulkHeader, ProtocolMessage};
-use arborsync_core::storage::RestoreMark;
+use arborsync_core::recovery::{EpochId, MasterRecoveryMark};
 use arborsync_core::test_support::{
-    ALICE, BACKUP, MTIME, SyncSandbox, mem_store, name, p, slave_acl, subscribe, two_slave_master,
+    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, mem_store, name, p, slave_acl, subscribe,
+    two_slave_master,
 };
 
 fn file(byte: u8) -> FileMetadata {
@@ -1327,7 +1327,7 @@ fn a_later_bulk_finish_loses_cas_against_the_live_node() {
         }
     }
 
-    let finish = |master: &mut Master<MemoryContent>,
+    let finish = |master: &mut Master,
                   peer: [u8; 32],
                   checkout_id: &str,
                   body: &[u8]| {
@@ -1454,7 +1454,7 @@ fn resubscribing_from_a_rotated_key_makes_the_old_key_inert() {
         allowed_prefixes: vec!["/src".into()],
     }]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let mut master = Master::open(cfg, mem_store(), MemoryContent::new()).unwrap();
+    let mut master = Master::open(cfg, mem_store()).unwrap();
 
     master
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
@@ -1504,12 +1504,8 @@ fn open_drops_an_indexed_file_that_is_gone_from_disk() {
     let sandbox = SyncSandbox::new();
     let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let mut master = Master::open(
-        cfg,
-        RedbStorage::open(&sandbox.master_db()).unwrap(),
-        MemoryContent::new(),
-    )
-    .unwrap();
+    let mut master =
+        Master::open(cfg, RedbStorage::open(&sandbox.master_db()).unwrap()).unwrap();
     sandbox
         .tree(&sandbox.central_root())
         .file("src/hello.txt", b"hello");
@@ -1519,12 +1515,7 @@ fn open_drops_an_indexed_file_that_is_gone_from_disk() {
     std::fs::remove_file(sandbox.central_root().join("src/hello.txt")).unwrap();
 
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let master = Master::open(
-        cfg,
-        RedbStorage::open(&sandbox.master_db()).unwrap(),
-        MemoryContent::new(),
-    )
-    .unwrap();
+    let master = Master::open(cfg, RedbStorage::open(&sandbox.master_db()).unwrap()).unwrap();
     assert!(
         master.meta(&p("/src/hello.txt")).unwrap().is_none(),
         "a restart must forget a file the disk no longer has"
@@ -1536,12 +1527,8 @@ fn open_refuses_to_survey_while_a_prefix_is_replacing() {
     let sandbox = SyncSandbox::new();
     let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let mut master = Master::open(
-        cfg,
-        RedbStorage::open(&sandbox.master_db()).unwrap(),
-        MemoryContent::new(),
-    )
-    .unwrap();
+    let mut master =
+        Master::open(cfg, RedbStorage::open(&sandbox.master_db()).unwrap()).unwrap();
     sandbox
         .tree(&sandbox.central_root())
         .file("src/hello.txt", b"hello");
@@ -1553,16 +1540,18 @@ fn open_refuses_to_survey_while_a_prefix_is_replacing() {
     {
         let store = RedbStorage::open(&sandbox.master_db()).unwrap();
         store
-            .put_restore_mark(&p("/src"), RestoreMark::Replacing { generation: 1 })
+            .put_recovery_mark(
+                &p("/src"),
+                &MasterRecoveryMark::Replacing {
+                    seq: 1,
+                    epoch_id: EpochId::random(),
+                },
+            )
             .unwrap();
     }
 
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let err = match Master::open(
-        cfg,
-        RedbStorage::open(&sandbox.master_db()).unwrap(),
-        MemoryContent::new(),
-    ) {
+    let err = match Master::open(cfg, RedbStorage::open(&sandbox.master_db()).unwrap()) {
         Err(err) => err,
         Ok(_) => panic!("open should refuse to survey while a prefix is replacing"),
     };
@@ -1747,7 +1736,7 @@ fn disconnect_drops_that_peers_pending_and_keeps_the_other() {
         slave_acl("backup-1", BACKUP, &["/"]),
     ]);
     let cfg = LoadedMaster::load(&cfg_path).unwrap();
-    let mut master = Master::open(cfg, mem_store(), WholeFileLater).unwrap();
+    let mut master = Master::open(cfg, mem_store()).unwrap();
     master
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
         .unwrap();
@@ -2015,10 +2004,7 @@ fn directory_cas_survives_when_dir_metadata_is_eperm() {
     assert_eq!(master.meta(&path).unwrap().unwrap().kind, EntryKind::Dir);
 }
 
-fn ready_with(
-    master: &Master<MemoryContent>,
-    extra: &[(&str, FileMetadata)],
-) -> CentralWalk {
+fn ready_with(master: &Master, extra: &[(&str, FileMetadata)]) -> CentralWalk {
     let mut ready = BTreeMap::new();
     ready.insert(p("/"), master.meta(&p("/")).unwrap().unwrap());
     for (path, meta) in extra {
@@ -2042,9 +2028,8 @@ fn adopt_survey_keeps_a_file_the_survey_missed() {
         .file("seen.txt", b"seen");
     master.rescan().unwrap();
     let seen = master.meta(&p("/seen.txt")).unwrap().unwrap();
-    master
-        .adopt_survey(ready_with(&master, &[("/seen.txt", seen)]))
-        .unwrap();
+    let walk = ready_with(&master, &[("/seen.txt", seen)]);
+    master.adopt_survey(walk).unwrap();
     assert!(master.meta(&p("/keep.txt")).unwrap().is_some());
 }
 
@@ -2064,9 +2049,8 @@ fn adopt_survey_does_not_overwrite_a_newer_row() {
         .note_local(LocalEvent::Changed(p("/edit.txt")))
         .unwrap();
     let fresh = master.meta(&p("/edit.txt")).unwrap().unwrap();
-    master
-        .adopt_survey(ready_with(&master, &[("/edit.txt", old)]))
-        .unwrap();
+    let walk = ready_with(&master, &[("/edit.txt", old)]);
+    master.adopt_survey(walk).unwrap();
     assert_eq!(
         master.meta(&p("/edit.txt")).unwrap().unwrap().content_hash,
         fresh.content_hash
@@ -2082,7 +2066,8 @@ fn adopt_survey_drops_a_file_that_is_gone() {
         .file("gone.txt", b"gone");
     master.rescan().unwrap();
     std::fs::remove_file(sandbox.central_root().join("gone.txt")).unwrap();
-    master.adopt_survey(ready_with(&master, &[])).unwrap();
+    let walk = ready_with(&master, &[]);
+    master.adopt_survey(walk).unwrap();
     assert!(master.meta(&p("/gone.txt")).unwrap().is_none());
 }
 
@@ -2116,7 +2101,7 @@ fn directory_delete_reclaims_off_the_index_commit() {
     }
     std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
 
-    let PreparedDelete::Reclaim { reply, root, path } = master
+    let PreparedDelete::Reclaim { reply, trash } = master
         .prepare_delete(ALICE, "src".into(), p("/src/big"), file_node(&directory))
         .unwrap()
     else {
@@ -2130,8 +2115,11 @@ fn directory_delete_reclaims_off_the_index_commit() {
         }
     ));
     assert!(master.meta(&p("/src/big")).unwrap().is_none());
-    assert!(sandbox.central_root().join("src/big/leaf").is_dir());
+    // Atomic trash-rename moves the live path out BEFORE index commit and CasAccept.
+    assert!(!sandbox.central_root().join("src/big").exists());
+    assert!(trash.join("leaf").is_dir());
 
+    // Sibling creates AND immediate recreates at the deleted path succeed without blocking.
     match master
         .handle(
             ALICE,
@@ -2148,14 +2136,14 @@ fn directory_delete_reclaims_off_the_index_commit() {
         other => panic!("expected sibling CasAccept, got {other:?}"),
     }
     assert!(sandbox.central_root().join("src/other").is_dir());
-    assert!(master.overlaps_wipe(&p("/src/big/leaf")));
-    assert!(!master.overlaps_wipe(&p("/src/other")));
-    assert!(matches!(
-        master
-            .prepare_delete(ALICE, "src".into(), p("/src"), file_node(&directory))
-            .unwrap(),
-        PreparedDelete::Later { .. }
-    ));
+
+    // Rescan before background reclaim cannot resurrect `/src/big`.
+    master.rescan().unwrap();
+    assert!(master.meta(&p("/src/big")).unwrap().is_none());
+    assert!(master.meta(&p("/src/big/leaf")).unwrap().is_none());
+    assert!(master.meta(&p("/src/other")).unwrap().is_some());
+
+    // Recreating `/src/big/again` succeeds immediately (no `wiping` error or parked reordering).
     match master
         .handle(
             ALICE,
@@ -2168,20 +2156,14 @@ fn directory_delete_reclaims_off_the_index_commit() {
         )
         .unwrap()
     {
-        Reply::Send(ProtocolMessage::Error { code, .. }) => assert_eq!(code, "wiping"),
-        other => panic!("expected wiping, got {other:?}"),
+        Reply::Send(ProtocolMessage::CasAccept { .. }) => {}
+        other => panic!("expected immediate CasAccept after trash-rename, got {other:?}"),
     }
+    assert!(sandbox.central_root().join("src/big/again").is_dir());
 
-    master.rescan().unwrap();
-    assert!(master.meta(&p("/src/big")).unwrap().is_none());
-    assert!(master.meta(&p("/src/big/leaf")).unwrap().is_none());
-    assert!(sandbox.central_root().join("src/big/leaf").is_dir());
-    assert!(master.meta(&p("/src/other")).unwrap().is_some());
-
-    reclaim_tree(&root, &path).unwrap();
-    master.finish_wipe(&path);
-    assert!(!sandbox.central_root().join("src/big").exists());
-    assert!(!master.overlaps_wipe(&p("/src/big")));
+    reclaim_trash(&trash).unwrap();
+    assert!(!trash.exists());
+    assert!(sandbox.central_root().join("src/big/again").is_dir());
     assert!(master.meta(&p("/src/other")).unwrap().is_some());
 }
 
@@ -2735,24 +2717,23 @@ fn finish_apply_bulk_rejects_when_path_overlaps_active_wipe() {
     stage.write_all(body).unwrap();
     let outcome = job.complete_whole(stage);
 
-    // While the bulk stream was finishing, Alice deletes /src/dir, starting a background wipe.
-    let PreparedDelete::Reclaim { root, path, .. } = master
+    // While the bulk stream was finishing, Alice deletes /src/dir (atomically trashed + pending dropped).
+    let PreparedDelete::Reclaim { trash, .. } = master
         .prepare_delete(ALICE, "src".into(), p("/src/dir"), file_node(&dir_meta))
         .unwrap()
     else {
         panic!("expected Reclaim");
     };
 
-    // Bulk finishes while /src/dir is still being reclaimed in the background.
+    // Bulk finishes after /src/dir was deleted; pending row was dropped so the write is rejected cleanly.
     match master.finish_apply_bulk(BACKUP, outcome).unwrap() {
-        Reply::Send(ProtocolMessage::Error { code, .. }) => assert_eq!(code, "wiping"),
-        other => panic!("finish_apply_bulk during active wipe must return wiping, got {other:?}"),
+        Reply::Send(ProtocolMessage::Error { code, .. }) => assert_eq!(code, "unknown_transfer"),
+        other => panic!("finish_apply_bulk after parent delete must reject, got {other:?}"),
     }
     assert!(!sandbox.central_root().join("src/dir/new.txt").exists());
     assert_eq!(master.meta(&p("/src/dir/new.txt")).unwrap(), None);
 
-    reclaim_tree(&root, &path).unwrap();
-    master.finish_wipe(&path);
+    reclaim_trash(&trash).unwrap();
 }
 
 #[test]
@@ -3675,4 +3656,67 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
             .content_hash,
         hash_bytes(b"old-2")
     );
+}
+
+#[test]
+fn announce_under_regular_file_ancestor_returns_cas_reject_not_io_error() {
+    let sandbox = SyncSandbox::new();
+    let mut bodies = MemoryContent::new();
+    let blocker = b"i am a file, not a dir";
+    let child = b"cannot live under a file";
+    bodies.offer(hash_bytes(blocker), blocker.to_vec());
+    bodies.offer(hash_bytes(child), child.to_vec());
+    let mut master = two_slave_master(&sandbox, bodies);
+    master
+        .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    master
+        .handle(BACKUP, subscribe("backup-1", &[("src", "/src")]))
+        .unwrap();
+
+    // Alice creates `/src/node` as a regular file.
+    let blocker_meta = FileMetadata::file(
+        blocker.len() as u64,
+        1_700_000_000,
+        0o100644,
+        hash_bytes(blocker),
+    );
+    assert!(matches!(
+        master
+            .handle(
+                ALICE,
+                ProtocolMessage::FileAnnounce {
+                    checkout_id: "src".into(),
+                    path: p("/src/node"),
+                    new: blocker_meta,
+                    basis: None,
+                },
+            )
+            .unwrap(),
+        Reply::Send(ProtocolMessage::CasAccept { .. })
+    ));
+
+    // Backup concurrently tries to create `/src/node/child.txt` beneath the regular file.
+    // Must return CasReject cleanly instead of failing with an EEXIST/ENOTDIR IO error.
+    let child_meta = FileMetadata::file(
+        child.len() as u64,
+        1_700_000_001,
+        0o100644,
+        hash_bytes(child),
+    );
+    assert!(matches!(
+        master
+            .handle(
+                BACKUP,
+                ProtocolMessage::FileAnnounce {
+                    checkout_id: "src".into(),
+                    path: p("/src/node/child.txt"),
+                    new: child_meta,
+                    basis: None,
+                },
+            )
+            .unwrap(),
+        Reply::Send(ProtocolMessage::CasReject { current: None, .. })
+    ));
+    assert!(master.meta(&p("/src/node/child.txt")).unwrap().is_none());
 }

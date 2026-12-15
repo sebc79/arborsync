@@ -1,29 +1,27 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use arborsync_core::LocalEvent;
-use arborsync_core::bottleneck::{Stage, Wait, Waiting};
 use arborsync_core::control::{self, SlaveControlReq, SlaveControlResp};
 use arborsync_core::hash::ContentHash;
-use arborsync_core::hashing::HashNeed;
+use arborsync_core::hashing::{HashKey, HashNeed};
 use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::path::local_to_canonical;
-use arborsync_core::peers::{PeerView, report_period};
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
     ApplyBulkPlan, HandlePlan, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError,
-    WholeFileLater, prepare_fulfill_from_host, serve_peers,
+    prepare_fulfill_from_host,
 };
 use arborsync_core::status::SlaveStatus;
 use arborsync_core::transfer::PreparedFulfill;
 use arborsync_core::transport::{
-    self, ClientEndpoint, Connection, SessionFrame, TransportError, client_endpoint_with, connect,
-    copy_bulk_body_async, read_bulk_header,
+    self, ClientEndpoint, Connection, client_endpoint_with, connect, copy_bulk_body_async,
+    read_bulk_header,
 };
 use arborsync_core::tune::FulfillAdmission;
 use arborsync_core::{CanonicalPath, LoadedSlave, ReloadError, SlaveReload, TransportKind};
@@ -31,11 +29,12 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::actor::Actor;
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
 
-type SharedSlave = Arc<Mutex<Slave<WholeFileLater>>>;
+type SlaveHandle = Actor<Slave>;
 type ControlOutboundSlot = Arc<Mutex<Option<UnboundedSender<Vec<ProtocolMessage>>>>>;
 
 struct ControlSlotGuard {
@@ -72,12 +71,12 @@ enum SessionExit {
     Shutdown,
 }
 
-struct PeerSocketGuard {
+struct ControlSocketGuard {
     socket: PathBuf,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for PeerSocketGuard {
+impl Drop for ControlSocketGuard {
     fn drop(&mut self) {
         self.task.abort();
         #[cfg(unix)]
@@ -103,13 +102,13 @@ struct CheckoutWatchers {
 }
 
 impl CheckoutWatchers {
-    fn spawn_many(
+    async fn spawn_many(
         &mut self,
         ids: impl IntoIterator<Item = String>,
-        slave: &SharedSlave,
+        slave: &SlaveHandle,
         work_tx: &WorkSender,
     ) {
-        let watched = slave.lock().expect("slave").watched_checkouts();
+        let watched = slave.call(|s| s.watched_checkouts()).await;
         for id in ids {
             let Some((_, local, central)) = watched.iter().find(|(cid, ..)| cid == &id) else {
                 continue;
@@ -124,12 +123,13 @@ impl CheckoutWatchers {
             let thread = std::thread::spawn(move || {
                 let mut rescan_on_arm = false;
                 loop {
-                    let (debounce, rescan_every) = {
-                        let guard = slave.lock().expect("slave");
+                    let Some((debounce, rescan_every)) = slave.call_blocking(|s| {
                         (
-                            Duration::from_millis(guard.watcher_debounce_ms()),
-                            Duration::from_secs(guard.rescan_interval_seconds()),
+                            Duration::from_millis(s.watcher_debounce_ms()),
+                            Duration::from_secs(s.rescan_interval_seconds()),
                         )
+                    }) else {
+                        return;
                     };
                     match watch_checkout(
                         &checkout_id,
@@ -450,29 +450,64 @@ struct StatBatchDone {
     result: Result<Vec<RescanStated>, String>,
 }
 
-fn offer_slave_hashes(slave: &SharedSlave, hasher: &mut HashPump, needs: Vec<HashNeed>) {
+async fn offer_slave_hashes(slave: &SlaveHandle, hasher: &mut HashPump, needs: Vec<HashNeed>) {
     if needs.is_empty() {
         return;
     }
-    let mut guard = slave.lock().expect("slave");
-    let cap = guard.tune().hashing_workers().get();
-    hasher.offer(needs, cap, |key| guard.start_hashed(key));
+    let Some(cap) = slave
+        .try_call(|s| s.tune().hashing_workers().get())
+        .await
+    else {
+        return;
+    };
+    let mut started: Vec<HashKey> = Vec::new();
+    hasher.offer(needs, cap, |key| started.push(key.clone()));
+    if !started.is_empty() {
+        slave.send(move |s| {
+            for key in &started {
+                s.start_hashed(key);
+            }
+        });
+    }
 }
 
-fn kick_slave_hashes(slave: &SharedSlave, hasher: &mut HashPump) {
-    let mut guard = slave.lock().expect("slave");
-    let cap = guard.tune().hashing_workers().get();
-    hasher.kick(cap, |key| guard.start_hashed(key));
+async fn kick_slave_hashes(slave: &SlaveHandle, hasher: &mut HashPump) {
+    let Some(cap) = slave
+        .try_call(|s| s.tune().hashing_workers().get())
+        .await
+    else {
+        return;
+    };
+    let mut started: Vec<HashKey> = Vec::new();
+    hasher.kick(cap, |key| started.push(key.clone()));
+    if !started.is_empty() {
+        slave.send(move |s| {
+            for key in &started {
+                s.start_hashed(key);
+            }
+        });
+    }
 }
 
-fn offer_pending_hashes(slave: &SharedSlave, hasher: &mut HashPump) {
-    let mut guard = slave.lock().expect("slave");
-    let needs = guard.take_hash_jobs();
+async fn offer_pending_hashes(slave: &SlaveHandle, hasher: &mut HashPump) {
+    let Some((needs, cap)) = slave
+        .try_call(|s| (s.take_hash_jobs(), s.tune().hashing_workers().get()))
+        .await
+    else {
+        return;
+    };
     if needs.is_empty() {
         return;
     }
-    let cap = guard.tune().hashing_workers().get();
-    hasher.offer(needs, cap, |key| guard.start_hashed(key));
+    let mut started: Vec<HashKey> = Vec::new();
+    hasher.offer(needs, cap, |key| started.push(key.clone()));
+    if !started.is_empty() {
+        slave.send(move |s| {
+            for key in &started {
+                s.start_hashed(key);
+            }
+        });
+    }
 }
 
 pub fn run(config: Option<PathBuf>) -> anyhow::Result<()> {
@@ -493,61 +528,44 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let store = crate::open_db(cfg.db_path(), "cache")?;
 
     let mut shutdown = crate::Shutdown::install();
-    let slave = Arc::new(Mutex::new(Slave::open(cfg, store, WholeFileLater)?));
-    let _peer_socket = {
-        let guard = slave.lock().expect("slave");
-        let socket = guard.peer_socket().to_path_buf();
-        let mode = guard.peer_socket_mode();
-        drop(guard);
-        let (peer_tx, peer_rx) = tokio::sync::watch::channel(PeerView::Waiting);
-        slave.lock().expect("slave").bind_served_peers(peer_tx);
-        match serve_peers(socket.clone(), mode, peer_rx) {
-            Ok(task) => Some(PeerSocketGuard { socket, task }),
-            Err(err) => {
-                log::warn!("peer socket {}: {err}", socket.display());
-                None
-            }
-        }
-    };
+    let (slave, _actor_thread) = Actor::spawn("slave-actor", Slave::open(cfg, store)?);
     let control_out: ControlOutboundSlot = Arc::new(Mutex::new(None));
+    let (socket, mode, workers, workers_spec, transport, slave_id, watched) = slave
+        .call(|s| {
+            (
+                s.control_socket().to_path_buf(),
+                s.control_socket_mode(),
+                s.tune().hashing_workers().get(),
+                s.tune().hashing_workers_spec().to_string(),
+                s.transport(),
+                s.slave_id().to_string(),
+                s.watched_checkouts(),
+            )
+        })
+        .await;
+
     let _control_socket = {
-        let guard = slave.lock().expect("slave");
-        let socket = guard.control_socket().to_path_buf();
-        let mode = guard.control_socket_mode();
-        drop(guard);
-        let ctrl_slave = Arc::clone(&slave);
+        let ctrl_slave = slave.clone();
         let ctrl_out = Arc::clone(&control_out);
         match control::serve_control(socket.clone(), mode, move |req| {
-            let s = Arc::clone(&ctrl_slave);
-            let o = Arc::clone(&ctrl_out);
-            async move { handle_slave_control(&s, &o, req) }
+            handle_slave_control(ctrl_slave.clone(), Arc::clone(&ctrl_out), req)
         }) {
-            Ok(task) => Some(PeerSocketGuard { socket, task }),
+            Ok(task) => Some(ControlSocketGuard { socket, task }),
             Err(err) => {
                 log::warn!("control socket {}: {err}", socket.display());
                 None
             }
         }
     };
-    let watched = {
-        let guard = slave.lock().expect("slave");
-        log::info!(
-            "tune hashing.workers={} from={}",
-            guard.tune().hashing_workers().get(),
-            guard.tune().hashing_workers_spec()
-        );
-        log::info!("slave transport {}", guard.transport());
-        log::info!("slave {} ready", guard.slave_id());
-        guard.watched_checkouts()
-    };
+    log::info!("tune hashing.workers={workers} from={workers_spec}");
+    log::info!("slave transport {transport}");
+    log::info!("slave {slave_id} ready");
 
     let (work_tx, mut work_rx) = work_channel(MAX_QUEUED_LOCAL_EVENTS);
     let mut watchers = CheckoutWatchers::default();
-    watchers.spawn_many(
-        watched.into_iter().map(|(id, _, _)| id),
-        &slave,
-        &work_tx,
-    );
+    watchers
+        .spawn_many(watched.into_iter().map(|(id, _, _)| id), &slave, &work_tx)
+        .await;
 
     let mut reload = ReloadTrigger::new(config_path.clone())?;
 
@@ -575,27 +593,28 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         };
         work_rx.set_offline(true);
         log::warn!("{err:#}");
-        {
-            let mut guard = slave.lock().expect("slave");
-            guard.reset_session_state();
-            guard.set_served_peers(PeerView::Waiting);
-            guard.note_status_error(None, format!("{err:#}"));
-        }
+        let err_text = format!("{err:#}");
+        let status_every = slave
+            .call(move |s| {
+                s.reset_session_state();
+                s.note_status_error(None, err_text);
+                s.status_interval_seconds()
+            })
+            .await;
         let delay = backoff.next_delay();
         let reconnect_sleep = tokio::time::sleep(delay);
         tokio::pin!(reconnect_sleep);
-        let status_every = slave.lock().expect("slave").status_interval_seconds();
         let mut status_clock = crate::status::Clock::new(status_every);
         loop {
             tokio::select! {
                 _ = shutdown.recv() => break 'outer,
                 _ = &mut reconnect_sleep => break,
                 _ = status_clock.tick() => {
-                    let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len()));
+                    let _ = emit_slave_status(&slave, LinkState::offline(work_rx.len())).await;
                 }
                 _ = reload.next() => {
                     if let Some(plan) =
-                        reload_slave_from_disk(&config_path, &slave, &work_tx, &mut watchers)
+                        reload_slave_from_disk(&config_path, &slave, &work_tx, &mut watchers).await
                     {
                         status_clock.set_interval(plan.status_interval_seconds);
                     }
@@ -608,44 +627,44 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     watchers.stop_all();
     reload.stop();
     drop(_control_socket);
-    drop(_peer_socket);
+    drop(slave);
     Ok(())
 }
 
-fn handle_slave_control(
-    slave: &SharedSlave,
-    control_out: &ControlOutboundSlot,
+async fn handle_slave_control(
+    slave: SlaveHandle,
+    control_out: ControlOutboundSlot,
     req: SlaveControlReq,
 ) -> SlaveControlResp {
-    let mut guard = slave.lock().expect("slave");
-    let (resp, msgs) = match req {
-        SlaveControlReq::ArmPush {
-            checkout_id,
-            prefix,
-            token,
-        } => match guard.arm_source_recovery(&checkout_id, prefix, token) {
-            Ok((sr, msgs)) => (SlaveControlResp::Armed(sr), msgs),
-            Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
-        },
-        SlaveControlReq::CancelPush { checkout_id } => {
-            match guard.cancel_source_recovery(&checkout_id) {
-                Ok((had, msgs)) => (SlaveControlResp::Cancelled(had), msgs),
+    let (resp, msgs) = slave
+        .call(move |s| match req {
+            SlaveControlReq::ArmPush {
+                checkout_id,
+                prefix,
+                token,
+            } => match s.arm_source_recovery(&checkout_id, prefix, token) {
+                Ok((sr, msgs)) => (SlaveControlResp::Armed(sr), msgs),
                 Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+            },
+            SlaveControlReq::CancelPush { checkout_id } => {
+                match s.cancel_source_recovery(&checkout_id) {
+                    Ok((had, msgs)) => (SlaveControlResp::Cancelled(had), msgs),
+                    Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+                }
             }
-        }
-        SlaveControlReq::AdoptCentral {
-            checkout_id,
-            prefix,
-            sidecar,
-        } => match guard.adopt_central(&checkout_id, prefix, sidecar) {
-            Ok((count, msgs)) => (SlaveControlResp::Adopted(count), msgs),
-            Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
-        },
-        SlaveControlReq::RecoveryStatus => {
-            (SlaveControlResp::Status(guard.recovery_status()), Vec::new())
-        }
-    };
-    drop(guard);
+            SlaveControlReq::AdoptCentral {
+                checkout_id,
+                prefix,
+                sidecar,
+            } => match s.adopt_central(&checkout_id, prefix, sidecar) {
+                Ok((count, msgs)) => (SlaveControlResp::Adopted(count), msgs),
+                Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
+            },
+            SlaveControlReq::RecoveryStatus => {
+                (SlaveControlResp::Status(s.recovery_status()), Vec::new())
+            }
+        })
+        .await;
     if !msgs.is_empty() {
         if let Ok(slot) = control_out.lock() {
             if let Some(tx) = slot.as_ref() {
@@ -656,35 +675,44 @@ fn handle_slave_control(
     resp
 }
 
-fn reload_slave_from_disk(
+async fn reload_slave_from_disk(
     path: &Path,
-    slave: &SharedSlave,
+    slave: &SlaveHandle,
     work_tx: &WorkSender,
     watchers: &mut CheckoutWatchers,
 ) -> Option<SlaveReload> {
-    let next = match LoadedSlave::load(path) {
-        Ok(cfg) => cfg,
+    let path_buf = path.to_path_buf();
+    let loaded = tokio::task::spawn_blocking(move || LoadedSlave::load(&path_buf)).await;
+    let next = match loaded {
+        Ok(Ok(cfg)) => cfg,
+        Ok(Err(err)) => {
+            log::warn!("reload {}: {err}", path.display());
+            return None;
+        }
         Err(err) => {
             log::warn!("reload {}: {err}", path.display());
             return None;
         }
     };
-    let (old_debounce, old_rescan) = {
-        let guard = slave.lock().expect("slave");
-        (guard.watcher_debounce_ms(), guard.rescan_interval_seconds())
-    };
-    let mut guard = slave.lock().expect("slave");
-    match guard.reload(next) {
-        Ok(plan) => {
+    let result = slave
+        .call(move |s| {
+            let old_debounce = s.watcher_debounce_ms();
+            let old_rescan = s.rescan_interval_seconds();
+            s.reload(next).map(|plan| (plan, old_debounce, old_rescan))
+        })
+        .await;
+    match result {
+        Ok((plan, old_debounce, old_rescan)) => {
             apply_file_log_level(&plan.log_level);
             let watcher_timing_changed = plan.watcher_debounce_ms != old_debounce
                 || plan.rescan_interval_seconds != old_rescan;
-            drop(guard);
             watchers.stop_ids(plan.removed.iter().map(String::as_str));
             if watcher_timing_changed {
                 watchers.restart_all();
             }
-            watchers.spawn_many(plan.added.iter().cloned(), slave, work_tx);
+            watchers
+                .spawn_many(plan.added.iter().cloned(), slave, work_tx)
+                .await;
             Some(plan)
         }
         Err(SlaveError::Reload(ReloadError::RestartRequired { fields })) => {
@@ -701,7 +729,7 @@ fn reload_slave_from_disk(
 #[allow(clippy::too_many_arguments)]
 async fn session(
     secret: &[u8; 32],
-    slave: &SharedSlave,
+    slave: &SlaveHandle,
     control_out: &ControlOutboundSlot,
     work: &mut WorkReceiver,
     reload: &mut ReloadTrigger,
@@ -711,15 +739,16 @@ async fn session(
     backoff: &mut ReconnectBackoff,
     shutdown: &mut crate::Shutdown,
 ) -> anyhow::Result<SessionExit> {
-    let (addr_text, transport_kind, subscribe, epoch_report) = {
-        let mut guard = slave.lock().expect("slave");
-        let addr = guard.master_addr().to_string();
-        let kind = guard.transport();
-        let sub = guard.subscribe();
-        let report = guard.epoch_report();
-        guard.note_outbound(&report);
-        (addr, kind, sub, report)
-    };
+    let (addr_text, transport_kind, subscribe, epoch_report, status_every) = slave
+        .call(|s| {
+            let addr = s.master_addr().to_string();
+            let kind = s.transport();
+            let sub = s.subscribe();
+            let report = s.epoch_report();
+            s.note_outbound(&report);
+            (addr, kind, sub, report, s.status_interval_seconds())
+        })
+        .await;
     let addrs: Vec<SocketAddr> = tokio::select! {
         biased;
         _ = shutdown.recv() => return Ok(SessionExit::Shutdown),
@@ -742,7 +771,7 @@ async fn session(
         reason: b"session_end",
     };
     let peer = transport::peer_static_key(&conn)?;
-    if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
+    if let Err(Reply::Hangup { reason }) = slave.call(move |s| s.pin_check(peer)).await {
         anyhow::bail!("{reason}");
     }
 
@@ -762,56 +791,24 @@ async fn session(
     };
     tokio::time::timeout_at(
         handshake_deadline,
-        transport::write_frame(&mut send, &SessionFrame::File(subscribe)),
+        transport::write_frame(&mut send, &subscribe),
     )
     .await
     .map_err(|_| anyhow::anyhow!("write Subscribe timed out"))??;
     tokio::time::timeout_at(
         handshake_deadline,
-        transport::write_frame(&mut send, &SessionFrame::File(epoch_report)),
+        transport::write_frame(&mut send, &epoch_report),
     )
     .await
     .map_err(|_| anyhow::anyhow!("write EpochReport timed out"))??;
     let (urgent_tx, mut urgent_rx) = unbounded_channel::<ProtocolMessage>();
     let (walk_tx, mut walk_rx) = unbounded_channel::<ProtocolMessage>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
-    let (report_tx, mut report_rx) = tokio::sync::watch::channel(None::<DueReport>);
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                changed = report_rx.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    let due = report_rx.borrow_and_update().clone();
-                    if let Some(due) = due {
-                        if let Err(err) = transport::write_frame(
-                            &mut send,
-                            &SessionFrame::Report {
-                                seq: due.seq,
-                                pace: due.pace,
-                                depth: due.depth,
-                            },
-                        )
-                        .await
-                        {
-                            let _ = write_err_tx.send(err);
-                            return;
-                        }
-                    }
-                }
-                msg = next_outbound(&mut urgent_rx, &mut walk_rx) => {
-                    let Some(msg) = msg else {
-                        return;
-                    };
-                    if let Err(err) =
-                        transport::write_frame(&mut send, &SessionFrame::File(msg)).await
-                    {
-                        let _ = write_err_tx.send(err);
-                        return;
-                    }
-                }
+        while let Some(msg) = next_outbound(&mut urgent_rx, &mut walk_rx).await {
+            if let Err(err) = transport::write_frame(&mut send, &msg).await {
+                let _ = write_err_tx.send(err);
+                return;
             }
         }
     });
@@ -819,10 +816,6 @@ async fn session(
     let (stat_tx, mut stat_rx) = unbounded_channel::<StatBatchDone>();
     let mut hasher = HashPump::new();
     let mut outbound = Outbound::new(urgent_tx, walk_tx.clone(), bulk_tx);
-    slave
-        .lock()
-        .expect("slave")
-        .set_served_peers(PeerView::Waiting);
     loop {
         let frame = tokio::select! {
             biased;
@@ -838,23 +831,23 @@ async fn session(
                 }
             }
         };
-        if let Some(msg) = handle_session_frame(frame, slave)? {
-            let is_ack = matches!(msg, ProtocolMessage::SubscribeAck { .. });
-            let is_reject = matches!(msg, ProtocolMessage::SubscribeReject { .. });
-            outbound.ingest(slave, &conn, msg)?;
-            if is_ack {
-                backoff.reset();
-                break;
-            }
-            if is_reject {
-                let report = {
-                    let mut guard = slave.lock().expect("slave");
-                    let r = guard.epoch_report();
-                    guard.note_outbound(&r);
+        let msg = frame?;
+        let is_ack = matches!(msg, ProtocolMessage::SubscribeAck { .. });
+        let is_reject = matches!(msg, ProtocolMessage::SubscribeReject { .. });
+        outbound.ingest(slave, &conn, msg).await?;
+        if is_ack {
+            backoff.reset();
+            break;
+        }
+        if is_reject {
+            let report = slave
+                .call(|s| {
+                    let r = s.epoch_report();
+                    s.note_outbound(&r);
                     r
-                };
-                outbound.enqueue(vec![report])?;
-            }
+                })
+                .await;
+            outbound.enqueue(vec![report])?;
         }
     }
     let (ctrl_tx, mut ctrl_rx) = unbounded_channel::<Vec<ProtocolMessage>>();
@@ -865,7 +858,7 @@ async fn session(
         slot: Arc::clone(control_out),
     };
     work.set_offline(false);
-    offer_pending_hashes(slave, &mut hasher);
+    offer_pending_hashes(slave, &mut hasher).await;
     let mut stat_gen = 0u64;
     let mut active_stat_gen: Option<u64> = None;
     kick_crawl(
@@ -875,19 +868,20 @@ async fn session(
         &mut stat_gen,
         &mut active_stat_gen,
         &stat_tx,
-    )?;
+    )
+    .await?;
     log::info!("connected to {addr_text}");
 
-    let status_every = slave.lock().expect("slave").status_interval_seconds();
     let mut status_clock = crate::status::Clock::new(status_every);
-    let mut report_clock = tokio::time::interval(report_period());
-    report_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut report_seq = 0u64;
     let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     loop {
         let work_depth = work.len();
         let stat_busy = active_stat_gen.is_some();
+        let serving = outbound.serving();
+        let crawl_ready = slave
+            .call(move |s| !matches!(crawl_readiness(s, serving, stat_busy), CrawlReady::Idle))
+            .await;
         tokio::select! {
             _ = shutdown.recv() => {
                 conn_guard.reason = b"shutdown";
@@ -897,14 +891,13 @@ async fn session(
                 return Ok(SessionExit::Shutdown);
             }
             frame = transport::read_frame(&mut recv) => {
-                if let Some(msg) = handle_session_frame(frame, slave)? {
-                    let is_ack = matches!(msg, ProtocolMessage::SubscribeAck { .. });
-                    outbound.ingest(slave, &conn, msg)?;
-                    if is_ack {
-                        backoff.reset();
-                    }
-                    offer_pending_hashes(slave, &mut hasher);
+                let msg = frame?;
+                let is_ack = matches!(msg, ProtocolMessage::SubscribeAck { .. });
+                outbound.ingest(slave, &conn, msg).await?;
+                if is_ack {
+                    backoff.reset();
                 }
+                offer_pending_hashes(slave, &mut hasher).await;
             }
             incoming = transport::accept_bulk_with_permit(&conn, &inbound_bulk_sem) => {
                 let (mut recv, permit) = incoming?;
@@ -912,40 +905,35 @@ async fn session(
                 bulk_in.spawn(async move {
                     let _permit = permit;
                     let header = read_bulk_header(&mut recv).await?;
-                    let slave_prep = slave_bg.clone();
                     let header_for_prep = header.clone();
-                    let plan = tokio::task::spawn_blocking(move || {
-                        let mut guard = slave_prep.lock().expect("slave");
-                        guard.begin_apply_bulk(header_for_prep.size);
-                        guard.prepare_apply_bulk(header_for_prep)
-                    })
-                    .await
-                    .map_err(|err| anyhow::anyhow!("slave prepare bulk join: {err}"))??;
+                    let plan = slave_bg
+                        .call(move |s| {
+                            s.begin_apply_bulk(header_for_prep.size);
+                            s.prepare_apply_bulk(header_for_prep)
+                        })
+                        .await?;
                     let reply = match plan {
                         ApplyBulkPlan::Done(reply) => {
                             copy_bulk_body_async(&mut recv, header.size, &mut tokio::io::sink())
                                 .await?;
-                            let slave_end = slave_bg.clone();
-                            tokio::task::spawn_blocking(move || {
-                                slave_end.lock().expect("slave").end_apply_bulk(&reply);
-                                reply
-                            })
-                            .await
-                            .map_err(|err| anyhow::anyhow!("slave end bulk join: {err}"))?
+                            slave_bg
+                                .call(move |s| {
+                                    s.end_apply_bulk(&reply);
+                                    reply
+                                })
+                                .await
                         }
                         ApplyBulkPlan::Reconstruct(job) => {
                             let outcome =
                                 transport::receive_bulk_outcome(&mut recv, header.size, job)
                                     .await?;
-                            let slave_fin = slave_bg.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let mut guard = slave_fin.lock().expect("slave");
-                                let reply = guard.finish_apply_bulk(outcome)?;
-                                guard.end_apply_bulk(&reply);
-                                Ok::<_, SlaveError>(reply)
-                            })
-                            .await
-                            .map_err(|err| anyhow::anyhow!("slave finish bulk join: {err}"))??
+                            slave_bg
+                                .call(move |s| {
+                                    let reply = s.finish_apply_bulk(outcome)?;
+                                    s.end_apply_bulk(&reply);
+                                    Ok::<_, SlaveError>(reply)
+                                })
+                                .await?
                         }
                     };
                     Ok(reply)
@@ -955,15 +943,15 @@ async fn session(
                 let reply = joined
                     .map_err(|err| anyhow::anyhow!("slave bulk task join: {err}"))??;
                 outbound.push_reply(&conn, reply)?;
-                offer_pending_hashes(slave, &mut hasher);
+                offer_pending_hashes(slave, &mut hasher).await;
             }
             Some(result) = bulk_rx.recv() => {
-                outbound.on_bulk_done(slave, &conn, result)?;
-                offer_pending_hashes(slave, &mut hasher);
+                outbound.on_bulk_done(slave, &conn, result).await?;
+                offer_pending_hashes(slave, &mut hasher).await;
             }
             Some(ctrl_msgs) = ctrl_rx.recv() => {
                 outbound.enqueue(ctrl_msgs)?;
-                offer_pending_hashes(slave, &mut hasher);
+                offer_pending_hashes(slave, &mut hasher).await;
                 kick_crawl(
                     slave,
                     &mut outbound,
@@ -971,17 +959,18 @@ async fn session(
                     &mut stat_gen,
                     &mut active_stat_gen,
                     &stat_tx,
-                )?;
+                )
+                .await?;
             }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
             Some(first) = hasher.next_done(), if hasher.has_inflight() => {
                 hasher.absorb_ready(first);
-                kick_slave_hashes(slave, &mut hasher);
-                offer_pending_hashes(slave, &mut hasher);
+                kick_slave_hashes(slave, &mut hasher).await;
+                offer_pending_hashes(slave, &mut hasher).await;
                 if let Some(dones) = hasher.take_ready_batch() {
-                    let outs = slave.lock().expect("slave").commit_hashed_batch(dones)?;
+                    let outs = slave.call(move |s| s.commit_hashed_batch(dones)).await?;
                     outbound.enqueue(outs)?;
-                    offer_pending_hashes(slave, &mut hasher);
+                    offer_pending_hashes(slave, &mut hasher).await;
                     kick_crawl(
                         slave,
                         &mut outbound,
@@ -989,7 +978,8 @@ async fn session(
                         &mut stat_gen,
                         &mut active_stat_gen,
                         &stat_tx,
-                    )?;
+                    )
+                    .await?;
                 }
             }
             Some(done) = stat_rx.recv() => {
@@ -998,13 +988,14 @@ async fn session(
                 }
                 match done.result {
                     Ok(stated) => {
-                        let outs = slave.lock().expect("slave").apply_rescan_stats(stated)?;
+                        let outs = slave.call(move |s| s.apply_rescan_stats(stated)).await?;
                         outbound.enqueue(outs)?;
-                        offer_pending_hashes(slave, &mut hasher);
+                        offer_pending_hashes(slave, &mut hasher).await;
                     }
                     Err(err) => {
                         log::warn!("rescan stat worker failed for {}: {err}", done.checkout_id);
-                        slave.lock().expect("slave").abort_rescan(&done.checkout_id);
+                        let cid = done.checkout_id;
+                        slave.send(move |s| s.abort_rescan(&cid));
                     }
                 }
                 kick_crawl(
@@ -1014,9 +1005,10 @@ async fn session(
                     &mut stat_gen,
                     &mut active_stat_gen,
                     &stat_tx,
-                )?;
+                )
+                .await?;
             }
-            _ = wait_if_should_crawl(slave, outbound.serving(), stat_busy) => {
+            _ = std::future::ready(()), if crawl_ready => {
                 kick_crawl(
                     slave,
                     &mut outbound,
@@ -1024,7 +1016,8 @@ async fn session(
                     &mut stat_gen,
                     &mut active_stat_gen,
                     &stat_tx,
-                )?;
+                )
+                .await?;
             }
             work = work.recv() => {
                 let Some(work) = work else {
@@ -1032,33 +1025,34 @@ async fn session(
                 };
                 match work {
                     Work::LocalBatch { checkout, events } => {
-                        let planned = {
-                            let mut guard = slave.lock().expect("slave");
-                            if !guard.has_checkout(&checkout) {
-                                continue;
-                            }
-                            guard.plan_local_batch(&checkout, events)
-                        };
+                        let planned = slave
+                            .call(move |s| {
+                                if !s.has_checkout(&checkout) {
+                                    return Ok(None);
+                                }
+                                s.plan_local_batch(&checkout, events).map(Some)
+                            })
+                            .await;
                         match planned {
-                            Ok(plan) => {
+                            Ok(Some(plan)) => {
                                 outbound.enqueue(plan.send)?;
-                                offer_slave_hashes(slave, &mut hasher, plan.hash);
+                                offer_slave_hashes(slave, &mut hasher, plan.hash).await;
                             }
-                            Err(SlaveError::UnknownCheckout(_)) => {}
+                            Ok(None) | Err(SlaveError::UnknownCheckout(_)) => {}
                             Err(err) => return Err(err.into()),
                         }
                     }
                     Work::Rescan { checkout } => {
-                        let res = {
-                            let mut guard = slave.lock().expect("slave");
-                            if !guard.has_checkout(&checkout) {
-                                continue;
-                            }
-                            guard.request_rescan(&checkout)
-                        };
+                        let res = slave
+                            .call(move |s| {
+                                if !s.has_checkout(&checkout) {
+                                    return Ok(());
+                                }
+                                s.request_rescan(&checkout)
+                            })
+                            .await;
                         match res {
-                            Ok(()) => {}
-                            Err(SlaveError::UnknownCheckout(_)) => {}
+                            Ok(()) | Err(SlaveError::UnknownCheckout(_)) => {}
                             Err(err) => return Err(err.into()),
                         }
                     }
@@ -1073,31 +1067,20 @@ async fn session(
                     peer,
                     &outbound.urgent_tx,
                     &mut status_clock,
-                )? {
+                )
+                .await?
+                {
                     active_stat_gen = None;
                 }
             }
             _ = status_clock.tick() => {
                 let link = LinkState {
                     connected: true,
-                    waits: outbound.waits(),
+                    parked: outbound.parked.len(),
+                    sending: outbound.sending.len(),
                     work_depth,
                 };
-                outbound.report_status(slave, &conn, link);
-            }
-            _ = report_clock.tick() => {
-                report_seq = report_seq.wrapping_add(1);
-                let link = LinkState {
-                    connected: true,
-                    waits: outbound.waits(),
-                    work_depth,
-                };
-                let (pace, depth) = slave.lock().expect("slave").sample_report(link, report_seq);
-                let _ = report_tx.send(Some(DueReport {
-                    seq: report_seq,
-                    pace,
-                    depth,
-                }));
+                let _ = emit_slave_status(slave, link).await;
             }
         }
     }
@@ -1127,35 +1110,13 @@ async fn connect_any(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no address to connect")))
 }
 
-fn handle_session_frame(
-    frame: Result<SessionFrame, TransportError>,
-    slave: &SharedSlave,
-) -> anyhow::Result<Option<ProtocolMessage>> {
-    match frame {
-        Ok(SessionFrame::File(msg)) => Ok(Some(msg)),
-        Ok(SessionFrame::Directory(view)) => {
-            slave.lock().expect("slave").set_served_peers(view);
-            Ok(None)
-        }
-        Ok(SessionFrame::Report { .. }) => {
-            log::warn!("slave ignored a peer report");
-            Ok(None)
-        }
-        Err(err) if crate::is_bad_peer(&err) => {
-            log::warn!("skipped peer frame: {err}");
-            Ok(None)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
 enum CrawlReady {
     Step,
     Stat,
     Idle,
 }
 
-fn crawl_readiness(slave: &Slave<WholeFileLater>, serving: bool, stat_busy: bool) -> CrawlReady {
+fn crawl_readiness(slave: &Slave, serving: bool, stat_busy: bool) -> CrawlReady {
     if slave.crawl_has_pages() && slave.should_step_crawl(serving) {
         return CrawlReady::Step;
     }
@@ -1171,8 +1132,14 @@ fn crawl_readiness(slave: &Slave<WholeFileLater>, serving: bool, stat_busy: bool
     }
 }
 
-fn kick_crawl(
-    slave: &SharedSlave,
+enum CrawlAction {
+    Idle,
+    Send(Vec<ProtocolMessage>),
+    Stat(Vec<RescanStat>),
+}
+
+async fn kick_crawl(
+    slave: &SlaveHandle,
     outbound: &mut Outbound,
     hasher: &mut HashPump,
     stat_gen: &mut u64,
@@ -1181,34 +1148,35 @@ fn kick_crawl(
 ) -> anyhow::Result<()> {
     let serving = outbound.serving();
     let stat_busy = active_stat_gen.is_some();
-    let mut guard = slave.lock().expect("slave");
-    match crawl_readiness(&guard, serving, stat_busy) {
-        CrawlReady::Idle => Ok(()),
-        CrawlReady::Step => {
-            match guard.crawl_step() {
-                Ok(outs) => {
-                    drop(guard);
-                    outbound.enqueue(outs)?;
-                    offer_pending_hashes(slave, hasher);
-                }
-                Err(SlaveError::UnknownCheckout(_)) => {}
-                Err(err) => return Err(err.into()),
-            }
+    let action = slave
+        .call(move |s| match crawl_readiness(s, serving, stat_busy) {
+            CrawlReady::Idle => Ok(CrawlAction::Idle),
+            CrawlReady::Step => match s.crawl_step() {
+                Ok(outs) => Ok(CrawlAction::Send(outs)),
+                Err(SlaveError::UnknownCheckout(_)) => Ok(CrawlAction::Idle),
+                Err(err) => Err(err),
+            },
+            CrawlReady::Stat => match s.take_rescan_stats() {
+                Ok(batch) => Ok(CrawlAction::Stat(batch)),
+                Err(SlaveError::UnknownCheckout(_)) => Ok(CrawlAction::Idle),
+                Err(err) => Err(err),
+            },
+        })
+        .await?;
+    match action {
+        CrawlAction::Idle => Ok(()),
+        CrawlAction::Send(outs) => {
+            outbound.enqueue(outs)?;
+            offer_pending_hashes(slave, hasher).await;
             Ok(())
         }
-        CrawlReady::Stat => {
-            let batch = match guard.take_rescan_stats() {
-                Ok(batch) => batch,
-                Err(SlaveError::UnknownCheckout(_)) => return Ok(()),
-                Err(err) => return Err(err.into()),
-            };
+        CrawlAction::Stat(batch) => {
             let Some(checkout_id) = batch.first().map(|s| s.checkout_id().to_string()) else {
                 return Ok(());
             };
             *stat_gen = stat_gen.wrapping_add(1);
             let generation = *stat_gen;
             *active_stat_gen = Some(generation);
-            drop(guard);
             let tx = stat_tx.clone();
             tokio::spawn(async move {
                 let stated = tokio::task::spawn_blocking(move || {
@@ -1238,16 +1206,6 @@ fn kick_crawl(
     }
 }
 
-async fn wait_if_should_crawl(slave: &SharedSlave, serving: bool, stat_busy: bool) {
-    let ready = {
-        let guard = slave.lock().expect("slave");
-        !matches!(crawl_readiness(&guard, serving, stat_busy), CrawlReady::Idle)
-    };
-    if !ready {
-        std::future::pending::<()>().await;
-    }
-}
-
 async fn next_outbound(
     urgent: &mut tokio::sync::mpsc::UnboundedReceiver<ProtocolMessage>,
     walk: &mut tokio::sync::mpsc::UnboundedReceiver<ProtocolMessage>,
@@ -1265,42 +1223,51 @@ async fn next_outbound(
     }
 }
 
-fn emit_slave_status(slave: &SharedSlave, link: LinkState) -> Option<SlaveStatus> {
-    let mut guard = slave.lock().expect("slave");
-    let period = guard.status_interval_seconds();
-    if period == 0 {
-        return None;
+async fn emit_slave_status(slave: &SlaveHandle, link: LinkState) -> Option<SlaveStatus> {
+    let outcome = slave
+        .call(move |s| {
+            let period = s.status_interval_seconds();
+            if period == 0 {
+                return None;
+            }
+            let status = s.take_status(link);
+            Some((period, status))
+        })
+        .await;
+    if let Some((period, status)) = outcome {
+        log::info!("{}", status.line(period));
+        Some(status)
+    } else {
+        None
     }
-    let status = guard.take_status(link);
-    log::info!("{}", status.line(period));
-    Some(status)
 }
 
-fn apply_live_slave_reload(
+async fn apply_live_slave_reload(
     config_path: &Path,
-    slave: &SharedSlave,
+    slave: &SlaveHandle,
     work_tx: &WorkSender,
     watchers: &mut CheckoutWatchers,
     peer: [u8; 32],
     urgent_tx: &UnboundedSender<ProtocolMessage>,
     status_clock: &mut crate::status::Clock,
 ) -> anyhow::Result<bool> {
-    let Some(plan) = reload_slave_from_disk(config_path, slave, work_tx, watchers) else {
+    let Some(plan) = reload_slave_from_disk(config_path, slave, work_tx, watchers).await else {
         return Ok(false);
     };
     status_clock.set_interval(plan.status_interval_seconds);
-    if let Err(Reply::Hangup { reason }) = slave.lock().expect("slave").pin_check(peer) {
+    if let Err(Reply::Hangup { reason }) = slave.call(move |s| s.pin_check(peer)).await {
         anyhow::bail!("{reason}");
     }
     if plan.resubscribe {
         log::info!("resubscribe after reload");
-        let (subscribe, report) = {
-            let mut guard = slave.lock().expect("slave");
-            let sub = guard.subscribe();
-            let rep = guard.epoch_report();
-            guard.note_outbound(&rep);
-            (sub, rep)
-        };
+        let (subscribe, report) = slave
+            .call(|s| {
+                let sub = s.subscribe();
+                let rep = s.epoch_report();
+                s.note_outbound(&rep);
+                (sub, rep)
+            })
+            .await;
         urgent_tx
             .send(subscribe)
             .map_err(|_| anyhow::anyhow!("control writer closed"))?;
@@ -1319,11 +1286,45 @@ struct ParkedAsk {
     size: Option<u64>,
 }
 
-#[derive(Clone)]
-struct DueReport {
-    seq: u64,
-    pace: arborsync_core::peers::Pace,
-    depth: arborsync_core::peers::QueueDepth,
+#[derive(Default)]
+struct ParkedQueue {
+    next_seq: u64,
+    by_key: HashMap<AskKey, u64>,
+    by_seq: BTreeMap<u64, (AskKey, ParkedAsk)>,
+}
+
+impl ParkedQueue {
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    fn contains(&self, key: &AskKey) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    fn insert(&mut self, key: AskKey, ask: ParkedAsk) {
+        if let Some(old_seq) = self.by_key.remove(&key) {
+            self.by_seq.remove(&old_seq);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.by_key.insert(key.clone(), seq);
+        self.by_seq.insert(seq, (key, ask));
+    }
+
+    fn pop_first_where(&mut self, mut pred: impl FnMut(&ParkedAsk) -> bool) -> Option<ParkedAsk> {
+        let seq = self
+            .by_seq
+            .iter()
+            .find_map(|(&seq, (_, ask))| pred(ask).then_some(seq))?;
+        let (key, ask) = self.by_seq.remove(&seq)?;
+        self.by_key.remove(&key);
+        Some(ask)
+    }
 }
 
 struct BulkDone {
@@ -1335,11 +1336,10 @@ struct BulkDone {
 struct Outbound {
     urgent_tx: UnboundedSender<ProtocolMessage>,
     walk_tx: UnboundedSender<ProtocolMessage>,
-    parked: Waiting<AskKey, ParkedAsk>,
-    sending: Waiting<AskKey, IsLarge>,
+    parked: ParkedQueue,
+    sending: HashMap<AskKey, IsLarge>,
     bulk_tx: UnboundedSender<BulkDone>,
     sig_sem: Arc<Semaphore>,
-    gauge_seq: u32,
 }
 
 impl Outbound {
@@ -1351,58 +1351,47 @@ impl Outbound {
         Self {
             urgent_tx,
             walk_tx,
-            parked: Waiting::new(Stage::FulfillParked),
-            sending: Waiting::new(Stage::FulfillRead),
+            parked: ParkedQueue::default(),
+            sending: HashMap::new(),
             bulk_tx,
             sig_sem: Arc::new(Semaphore::new(MAX_SIGNATURES)),
-            gauge_seq: 0,
         }
-    }
-
-    fn report_status(&mut self, slave: &SharedSlave, conn: &Connection, link: LinkState) {
-        let Some(status) = emit_slave_status(slave, link) else {
-            return;
-        };
-        transport::send_datagram(conn, &status.gauge(self.gauge_seq).encode());
-        self.gauge_seq += 1;
     }
 
     fn serving(&self) -> bool {
         !self.sending.is_empty() || !self.parked.is_empty()
     }
 
-    fn waits(&self) -> Vec<Wait> {
-        [self.parked.oldest(), self.sending.oldest()]
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-
-    fn ingest(
+    async fn ingest(
         &mut self,
-        slave: &SharedSlave,
+        slave: &SlaveHandle,
         conn: &Connection,
         msg: ProtocolMessage,
     ) -> anyhow::Result<()> {
         if let Some(key) = signature_request_key(&msg) {
-            let (admission, size) = {
-                let mut guard = slave.lock().expect("slave");
-                guard.note_inbound(&msg);
-                let size = guard.announced_size(&key.0, &key.1).ok().flatten();
-                let admission = guard.tune().fulfill_admission().expect("slave role");
-                (admission, size)
-            };
+            let msg_for_log = msg.clone();
+            let key_for_size = (key.0.clone(), key.1.clone());
+            let (admission, size) = slave
+                .call(move |s| {
+                    s.note_inbound(&msg_for_log);
+                    let size = s
+                        .announced_size(&key_for_size.0, &key_for_size.1)
+                        .ok()
+                        .flatten();
+                    let admission = s.tune().fulfill_admission().expect("slave role");
+                    (admission, size)
+                })
+                .await;
             if self.suppress_ask(&key) {
                 return Ok(());
             }
             if !self.admits(admission, size) {
-                self.parked
-                    .insert(key, ParkedAsk { msg, size }, Instant::now());
+                self.parked.insert(key, ParkedAsk { msg, size });
                 return Ok(());
             }
-            return self.start_ask(slave, conn, msg, size);
+            return self.start_ask(slave, conn, msg, size).await;
         }
-        match slave.lock().expect("slave").handle_plan(msg)? {
+        match slave.call(move |s| s.handle_plan(msg)).await? {
             HandlePlan::Reply(reply) => self.push_reply(conn, reply),
             HandlePlan::Signature { job, also_send } => {
                 if !also_send.is_empty() {
@@ -1453,12 +1442,8 @@ impl Outbound {
         }
     }
 
-    /// A second ask for the same key is dropped only while that ask is parked
-    /// or on the wire. After `on_bulk_done` removes it, a later ask fulfills
-    /// again. Remembering every finished ask left the master holding
-    /// `origin_bytes` after a send the slave would not repeat.
     fn suppress_ask(&self, key: &AskKey) -> bool {
-        self.sending.get(key).is_some() || self.parked.get(key).is_some()
+        self.sending.contains_key(key) || self.parked.contains(key)
     }
 
     fn admits(&self, admission: FulfillAdmission, size: Option<u64>) -> bool {
@@ -1469,9 +1454,9 @@ impl Outbound {
         )
     }
 
-    fn start_ask(
+    async fn start_ask(
         &mut self,
-        slave: &SharedSlave,
+        slave: &SlaveHandle,
         conn: &Connection,
         msg: ProtocolMessage,
         size: Option<u64>,
@@ -1485,21 +1470,26 @@ impl Outbound {
         else {
             return Ok(());
         };
-        let (host, large) = {
-            let guard = slave.lock().expect("slave");
-            if !guard.has_checkout(&checkout_id) {
-                return Ok(());
-            }
-            let host = match guard.bulk_host(&checkout_id, &path) {
-                Ok(host) => host,
-                Err(SlaveError::UnknownCheckout(_)) => return Ok(()),
-                Err(err) => return Err(err.into()),
-            };
-            let large = size.is_some_and(FulfillAdmission::is_large);
-            (host, large)
+        let cid_lookup = checkout_id.clone();
+        let path_lookup = path.clone();
+        let host_opt = slave
+            .call(move |s| {
+                if !s.has_checkout(&cid_lookup) {
+                    return Ok(None);
+                }
+                match s.bulk_host(&cid_lookup, &path_lookup) {
+                    Ok(host) => Ok(Some(host)),
+                    Err(SlaveError::UnknownCheckout(_)) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+            .await?;
+        let Some(host) = host_opt else {
+            return Ok(());
         };
+        let large = size.is_some_and(FulfillAdmission::is_large);
         let key = (checkout_id.clone(), path.clone(), want_hash);
-        self.sending.insert(key.clone(), large, Instant::now());
+        self.sending.insert(key.clone(), large);
         let conn = conn.clone();
         let tx = self.bulk_tx.clone();
         let status = slave.clone();
@@ -1511,7 +1501,7 @@ impl Outbound {
             let (result, control) = match reply {
                 Ok(Ok(PreparedFulfill::Bulk(prepared))) => {
                     let bytes = prepared.header.size;
-                    status.lock().expect("slave").note_bulk_out(bytes);
+                    status.send(move |s| s.note_bulk_out(bytes));
                     (
                         transport::write_bulk_stream(&conn, prepared)
                             .await
@@ -1532,9 +1522,9 @@ impl Outbound {
         Ok(())
     }
 
-    fn on_bulk_done(
+    async fn on_bulk_done(
         &mut self,
-        slave: &SharedSlave,
+        slave: &SlaveHandle,
         conn: &Connection,
         done: BulkDone,
     ) -> anyhow::Result<()> {
@@ -1543,56 +1533,40 @@ impl Outbound {
         let aborted = done.control.iter().any(|msg| {
             matches!(msg, ProtocolMessage::Error { code, .. } if code == "missing_hash")
         });
-        let mut control = done.control;
-        {
-            let mut guard = slave.lock().expect("slave");
-            for msg in &control {
-                guard.note_outbound(msg);
-            }
-            if aborted {
-                let (ref checkout_id, ref path, want_hash) = done.key;
-                control.extend(guard.on_outbound_fulfill_aborted(
-                    checkout_id,
-                    path,
-                    want_hash,
-                )?);
-            }
-        }
+        let done_key = done.key;
+        let control = slave
+            .call(move |s| {
+                let mut control = done.control;
+                for msg in &control {
+                    s.note_outbound(msg);
+                }
+                if aborted {
+                    let (ref checkout_id, ref path, want_hash) = done_key;
+                    control.extend(s.on_outbound_fulfill_aborted(checkout_id, path, want_hash)?);
+                }
+                Ok::<_, SlaveError>(control)
+            })
+            .await?;
         self.enqueue(control)?;
-        self.kick(slave, conn)
+        self.kick(slave, conn).await
     }
 
-    fn kick(&mut self, slave: &SharedSlave, conn: &Connection) -> anyhow::Result<()> {
+    async fn kick(&mut self, slave: &SlaveHandle, conn: &Connection) -> anyhow::Result<()> {
         let admission = slave
-            .lock()
-            .expect("slave")
-            .tune()
-            .fulfill_admission()
-            .expect("slave role");
+            .call(|s| s.tune().fulfill_admission().expect("slave role"))
+            .await;
         loop {
-            let Some(key) = next_parked_key(
-                &self.parked,
-                self.sending.len(),
-                self.sending.values().any(|large| *large),
-                admission,
-            ) else {
+            let sending = self.sending.len();
+            let any_large = self.sending.values().any(|large| *large);
+            let Some(ask) = self
+                .parked
+                .pop_first_where(|ask| admission.admits(sending, any_large, ask.size))
+            else {
                 return Ok(());
             };
-            let ask = self.parked.remove(&key).expect("oldest parked ask");
-            self.start_ask(slave, conn, ask.msg, ask.size)?;
+            self.start_ask(slave, conn, ask.msg, ask.size).await?;
         }
     }
-}
-
-fn next_parked_key(
-    parked: &Waiting<AskKey, ParkedAsk>,
-    sending: usize,
-    any_large: bool,
-    admission: FulfillAdmission,
-) -> Option<AskKey> {
-    parked
-        .oldest_key_where(|_, ask| admission.admits(sending, any_large, ask.size))
-        .cloned()
 }
 
 fn signature_request_key(msg: &ProtocolMessage) -> Option<(String, CanonicalPath, ContentHash)> {
@@ -1660,7 +1634,7 @@ mod tests {
             ContentHash::ZERO,
         );
         assert!(!outbound.suppress_ask(&key));
-        outbound.sending.insert(key.clone(), false, Instant::now());
+        outbound.sending.insert(key.clone(), false);
         assert!(outbound.suppress_ask(&key));
         outbound.sending.remove(&key);
         assert!(
@@ -1678,7 +1652,6 @@ mod tests {
                 },
                 size: None,
             },
-            Instant::now(),
         );
         assert!(outbound.suppress_ask(&key));
     }
@@ -1690,7 +1663,6 @@ mod tests {
         for secs in expected {
             assert_eq!(backoff.next_delay(), Duration::from_secs(secs));
         }
-        // Simulates SubscribeAck succeeding after an extended outage.
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
         assert_eq!(backoff.next_delay(), Duration::from_secs(2));
@@ -1700,7 +1672,6 @@ mod tests {
     async fn work_channel_coalesces_offline_events_and_bounds_online_queue() {
         let (tx, mut rx) = work_channel(4);
 
-        // Channel starts offline: hundreds of events coalesce into one rescan per checkout.
         for i in 0..200 {
             tx.send_batch(
                 "src",
@@ -1758,7 +1729,6 @@ mod tests {
         }
         assert_eq!(rx.len(), 0);
 
-        // Online overflow above max_locals (4) folds into Work::Rescan instead of growing unboundedly.
         for i in 0..25 {
             tx.send_batch(
                 "src",
@@ -1774,7 +1744,6 @@ mod tests {
             other => panic!("expected overflow Rescan, got {other:?}"),
         }
 
-        // Going back offline folds queued online locals into rescans immediately.
         tx.send_batch(
             "src",
             vec![

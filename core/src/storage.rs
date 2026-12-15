@@ -3,10 +3,11 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use crate::hash::{ContentHash, DirNode, FileNode};
-use crate::meta::FileMetadata;
+use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
+use crate::meta::{EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, EntryName, join_central};
 use crate::recovery::{AppliedEpochRecord, MasterRecoveryMark, SealedEpoch, SlaveEpochRecord, SourceRecovery};
 
@@ -58,17 +59,10 @@ impl CheckoutId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RestoreMark {
-    Replacing { generation: u64 },
-    Sealed { generation: u64, dir_node: DirNode },
-}
-
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const DIR_NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dir_nodes");
+const CHILDREN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("children");
 const LAST_SYNCED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("last_synced");
-const RESTORE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("restore_epochs");
-const APPLIED_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_epochs");
 const RECOVERY_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_epochs");
 const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_epochs");
 const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
@@ -150,15 +144,48 @@ impl RedbStorage {
         for table in [
             META,
             DIR_NODES,
+            CHILDREN,
             LAST_SYNCED,
-            RESTORE_EPOCHS,
-            APPLIED_EPOCHS,
             RECOVERY_EPOCHS,
             SLAVE_EPOCHS,
             APPLIED_RECOVERY,
             SOURCE_RECOVERY,
         ] {
             txn.open_table(table)?;
+        }
+        {
+            let meta = txn.open_table(META)?;
+            let dir_nodes = txn.open_table(DIR_NODES)?;
+            let mut children = txn.open_table(CHILDREN)?;
+            if children.is_empty()? && !meta.is_empty()? {
+                for row in meta.iter()? {
+                    let (key, value) = row?;
+                    let raw = key.value();
+                    let Some(sep) = raw.iter().position(|&b| b == 0) else {
+                        continue;
+                    };
+                    let (Ok(ck_str), Ok(path_str)) = (
+                        std::str::from_utf8(&raw[..sep]),
+                        std::str::from_utf8(&raw[sep + 1..]),
+                    ) else {
+                        continue;
+                    };
+                    let ck = CheckoutId::new(ck_str);
+                    let path = CanonicalPath::from_stored(path_str);
+                    let Some(ckey) = child_key_for_path(&ck, &path) else {
+                        continue;
+                    };
+                    let m = decode_meta(value.value())?;
+                    let node = match m.kind {
+                        EntryKind::File | EntryKind::Symlink => *file_node(&m).as_bytes(),
+                        EntryKind::Dir => *get_row_from_table(&dir_nodes, &ck, &path, decode_dir_node)?
+                            .unwrap_or_else(empty_dir_node)
+                            .as_bytes(),
+                    };
+                    let encoded = encode_child_value(m.kind, &node);
+                    children.insert(ckey.as_slice(), encoded.as_slice())?;
+                }
+            }
         }
         txn.commit()?;
         Ok(())
@@ -262,13 +289,7 @@ impl RedbStorage {
 
     pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
-        for table in [
-            META,
-            DIR_NODES,
-            LAST_SYNCED,
-            APPLIED_EPOCHS,
-            APPLIED_RECOVERY,
-        ] {
+        for table in [META, DIR_NODES, CHILDREN, LAST_SYNCED, APPLIED_RECOVERY] {
             delete_checkout_table(&txn, table, ck)?;
         }
         txn.open_table(SOURCE_RECOVERY)?
@@ -277,76 +298,12 @@ impl RedbStorage {
         Ok(())
     }
 
-    /// Master table `restore_epochs`. Sealed generations only; `Replacing` prefixes are omitted.
-    pub fn restore_epochs(&self) -> Result<Vec<(CanonicalPath, u64)>, RedbStoreError> {
-        Ok(list_marks(&self.db)?
-            .into_iter()
-            .filter_map(|(path, mark)| match mark {
-                RestoreMark::Sealed { generation, .. } => Some((path, generation)),
-                RestoreMark::Replacing { .. } => None,
-            })
-            .collect())
-    }
-
-    pub fn restore_mark(&self, prefix: &CanonicalPath) -> Result<Option<RestoreMark>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let rows = txn.open_table(RESTORE_EPOCHS)?;
-        rows.get(prefix.as_str().as_bytes())?
-            .map(|value| decode_mark(value.value()))
-            .transpose()
-    }
-
-    pub fn put_restore_mark(
-        &self,
-        prefix: &CanonicalPath,
-        mark: RestoreMark,
-    ) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        let encoded = encode_mark(&mark);
-        txn.open_table(RESTORE_EPOCHS)?
-            .insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
-        txn.commit()?;
-        Ok(())
-    }
-
     pub fn replacing_prefixes(&self) -> Result<Vec<CanonicalPath>, RedbStoreError> {
-        Ok(list_marks(&self.db)?
+        Ok(self
+            .recovery_marks()?
             .into_iter()
-            .filter_map(|(path, mark)| matches!(mark, RestoreMark::Replacing { .. }).then_some(path))
+            .filter_map(|(path, mark)| mark.is_replacing().then_some(path))
             .collect())
-    }
-
-    pub fn applied_epoch(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Option<u64>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(APPLIED_EPOCHS)?;
-        get_row_from_table(&table, ck, prefix, decode_epoch)
-    }
-
-    pub fn put_applied_epoch(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-        generation: u64,
-    ) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(APPLIED_EPOCHS)?;
-            put_row(&mut table, ck, prefix, &generation.to_le_bytes())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    pub fn delete_restore_mark(&self, prefix: &CanonicalPath) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        txn.open_table(RESTORE_EPOCHS)?
-            .remove(prefix.as_str().as_bytes())?;
-        txn.commit()?;
-        Ok(())
     }
 
     /// List all persisted master recovery marks (both active `Recovering` and `Sealed`).
@@ -427,18 +384,6 @@ impl RedbStorage {
                 }
                 let existing: MasterRecoveryMark = decode_bincode(value.value())?;
                 next_seq = next_seq.max(existing.seq().saturating_add(1));
-            }
-            if let Ok(legacy) = txn.open_table(RESTORE_EPOCHS) {
-                for row in legacy.iter()? {
-                    let (_, value) = row?;
-                    if let Ok(mark) = decode_mark(value.value()) {
-                        let generation = match mark {
-                            RestoreMark::Replacing { generation }
-                            | RestoreMark::Sealed { generation, .. } => generation,
-                        };
-                        next_seq = next_seq.max(generation.saturating_add(1));
-                    }
-                }
             }
             let mark = build(next_seq);
             let encoded = encode_bincode(&mark)?;
@@ -670,14 +615,12 @@ impl RedbStorage {
                 }
             }
         }
-        for table_def in [APPLIED_EPOCHS, APPLIED_RECOVERY] {
-            let table = txn.open_table(table_def)?;
-            for row in table.range(start.as_slice()..end.as_slice())? {
-                let (key, _) = row?;
-                if let Some(path) = path_from_key(ck, key.value()) {
-                    if crate::recovery::prefixes_overlap(prefix, &path) {
-                        return Ok(true);
-                    }
+        let table = txn.open_table(APPLIED_RECOVERY)?;
+        for row in table.range(start.as_slice()..end.as_slice())? {
+            let (key, _) = row?;
+            if let Some(path) = path_from_key(ck, key.value()) {
+                if crate::recovery::prefixes_overlap(prefix, &path) {
+                    return Ok(true);
                 }
             }
         }
@@ -690,6 +633,7 @@ pub struct RedbReadTxn {
     txn: redb::ReadTransaction,
     meta: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
     dir_nodes: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    children: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
     last_synced: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
 }
 
@@ -699,6 +643,7 @@ impl RedbReadTxn {
             txn,
             meta: OnceCell::new(),
             dir_nodes: OnceCell::new(),
+            children: OnceCell::new(),
             last_synced: OnceCell::new(),
         }
     }
@@ -711,6 +656,12 @@ impl RedbReadTxn {
         &self,
     ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
         open_cached_read_table(&self.txn, &self.dir_nodes, DIR_NODES)
+    }
+
+    fn children_table(
+        &self,
+    ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+        open_cached_read_table(&self.txn, &self.children, CHILDREN)
     }
 
     fn last_synced_table(
@@ -751,15 +702,20 @@ impl RedbReadTxn {
         collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
     }
 
-    /// Direct children of `dir` only (one path component past `dir`), seeking past subtrees.
-    /// When `after` is `Some(name)`, starts directly after `name` without scanning prior rows.
+    /// Direct children of `dir` only (one path component past `dir`), scanning the parent-indexed
+    /// `CHILDREN` table in a single contiguous range step.
     pub fn range_meta_children(
         &self,
         ck: &CheckoutId,
         dir: &CanonicalPath,
         after: Option<&EntryName>,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        collect_direct_children(self.meta_table()?, ck, dir, after, decode_meta)
+        let mut out = Vec::new();
+        self.visit_meta_children(ck, dir, after, |path, meta| {
+            out.push((path, meta));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(out)
     }
 
     /// Visit direct children of `dir` in ascending UTF-8 name order starting strictly after
@@ -771,9 +727,63 @@ impl RedbReadTxn {
         after: Option<&EntryName>,
         mut visit: impl FnMut(CanonicalPath, FileMetadata) -> Result<ControlFlow<()>, RedbStoreError>,
     ) -> Result<(), RedbStoreError> {
-        for_each_direct_child(self.meta_table()?, ck, dir, after, |path, raw| {
-            visit(path, decode_meta(raw)?)
-        })
+        let children = self.children_table()?;
+        let meta_table = self.meta_table()?;
+        #[cfg(test)]
+        DIRECT_CHILD_RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let (start, end) = children_range(ck, dir, after);
+        for item in children.range(start.as_slice()..end.as_slice())? {
+            let (key, _) = item?;
+            let Some(name) = child_name_from_key(ck, dir, key.value()) else {
+                continue;
+            };
+            let Ok(path) = join_central(dir, name) else {
+                continue;
+            };
+            if let Some(meta) = get_row_from_table(meta_table, ck, &path, decode_meta)? {
+                if visit(path, meta)?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit direct Merkle children of `dir` directly from the parent-indexed `CHILDREN` table
+    /// without decoding `META` rows or issuing point lookups against `DIR_NODES`.
+    pub(crate) fn visit_dir_children(
+        &self,
+        ck: &CheckoutId,
+        dir: &CanonicalPath,
+        after: Option<&EntryName>,
+        mut visit: impl FnMut(DirChild) -> Result<ControlFlow<()>, RedbStoreError>,
+    ) -> Result<(), RedbStoreError> {
+        let children = self.children_table()?;
+        #[cfg(test)]
+        DIRECT_CHILD_RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let (start, end) = children_range(ck, dir, after);
+        for item in children.range(start.as_slice()..end.as_slice())? {
+            let (key, val) = item?;
+            let Some(name_str) = child_name_from_key(ck, dir, key.value()) else {
+                continue;
+            };
+            let Ok(name) = EntryName::parse(name_str) else {
+                continue;
+            };
+            let (kind, node) = decode_child_value(val.value())?;
+            if visit(DirChild::from_wire(kind, name, node))?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dir_has_children(
+        &self,
+        ck: &CheckoutId,
+        dir: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        table_dir_has_children(self.children_table()?, ck, dir)
     }
 
     pub fn range_dir_nodes(
@@ -824,6 +834,7 @@ pub struct RedbWriteBatch<'txn> {
     txn: &'txn redb::WriteTransaction,
     meta: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     dir_nodes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    children: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
 }
 
@@ -833,6 +844,7 @@ impl<'txn> RedbWriteBatch<'txn> {
             txn,
             meta: None,
             dir_nodes: None,
+            children: None,
             last_synced: None,
         }
     }
@@ -855,6 +867,15 @@ impl<'txn> RedbWriteBatch<'txn> {
         Ok(self.dir_nodes.as_mut().expect("dir_nodes table opened"))
     }
 
+    fn children_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.children.is_none() {
+            self.children = Some(self.txn.open_table(CHILDREN)?);
+        }
+        Ok(self.children.as_mut().expect("children table opened"))
+    }
+
     fn last_synced_table(
         &mut self,
     ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
@@ -864,6 +885,87 @@ impl<'txn> RedbWriteBatch<'txn> {
         Ok(self.last_synced.as_mut().expect("last_synced table opened"))
     }
 
+    pub fn get_meta(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<FileMetadata>, RedbStoreError> {
+        get_row_from_table(self.meta_table()?, ck, path, decode_meta)
+    }
+
+    pub fn get_last_synced_row(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<LastSyncedRow>, RedbStoreError> {
+        get_row_from_table(self.last_synced_table()?, ck, path, LastSyncedRow::decode)
+    }
+
+    pub fn range_meta(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
+        collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
+    }
+
+    pub fn range_last_synced(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError> {
+        collect_prefix(self.last_synced_table()?, ck, prefix, LastSyncedRow::decode)
+    }
+
+    /// Return the indexed [`EntryKind`] of `path` inside the active write transaction.
+    /// For non-root paths this reads the 33-byte `CHILDREN` index without bincode decoding `META`.
+    pub(crate) fn entry_kind(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<EntryKind>, RedbStoreError> {
+        if let Some(ckey) = child_key_for_path(ck, path) {
+            let children = self.children_table()?;
+            return match children.get(ckey.as_slice())? {
+                Some(guard) => {
+                    let (kind, _) = decode_child_value(guard.value())?;
+                    Ok(Some(kind))
+                }
+                None => Ok(None),
+            };
+        }
+        Ok(self.get_meta(ck, path)?.map(|m| m.kind))
+    }
+
+    pub(crate) fn dir_has_children(
+        &mut self,
+        ck: &CheckoutId,
+        dir: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        table_dir_has_children(self.children_table()?, ck, dir)
+    }
+
+    /// Stream all direct children of `dir` from `CHILDREN` in UTF-8 byte order directly into
+    /// BLAKE3 to compute its transactional [`DirNode`] with zero intermediate allocations.
+    pub(crate) fn hash_dir_from_children(
+        &mut self,
+        ck: &CheckoutId,
+        dir: &CanonicalPath,
+    ) -> Result<DirNode, RedbStoreError> {
+        let children = self.children_table()?;
+        let (start, end) = children_range(ck, dir, None);
+        let mut hasher = blake3::Hasher::new();
+        for item in children.range(start.as_slice()..end.as_slice())? {
+            let (key, val) = item?;
+            let Some(name) = child_name_from_key(ck, dir, key.value()) else {
+                continue;
+            };
+            let (kind, node) = decode_child_value(val.value())?;
+            hash_dir_entry_bytes(&mut hasher, kind, name.as_bytes(), &node);
+        }
+        Ok(DirNode::from_bytes(*hasher.finalize().as_bytes()))
+    }
+
     pub fn put_meta(
         &mut self,
         ck: &CheckoutId,
@@ -871,11 +973,27 @@ impl<'txn> RedbWriteBatch<'txn> {
         meta: &FileMetadata,
     ) -> Result<(), RedbStoreError> {
         let encoded = encode_meta(meta)?;
-        put_row(self.meta_table()?, ck, path, &encoded)
+        put_row(self.meta_table()?, ck, path, &encoded)?;
+        if let Some(ckey) = child_key_for_path(ck, path) {
+            let node = match meta.kind {
+                EntryKind::File | EntryKind::Symlink => *file_node(meta).as_bytes(),
+                EntryKind::Dir => *get_row_from_table(self.dir_nodes_table()?, ck, path, decode_dir_node)?
+                    .unwrap_or_else(empty_dir_node)
+                    .as_bytes(),
+            };
+            let val = encode_child_value(meta.kind, &node);
+            self.children_table()?
+                .insert(ckey.as_slice(), val.as_slice())?;
+        }
+        Ok(())
     }
 
     pub fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError> {
-        remove_key(self.meta_table()?, ck, path)
+        remove_key(self.meta_table()?, ck, path)?;
+        if let Some(ckey) = child_key_for_path(ck, path) {
+            self.children_table()?.remove(ckey.as_slice())?;
+        }
+        Ok(())
     }
 
     pub fn del_meta_prefix(
@@ -883,7 +1001,8 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        delete_interest_prefix(self.meta_table()?, ck, prefix)
+        delete_interest_prefix(self.meta_table()?, ck, prefix)?;
+        delete_children_prefix(self.children_table()?, ck, prefix)
     }
 
     pub fn put_dir_node(
@@ -892,7 +1011,18 @@ impl<'txn> RedbWriteBatch<'txn> {
         path: &CanonicalPath,
         node: DirNode,
     ) -> Result<(), RedbStoreError> {
-        put_row(self.dir_nodes_table()?, ck, path, node.as_bytes())
+        put_row(self.dir_nodes_table()?, ck, path, node.as_bytes())?;
+        if let Some(ckey) = child_key_for_path(ck, path) {
+            let children = self.children_table()?;
+            let is_dir_entry = children
+                .get(ckey.as_slice())?
+                .is_some_and(|v| v.value().first() == Some(&u8::from(EntryKind::Dir)));
+            if is_dir_entry {
+                let val = encode_child_value(EntryKind::Dir, node.as_bytes());
+                children.insert(ckey.as_slice(), val.as_slice())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn del_dir_node(
@@ -900,7 +1030,18 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        remove_key(self.dir_nodes_table()?, ck, path)
+        remove_key(self.dir_nodes_table()?, ck, path)?;
+        if let Some(ckey) = child_key_for_path(ck, path) {
+            let children = self.children_table()?;
+            let is_dir_entry = children
+                .get(ckey.as_slice())?
+                .is_some_and(|v| v.value().first() == Some(&u8::from(EntryKind::Dir)));
+            if is_dir_entry {
+                let val = encode_child_value(EntryKind::Dir, empty_dir_node().as_bytes());
+                children.insert(ckey.as_slice(), val.as_slice())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn del_dir_prefix(
@@ -993,71 +1134,6 @@ fn parse_slave_epoch_key(key: &[u8]) -> Option<(String, String, CanonicalPath)> 
     let checkout = std::str::from_utf8(parts.next()?).ok()?.to_string();
     let path = std::str::from_utf8(parts.next()?).ok()?;
     Some((slave, checkout, CanonicalPath::parse(path).ok()?))
-}
-
-fn list_marks(db: &Database) -> Result<Vec<(CanonicalPath, RestoreMark)>, RedbStoreError> {
-    let txn = db.begin_read()?;
-    let rows = txn.open_table(RESTORE_EPOCHS)?;
-    let mut out = Vec::new();
-    for row in rows.iter()? {
-        let (key, value) = row?;
-        let path = std::str::from_utf8(key.value())
-            .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-        let path =
-            CanonicalPath::parse(path).map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-        out.push((path, decode_mark(value.value())?));
-    }
-    out.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(out)
-}
-
-struct EncodedMark {
-    buf: [u8; 41],
-    len: usize,
-}
-
-impl EncodedMark {
-    fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
-fn encode_mark(mark: &RestoreMark) -> EncodedMark {
-    let mut buf = [0u8; 41];
-    match *mark {
-        RestoreMark::Replacing { generation } => {
-            buf[0] = 1;
-            buf[1..9].copy_from_slice(&generation.to_le_bytes());
-            EncodedMark { buf, len: 9 }
-        }
-        RestoreMark::Sealed {
-            generation,
-            dir_node,
-        } => {
-            buf[0] = 2;
-            buf[1..9].copy_from_slice(&generation.to_le_bytes());
-            buf[9..41].copy_from_slice(dir_node.as_bytes());
-            EncodedMark { buf, len: 41 }
-        }
-    }
-}
-
-fn decode_mark(bytes: &[u8]) -> Result<RestoreMark, RedbStoreError> {
-    match bytes.split_first() {
-        Some((1, rest)) if rest.len() == 8 => Ok(RestoreMark::Replacing {
-            generation: decode_epoch(rest)?,
-        }),
-        Some((2, rest)) if rest.len() == 40 => {
-            let (gen_bytes, node) = rest.split_at(8);
-            Ok(RestoreMark::Sealed {
-                generation: decode_epoch(gen_bytes)?,
-                dir_node: decode_dir_node(node)?,
-            })
-        }
-        _ => Err(RedbStoreError::Bincode(
-            "epoch row is not a restore mark".into(),
-        )),
-    }
 }
 
 fn decode_epoch(bytes: &[u8]) -> Result<u64, RedbStoreError> {
@@ -1223,23 +1299,106 @@ where
     Ok(out)
 }
 
-fn collect_direct_children<T, R>(
-    table: &R,
+fn child_key(ck: &CheckoutId, parent: &CanonicalPath, name: &str) -> Vec<u8> {
+    let p = parent.as_str();
+    let mut key = Vec::with_capacity(ck.0.len() + 1 + p.len() + 1 + name.len());
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0);
+    key.extend_from_slice(p.as_bytes());
+    key.push(0);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+fn child_key_for_path(ck: &CheckoutId, path: &CanonicalPath) -> Option<Vec<u8>> {
+    let parent = path.parent()?;
+    Some(child_key(ck, &parent, path.name()))
+}
+
+fn children_range(
     ck: &CheckoutId,
     dir: &CanonicalPath,
     after: Option<&EntryName>,
-    decode: fn(&[u8]) -> Result<T, RedbStoreError>,
-) -> Result<Vec<(CanonicalPath, T)>, RedbStoreError>
+) -> (Vec<u8>, Vec<u8>) {
+    let p = dir.as_str();
+    let mut start = Vec::with_capacity(
+        ck.0.len() + 1 + p.len() + 1 + after.map_or(0, |a| a.as_str().len() + 1),
+    );
+    start.extend_from_slice(ck.0.as_bytes());
+    start.push(0);
+    start.extend_from_slice(p.as_bytes());
+    start.push(0);
+    if let Some(after) = after {
+        start.extend_from_slice(after.as_str().as_bytes());
+        start.push(0);
+    }
+    let mut end = Vec::with_capacity(ck.0.len() + 1 + p.len() + 1);
+    end.extend_from_slice(ck.0.as_bytes());
+    end.push(0);
+    end.extend_from_slice(p.as_bytes());
+    end.push(1);
+    (start, end)
+}
+
+fn child_name_from_key<'a>(ck: &CheckoutId, dir: &CanonicalPath, key: &'a [u8]) -> Option<&'a str> {
+    let prefix_len = ck.0.len() + 1 + dir.as_str().len() + 1;
+    if key.len() <= prefix_len {
+        return None;
+    }
+    std::str::from_utf8(&key[prefix_len..]).ok()
+}
+
+fn encode_child_value(kind: EntryKind, node: &[u8; 32]) -> [u8; 33] {
+    let mut buf = [0u8; 33];
+    buf[0] = u8::from(kind);
+    buf[1..33].copy_from_slice(node);
+    buf
+}
+
+fn decode_child_value(bytes: &[u8]) -> Result<(EntryKind, [u8; 32]), RedbStoreError> {
+    if bytes.len() != 33 {
+        return Err(RedbStoreError::BadHash);
+    }
+    let kind = EntryKind::try_from(bytes[0])
+        .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
+    let node: [u8; 32] = bytes[1..33]
+        .try_into()
+        .map_err(|_| RedbStoreError::BadHash)?;
+    Ok((kind, node))
+}
+
+fn table_dir_has_children<R>(
+    table: &R,
+    ck: &CheckoutId,
+    dir: &CanonicalPath,
+) -> Result<bool, RedbStoreError>
 where
     R: ReadableTable<&'static [u8], &'static [u8]>,
 {
-    let mut out = Vec::new();
-    let mut push = |path, value: &[u8]| {
-        out.push((path, decode(value)?));
-        Ok(ControlFlow::Continue(()))
-    };
-    for_each_direct_child(table, ck, dir, after, &mut push)?;
-    Ok(out)
+    let (start, end) = children_range(ck, dir, None);
+    let mut range = table.range(start.as_slice()..end.as_slice())?;
+    Ok(range.next().transpose()?.is_some())
+}
+
+fn delete_children_prefix(
+    table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+    ck: &CheckoutId,
+    prefix: &CanonicalPath,
+) -> Result<(), RedbStoreError> {
+    if prefix.as_str() == "/" {
+        let start = checkout_bound(ck, 0);
+        let end = checkout_bound(ck, 1);
+        table.retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
+        return Ok(());
+    }
+    if let Some(ckey) = child_key_for_path(ck, prefix) {
+        table.remove(ckey.as_slice())?;
+    }
+    let (direct_start, direct_end) = children_range(ck, prefix, None);
+    table.retain_in(direct_start.as_slice()..direct_end.as_slice(), |_, _| false)?;
+    let (desc_start, desc_end) = descendant_range(ck, prefix);
+    table.retain_in(desc_start.as_slice()..desc_end.as_slice(), |_, _| false)?;
+    Ok(())
 }
 
 fn for_each_in_prefix<T>(
@@ -1268,86 +1427,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Walk only direct children of `dir`, skipping subtrees once inside them.
-/// When `after` is `Some(name)`, starts strictly after `dir/<name>` without scanning prior rows.
-fn for_each_direct_child<T>(
-    table: &T,
-    ck: &CheckoutId,
-    dir: &CanonicalPath,
-    after: Option<&EntryName>,
-    mut visit: impl FnMut(CanonicalPath, &[u8]) -> Result<ControlFlow<()>, RedbStoreError>,
-) -> Result<(), RedbStoreError>
-where
-    T: ReadableTable<&'static [u8], &'static [u8]>,
-{
-    let (range_start, range_end) = descendant_range(ck, dir);
-    let mut cursor = if let Some(after) = after {
-        let mut key = storage_key(ck, dir);
-        if dir.as_str() != "/" {
-            key.push(b'/');
-        }
-        key.extend_from_slice(after.as_str().as_bytes());
-        key.push(0);
-        key
-    } else if dir.as_str() == "/" {
-        let mut after_root = storage_key(ck, dir);
-        after_root.push(0);
-        after_root
-    } else {
-        range_start
-    };
-
-    while cursor.as_slice() < range_end.as_slice() {
-        #[cfg(test)]
-        DIRECT_CHILD_RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
-
-        let mut next_cursor: Option<Vec<u8>> = None;
-        for item in table.range(cursor.as_slice()..range_end.as_slice())? {
-            let (key, value) = item?;
-            let Some(path) = path_from_key(ck, key.value()) else {
-                let mut skip = key.value().to_vec();
-                increment_key(&mut skip);
-                next_cursor = Some(skip);
-                break;
-            };
-            if !dir.covers(&path) || path.as_str() == dir.as_str() {
-                break;
-            }
-            let Some(child) = first_direct_child(dir, &path) else {
-                break;
-            };
-            if path == child {
-                if visit(child, value.value())?.is_break() {
-                    return Ok(());
-                }
-            } else {
-                let (_, after_child) = descendant_range(ck, &child);
-                next_cursor = Some(after_child);
-                break;
-            }
-        }
-        match next_cursor {
-            Some(c) => cursor = c,
-            None => break,
-        }
-    }
-    Ok(())
-}
-
-fn first_direct_child(dir: &CanonicalPath, path: &CanonicalPath) -> Option<CanonicalPath> {
-    if !dir.covers(path) || path == dir {
-        return None;
-    }
-    let relative = if dir.as_str() == "/" {
-        path.as_str().trim_start_matches('/')
-    } else {
-        path.as_str()
-            .strip_prefix(dir.as_str())?
-            .strip_prefix('/')?
-    };
-    join_central(dir, relative.split('/').next()?).ok()
 }
 
 #[cfg(test)]

@@ -1,7 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
-use crate::apply::ContentHook;
 use crate::crawl::RescanEntry;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
@@ -16,7 +14,7 @@ use super::outbound::{DirtyMode, LockKind};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
-impl<C: ContentHook> Slave<C> {
+impl Slave {
     pub fn take_hash_jobs(&mut self) -> Vec<HashNeed> {
         std::mem::take(&mut self.pending_hash)
     }
@@ -172,10 +170,10 @@ impl<C: ContentHook> Slave<C> {
             if !self.outbound.record_hashing(id, path.clone()) {
                 return HashPlan::default();
             }
-        } else if self.hashing.get(&need.key).is_some() {
+        } else if self.hashing.contains(&need.key) {
             return HashPlan::default();
         }
-        self.hashing.insert(need.key.clone(), (), Instant::now());
+        self.hashing.insert(need.key.clone());
         HashPlan {
             send: Vec::new(),
             hash: vec![need],

@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::apply::{self, ContentHook};
+use crate::apply;
 use crate::hash::FileNode;
 use crate::index;
 use crate::merkle::file_node;
@@ -14,7 +14,7 @@ use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
 use super::{HandlePlan, RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved};
 
-impl<C: ContentHook> Slave<C> {
+impl Slave {
     pub(super) fn on_rename(
         &mut self,
         checkout_id: String,

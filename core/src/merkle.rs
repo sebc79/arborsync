@@ -30,7 +30,7 @@ impl DirChild {
         }
     }
 
-    fn from_wire(kind: EntryKind, name: EntryName, node_hash: [u8; 32]) -> Self {
+    pub(crate) fn from_wire(kind: EntryKind, name: EntryName, node_hash: [u8; 32]) -> Self {
         match kind {
             EntryKind::File => Self::File {
                 name,
@@ -120,8 +120,16 @@ pub(crate) fn hash_dir_entry(
     name: &EntryName,
     node: &[u8; 32],
 ) {
+    hash_dir_entry_bytes(hasher, kind, name.as_str().as_bytes(), node);
+}
+
+pub(crate) fn hash_dir_entry_bytes(
+    hasher: &mut blake3::Hasher,
+    kind: EntryKind,
+    name_bytes: &[u8],
+    node: &[u8; 32],
+) {
     hasher.update(&[u8::from(kind)]);
-    let name_bytes = name.as_str().as_bytes();
     hasher.update(&(name_bytes.len() as u32).to_be_bytes());
     hasher.update(name_bytes);
     hasher.update(node);

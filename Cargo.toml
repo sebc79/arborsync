@@ -56,3 +56,6 @@ notify-debouncer-full.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+arborsync-core = { path = "core", features = ["test-support"] }

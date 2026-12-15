@@ -122,6 +122,7 @@ dependencies = [
 name = "arborsync-core"
 version = "0.1.0"
 dependencies = [
+ "arborsync-core",
  "bincode 2.0.1",
  "blake3",
  "copia",

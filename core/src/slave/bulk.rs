@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::apply::{self, ContentHook};
+use crate::apply;
 use crate::bulk_tracker::FinishDecision;
 use crate::hash::ContentHash;
 use crate::meta::{EntryKind, FileMetadata};
@@ -10,7 +10,7 @@ use crate::transfer;
 
 use super::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, Reply, Slave, SlaveError};
 
-impl<C: ContentHook> Slave<C> {
+impl Slave {
     pub fn apply_bulk(&mut self, header: BulkHeader, body: &[u8]) -> Result<Reply, SlaveError> {
         self.begin_apply_bulk(body.len() as u64);
         let reply = match self.prepare_apply_bulk(header)? {
@@ -203,12 +203,12 @@ impl<C: ContentHook> Slave<C> {
         self.pending
             .retain(|(ck, path), _| !(ck == checkout_id && prefix.covers(path)));
         self.pending_pulls
-            .retain(|(ck, path), _| !(ck == checkout_id && prefix.covers(path)));
+            .retain(|(ck, path)| !(ck == checkout_id && prefix.covers(path)));
     }
 
     pub(super) fn clear_pending_for_path(&mut self, path: &CanonicalPath) {
         self.pending.retain(|(_, p), _| p != path);
-        self.pending_pulls.retain(|(_, p), _| p != path);
+        self.pending_pulls.retain(|(_, p)| p != path);
     }
 }
 

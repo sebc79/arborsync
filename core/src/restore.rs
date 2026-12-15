@@ -12,7 +12,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
 use crate::recovery::{EpochId, MasterRecoveryMark, SealedEpoch, unix_now};
-use crate::storage::{CheckoutId, RedbStorage, RestoreMark};
+use crate::storage::{CheckoutId, RedbStorage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreAction {
@@ -190,20 +190,20 @@ pub fn restore_prefix(
     let replaced = count(&changes, RestoreAction::Replace);
     let deleted = count(&changes, RestoreAction::Delete);
     let walk_node = index::manifest_dir_node(prefix, &manifest);
-    let mark = store.restore_mark(prefix).map_err(index_err)?;
+    let walk_root = crate::hash::SubtreeRoot::from(walk_node);
+    let mark = store.recovery_mark(prefix).map_err(index_err)?;
     let indexed_node = store
         .get_dir_node(&CheckoutId::master(), prefix)
         .map_err(index_err)?;
 
-    if let Some(RestoreMark::Sealed {
-        generation,
-        dir_node,
-    }) = mark
-    {
-        if dir_node == walk_node && changes.is_empty() && indexed_node == Some(walk_node) {
+    if let Some(MasterRecoveryMark::Sealed(sealed)) = &mark {
+        if sealed.sealed_root == Some(walk_root)
+            && changes.is_empty()
+            && indexed_node == Some(walk_node)
+        {
             return Ok(RestoreOutcome {
                 prefix: prefix.clone(),
-                generation,
+                generation: sealed.seq,
                 copied,
                 replaced,
                 deleted,
@@ -212,50 +212,32 @@ pub fn restore_prefix(
         }
     }
 
-    let generation = match mark {
-        Some(RestoreMark::Replacing { generation }) => generation,
-        Some(RestoreMark::Sealed { generation, .. }) => generation.saturating_add(1),
-        None => 1,
+    let (generation, epoch_id) = match mark {
+        Some(MasterRecoveryMark::Replacing { seq, epoch_id }) => (seq, epoch_id),
+        _ => {
+            let epoch_id = EpochId::random();
+            let allocated = store
+                .allocate_recovery_mark(prefix, |seq| MasterRecoveryMark::Replacing {
+                    seq,
+                    epoch_id,
+                })
+                .map_err(index_err)?;
+            (allocated.seq(), epoch_id)
+        }
     };
-    if !changes.is_empty() || indexed_node != Some(walk_node) {
-        store
-            .put_restore_mark(prefix, RestoreMark::Replacing { generation })
-            .map_err(index_err)?;
-    }
     let committed = apply_disk(central_root, source, prefix, &changes, &manifest)?;
     commit_manifest(store, central_root, prefix, &committed)?;
-    let dir_node = store
-        .get_dir_node(&CheckoutId::master(), prefix)
-        .map_err(index_err)?
-        .unwrap_or(walk_node);
-    store
-        .put_restore_mark(
-            prefix,
-            RestoreMark::Sealed {
-                generation,
-                dir_node,
-            },
-        )
-        .map_err(index_err)?;
     let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), prefix)
         .map_err(index_err)?;
-    let epoch_id = EpochId::random();
-    let sealed_at_unix = unix_now();
-    let allocated = store
-        .allocate_recovery_mark(prefix, |seq| {
-            MasterRecoveryMark::Sealed(SealedEpoch {
-                seq,
-                epoch_id,
-                sealed_root,
-                sealed_at_unix,
-            })
-        })
+    let sealed = SealedEpoch {
+        seq: generation,
+        epoch_id,
+        sealed_root,
+        sealed_at_unix: unix_now(),
+    };
+    store
+        .seal_recovery_epoch(prefix, &sealed, None)
         .map_err(index_err)?;
-    if let MasterRecoveryMark::Sealed(sealed) = allocated {
-        store
-            .seal_recovery_epoch(prefix, &sealed, None)
-            .map_err(index_err)?;
-    }
     Ok(RestoreOutcome {
         prefix: prefix.clone(),
         generation,
@@ -688,15 +670,10 @@ mod tests {
             second.summary(),
             "/src already matches at generation 1, copied 0, replaced 0, deleted 0"
         );
-        assert_eq!(
-            store
-                .restore_epochs()
-                .unwrap()
-                .into_iter()
-                .find(|(path, _)| path.as_str() == "/src")
-                .map(|(_, generation)| generation),
-            Some(1)
-        );
+        assert!(matches!(
+            store.recovery_mark(&prefix("/src")).unwrap(),
+            Some(MasterRecoveryMark::Sealed(SealedEpoch { seq: 1, .. }))
+        ));
     }
 
     #[test]
@@ -817,8 +794,8 @@ mod tests {
         assert_eq!(first.replaced, 0);
         assert_eq!(first.deleted, 0);
         assert!(matches!(
-            store.restore_mark(&prefix("/src")).unwrap(),
-            Some(RestoreMark::Sealed { generation: 1, .. })
+            store.recovery_mark(&prefix("/src")).unwrap(),
+            Some(MasterRecoveryMark::Sealed(SealedEpoch { seq: 1, .. }))
         ));
 
         let second = restore_prefix(&store, &central, &source, &prefix("/src")).unwrap();
@@ -843,7 +820,13 @@ mod tests {
         let first = restore_prefix(&store, &central, &source, &prefix("/src")).unwrap();
         assert_eq!(first.generation, 1);
         store
-            .put_restore_mark(&prefix("/src"), RestoreMark::Replacing { generation: 2 })
+            .put_recovery_mark(
+                &prefix("/src"),
+                &MasterRecoveryMark::Replacing {
+                    seq: 2,
+                    epoch_id: EpochId::random(),
+                },
+            )
             .unwrap();
         fs::write(source.join("keep.txt"), b"newer").unwrap();
 
@@ -851,8 +834,8 @@ mod tests {
         assert_eq!(second.generation, 2);
         assert!(!second.already_matched);
         assert_eq!(fs::read(central.join("src/keep.txt")).unwrap(), b"newer");
-        match store.restore_mark(&prefix("/src")).unwrap() {
-            Some(RestoreMark::Sealed { generation, .. }) => assert_eq!(generation, 2),
+        match store.recovery_mark(&prefix("/src")).unwrap() {
+            Some(MasterRecoveryMark::Sealed(SealedEpoch { seq, .. })) => assert_eq!(seq, 2),
             other => panic!("expected a sealed epoch, got {other:?}"),
         }
     }
@@ -882,8 +865,8 @@ mod tests {
         assert_eq!(second.generation, 2);
         assert_eq!(fs::read(central.join("src/keep.txt")).unwrap(), b"v1-snapshot");
         assert!(!central.join("src/extra.txt").exists());
-        match store.restore_mark(&prefix("/src")).unwrap() {
-            Some(RestoreMark::Sealed { generation, .. }) => assert_eq!(generation, 2),
+        match store.recovery_mark(&prefix("/src")).unwrap() {
+            Some(MasterRecoveryMark::Sealed(SealedEpoch { seq, .. })) => assert_eq!(seq, 2),
             other => panic!("expected sealed generation 2, got {other:?}"),
         }
     }

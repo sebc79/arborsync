@@ -1,16 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
-use std::time::{Duration, Instant};
 
-use crate::bottleneck::{Bottleneck, Gauge, Hint, Wait, verdict};
 use crate::protocol::ProtocolMessage;
-
-/// A gauge is believable for three status periods. A slave that has gone quiet
-/// for longer is `unobserved`, not "still parked".
-const GAUGE_PERIODS: u32 = 3;
-/// Staleness still needs a window when status logging is off, because a gauge
-/// arrives on the slave's period, not ours.
-const DEFAULT_STATUS_PERIOD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -123,7 +114,6 @@ pub struct PeerLive {
     pub slave_id: String,
     pub checkouts: usize,
     pub queues: Queues,
-    pub waits: Vec<Wait>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,8 +122,6 @@ pub struct SlavePeerStatus {
     pub connected: bool,
     pub checkouts: usize,
     pub health: Health,
-    pub bottleneck: Bottleneck,
-    pub hint: Hint,
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
@@ -142,7 +130,6 @@ pub struct SlavePeerStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterStatus {
     pub health: Health,
-    pub bottleneck: Bottleneck,
     pub connected: usize,
     pub flow: Flow,
     pub queues: Queues,
@@ -154,21 +141,11 @@ pub struct MasterStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlaveStatus {
     pub health: Health,
-    pub bottleneck: Bottleneck,
     pub connected: bool,
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
     pub recovery: Option<String>,
-}
-
-fn peer_line(found: Bottleneck, hint: Hint, slave_id: &str) -> Bottleneck {
-    match found {
-        Bottleneck::None if hint != Hint::Fresh => Bottleneck::Unobserved {
-            peer: slave_id.to_string(),
-        },
-        found => found,
-    }
 }
 
 pub fn classify(flow: &Flow, queues: &Queues, error_count: u64) -> Health {
@@ -187,11 +164,6 @@ pub fn classify(flow: &Flow, queues: &Queues, error_count: u64) -> Health {
 struct PeerAcc {
     flow: Flow,
     last_error: Option<LastError>,
-}
-
-struct Heard {
-    gauge: Gauge,
-    at: Instant,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,9 +198,7 @@ pub struct StatusLedger {
     last_error: Option<ErrorRun>,
     next_error_gen: u64,
     by_slave: HashMap<String, PeerAcc>,
-    gauges: HashMap<String, Heard>,
     log_mark: SampleMark,
-    report_mark: SampleMark,
 }
 
 impl StatusLedger {
@@ -312,64 +282,16 @@ impl StatusLedger {
         }
     }
 
-    pub fn observe_gauge(&mut self, slave: &str, gauge: Gauge, now: Instant) {
-        match self.gauges.get_mut(slave) {
-            Some(heard) if gauge.seq <= heard.gauge.seq => {}
-            Some(heard) => *heard = Heard { gauge, at: now },
-            None => {
-                self.gauges
-                    .insert(slave.to_string(), Heard { gauge, at: now });
-            }
-        }
-    }
-
-    /// A gauge describes a session. The next one restarts its sequence at zero,
-    /// so keeping this one would silence the new session.
-    pub fn forget_gauge(&mut self, slave: &str) {
-        self.gauges.remove(slave);
-    }
-
-    /// A fresh gauge that names no fulfill work. Stale and absent gauges are
-    /// not idle: the peer may still be sending.
-    pub fn peer_idle_fulfill(
-        &self,
-        slave: &str,
-        now: Instant,
-        status_interval_seconds: u64,
-    ) -> bool {
-        let Some(heard) = self.gauges.get(slave) else {
-            return false;
-        };
-        if now.saturating_duration_since(heard.at) > gauge_window(status_interval_seconds) {
-            return false;
-        }
-        heard.gauge.stage.is_none() && heard.gauge.sending == 0 && heard.gauge.parked == 0
-    }
-
-    pub fn take_master(
-        &mut self,
-        live: Vec<PeerLive>,
-        extra_waits: Vec<Wait>,
-        status_interval_seconds: u64,
-    ) -> MasterStatus {
-        let now = Instant::now();
-        let stale_after = gauge_window(status_interval_seconds);
+    pub fn take_master(&mut self, live: Vec<PeerLive>) -> MasterStatus {
         let flow = std::mem::take(&mut self.aggregate);
         let last_error = self.last_error.take().map(|run| run.error);
         self.log_mark = SampleMark::default();
-        self.report_mark = SampleMark::default();
         let mut accs = std::mem::take(&mut self.by_slave);
         let mut slaves = Vec::new();
         let mut queues = Queues::default();
-        let mut all_waits = extra_waits;
 
         for peer in live {
             let acc = accs.remove(&peer.slave_id).unwrap_or_default();
-            let (hint, heard) = self.heard(&peer.slave_id, now, stale_after);
-            let mut waits = peer.waits;
-            waits.extend(heard);
-            let bottleneck = peer_line(verdict(&waits, now), hint, &peer.slave_id);
-            all_waits.extend(waits);
             let mut peer_queues = peer.queues;
             peer_queues.fanout_dropped = acc.flow.fanout_dropped;
             queues.add_assign(&peer_queues);
@@ -379,8 +301,6 @@ impl StatusLedger {
                 peer.checkouts,
                 peer_queues,
                 acc,
-                bottleneck,
-                hint,
             ));
         }
 
@@ -390,22 +310,13 @@ impl StatusLedger {
                 ..Queues::default()
             };
             queues.add_assign(&peer_queues);
-            slaves.push(slave_peer_status(
-                slave_id,
-                false,
-                0,
-                peer_queues,
-                acc,
-                Bottleneck::None,
-                Hint::Absent,
-            ));
+            slaves.push(slave_peer_status(slave_id, false, 0, peer_queues, acc));
         }
 
         slaves.sort_by(|a, b| a.slave_id.cmp(&b.slave_id));
         let error_count = last_error.as_ref().map_or(0, |e| e.count);
         MasterStatus {
             health: classify(&flow, &queues, error_count),
-            bottleneck: verdict(&all_waits, now),
             connected: slaves.iter().filter(|s| s.connected).count(),
             flow,
             queues,
@@ -415,35 +326,17 @@ impl StatusLedger {
         }
     }
 
-    pub fn take_slave(&mut self, connected: bool, queues: Queues, waits: &[Wait]) -> SlaveStatus {
+    pub fn take_slave(&mut self, connected: bool, queues: Queues) -> SlaveStatus {
         let (flow, last_error) = self.log_mark.take_delta(&self.aggregate, &self.last_error);
         let error_count = last_error.as_ref().map_or(0, |e| e.count);
         SlaveStatus {
             health: classify(&flow, &queues, error_count),
-            bottleneck: verdict(waits, Instant::now()),
             connected,
             flow,
             queues,
             last_error,
             recovery: None,
         }
-    }
-
-    pub fn report_delta(&mut self) -> (Flow, u64) {
-        let (flow, last_error) = self
-            .report_mark
-            .take_delta(&self.aggregate, &self.last_error);
-        (flow, last_error.map_or(0, |e| e.count))
-    }
-
-    fn heard(&self, slave: &str, now: Instant, stale_after: Duration) -> (Hint, Option<Wait>) {
-        let Some(heard) = self.gauges.get(slave) else {
-            return (Hint::Absent, None);
-        };
-        if now.saturating_duration_since(heard.at) > stale_after {
-            return (Hint::Stale, None);
-        }
-        (Hint::Fresh, heard.gauge.wait(slave, heard.at, now))
     }
 
     fn touch(&mut self, slave: Option<&str>, f: impl Fn(&mut Flow)) {
@@ -463,9 +356,8 @@ impl StatusLedger {
 impl MasterStatus {
     pub fn lines(&self, period_secs: u64) -> Vec<String> {
         let mut header = format!(
-            "status {period_secs}s health={} {} connected={} {}",
+            "status {period_secs}s health={} connected={} {}",
             self.health.as_str(),
-            self.bottleneck.field(),
             self.connected,
             status_tail(&self.flow, &self.queues, true, &self.last_error),
         );
@@ -475,11 +367,9 @@ impl MasterStatus {
         let mut out = vec![header];
         for slave in &self.slaves {
             out.push(format!(
-                "status slave={} health={} {} hint={} connected={} checkouts={} {}",
+                "status slave={} health={} connected={} checkouts={} {}",
                 slave.slave_id,
                 slave.health.as_str(),
-                slave.bottleneck.peer_field(),
-                slave.hint.as_str(),
                 slave.connected,
                 slave.checkouts,
                 status_tail(&slave.flow, &slave.queues, true, &slave.last_error),
@@ -490,33 +380,10 @@ impl MasterStatus {
 }
 
 impl SlaveStatus {
-    pub fn gauge(&self, seq: u32) -> Gauge {
-        let (stage, age_ms, depth) = match &self.bottleneck {
-            Bottleneck::At {
-                stage, age, depth, ..
-            } => (
-                Some(*stage),
-                u32::try_from(age.as_millis()).unwrap_or(u32::MAX),
-                u32::try_from(*depth).unwrap_or(u32::MAX),
-            ),
-            Bottleneck::None | Bottleneck::Unobserved { .. } => (None, 0, 0),
-        };
-        Gauge {
-            seq,
-            stage,
-            age_ms,
-            depth,
-            parked: u16::try_from(self.queues.parked).unwrap_or(u16::MAX),
-            sending: u16::try_from(self.queues.sending).unwrap_or(u16::MAX),
-            pending: u32::try_from(self.queues.pending).unwrap_or(u32::MAX),
-        }
-    }
-
     pub fn line(&self, period_secs: u64) -> String {
         let mut s = format!(
-            "status {period_secs}s health={} {} connected={} {}",
+            "status {period_secs}s health={} connected={} {}",
             self.health.as_str(),
-            self.bottleneck.peer_field(),
             self.connected,
             status_tail(&self.flow, &self.queues, false, &self.last_error),
         );
@@ -545,8 +412,6 @@ fn slave_peer_status(
     checkouts: usize,
     queues: Queues,
     acc: PeerAcc,
-    bottleneck: Bottleneck,
-    hint: Hint,
 ) -> SlavePeerStatus {
     let error_count = acc.last_error.as_ref().map_or(0, |e| e.count);
     SlavePeerStatus {
@@ -554,8 +419,6 @@ fn slave_peer_status(
         slave_id,
         connected,
         checkouts,
-        bottleneck,
-        hint,
         flow: acc.flow,
         queues,
         last_error: acc.last_error,
@@ -587,14 +450,6 @@ fn error_since(current: &Option<ErrorRun>, mark: &Option<ErrorRun>) -> Option<La
         }
         (Some(cur), Some(_)) => Some(cur.error.clone()),
     }
-}
-
-fn gauge_window(status_interval_seconds: u64) -> Duration {
-    let period = match status_interval_seconds {
-        0 => DEFAULT_STATUS_PERIOD,
-        seconds => Duration::from_secs(seconds),
-    };
-    period * GAUGE_PERIODS
 }
 
 fn note_kind(flow: &mut Flow, msg: &ProtocolMessage) {
@@ -720,10 +575,9 @@ mod tests {
     fn alternating_errors_a_b_a_are_never_dropped() {
         let mut ledger = StatusLedger::default();
 
-        // First window: A happens twice.
         ledger.error(None, "err_a");
         ledger.error(None, "err_a");
-        let s1 = ledger.take_slave(true, Queues::default(), &[]);
+        let s1 = ledger.take_slave(true, Queues::default());
         assert_eq!(
             s1.last_error,
             Some(LastError {
@@ -731,19 +585,13 @@ mod tests {
                 count: 2,
             })
         );
-        let (_, r1) = ledger.report_delta();
-        assert_eq!(r1, 2);
 
-        // No new errors -> neither log nor report sees an error.
-        let s_idle = ledger.take_slave(true, Queues::default(), &[]);
+        let s_idle = ledger.take_slave(true, Queues::default());
         assert_eq!(s_idle.last_error, None);
-        let (_, r_idle) = ledger.report_delta();
-        assert_eq!(r_idle, 0);
 
-        // Second window: B then A (even with lower count than previous A!).
         ledger.error(None, "err_b");
         ledger.error(None, "err_a");
-        let s2 = ledger.take_slave(true, Queues::default(), &[]);
+        let s2 = ledger.take_slave(true, Queues::default());
         assert_eq!(
             s2.last_error,
             Some(LastError {
@@ -752,12 +600,9 @@ mod tests {
             })
         );
         assert_eq!(s2.health, Health::Failed);
-        let (_, r2) = ledger.report_delta();
-        assert_eq!(r2, 1);
 
-        // Third window: A continues in the same run -> reports delta of 1, not 2.
         ledger.error(None, "err_a");
-        let s3 = ledger.take_slave(true, Queues::default(), &[]);
+        let s3 = ledger.take_slave(true, Queues::default());
         assert_eq!(
             s3.last_error,
             Some(LastError {
@@ -766,10 +611,9 @@ mod tests {
             })
         );
 
-        // Fourth window: B -> A with count == 1 matching the previous count == 1.
         ledger.error(None, "err_b");
         ledger.error(None, "err_a");
-        let s4 = ledger.take_slave(true, Queues::default(), &[]);
+        let s4 = ledger.take_slave(true, Queues::default());
         assert_eq!(
             s4.last_error,
             Some(LastError {
@@ -777,7 +621,7 @@ mod tests {
                 count: 1,
             })
         );
-        let s5 = ledger.take_slave(true, Queues::default(), &[]);
+        let s5 = ledger.take_slave(true, Queues::default());
         assert_eq!(s5.last_error, None);
     }
 }

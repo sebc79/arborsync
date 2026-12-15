@@ -253,7 +253,6 @@ struct SlaveDraft {
     db_path: PathBuf,
     checkout: PathBuf,
     central: String,
-    peer_socket: PathBuf,
     toml_path: PathBuf,
     log_path: PathBuf,
     prefix: String,
@@ -349,7 +348,6 @@ impl World {
                 db_path: dir.join("slave.redb"),
                 checkout,
                 central: prefix.into(),
-                peer_socket: root.path().join(format!("p{index}.sock")),
                 toml_path: dir.join("slave.toml"),
                 log_path: dir.join("slave.log"),
                 prefix: prefix.into(),
@@ -358,7 +356,6 @@ impl World {
             guard_config_path(root.path(), &draft.key_path)?;
             guard_config_path(root.path(), &draft.db_path)?;
             guard_config_path(root.path(), &draft.checkout)?;
-            guard_config_path(root.path(), &draft.peer_socket)?;
             guard_config_path(root.path(), &draft.toml_path)?;
             acls.push(SlaveAcl {
                 id: draft.id.clone(),
@@ -812,7 +809,6 @@ impl World {
         guard_config_path(self.root.path(), &draft.key_path)?;
         guard_config_path(self.root.path(), &draft.db_path)?;
         guard_config_path(self.root.path(), &draft.checkout)?;
-        guard_config_path(self.root.path(), &draft.peer_socket)?;
         let cfg = SlaveConfig {
             slave_id: draft.id.clone(),
             master_addr: addr.addr().to_string(),
@@ -825,8 +821,6 @@ impl World {
             watcher_debounce_ms: 200,
             rescan_interval_seconds: 2,
             status_interval_seconds: 1,
-            peer_socket: Some(draft.peer_socket.to_string_lossy().into_owned()),
-            peer_socket_mode: Some("660".into()),
             control_socket: None,
             control_socket_mode: None,
             checkouts: vec![CheckoutConfig {

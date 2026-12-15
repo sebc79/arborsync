@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -9,15 +11,157 @@ use crate::config::{
     CheckoutConfig, LoadedMaster, LoadedSlave, MasterConfig, MasterTransport, SlaveAcl,
     SlaveConfig, TransportKind,
 };
-use crate::hash::{DirNode, FileNode};
+use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::keys::format_hex_key;
-use crate::master::{Master, MemoryContent, Reply as MasterReply};
+use crate::master::{Master, MasterError, Reply as MasterReply};
 use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP};
-use crate::protocol::{CheckoutRef, ProtocolMessage};
-use crate::slave::{Reply as SlaveReply, Slave};
+use crate::protocol::{BulkEncoding, BulkHeader, CheckoutRef, ProtocolMessage};
+use crate::slave::{Reply as SlaveReply, Slave, SlaveError};
 use crate::storage::RedbStorage;
 use crate::tune::TuneSpec;
+
+/// Test-only in-memory content map used by [`TestMaster`] and [`TestSlave`] to
+/// automatically fulfill `SignatureRequest`s through the real `apply_bulk` path.
+#[derive(Default, Clone)]
+pub struct MemoryContent {
+    bodies: HashMap<ContentHash, Vec<u8>>,
+}
+
+impl MemoryContent {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn offer(&mut self, hash: ContentHash, bytes: Vec<u8>) {
+        self.bodies.insert(hash, bytes);
+    }
+
+    pub fn get(&self, hash: &ContentHash) -> Option<&[u8]> {
+        self.bodies.get(hash).map(Vec::as_slice)
+    }
+}
+
+/// Test wrapper around [`Master`] that fulfills `SignatureRequest` replies
+/// through the real [`Master::apply_bulk`] pipeline when the hash is present in
+/// `bodies`.
+pub struct TestMaster {
+    inner: Master,
+    bodies: MemoryContent,
+}
+
+impl TestMaster {
+    pub fn new(inner: Master, bodies: MemoryContent) -> Self {
+        Self { inner, bodies }
+    }
+
+    pub fn into_inner(self) -> Master {
+        self.inner
+    }
+
+    pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<MasterReply, MasterError> {
+        let reply = self.inner.handle(peer, msg)?;
+        if let MasterReply::Send(ProtocolMessage::SignatureRequest {
+            ref checkout_id,
+            ref path,
+            want_hash,
+            ..
+        }) = reply
+        {
+            if let Some(body) = self.bodies.get(&want_hash) {
+                let header = BulkHeader {
+                    checkout_id: checkout_id.clone(),
+                    path: path.clone(),
+                    want_hash,
+                    encoding: BulkEncoding::Whole,
+                    size: body.len() as u64,
+                };
+                return self.inner.apply_bulk(peer, header, body);
+            }
+        }
+        Ok(reply)
+    }
+}
+
+impl Deref for TestMaster {
+    type Target = Master;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for TestMaster {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+/// Test wrapper around [`Slave`] that fulfills `SignatureRequest` replies
+/// through the real [`Slave::apply_bulk`] pipeline when the hash is present in
+/// `bodies`.
+pub struct TestSlave {
+    inner: Slave,
+    bodies: MemoryContent,
+}
+
+impl TestSlave {
+    pub fn new(inner: Slave, bodies: MemoryContent) -> Self {
+        Self { inner, bodies }
+    }
+
+    pub fn into_inner(self) -> Slave {
+        self.inner
+    }
+
+    pub fn handle(&mut self, msg: ProtocolMessage) -> Result<SlaveReply, SlaveError> {
+        let reply = self.inner.handle(msg)?;
+        let SlaveReply::Send(msgs) = reply else {
+            return Ok(reply);
+        };
+        let mut out = Vec::new();
+        for item in msgs {
+            if let ProtocolMessage::SignatureRequest {
+                ref checkout_id,
+                ref path,
+                want_hash,
+                ..
+            } = item
+            {
+                if let Some(body) = self.bodies.get(&want_hash) {
+                    let header = BulkHeader {
+                        checkout_id: checkout_id.clone(),
+                        path: path.clone(),
+                        want_hash,
+                        encoding: BulkEncoding::Whole,
+                        size: body.len() as u64,
+                    };
+                    match self.inner.apply_bulk(header, body)? {
+                        SlaveReply::Send(more) => out.extend(more),
+                        other => return Ok(other),
+                    }
+                    continue;
+                }
+            }
+            out.push(item);
+        }
+        Ok(SlaveReply::Send(out))
+    }
+}
+
+impl Deref for TestSlave {
+    type Target = Slave;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for TestSlave {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 pub const ALICE: [u8; 32] = [0xA1; 32];
 pub const BACKUP: [u8; 32] = [0xB1; 32];
@@ -60,20 +204,26 @@ pub fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
     }
 }
 
-pub fn alice_master(sandbox: &SyncSandbox, bodies: MemoryContent) -> Master<MemoryContent> {
+pub fn alice_master(sandbox: &SyncSandbox, bodies: MemoryContent) -> TestMaster {
     let cfg_path = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
-    Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+    TestMaster::new(
+        Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store()).unwrap(),
+        bodies,
+    )
 }
 
-pub fn two_slave_master(sandbox: &SyncSandbox, bodies: MemoryContent) -> Master<MemoryContent> {
+pub fn two_slave_master(sandbox: &SyncSandbox, bodies: MemoryContent) -> TestMaster {
     let cfg_path = sandbox.write_master_config(vec![
         slave_acl("dev-alice", ALICE, &["/src"]),
         slave_acl("backup-1", BACKUP, &["/"]),
     ]);
-    Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+    TestMaster::new(
+        Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store()).unwrap(),
+        bodies,
+    )
 }
 
-pub fn alice_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<MemoryContent> {
+pub fn alice_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> TestSlave {
     let local = sandbox.add_checkout("dev-alice", "src");
     let cfg_path = sandbox.write_slave_config(
         "dev-alice",
@@ -84,10 +234,13 @@ pub fn alice_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<Memory
         }],
         vec![format_hex_key(&MASTER_PIN)],
     );
-    Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+    TestSlave::new(
+        Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap(),
+        bodies,
+    )
 }
 
-pub fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<MemoryContent> {
+pub fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> TestSlave {
     let overlap = sandbox.overlap_backup_slave();
     let cfg_path = sandbox.write_slave_config(
         "backup-1",
@@ -105,7 +258,10 @@ pub fn backup_slave(sandbox: &SyncSandbox, bodies: MemoryContent) -> Slave<Memor
         ],
         vec![format_hex_key(&MASTER_PIN)],
     );
-    Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store(), bodies).unwrap()
+    TestSlave::new(
+        Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap(),
+        bodies,
+    )
 }
 
 pub fn master_send(reply: MasterReply) -> ProtocolMessage {
@@ -122,10 +278,7 @@ pub fn slave_send(reply: SlaveReply) -> Vec<ProtocolMessage> {
     }
 }
 
-pub fn slave_send_and_drain(
-    slave: &mut Slave<MemoryContent>,
-    reply: SlaveReply,
-) -> Vec<ProtocolMessage> {
+pub fn slave_send_and_drain(slave: &mut Slave, reply: SlaveReply) -> Vec<ProtocolMessage> {
     let mut msgs = slave_send(reply);
     msgs.extend(slave.drain_hashes().unwrap());
     msgs
@@ -339,8 +492,6 @@ impl SyncSandbox {
             watcher_debounce_ms: 200,
             rescan_interval_seconds: 60,
             status_interval_seconds: 0,
-            peer_socket: None,
-            peer_socket_mode: None,
             control_socket: None,
             control_socket_mode: None,
             checkouts,

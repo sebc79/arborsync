@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::apply;
-use crate::bottleneck::{Stage, Wait, Waiting};
 use crate::bulk_tracker::BulkApplyTracker;
 use crate::config::{ConfigError, LoadedSlave, ReloadError, SlaveReload};
 use crate::crawl::Crawl;
@@ -26,27 +25,18 @@ use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, conflict_sidecar_path,
     local_paths_overlap, strip_central,
 };
-use crate::peers::{self, PeerView, QueueDepth};
-use crate::protocol::{CheckoutRef, ProtocolMessage, RestoreEpoch};
+use crate::protocol::{CheckoutRef, ProtocolMessage};
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::status::{Queues, SlaveStatus, StatusLedger};
-use crate::storage::{CheckoutId, RedbStorage};
+use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
 use outbound::{DirtyMode, OutboundState, RejectedClaim};
 
-pub use crate::apply::{ApplyError, ContentBytes, ContentHook, MemoryContent, WholeFileLater};
+pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
 pub use bulk::{fulfill_from_host, prepare_fulfill_from_host};
-
-pub fn serve_peers(
-    socket: PathBuf,
-    mode: u32,
-    rx: tokio::sync::watch::Receiver<PeerView>,
-) -> io::Result<tokio::task::JoinHandle<()>> {
-    peers::serve_peers(socket, mode, rx)
-}
 
 struct StagedAnnounce {
     checkout_id: String,
@@ -87,7 +77,7 @@ pub enum SlaveError {
     #[error(transparent)]
     Apply(#[from] apply::ApplyError),
     #[error("index: {0}")]
-    Index(Box<dyn std::error::Error + Send + Sync>),
+    Index(#[from] RedbStoreError),
     #[error(transparent)]
     Path(#[from] PathError),
     #[error("unknown checkout {0}")]
@@ -101,8 +91,8 @@ pub enum SlaveError {
 }
 
 impl SlaveError {
-    fn index<E: std::error::Error + Send + Sync + 'static>(err: E) -> Self {
-        Self::Index(Box::new(err))
+    fn index(err: RedbStoreError) -> Self {
+        Self::Index(err)
     }
 
     fn io(path: &std::path::Path) -> impl Fn(io::Error) -> Self + '_ {
@@ -212,7 +202,6 @@ struct Checkout {
     central: CanonicalPath,
     local: PathBuf,
     inflight: Inflight,
-    unapplied_epochs: Vec<RestoreEpoch>,
     source_recovery: Option<SourceRecovery>,
     active_source_epoch: Option<(EpochId, u64)>,
     source_rescan_ready: bool,
@@ -232,7 +221,8 @@ struct SlavePendingMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkState {
     pub connected: bool,
-    pub waits: Vec<Wait>,
+    pub parked: usize,
+    pub sending: usize,
     pub work_depth: usize,
 }
 
@@ -240,33 +230,30 @@ impl LinkState {
     pub fn offline(work_depth: usize) -> Self {
         Self {
             connected: false,
-            waits: Vec::new(),
+            parked: 0,
+            sending: 0,
             work_depth,
         }
     }
 }
 
-pub struct Slave<C: ContentHook> {
+pub struct Slave {
     cfg: LoadedSlave,
     store: RedbStorage,
-    bodies: C,
     checkouts: HashMap<String, Checkout>,
     pending: BulkApplyTracker<(String, CanonicalPath), SlavePendingMeta>,
-    pending_pulls: Waiting<(String, CanonicalPath), ()>,
+    pending_pulls: HashSet<(String, CanonicalPath)>,
     outbound: OutboundState,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
-    hashing: Waiting<HashKey, ()>,
+    hashing: HashSet<HashKey>,
     pending_hash: Vec<HashNeed>,
-    dirs: HashMap<CheckoutId, index::DirChildren>,
     status: StatusLedger,
     subscribed: bool,
-    served: PeerView,
-    served_tx: Option<tokio::sync::watch::Sender<PeerView>>,
 }
 
-impl<C: ContentHook> Slave<C> {
-    pub fn open(cfg: LoadedSlave, store: RedbStorage, bodies: C) -> Result<Self, SlaveError> {
+impl Slave {
+    pub fn open(cfg: LoadedSlave, store: RedbStorage) -> Result<Self, SlaveError> {
         let debounce = Duration::from_millis(cfg.watcher_debounce_ms());
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
@@ -281,7 +268,6 @@ impl<C: ContentHook> Slave<C> {
                     central: loaded.central().clone(),
                     local,
                     inflight: Inflight::new(debounce),
-                    unapplied_epochs: Vec::new(),
                     source_recovery,
                     active_source_epoch: None,
                     source_rescan_ready: false,
@@ -298,30 +284,23 @@ impl<C: ContentHook> Slave<C> {
         let mut slave = Self {
             cfg,
             store,
-            bodies,
             checkouts,
             pending: BulkApplyTracker::new(),
-            pending_pulls: Waiting::new(Stage::Reconcile),
+            pending_pulls: HashSet::new(),
             outbound: OutboundState::new(),
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
-            hashing: Waiting::new(Stage::Hashing),
+            hashing: HashSet::new(),
             pending_hash: Vec::new(),
-            dirs: HashMap::new(),
             status: StatusLedger::default(),
             subscribed: false,
-            served: PeerView::Waiting,
-            served_tx: None,
         };
         for id in slave.sorted_checkout_ids() {
             let ck = slave.checkout(&id)?.id.clone();
             if index::root_is_dirty(&slave.store, &ck).map_err(SlaveError::index)? {
                 slave.rescan(&id)?;
-                if index::repair_dir_nodes(&slave.store, &ck, &CanonicalPath::root())
-                    .map_err(SlaveError::index)?
-                {
-                    slave.dirs.remove(&ck);
-                }
+                index::repair_dir_nodes(&slave.store, &ck, &CanonicalPath::root())
+                    .map_err(SlaveError::index)?;
             }
         }
         Ok(slave)
@@ -349,7 +328,6 @@ impl<C: ContentHook> Slave<C> {
         self.hashing.clear();
         self.pending_hash.clear();
         for checkout in self.checkouts.values_mut() {
-            checkout.unapplied_epochs.clear();
             checkout.active_source_epoch = None;
             checkout.source_rescan_ready = false;
             checkout.pending_recovery_ops.clear();
@@ -429,68 +407,21 @@ impl<C: ContentHook> Slave<C> {
 
     pub fn take_status(&mut self, link: LinkState) -> SlaveStatus {
         let queues = self.queue_snapshot(&link);
-        let mut waits: Vec<Wait> = [
-            self.pending.oldest(),
-            self.pending_pulls.oldest(),
-            self.outbound.oldest_rename(),
-            self.hashing.oldest(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        waits.extend(link.waits);
-        let mut status = self.status.take_slave(link.connected, queues, &waits);
+        let mut status = self.status.take_slave(link.connected, queues);
         status.recovery = self.active_recovery_summary();
         status
     }
 
     fn queue_snapshot(&self, link: &LinkState) -> Queues {
-        let depth = |stage| {
-            link.waits
-                .iter()
-                .find(|wait| wait.stage == stage)
-                .map_or(0, |wait| wait.depth)
-        };
         Queues {
             pending: self.pending.len(),
             pending_pulls: self.pending_pulls.len(),
             pending_renames: self.outbound.rename_count(),
-            parked: depth(Stage::FulfillParked),
-            sending: depth(Stage::FulfillRead),
+            parked: link.parked,
+            sending: link.sending,
             work: link.work_depth,
             ..Queues::default()
         }
-    }
-
-    pub fn sample_report(&mut self, link: LinkState, seq: u64) -> (peers::Pace, QueueDepth) {
-        let queues = self.queue_snapshot(&link);
-        let (flow, errors) = self.status.report_delta();
-        let report = peers::self_report(seq, &flow, &queues, errors);
-        (report.pace, report.depth)
-    }
-
-    pub fn set_served_peers(&mut self, view: PeerView) {
-        self.served = view.clone();
-        if let Some(tx) = &self.served_tx {
-            let _ = tx.send(view);
-        }
-    }
-
-    pub fn served_peers(&self) -> PeerView {
-        self.served.clone()
-    }
-
-    pub fn bind_served_peers(&mut self, tx: tokio::sync::watch::Sender<PeerView>) {
-        let _ = tx.send(self.served.clone());
-        self.served_tx = Some(tx);
-    }
-
-    pub fn peer_socket(&self) -> &std::path::Path {
-        self.cfg.peer_socket()
-    }
-
-    pub fn peer_socket_mode(&self) -> u32 {
-        self.cfg.peer_socket_mode()
     }
 
     pub fn control_socket(&self) -> &std::path::Path {
@@ -523,13 +454,7 @@ impl<C: ContentHook> Slave<C> {
         ck: &CheckoutId,
         changes: impl IntoIterator<Item = index::LeafChange<'a>>,
     ) -> Result<(), SlaveError> {
-        index::commit_leaves_with(
-            &self.store,
-            ck,
-            changes,
-            self.dirs.entry(ck.clone()).or_default(),
-        )
-        .map_err(SlaveError::index)
+        index::commit_leaves(&self.store, ck, changes).map_err(SlaveError::index)
     }
 
     fn rename_index(
@@ -540,16 +465,8 @@ impl<C: ContentHook> Slave<C> {
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
     ) -> Result<(), SlaveError> {
-        index::rename_subtree_with(
-            &self.store,
-            ck,
-            from,
-            to,
-            to_new,
-            last_synced,
-            self.dirs.entry(ck.clone()).or_default(),
-        )
-        .map_err(SlaveError::index)
+        index::rename_subtree(&self.store, ck, from, to, to_new, last_synced)
+            .map_err(SlaveError::index)
     }
 
     pub fn note_status_error(&mut self, slave: Option<&str>, reason: impl Into<String>) {
@@ -605,7 +522,6 @@ impl<C: ContentHook> Slave<C> {
                     central: loaded.central().clone(),
                     local,
                     inflight: Inflight::new(debounce),
-                    unapplied_epochs: Vec::new(),
                     source_recovery,
                     active_source_epoch: None,
                     source_rescan_ready: false,
@@ -625,17 +541,16 @@ impl<C: ContentHook> Slave<C> {
 
         for id in &plan.removed {
             if let Some(checkout) = self.checkouts.remove(id) {
-                self.dirs.remove(&checkout.id);
                 self.store
                     .delete_checkout(&checkout.id)
                     .map_err(SlaveError::index)?;
             }
             self.pending.retain(|(checkout, _), _| checkout != id);
-            self.pending_pulls.retain(|(checkout, _), _| checkout != id);
+            self.pending_pulls.retain(|(checkout, _)| checkout != id);
             self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
             self.hashing
-                .retain(|key, _| !matches!(key, HashKey::Checkout { id: cid, .. } if cid == id));
+                .retain(|key| !matches!(key, HashKey::Checkout { id: cid, .. } if cid == id));
             self.pending_hash.retain(
                 |need| !matches!(&need.key, HashKey::Checkout { id: cid, .. } if cid == id),
             );
@@ -706,9 +621,6 @@ impl<C: ContentHook> Slave<C> {
     fn handle_message_inner(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
         match msg {
             ProtocolMessage::SubscribeAck { .. } => Ok(HandlePlan::Reply(self.on_subscribe_ack()?)),
-            ProtocolMessage::RestoreEpochs { epochs } => {
-                Ok(HandlePlan::Reply(self.on_restore_epochs(epochs)?))
-            }
             ProtocolMessage::RecoveryState { entries } => {
                 Ok(HandlePlan::Reply(self.on_recovery_state(entries)?))
             }
@@ -890,8 +802,7 @@ impl<C: ContentHook> Slave<C> {
         }
         let was_pending_pull = self
             .pending_pulls
-            .remove(&(checkout_id.clone(), path.clone()))
-            .is_some();
+            .remove(&(checkout_id.clone(), path.clone()));
         if !new.is_valid() {
             self.pending.remove(&(checkout_id.clone(), path.clone()));
             return Ok(HandlePlan::Reply(Reply::Send(vec![
@@ -1172,54 +1083,44 @@ impl<C: ContentHook> Slave<C> {
                 new,
                 &[],
             )?)),
-            EntryKind::File | EntryKind::Symlink => match self.bodies.fetch(new.content_hash) {
-                ContentBytes::AskSender => {
-                    let accepted_content = self
-                        .live_meta(checkout_id, &path, previous.as_ref())?
-                        .and_then(|meta| {
-                            (meta.kind != EntryKind::Dir).then_some(meta.content_hash)
-                        });
-                    let host = self.host_for(checkout_id, &path)?;
-                    let skip_live = previous.as_ref().is_some_and(|live| live.kind != new.kind);
-                    let want_hash = new.content_hash;
-                    let kind = new.kind;
-                    self.pending.track(
-                        (checkout_id.to_string(), path.clone()),
-                        checkout_id.into(),
-                        path.clone(),
-                        new,
-                        SlavePendingMeta { accepted_content },
-                        Instant::now(),
-                    );
-                    if skip_live || kind != EntryKind::File {
-                        return Ok(HandlePlan::Reply(Reply::Send(vec![
-                            ProtocolMessage::SignatureRequest {
-                                checkout_id: checkout_id.into(),
-                                path,
-                                want_hash,
-                                signature: Vec::new(),
-                            },
-                        ])));
-                    }
-                    Ok(HandlePlan::Signature {
-                        job: SignatureJob {
+            EntryKind::File | EntryKind::Symlink => {
+                let accepted_content = self
+                    .live_meta(checkout_id, &path, previous.as_ref())?
+                    .and_then(|meta| (meta.kind != EntryKind::Dir).then_some(meta.content_hash));
+                let host = self.host_for(checkout_id, &path)?;
+                let skip_live = previous.as_ref().is_some_and(|live| live.kind != new.kind);
+                let want_hash = new.content_hash;
+                let kind = new.kind;
+                self.pending.track(
+                    (checkout_id.to_string(), path.clone()),
+                    checkout_id.into(),
+                    path.clone(),
+                    new,
+                    SlavePendingMeta { accepted_content },
+                    Instant::now(),
+                );
+                if skip_live || kind != EntryKind::File {
+                    return Ok(HandlePlan::Reply(Reply::Send(vec![
+                        ProtocolMessage::SignatureRequest {
                             checkout_id: checkout_id.into(),
                             path,
                             want_hash,
-                            kind,
-                            host,
-                            skip_live,
+                            signature: Vec::new(),
                         },
-                        also_send: Vec::new(),
-                    })
+                    ])));
                 }
-                ContentBytes::Whole(body) => Ok(HandlePlan::Reply(self.finish_apply(
-                    checkout_id,
-                    path,
-                    new,
-                    &body,
-                )?)),
-            },
+                Ok(HandlePlan::Signature {
+                    job: SignatureJob {
+                        checkout_id: checkout_id.into(),
+                        path,
+                        want_hash,
+                        kind,
+                        host,
+                        skip_live,
+                    },
+                    also_send: Vec::new(),
+                })
+            }
         }
     }
 
@@ -1466,6 +1367,7 @@ impl<C: ContentHook> Slave<C> {
         let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
         ancestors.reverse();
         let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let mut missing: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
         for dir in ancestors {
             if !central.covers(&dir) {
                 continue;
@@ -1484,7 +1386,18 @@ impl<C: ContentHook> Slave<C> {
             let Some(found) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
                 continue;
             };
-            self.write_index(&ck, &dir, Some(&found), last_synced)?;
+            missing.push((dir, found));
+        }
+        if !missing.is_empty() {
+            let changes: Vec<index::LeafChange<'_>> = missing
+                .iter()
+                .map(|(dir, found)| index::LeafChange {
+                    path: dir,
+                    meta: Some(found),
+                    last_synced,
+                })
+                .collect();
+            self.write_indexes(&ck, changes)?;
         }
         Ok(())
     }

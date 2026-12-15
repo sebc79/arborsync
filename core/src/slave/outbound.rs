@@ -1,8 +1,5 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::time::Instant;
 
-use crate::apply::ContentHook;
-use crate::bottleneck::{Stage, Wait, Waiting};
 use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, EntryKind, Inspected};
@@ -11,7 +8,7 @@ use crate::protocol::ProtocolMessage;
 use crate::recovery::prefixes_overlap;
 use crate::watch::LocalEvent;
 
-use super::{Slave, SlaveError, is_reserved};
+use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
 struct RenamesDrained(());
 
@@ -102,6 +99,24 @@ pub(super) fn locks_conflict(
     }
 }
 
+fn staged_conflicts(
+    staged: &[StagedAnnounce],
+    checkout_id: &str,
+    path: &CanonicalPath,
+    lock: LockKind,
+) -> bool {
+    staged.iter().any(|row| {
+        row.checkout_id == checkout_id && {
+            let row_lock = if row.found.kind == EntryKind::Dir {
+                LockKind::Point
+            } else {
+                LockKind::Subtree
+            };
+            locks_conflict(&row.path, row_lock, path, lock)
+        }
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum OutboundOp {
     Hashing {
@@ -161,7 +176,6 @@ pub(super) enum RejectedClaim {
 pub(super) struct OutboundState {
     next_id: u64,
     claims: BTreeMap<u64, (String, OutboundOp)>,
-    rename_waits: Waiting<u64, ()>,
     dirty: BTreeMap<ParentsBeforeChildren, DirtyMode>,
     rename_hints: VecDeque<RenameHint>,
 }
@@ -171,7 +185,6 @@ impl OutboundState {
         Self {
             next_id: 1,
             claims: BTreeMap::new(),
-            rename_waits: Waiting::new(Stage::Reconcile),
             dirty: BTreeMap::new(),
             rename_hints: VecDeque::new(),
         }
@@ -183,12 +196,11 @@ impl OutboundState {
         id
     }
 
-    pub(super) fn oldest_rename(&self) -> Option<Wait> {
-        self.rename_waits.oldest()
-    }
-
     pub(super) fn rename_count(&self) -> usize {
-        self.rename_waits.len()
+        self.claims
+            .values()
+            .filter(|(_, op)| matches!(op, OutboundOp::Rename { .. }))
+            .count()
     }
 
     pub(super) fn mark_dirty(&mut self, checkout_id: &str, path: CanonicalPath, mode: DirtyMode) {
@@ -325,7 +337,6 @@ impl OutboundState {
                 },
             ),
         );
-        self.rename_waits.insert(id, (), Instant::now());
     }
 
     pub(super) fn is_blocked_by_claims(
@@ -428,7 +439,6 @@ impl OutboundState {
         }
         if let Some(id) = remove_id {
             self.claims.remove(&id);
-            self.rename_waits.remove(&id);
         }
     }
 
@@ -471,7 +481,6 @@ impl OutboundState {
         };
         if remove_claim {
             self.claims.remove(&id);
-            self.rename_waits.remove(&id);
         }
         kind
     }
@@ -504,7 +513,6 @@ impl OutboundState {
 
     pub(super) fn clear_all(&mut self) {
         self.claims.clear();
-        self.rename_waits.clear();
         self.dirty.clear();
         self.rename_hints.clear();
     }
@@ -517,7 +525,6 @@ impl OutboundState {
             .collect();
         for id in dropped {
             self.claims.remove(&id);
-            self.rename_waits.remove(&id);
         }
         self.dirty.retain(|key, _| key.checkout_id != checkout_id);
         self.rename_hints.retain(|h| h.checkout_id != checkout_id);
@@ -533,7 +540,6 @@ impl OutboundState {
             .collect();
         for id in dropped {
             self.claims.remove(&id);
-            self.rename_waits.remove(&id);
         }
         self.dirty.retain(|key, _| {
             !(key.checkout_id == checkout_id && prefixes_overlap(prefix, &key.path))
@@ -563,7 +569,6 @@ impl OutboundState {
         }
         for id in remove_ids {
             self.claims.remove(&id);
-            self.rename_waits.remove(&id);
         }
     }
 
@@ -575,7 +580,6 @@ impl OutboundState {
             .collect();
         for id in dropped {
             self.claims.remove(&id);
-            self.rename_waits.remove(&id);
         }
         self.rename_hints.clear();
     }
@@ -601,7 +605,7 @@ impl OutboundState {
     }
 }
 
-impl<C: ContentHook> Slave<C> {
+impl Slave {
     pub fn plan_local_batch(
         &mut self,
         checkout_id: &str,
@@ -751,6 +755,7 @@ impl<C: ContentHook> Slave<C> {
         plan: &mut HashPlan,
     ) -> Result<(), SlaveError> {
         let mut blocked_dirty: Vec<(String, CanonicalPath, DirtyMode)> = Vec::new();
+        let mut staged: Vec<StagedAnnounce> = Vec::new();
         while let Some((checkout_id, path, mode)) = self.outbound.pop_dirty() {
             if !self.checkouts.contains_key(&checkout_id) {
                 continue;
@@ -759,6 +764,7 @@ impl<C: ContentHook> Slave<C> {
                 .outbound
                 .is_blocked(&checkout_id, &path, LockKind::Point)
                 || self.has_inbound_pending(&checkout_id, &path, LockKind::Point)
+                || staged_conflicts(&staged, &checkout_id, &path, LockKind::Point)
             {
                 blocked_dirty.push((checkout_id, path, mode));
                 continue;
@@ -781,7 +787,7 @@ impl<C: ContentHook> Slave<C> {
                 Inspected::Ready(found) if found.kind == EntryKind::Dir => {
                     if !mode.skip_unchanged || previous.as_ref() != Some(&found) {
                         if let Some(row) = self.stage_announce(&checkout_id, path.clone(), found)? {
-                            plan.send.extend(self.commit_staged(vec![row])?);
+                            staged.push(row);
                         }
                     }
                     if mode.recurse_dirs {
@@ -793,13 +799,14 @@ impl<C: ContentHook> Slave<C> {
                         .outbound
                         .is_blocked(&checkout_id, &path, LockKind::Subtree)
                         || self.has_inbound_pending(&checkout_id, &path, LockKind::Subtree)
+                        || staged_conflicts(&staged, &checkout_id, &path, LockKind::Subtree)
                     {
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
                     }
                     if !mode.skip_unchanged || previous.as_ref() != Some(&found) {
                         if let Some(row) = self.stage_announce(&checkout_id, path.clone(), found)? {
-                            plan.send.extend(self.commit_staged(vec![row])?);
+                            staged.push(row);
                         }
                     }
                 }
@@ -808,6 +815,7 @@ impl<C: ContentHook> Slave<C> {
                         .outbound
                         .is_blocked(&checkout_id, &path, LockKind::Subtree)
                         || self.has_inbound_pending(&checkout_id, &path, LockKind::Subtree)
+                        || staged_conflicts(&staged, &checkout_id, &path, LockKind::Subtree)
                     {
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
@@ -826,14 +834,22 @@ impl<C: ContentHook> Slave<C> {
                         .outbound
                         .is_blocked(&checkout_id, &path, LockKind::Subtree)
                         || self.has_inbound_pending(&checkout_id, &path, LockKind::Subtree)
+                        || staged_conflicts(&staged, &checkout_id, &path, LockKind::Subtree)
                     {
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
+                    }
+                    if !staged.is_empty() {
+                        plan.send
+                            .extend(self.commit_staged(std::mem::take(&mut staged))?);
                     }
                     plan.send.extend(self.note_removed(&checkout_id, &path)?);
                 }
                 Inspected::Skipped => {}
             }
+        }
+        if !staged.is_empty() {
+            plan.send.extend(self.commit_staged(staged)?);
         }
         for (checkout_id, path, mode) in blocked_dirty {
             self.outbound.mark_dirty(&checkout_id, path, mode);
@@ -1005,11 +1021,10 @@ mod tests {
     }
 
     #[test]
-    fn rename_claim_waits_for_both_accepts_and_updates_wait_tracker() {
+    fn rename_claim_waits_for_both_accepts() {
         let mut state = OutboundState::new();
         state.record_rename("src", p("/src/a"), p("/src/b"));
         assert_eq!(state.rename_count(), 1);
-        assert!(state.oldest_rename().is_some());
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
 
@@ -1019,7 +1034,6 @@ mod tests {
 
         state.on_cas_accept("src", &p("/src/b"), true);
         assert_eq!(state.rename_count(), 0);
-        assert!(state.oldest_rename().is_none());
         assert!(!state.is_blocked("src", &p("/src/a"), LockKind::Point));
         assert!(!state.is_blocked("src", &p("/src/b"), LockKind::Point));
     }

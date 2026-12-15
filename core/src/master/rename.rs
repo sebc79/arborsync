@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::apply::{self, ContentHook};
+use crate::apply;
 use crate::hash::FileNode;
 use crate::hashing::HashPlan;
 use crate::index;
@@ -14,7 +14,7 @@ use crate::storage::CheckoutId;
 use super::roster::{InterestKey, Origin};
 use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
 
-impl<C: ContentHook> Master<C> {
+impl Master {
     pub(super) fn on_rename(
         &mut self,
         peer: [u8; 32],
@@ -36,9 +36,6 @@ impl<C: ContentHook> Master<C> {
         }
         if let Some(msg) = self.check_steady_write(&session.slave, &checkout, &[&from, &to]) {
             return Ok(Reply::Send(msg));
-        }
-        if self.overlaps_wipe(&from) || self.overlaps_wipe(&to) {
-            return Ok(Reply::Send(ProtocolMessage::error("wiping", from.as_str())));
         }
         for p in [&from, &to] {
             if path_is_reserved(&session.central, p) {
@@ -81,6 +78,13 @@ impl<C: ContentHook> Master<C> {
                 checkout_id,
                 path: to,
                 current,
+            }));
+        }
+        if self.has_non_dir_ancestor(&to)? {
+            return Ok(Reply::Send(ProtocolMessage::CasReject {
+                checkout_id,
+                path: to,
+                current: current_to,
             }));
         }
         if let CasDecision::Reject { current } =

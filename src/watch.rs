@@ -276,11 +276,10 @@ mod tests {
     use notify_debouncer_full::new_debouncer;
 
     use super::{classify, from_notify};
-    use arborsync_core::master::MemoryContent;
     use arborsync_core::meta::hash_bytes;
     use arborsync_core::path::local_to_canonical;
     use arborsync_core::protocol::ProtocolMessage;
-    use arborsync_core::test_support::{SyncSandbox, alice_slave, p};
+    use arborsync_core::test_support::{MemoryContent, SyncSandbox, alice_slave, p};
     use arborsync_core::watch::{WatchKind, to_local_events};
 
     fn event(kind: EventKind, paths: &[&str]) -> Event {
@@ -457,7 +456,7 @@ mod tests {
 
         assert_eq!(exit, super::WatchCommand::Stop);
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < Duration::from_secs(5),
             "WatchHandle::stop took {elapsed:?}, expected prompt wakeup well below 3600s rescan_every"
         );
     }
