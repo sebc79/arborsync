@@ -8,7 +8,7 @@ use crate::crawl::{
 use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
-use crate::meta::{self, EntryKind, FileMetadata, Inspected};
+use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::{
     CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
 };
@@ -357,7 +357,7 @@ impl Slave {
         let found = meta::collect_from_path(&host)
             .map_err(SlaveError::io(&host))?
             .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
-        apply::mkdir_live(&local, &relative, &found)?;
+        apply::mkdir_live(&local, &relative, &found, None)?;
         let ck = self.checkout(checkout_id)?.id.clone();
         if self.meta(checkout_id, path)?.is_none() {
             self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
@@ -687,9 +687,7 @@ impl Slave {
                     self.write_last_synced(checkout_id, &child_path, None, None)?;
                     self.checkout_mut(checkout_id)?.inflight.disarm(&child_path);
                 }
-                let walk_dir = local_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.kind == EntryKind::Dir);
+                let walk_dir = local_meta.as_ref().is_some_and(FileMetadata::is_dir);
                 if walk_dir {
                     plan.append(self.dispatch_path(
                         checkout_id,
@@ -729,7 +727,7 @@ impl Slave {
                             )?;
                         }
                         if matches!(master_child, Some(DirChild::Directory { .. }))
-                            && found.kind != EntryKind::Dir
+                            && !found.is_dir()
                         {
                             plan.send.push(ProtocolMessage::RecoveryDelete {
                                 checkout_id: checkout_id.into(),
@@ -739,7 +737,7 @@ impl Slave {
                             });
                         }
                         self.note_recovery_op_started(checkout_id, child_path.clone());
-                        let is_dir = found.kind == EntryKind::Dir;
+                        let is_dir = found.is_dir();
                         plan.send.push(ProtocolMessage::RecoveryPush {
                             checkout_id: checkout_id.into(),
                             epoch_id,

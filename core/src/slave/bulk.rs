@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::apply;
 use crate::bulk_tracker::FinishDecision;
 use crate::hash::ContentHash;
-use crate::meta::{EntryKind, FileMetadata};
+use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, canonical_to_host, conflict_sidecar_path};
 use crate::protocol::{BulkHeader, ProtocolMessage};
 use crate::transfer;
@@ -60,11 +60,11 @@ impl Slave {
                 header.want_hash,
             )?));
         };
-        let new_kind = entry.new.kind;
+        let new_kind = entry.new.kind();
         let host = self.host_for(&header.checkout_id, &header.path)?;
         let previous = self.meta(&header.checkout_id, &header.path)?;
         let stage_root = self.checkout(&header.checkout_id)?.local.clone();
-        let kind_changed = previous.as_ref().is_some_and(|prev| prev.kind != new_kind);
+        let kind_changed = previous.as_ref().is_some_and(|prev| prev.kind() != new_kind);
         let job = ApplyBulkJob::prepare(key, &header, new_kind, stage_root, &host, kind_changed)?;
         Ok(ApplyBulkPlan::Reconstruct(job))
     }
@@ -118,37 +118,39 @@ impl Slave {
         let previous = self.meta(checkout_id, &path)?;
         let live_now = self.live_meta(checkout_id, &path, previous.as_ref())?;
         if let Some(live) = &live_now {
-            if live.kind == EntryKind::Dir && new.kind != EntryKind::Dir {
+            if live.is_dir() && !new.is_dir() {
                 self.sidecar_dir_contents(checkout_id, &path)?;
-            } else if live.kind != EntryKind::Dir
-                && live.content_hash != new.content_hash
+            } else if !live.is_dir()
+                && live.content_hash() != new.content_hash()
                 && !self.suppress_sidecar(checkout_id, &path)
             {
                 let agreed = self.last_synced_content(checkout_id, &path)?;
-                if accepted_content != Some(live.content_hash) && agreed != Some(live.content_hash)
+                if accepted_content != Some(live.content_hash())
+                    && agreed != Some(live.content_hash())
                 {
                     let (local, relative) = self.checkout_target(checkout_id, &path)?;
                     let host = canonical_to_host(&local, &relative);
-                    let sidecar = conflict_sidecar_path(&local, &path, &live.content_hash);
-                    apply::write_sidecar(&host, &sidecar, live.kind)?;
+                    let sidecar = conflict_sidecar_path(&local, &path, &live.content_hash());
+                    apply::write_sidecar(&host, &sidecar, live.kind())?;
                 }
             }
-        } else if previous
-            .as_ref()
-            .is_some_and(|prev| prev.kind == EntryKind::Dir)
-            && new.kind != EntryKind::Dir
-        {
+        } else if previous.as_ref().is_some_and(FileMetadata::is_dir) && !new.is_dir() {
             self.sidecar_dir_contents(checkout_id, &path)?;
         }
         self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
-            apply::install_verified(local, relative, &new, previous.as_ref(), verified)
+            apply::install_live(
+                local,
+                relative,
+                &new,
+                previous.as_ref(),
+                apply::LiveSource::Verified(verified),
+                None,
+            )
         })?;
         self.outbound
-            .clear_dirty_for_path(checkout_id, &path, new.kind == EntryKind::Dir);
+            .clear_dirty_for_path(checkout_id, &path, new.is_dir());
         self.clear_convergence_cache(checkout_id);
-        let mut out = self.pump_outbound_to_pending()?;
-        out.extend(self.maybe_emit_convergence_reports()?);
-        Ok(Reply::Send(out))
+        Ok(Reply::Send(self.pump_and_report()?))
     }
 
     pub(super) fn on_signature_request(
@@ -196,7 +198,7 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Option<u64>, SlaveError> {
-        Ok(self.meta(checkout_id, path)?.map(|meta| meta.size))
+        Ok(self.meta(checkout_id, path)?.map(|meta| meta.size()))
     }
 
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
@@ -219,11 +221,11 @@ pub fn fulfill_from_host(
     signature: &[u8],
     host: &Path,
 ) -> Result<Reply, SlaveError> {
-    match transfer::fulfill_host(checkout_id, path, want_hash, signature, host)
-        .map_err(SlaveError::io(host))?
-    {
-        transfer::FulfillOutcome::Bulk(xfer) => Ok(Reply::Bulk(xfer)),
-        transfer::FulfillOutcome::Control(msg) => Ok(Reply::Send(vec![msg])),
+    match prepare_fulfill_from_host(checkout_id, path, want_hash, signature, host)? {
+        transfer::PreparedFulfill::Bulk(bulk) => Ok(Reply::Bulk(
+            bulk.into_transfer().map_err(SlaveError::io(host))?,
+        )),
+        transfer::PreparedFulfill::Control(msg) => Ok(Reply::Send(vec![msg])),
     }
 }
 

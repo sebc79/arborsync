@@ -99,7 +99,7 @@ fn range_follows_interest_and_isolates_checkouts() {
     assert_eq!(under_src.len(), 1);
     assert_eq!(under_src[0].0, p("/src/foo.rs"));
     assert_eq!(
-        under_src[0].1.content_hash,
+        under_src[0].1.content_hash(),
         ContentHash::from_bytes([1; 32])
     );
 
@@ -111,7 +111,7 @@ fn range_follows_interest_and_isolates_checkouts() {
             .get_meta(&src, &p("/src/foo.rs"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         ContentHash::from_bytes([3; 32])
     );
 }
@@ -351,25 +351,30 @@ fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
             .unwrap();
     }
 
-    let db = Database::open(&path).unwrap();
-    let txn = db.begin_write().unwrap();
-    {
-        let mut table = txn.open_table(META).unwrap();
-        let (key, value) = {
-            let mut rows = table.iter().unwrap();
-            let (key, value) = rows.next().unwrap().unwrap();
-            (key.value().to_vec(), value.value().to_vec())
-        };
-        let mut bumped = 2u16.to_le_bytes().to_vec();
-        bumped.extend_from_slice(&value[2..]);
-        table.insert(key.as_slice(), bumped.as_slice()).unwrap();
-    }
-    txn.commit().unwrap();
-    drop(db);
+    for unsupported in [1u16, 3u16] {
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(META).unwrap();
+            let (key, value) = {
+                let mut rows = table.iter().unwrap();
+                let (key, value) = rows.next().unwrap().unwrap();
+                (key.value().to_vec(), value.value().to_vec())
+            };
+            let mut rewritten = unsupported.to_le_bytes().to_vec();
+            rewritten.extend_from_slice(&value[2..]);
+            table.insert(key.as_slice(), rewritten.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(db);
 
-    let store = RedbStorage::open(&path).unwrap();
-    let err = store.get_meta(&ck, &p("/src/foo.rs")).unwrap_err();
-    assert_eq!(err.to_string(), "unsupported meta schema version 2");
+        let store = RedbStorage::open(&path).unwrap();
+        let err = store.get_meta(&ck, &p("/src/foo.rs")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("unsupported meta schema version {unsupported}")
+        );
+    }
 }
 
 #[test]

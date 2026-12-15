@@ -27,9 +27,9 @@ fn hash_file_does_not_follow_a_symlink() {
     }
     let row = collect_from_path(&link).unwrap().unwrap();
     let target_bytes = std::fs::read_link(&link).unwrap();
-    assert_eq!(row.kind, EntryKind::Symlink);
+    assert_eq!(row.kind(), EntryKind::Symlink);
     assert_eq!(
-        row.content_hash,
+        row.content_hash(),
         hash_bytes(target_bytes.as_os_str().as_bytes())
     );
 }
@@ -62,13 +62,13 @@ fn collect_for_rescan_reuses_hash_when_only_mode_changes() {
     let tree = TempTree::new();
     let path = tree.builder().file("note.txt", b"same");
     let first = collect_from_path(&path).unwrap().unwrap();
-    tree.builder().set_mode("note.txt", first.mode | 0o111);
-    tree.builder().set_mtime_ns("note.txt", first.mtime_ns);
+    tree.builder().set_mode("note.txt", first.mode() | 0o111);
+    tree.builder().set_mtime_ns("note.txt", first.mtime_ns());
     let second = collect_for_rescan(&path, Some(&first)).unwrap().unwrap();
-    assert_eq!(second.content_hash, first.content_hash);
-    assert_eq!(second.size, first.size);
-    assert_eq!(second.mtime_ns, first.mtime_ns);
-    assert_ne!(second.mode, first.mode);
+    assert_eq!(second.content_hash(), first.content_hash());
+    assert_eq!(second.size(), first.size());
+    assert_eq!(second.mtime_ns(), first.mtime_ns());
+    assert_ne!(second.mode(), first.mode());
 }
 
 #[test]
@@ -77,12 +77,12 @@ fn collect_for_rescan_reuses_hash_when_bytes_change_but_size_and_mtime_match() {
     let path = tree.builder().file("note.txt", b"same");
     let first = collect_from_path(&path).unwrap().unwrap();
     std::fs::write(&path, b"diff").unwrap();
-    tree.builder().set_mtime_ns("note.txt", first.mtime_ns);
+    tree.builder().set_mtime_ns("note.txt", first.mtime_ns());
     let second = collect_for_rescan(&path, Some(&first)).unwrap().unwrap();
-    assert_eq!(second.content_hash, first.content_hash);
+    assert_eq!(second.content_hash(), first.content_hash());
     assert_ne!(
-        second.content_hash,
-        collect_from_path(&path).unwrap().unwrap().content_hash
+        second.content_hash(),
+        collect_from_path(&path).unwrap().unwrap().content_hash()
     );
 }
 
@@ -93,11 +93,11 @@ fn collect_for_rescan_hashes_when_kind_changes_at_the_same_size_and_mtime() {
     let first = collect_from_path(&path).unwrap().unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    tree.builder().set_mtime_ns("empty", first.mtime_ns);
+    tree.builder().set_mtime_ns("empty", first.mtime_ns());
     let second = collect_for_rescan(&path, Some(&first)).unwrap().unwrap();
-    assert_eq!(second.kind, EntryKind::Dir);
-    assert_eq!(second.content_hash, ContentHash::ZERO);
-    assert_ne!(second.content_hash, first.content_hash);
+    assert_eq!(second.kind(), EntryKind::Dir);
+    assert_eq!(second.content_hash(), ContentHash::ZERO);
+    assert_ne!(second.content_hash(), first.content_hash());
 }
 
 #[test]
@@ -121,6 +121,6 @@ fn collect_canonicalizes_symlink_mode_to_0120777() {
     let link = tree.path().join("sym");
     std::os::unix::fs::symlink("target", &link).unwrap();
     let row = collect_from_path(&link).unwrap().unwrap();
-    assert_eq!(row.kind, EntryKind::Symlink);
-    assert_eq!(row.mode, 0o120777);
+    assert_eq!(row.kind(), EntryKind::Symlink);
+    assert_eq!(row.mode(), 0o120777);
 }

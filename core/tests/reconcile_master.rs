@@ -174,8 +174,8 @@ fn dir_list_request_on_a_file_returns_file_announce() {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, p("/src/hello.txt"));
             assert_eq!(new, live);
-            assert_eq!(new.kind, EntryKind::File);
-            assert_eq!(new.content_hash, hash_bytes(b"hello"));
+            assert_eq!(new.kind(), EntryKind::File);
+            assert_eq!(new.content_hash(), hash_bytes(b"hello"));
             assert_eq!(basis, None);
         }
         other => panic!("expected FileAnnounce, got {other:?}"),

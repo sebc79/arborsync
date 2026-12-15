@@ -810,19 +810,10 @@ impl Master {
             Ok(auth) => auth,
             Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
         };
-        if path.as_str() == "/" && new.kind != EntryKind::Dir {
+        if path.as_str() == "/" && !new.is_dir() {
             return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
                 "invalid_root",
                 "cannot delete or replace root /",
-            ))));
-        }
-        if !new.is_valid() {
-            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
-                "invalid_metadata",
-                format!(
-                    "{}: directory must have zero size and zero hash",
-                    path.as_str()
-                ),
             ))));
         }
 
@@ -835,7 +826,7 @@ impl Master {
         match &authority {
             WriteAuthority::SteadyCas { basis } => {
                 if let Some(reject) =
-                    self.check_cas_replace(&checkout_id, &path, current.as_ref(), *basis, new.kind)?
+                    self.check_cas_replace(&checkout_id, &path, current.as_ref(), *basis, new.kind())?
                 {
                     return Ok(AnnouncePlan::Reply(Reply::Send(reject)));
                 }
@@ -850,28 +841,33 @@ impl Master {
                         },
                     )));
                 }
-                if new.kind != EntryKind::Dir
-                    && current.as_ref().is_some_and(|live| {
-                        live.kind == new.kind
-                            && live.size == new.size
-                            && live.content_hash == new.content_hash
-                    })
-                {
-                    let host = canonical_to_host(&self.central_root, &path);
-                    meta_only_update = apply::content_matches(&host, new.content_hash)
-                        .map_err(MasterError::io(&host))?;
+                if let Some((size, content_hash)) = new.content() {
+                    if current.as_ref().is_some_and(|live| {
+                        live.kind() == new.kind() && live.content() == Some((size, content_hash))
+                    }) {
+                        let host = canonical_to_host(&self.central_root, &path);
+                        meta_only_update = apply::content_matches(&host, content_hash)
+                            .map_err(MasterError::io(&host))?;
+                    }
                 }
             }
         }
 
-        if meta_only_update || new.kind == EntryKind::Dir {
+        if meta_only_update || new.is_dir() {
             self.pending
                 .remove(&(peer, checkout_id.clone(), path.clone()));
             self.publish_with(&path, &new, |root| {
                 if meta_only_update {
                     apply::apply_meta_live(root, &path, &new)
                 } else {
-                    apply::replace_live(root, &path, &new, &[], current.as_ref())
+                    apply::install_live(
+                        root,
+                        &path,
+                        &new,
+                        current.as_ref(),
+                        apply::LiveSource::Bytes(&[]),
+                        None,
+                    )
                 }
             })?;
             let committed = file_node(&new);
@@ -889,9 +885,9 @@ impl Master {
         }
 
         let host = canonical_to_host(&self.central_root, &path);
-        let skip_live = current.as_ref().is_some_and(|live| live.kind != new.kind);
-        let want_hash = new.content_hash;
-        let kind = new.kind;
+        let skip_live = current.as_ref().is_some_and(|live| live.kind() != new.kind());
+        let want_hash = new.content_hash();
+        let kind = new.kind();
         self.pending.track(
             (peer, checkout_id.clone(), path.clone()),
             checkout_id.clone(),
@@ -1043,9 +1039,7 @@ impl Master {
                         current,
                     }));
                 }
-                if current
-                    .as_ref()
-                    .is_some_and(|meta| meta.kind == EntryKind::Dir)
+                if current.as_ref().is_some_and(FileMetadata::is_dir)
                     && self.dir_has_children(&path)?
                 {
                     return Ok(PreparedDelete::Reply(ProtocolMessage::CasReject {
@@ -1064,7 +1058,7 @@ impl Master {
                         file_node: None,
                     }));
                 };
-                if previous.kind == EntryKind::Dir && !recursive && self.dir_has_children(&path)? {
+                if previous.is_dir() && !recursive && self.dir_has_children(&path)? {
                     return Ok(PreparedDelete::Reply(ProtocolMessage::error(
                         "dir_not_empty",
                         path.as_str(),
@@ -1111,8 +1105,7 @@ impl Master {
         previous: &FileMetadata,
         authority: &WriteAuthority,
     ) -> Result<(), MasterError> {
-        if !matches!(authority, WriteAuthority::Recovery { .. }) || previous.kind != EntryKind::Dir
-        {
+        if !matches!(authority, WriteAuthority::Recovery { .. }) || !previous.is_dir() {
             return self.commit(origin, path, None, Some(previous));
         }
         self.drop_pending_under(path);
@@ -1251,7 +1244,7 @@ impl Master {
                 current,
             }));
         }
-        if current.is_some_and(|meta| meta.kind == EntryKind::Dir)
+        if current.is_some_and(FileMetadata::is_dir)
             && new_kind != EntryKind::Dir
             && self.dir_has_children(path)?
         {
@@ -1276,7 +1269,7 @@ impl Master {
             if anc.as_str() == "/" {
                 continue;
             }
-            if self.meta(&anc)?.is_some_and(|m| m.kind != EntryKind::Dir) {
+            if self.meta(&anc)?.is_some_and(|m| !m.is_dir()) {
                 return Ok(true);
             }
         }

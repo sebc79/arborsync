@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::{self, EntryKind, FileMetadata, Inspected, PathPresence};
+use crate::meta::{self, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::watch::LocalEvent;
@@ -91,7 +91,7 @@ impl Master {
                         }
                         continue;
                     }
-                    if self.inflight.consume_if_echo(&path, &found.content_hash) {
+                    if self.inflight.consume_if_echo(&path, &found.content_hash()) {
                         continue;
                     }
                     staged_paths.insert(path.clone());
@@ -265,7 +265,7 @@ impl Master {
             if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Gone {
                 continue;
             }
-            if previous.kind == EntryKind::Dir {
+            if previous.is_dir() {
                 removed_dirs.insert(path.clone());
             }
             staged.push(StagedLocal {
@@ -288,7 +288,7 @@ impl Master {
                 Inspected::Absent => {
                     if let Some(previous) = current {
                         if !ancestor_removed(path, &removed_dirs) {
-                            if previous.kind == EntryKind::Dir {
+                            if previous.is_dir() {
                                 removed_dirs.insert(path.clone());
                             }
                             staged.push(StagedLocal {
@@ -378,7 +378,7 @@ impl Master {
         let previous = self.meta(&path)?;
         match meta::inspect_for_hash(&host, previous.as_ref()).map_err(MasterError::io(&host))? {
             Inspected::Ready(found) => {
-                let walk = found.kind == EntryKind::Dir;
+                let walk = found.is_dir();
                 self.note_present(path.clone(), found)?;
                 if walk {
                     self.plan_existing_children(&path)
@@ -428,8 +428,8 @@ impl Master {
                     .map_err(MasterError::io(&host_child))?
                 {
                     Inspected::Ready(found) => {
-                        let is_dir = found.kind == EntryKind::Dir;
-                        if !self.inflight.consume_if_echo(&child, &found.content_hash)
+                        let is_dir = found.is_dir();
+                        if !self.inflight.consume_if_echo(&child, &found.content_hash())
                             && previous.as_ref() != Some(&found)
                         {
                             staged.push(StagedLocal {
@@ -463,7 +463,7 @@ impl Master {
         path: CanonicalPath,
         found: FileMetadata,
     ) -> Result<(), MasterError> {
-        if self.inflight.consume_if_echo(&path, &found.content_hash) {
+        if self.inflight.consume_if_echo(&path, &found.content_hash()) {
             return Ok(());
         }
         let current = self.meta(&path)?;
@@ -531,7 +531,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                 .map_err(MasterError::io(&host_child))?
             {
                 Inspected::Ready(found) => {
-                    let is_dir = found.kind == EntryKind::Dir;
+                    let is_dir = found.is_dir();
                     ready.insert(child, found);
                     Ok(is_dir)
                 }

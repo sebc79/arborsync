@@ -78,7 +78,7 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     ) -> Option<&PendingEntry<M>> {
         self.waiting
             .get(key)
-            .filter(|entry| entry.new.content_hash == header.want_hash)
+            .filter(|entry| entry.new.content_hash() == header.want_hash)
     }
 
     pub(crate) fn finish(&mut self, outcome: ApplyBulkOutcome<K>) -> FinishDecision<K, M> {
@@ -91,12 +91,12 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                 let Some(pending) = self.waiting.get(&key) else {
                     return FinishDecision::CheckLive { key, want_hash };
                 };
-                if want_hash != pending.new.content_hash {
+                if want_hash != pending.new.content_hash() {
                     return FinishDecision::CheckLive { key, want_hash };
                 }
-                if verified.len() != pending.new.size {
+                if verified.len() != pending.new.size() {
                     let path = pending.path.clone();
-                    let want = pending.new.size;
+                    let want = pending.new.size();
                     let got = verified.len();
                     self.waiting.remove(&key);
                     return FinishDecision::Error(ProtocolMessage::error(
@@ -121,7 +121,7 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                         path.as_str(),
                     ));
                 };
-                if want_hash != pending.new.content_hash {
+                if want_hash != pending.new.content_hash() {
                     return FinishDecision::Error(ProtocolMessage::error(
                         "unknown_transfer",
                         path.as_str(),
@@ -139,7 +139,7 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                 FinishDecision::Retry(ProtocolMessage::SignatureRequest {
                     checkout_id: pending.checkout_id.clone(),
                     path: pending.path.clone(),
-                    want_hash: pending.new.content_hash,
+                    want_hash: pending.new.content_hash(),
                     signature: Vec::new(),
                 })
             }

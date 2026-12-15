@@ -573,7 +573,7 @@ fn note_local_type_change_file_to_dir_fans_out_with_previous_basis() {
         .note_local(LocalEvent::Changed(p("/src/hello.txt")))
         .unwrap();
     let new = master.meta(&p("/src/hello.txt")).unwrap().unwrap();
-    assert_eq!(new.kind, EntryKind::Dir);
+    assert_eq!(new.kind(), EntryKind::Dir);
 
     let pushed = master.poll(BACKUP);
     assert_eq!(pushed.len(), 1);
@@ -700,7 +700,7 @@ fn subscribe_cas_fanout() {
         .unwrap();
     match reject {
         Reply::Send(ProtocolMessage::CasReject { current, .. }) => {
-            assert_eq!(current.unwrap().content_hash, hash)
+            assert_eq!(current.unwrap().content_hash(), hash)
         }
         other => panic!("expected CasReject, got {other:?}"),
     }
@@ -794,7 +794,7 @@ fn directory_cas_create_chmod_and_delete() {
         }) => assert_eq!(node, Some(file_node(&chmodded))),
         other => panic!("expected CasAccept, got {other:?}"),
     }
-    assert_eq!(master.meta(&path).unwrap().unwrap().mode, 0o040700);
+    assert_eq!(master.meta(&path).unwrap().unwrap().mode(), 0o040700);
     let _ = master.poll(BACKUP);
 
     match master
@@ -814,7 +814,7 @@ fn directory_cas_create_chmod_and_delete() {
         }
         other => panic!("expected CasReject, got {other:?}"),
     }
-    assert_eq!(master.meta(&path).unwrap().unwrap().mode, 0o040700);
+    assert_eq!(master.meta(&path).unwrap().unwrap().mode(), 0o040700);
     assert!(master.poll(BACKUP).is_empty());
 
     match master
@@ -938,7 +938,7 @@ fn a_local_edit_the_master_did_not_write_fans_out() {
             path, new, basis, ..
         } => {
             assert_eq!(path, &p("/src/edit.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"typed by hand"));
+            assert_eq!(new.content_hash(), hash_bytes(b"typed by hand"));
             assert_eq!(*basis, None);
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
@@ -993,7 +993,7 @@ fn a_remove_event_for_a_recreated_central_file_fans_out_the_new_bytes() {
             path, new, basis, ..
         } => {
             assert_eq!(path, &p("/src/edit.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"new"));
+            assert_eq!(new.content_hash(), hash_bytes(b"new"));
             assert_eq!(*basis, Some(file_node(&old)));
         }
         other => panic!("expected FileAnnounce of the recreated file, got {other:?}"),
@@ -1004,7 +1004,7 @@ fn a_remove_event_for_a_recreated_central_file_fans_out_the_new_bytes() {
             .meta(&p("/src/edit.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"new")
     );
 }
@@ -1579,15 +1579,15 @@ fn open_indexes_a_central_tree_that_predates_the_index() {
     let master = two_slave_master(&sandbox, MemoryContent::new());
 
     let indexed = master.meta(&p("/src/hello.txt")).unwrap().unwrap();
-    assert_eq!(indexed.kind, EntryKind::File);
-    assert_eq!(indexed.size, 5);
-    assert_eq!(indexed.content_hash, hash_bytes(b"hello"));
+    assert_eq!(indexed.kind(), EntryKind::File);
+    assert_eq!(indexed.size(), 5);
+    assert_eq!(indexed.content_hash(), hash_bytes(b"hello"));
     assert_eq!(
-        master.meta(&p("/docs")).unwrap().unwrap().kind,
+        master.meta(&p("/docs")).unwrap().unwrap().kind(),
         EntryKind::Dir
     );
     assert_eq!(
-        master.meta(&p("/src")).unwrap().unwrap().kind,
+        master.meta(&p("/src")).unwrap().unwrap().kind(),
         EntryKind::Dir
     );
 }
@@ -1608,7 +1608,7 @@ fn reload_removes_acl_and_forgets_the_live_session() {
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
         .unwrap();
 
-    let next = LoadedMaster::load(&sandbox.write_master_config(vec![slave_acl(
+    let next = LoadedMaster::load(sandbox.write_master_config(vec![slave_acl(
         "backup-1",
         BACKUP,
         &["/"],
@@ -1642,7 +1642,7 @@ fn reload_tightens_prefix_and_drops_that_checkout() {
         )
         .unwrap();
 
-    let next = LoadedMaster::load(&sandbox.write_master_config(vec![
+    let next = LoadedMaster::load(sandbox.write_master_config(vec![
         slave_acl("dev-alice", ALICE, &["/src"]),
         slave_acl("backup-1", BACKUP, &["/src"]),
     ]))
@@ -1698,7 +1698,7 @@ fn reload_accepts_an_extra_rotation_key() {
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
         .unwrap();
 
-    let next = LoadedMaster::load(&sandbox.write_master_config(vec![
+    let next = LoadedMaster::load(sandbox.write_master_config(vec![
         SlaveAcl {
             id: "dev-alice".into(),
             public_keys: vec![format_hex_key(&ALICE), format_hex_key(&ALICE_NEW)],
@@ -1843,20 +1843,20 @@ fn write_event_reuses_content_hash_when_only_mode_changes() {
     let _ = master.poll(BACKUP);
     sandbox
         .tree(&sandbox.central_root())
-        .set_mode("edit.txt", first.mode | 0o111);
+        .set_mode("edit.txt", first.mode() | 0o111);
     sandbox
         .tree(&sandbox.central_root())
-        .set_mtime_ns("edit.txt", first.mtime_ns);
+        .set_mtime_ns("edit.txt", first.mtime_ns());
     master
         .note_local(LocalEvent::Changed(p("/edit.txt")))
         .unwrap();
     let second = master.meta(&p("/edit.txt")).unwrap().unwrap();
-    assert_eq!(second.content_hash, first.content_hash);
-    assert_ne!(second.mode, first.mode);
+    assert_eq!(second.content_hash(), first.content_hash());
+    assert_ne!(second.mode(), first.mode());
     match &master.poll(BACKUP)[..] {
         [ProtocolMessage::FileAnnounce { new, .. }] => {
-            assert_eq!(new.content_hash, first.content_hash);
-            assert_ne!(new.mode, first.mode);
+            assert_eq!(new.content_hash(), first.content_hash());
+            assert_ne!(new.mode(), first.mode());
         }
         other => panic!("expected chmod FileAnnounce, got {other:?}"),
     }
@@ -1872,18 +1872,18 @@ fn rescan_reuses_content_hash_when_only_mode_changes() {
         .file("big.bin", &bytes);
     master.rescan().unwrap();
     let first = master.meta(&p("/big.bin")).unwrap().unwrap();
-    assert_eq!(first.content_hash, hash_bytes(&bytes));
+    assert_eq!(first.content_hash(), hash_bytes(&bytes));
     sandbox
         .tree(&sandbox.central_root())
-        .set_mode("big.bin", first.mode | 0o111);
+        .set_mode("big.bin", first.mode() | 0o111);
     sandbox
         .tree(&sandbox.central_root())
-        .set_mtime_ns("big.bin", first.mtime_ns);
+        .set_mtime_ns("big.bin", first.mtime_ns());
     master.rescan().unwrap();
     let second = master.meta(&p("/big.bin")).unwrap().unwrap();
-    assert_eq!(second.content_hash, first.content_hash);
-    assert_eq!(second.content_hash, hash_bytes(&bytes));
-    assert_ne!(second.mode, first.mode);
+    assert_eq!(second.content_hash(), first.content_hash());
+    assert_eq!(second.content_hash(), hash_bytes(&bytes));
+    assert_ne!(second.mode(), first.mode());
 }
 
 #[test]
@@ -1897,7 +1897,7 @@ fn git_object_fanout_dir_is_indexed_as_dir_and_dir_list_does_not_read_it() {
     master.rescan().unwrap();
     let path = p("/src/arborsync/.git/objects/39");
     let meta = master.meta(&path).unwrap().unwrap();
-    assert_eq!(meta.kind, EntryKind::Dir);
+    assert_eq!(meta.kind(), EntryKind::Dir);
 
     master
         .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
@@ -2001,7 +2001,7 @@ fn directory_cas_survives_when_dir_metadata_is_eperm() {
         other => panic!("expected CasAccept, got {other:?}"),
     }
     assert!(objects.is_dir());
-    assert_eq!(master.meta(&path).unwrap().unwrap().kind, EntryKind::Dir);
+    assert_eq!(master.meta(&path).unwrap().unwrap().kind(), EntryKind::Dir);
 }
 
 fn ready_with(master: &Master, extra: &[(&str, FileMetadata)]) -> CentralWalk {
@@ -2052,8 +2052,8 @@ fn adopt_survey_does_not_overwrite_a_newer_row() {
     let walk = ready_with(&master, &[("/edit.txt", old)]);
     master.adopt_survey(walk).unwrap();
     assert_eq!(
-        master.meta(&p("/edit.txt")).unwrap().unwrap().content_hash,
-        fresh.content_hash
+        master.meta(&p("/edit.txt")).unwrap().unwrap().content_hash(),
+        fresh.content_hash()
     );
 }
 
@@ -2314,16 +2314,16 @@ fn dir_create_indexes_a_file_already_under_it() {
         .note_local(LocalEvent::Changed(p("/src/dir")))
         .unwrap();
     assert_eq!(
-        master.meta(&p("/src/dir")).unwrap().map(|meta| meta.kind),
+        master.meta(&p("/src/dir")).unwrap().map(|meta| meta.kind()),
         Some(EntryKind::Dir)
     );
     let child = master
         .meta(&p("/src/dir/x"))
         .unwrap()
         .expect("directory create must index the file already under it");
-    assert_eq!(child.kind, EntryKind::File);
-    assert_eq!(child.size, 4);
-    assert_eq!(child.content_hash, hash_bytes(b"abcd"));
+    assert_eq!(child.kind(), EntryKind::File);
+    assert_eq!(child.size(), 4);
+    assert_eq!(child.content_hash(), hash_bytes(b"abcd"));
 }
 
 #[test]
@@ -2888,7 +2888,7 @@ fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
     for i in 0..5 {
         let path = p(&format!("/src/f{i}.txt"));
         assert_eq!(
-            master.meta(&path).unwrap().unwrap().content_hash,
+            master.meta(&path).unwrap().unwrap().content_hash(),
             hash_bytes(format!("body-{i}").as_bytes())
         );
     }
@@ -2911,7 +2911,7 @@ fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
 
     assert!(master.meta(&p("/src/f0.txt")).unwrap().is_none());
     assert_eq!(
-        master.meta(&p("/src/f5.txt")).unwrap().unwrap().content_hash,
+        master.meta(&p("/src/f5.txt")).unwrap().unwrap().content_hash(),
         hash_bytes(b"body-5")
     );
     let outbox = master.poll(ALICE);
@@ -2981,7 +2981,7 @@ fn commit_hashed_batch_returns_all_followup_hashes_when_file_becomes_dir() {
         ("/src/swap/c.txt", b"ccc".as_slice()),
     ] {
         assert_eq!(
-            master.meta(&p(name)).unwrap().unwrap().content_hash,
+            master.meta(&p(name)).unwrap().unwrap().content_hash(),
             hash_bytes(body)
         );
     }
@@ -3041,7 +3041,7 @@ fn apply_survey_batches_unchanged_modified_added_and_deleted_entries() {
         Some(unchanged_before)
     );
     assert_eq!(
-        master.meta(&p("/src/modified.txt")).unwrap().unwrap().mode & 0o7777,
+        master.meta(&p("/src/modified.txt")).unwrap().unwrap().mode() & 0o7777,
         0o755
     );
     assert_eq!(master.meta(&p("/src/deleted.txt")).unwrap(), None);
@@ -3049,7 +3049,7 @@ fn apply_survey_batches_unchanged_modified_added_and_deleted_entries() {
     assert_eq!(master.meta(&p("/src/gone_dir/nested.txt")).unwrap(), None);
     assert!(master.meta(&p("/src/added_dir")).unwrap().is_some());
     assert_eq!(
-        master.meta(&p("/src/added.txt")).unwrap().unwrap().content_hash,
+        master.meta(&p("/src/added.txt")).unwrap().unwrap().content_hash(),
         hash_bytes(b"brand-new")
     );
     assert!(
@@ -3331,7 +3331,7 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
     assert!(out.iter().any(|msg| matches!(
         msg,
         ProtocolMessage::FileAnnounce { path, new, .. }
-            if path == &p("/src/b.txt") && new.content_hash == hash_bytes(b"v2-modified")
+            if path == &p("/src/b.txt") && new.content_hash() == hash_bytes(b"v2-modified")
     )));
 
     // 2. Moves crossing reserved root paths: from reserved -> announce; to reserved -> delete.
@@ -3351,7 +3351,7 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
     assert!(out.iter().any(|msg| matches!(
         msg,
         ProtocolMessage::FileAnnounce { path, new, .. }
-            if path == &p("/src/live.txt") && new.content_hash == hash_bytes(b"staged")
+            if path == &p("/src/live.txt") && new.content_hash() == hash_bytes(b"staged")
     )));
 
     std::fs::create_dir_all(root.join(".arborsync-conflicts")).unwrap();
@@ -3390,7 +3390,7 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
             .meta(&p("/src/imported/sub/leaf.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"leaf-data")
     );
     let out = master.poll(BACKUP);
@@ -3520,7 +3520,7 @@ fn master_hash_outcome_absent_verifies_disk_presence_and_previous_match() {
     let dones: Vec<_> = plan.hash.into_iter().map(|n| n.run()).collect();
     master.commit_hashed_batch(dones).unwrap();
     assert_eq!(
-        master.meta(&p("/src/f.txt")).unwrap().unwrap().content_hash,
+        master.meta(&p("/src/f.txt")).unwrap().unwrap().content_hash(),
         hash_bytes(b"recreated")
     );
     let _ = master.poll(BACKUP);
@@ -3580,7 +3580,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
             .meta(&p("/src/dir.old/COMMIT"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"old-commit")
     );
     assert_eq!(
@@ -3588,7 +3588,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
             .meta(&p("/src/dir/COMMIT"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"new-commit")
     );
     assert_eq!(
@@ -3596,7 +3596,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
             .meta(&p("/src/dir/release/store"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"new-store")
     );
     let fanout = master.poll(BACKUP);
@@ -3612,7 +3612,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
         fanout.iter().any(|m| matches!(
             m,
             ProtocolMessage::FileAnnounce { path, new, .. }
-                if path == &p("/src/dir/COMMIT") && new.content_hash == hash_bytes(b"new-commit")
+                if path == &p("/src/dir/COMMIT") && new.content_hash() == hash_bytes(b"new-commit")
         )),
         "expected recreated COMMIT fan-out, got {fanout:?}"
     );
@@ -3645,7 +3645,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
             .meta(&p("/src/dir2/COMMIT"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"new-2")
     );
     assert_eq!(
@@ -3653,7 +3653,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
             .meta(&p("/src/dir2.old/COMMIT"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"old-2")
     );
 }

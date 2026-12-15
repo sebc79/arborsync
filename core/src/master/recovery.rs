@@ -5,7 +5,7 @@ use crate::config::LoadedMaster;
 use crate::hash::SubtreeRoot;
 use crate::index;
 use crate::merkle::empty_dir_node;
-use crate::meta::{self, EntryKind, FileMetadata, Inspected, PathPresence};
+use crate::meta::{self, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::protocol::ProtocolMessage;
 use crate::recovery::{
@@ -796,7 +796,7 @@ impl Master {
             .collect();
         let mut live = BTreeMap::new();
         if let Some(meta) = collect_path_full(&root_host, indexed.get(prefix))? {
-            let is_dir = meta.kind == EntryKind::Dir;
+            let is_dir = meta.is_dir();
             live.insert(prefix.clone(), meta);
             if is_dir {
                 crate::crawl::walk_children(
@@ -813,7 +813,7 @@ impl Master {
                         else {
                             return Ok(false);
                         };
-                        let descend = meta.kind == EntryKind::Dir;
+                        let descend = meta.is_dir();
                         live.insert(child, meta);
                         Ok(descend)
                     },

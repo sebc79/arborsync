@@ -82,8 +82,8 @@ pub fn rename_subtree(
     store.write_batch(|batch| {
         let purge_to = to != from
             && (batch.get_meta(ck, to)?.is_some()
-                || (to_new.kind == EntryKind::Dir && last_synced == LastSynced::AdoptLeaf));
-        let (descendant_meta, descendant_last_synced) = if to_new.kind == EntryKind::Dir {
+                || (to_new.is_dir() && last_synced == LastSynced::AdoptLeaf));
+        let (descendant_meta, descendant_last_synced) = if to_new.is_dir() {
             let metas: Vec<(CanonicalPath, FileMetadata)> = batch
                 .range_meta(ck, from)?
                 .into_iter()
@@ -155,7 +155,7 @@ fn apply_leaves_in_batch<'a>(
 
     let mut dirty = HashSet::new();
     for change in changes {
-        if matches!(change.meta, Some(meta) if meta.kind == EntryKind::Dir) {
+        if matches!(change.meta, Some(meta) if meta.is_dir()) {
             dirty.insert(change.path.clone());
         }
         dirty.extend(change.path.ancestors());
@@ -195,9 +195,7 @@ fn apply_leaf(
 ) -> Result<(), RedbStoreError> {
     match change.meta {
         Some(meta) => {
-            if meta.kind != EntryKind::Dir
-                && batch.entry_kind(ck, change.path)? == Some(EntryKind::Dir)
-            {
+            if !meta.is_dir() && batch.entry_kind(ck, change.path)? == Some(EntryKind::Dir) {
                 let kept = match change.last_synced {
                     LastSynced::Keep => batch.get_last_synced_row(ck, change.path)?,
                     LastSynced::AdoptLeaf => None,
@@ -209,7 +207,12 @@ fn apply_leaf(
             }
             batch.put_meta(ck, change.path, meta)?;
             if change.last_synced == LastSynced::AdoptLeaf {
-                batch.put_last_synced(ck, change.path, file_node(meta), Some(meta.content_hash))?;
+                batch.put_last_synced(
+                    ck,
+                    change.path,
+                    file_node(meta),
+                    Some(meta.content_hash()),
+                )?;
             }
         }
         None if change.last_synced == LastSynced::Keep => {
@@ -253,7 +256,7 @@ pub fn subtree_root(
         return Ok(node.into());
     }
     match txn.get_meta(ck, central)? {
-        Some(meta) if meta.kind != EntryKind::Dir => Ok(file_node(&meta).into()),
+        Some(meta) if !meta.is_dir() => Ok(file_node(&meta).into()),
         _ => Ok(empty_dir_node().into()),
     }
 }
@@ -276,7 +279,7 @@ pub fn subtree_root_opt(
         }
         return Ok(None);
     };
-    if meta.kind == EntryKind::Dir {
+    if meta.is_dir() {
         Ok(Some(
             txn.get_dir_node(ck, path)?
                 .unwrap_or_else(empty_dir_node)
@@ -410,7 +413,7 @@ fn check_and_record_dir(
             dir_node(&rows_to_dir_children(kids, &HashMap::new(), Some((txn, ck)))?);
         if stored != Some(against_stored) {
             for (path, meta) in kids {
-                if matches!(meta.kind, EntryKind::File | EntryKind::Symlink) {
+                if !meta.is_dir() {
                     stale_files.push((*path).clone());
                 }
             }
@@ -449,7 +452,7 @@ fn group_by_parent<'a>(
         if let Some(parent) = path.parent() {
             by_parent.entry(parent).or_default().push((path, meta));
         }
-        if meta.kind == EntryKind::Dir {
+        if meta.is_dir() {
             dirs.push(path.clone());
         }
     }
@@ -470,7 +473,7 @@ fn rows_to_dir_children(
         let Ok(name) = EntryName::parse(path.name()) else {
             continue;
         };
-        entries.push(match meta.kind {
+        entries.push(match meta.kind() {
             EntryKind::File => DirChild::File {
                 name,
                 node: file_node(meta),
@@ -613,7 +616,7 @@ mod tests {
         assert_eq!(store.get_last_synced(&ck, &path).unwrap(), Some(committed));
         assert_eq!(
             store.get_last_synced_content(&ck, &path).unwrap(),
-            Some(first.content_hash)
+            Some(first.content_hash())
         );
         assert_eq!(store.get_meta(&CheckoutId::master(), &path).unwrap(), None);
     }

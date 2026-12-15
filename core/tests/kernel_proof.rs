@@ -126,7 +126,7 @@ impl Cluster {
                 for ck in slave.checkout_keys() {
                     let disk = slave.disk(&ck).unwrap();
                     for (path, meta) in disk.meta_iter() {
-                        if meta.kind == EntryKind::Dir {
+                        if meta.kind() == EntryKind::Dir {
                             continue;
                         }
                         if slave.is_under_restore(&ck, path) {
@@ -136,9 +136,9 @@ impl Cluster {
                         let synced_content = slave.last_synced_content(&ck, path);
                         let live_node = file_node(meta);
                         let is_synced = synced_node == Some(live_node)
-                            || synced_content == Some(meta.content_hash);
+                            || synced_content == Some(meta.content_hash());
                         if !is_synced {
-                            rows.push((ck.clone(), path.clone(), *meta.content_hash.as_bytes()));
+                            rows.push((ck.clone(), path.clone(), *meta.content_hash().as_bytes()));
                         }
                     }
                 }
@@ -160,11 +160,11 @@ impl Cluster {
                     .disk(&ck)
                     .unwrap()
                     .meta_iter()
-                    .any(|(_, m)| m.kind != EntryKind::Dir && *m.content_hash.as_bytes() == hash);
+                    .any(|(_, m)| m.kind() != EntryKind::Dir && *m.content_hash().as_bytes() == hash);
                 let in_sidecar = slave
                     .sidecars(&ck)
                     .iter()
-                    .any(|sc| *sc.meta.content_hash.as_bytes() == hash);
+                    .any(|sc| *sc.meta.content_hash().as_bytes() == hash);
                 assert!(
                     still_live || in_sidecar,
                     "SILENT DATA LOSS on slave({}) checkout {} path {}: unsynced local content vanished during Recv!\ntrace:\n{}",
@@ -498,7 +498,7 @@ fn concurrent_conflicts_type_swaps_and_renames_preserve_all_edits_and_converge()
     );
     cluster.quiesce_and_assert_converged(30);
     // Winner is live everywhere; loser MUST be preserved in a sidecar!
-    let live_hash = cluster.master.tree().get_meta(&p("/src/race.txt")).unwrap().content_hash;
+    let live_hash = cluster.master.tree().get_meta(&p("/src/race.txt")).unwrap().content_hash();
     let loser_hash = if live_hash == hash_bytes(a_v1) {
         hash_bytes(b_v1)
     } else {
@@ -507,7 +507,7 @@ fn concurrent_conflicts_type_swaps_and_renames_preserve_all_edits_and_converge()
     let sidecared = cluster
         .slaves
         .values()
-        .any(|s| s.sidecars(&ck("src")).iter().any(|sc| sc.meta.content_hash == loser_hash));
+        .any(|s| s.sidecars(&ck("src")).iter().any(|sc| sc.meta.content_hash() == loser_hash));
     assert!(sidecared, "losing concurrent edit must be sidecared");
 
     // 2. Concurrent delete vs edit: Alice deletes /src/race.txt while Bob edits it.
@@ -908,7 +908,7 @@ fn exhaustive_adversarial_chaos_schedules_preserve_safety_and_converge() {
                     (carol, ck("root"))
                 };
                 if let Some(m) = cluster.slaves[&peer].disk(&c).unwrap().get_meta(&from).cloned() {
-                    if m.kind != EntryKind::Dir
+                    if m.kind() != EntryKind::Dir
                         && cluster.slaves[&peer].disk(&c).unwrap().get_meta(&to).is_none()
                     {
                         cluster.step_slave(
@@ -1246,7 +1246,7 @@ fn offline_delete_of_non_empty_directory_preserves_concurrent_remote_edits_and_c
             "{label}: brand_new.txt must survive"
         );
         assert_eq!(
-            tree.get_meta(&p("/src/tree/new_empty")).map(|m| m.kind),
+            tree.get_meta(&p("/src/tree/new_empty")).map(|m| m.kind()),
             Some(EntryKind::Dir),
             "{label}: new_empty dir must survive"
         );
@@ -1260,6 +1260,6 @@ fn offline_delete_of_non_empty_directory_preserves_concurrent_remote_edits_and_c
 fn has_non_dir_ancestor(tree: &arborsync_core::kernel::MerkleTree, path: &CanonicalPath) -> bool {
     path.ancestors().any(|anc| {
         tree.get_meta(&anc)
-            .is_some_and(|m| m.kind != EntryKind::Dir)
+            .is_some_and(|m| m.kind() != EntryKind::Dir)
     })
 }

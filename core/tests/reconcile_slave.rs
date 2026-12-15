@@ -87,7 +87,7 @@ fn subscribe_ack_rescans_leftover_disk_file_into_meta() {
             .meta("src", &p("/src/leftover.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"mine")
     );
 }
@@ -131,7 +131,7 @@ fn take_rescan_stats_batches_unstated_names_before_apply() {
             .meta("src", &p("/src/leftover.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"mine")
     );
     match &slave.crawl_step().unwrap()[..] {
@@ -525,7 +525,7 @@ fn dir_list_slave_only_leftover_announces_create() {
         ] => {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, &p("/src/leftover.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"mine"));
+            assert_eq!(new.content_hash(), hash_bytes(b"mine"));
             assert_eq!(*basis, None);
         }
         other => panic!("expected create FileAnnounce, got {other:?}"),
@@ -608,7 +608,7 @@ fn dir_list_slave_only_nested_dir_announces_the_nested_file() {
             },
         ] => {
             assert_eq!(path, &p("/src/photos/album/shot.jpg"));
-            assert_eq!(new.content_hash, hash_bytes(b"img"));
+            assert_eq!(new.content_hash(), hash_bytes(b"img"));
             assert_eq!(*basis, None);
         }
         other => panic!("expected shot.jpg FileAnnounce, got {other:?}"),
@@ -699,7 +699,7 @@ fn dir_list_slave_only_with_last_synced_equal_local_announces() {
         ] => {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, &p("/src/hello.txt"));
-            assert_eq!(announced.content_hash, hash);
+            assert_eq!(announced.content_hash(), hash);
             assert_eq!(*basis, None);
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
@@ -860,7 +860,7 @@ fn dir_list_outside_the_epoch_still_announces_with_basis_none() {
             },
         ] => {
             assert_eq!(path, &p("/src/hello.txt"));
-            assert_eq!(announced.content_hash, hash);
+            assert_eq!(announced.content_hash(), hash);
             assert_eq!(*basis, None);
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
@@ -1740,7 +1740,7 @@ fn reset_session_state_unblocks_rescan_after_aborted_mid_stat_and_mid_hash() {
             .meta("src", &p("/src/a.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"alpha")
     );
     assert_eq!(
@@ -1748,7 +1748,7 @@ fn reset_session_state_unblocks_rescan_after_aborted_mid_stat_and_mid_hash() {
             .meta("src", &p("/src/b.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"beta")
     );
 
@@ -1782,7 +1782,7 @@ fn reset_session_state_unblocks_rescan_after_aborted_mid_stat_and_mid_hash() {
             .meta("src", &p("/src/c.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"gamma")
     );
     assert_eq!(
@@ -1790,7 +1790,7 @@ fn reset_session_state_unblocks_rescan_after_aborted_mid_stat_and_mid_hash() {
             .meta("src", &p("/src/d.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"delta")
     );
 }
@@ -1852,7 +1852,7 @@ fn apply_rescan_stats_mid_batch_error_aborts_walk_instead_of_wedging() {
             .meta("src", &p("/src/good.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"ok")
     );
     assert_eq!(
@@ -1860,7 +1860,7 @@ fn apply_rescan_stats_mid_batch_error_aborts_walk_instead_of_wedging() {
             .meta("src", &p("/src/locked/secret.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"hidden")
     );
 }

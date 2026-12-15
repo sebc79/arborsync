@@ -514,11 +514,11 @@ pub struct OverlapLayout {
 
 pub fn expected_file_node(meta: &FileMetadata) -> FileNode {
     let mut buf = Vec::with_capacity(1 + 32 + 8 + 8 + 4);
-    buf.push(u8::from(meta.kind));
-    buf.extend_from_slice(meta.content_hash.as_bytes());
-    buf.extend_from_slice(&meta.size.to_be_bytes());
-    buf.extend_from_slice(&meta.mtime_ns.to_be_bytes());
-    buf.extend_from_slice(&meta.mode.to_be_bytes());
+    buf.push(u8::from(meta.kind()));
+    buf.extend_from_slice(meta.content_hash().as_bytes());
+    buf.extend_from_slice(&meta.size().to_be_bytes());
+    buf.extend_from_slice(&meta.mtime_ns().to_be_bytes());
+    buf.extend_from_slice(&meta.mode().to_be_bytes());
     FileNode::from_bytes(*blake3::hash(&buf).as_bytes())
 }
 

@@ -12,7 +12,7 @@ use crate::path::{CanonicalPath, EntryName, join_central};
 use crate::recovery::{AppliedEpochRecord, MasterRecoveryMark, SealedEpoch, SlaveEpochRecord, SourceRecovery};
 
 /// Layout of a stored `meta` value. Bumped when the row encoding changes.
-const META_SCHEMA_VERSION: u16 = 1;
+const META_SCHEMA_VERSION: u16 = 2;
 
 fn encode_meta(meta: &FileMetadata) -> Result<Vec<u8>, RedbStoreError> {
     let mut out = META_SCHEMA_VERSION.to_le_bytes().to_vec();
@@ -176,13 +176,13 @@ impl RedbStorage {
                         continue;
                     };
                     let m = decode_meta(value.value())?;
-                    let node = match m.kind {
+                    let node = match m.kind() {
                         EntryKind::File | EntryKind::Symlink => *file_node(&m).as_bytes(),
                         EntryKind::Dir => *get_row_from_table(&dir_nodes, &ck, &path, decode_dir_node)?
                             .unwrap_or_else(empty_dir_node)
                             .as_bytes(),
                     };
-                    let encoded = encode_child_value(m.kind, &node);
+                    let encoded = encode_child_value(m.kind(), &node);
                     children.insert(ckey.as_slice(), encoded.as_slice())?;
                 }
             }
@@ -934,7 +934,7 @@ impl<'txn> RedbWriteBatch<'txn> {
                 None => Ok(None),
             };
         }
-        Ok(self.get_meta(ck, path)?.map(|m| m.kind))
+        Ok(self.get_meta(ck, path)?.map(|m| m.kind()))
     }
 
     pub(crate) fn dir_has_children(
@@ -975,13 +975,13 @@ impl<'txn> RedbWriteBatch<'txn> {
         let encoded = encode_meta(meta)?;
         put_row(self.meta_table()?, ck, path, &encoded)?;
         if let Some(ckey) = child_key_for_path(ck, path) {
-            let node = match meta.kind {
+            let node = match meta.kind() {
                 EntryKind::File | EntryKind::Symlink => *file_node(meta).as_bytes(),
                 EntryKind::Dir => *get_row_from_table(self.dir_nodes_table()?, ck, path, decode_dir_node)?
                     .unwrap_or_else(empty_dir_node)
                     .as_bytes(),
             };
-            let val = encode_child_value(meta.kind, &node);
+            let val = encode_child_value(meta.kind(), &node);
             self.children_table()?
                 .insert(ckey.as_slice(), val.as_slice())?;
         }

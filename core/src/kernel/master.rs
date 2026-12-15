@@ -108,7 +108,7 @@ impl MasterKernel {
                 self.pending_bulks.retain(|(p, _, _), _| *p != peer);
             }
             MasterEvent::LocalPut { path, meta, blob } => {
-                if !self.under_active_recovery(&path) && meta.is_valid() && path.as_str() != "/" {
+                if !self.under_active_recovery(&path) && path.as_str() != "/" {
                     let prev = self.tree.get_meta(&path).cloned();
                     self.tree.ensure_ancestors(&path, &CanonicalPath::root());
                     self.tree.put(path.clone(), meta.clone(), blob);
@@ -154,7 +154,7 @@ impl MasterKernel {
                     .iter()
                     .filter(|(_, p)| now.saturating_sub(p.asked_at) >= MASTER_REASK_TICKS)
                     .map(|((peer, ck, path), p)| {
-                        (*peer, ck.clone(), path.clone(), p.new.content_hash)
+                        (*peer, ck.clone(), path.clone(), p.new.content_hash())
                     })
                     .collect();
                 for (peer, checkout, path, want_hash) in due {
@@ -360,22 +360,13 @@ impl MasterKernel {
             out.push(Self::err(peer, Some(checkout), Some(path), code));
             return;
         }
-        if path.as_str() == "/" && new.kind != EntryKind::Dir {
+        if path.as_str() == "/" && !new.is_dir() {
             out.push(Self::err(peer, Some(checkout), Some(path), "invalid_root"));
-            return;
-        }
-        if !new.is_valid() {
-            out.push(Self::err(
-                peer,
-                Some(checkout),
-                Some(path),
-                "invalid_metadata",
-            ));
             return;
         }
         let current = self.tree.get_meta(&path).cloned();
         if let CasDecision::Reject { current } =
-            decide_cas(current.as_ref(), basis, Some(new.kind))
+            decide_cas(current.as_ref(), basis, Some(new.kind()))
         {
             out.push(MasterEffect::Send {
                 peer,
@@ -387,8 +378,8 @@ impl MasterKernel {
             });
             return;
         }
-        if current.as_ref().is_some_and(|m| m.kind == EntryKind::Dir)
-            && new.kind != EntryKind::Dir
+        if current.as_ref().is_some_and(FileMetadata::is_dir)
+            && !new.is_dir()
             && self.tree.has_children(&path)
         {
             out.push(MasterEffect::Send {
@@ -414,17 +405,17 @@ impl MasterKernel {
         }
 
         // Directories or metadata-only updates (same kind + same content hash) commit immediately.
-        let need_bytes = match new.kind {
+        let need_bytes = match new.kind() {
             EntryKind::Dir => false,
             EntryKind::File | EntryKind::Symlink => !current.as_ref().is_some_and(|live| {
-                live.kind == new.kind && live.content_hash == new.content_hash
+                live.kind() == new.kind() && live.content_hash() == new.content_hash()
             }),
         };
 
         if !need_bytes {
             self.pending_bulks
                 .remove(&(peer, checkout.clone(), path.clone()));
-            let existing_blob = if new.kind == EntryKind::Dir {
+            let existing_blob = if new.is_dir() {
                 None
             } else {
                 self.tree.get_blob(&path).map(ToOwned::to_owned)
@@ -450,7 +441,7 @@ impl MasterKernel {
         }
 
         // Need file/symlink bytes from the announcing peer.
-        let want_hash = new.content_hash;
+        let want_hash = new.content_hash();
         self.pending_bulks.insert(
             (peer, checkout.clone(), path.clone()),
             PendingBulk {
@@ -490,7 +481,7 @@ impl MasterKernel {
         let Some(entry) = self.pending_bulks.remove(&key) else {
             // Idempotent accept if live already matches want_hash.
             if let Some(live) = self.tree.get_meta(&path) {
-                if live.kind != EntryKind::Dir && live.content_hash == want_hash {
+                if !live.is_dir() && live.content_hash() == want_hash {
                     out.push(MasterEffect::Send {
                         peer,
                         msg: WireMsg::CasAccept {
@@ -511,8 +502,8 @@ impl MasterKernel {
             return;
         };
 
-        if entry.new.content_hash != want_hash
-            || bytes.len() as u64 != entry.new.size
+        if entry.new.content_hash() != want_hash
+            || bytes.len() as u64 != entry.new.size()
             || hash_bytes(&bytes) != want_hash
         {
             out.push(Self::err(
@@ -536,7 +527,7 @@ impl MasterKernel {
             }
             let live = self.tree.get_meta(&path).cloned();
             if let CasDecision::Reject { current } =
-                decide_cas(live.as_ref(), entry.basis, Some(entry.new.kind))
+                decide_cas(live.as_ref(), entry.basis, Some(entry.new.kind()))
             {
                 out.push(MasterEffect::Send {
                     peer,
@@ -548,8 +539,8 @@ impl MasterKernel {
                 });
                 return;
             }
-            if live.as_ref().is_some_and(|m| m.kind == EntryKind::Dir)
-                && entry.new.kind != EntryKind::Dir
+            if live.as_ref().is_some_and(FileMetadata::is_dir)
+                && !entry.new.is_dir()
                 && self.tree.has_children(&path)
             {
                 out.push(MasterEffect::Send {
@@ -628,7 +619,7 @@ impl MasterKernel {
             });
             return;
         }
-        if current.as_ref().is_some_and(|m| m.kind == EntryKind::Dir)
+        if current.as_ref().is_some_and(FileMetadata::is_dir)
             && self.tree.has_children(&path)
         {
             out.push(MasterEffect::Send {
@@ -683,18 +674,9 @@ impl MasterKernel {
             out.push(Self::err(peer, Some(checkout), Some(from), "invalid_rename"));
             return;
         }
-        if !to_new.is_valid() {
-            out.push(Self::err(
-                peer,
-                Some(checkout),
-                Some(to),
-                "invalid_metadata",
-            ));
-            return;
-        }
         let current_to = self.tree.get_meta(&to).cloned();
         if let CasDecision::Reject { current } =
-            decide_cas(current_to.as_ref(), None, Some(to_new.kind))
+            decide_cas(current_to.as_ref(), None, Some(to_new.kind()))
         {
             out.push(MasterEffect::Send {
                 peer,
@@ -732,8 +714,8 @@ impl MasterKernel {
             return;
         }
         let prev_from = current_from.expect("rename CAS accepted live from");
-        if prev_from.kind != to_new.kind
-            || (to_new.kind != EntryKind::Dir && prev_from.content_hash != to_new.content_hash)
+        if prev_from.kind() != to_new.kind()
+            || (!to_new.is_dir() && prev_from.content_hash() != to_new.content_hash())
         {
             out.push(MasterEffect::Send {
                 peer,
@@ -751,7 +733,7 @@ impl MasterKernel {
         self.tree.ensure_ancestors(&to, &CanonicalPath::root());
         self.tree.rename_subtree(&from, &to, to_new.clone());
 
-        let moved_under_to = if to_new.kind == EntryKind::Dir {
+        let moved_under_to = if to_new.is_dir() {
             let mut entries = self.tree.entries_under(&to);
             entries.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
             entries
@@ -840,7 +822,7 @@ impl MasterKernel {
             return;
         }
         if let (Some(meta), Some(bytes)) = (self.tree.get_meta(&path), self.tree.get_blob(&path)) {
-            if meta.kind != EntryKind::Dir && meta.content_hash == want_hash {
+            if !meta.is_dir() && meta.content_hash() == want_hash {
                 out.push(MasterEffect::Send {
                     peer,
                     msg: WireMsg::BulkBytes {
@@ -956,15 +938,6 @@ impl MasterKernel {
                 return;
             }
         };
-        if !new.is_valid() {
-            out.push(Self::err(
-                peer,
-                Some(checkout),
-                Some(path),
-                "invalid_metadata",
-            ));
-            return;
-        }
         let current = self.tree.get_meta(&path).cloned();
         if current.as_ref() == Some(&new) {
             out.push(MasterEffect::Send {
@@ -978,14 +951,14 @@ impl MasterKernel {
             return;
         }
 
-        let need_bytes = match new.kind {
+        let need_bytes = match new.kind() {
             EntryKind::Dir => false,
             EntryKind::File | EntryKind::Symlink => !current.as_ref().is_some_and(|live| {
-                live.kind == new.kind && live.content_hash == new.content_hash
+                live.kind() == new.kind() && live.content_hash() == new.content_hash()
             }),
         };
         if !need_bytes {
-            let blob = if new.kind == EntryKind::Dir {
+            let blob = if new.is_dir() {
                 None
             } else {
                 self.tree.get_blob(&path).map(ToOwned::to_owned)
@@ -1010,7 +983,7 @@ impl MasterKernel {
             return;
         }
 
-        let want_hash = new.content_hash;
+        let want_hash = new.content_hash();
         self.pending_bulks.insert(
             (peer, checkout.clone(), path.clone()),
             PendingBulk {
@@ -1065,7 +1038,7 @@ impl MasterKernel {
             });
             return;
         };
-        if prev.kind == EntryKind::Dir && !recursive && self.tree.has_children(&path) {
+        if prev.is_dir() && !recursive && self.tree.has_children(&path) {
             out.push(Self::err(peer, Some(checkout), Some(path), "dir_not_empty"));
             return;
         }
@@ -1144,7 +1117,7 @@ impl MasterKernel {
         path: &CanonicalPath,
         prev: &FileMetadata,
     ) -> Vec<(CanonicalPath, FileMetadata)> {
-        if prev.kind != EntryKind::Dir {
+        if !prev.is_dir() {
             return Vec::new();
         }
         let has_narrower = self.sessions.iter().any(|(p, s)| {
@@ -1173,7 +1146,7 @@ impl MasterKernel {
                 if origin == Some((*peer, ck)) || !central.covers(path) {
                     continue;
                 }
-                if path == central && new.kind == EntryKind::Dir {
+                if path == central && new.is_dir() {
                     continue;
                 }
                 out.push(MasterEffect::Send {
@@ -1211,7 +1184,7 @@ impl MasterKernel {
                             basis: file_node(prev),
                         },
                     });
-                } else if path.covers(central) && prev.kind == EntryKind::Dir {
+                } else if path.covers(central) && prev.is_dir() {
                     for (entry_path, entry_meta) in narrower_entries {
                         if central.covers(entry_path) && entry_path != central {
                             out.push(MasterEffect::Send {
@@ -1268,11 +1241,7 @@ impl MasterKernel {
 
     fn has_non_dir_ancestor(&self, path: &CanonicalPath) -> bool {
         path.ancestors().any(|anc| {
-            anc.as_str() != "/"
-                && self
-                    .tree
-                    .get_meta(&anc)
-                    .is_some_and(|m| m.kind != EntryKind::Dir)
+            anc.as_str() != "/" && self.tree.get_meta(&anc).is_some_and(|m| !m.is_dir())
         })
     }
 

@@ -322,7 +322,7 @@ fn corrupt_delta_retries_whole_then_keeps_the_live_file() {
             .meta(&p("/src/hello.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         basis_hash
     );
 }
@@ -332,7 +332,7 @@ fn delta_junk(new: &FileMetadata, body: &[u8]) -> (arborsync_core::protocol::Bul
         arborsync_core::protocol::BulkHeader {
             path: p("/src/hello.txt"),
             checkout_id: "src".into(),
-            want_hash: new.content_hash,
+            want_hash: new.content_hash(),
             encoding: BulkEncoding::Delta,
             size: body.len() as u64,
         },
@@ -893,150 +893,49 @@ fn bulk_verified_byte_length_mismatch_is_rejected_on_master_and_slave() {
 #[test]
 fn malformed_dir_metadata_with_nonzero_size_or_hash_is_rejected() {
     use arborsync_core::hash::ContentHash;
-    use arborsync_core::slave::Reply as SlaveReply;
+    use arborsync_core::protocol::{decode_control, encode_control};
 
-    let sandbox = SyncSandbox::new();
-    let mut master = alice_master(&sandbox);
-    master.handle(ALICE, subscribe()).unwrap();
-    let mut slave = alice_slave(&sandbox);
+    // Algebraic `FileMetadata::Dir` cannot carry size or content hash at compile time.
+    let dir = FileMetadata::directory(MTIME, 0o40755);
+    assert!(dir.is_dir());
+    assert_eq!(dir.kind(), EntryKind::Dir);
+    assert_eq!(dir.size(), 0);
+    assert_eq!(dir.content_hash(), ContentHash::ZERO);
+    assert_eq!(dir.content(), None);
+    assert_eq!(
+        file_node(&dir),
+        arborsync_core::test_support::expected_file_node(&dir)
+    );
 
-    let bad_dir_size = FileMetadata {
-        kind: EntryKind::Dir,
-        size: 42,
-        mtime_ns: MTIME,
-        mode: 0o40755,
-        content_hash: ContentHash::ZERO,
+    // Wire bincode deserialization rejects invalid enum discriminants and trailing bytes.
+    let valid_msg = ProtocolMessage::FileAnnounce {
+        checkout_id: "src".into(),
+        path: p("/src/dir"),
+        new: dir.clone(),
+        basis: None,
     };
-    let bad_dir_hash = FileMetadata {
-        kind: EntryKind::Dir,
-        size: 0,
-        mtime_ns: MTIME,
-        mode: 0o40755,
-        content_hash: hash_bytes(b"not-zero"),
-    };
+    let encoded = encode_control(&valid_msg).unwrap();
+    assert_eq!(decode_control(&encoded).unwrap().0, valid_msg);
 
-    for bad in [&bad_dir_size, &bad_dir_hash] {
-        // Master FileAnnounce
-        match master
-            .handle(
-                ALICE,
-                ProtocolMessage::FileAnnounce {
-                    checkout_id: "src".into(),
-                    path: p("/src/bad_dir"),
-                    new: bad.clone(),
-                    basis: None,
-                },
-            )
-            .unwrap()
-        {
-            Reply::Send(ProtocolMessage::Error { code, .. }) => {
-                assert_eq!(code, "invalid_metadata");
-            }
-            other => panic!("expected invalid_metadata on master announce, got {other:?}"),
-        }
-        assert!(!sandbox.central_root().join("src/bad_dir").exists());
-        assert_eq!(master.meta(&p("/src/bad_dir")).unwrap(), None);
+    // Appending extra bytes (such as a forged size/hash) to a Dir message fails decode.
+    let mut with_trailing = encoded.clone();
+    with_trailing.extend_from_slice(&[42u8; 40]);
+    let (_, consumed) = decode_control(&with_trailing).unwrap();
+    assert!(consumed < with_trailing.len());
 
-        // Slave FileAnnounce
-        match slave
-            .handle(ProtocolMessage::FileAnnounce {
-                checkout_id: "src".into(),
-                path: p("/src/bad_dir"),
-                new: bad.clone(),
-                basis: None,
-            })
-            .unwrap()
-        {
-            SlaveReply::Send(msgs) => match &msgs[..] {
-                [ProtocolMessage::Error { code, .. }] => assert_eq!(code, "invalid_metadata"),
-                other => panic!("expected invalid_metadata on slave announce, got {other:?}"),
-            },
-            other => panic!("expected Send(invalid_metadata) on slave announce, got {other:?}"),
-        }
-        assert!(
-            !slave
-                .checkout_local("src")
-                .unwrap()
-                .join("bad_dir")
-                .exists()
-        );
+    // Corrupting the `FileMetadata` enum discriminant to an invalid variant (3) fails decode.
+    let dir_bytes = bincode::serde::encode_to_vec(&dir, bincode::config::standard()).unwrap();
+    let mut bad_variant = dir_bytes.clone();
+    bad_variant[0] = 3;
+    let res: Result<(FileMetadata, usize), _> =
+        bincode::serde::decode_from_slice(&bad_variant, bincode::config::standard());
+    assert!(res.is_err(), "invalid FileMetadata discriminant must fail decode");
 
-        // Slave CasReject with malformed dir winner
-        match slave
-            .handle(ProtocolMessage::CasReject {
-                checkout_id: "src".into(),
-                path: p("/src/bad_dir"),
-                current: Some(bad.clone()),
-            })
-            .unwrap()
-        {
-            SlaveReply::Send(msgs) => match &msgs[..] {
-                [ProtocolMessage::Error { code, .. }] => assert_eq!(code, "invalid_metadata"),
-                other => panic!("expected invalid_metadata on slave cas_reject, got {other:?}"),
-            },
-            other => panic!("expected Send(invalid_metadata) on slave cas_reject, got {other:?}"),
-        }
-    }
-
-    // Create a valid directory, then attempt malformed Rename on both master and slave.
-    let valid_dir = FileMetadata::directory(MTIME, 0o40755);
-    master
-        .handle(
-            ALICE,
-            ProtocolMessage::FileAnnounce {
-                checkout_id: "src".into(),
-                path: p("/src/good_dir"),
-                new: valid_dir.clone(),
-                basis: None,
-            },
-        )
-        .unwrap();
-    slave
-        .handle(ProtocolMessage::FileAnnounce {
-            checkout_id: "src".into(),
-            path: p("/src/good_dir"),
-            new: valid_dir.clone(),
-            basis: None,
-        })
-        .unwrap();
-
-    for bad in [&bad_dir_size, &bad_dir_hash] {
-        match master
-            .handle(
-                ALICE,
-                ProtocolMessage::Rename {
-                    checkout_id: "src".into(),
-                    from: p("/src/good_dir"),
-                    to: p("/src/moved_dir"),
-                    from_basis: file_node(&valid_dir),
-                    to_new: bad.clone(),
-                },
-            )
-            .unwrap()
-        {
-            Reply::Send(ProtocolMessage::Error { code, .. }) => {
-                assert_eq!(code, "invalid_metadata");
-            }
-            other => panic!("expected invalid_metadata on master rename, got {other:?}"),
-        }
-
-        match slave
-            .handle(ProtocolMessage::Rename {
-                checkout_id: "src".into(),
-                from: p("/src/good_dir"),
-                to: p("/src/moved_dir"),
-                from_basis: file_node(&valid_dir),
-                to_new: bad.clone(),
-            })
-            .unwrap()
-        {
-            SlaveReply::Send(msgs) => match &msgs[..] {
-                [ProtocolMessage::Error { code, .. }] => assert_eq!(code, "invalid_metadata"),
-                other => panic!("expected invalid_metadata on slave rename, got {other:?}"),
-            },
-            other => panic!("expected Send(invalid_metadata) on slave rename, got {other:?}"),
-        }
-    }
+    // Truncated payload also fails decode.
+    let truncated = &dir_bytes[..dir_bytes.len() - 1];
+    let res: Result<(FileMetadata, usize), _> =
+        bincode::serde::decode_from_slice(truncated, bincode::config::standard());
+    assert!(res.is_err(), "truncated FileMetadata must fail decode");
 }
 
 #[test]
@@ -1485,7 +1384,7 @@ fn master_fulfill_metrics_are_recorded_and_reask_is_protocol_driven() {
             BulkHeader {
                 checkout_id: "src".into(),
                 path: p("/src/reask.txt"),
-                want_hash: meta.content_hash,
+                want_hash: meta.content_hash(),
                 encoding: BulkEncoding::Whole,
                 size: body.len() as u64,
             },

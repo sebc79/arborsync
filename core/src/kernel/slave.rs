@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hash::{ContentHash, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node};
-use crate::meta::{EntryKind, FileMetadata, hash_bytes};
+use crate::meta::{FileMetadata, hash_bytes};
 use crate::path::{CanonicalPath, join_central};
 use crate::reconcile::{TreeAuthority, WalkAction, decide_under};
 use crate::recovery::{EpochId, prefixes_overlap};
@@ -78,7 +78,7 @@ impl CheckoutState {
 
     fn record_last_synced(&mut self, path: CanonicalPath, meta: &FileMetadata) {
         self.last_synced
-            .insert(path, (file_node(meta), Some(meta.content_hash)));
+            .insert(path, (file_node(meta), Some(meta.content_hash())));
     }
 
     fn purge_last_synced_under(&mut self, prefix: &CanonicalPath) {
@@ -123,14 +123,13 @@ impl CheckoutState {
     fn sidecar_divergent_descendants(&mut self, dir: &CanonicalPath) {
         let entries = self.disk.entries_under(dir);
         for (p, m) in entries {
-            if &p == dir || m.kind == EntryKind::Dir {
+            if &p == dir || m.is_dir() {
                 continue;
             }
             let synced = self.last_synced.get(&p).copied();
             let live_node = file_node(&m);
-            let unchanged = synced.is_some_and(|(sn, sc)| {
-                sn == live_node || sc == Some(m.content_hash)
-            });
+            let unchanged =
+                synced.is_some_and(|(sn, sc)| sn == live_node || sc == Some(m.content_hash()));
             if !unchanged {
                 if let Some(bytes) = self.disk.get_blob(&p) {
                     self.sidecars.push(Sidecar {
@@ -147,11 +146,11 @@ impl CheckoutState {
         let Some(local) = self.disk.get_meta(path).cloned() else {
             return;
         };
-        if local.kind == EntryKind::Dir {
+        if local.is_dir() {
             self.sidecar_divergent_descendants(path);
             return;
         }
-        if incoming_hash == Some(local.content_hash) {
+        if incoming_hash == Some(local.content_hash()) {
             return;
         }
         if let Some(bytes) = self.disk.get_blob(path) {
@@ -363,13 +362,13 @@ impl SlaveKernel {
         let Some(c) = self.checkouts.get_mut(&checkout) else {
             return;
         };
-        if !c.central.covers(&path) || !meta.is_valid() {
+        if !c.central.covers(&path) {
             return;
         }
         if has_non_dir_ancestor(&c.disk, &path) {
             return;
         }
-        if path == c.central && meta.kind != EntryKind::Dir {
+        if path == c.central && !meta.is_dir() {
             return;
         }
         let central = c.central.clone();
@@ -522,8 +521,8 @@ impl SlaveKernel {
         let Some(prev_from) = c.disk.get_meta(&from).cloned() else {
             return;
         };
-        if prev_from.kind != to_new.kind
-            || (to_new.kind != EntryKind::Dir && prev_from.content_hash != to_new.content_hash)
+        if prev_from.kind() != to_new.kind()
+            || (!to_new.is_dir() && prev_from.content_hash() != to_new.content_hash())
         {
             return;
         }
@@ -697,9 +696,10 @@ impl SlaveKernel {
         let action = if from_restore {
             if local.as_ref().is_some_and(|l| file_node(l) == file_node(&new)) {
                 ReplicaAction::NoopRefresh
-            } else if local.as_ref().is_some_and(|l| {
-                l.kind == new.kind && l.content_hash == new.content_hash
-            }) {
+            } else if local
+                .as_ref()
+                .is_some_and(|l| l.kind() == new.kind() && l.content_hash() == new.content_hash())
+            {
                 ReplicaAction::ApplyMetaOnly
             } else {
                 ReplicaAction::Apply
@@ -716,7 +716,7 @@ impl SlaveKernel {
             }
             ReplicaAction::ApplyMetaOnly => {
                 c.pending_pulls.remove(&path);
-                let blob = if new.kind == EntryKind::Dir {
+                let blob = if new.is_dir() {
                     None
                 } else {
                     c.disk.get_blob(&path).map(ToOwned::to_owned)
@@ -735,7 +735,7 @@ impl SlaveKernel {
                 }
             }
             ReplicaAction::Apply | ReplicaAction::SidecarThenApply => {
-                if new.kind == EntryKind::Dir {
+                if new.is_dir() {
                     c.pending_pulls.remove(&path);
                     if !from_restore && action == ReplicaAction::SidecarThenApply {
                         c.sidecar_if_content_differs(&path, None);
@@ -753,7 +753,7 @@ impl SlaveKernel {
                         });
                     }
                 } else {
-                    let want_hash = new.content_hash;
+                    let want_hash = new.content_hash();
                     c.pending_pulls.insert(
                         path.clone(),
                         PendingPull {
@@ -793,8 +793,8 @@ impl SlaveKernel {
         let Some(pull) = c.pending_pulls.remove(&path) else {
             return;
         };
-        if pull.new.content_hash != want_hash
-            || bytes.len() as u64 != pull.new.size
+        if pull.new.content_hash() != want_hash
+            || bytes.len() as u64 != pull.new.size()
             || hash_bytes(&bytes) != want_hash
         {
             return;
@@ -808,11 +808,11 @@ impl SlaveKernel {
         if !pull.from_restore {
             let action = decide_incoming(local.as_ref(), pull.basis, &pull.new);
             if action == ReplicaAction::SidecarThenApply {
-                c.sidecar_if_content_differs(&path, Some(pull.new.content_hash));
+                c.sidecar_if_content_differs(&path, Some(pull.new.content_hash()));
             }
         }
 
-        if local.as_ref().is_some_and(|l| l.kind == EntryKind::Dir) {
+        if local.as_ref().is_some_and(FileMetadata::is_dir) {
             c.purge_last_synced_under(&path);
         }
         let created_ancs = c.ensure_synced_ancestors(&path);
@@ -868,7 +868,7 @@ impl SlaveKernel {
                 c.purge_last_synced_under(&path);
             }
             DeleteAction::Remove => {
-                if !from_restore && local.as_ref().is_some_and(|l| l.kind == EntryKind::Dir) {
+                if !from_restore && local.as_ref().is_some_and(FileMetadata::is_dir) {
                     c.sidecar_divergent_descendants(&path);
                 }
                 c.disk.delete_prefix(&path);
@@ -923,14 +923,14 @@ impl SlaveKernel {
             }
             RenameAction::Apply => {
                 let to_differs = to_local.as_ref().is_some_and(|l| {
-                    l.kind != to_new.kind
-                        || (to_new.kind != EntryKind::Dir && l.content_hash != to_new.content_hash)
+                    l.kind() != to_new.kind()
+                        || (!to_new.is_dir() && l.content_hash() != to_new.content_hash())
                 });
                 if to_differs {
-                    c.sidecar_if_content_differs(&to, Some(to_new.content_hash));
+                    c.sidecar_if_content_differs(&to, Some(to_new.content_hash()));
                 }
                 let remapped_synced: Vec<(CanonicalPath, (FileNode, Option<ContentHash>))> =
-                    if to_new.kind == EntryKind::Dir {
+                    if to_new.is_dir() {
                         c.last_synced
                             .iter()
                             .filter(|(p, _)| from.covers(p) && *p != &from)
@@ -964,7 +964,7 @@ impl SlaveKernel {
                     c.index.delete_prefix(&from);
                     c.purge_last_synced_under(&from);
                 }
-                if to_new.kind == EntryKind::Dir {
+                if to_new.is_dir() {
                     if to_local.is_some() {
                         c.sidecar_if_content_differs(&to, None);
                     }
@@ -984,7 +984,7 @@ impl SlaveKernel {
                         msg: WireMsg::DirListRequest { checkout, path: to },
                     });
                 } else {
-                    let want_hash = to_new.content_hash;
+                    let want_hash = to_new.content_hash();
                     c.pending_pulls.insert(
                         to.clone(),
                         PendingPull {
@@ -1021,7 +1021,7 @@ impl SlaveKernel {
                     .disk
                     .get_meta(&path)
                     .filter(|m| file_node(m) == node)
-                    .map(|m| m.content_hash);
+                    .map(FileMetadata::content_hash);
                 c.last_synced.insert(path, (node, hash));
             }
             None => {
@@ -1059,7 +1059,7 @@ impl SlaveKernel {
         match current {
             Some(master_meta) => {
                 self.on_incoming_announce(checkout.clone(), path.clone(), master_meta.clone(), None, out);
-                if master_meta.kind == EntryKind::Dir {
+                if master_meta.is_dir() {
                     out.push(SlaveEffect::Send {
                         msg: WireMsg::DirListRequest { checkout, path },
                     });
@@ -1079,7 +1079,7 @@ impl SlaveKernel {
                 match action {
                     DeleteAction::AlreadyGone => c.purge_last_synced_under(&path),
                     DeleteAction::Remove => {
-                        if local.as_ref().is_some_and(|l| l.kind == EntryKind::Dir) {
+                        if local.as_ref().is_some_and(FileMetadata::is_dir) {
                             c.sidecar_divergent_descendants(&path);
                         }
                         c.disk.delete_prefix(&path);
@@ -1108,7 +1108,7 @@ impl SlaveKernel {
             return;
         };
         if let (Some(meta), Some(bytes)) = (c.disk.get_meta(&path), c.disk.get_blob(&path)) {
-            if meta.kind != EntryKind::Dir && meta.content_hash == want_hash {
+            if !meta.is_dir() && meta.content_hash() == want_hash {
                 out.push(SlaveEffect::Send {
                     msg: WireMsg::BulkBytes {
                         checkout,
@@ -1263,7 +1263,7 @@ impl SlaveKernel {
             match action {
                 WalkAction::Matched => {
                     if let (Some(c), Some(meta)) = (self.checkouts.get_mut(&checkout), local_meta) {
-                        if meta.kind != EntryKind::Dir {
+                        if !meta.is_dir() {
                             c.record_last_synced(child_path, &meta);
                         }
                     }
@@ -1282,7 +1282,7 @@ impl SlaveKernel {
                             let c = self.checkouts.get_mut(&checkout).unwrap();
                             let from_restore = authority == TreeAuthority::Restore;
                             if !from_restore
-                                && local_meta.as_ref().is_some_and(|m| m.kind != EntryKind::Dir)
+                                && local_meta.as_ref().is_some_and(|m| !m.is_dir())
                             {
                                 c.sidecar_if_content_differs(&child_path, None);
                             }
@@ -1428,7 +1428,7 @@ impl SlaveKernel {
                         msg: WireMsg::RequestBytes {
                             checkout: ck.clone(),
                             path: path.clone(),
-                            want_hash: pull.new.content_hash,
+                            want_hash: pull.new.content_hash(),
                         },
                     });
                 }
@@ -1493,10 +1493,6 @@ impl SlaveKernel {
 }
 
 fn has_non_dir_ancestor(tree: &MerkleTree, path: &CanonicalPath) -> bool {
-    path.ancestors().any(|anc| {
-        anc.as_str() != "/"
-            && tree
-                .get_meta(&anc)
-                .is_some_and(|m| m.kind != EntryKind::Dir)
-    })
+    path.ancestors()
+        .any(|anc| anc.as_str() != "/" && tree.get_meta(&anc).is_some_and(|m| !m.is_dir()))
 }

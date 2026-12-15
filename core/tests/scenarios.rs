@@ -53,7 +53,7 @@ fn reserved_sidecar_dirs_stay_off_the_index() {
     slave.rescan("src").unwrap();
 
     assert_eq!(
-        master.meta(&p("/keep.txt")).unwrap().unwrap().content_hash,
+        master.meta(&p("/keep.txt")).unwrap().unwrap().content_hash(),
         hash_bytes(b"keep")
     );
     assert_eq!(master.meta(&p("/.arborsync-tmp/scratch")).unwrap(), None);
@@ -66,7 +66,7 @@ fn reserved_sidecar_dirs_stay_off_the_index() {
             .meta("src", &p("/src/keep.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"keep")
     );
     assert_eq!(
@@ -145,7 +145,7 @@ fn same_slave_src_and_root_apply_independently() {
     match &announced[..] {
         [ProtocolMessage::FileAnnounce { path, new, .. }] => {
             assert_eq!(path, &p("/src/hello.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"src-only"));
+            assert_eq!(new.content_hash(), hash_bytes(b"src-only"));
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
     }
@@ -264,7 +264,7 @@ fn cas_reject_sidecars_loser_then_live_path_is_the_winner() {
             .unwrap(),
     ) {
         ProtocolMessage::CasReject { current, .. } => {
-            assert_eq!(current.unwrap().content_hash, winner_hash)
+            assert_eq!(current.unwrap().content_hash(), winner_hash)
         }
         other => panic!("expected CasReject, got {other:?}"),
     }
@@ -327,8 +327,7 @@ fn incoming_announce_sidecars_when_content_differs_and_meta_only_does_not() {
     assert_eq!(std::fs::read(local.join("hello.txt")).unwrap(), remote);
 
     let live = slave.meta("src", &p("/src/hello.txt")).unwrap().unwrap();
-    let mut incoming = live.clone();
-    incoming.mode = 0o100755;
+    let incoming = live.clone().with_mode(0o100755);
     assert!(
         slave_msgs(
             slave
@@ -349,7 +348,7 @@ fn incoming_announce_sidecars_when_content_differs_and_meta_only_does_not() {
             .meta("src", &p("/src/hello.txt"))
             .unwrap()
             .unwrap()
-            .mode,
+            .mode(),
         0o100755
     );
 }
@@ -385,7 +384,7 @@ fn inflight_echo_survives_mtime_only_then_a_real_edit_announces() {
     let disk = collect_from_path(&local.join("hello.txt"))
         .unwrap()
         .unwrap();
-    assert_eq!(disk.content_hash, hash);
+    assert_eq!(disk.content_hash(), hash);
     assert_ne!(file_node(&disk), applied_node);
     assert!(
         slave
@@ -405,7 +404,7 @@ fn inflight_echo_survives_mtime_only_then_a_real_edit_announces() {
             },
         ] => {
             assert_eq!(path, &p("/src/hello.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"edited"));
+            assert_eq!(new.content_hash(), hash_bytes(b"edited"));
             assert_eq!(*basis, Some(applied_node));
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
@@ -534,7 +533,7 @@ fn master_rescan_fans_out_a_file_the_watcher_never_saw() {
     let pushed = master.poll(BACKUP);
     let announced = pushed.iter().find_map(|msg| match msg {
         ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/missed.txt") => {
-            Some(new.content_hash)
+            Some(new.content_hash())
         }
         _ => None,
     });
@@ -582,7 +581,7 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
             .meta("src", &p("/src/leftover.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"mine")
     );
     assert_eq!(
@@ -634,7 +633,7 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
         ] => {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, &p("/src/leftover.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"mine"));
+            assert_eq!(new.content_hash(), hash_bytes(b"mine"));
             assert_eq!(*basis, None);
         }
         other => panic!("expected create FileAnnounce, got {other:?}"),
@@ -667,7 +666,7 @@ fn slave_can_cas_a_new_directory_and_later_delete_it() {
         panic!("expected FileAnnounce");
     };
     assert_eq!(path, p("/src/nested"));
-    assert_eq!(new.kind, EntryKind::Dir);
+    assert_eq!(new.kind(), EntryKind::Dir);
     assert_eq!(basis, None);
 
     match master_msg(
@@ -820,7 +819,7 @@ fn same_window_rename_is_one_message_and_moves_central() {
     assert_eq!(from, p("/src/old.txt"));
     assert_eq!(to, p("/src/new.txt"));
     assert_eq!(from_basis, file_node(&new));
-    assert_eq!(to_new.content_hash, hash_bytes(b"moved"));
+    assert_eq!(to_new.content_hash(), hash_bytes(b"moved"));
 
     match master
         .handle(
@@ -955,7 +954,7 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
     else {
         panic!("expected FileAnnounce");
     };
-    assert_eq!(as_dir.kind, EntryKind::Dir);
+    assert_eq!(as_dir.kind(), EntryKind::Dir);
     assert_eq!(basis, Some(file_node(&new)));
 
     match master_msg(
@@ -1017,7 +1016,7 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
         backup.last_synced("src", &path).unwrap(),
         Some(file_node(&as_dir))
     );
-    assert!(!conflict_sidecar_path(&backup_src, &path, &new.content_hash).exists());
+    assert!(!conflict_sidecar_path(&backup_src, &path, &new.content_hash()).exists());
 }
 
 fn drive_slave_master(

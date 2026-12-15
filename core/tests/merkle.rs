@@ -37,13 +37,10 @@ fn file_node_does_not_hash_the_path() {
 
 #[test]
 fn file_node_changes_when_mtime_or_mode_changes() {
-    let mut meta = sample_file();
+    let meta = sample_file();
     let base = file_node(&meta);
-    meta.mtime_ns += 1;
-    assert_ne!(file_node(&meta), base);
-    meta.mtime_ns -= 1;
-    meta.mode = 0o100755;
-    assert_ne!(file_node(&meta), base);
+    assert_ne!(file_node(&meta.clone().with_mtime(meta.mtime_ns() + 1)), base);
+    assert_ne!(file_node(&meta.with_mode(0o100755)), base);
 }
 
 #[test]
@@ -94,6 +91,6 @@ fn dir_node_distinguishes_a_file_child_from_a_directory_child() {
 #[test]
 fn dir_metadata_content_hash_is_not_the_dir_node() {
     let meta = FileMetadata::directory(0, 0o040755);
-    assert_eq!(meta.content_hash, ContentHash::ZERO);
+    assert_eq!(meta.content_hash(), ContentHash::ZERO);
     assert_ne!(empty_dir_node(), DirNode::ZERO);
 }

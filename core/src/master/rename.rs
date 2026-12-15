@@ -6,7 +6,7 @@ use crate::hash::FileNode;
 use crate::hashing::HashPlan;
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::{self, EntryKind, FileMetadata};
+use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::ProtocolMessage;
 use crate::storage::CheckoutId;
@@ -57,22 +57,13 @@ impl Master {
                 format!("cannot rename {} to {}", from.as_str(), to.as_str()),
             )));
         }
-        if !to_new.is_valid() {
-            return Ok(Reply::Send(ProtocolMessage::error(
-                "invalid_metadata",
-                format!(
-                    "{}: directory must have zero size and zero hash",
-                    to.as_str()
-                ),
-            )));
-        }
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &from);
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &to);
 
         let current_from = self.meta(&from)?;
         let current_to = self.meta(&to)?;
         if let CasDecision::Reject { current } =
-            decide_cas(current_to.as_ref(), None, Some(to_new.kind))
+            decide_cas(current_to.as_ref(), None, Some(to_new.kind()))
         {
             return Ok(Reply::Send(ProtocolMessage::CasReject {
                 checkout_id,
@@ -97,10 +88,8 @@ impl Master {
             }));
         }
         let from_previous = current_from.expect("from CAS accepted a live path");
-        let content_matches = to_new.kind == from_previous.kind
-            && (to_new.kind == EntryKind::Dir
-                || (to_new.content_hash == from_previous.content_hash
-                    && to_new.size == from_previous.size));
+        let content_matches =
+            to_new.kind() == from_previous.kind() && to_new.content() == from_previous.content();
         if !content_matches {
             return Ok(Reply::Send(ProtocolMessage::CasReject {
                 checkout_id,
@@ -142,14 +131,14 @@ impl Master {
 
         let mut keys: HashSet<InterestKey> = self.roster.interested(from).into_iter().collect();
         keys.extend(self.roster.interested(to));
-        if from_previous.kind == EntryKind::Dir {
+        if from_previous.is_dir() {
             keys.extend(self.roster.interested_under(from));
         }
-        if to_new.kind == EntryKind::Dir {
+        if to_new.is_dir() {
             keys.extend(self.roster.interested_under(to));
         }
 
-        let need_from_tree = from_previous.kind == EntryKind::Dir
+        let need_from_tree = from_previous.is_dir()
             && keys.iter().any(|key| {
                 !origin.committed(key)
                     && self.roster.central_of(key).is_some_and(|central| {
@@ -172,7 +161,7 @@ impl Master {
         self.index_ancestors(to)?;
         self.rename_index(from, to, to_new, index::LastSynced::AdoptLeaf)?;
 
-        let need_to_tree = to_new.kind == EntryKind::Dir
+        let need_to_tree = to_new.is_dir()
             && keys.iter().any(|key| {
                 !origin.committed(key)
                     && self.roster.central_of(key).is_some_and(|central| {
@@ -202,9 +191,8 @@ impl Master {
             let checkout_id = key.checkout.as_str().to_string();
             let covers_from = central.covers(from);
             let covers_to = central.covers(to);
-            let from_covers_central =
-                from_previous.kind == EntryKind::Dir && from.covers(&central);
-            let to_covers_central = to_new.kind == EntryKind::Dir && to.covers(&central);
+            let from_covers_central = from_previous.is_dir() && from.covers(&central);
+            let to_covers_central = to_new.is_dir() && to.covers(&central);
 
             if covers_from && covers_to && from != &central && to != &central {
                 let payload = Fanout::Rename {
@@ -216,7 +204,7 @@ impl Master {
                 self.roster
                     .push(&key, payload.to_message(checkout_id, from));
             } else if (covers_from && !covers_to) || from_covers_central {
-                if from_previous.kind == EntryKind::Dir {
+                if from_previous.is_dir() {
                     for (entry_path, entry_meta) in &from_entries {
                         if central.covers(entry_path)
                             && entry_path != &central
@@ -243,7 +231,7 @@ impl Master {
                     );
                 }
             } else if (!covers_from && covers_to) || to_covers_central {
-                if to_new.kind == EntryKind::Dir {
+                if to_new.is_dir() {
                     for (entry_path, entry_meta) in &to_entries {
                         if central.covers(entry_path) && !path_is_reserved(&central, entry_path) {
                             self.roster.push(
@@ -321,14 +309,12 @@ impl Master {
             }
             meta::Collected::Skipped => return Ok(HashPlan::default()),
         };
-        if self.inflight.consume_if_echo(&to, &found.content_hash) {
+        if self.inflight.consume_if_echo(&to, &found.content_hash()) {
             return Ok(HashPlan::default());
         }
-        let same_content = found.kind == from_previous.kind
-            && (found.kind == EntryKind::Dir
-                || (found.content_hash == from_previous.content_hash
-                    && found.size == from_previous.size));
-        let dir_matches = if from_present && found.kind == EntryKind::Dir {
+        let same_content =
+            found.kind() == from_previous.kind() && found.content() == from_previous.content();
+        let dir_matches = if from_present && found.is_dir() {
             found == from_previous && self.dir_index_matches_disk(&from, &host_to)?
         } else {
             true
@@ -341,7 +327,7 @@ impl Master {
                 self.note_removed(&from)?;
                 HashPlan::default()
             };
-            let walk = found.kind == EntryKind::Dir;
+            let walk = found.is_dir();
             self.note_present(to.clone(), found)?;
             if walk {
                 plan.append(self.plan_existing_children(&to)?);

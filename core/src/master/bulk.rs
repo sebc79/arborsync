@@ -15,20 +15,16 @@ use super::{
 
 impl FulfillPlan {
     pub fn run(self) -> Result<Reply, MasterError> {
-        match self {
-            Self::Send(msg) => Ok(Reply::Send(msg)),
-            Self::BulkHost {
-                host,
-                checkout_id,
-                path,
-                want_hash,
-                signature,
-            } => match transfer::fulfill_host(checkout_id, path, want_hash, &signature, &host)
-                .map_err(MasterError::io(&host))?
-            {
-                transfer::FulfillOutcome::Bulk(xfer) => Ok(Reply::Bulk(xfer)),
-                transfer::FulfillOutcome::Control(msg) => Ok(Reply::Send(msg)),
-            },
+        let host = match &self {
+            Self::BulkHost { host, .. } => Some(host.clone()),
+            Self::Send(_) => None,
+        };
+        match self.prepare_stream()? {
+            PreparedFulfill::Control(msg) => Ok(Reply::Send(msg)),
+            PreparedFulfill::Bulk(bulk) => Ok(Reply::Bulk(
+                bulk.into_transfer()
+                    .map_err(MasterError::io(host.as_deref().unwrap_or(std::path::Path::new(""))))?,
+            )),
         }
     }
 
@@ -112,12 +108,12 @@ impl Master {
             )?));
         };
         let authority = entry.extra.authority.clone();
-        let entry_kind = entry.new.kind;
+        let entry_kind = entry.new.kind();
         let kind_changed = entry
             .extra
             .previous
             .as_ref()
-            .is_some_and(|prev| prev.kind != entry_kind);
+            .is_some_and(|prev| prev.kind() != entry_kind);
         if let Err(msg) =
             self.recheck_authority(&session.slave, &checkout, &header.path, &authority)
         {
@@ -184,18 +180,19 @@ impl Master {
                         &entry.path,
                         live.as_ref(),
                         basis,
-                        entry.new.kind,
+                        entry.new.kind(),
                     )? {
                         return Ok(Reply::Send(reject));
                     }
                 }
                 self.publish_with(&entry.path, &entry.new, |root| {
-                    apply::install_verified(
+                    apply::install_live(
                         root,
                         &entry.path,
                         &entry.new,
                         live.as_ref(),
-                        verified,
+                        apply::LiveSource::Verified(verified),
+                        None,
                     )
                 })?;
                 self.commit(
@@ -309,15 +306,15 @@ impl Master {
                 continue;
             };
             row.asked_at = now;
-            let kind = row.new.kind;
-            let want_hash = row.new.content_hash;
+            let kind = row.new.kind();
+            let want_hash = row.new.content_hash();
             let checkout_id = row.checkout_id.clone();
             let path = row.path.clone();
             let skip_live = row
                 .extra
                 .previous
                 .as_ref()
-                .is_some_and(|live| live.kind != kind);
+                .is_some_and(|live| live.kind() != kind);
             let host = canonical_to_host(&self.central_root, &path);
             self.status.outbound(
                 Some(&slave),

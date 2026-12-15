@@ -142,10 +142,7 @@ pub fn decide_incoming(
     if basis == Some(live) {
         return ReplicaAction::Apply;
     }
-    if local.kind != new.kind {
-        return ReplicaAction::SidecarThenApply;
-    }
-    if local.content_hash != new.content_hash {
+    if local.kind() != new.kind() || local.content_hash() != new.content_hash() {
         return ReplicaAction::SidecarThenApply;
     }
     ReplicaAction::ApplyMetaOnly
@@ -161,13 +158,10 @@ pub fn decide_master_won_delete(
         return DeleteAction::AlreadyGone;
     };
     let live = file_node(local);
-    if live == basis || last_synced == Some(live) {
+    if live == basis || last_synced == Some(live) || local.is_dir() {
         return DeleteAction::Remove;
     }
-    if local.kind == EntryKind::Dir {
-        return DeleteAction::Remove;
-    }
-    if last_content == Some(local.content_hash) {
+    if last_content == Some(local.content_hash()) {
         return DeleteAction::Remove;
     }
     DeleteAction::SidecarThenRemove
@@ -187,7 +181,7 @@ pub fn decide_rename(
         None => RenameAction::CreateAtTo,
         Some(from) => {
             let live = file_node(from);
-            if live == from_basis || last_synced_from == Some(live) || from.kind == EntryKind::Dir {
+            if live == from_basis || last_synced_from == Some(live) || from.is_dir() {
                 RenameAction::Apply
             } else {
                 RenameAction::SidecarThenApply
@@ -814,18 +808,6 @@ impl Slave {
         let was_pending_pull = self
             .pending_pulls
             .remove(&(checkout_id.clone(), path.clone()));
-        if !new.is_valid() {
-            self.pending.remove(&(checkout_id.clone(), path.clone()));
-            return Ok(HandlePlan::Reply(Reply::Send(vec![
-                ProtocolMessage::error(
-                    "invalid_metadata",
-                    format!(
-                        "{}: directory must have zero size and zero hash",
-                        path.as_str()
-                    ),
-                ),
-            ])));
-        }
         let indexed = self.meta(&checkout_id, &path)?;
         let current = self
             .live_meta(&checkout_id, &path, indexed.as_ref())?
@@ -837,7 +819,7 @@ impl Slave {
         } else {
             basis
         };
-        let keep_strict_descendants = new.kind == EntryKind::Dir;
+        let keep_strict_descendants = new.is_dir();
         match decide_incoming(current.as_ref(), effective_basis, &new) {
             ReplicaAction::NoopRefresh => {
                 self.pending.remove(&(checkout_id.clone(), path.clone()));
@@ -847,12 +829,10 @@ impl Slave {
                     &checkout_id,
                     &path,
                     Some(file_node(&new)),
-                    Some(new.content_hash),
+                    Some(new.content_hash()),
                 )?;
                 self.clear_convergence_cache(&checkout_id);
-                let mut out = self.pump_outbound_to_pending()?;
-                out.extend(self.maybe_emit_convergence_reports()?);
-                Ok(HandlePlan::Reply(Reply::Send(out)))
+                Ok(HandlePlan::Reply(Reply::Send(self.pump_and_report()?)))
             }
             ReplicaAction::ApplyMetaOnly => {
                 self.pending.remove(&(checkout_id.clone(), path.clone()));
@@ -860,12 +840,10 @@ impl Slave {
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 self.apply_meta(&checkout_id, &path, &new, current.as_ref())?;
                 self.clear_convergence_cache(&checkout_id);
-                let mut out = self.pump_outbound_to_pending()?;
-                out.extend(self.maybe_emit_convergence_reports()?);
-                Ok(HandlePlan::Reply(Reply::Send(out)))
+                Ok(HandlePlan::Reply(Reply::Send(self.pump_and_report()?)))
             }
             ReplicaAction::SidecarThenApply => {
-                self.sidecar_local(&checkout_id, &path, current.as_ref(), new.content_hash)?;
+                self.sidecar_local(&checkout_id, &path, current.as_ref(), new.content_hash())?;
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 self.apply_new(&checkout_id, path, new)
@@ -910,19 +888,14 @@ impl Slave {
                 self.clear_convergence_cache(&checkout_id);
             }
             DeleteAction::Remove => {
-                if current
-                    .as_ref()
-                    .is_some_and(|meta| meta.kind == EntryKind::Dir)
-                {
+                if current.as_ref().is_some_and(FileMetadata::is_dir) {
                     self.sidecar_dir_contents(&checkout_id, &path)?;
                 }
                 self.remove_path(&checkout_id, &path, current.as_ref())?;
                 self.clear_convergence_cache(&checkout_id);
             }
         }
-        let mut out = self.pump_outbound_to_pending()?;
-        out.extend(self.maybe_emit_convergence_reports()?);
-        Ok(Reply::Send(out))
+        Ok(Reply::Send(self.pump_and_report()?))
     }
 
     fn on_cas_accept(
@@ -934,16 +907,14 @@ impl Slave {
         let content = match node {
             Some(accepted) => self
                 .meta(checkout_id, path)?
-                .and_then(|local| (file_node(&local) == accepted).then_some(local.content_hash)),
+                .and_then(|local| (file_node(&local) == accepted).then_some(local.content_hash())),
             None => None,
         };
         self.write_last_synced(checkout_id, path, node, content)?;
         self.outbound
             .on_cas_accept(checkout_id, path, node.is_some());
         self.note_recovery_op_finished(checkout_id, path);
-        let mut out = self.pump_outbound_to_pending()?;
-        out.extend(self.maybe_emit_convergence_reports()?);
-        Ok(out)
+        self.pump_and_report()
     }
 
     fn on_cas_reject(
@@ -955,17 +926,6 @@ impl Slave {
         if self.is_inbound_blocked(&checkout_id, &path) {
             let _ = self.outbound.on_cas_reject(&checkout_id, &path);
             return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
-        }
-        if current.as_ref().is_some_and(|winner| !winner.is_valid()) {
-            return Ok(HandlePlan::Reply(Reply::Send(vec![
-                ProtocolMessage::error(
-                    "invalid_metadata",
-                    format!(
-                        "{}: directory must have zero size and zero hash",
-                        path.as_str()
-                    ),
-                ),
-            ])));
         }
         let rejected = self.outbound.on_cas_reject(&checkout_id, &path);
         let mut preserve_recreated = false;
@@ -1001,10 +961,7 @@ impl Slave {
                     Err(_) => {
                         if path != *to {
                             let local_to = self.meta(&checkout_id, to)?;
-                            if local_to
-                                .as_ref()
-                                .is_some_and(|meta| meta.kind == EntryKind::Dir)
-                            {
+                            if local_to.as_ref().is_some_and(FileMetadata::is_dir) {
                                 self.sidecar_dir_contents(&checkout_id, to)?;
                             } else {
                                 self.sidecar_local(
@@ -1041,21 +998,16 @@ impl Slave {
             .live_meta(&checkout_id, &path, indexed.as_ref())?
             .or(indexed);
         if let (Some(local), Some(winner)) = (&local, &current) {
-            self.sidecar_local(&checkout_id, &path, Some(local), winner.content_hash)?;
+            self.sidecar_local(&checkout_id, &path, Some(local), winner.content_hash())?;
         } else if let Some(local) = &local {
             self.sidecar_local(&checkout_id, &path, Some(local), ContentHash::ZERO)?;
         }
-        let keep_strict_descendants = current
-            .as_ref()
-            .is_some_and(|winner| winner.kind == EntryKind::Dir);
+        let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
         self.outbound
             .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
         let plan = match current {
             None => {
-                if local
-                    .as_ref()
-                    .is_some_and(|meta| meta.kind == EntryKind::Dir)
-                {
+                if local.as_ref().is_some_and(FileMetadata::is_dir) {
                     self.sidecar_dir_contents(&checkout_id, &path)?;
                 }
                 self.remove_path(&checkout_id, &path, local.as_ref())?;
@@ -1087,7 +1039,7 @@ impl Slave {
         new: FileMetadata,
     ) -> Result<HandlePlan, SlaveError> {
         let previous = self.meta(checkout_id, &path)?;
-        match new.kind {
+        match new.kind() {
             EntryKind::Dir => Ok(HandlePlan::Reply(self.finish_apply(
                 checkout_id,
                 path,
@@ -1097,11 +1049,11 @@ impl Slave {
             EntryKind::File | EntryKind::Symlink => {
                 let accepted_content = self
                     .live_meta(checkout_id, &path, previous.as_ref())?
-                    .and_then(|meta| (meta.kind != EntryKind::Dir).then_some(meta.content_hash));
+                    .and_then(|meta| meta.content().map(|(_, hash)| hash));
                 let host = self.host_for(checkout_id, &path)?;
-                let skip_live = previous.as_ref().is_some_and(|live| live.kind != new.kind);
-                let want_hash = new.content_hash;
-                let kind = new.kind;
+                let skip_live = previous.as_ref().is_some_and(|live| live.kind() != new.kind());
+                let want_hash = new.content_hash();
+                let kind = new.kind();
                 self.pending.track(
                     (checkout_id.to_string(), path.clone()),
                     checkout_id.into(),
@@ -1145,20 +1097,21 @@ impl Slave {
         self.pending
             .remove(&(checkout_id.to_string(), path.clone()));
         let previous = self.meta(checkout_id, &path)?;
-        if previous
-            .as_ref()
-            .is_some_and(|prev| prev.kind == EntryKind::Dir)
-            && new.kind != EntryKind::Dir
-        {
+        if previous.as_ref().is_some_and(FileMetadata::is_dir) && !new.is_dir() {
             self.sidecar_dir_contents(checkout_id, &path)?;
         }
         self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
-            apply::replace_live(local, relative, &new, body, previous.as_ref())
+            apply::install_live(
+                local,
+                relative,
+                &new,
+                previous.as_ref(),
+                apply::LiveSource::Bytes(body),
+                None,
+            )
         })?;
         self.clear_convergence_cache(checkout_id);
-        let mut out = self.pump_outbound_to_pending()?;
-        out.extend(self.maybe_emit_convergence_reports()?);
-        Ok(Reply::Send(out))
+        Ok(Reply::Send(self.pump_and_report()?))
     }
 
     fn publish_to_checkout(
@@ -1262,14 +1215,14 @@ impl Slave {
         let Some(live) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
             return Ok(());
         };
-        if live.kind == EntryKind::Dir {
+        if live.is_dir() {
             return self.sidecar_dir_contents(checkout_id, path);
         }
-        if agreed == Some(live.content_hash) {
+        if agreed == Some(live.content_hash()) {
             return Ok(());
         }
-        let sidecar = conflict_sidecar_path(&local, path, &live.content_hash);
-        apply::write_sidecar(&host, &sidecar, live.kind)?;
+        let sidecar = conflict_sidecar_path(&local, path, &live.content_hash());
+        apply::write_sidecar(&host, &sidecar, live.kind())?;
         Ok(())
     }
 
@@ -1281,7 +1234,7 @@ impl Slave {
     ) -> Result<(), SlaveError> {
         self.clear_pending_under(checkout_id, path);
         let (local, relative) = self.checkout_target(checkout_id, path)?;
-        apply::remove_live(&local, &relative)?;
+        apply::remove_live(&local, &relative, None)?;
         let ck = self.checkout(checkout_id)?.id.clone();
         self.write_index(&ck, path, None, index::LastSynced::AdoptLeaf)?;
         Ok(())
@@ -1303,7 +1256,7 @@ impl Slave {
         let checkout = self.checkout(checkout_id)?;
         let relative = strip_central(&checkout.central, path)?;
         let live = canonical_to_host(&checkout.local, &relative);
-        let sidecar = conflict_sidecar_path(&checkout.local, path, &previous.content_hash);
+        let sidecar = conflict_sidecar_path(&checkout.local, path, &previous.content_hash());
         match apply::sidecar_if_content_differs(&live, &sidecar, previous, incoming) {
             Ok(()) => Ok(()),
             Err(apply::ApplyError::Io {
@@ -1341,12 +1294,12 @@ impl Slave {
                 else {
                     return Ok(false);
                 };
-                if live.kind == EntryKind::Dir {
+                if live.is_dir() {
                     return Ok(true);
                 }
-                if self.last_synced_content(checkout_id, &child)? != Some(live.content_hash) {
-                    let sidecar = conflict_sidecar_path(&local, &child, &live.content_hash);
-                    apply::write_sidecar(&child_host, &sidecar, live.kind)?;
+                if self.last_synced_content(checkout_id, &child)? != Some(live.content_hash()) {
+                    let sidecar = conflict_sidecar_path(&local, &child, &live.content_hash());
+                    apply::write_sidecar(&child_host, &sidecar, live.kind())?;
                 }
                 Ok(false)
             },

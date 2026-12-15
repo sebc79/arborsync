@@ -7,7 +7,6 @@ use crate::config::LoadedSlave;
 use crate::crawl::STEP_BUDGET;
 use crate::index;
 use crate::merkle::file_node;
-use crate::meta::EntryKind;
 use crate::path::{CanonicalPath, canonical_to_host, is_reserved_root_entry, strip_central};
 use crate::protocol::ProtocolMessage;
 use crate::recovery::{
@@ -652,7 +651,12 @@ impl Slave {
             .write_batch(|batch| {
                 for (path, meta) in &entries {
                     if overwrite_all || !existing.contains(path) {
-                        batch.put_last_synced(ck, path, file_node(meta), Some(meta.content_hash))?;
+                        batch.put_last_synced(
+                            ck,
+                            path,
+                            file_node(meta),
+                            Some(meta.content_hash()),
+                        )?;
                     }
                 }
                 Ok(())
@@ -779,7 +783,7 @@ impl Slave {
                         });
                     }
                     Some(meta) => {
-                        let is_dir = meta.kind == EntryKind::Dir;
+                        let is_dir = meta.is_dir();
                         if !is_dir || path.as_str() != "/" {
                             self.note_recovery_op_started(checkout_id, path.clone());
                             out.push(ProtocolMessage::RecoveryPush {
@@ -843,7 +847,7 @@ impl Slave {
             return Ok(());
         }
         match self.meta(checkout_id, path)? {
-            Some(ref m) if m.kind == EntryKind::Dir => {}
+            Some(ref m) if m.is_dir() => {}
             other => {
                 if let Some(ref m) = other {
                     self.sidecar_diverged(checkout_id, path)?;

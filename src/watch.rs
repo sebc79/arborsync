@@ -407,7 +407,7 @@ mod tests {
                         {
                             if let ProtocolMessage::FileAnnounce { path, new, .. } = msg {
                                 if path.as_str() == "/src/hello.txt" {
-                                    announced = Some(new.content_hash);
+                                    announced = Some(new.content_hash());
                                 }
                             }
                         }

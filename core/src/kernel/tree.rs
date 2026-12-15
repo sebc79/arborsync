@@ -67,7 +67,7 @@ impl MerkleTree {
             let Ok(name) = EntryName::parse(path.name()) else {
                 continue;
             };
-            let child = match meta.kind {
+            let child = match meta.kind() {
                 EntryKind::File => DirChild::File {
                     name,
                     node: file_node(meta),
@@ -109,7 +109,7 @@ impl MerkleTree {
             }
             return None;
         };
-        if meta.kind == EntryKind::Dir {
+        if meta.is_dir() {
             Some(
                 self.dir_nodes
                     .get(path)
@@ -146,15 +146,10 @@ impl MerkleTree {
     /// replaced by a non-directory, and updating all ancestor Merkle hashes.
     pub fn put(&mut self, path: CanonicalPath, meta: FileMetadata, blob: Option<Vec<u8>>) {
         let mut dirty = BTreeSet::new();
-        if meta.kind != EntryKind::Dir
-            && self
-                .meta
-                .get(&path)
-                .is_some_and(|prev| prev.kind == EntryKind::Dir)
-        {
+        if !meta.is_dir() && self.meta.get(&path).is_some_and(FileMetadata::is_dir) {
             self.remove_prefix_raw(&path);
         }
-        match meta.kind {
+        match meta.kind() {
             EntryKind::Dir => {
                 self.blobs.remove(&path);
                 dirty.insert(path.clone());
@@ -200,7 +195,7 @@ impl MerkleTree {
         }
         let mut moved_meta = Vec::new();
         let mut moved_blobs = Vec::new();
-        if to_new.kind == EntryKind::Dir {
+        if to_new.is_dir() {
             for (p, m) in self.entries_under(from) {
                 if &p != from {
                     let new_p = remap_path(from, to, &p);
@@ -216,7 +211,7 @@ impl MerkleTree {
         let mut dirty = BTreeSet::new();
         dirty.extend(from.ancestors());
         dirty.extend(to.ancestors());
-        if to_new.kind == EntryKind::Dir {
+        if to_new.is_dir() {
             dirty.insert(to.clone());
         }
 
@@ -224,13 +219,13 @@ impl MerkleTree {
         self.remove_prefix_raw(to);
 
         self.meta.insert(to.clone(), to_new.clone());
-        if to_new.kind != EntryKind::Dir {
+        if !to_new.is_dir() {
             if let Some(b) = root_blob {
                 self.blobs.insert(to.clone(), b);
             }
         }
         for (p, m) in moved_meta {
-            if m.kind == EntryKind::Dir {
+            if m.is_dir() {
                 dirty.insert(p.clone());
             }
             dirty.extend(p.ancestors());
@@ -271,10 +266,7 @@ impl MerkleTree {
         ordered.sort_by_key(|p| std::cmp::Reverse(p.depth()));
         for dir in ordered {
             let is_live = dir.as_str() == "/"
-                || self
-                    .meta
-                    .get(&dir)
-                    .is_some_and(|m| m.kind == EntryKind::Dir)
+                || self.meta.get(&dir).is_some_and(FileMetadata::is_dir)
                 || (!self.meta.contains_key(&dir) && self.has_children(&dir));
             if is_live {
                 let kids = self.children_of(&dir);
@@ -288,30 +280,27 @@ impl MerkleTree {
     /// Machine-checked structural & Merkle well-formedness invariant.
     ///
     /// Verifies:
-    /// 1. Every `File`/`Symlink` has valid metadata (`is_valid`) and matching blob bytes & BLAKE3 hash.
-    /// 2. Every `Dir` has zero size, zero content hash, and no blob.
+    /// 1. Every `File`/`Symlink` has matching blob bytes & BLAKE3 hash and no stale `DirNode`.
+    /// 2. Every `Dir` has a `DirNode` and no blob.
     /// 3. No entry exists beneath a non-directory ancestor.
     /// 4. Every `DirNode` in `dir_nodes` matches a fresh bottom-up Merkle recompute, and no
     ///    non-directory holds a stale `DirNode`.
     pub fn verify_invariants(&self, check_blobs: bool) -> Result<(), String> {
         for (path, meta) in &self.meta {
-            if !meta.is_valid() {
-                return Err(format!("invalid metadata at {}", path.as_str()));
-            }
             for anc in path.ancestors() {
                 if let Some(anc_meta) = self.meta.get(&anc) {
-                    if anc_meta.kind != EntryKind::Dir {
+                    if !anc_meta.is_dir() {
                         return Err(format!(
                             "entry {} has non-directory ancestor {} ({:?})",
                             path.as_str(),
                             anc.as_str(),
-                            anc_meta.kind
+                            anc_meta.kind()
                         ));
                     }
                 }
             }
-            match meta.kind {
-                EntryKind::Dir => {
+            match *meta {
+                FileMetadata::Dir { .. } => {
                     if self.blobs.contains_key(path) {
                         return Err(format!("directory {} unexpectedly has blob", path.as_str()));
                     }
@@ -319,7 +308,12 @@ impl MerkleTree {
                         return Err(format!("directory {} missing DirNode", path.as_str()));
                     }
                 }
-                EntryKind::File | EntryKind::Symlink => {
+                FileMetadata::File {
+                    size, content_hash, ..
+                }
+                | FileMetadata::Symlink {
+                    size, content_hash, ..
+                } => {
                     if self.dir_nodes.contains_key(path) {
                         return Err(format!("non-directory {} has ghost DirNode", path.as_str()));
                     }
@@ -327,15 +321,15 @@ impl MerkleTree {
                         let Some(bytes) = self.blobs.get(path) else {
                             return Err(format!("missing blob for {}", path.as_str()));
                         };
-                        if bytes.len() as u64 != meta.size {
+                        if bytes.len() as u64 != size {
                             return Err(format!(
                                 "blob size mismatch at {}: meta={} blob={}",
                                 path.as_str(),
-                                meta.size,
+                                size,
                                 bytes.len()
                             ));
                         }
-                        if hash_bytes(bytes) != meta.content_hash {
+                        if hash_bytes(bytes) != content_hash {
                             return Err(format!("blob hash mismatch at {}", path.as_str()));
                         }
                     }
@@ -344,11 +338,7 @@ impl MerkleTree {
         }
         if check_blobs {
             for path in self.blobs.keys() {
-                if !self
-                    .meta
-                    .get(path)
-                    .is_some_and(|m| m.kind != EntryKind::Dir)
-                {
+                if self.meta.get(path).is_none_or(FileMetadata::is_dir) {
                     return Err(format!("orphan blob at {}", path.as_str()));
                 }
             }
@@ -360,10 +350,7 @@ impl MerkleTree {
         let mut fresh: BTreeMap<CanonicalPath, DirNode> = BTreeMap::new();
         for dir in dirs {
             if dir.as_str() != "/"
-                && !self
-                    .meta
-                    .get(&dir)
-                    .is_some_and(|m| m.kind == EntryKind::Dir)
+                && !self.meta.get(&dir).is_some_and(FileMetadata::is_dir)
                 && !self.has_children(&dir)
             {
                 return Err(format!("ghost DirNode at {}", dir.as_str()));
@@ -375,7 +362,7 @@ impl MerkleTree {
                 }
                 let name = EntryName::parse(path.name())
                     .map_err(|e| format!("bad name {}: {e}", path.as_str()))?;
-                kids.push(match meta.kind {
+                kids.push(match meta.kind() {
                     EntryKind::File => DirChild::File {
                         name,
                         node: file_node(meta),
@@ -425,7 +412,7 @@ impl MerkleTree {
                 .iter()
                 .filter(|(p, _)| prefix.covers(p) && *p != prefix)
                 .map(|(p, m)| {
-                    if m.kind == EntryKind::Dir {
+                    if m.is_dir() {
                         (
                             p.clone(),
                             (EntryKind::Dir, None, tree.dir_nodes.get(p).copied(), None),
@@ -434,7 +421,7 @@ impl MerkleTree {
                         (
                             p.clone(),
                             (
-                                m.kind,
+                                m.kind(),
                                 Some(m),
                                 None,
                                 tree.blobs.get(p).map(Vec::as_slice),
@@ -456,8 +443,8 @@ impl MerkleTree {
         }
         // Also check non-root file checkout root if applicable.
         if prefix.as_str() != "/" {
-            let l_file = self.meta.get(prefix).filter(|m| m.kind != EntryKind::Dir);
-            let r_file = other.meta.get(prefix).filter(|m| m.kind != EntryKind::Dir);
+            let l_file = self.meta.get(prefix).filter(|m| !m.is_dir());
+            let r_file = other.meta.get(prefix).filter(|m| !m.is_dir());
             if l_file != r_file {
                 return Err(format!(
                     "checkout root file mismatch at {}",

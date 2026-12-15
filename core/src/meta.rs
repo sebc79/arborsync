@@ -55,22 +55,32 @@ pub enum MetaError {
     UnknownKind(u8),
 }
 
-/// Index row for a path. Directories still have a row (`kind = Dir`,
-/// `size = 0`, `content_hash = ContentHash::ZERO`); the Merkle identity of a
-/// directory is `DirNode`, stored separately (`spec.md` §6).
+/// Index row for a path. Directories carry no size or content hash at the type
+/// level (making invalid directory rows unrepresentable); the Merkle identity
+/// of a directory is `DirNode`, stored separately (`spec.md` §6).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct FileMetadata {
-    pub kind: EntryKind,
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub mode: u32,
-    pub content_hash: ContentHash,
+pub enum FileMetadata {
+    File {
+        size: u64,
+        mtime_ns: i64,
+        mode: u32,
+        content_hash: ContentHash,
+    },
+    Dir {
+        mtime_ns: i64,
+        mode: u32,
+    },
+    Symlink {
+        size: u64,
+        mtime_ns: i64,
+        mode: u32,
+        content_hash: ContentHash,
+    },
 }
 
 impl FileMetadata {
     pub fn file(size: u64, mtime_ns: i64, mode: u32, content_hash: ContentHash) -> Self {
-        Self {
-            kind: EntryKind::File,
+        Self::File {
             size,
             mtime_ns,
             mode,
@@ -79,18 +89,11 @@ impl FileMetadata {
     }
 
     pub fn directory(mtime_ns: i64, mode: u32) -> Self {
-        Self {
-            kind: EntryKind::Dir,
-            size: 0,
-            mtime_ns,
-            mode,
-            content_hash: ContentHash::ZERO,
-        }
+        Self::Dir { mtime_ns, mode }
     }
 
     pub fn symlink(target_len: u64, mtime_ns: i64, mode: u32, content_hash: ContentHash) -> Self {
-        Self {
-            kind: EntryKind::Symlink,
+        Self::Symlink {
             size: target_len,
             mtime_ns,
             mode,
@@ -98,16 +101,86 @@ impl FileMetadata {
         }
     }
 
-    pub(crate) fn inflight_hash(&self) -> ContentHash {
-        match self.kind {
-            EntryKind::Dir => ContentHash::ZERO,
-            EntryKind::File | EntryKind::Symlink => self.content_hash,
+    pub fn kind(&self) -> EntryKind {
+        match self {
+            Self::File { .. } => EntryKind::File,
+            Self::Dir { .. } => EntryKind::Dir,
+            Self::Symlink { .. } => EntryKind::Symlink,
         }
     }
 
-    /// Directories must always carry zero size and `ContentHash::ZERO` (`doc/spec.md` §6).
-    pub fn is_valid(&self) -> bool {
-        self.kind != EntryKind::Dir || (self.size == 0 && self.content_hash == ContentHash::ZERO)
+    pub fn is_dir(&self) -> bool {
+        matches!(self, Self::Dir { .. })
+    }
+
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        matches!(self, Self::Symlink { .. })
+    }
+
+    pub fn size(&self) -> u64 {
+        match *self {
+            Self::File { size, .. } | Self::Symlink { size, .. } => size,
+            Self::Dir { .. } => 0,
+        }
+    }
+
+    pub fn mtime_ns(&self) -> i64 {
+        match *self {
+            Self::File { mtime_ns, .. }
+            | Self::Dir { mtime_ns, .. }
+            | Self::Symlink { mtime_ns, .. } => mtime_ns,
+        }
+    }
+
+    pub fn mode(&self) -> u32 {
+        match *self {
+            Self::File { mode, .. } | Self::Dir { mode, .. } | Self::Symlink { mode, .. } => mode,
+        }
+    }
+
+    pub fn content_hash(&self) -> ContentHash {
+        match *self {
+            Self::File { content_hash, .. } | Self::Symlink { content_hash, .. } => content_hash,
+            Self::Dir { .. } => ContentHash::ZERO,
+        }
+    }
+
+    pub fn content(&self) -> Option<(u64, ContentHash)> {
+        match *self {
+            Self::File {
+                size, content_hash, ..
+            }
+            | Self::Symlink {
+                size, content_hash, ..
+            } => Some((size, content_hash)),
+            Self::Dir { .. } => None,
+        }
+    }
+
+    pub fn with_mode(mut self, mode: u32) -> Self {
+        match &mut self {
+            Self::File { mode: m, .. }
+            | Self::Dir { mode: m, .. }
+            | Self::Symlink { mode: m, .. } => *m = mode,
+        }
+        self
+    }
+
+    pub fn with_mtime(mut self, mtime_ns: i64) -> Self {
+        match &mut self {
+            Self::File { mtime_ns: t, .. }
+            | Self::Dir { mtime_ns: t, .. }
+            | Self::Symlink { mtime_ns: t, .. } => *t = mtime_ns,
+        }
+        self
+    }
+
+    pub(crate) fn inflight_hash(&self) -> ContentHash {
+        self.content_hash()
     }
 }
 
@@ -162,7 +235,16 @@ fn mtime_ns(md: &fs::Metadata) -> i64 {
     mtime_ns_from_parts(md.mtime(), md.mtime_nsec())
 }
 
-fn open_regular_nofollow(host: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+pub(crate) fn is_missing_or_non_regular(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || err.kind() == io::ErrorKind::InvalidInput
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
+        )
+}
+
+pub(crate) fn open_regular_nofollow(host: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -376,15 +458,20 @@ pub fn inspect_for_hash(
         return Ok(Inspected::Skipped);
     }
     let size = md.len();
-    if let Some(prev) = previous {
-        if prev.kind == EntryKind::File && prev.size == size && prev.mtime_ns == file_mtime_ns {
-            return Ok(Inspected::Ready(FileMetadata {
-                kind: EntryKind::File,
+    if let Some(&FileMetadata::File {
+        size: prev_size,
+        mtime_ns: prev_mtime_ns,
+        content_hash,
+        ..
+    }) = previous
+    {
+        if prev_size == size && prev_mtime_ns == file_mtime_ns {
+            return Ok(Inspected::Ready(FileMetadata::file(
                 size,
-                mtime_ns: file_mtime_ns,
+                file_mtime_ns,
                 mode,
-                content_hash: prev.content_hash,
-            }));
+                content_hash,
+            )));
         }
     }
     Ok(Inspected::NeedHash(host.to_path_buf()))
@@ -396,20 +483,14 @@ pub(crate) fn refresh_disk_meta(
 ) -> Result<FileMetadata, io::Error> {
     let md = fs::symlink_metadata(host)?;
     let disk_mtime_ns = mtime_ns(&md);
-    Ok(match expected.kind {
-        EntryKind::Dir => FileMetadata::directory(disk_mtime_ns, md.mode()),
-        EntryKind::File => FileMetadata::file(
-            expected.size,
-            disk_mtime_ns,
-            md.mode(),
-            expected.content_hash,
-        ),
-        EntryKind::Symlink => FileMetadata::symlink(
-            expected.size,
-            disk_mtime_ns,
-            SYMLINK_MODE,
-            expected.content_hash,
-        ),
+    Ok(match *expected {
+        FileMetadata::Dir { .. } => FileMetadata::directory(disk_mtime_ns, md.mode()),
+        FileMetadata::File {
+            size, content_hash, ..
+        } => FileMetadata::file(size, disk_mtime_ns, md.mode(), content_hash),
+        FileMetadata::Symlink {
+            size, content_hash, ..
+        } => FileMetadata::symlink(size, disk_mtime_ns, SYMLINK_MODE, content_hash),
     })
 }
 
@@ -427,6 +508,19 @@ pub fn collect_for_rescan_status(
     }
 }
 
+/// Re-stat `host` and reuse `previous.content_hash` when kind, size, and
+/// mtime match (`spec.md` §6 / §7). Mode is not a miss. Missing row or a
+/// miss falls through to [`collect_from_path`].
+pub fn collect_for_rescan(
+    host: &Path,
+    previous: Option<&FileMetadata>,
+) -> Result<Option<FileMetadata>, io::Error> {
+    Ok(match collect_for_rescan_status(host, previous)? {
+        Collected::Present(meta) => Some(meta),
+        Collected::Absent | Collected::Skipped => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,17 +535,17 @@ mod tests {
         // Same length as "first-target" (12 bytes); content differs.
         std::os::unix::fs::symlink("second-targ!", &link).unwrap();
         let ft = filetime::FileTime::from_unix_time(
-            first.mtime_ns.div_euclid(1_000_000_000),
-            first.mtime_ns.rem_euclid(1_000_000_000) as u32,
+            first.mtime_ns().div_euclid(1_000_000_000),
+            first.mtime_ns().rem_euclid(1_000_000_000) as u32,
         );
         filetime::set_symlink_file_times(&link, ft, ft).unwrap();
         let Inspected::Ready(second) = inspect_for_hash(&link, Some(&first)).unwrap() else {
             panic!("expected Ready after re-read");
         };
-        assert_eq!(second.size, first.size);
-        assert_eq!(second.mtime_ns, first.mtime_ns);
-        assert_ne!(second.content_hash, first.content_hash);
-        assert_eq!(second.content_hash, hash_bytes(b"second-targ!"));
+        assert_eq!(second.size(), first.size());
+        assert_eq!(second.mtime_ns(), first.mtime_ns());
+        assert_ne!(second.content_hash(), first.content_hash());
+        assert_eq!(second.content_hash(), hash_bytes(b"second-targ!"));
     }
 
     #[test]
@@ -472,15 +566,15 @@ mod tests {
         std::os::unix::fs::symlink("some-target", &link).unwrap();
 
         let collected = collect_from_path(&link).unwrap().unwrap();
-        assert_eq!(collected.kind, EntryKind::Symlink);
-        assert_eq!(collected.mode, SYMLINK_MODE);
-        assert_eq!(collected.mode, 0o120777);
+        assert_eq!(collected.kind(), EntryKind::Symlink);
+        assert_eq!(collected.mode(), SYMLINK_MODE);
+        assert_eq!(collected.mode(), 0o120777);
 
         let Inspected::Ready(inspected) = inspect_for_hash(&link, None).unwrap() else {
             panic!("expected Ready for symlink");
         };
-        assert_eq!(inspected.kind, EntryKind::Symlink);
-        assert_eq!(inspected.mode, 0o120777);
+        assert_eq!(inspected.kind(), EntryKind::Symlink);
+        assert_eq!(inspected.mode(), 0o120777);
     }
 
     #[test]
@@ -493,17 +587,4 @@ mod tests {
         );
         assert_eq!(mtime_ns_from_parts(-1, 500_000_000), -500_000_000);
     }
-}
-
-/// Re-stat `host` and reuse `previous.content_hash` when kind, size, and
-/// mtime match (`spec.md` §6 / §7). Mode is not a miss. Missing row or a
-/// miss falls through to [`collect_from_path`].
-pub fn collect_for_rescan(
-    host: &Path,
-    previous: Option<&FileMetadata>,
-) -> Result<Option<FileMetadata>, io::Error> {
-    Ok(match collect_for_rescan_status(host, previous)? {
-        Collected::Present(meta) => Some(meta),
-        Collected::Absent | Collected::Skipped => None,
-    })
 }

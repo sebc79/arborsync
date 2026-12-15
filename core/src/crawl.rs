@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashKey, HashNeed};
 use crate::merkle::DirChild;
-use crate::meta::{self, EntryKind, FileMetadata, Inspected};
+use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::{
     CanonicalPath, EntryName, PathError, canonical_to_host, is_reserved_root_entry, join_central,
     strip_central,
@@ -95,13 +95,15 @@ impl RescanStated {
     }
 }
 
+pub(crate) type DiffEntry = (String, (Option<DirChild>, Option<DirChild>));
+
 pub(crate) struct DirListPage {
     pub checkout_id: String,
     pub path: CanonicalPath,
     pub after: Option<EntryName>,
     pub more: bool,
     pub page_end: Option<String>,
-    pub remaining: VecDeque<(String, (Option<DirChild>, Option<DirChild>))>,
+    pub remaining: VecDeque<DiffEntry>,
 }
 
 impl Crawl {
@@ -310,7 +312,7 @@ impl RescanWalk {
         })?;
         match inspected {
             Inspected::Ready(meta) => {
-                if meta.kind == EntryKind::Dir {
+                if meta.is_dir() {
                     self.pending.push(stat.rel_child);
                 }
                 self.found.insert(
@@ -367,6 +369,7 @@ impl RescanWalk {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn walk_children<E>(
     root: &Path,
     central: &CanonicalPath,

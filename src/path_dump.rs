@@ -222,11 +222,11 @@ fn read_disk(host: &Path) -> anyhow::Result<Disk> {
 fn meta_fields(meta: &FileMetadata) -> String {
     format!(
         "{} size={} mode={:06o} mtime_ns={} content_hash={} file_node={}",
-        kind_name(meta.kind),
-        meta.size,
-        meta.mode,
-        meta.mtime_ns,
-        format_hex_key(meta.content_hash.as_bytes()),
+        kind_name(meta.kind()),
+        meta.size(),
+        meta.mode(),
+        meta.mtime_ns(),
+        format_hex_key(meta.content_hash().as_bytes()),
         format_hex_key(file_node(meta).as_bytes()),
     )
 }

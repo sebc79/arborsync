@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use crate::hash::SubtreeRoot;
 use crate::index;
 use crate::keys::format_hex_key;
-use crate::meta::EntryKind;
 use crate::path::{CanonicalPath, EntryName};
 use crate::protocol::{
     CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, dir_list_fixed_payload_len,
@@ -130,7 +129,7 @@ impl Master {
             return Ok(msg);
         }
         match self.meta(&path)? {
-            Some(meta) if meta.kind != EntryKind::Dir => Ok(ProtocolMessage::FileAnnounce {
+            Some(meta) if !meta.is_dir() => Ok(ProtocolMessage::FileAnnounce {
                 checkout_id,
                 path,
                 new: meta,

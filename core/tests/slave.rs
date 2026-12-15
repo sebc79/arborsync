@@ -42,8 +42,7 @@ fn incoming_announce_follows_the_replica_table() {
         ReplicaAction::SidecarThenApply
     );
 
-    let mut meta_only = live.clone();
-    meta_only.mode = 0o100755;
+    let meta_only = live.clone().with_mode(0o100755);
     assert_eq!(
         decide_incoming(Some(&live), None, &meta_only),
         ReplicaAction::ApplyMetaOnly
@@ -87,14 +86,13 @@ fn master_won_delete_sidecars_divergent_content() {
         ),
         DeleteAction::SidecarThenRemove
     );
-    let mut chmodded = live.clone();
-    chmodded.mode = 0o100755;
+    let chmodded = live.clone().with_mode(0o100755);
     assert_eq!(
         decide_master_won_delete(
             Some(&chmodded),
             file_node(&live),
             Some(file_node(&live)),
-            Some(live.content_hash)
+            Some(live.content_hash())
         ),
         DeleteAction::Remove
     );
@@ -144,7 +142,7 @@ fn local_edit_announces_without_moving_last_synced() {
         ] => {
             assert_eq!(checkout_id, "src");
             assert_eq!(path, &p("/src/hello.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"typed"));
+            assert_eq!(new.content_hash(), hash_bytes(b"typed"));
             assert_eq!(*basis, None);
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
@@ -203,7 +201,7 @@ fn a_remove_event_for_a_recreated_file_announces_the_new_bytes() {
             },
         ] => {
             assert_eq!(path, &p("/src/hello.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"new"));
+            assert_eq!(new.content_hash(), hash_bytes(b"new"));
             assert_eq!(*basis, Some(file_node(&old)));
         }
         other => panic!("expected FileAnnounce of the recreated file, got {other:?}"),
@@ -293,7 +291,7 @@ fn incoming_type_change_file_to_dir_replaces_the_live_file() {
         !conflict_sidecar_path(
             slave.checkout_local("src").unwrap(),
             &p("/src/hello.txt"),
-            &previous.content_hash,
+            &previous.content_hash(),
         )
         .exists()
     );
@@ -365,7 +363,7 @@ fn incoming_type_change_dir_to_file_replaces_the_directory() {
         None
     );
     assert!(!local.join("hello.txt/child.txt").exists());
-    assert!(!conflict_sidecar_path(&local, &p("/src/hello.txt"), &previous.content_hash).exists());
+    assert!(!conflict_sidecar_path(&local, &p("/src/hello.txt"), &previous.content_hash()).exists());
 }
 
 #[test]
@@ -412,7 +410,7 @@ fn incoming_type_change_file_to_symlink_replaces_the_live_file() {
         !conflict_sidecar_path(
             slave.checkout_local("src").unwrap(),
             &p("/src/hello.txt"),
-            &previous.content_hash,
+            &previous.content_hash(),
         )
         .exists()
     );
@@ -496,7 +494,7 @@ fn reload_adds_a_checkout_and_subscribe_lists_it() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let src = sandbox.add_checkout("dev-alice", "src");
     let docs = sandbox.add_checkout("dev-alice", "docs");
-    let next = LoadedSlave::load(&sandbox.write_slave_config(
+    let next = LoadedSlave::load(sandbox.write_slave_config(
         "dev-alice",
         vec![
             CheckoutConfig {
@@ -516,7 +514,7 @@ fn reload_adds_a_checkout_and_subscribe_lists_it() {
 
     let plan = slave.reload(next).unwrap();
     assert_eq!(plan.added, vec!["docs".to_string()]);
-    assert_eq!(plan.resubscribe, true);
+    assert!(plan.resubscribe);
     let docs_local = docs.canonicalize().unwrap();
     assert_eq!(slave.checkout_local("docs"), Some(docs_local.as_path()));
 
@@ -541,7 +539,7 @@ fn reload_removes_a_checkout_and_drops_its_index() {
         .unwrap();
     assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_some());
 
-    let next = LoadedSlave::load(&sandbox.write_slave_config(
+    let next = LoadedSlave::load(sandbox.write_slave_config(
         "dev-alice",
         vec![],
         vec![format_hex_key(&MASTER)],
@@ -562,7 +560,7 @@ fn reload_rejects_slave_id_change_and_keeps_checkouts() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let src = slave.checkout_local("src").unwrap().to_path_buf();
-    let next = LoadedSlave::load(&sandbox.write_slave_config(
+    let next = LoadedSlave::load(sandbox.write_slave_config(
         "dev-bob",
         vec![CheckoutConfig {
             id: "src".into(),
@@ -660,8 +658,7 @@ fn incoming_delete_same_content_different_mode_writes_no_sidecar() {
             basis: None,
         })
         .unwrap();
-    let mut changed = applied.clone();
-    changed.mode = 0o100755;
+    let changed = applied.clone().with_mode(0o100755);
     match slave
         .handle(ProtocolMessage::Delete {
             checkout_id: "src".into(),
@@ -748,20 +745,20 @@ fn dir_create_indexes_a_file_already_under_it() {
         slave
             .meta("src", &p("/src/dir"))
             .unwrap()
-            .map(|meta| meta.kind),
+            .map(|meta| meta.kind()),
         Some(EntryKind::Dir)
     );
     let child = slave
         .meta("src", &p("/src/dir/x"))
         .unwrap()
         .expect("directory create must index the file already under it");
-    assert_eq!(child.kind, EntryKind::File);
-    assert_eq!(child.size, 4);
-    assert_eq!(child.content_hash, hash_bytes(b"abcd"));
+    assert_eq!(child.kind(), EntryKind::File);
+    assert_eq!(child.size(), 4);
+    assert_eq!(child.content_hash(), hash_bytes(b"abcd"));
     assert!(msgs.iter().any(|msg| matches!(
         msg,
         ProtocolMessage::FileAnnounce { path, new, .. }
-            if path == &p("/src/dir/x") && new.content_hash == hash_bytes(b"abcd")
+            if path == &p("/src/dir/x") && new.content_hash() == hash_bytes(b"abcd")
     )));
 }
 
@@ -898,8 +895,7 @@ fn echo_of_an_applied_dir_or_meta_only_does_not_reannounce() {
             basis: None,
         })
         .unwrap();
-    let mut meta_only = file;
-    meta_only.mode = 0o100755;
+    let meta_only = file.with_mode(0o100755);
     slave
         .handle(ProtocolMessage::FileAnnounce {
             checkout_id: "src".into(),
@@ -970,7 +966,7 @@ fn local_file_rename_announces_rename_and_cas_accepts_advance_last_synced() {
             assert_eq!(from, &p("/src/old.txt"));
             assert_eq!(to, &p("/src/new.txt"));
             assert_eq!(*from_basis, node);
-            assert_eq!(to_new.content_hash, hash_bytes(b"moved"));
+            assert_eq!(to_new.content_hash(), hash_bytes(b"moved"));
         }
         other => panic!("expected Rename, got {other:?}"),
     }
@@ -1128,7 +1124,7 @@ fn unpaired_remove_and_change_still_delete_plus_announce() {
     match &created[..] {
         [ProtocolMessage::FileAnnounce { path, new, .. }] => {
             assert_eq!(path, &p("/src/new.txt"));
-            assert_eq!(new.content_hash, hash_bytes(b"moved"));
+            assert_eq!(new.content_hash(), hash_bytes(b"moved"));
         }
         other => panic!("expected FileAnnounce, got {other:?}"),
     }
@@ -1146,8 +1142,8 @@ fn write_event_reuses_hash_when_only_mode_changes() {
     let ProtocolMessage::FileAnnounce { new, .. } = &created[0] else {
         panic!("expected FileAnnounce, got {created:?}");
     };
-    let hash = new.content_hash;
-    let mtime = new.mtime_ns;
+    let hash = new.content_hash();
+    let mtime = new.mtime_ns();
     slave
         .handle(ProtocolMessage::CasAccept {
             checkout_id: "src".into(),
@@ -1166,8 +1162,8 @@ fn write_event_reuses_hash_when_only_mode_changes() {
         .unwrap()[..]
     {
         [ProtocolMessage::FileAnnounce { new, .. }] => {
-            assert_eq!(new.content_hash, hash);
-            assert_ne!(new.mode & 0o777, 0o644);
+            assert_eq!(new.content_hash(), hash);
+            assert_ne!(new.mode() & 0o777, 0o644);
         }
         other => panic!("expected chmod FileAnnounce, got {other:?}"),
     }
@@ -1185,7 +1181,7 @@ fn metadata_chmod_announces_new_mode_and_keeps_the_content_hash() {
     let ProtocolMessage::FileAnnounce { new, .. } = &created[0] else {
         panic!("expected FileAnnounce, got {created:?}");
     };
-    let hash = new.content_hash;
+    let hash = new.content_hash();
     slave
         .handle(ProtocolMessage::CasAccept {
             checkout_id: "src".into(),
@@ -1203,8 +1199,8 @@ fn metadata_chmod_announces_new_mode_and_keeps_the_content_hash() {
         .unwrap()[..]
     {
         [ProtocolMessage::FileAnnounce { new, .. }] => {
-            assert_eq!(new.content_hash, hash);
-            assert_ne!(new.mode & 0o777, 0o644);
+            assert_eq!(new.content_hash(), hash);
+            assert_ne!(new.mode() & 0o777, 0o644);
         }
         other => panic!("expected chmod FileAnnounce, got {other:?}"),
     }
@@ -1284,7 +1280,7 @@ fn hashed_siblings_announce_with_matching_index_rows() {
             } => {
                 assert_eq!(checkout_id, "src");
                 assert_eq!(*basis, None);
-                (path.as_str(), new.content_hash)
+                (path.as_str(), new.content_hash())
             }
             other => panic!("expected FileAnnounce, got {other:?}"),
         })
@@ -1302,7 +1298,7 @@ fn hashed_siblings_announce_with_matching_index_rows() {
             .meta("src", &p("/src/a.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"aaa")
     );
     assert_eq!(
@@ -1310,7 +1306,7 @@ fn hashed_siblings_announce_with_matching_index_rows() {
             .meta("src", &p("/src/b.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"bbb")
     );
     assert_eq!(
@@ -1318,7 +1314,7 @@ fn hashed_siblings_announce_with_matching_index_rows() {
             .meta("src", &p("/src/nested/c.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(b"ccc")
     );
     assert_eq!(slave.last_synced("src", &p("/src/a.txt")).unwrap(), None);
@@ -1469,7 +1465,7 @@ fn reload_overlap_failure_keeps_index_and_cfg() {
     slave
         .note_local("src", LocalEvent::Changed(p("/src/hello.txt")))
         .unwrap();
-    let with_docs = LoadedSlave::load(&sandbox.write_slave_config(
+    let with_docs = LoadedSlave::load(sandbox.write_slave_config(
         "dev-alice",
         vec![
             CheckoutConfig {
@@ -1498,7 +1494,7 @@ fn reload_overlap_failure_keeps_index_and_cfg() {
         .join("checkouts")
         .join("via-link");
     // Path must not exist at load so parse keeps the unreolved spelling.
-    let bad = LoadedSlave::load(&sandbox.write_slave_config(
+    let bad = LoadedSlave::load(sandbox.write_slave_config(
         "dev-alice",
         vec![
             CheckoutConfig {
@@ -1796,7 +1792,7 @@ fn local_rename_with_edit_falls_back_to_delete_and_announce() {
         out.iter().any(|msg| matches!(
             msg,
             ProtocolMessage::FileAnnounce { path, new, .. }
-                if path == &p("/src/b.txt") && new.content_hash == hash_bytes(v2)
+                if path == &p("/src/b.txt") && new.content_hash() == hash_bytes(v2)
         )),
         "expected FileAnnounce for edited /src/b.txt, got {out:?}"
     );
@@ -1915,7 +1911,7 @@ fn cas_reject_on_rename_to_restores_from_and_adopts_winner_at_to() {
             .meta("src", &p("/src/b.txt"))
             .unwrap()
             .unwrap()
-            .content_hash,
+            .content_hash(),
         hash_bytes(winner_to)
     );
 }
@@ -2788,7 +2784,7 @@ fn cas_reject_on_rename_from_with_failed_undo_targets_from_not_to() {
                 },
             ] => {
                 assert_eq!(path, &p("/src/locked/old.txt"));
-                assert_eq!(*want_hash, winner.content_hash);
+                assert_eq!(*want_hash, winner.content_hash());
             }
             other => panic!("expected SignatureRequest for `from`, got {other:?}"),
         },
@@ -2870,7 +2866,7 @@ fn slave_hash_outcome_absent_does_not_delete_concurrently_recreated_file() {
     assert!(follow.iter().any(|msg| matches!(
         msg,
         ProtocolMessage::FileAnnounce { path, new, .. }
-            if path == &p("/src/f.txt") && new.content_hash == hash_bytes(b"v2-recreated")
+            if path == &p("/src/f.txt") && new.content_hash() == hash_bytes(b"v2-recreated")
     )));
 }
 
@@ -2966,7 +2962,7 @@ fn hot_removed_checkout_does_not_abort_in_flight_hash_batch_handle_or_bulk() {
             BulkHeader {
                 checkout_id: "src".into(),
                 path: p("/src/late.txt"),
-                want_hash: stale_meta.content_hash,
+                want_hash: stale_meta.content_hash(),
                 encoding: BulkEncoding::Whole,
                 size: 4,
             },
@@ -3042,7 +3038,7 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
 
     sandbox
         .tree(&local)
-        .set_mtime_ns("a/b", first_b.0.mtime_ns + 5_000_000_000);
+        .set_mtime_ns("a/b", first_b.0.mtime_ns() + 5_000_000_000);
     let bump = slave
         .note_local("src", LocalEvent::Changed(p("/src/a/b")))
         .unwrap();
@@ -3066,7 +3062,7 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
             [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
                 if path == &p("/src/a/b")
                     && *basis == Some(first_b_node)
-                    && new.mtime_ns == first_b.0.mtime_ns + 5_000_000_000
+                    && new.mtime_ns() == first_b.0.mtime_ns() + 5_000_000_000
         ),
         "expected follow-up dir FileAnnounce with accepted basis, got {follow:?}"
     );

@@ -1639,7 +1639,7 @@ mod tests {
                     .meta(&p("/src/extra.txt"))
                     .unwrap()
                     .unwrap()
-                    .content_hash;
+                    .content_hash();
                 let mut child_hashes = Vec::new();
                 for i in 0..4 {
                     let path = p(&format!("/src/swap/c{i}.txt"));
@@ -1648,7 +1648,7 @@ mod tests {
                             .meta(&path)
                             .unwrap()
                             .unwrap_or_else(|| panic!("missing committed child {}", path.as_str()))
-                            .content_hash,
+                            .content_hash(),
                     );
                 }
                 let outbox = st.poll(ALICE);

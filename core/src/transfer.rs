@@ -7,7 +7,7 @@ use copia::{BlockSignature, Signature, Sync, SyncBuilder};
 
 use crate::apply;
 use crate::hash::ContentHash;
-use crate::meta::{EntryKind, hash_bytes};
+use crate::meta::{self, EntryKind, hash_bytes};
 use crate::path::CanonicalPath;
 use crate::protocol::{
     BulkEncoding, BulkHeader, MAX_CONTROL_FRAME, ProtocolMessage, encode_control,
@@ -78,6 +78,43 @@ pub struct PreparedBulk {
     pub body: BulkSource,
 }
 
+impl PreparedBulk {
+    fn new(
+        checkout_id: String,
+        path: CanonicalPath,
+        want_hash: ContentHash,
+        encoding: BulkEncoding,
+        size: u64,
+        body: BulkSource,
+    ) -> Self {
+        Self {
+            header: BulkHeader {
+                checkout_id,
+                path,
+                want_hash,
+                encoding,
+                size,
+            },
+            body,
+        }
+    }
+
+    pub(crate) fn into_transfer(self) -> io::Result<BulkTransfer> {
+        let body = match self.body {
+            BulkSource::Bytes(bytes) => bytes,
+            BulkSource::File(file) => {
+                let mut buf = Vec::with_capacity(self.header.size.min(64 * 1024 * 1024) as usize);
+                file.take(self.header.size).read_to_end(&mut buf)?;
+                buf
+            }
+        };
+        Ok(BulkTransfer {
+            header: self.header,
+            body,
+        })
+    }
+}
+
 pub enum PreparedFulfill {
     Bulk(PreparedBulk),
     Control(ProtocolMessage),
@@ -107,9 +144,8 @@ impl SignatureJob {
     }
 
     pub fn build(self) -> ProtocolMessage {
-        let checkout_id = self.checkout_id.clone();
-        let path = self.path.clone();
-        let want_hash = self.want_hash;
+        let (checkout_id, path, want_hash) =
+            (self.checkout_id.clone(), self.path.clone(), self.want_hash);
         self.try_build().unwrap_or_else(|err| {
             log::warn!(
                 "signature generation failed for {}, asking for whole file: {err}",
@@ -123,11 +159,6 @@ impl SignatureJob {
             }
         })
     }
-}
-
-pub(crate) enum FulfillOutcome {
-    Bulk(BulkTransfer),
-    Control(ProtocolMessage),
 }
 
 pub fn ask_kind(kind: EntryKind, basis_size: Option<u64>) -> AskKind {
@@ -177,12 +208,11 @@ pub fn signature_from_reader<R: Read>(mut reader: R) -> Result<Vec<u8>, Transfer
             break;
         }
     }
-    let signature = Signature {
+    encode_copia(&Signature {
         block_size,
         file_size,
         blocks,
-    };
-    encode_copia(&signature)
+    })
 }
 
 pub fn delta_bytes(source: &[u8], signature: &[u8]) -> Result<Vec<u8>, TransferError> {
@@ -190,11 +220,22 @@ pub fn delta_bytes(source: &[u8], signature: &[u8]) -> Result<Vec<u8>, TransferE
 }
 
 fn delta_from_reader<R: Read>(source: R, signature: &[u8]) -> Result<Vec<u8>, TransferError> {
-    let signature: Signature = decode_copia_signature(signature)?;
+    let config = bincode::config::standard().with_limit::<MAX_CONTROL_FRAME>();
+    let (sig, _): (Signature, _) = bincode::serde::decode_from_slice(signature, config)
+        .map_err(|err| TransferError::Bincode(err.to_string()))?;
     let delta = engine()
-        .delta(source, &signature)
+        .delta(source, &sig)
         .map_err(|err| TransferError::Copia(err.to_string()))?;
     encode_copia(&delta)
+}
+
+fn try_delta_reader<R: Read>(source: R, len: u64, signature: &[u8]) -> Option<Vec<u8>> {
+    if signature.is_empty() || len == 0 || len > MAX_DELTA_SOURCE_BYTES {
+        return None;
+    }
+    delta_from_reader(source, signature)
+        .ok()
+        .filter(|delta| (delta.len() as u64) < len && (delta.len() as u64) <= MAX_DELTA_BYTES)
 }
 
 pub fn patch_bytes(basis: &[u8], delta: &[u8]) -> Result<Vec<u8>, TransferError> {
@@ -214,27 +255,20 @@ pub fn patch_into<R: io::Read + io::Seek, W: io::Write>(
             max: MAX_DELTA_BYTES,
         });
     }
-    let delta: copia::Delta = decode_copia_delta(delta)?;
-    apply_copia_patch(basis, &delta, out)
+    patch_into_reader(basis, Cursor::new(delta), out)
 }
 
 pub fn patch_into_reader<R: io::Read + io::Seek, D: io::Read, W: io::Write>(
     basis: Option<R>,
-    delta_reader: D,
+    mut delta_reader: D,
     out: &mut W,
 ) -> Result<(), TransferError> {
-    let delta: copia::Delta = decode_copia_delta_reader(delta_reader)?;
-    apply_copia_patch(basis, &delta, out)
-}
-
-fn apply_copia_patch<R: io::Read + io::Seek, W: io::Write>(
-    basis: Option<R>,
-    delta: &copia::Delta,
-    out: &mut W,
-) -> Result<(), TransferError> {
+    let config = bincode::config::standard().with_limit::<MAX_DELTA_DECODE_BYTES>();
+    let delta: copia::Delta = bincode::serde::decode_from_std_read(&mut delta_reader, config)
+        .map_err(|err| TransferError::Bincode(err.to_string()))?;
     let res = match basis {
-        Some(basis) => engine().patch(basis, delta, out),
-        None => engine().patch(Cursor::new(&[][..]), delta, out),
+        Some(basis) => engine().patch(basis, &delta, out),
+        None => engine().patch(Cursor::new(&[][..]), &delta, out),
     };
     res.map_err(|err| TransferError::Copia(err.to_string()))
 }
@@ -249,10 +283,7 @@ pub fn fulfill(
     if hash_bytes(source) != want_hash {
         return Err(TransferError::HashMismatch);
     }
-    let (encoding, body) = match (!signature.is_empty() && !source.is_empty())
-        .then(|| delta_bytes(source, signature).ok())
-        .flatten()
-        .filter(|delta| delta.len() < source.len() && delta.len() as u64 <= MAX_DELTA_BYTES)
+    let (encoding, body) = match try_delta_reader(Cursor::new(source), source.len() as u64, signature)
     {
         Some(delta) => (BulkEncoding::Delta, delta),
         None => (BulkEncoding::Whole, source.to_vec()),
@@ -283,130 +314,73 @@ pub fn prepare_fulfill_host(
     signature: &[u8],
     host: &Path,
 ) -> io::Result<PreparedFulfill> {
+    let missing = || {
+        Ok(PreparedFulfill::Control(ProtocolMessage::error(
+            "missing_hash",
+            path.as_str(),
+        )))
+    };
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(PreparedFulfill::Control(ProtocolMessage::error(
-                "missing_hash",
-                path.as_str(),
-            )));
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return missing(),
         Err(err) => return Err(err),
     };
     if md.file_type().is_symlink() {
         let target = match fs::read_link(host) {
             Ok(target) => target,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(PreparedFulfill::Control(ProtocolMessage::error(
-                    "missing_hash",
-                    path.as_str(),
-                )));
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return missing(),
             Err(err) => return Err(err),
         };
         let bytes = target.as_os_str().as_bytes().to_vec();
         if hash_bytes(&bytes) != want_hash {
-            return Ok(PreparedFulfill::Control(ProtocolMessage::error(
-                "missing_hash",
-                path.as_str(),
-            )));
+            return missing();
         }
         let size = bytes.len() as u64;
-        return Ok(PreparedFulfill::Bulk(PreparedBulk {
-            header: BulkHeader {
-                checkout_id,
-                path,
-                want_hash,
-                encoding: BulkEncoding::Whole,
-                size,
-            },
-            body: BulkSource::Bytes(bytes),
-        }));
+        return Ok(PreparedFulfill::Bulk(PreparedBulk::new(
+            checkout_id,
+            path,
+            want_hash,
+            BulkEncoding::Whole,
+            size,
+            BulkSource::Bytes(bytes),
+        )));
     }
     if !md.file_type().is_file() {
-        return Ok(PreparedFulfill::Control(ProtocolMessage::error(
-            "missing_hash",
-            path.as_str(),
-        )));
+        return missing();
     }
     let mut file = match apply::open_nofollow_nonblock(host) {
         Ok(file) => file,
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound
-                || err.kind() == io::ErrorKind::InvalidInput
-                || matches!(
-                    err.raw_os_error(),
-                    Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
-                ) =>
-        {
-            return Ok(PreparedFulfill::Control(ProtocolMessage::error(
-                "missing_hash",
-                path.as_str(),
-            )));
-        }
+        Err(err) if meta::is_missing_or_non_regular(&err) => return missing(),
         Err(err) => return Err(err),
     };
     let mut hasher = blake3::Hasher::new();
     let len = io::copy(&mut file, &mut hasher)?;
-    let actual_hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
-    if actual_hash != want_hash {
-        return Ok(PreparedFulfill::Control(ProtocolMessage::error(
-            "missing_hash",
-            path.as_str(),
-        )));
-    }
-    if !signature.is_empty() && len > 0 && len <= MAX_DELTA_SOURCE_BYTES {
-        file.seek(SeekFrom::Start(0))?;
-        if let Ok(delta) = delta_from_reader((&mut file).take(len), signature) {
-            let delta_len = delta.len() as u64;
-            if delta_len < len && delta_len <= MAX_DELTA_BYTES {
-                return Ok(PreparedFulfill::Bulk(PreparedBulk {
-                    header: BulkHeader {
-                        checkout_id,
-                        path,
-                        want_hash,
-                        encoding: BulkEncoding::Delta,
-                        size: delta_len,
-                    },
-                    body: BulkSource::Bytes(delta),
-                }));
-            }
-        }
+    if ContentHash::from_bytes(*hasher.finalize().as_bytes()) != want_hash {
+        return missing();
     }
     file.seek(SeekFrom::Start(0))?;
-    Ok(PreparedFulfill::Bulk(PreparedBulk {
-        header: BulkHeader {
-            checkout_id,
-            path,
-            want_hash,
-            encoding: BulkEncoding::Whole,
-            size: len,
-        },
-        body: BulkSource::File(file),
-    }))
-}
-
-pub(crate) fn fulfill_host(
-    checkout_id: String,
-    path: CanonicalPath,
-    want_hash: ContentHash,
-    signature: &[u8],
-    host: &Path,
-) -> io::Result<FulfillOutcome> {
-    match prepare_fulfill_host(checkout_id, path, want_hash, signature, host)? {
-        PreparedFulfill::Control(msg) => Ok(FulfillOutcome::Control(msg)),
-        PreparedFulfill::Bulk(PreparedBulk { header, body }) => {
-            let body = match body {
-                BulkSource::Bytes(bytes) => bytes,
-                BulkSource::File(file) => {
-                    let mut buf = Vec::with_capacity(header.size.min(64 * 1024 * 1024) as usize);
-                    file.take(header.size).read_to_end(&mut buf)?;
-                    buf
-                }
-            };
-            Ok(FulfillOutcome::Bulk(BulkTransfer { header, body }))
+    if !signature.is_empty() {
+        if let Some(delta) = try_delta_reader((&mut file).take(len), len, signature) {
+            let size = delta.len() as u64;
+            return Ok(PreparedFulfill::Bulk(PreparedBulk::new(
+                checkout_id,
+                path,
+                want_hash,
+                BulkEncoding::Delta,
+                size,
+                BulkSource::Bytes(delta),
+            )));
         }
+        file.seek(SeekFrom::Start(0))?;
     }
+    Ok(PreparedFulfill::Bulk(PreparedBulk::new(
+        checkout_id,
+        path,
+        want_hash,
+        BulkEncoding::Whole,
+        len,
+        BulkSource::File(file),
+    )))
 }
 
 pub(crate) fn signature_request_for_host(
@@ -417,39 +391,21 @@ pub(crate) fn signature_request_for_host(
     host: &Path,
     skip_live: bool,
 ) -> io::Result<ProtocolMessage> {
-    let signature = if skip_live || kind != EntryKind::File {
-        Vec::new()
+    let basis = if skip_live || kind != EntryKind::File {
+        None
     } else {
         match apply::open_nofollow_nonblock(host) {
-            Ok(file) => {
-                let len = file.metadata()?.len();
-                if ask_kind(kind, Some(len)) == AskKind::Delta {
-                    signature_from_reader(file).unwrap_or_else(|err| {
-                        log::warn!("copia signature failed, asking for a whole file: {err}");
-                        Vec::new()
-                    })
-                } else {
-                    Vec::new()
-                }
-            }
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || err.kind() == io::ErrorKind::InvalidInput
-                    || matches!(
-                        err.raw_os_error(),
-                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
-                    ) =>
-            {
-                Vec::new()
-            }
+            Ok(file) => Some((file.metadata()?.len(), file)),
+            Err(err) if meta::is_missing_or_non_regular(&err) => None,
             Err(err) => return Err(err),
         }
     };
-    Ok(fit_signature_request(
+    Ok(build_signature_request(
         checkout_id.into(),
         path,
         want_hash,
-        signature,
+        kind,
+        basis,
     ))
 }
 
@@ -460,22 +416,31 @@ pub fn signature_request(
     kind: EntryKind,
     live: Option<&[u8]>,
 ) -> ProtocolMessage {
-    let signature = match (ask_kind(kind, live.map(|b| b.len() as u64)), live) {
-        (AskKind::Delta, Some(bytes)) => signature_bytes(bytes).unwrap_or_else(|err| {
-            log::warn!("copia signature failed, asking for a whole file: {err}");
-            Vec::new()
-        }),
-        _ => Vec::new(),
-    };
-    fit_signature_request(checkout_id.into(), path, want_hash, signature)
+    build_signature_request(
+        checkout_id.into(),
+        path,
+        want_hash,
+        kind,
+        live.map(|b| (b.len() as u64, Cursor::new(b))),
+    )
 }
 
-fn fit_signature_request(
+fn build_signature_request<R: Read>(
     checkout_id: String,
     path: CanonicalPath,
     want_hash: ContentHash,
-    signature: Vec<u8>,
+    kind: EntryKind,
+    basis: Option<(u64, R)>,
 ) -> ProtocolMessage {
+    let signature = match basis {
+        Some((len, reader)) if ask_kind(kind, Some(len)) == AskKind::Delta => {
+            signature_from_reader(reader).unwrap_or_else(|err| {
+                log::warn!("copia signature failed, asking for a whole file: {err}");
+                Vec::new()
+            })
+        }
+        _ => Vec::new(),
+    };
     let mut msg = ProtocolMessage::SignatureRequest {
         checkout_id,
         path,
@@ -496,25 +461,5 @@ fn engine() -> copia::CopiaSync {
 
 fn encode_copia<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, TransferError> {
     bincode::serde::encode_to_vec(value, bincode::config::standard())
-        .map_err(|err| TransferError::Bincode(err.to_string()))
-}
-
-fn decode_copia_signature(bytes: &[u8]) -> Result<Signature, TransferError> {
-    let config = bincode::config::standard().with_limit::<MAX_CONTROL_FRAME>();
-    let (value, _) = bincode::serde::decode_from_slice(bytes, config)
-        .map_err(|err| TransferError::Bincode(err.to_string()))?;
-    Ok(value)
-}
-
-fn decode_copia_delta(bytes: &[u8]) -> Result<copia::Delta, TransferError> {
-    let config = bincode::config::standard().with_limit::<MAX_DELTA_DECODE_BYTES>();
-    let (value, _) = bincode::serde::decode_from_slice(bytes, config)
-        .map_err(|err| TransferError::Bincode(err.to_string()))?;
-    Ok(value)
-}
-
-fn decode_copia_delta_reader<R: Read>(mut reader: R) -> Result<copia::Delta, TransferError> {
-    let config = bincode::config::standard().with_limit::<MAX_DELTA_DECODE_BYTES>();
-    bincode::serde::decode_from_std_read(&mut reader, config)
         .map_err(|err| TransferError::Bincode(err.to_string()))
 }

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use filetime::FileTime;
 
 use crate::hash::ContentHash;
-use crate::meta::{EntryKind, FileMetadata, hash_bytes, hash_file};
+use crate::meta::{self, EntryKind, FileMetadata, hash_bytes, hash_file};
 use crate::path::{CanonicalPath, RESERVED_TMP, confine_host, is_reserved_root_entry};
 use crate::protocol::{BulkEncoding, BulkHeader};
 
@@ -47,6 +47,13 @@ fn at(path: &Path) -> impl Fn(io::Error) -> ApplyError + '_ {
     }
 }
 
+fn check_size(got: u64, want: u64) -> Result<(), ApplyError> {
+    if got != want {
+        return Err(ApplyError::SizeMismatch { got, want });
+    }
+    Ok(())
+}
+
 /// Work that can run without the state mutex: stream or patch into tmp, then BLAKE3.
 pub enum ApplyBulkPlan<K, R> {
     Done(R),
@@ -56,8 +63,20 @@ pub enum ApplyBulkPlan<K, R> {
 struct TempFile(PathBuf);
 
 impl TempFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
     fn disarm(&mut self) {
         self.0.clear();
+    }
+
+    fn take(&mut self) -> Self {
+        Self(std::mem::take(&mut self.0))
+    }
+
+    fn into_path(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
     }
 }
 
@@ -72,35 +91,52 @@ impl Drop for TempFile {
 /// Open a regular file read-only without following symlinks and without
 /// blocking on FIFOs. Verifies via `fstat` that the opened fd is a regular file.
 pub(crate) fn open_nofollow_nonblock(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let md = file.metadata()?;
-    if !md.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    Ok(file)
+    meta::open_regular_nofollow(path).map(|(file, _)| file)
 }
 
-fn sync_dir(dir: &Path) -> Result<(), ApplyError> {
+#[derive(Default)]
+pub(crate) struct DirSyncBatch {
+    dirs: BTreeSet<PathBuf>,
+}
+
+impl DirSyncBatch {
+    fn record(&mut self, dir: &Path) {
+        if !dir.as_os_str().is_empty() {
+            self.dirs.insert(dir.to_path_buf());
+        }
+    }
+
+    pub(crate) fn sync_all(&mut self) -> Result<(), ApplyError> {
+        for dir in std::mem::take(&mut self.dirs) {
+            match sync_dir(&dir, None) {
+                Ok(()) => {}
+                Err(ApplyError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sync_dir(dir: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
+    if let Some(batch) = defer {
+        batch.record(dir);
+        return Ok(());
+    }
+    let ignored_open = |e: &io::Error| {
+        matches!(
+            e.raw_os_error(),
+            Some(libc::EINVAL | libc::EBADF | libc::EACCES | libc::EPERM)
+        )
+    };
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(dir)
     {
         Ok(file) => file,
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EINVAL | libc::EBADF | libc::EACCES | libc::EPERM)
-            ) =>
-        {
-            return Ok(());
-        }
+        Err(err) if ignored_open(&err) => return Ok(()),
         Err(err) => return Err(at(dir)(err)),
     };
     match file.sync_all() {
@@ -117,62 +153,10 @@ fn sync_dir(dir: &Path) -> Result<(), ApplyError> {
     }
 }
 
-fn sync_parent_dir(path: &Path) -> Result<(), ApplyError> {
+fn sync_parent(path: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent, defer),
         _ => Ok(()),
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct DirSyncBatch {
-    dirs: BTreeSet<PathBuf>,
-}
-
-impl DirSyncBatch {
-    pub(crate) fn record_dir(&mut self, dir: &Path) {
-        if !dir.as_os_str().is_empty() {
-            self.dirs.insert(dir.to_path_buf());
-        }
-    }
-
-    pub(crate) fn record_parent(&mut self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            self.record_dir(parent);
-        }
-    }
-
-    pub(crate) fn sync_all(&mut self) -> Result<(), ApplyError> {
-        let dirs = std::mem::take(&mut self.dirs);
-        for dir in dirs {
-            match sync_dir(&dir) {
-                Ok(()) => {}
-                Err(ApplyError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
-}
-
-fn sync_or_defer_dir(dir: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
-    match defer {
-        Some(batch) => {
-            batch.record_dir(dir);
-            Ok(())
-        }
-        None => sync_dir(dir),
-    }
-}
-
-fn sync_or_defer_parent(path: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
-    match defer {
-        Some(batch) => {
-            batch.record_parent(path);
-            Ok(())
-        }
-        None => sync_parent_dir(path),
     }
 }
 
@@ -238,11 +222,7 @@ impl<K> ApplyBulkJob<K> {
     }
 
     pub fn open_stage(&self) -> Result<BulkStage, ApplyError> {
-        if self.is_delta() {
-            BulkStage::create_unhashed(&self.stage_root)
-        } else {
-            BulkStage::create(&self.stage_root)
-        }
+        BulkStage::open(&self.stage_root, !self.is_delta())
     }
 
     pub fn complete_whole(self, stage: BulkStage) -> ApplyBulkOutcome<K> {
@@ -252,44 +232,44 @@ impl<K> ApplyBulkJob<K> {
 
     pub(crate) fn complete_inline(self, bytes: Vec<u8>) -> ApplyBulkOutcome<K> {
         let hash = hash_bytes(&bytes);
-        if hash != self.want_hash {
-            return self.outcome_from(Err(ApplyError::ContentMismatch));
-        }
-        let len = bytes.len() as u64;
-        self.outcome_from(Ok(VerifiedContent {
-            backing: VerifiedBacking::Bytes(bytes),
-            len,
-            hash,
-        }))
+        let staged = if hash != self.want_hash {
+            Err(ApplyError::ContentMismatch)
+        } else {
+            Ok(VerifiedContent {
+                len: bytes.len() as u64,
+                backing: VerifiedBacking::Bytes(bytes),
+                hash,
+            })
+        };
+        self.outcome_from(staged)
     }
 
-    pub fn complete_delta(self, body: Vec<u8>) -> ApplyBulkOutcome<K> {
+    pub fn complete_delta(self, body: &[u8]) -> ApplyBulkOutcome<K> {
         let staged = stage_delta(
             &self.stage_root,
-            self.basis_tmp.as_ref().map(|t| t.0.as_path()),
-            &body,
+            self.basis_tmp.as_ref().map(TempFile::path),
+            body,
             self.want_hash,
         );
         self.outcome_from(staged)
     }
 
     pub fn complete_delta_stage(self, mut delta_stage: BulkStage) -> ApplyBulkOutcome<K> {
-        let staged = (|| -> Result<VerifiedContent, ApplyError> {
-            delta_stage.close_nosync()?;
+        let staged = delta_stage.close_nosync().and_then(|()| {
             stage_delta_file(
                 &self.stage_root,
-                self.basis_tmp.as_ref().map(|t| t.0.as_path()),
+                self.basis_tmp.as_ref().map(TempFile::path),
                 delta_stage.path(),
                 self.want_hash,
             )
-        })();
+        });
         drop(delta_stage);
         self.outcome_from(staged)
     }
 
     pub(crate) fn run_slice(self, body: &[u8]) -> Result<ApplyBulkOutcome<K>, ApplyError> {
         if self.is_delta() {
-            Ok(self.complete_delta(body.to_vec()))
+            Ok(self.complete_delta(body))
         } else if self.is_symlink() && (body.len() as u64) <= MAX_INLINE_SYMLINK {
             Ok(self.complete_inline(body.to_vec()))
         } else {
@@ -317,7 +297,7 @@ impl<K> ApplyBulkJob<K> {
 }
 
 enum VerifiedBacking {
-    File(PathBuf),
+    File(TempFile),
     Bytes(Vec<u8>),
 }
 
@@ -331,14 +311,14 @@ pub struct VerifiedContent {
     hash: ContentHash,
 }
 
-/// Chunk writer for `{root}/.arborsync-tmp`. Drop removes the file unless
-/// [`BulkStage::finish`] consumes it.
+/// Chunk writer for `{root}/.arborsync-tmp`. Drop closes the file handle and
+/// removes the temp file unless [`BulkStage::finish`] transfers ownership.
 pub struct BulkStage {
-    tmp: PathBuf,
+    // Field order matters: `file` must drop before `tmp` removes the path.
     file: Option<File>,
+    tmp: TempFile,
     hasher: Option<blake3::Hasher>,
     written: u64,
-    finished: bool,
 }
 
 impl Write for BulkStage {
@@ -348,10 +328,7 @@ impl Write for BulkStage {
             .as_mut()
             .ok_or_else(|| io::Error::other("staged file is closed"))?
             .write(buf)?;
-        if let Some(hasher) = &mut self.hasher {
-            hasher.update(&buf[..n]);
-        }
-        self.written += n as u64;
+        self.record_hashed_bytes(&buf[..n]);
         Ok(n)
     }
 
@@ -363,43 +340,24 @@ impl Write for BulkStage {
     }
 }
 
-impl Drop for BulkStage {
-    fn drop(&mut self) {
-        self.file.take();
-        if !self.finished {
-            let _ = fs::remove_file(&self.tmp);
-        }
-    }
-}
-
 impl BulkStage {
     pub fn create(root: &Path) -> Result<Self, ApplyError> {
-        Self::open_inner(root, true)
+        Self::open(root, true)
     }
 
-    fn create_unhashed(root: &Path) -> Result<Self, ApplyError> {
-        Self::open_inner(root, false)
-    }
-
-    fn open_inner(root: &Path, hash: bool) -> Result<Self, ApplyError> {
-        let tmp = tmp_path(root)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(at(&tmp))?;
+    fn open(root: &Path, hash: bool) -> Result<Self, ApplyError> {
+        let tmp = tmp_path(root, "")?;
+        let file = open_new_nofollow(&tmp)?;
         Ok(Self {
-            tmp,
             file: Some(file),
+            tmp: TempFile(tmp),
             hasher: hash.then(blake3::Hasher::new),
             written: 0,
-            finished: false,
         })
     }
 
     pub fn path(&self) -> &Path {
-        &self.tmp
+        self.tmp.path()
     }
 
     pub(crate) fn take_file(&mut self) -> Option<File> {
@@ -419,53 +377,30 @@ impl BulkStage {
 
     fn close_nosync(&mut self) -> Result<(), ApplyError> {
         if let Some(mut file) = self.file.take() {
-            file.flush().map_err(at(&self.tmp))?;
+            file.flush().map_err(at(self.tmp.path()))?;
         }
         Ok(())
     }
 
     fn sync(&mut self) -> Result<(), ApplyError> {
         if let Some(file) = self.file.take() {
-            file.sync_all().map_err(at(&self.tmp))?;
+            file.sync_all().map_err(at(self.tmp.path()))?;
         }
         Ok(())
     }
 
     pub fn finish(mut self, want: ContentHash) -> Result<VerifiedContent, ApplyError> {
-        let (hash, len) = match &self.hasher {
-            Some(hasher) => (
-                ContentHash::from_bytes(*hasher.finalize().as_bytes()),
-                self.written,
-            ),
-            None => {
-                self.close_nosync()?;
-                let hash = hash_file(&self.tmp).map_err(at(&self.tmp))?;
-                let len = fs::symlink_metadata(&self.tmp)
-                    .map_err(at(&self.tmp))?
-                    .len();
-                (hash, len)
-            }
-        };
+        let hasher = self.hasher.take().expect("BulkStage::finish requires hashed stage");
+        let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
         if hash != want {
             return Err(ApplyError::ContentMismatch);
         }
         self.sync()?;
-        self.finished = true;
         Ok(VerifiedContent {
-            backing: VerifiedBacking::File(self.tmp.clone()),
-            len,
+            backing: VerifiedBacking::File(self.tmp.take()),
+            len: self.written,
             hash,
         })
-    }
-}
-
-impl Drop for VerifiedContent {
-    fn drop(&mut self) {
-        if let VerifiedBacking::File(tmp) = &self.backing {
-            if !tmp.as_os_str().is_empty() {
-                let _ = fs::remove_file(tmp);
-            }
-        }
     }
 }
 
@@ -480,37 +415,51 @@ impl VerifiedContent {
 
     pub fn read_bytes(&self) -> Result<Vec<u8>, ApplyError> {
         match &self.backing {
-            VerifiedBacking::File(tmp) => fs::read(tmp).map_err(at(tmp)),
+            VerifiedBacking::File(tmp) => fs::read(tmp.path()).map_err(at(tmp.path())),
             VerifiedBacking::Bytes(bytes) => Ok(bytes.clone()),
         }
     }
 
-    fn into_bytes(mut self) -> Result<Vec<u8>, ApplyError> {
-        match &mut self.backing {
-            VerifiedBacking::File(tmp) => fs::read(tmp.as_path()).map_err(at(tmp)),
-            VerifiedBacking::Bytes(bytes) => Ok(std::mem::take(bytes)),
+    fn into_bytes(self) -> Result<Vec<u8>, ApplyError> {
+        match self.backing {
+            VerifiedBacking::File(tmp) => fs::read(tmp.path()).map_err(at(tmp.path())),
+            VerifiedBacking::Bytes(bytes) => Ok(bytes),
         }
     }
 
-    /// The rename is the publish point.
-    pub fn publish(mut self, target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
+    fn publish(
+        mut self,
+        target: &Path,
+        meta: &FileMetadata,
+        defer: Option<&mut DirSyncBatch>,
+    ) -> Result<(), ApplyError> {
         match &mut self.backing {
             VerifiedBacking::File(tmp) => {
-                publish_tmp_file(tmp, target, meta, None)?;
-                tmp.clear();
+                publish_tmp_file(tmp.path(), target, meta, defer)?;
+                tmp.disarm();
                 Ok(())
             }
             VerifiedBacking::Bytes(bytes) => {
                 let root = target.parent().unwrap_or_else(|| Path::new("."));
-                let mut stage = BulkStage::create_unhashed(root)?;
-                stage.write_all(bytes).map_err(at(stage.path()))?;
-                stage.sync()?;
-                publish_tmp_file(&stage.tmp, target, meta, None)?;
-                stage.finished = true;
-                Ok(())
+                stage_unhashed_publish(root, target, meta, defer, |w| w.write_all(bytes))
             }
         }
     }
+}
+
+fn stage_unhashed_publish(
+    root: &Path,
+    target: &Path,
+    meta: &FileMetadata,
+    defer: Option<&mut DirSyncBatch>,
+    write: impl FnOnce(&mut BulkStage) -> io::Result<()>,
+) -> Result<(), ApplyError> {
+    let mut stage = BulkStage::open(root, false)?;
+    write(&mut stage).map_err(at(stage.path()))?;
+    stage.sync()?;
+    publish_tmp_file(stage.path(), target, meta, defer)?;
+    stage.tmp.disarm();
+    Ok(())
 }
 
 struct WidenParentGuard {
@@ -526,16 +475,12 @@ impl WidenParentGuard {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(at(dir)(err)),
         };
-        let orig = md.mode() & 0o7777;
-        if (orig & 0o700) == 0o700 {
+        if (md.mode() & 0o700) == 0o700 {
             return Ok(None);
         }
-        let orig = make_dir_owner_rwx(dir)?;
+        let orig_mode = make_dir_owner_rwx(dir)?;
         let dir_fd = open_dir_nofollow(dir)?;
-        Ok(Some(Self {
-            dir_fd,
-            orig_mode: orig,
-        }))
+        Ok(Some(Self { dir_fd, orig_mode }))
     }
 }
 
@@ -545,100 +490,55 @@ impl Drop for WidenParentGuard {
     }
 }
 
+fn widen_parent(path: &Path) -> Result<Option<WidenParentGuard>, ApplyError> {
+    path.parent()
+        .map(WidenParentGuard::widen_if_needed)
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn rename_staged(
+    tmp: &Path,
+    target: &Path,
+    mut defer: Option<&mut DirSyncBatch>,
+) -> Result<(), ApplyError> {
+    if let Some(parent) = target.parent() {
+        create_dir_all_with_mode(parent, 0o755, defer.as_deref_mut())?;
+    }
+    let _widen = widen_parent(target)?;
+    fs::rename(tmp, target).map_err(at(target))?;
+    sync_parent(target, defer)
+}
+
 fn publish_tmp_file(
     tmp: &Path,
     target: &Path,
     meta: &FileMetadata,
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<(), ApplyError> {
-    let mut defer = defer;
-    if let Some(parent) = target.parent() {
-        create_dir_all_with_mode(parent, 0o755, defer.as_deref_mut())?;
-    }
-    let _widen = match target.parent() {
-        Some(parent) => WidenParentGuard::widen_if_needed(parent)?,
-        None => None,
-    };
-    fs::set_permissions(tmp, Permissions::from_mode(meta.mode & 0o7777)).map_err(at(tmp))?;
-    filetime::set_file_mtime(tmp, file_time(meta.mtime_ns)).map_err(at(tmp))?;
-    fs::rename(tmp, target).map_err(at(target))?;
-    sync_or_defer_parent(target, defer)
+    fs::set_permissions(tmp, Permissions::from_mode(meta.mode() & 0o7777)).map_err(at(tmp))?;
+    filetime::set_file_mtime(tmp, file_time(meta.mtime_ns())).map_err(at(tmp))?;
+    rename_staged(tmp, target, defer)
 }
 
-/// Stage a copy of `source_host` into `.arborsync-tmp` and atomically publish it at `target`,
-/// recording modified parent directories into `defer` for batched `fsync`.
-pub(crate) fn copy_file_live_deferred(
-    root: &Path,
-    source_host: &Path,
-    target: &Path,
-    meta: &FileMetadata,
-    defer: &mut DirSyncBatch,
-) -> Result<(), ApplyError> {
-    let mut src = open_nofollow_nonblock(source_host).map_err(at(source_host))?;
-    let mut stage = BulkStage::create_unhashed(root)?;
-    io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
-    stage.sync()?;
-    publish_tmp_file(&stage.tmp, target, meta, Some(defer))?;
-    stage.finished = true;
-    Ok(())
+fn set_symlink_mtime(path: &Path, mtime_ns: i64) -> Result<(), ApplyError> {
+    let mtime = file_time(mtime_ns);
+    filetime::set_symlink_file_times(path, mtime, mtime).map_err(at(path))
 }
 
-/// Stage a symlink in `.arborsync-tmp` and atomically publish it at `target`.
-pub(crate) fn stage_symlink_target(
-    root: &Path,
-    link_target: &OsStr,
-    target: &Path,
-    meta: &FileMetadata,
-) -> Result<(), ApplyError> {
-    stage_symlink_target_inner(root, link_target, target, meta, None)
-}
-
-pub(crate) fn stage_symlink_target_deferred(
-    root: &Path,
-    link_target: &OsStr,
-    target: &Path,
-    meta: &FileMetadata,
-    defer: &mut DirSyncBatch,
-) -> Result<(), ApplyError> {
-    stage_symlink_target_inner(root, link_target, target, meta, Some(defer))
-}
-
-fn stage_symlink_target_inner(
+fn stage_symlink_target(
     root: &Path,
     link_target: &OsStr,
     target: &Path,
     meta: &FileMetadata,
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<(), ApplyError> {
-    let mut defer = defer;
-    let tmp = tmp_path(root)?;
-    std::os::unix::fs::symlink(link_target, &tmp).map_err(at(&tmp))?;
-    let mtime = file_time(meta.mtime_ns);
-    if let Err(err) = filetime::set_symlink_file_times(&tmp, mtime, mtime) {
-        let _ = fs::remove_file(&tmp);
-        return Err(at(&tmp)(err));
-    }
-    if let Some(parent) = target.parent() {
-        if let Err(err) = create_dir_all_with_mode(parent, 0o755, defer.as_deref_mut()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-    }
-    let _widen = match target.parent() {
-        Some(parent) => match WidenParentGuard::widen_if_needed(parent) {
-            Ok(guard) => guard,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-        },
-        None => None,
-    };
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(at(target)(err));
-    }
-    sync_or_defer_parent(target, defer)
+    let mut tmp = TempFile(tmp_path(root, "")?);
+    std::os::unix::fs::symlink(link_target, tmp.path()).map_err(at(tmp.path()))?;
+    set_symlink_mtime(tmp.path(), meta.mtime_ns())?;
+    rename_staged(tmp.path(), target, defer)?;
+    tmp.disarm();
+    Ok(())
 }
 
 /// Snapshot a regular file into `.arborsync-tmp` for delta reconstruction,
@@ -649,61 +549,34 @@ fn stage_symlink_target_inner(
 pub fn snapshot_basis(host: &Path, stage_root: &Path) -> Result<Option<PathBuf>, ApplyError> {
     let mut src = match open_nofollow_nonblock(host) {
         Ok(file) => file,
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound
-                || err.kind() == io::ErrorKind::InvalidInput
-                || matches!(
-                    err.raw_os_error(),
-                    Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
-                ) =>
-        {
-            return Ok(None);
-        }
+        Err(err) if meta::is_missing_or_non_regular(&err) => return Ok(None),
         Err(err) => return Err(at(host)(err)),
     };
     let src_md = src.metadata().map_err(at(host))?;
-    let link_tmp = tmp_path(stage_root)?;
-    if fs::hard_link(host, &link_tmp).is_ok() {
-        let same_inode = fs::symlink_metadata(&link_tmp).is_ok_and(|md| {
+    let link_tmp = TempFile(tmp_path(stage_root, "")?);
+    if fs::hard_link(host, link_tmp.path()).is_ok() {
+        let same_inode = fs::symlink_metadata(link_tmp.path()).is_ok_and(|md| {
             md.file_type().is_file() && md.dev() == src_md.dev() && md.ino() == src_md.ino()
         });
         if same_inode {
-            return Ok(Some(link_tmp));
+            return Ok(Some(link_tmp.into_path()));
         }
-        let _ = fs::remove_file(&link_tmp);
     }
-    let mut stage = BulkStage::create_unhashed(stage_root)?;
+    drop(link_tmp);
+    let mut stage = BulkStage::open(stage_root, false)?;
     io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
     stage.close_nosync()?;
-    stage.finished = true;
-    Ok(Some(stage.tmp.clone()))
+    Ok(Some(stage.tmp.take().into_path()))
 }
 
-pub fn stage_delta(
+fn stage_delta_reader<R: io::Read>(
     stage_root: &Path,
     basis: Option<&Path>,
-    delta: &[u8],
-    want: ContentHash,
-) -> Result<VerifiedContent, ApplyError> {
-    let mut stage = BulkStage::create(stage_root)?;
-    let basis_file = basis
-        .map(|p| open_nofollow_nonblock(p).map_err(at(p)))
-        .transpose()?;
-    crate::transfer::patch_into(basis_file, delta, &mut stage).map_err(|err| ApplyError::Io {
-        path: stage.path().to_path_buf(),
-        source: io::Error::other(err.to_string()),
-    })?;
-    stage.finish(want)
-}
-
-pub fn stage_delta_file(
-    stage_root: &Path,
-    basis: Option<&Path>,
+    delta_len: u64,
     delta_path: &Path,
+    reader: R,
     want: ContentHash,
 ) -> Result<VerifiedContent, ApplyError> {
-    let delta_file = open_nofollow_nonblock(delta_path).map_err(at(delta_path))?;
-    let delta_len = delta_file.metadata().map_err(at(delta_path))?.len();
     if delta_len > crate::transfer::MAX_DELTA_BYTES {
         return Err(ApplyError::Io {
             path: delta_path.to_path_buf(),
@@ -717,87 +590,116 @@ pub fn stage_delta_file(
     let basis_file = basis
         .map(|p| open_nofollow_nonblock(p).map_err(at(p)))
         .transpose()?;
-    crate::transfer::patch_into_reader(
-        basis_file,
-        io::BufReader::new(delta_file),
-        &mut stage,
-    )
-    .map_err(|err| ApplyError::Io {
-        path: stage.path().to_path_buf(),
-        source: io::Error::other(err.to_string()),
+    crate::transfer::patch_into_reader(basis_file, reader, &mut stage).map_err(|err| {
+        ApplyError::Io {
+            path: stage.path().to_path_buf(),
+            source: io::Error::other(err.to_string()),
+        }
     })?;
     stage.finish(want)
 }
 
-enum LiveBytes<'a> {
-    Slice(&'a [u8]),
-    Verified(VerifiedContent),
+pub fn stage_delta(
+    stage_root: &Path,
+    basis: Option<&Path>,
+    delta: &[u8],
+    want: ContentHash,
+) -> Result<VerifiedContent, ApplyError> {
+    stage_delta_reader(
+        stage_root,
+        basis,
+        delta.len() as u64,
+        stage_root,
+        io::Cursor::new(delta),
+        want,
+    )
 }
 
-fn install_live(
+pub fn stage_delta_file(
+    stage_root: &Path,
+    basis: Option<&Path>,
+    delta_path: &Path,
+    want: ContentHash,
+) -> Result<VerifiedContent, ApplyError> {
+    let delta_file = open_nofollow_nonblock(delta_path).map_err(at(delta_path))?;
+    let delta_len = delta_file.metadata().map_err(at(delta_path))?.len();
+    stage_delta_reader(
+        stage_root,
+        basis,
+        delta_len,
+        delta_path,
+        io::BufReader::new(delta_file),
+        want,
+    )
+}
+
+pub(crate) enum LiveSource<'a> {
+    Bytes(&'a [u8]),
+    Verified(VerifiedContent),
+    HostFile(&'a Path),
+    SymlinkTarget(&'a OsStr),
+}
+
+fn verify_size_and_hash(
+    got_len: u64,
+    got_hash: ContentHash,
+    want_size: u64,
+    want_hash: ContentHash,
+) -> Result<(), ApplyError> {
+    check_size(got_len, want_size)?;
+    if got_hash != want_hash {
+        return Err(ApplyError::ContentMismatch);
+    }
+    Ok(())
+}
+
+pub(crate) fn install_live(
     root: &Path,
     path: &CanonicalPath,
     new: &FileMetadata,
     previous: Option<&FileMetadata>,
-    bytes: LiveBytes<'_>,
+    source: LiveSource<'_>,
+    mut defer: Option<&mut DirSyncBatch>,
 ) -> Result<(), ApplyError> {
     let target = host_in_root(root, path)?;
-    let untracked_symlink_at_dir = new.kind == EntryKind::Dir
-        && match fs::symlink_metadata(&target) {
-            Ok(md) => md.file_type().is_symlink(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(at(&target)(err)),
-        };
-    if previous.is_some_and(|prev| prev.kind != new.kind) || untracked_symlink_at_dir {
-        remove_live(root, path)?;
+    if previous.is_some_and(|prev| prev.kind() != new.kind()) {
+        remove_live(root, path, defer.as_deref_mut())?;
     }
-    match (new.kind, bytes) {
-        (EntryKind::Dir, _) => mkdir_live(root, path, new),
-        (EntryKind::File, LiveBytes::Slice(body)) => atomic_put(root, path, new, body),
-        (EntryKind::File, LiveBytes::Verified(verified)) => {
-            if verified.len() != new.size {
-                return Err(ApplyError::SizeMismatch {
-                    got: verified.len(),
-                    want: new.size,
-                });
-            }
-            verified.publish(&target, new)
+    match (new, source) {
+        (FileMetadata::Dir { .. }, _) => mkdir_live(root, path, new, defer),
+        (&FileMetadata::File { size, content_hash, .. }, LiveSource::Bytes(bytes)) => {
+            check_size(bytes.len() as u64, size)?;
+            let mut stage = BulkStage::create(root)?;
+            stage.write_all(bytes).map_err(at(stage.path()))?;
+            stage.finish(content_hash)?.publish(&target, new, defer)
         }
-        (EntryKind::Symlink, LiveBytes::Slice(body)) => atomic_symlink(root, path, new, body),
-        (EntryKind::Symlink, LiveBytes::Verified(verified)) => {
-            if verified.len() != new.size {
-                return Err(ApplyError::SizeMismatch {
-                    got: verified.len(),
-                    want: new.size,
-                });
-            }
-            if verified.hash != new.content_hash {
-                return Err(ApplyError::ContentMismatch);
-            }
+        (&FileMetadata::File { size, content_hash, .. }, LiveSource::Verified(verified)) => {
+            verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
+            verified.publish(&target, new, defer)
+        }
+        (FileMetadata::File { .. }, LiveSource::HostFile(src_host)) => {
+            let mut src = open_nofollow_nonblock(src_host).map_err(at(src_host))?;
+            stage_unhashed_publish(root, &target, new, defer, |stage| {
+                io::copy(&mut src, stage).map(|_| ())
+            })
+        }
+        (&FileMetadata::Symlink { size, content_hash, .. }, LiveSource::Bytes(bytes)) => {
+            verify_size_and_hash(bytes.len() as u64, hash_bytes(bytes), size, content_hash)?;
+            stage_symlink_target(root, OsStr::from_bytes(bytes), &target, new, defer)
+        }
+        (&FileMetadata::Symlink { size, content_hash, .. }, LiveSource::Verified(verified)) => {
+            verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
             let body = verified.into_bytes()?;
-            stage_symlink_target(root, OsStr::from_bytes(&body), &target, new)
+            stage_symlink_target(root, OsStr::from_bytes(&body), &target, new, defer)
         }
+        (FileMetadata::Symlink { .. }, LiveSource::SymlinkTarget(link_target)) => {
+            stage_symlink_target(root, link_target, &target, new, defer)
+        }
+        _ => Err(at(&target)(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mismatched live source for entry kind",
+        ))),
     }
-}
-
-pub fn install_verified(
-    root: &Path,
-    path: &CanonicalPath,
-    new: &FileMetadata,
-    previous: Option<&FileMetadata>,
-    verified: VerifiedContent,
-) -> Result<(), ApplyError> {
-    install_live(root, path, new, previous, LiveBytes::Verified(verified))
-}
-
-pub fn replace_live(
-    root: &Path,
-    path: &CanonicalPath,
-    new: &FileMetadata,
-    body: &[u8],
-    previous: Option<&FileMetadata>,
-) -> Result<(), ApplyError> {
-    install_live(root, path, new, previous, LiveBytes::Slice(body))
 }
 
 /// True when the live file or symlink target hashes to `want`, without
@@ -814,67 +716,12 @@ pub fn content_matches(host: &Path, want: ContentHash) -> io::Result<bool> {
     }
 }
 
-pub fn atomic_put(
+pub(crate) fn mkdir_live(
     central_root: &Path,
     path: &CanonicalPath,
     meta: &FileMetadata,
-    bytes: &[u8],
+    mut defer: Option<&mut DirSyncBatch>,
 ) -> Result<(), ApplyError> {
-    if bytes.len() as u64 != meta.size {
-        return Err(ApplyError::SizeMismatch {
-            got: bytes.len() as u64,
-            want: meta.size,
-        });
-    }
-    let target = host_in_root(central_root, path)?;
-    let mut stage = BulkStage::create(central_root)?;
-    stage.write_all(bytes).map_err(at(stage.path()))?;
-    stage.finish(meta.content_hash)?.publish(&target, meta)
-}
-
-pub fn atomic_symlink(
-    central_root: &Path,
-    path: &CanonicalPath,
-    meta: &FileMetadata,
-    target_bytes: &[u8],
-) -> Result<(), ApplyError> {
-    if target_bytes.len() as u64 != meta.size {
-        return Err(ApplyError::SizeMismatch {
-            got: target_bytes.len() as u64,
-            want: meta.size,
-        });
-    }
-    if hash_bytes(target_bytes) != meta.content_hash {
-        return Err(ApplyError::ContentMismatch);
-    }
-    let link = host_in_root(central_root, path)?;
-    stage_symlink_target(central_root, OsStr::from_bytes(target_bytes), &link, meta)
-}
-
-pub fn mkdir_live(
-    central_root: &Path,
-    path: &CanonicalPath,
-    meta: &FileMetadata,
-) -> Result<(), ApplyError> {
-    mkdir_live_inner(central_root, path, meta, None)
-}
-
-pub(crate) fn mkdir_live_deferred(
-    central_root: &Path,
-    path: &CanonicalPath,
-    meta: &FileMetadata,
-    defer: &mut DirSyncBatch,
-) -> Result<(), ApplyError> {
-    mkdir_live_inner(central_root, path, meta, Some(defer))
-}
-
-fn mkdir_live_inner(
-    central_root: &Path,
-    path: &CanonicalPath,
-    meta: &FileMetadata,
-    defer: Option<&mut DirSyncBatch>,
-) -> Result<(), ApplyError> {
-    let mut defer = defer;
     let dir = host_in_root(central_root, path)?;
     match fs::symlink_metadata(&dir) {
         Ok(md) if md.file_type().is_dir() => {}
@@ -882,8 +729,9 @@ fn mkdir_live_inner(
             if path.as_str() == "/" {
                 return Err(ApplyError::EscapesRoot);
             }
+            let _widen = widen_parent(&dir)?;
             fs::remove_file(&dir).map_err(at(&dir))?;
-            sync_or_defer_parent(&dir, defer.as_deref_mut())?;
+            sync_parent(&dir, defer.as_deref_mut())?;
         }
         Ok(_) => {
             return Err(at(&dir)(io::Error::new(
@@ -894,7 +742,7 @@ fn mkdir_live_inner(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(at(&dir)(err)),
     }
-    create_dir_all_with_mode(&dir, meta.mode & 0o7777, defer)?;
+    create_dir_all_with_mode(&dir, meta.mode() & 0o7777, defer)?;
     apply_mode_and_mtime(&dir, meta)
 }
 
@@ -906,34 +754,35 @@ pub fn apply_meta_live(
     path: &CanonicalPath,
     meta: &FileMetadata,
 ) -> Result<(), ApplyError> {
-    match meta.kind {
-        EntryKind::Dir => mkdir_live(root, path, meta),
-        EntryKind::File => {
+    match *meta {
+        FileMetadata::Dir { .. } => mkdir_live(root, path, meta, None),
+        FileMetadata::File { mode, mtime_ns, .. } => {
             let target = host_in_root(root, path)?;
             let file = open_nofollow_nonblock(&target).map_err(|err| {
-                if matches!(err.raw_os_error(), Some(libc::ELOOP)) {
+                if err.raw_os_error() == Some(libc::ELOOP) {
                     ApplyError::EscapesRoot
                 } else {
                     at(&target)(err)
                 }
             })?;
-            file.set_permissions(Permissions::from_mode(meta.mode & 0o7777))
+            file.set_permissions(Permissions::from_mode(mode & 0o7777))
                 .map_err(at(&target))?;
-            filetime::set_file_handle_times(&file, None, Some(file_time(meta.mtime_ns)))
-                .map_err(at(&target))?;
-            Ok(())
+            filetime::set_file_handle_times(&file, None, Some(file_time(mtime_ns)))
+                .map_err(at(&target))
         }
-        EntryKind::Symlink => {
+        FileMetadata::Symlink { mtime_ns, .. } => {
             let target = host_in_root(root, path)?;
-            let md = fs::symlink_metadata(&target).map_err(at(&target))?;
-            if !md.file_type().is_symlink() {
+            if !fs::symlink_metadata(&target)
+                .map_err(at(&target))?
+                .file_type()
+                .is_symlink()
+            {
                 return Err(at(&target)(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "not a symlink",
                 )));
             }
-            let mtime = file_time(meta.mtime_ns);
-            filetime::set_symlink_file_times(&target, mtime, mtime).map_err(at(&target))
+            set_symlink_mtime(&target, mtime_ns)
         }
     }
 }
@@ -944,9 +793,8 @@ pub fn apply_meta_live(
 fn create_dir_all_with_mode(
     dir: &Path,
     mode: u32,
-    defer: Option<&mut DirSyncBatch>,
+    mut defer: Option<&mut DirSyncBatch>,
 ) -> Result<(), ApplyError> {
-    let mut defer = defer;
     let mut missing = Vec::new();
     let mut cur = dir.to_path_buf();
     loop {
@@ -979,16 +827,18 @@ fn create_dir_all_with_mode(
     let last_idx = missing.len() - 1;
     let _widen_existing = missing
         .last()
-        .and_then(|first| first.parent())
-        .map(WidenParentGuard::widen_if_needed)
+        .map(|first| widen_parent(first))
         .transpose()?
         .flatten();
     for (i, created) in missing.iter().rev().enumerate() {
         match fs::create_dir(created) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                let md = fs::symlink_metadata(created).map_err(at(created))?;
-                if !md.file_type().is_dir() {
+                if !fs::symlink_metadata(created)
+                    .map_err(at(created))?
+                    .file_type()
+                    .is_dir()
+                {
                     return Err(at(created)(err));
                 }
                 continue;
@@ -997,7 +847,7 @@ fn create_dir_all_with_mode(
         }
         let dir_mode = if i == last_idx { mode } else { 0o755 };
         fs::set_permissions(created, Permissions::from_mode(dir_mode)).map_err(at(created))?;
-        sync_or_defer_parent(created, defer.as_deref_mut())?;
+        sync_parent(created, defer.as_deref_mut())?;
     }
     Ok(())
 }
@@ -1014,23 +864,16 @@ pub fn rename_live(
         create_dir_all_with_mode(parent, 0o755, None)?;
     }
     fs::rename(&from_host, &to_host).map_err(at(&to_host))?;
-    sync_parent_dir(&to_host)?;
+    sync_parent(&to_host, None)?;
     if from_host.parent() != to_host.parent() {
-        sync_parent_dir(&from_host)?;
+        sync_parent(&from_host, None)?;
     }
-    match meta.kind {
-        EntryKind::Symlink => {
-            let mtime = file_time(meta.mtime_ns);
-            filetime::set_symlink_file_times(&to_host, mtime, mtime).map_err(at(&to_host))
+    match *meta {
+        FileMetadata::Symlink { mtime_ns, .. } => set_symlink_mtime(&to_host, mtime_ns),
+        FileMetadata::File { .. } | FileMetadata::Dir { .. } => {
+            apply_mode_and_mtime(&to_host, meta)
         }
-        EntryKind::File | EntryKind::Dir => apply_mode_and_mtime(&to_host, meta),
     }
-}
-
-static NEXT_TRASH_ID: AtomicU64 = AtomicU64::new(0);
-
-pub fn remove_live(central_root: &Path, path: &CanonicalPath) -> Result<(), ApplyError> {
-    remove_live_inner(central_root, path, None)
 }
 
 /// Atomically move `path` out of the live namespace into `root/.arborsync-tmp/`
@@ -1043,18 +886,8 @@ pub fn trash_live(root: &Path, path: &CanonicalPath) -> Result<Option<PathBuf>, 
         return Err(ApplyError::EscapesRoot);
     }
     let host = host_in_root(root, path)?;
-    let tmp_dir = root.join(RESERVED_TMP);
-    fs::create_dir_all(&tmp_dir).map_err(at(&tmp_dir))?;
-    let trash = tmp_dir.join(format!(
-        "trash-{}-{}",
-        std::process::id(),
-        NEXT_TRASH_ID.fetch_add(1, Ordering::Relaxed),
-    ));
-    let _widen_parent = host
-        .parent()
-        .map(WidenParentGuard::widen_if_needed)
-        .transpose()?
-        .flatten();
+    let trash = tmp_path(root, "trash-")?;
+    let _widen_parent = widen_parent(&host)?;
     match fs::rename(&host, &trash) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1076,7 +909,7 @@ pub fn trash_live(root: &Path, path: &CanonicalPath) -> Result<Option<PathBuf>, 
         }
         Err(err) => return Err(at(&host)(err)),
     }
-    sync_or_defer_parent(&host, None)?;
+    sync_parent(&host, None)?;
     Ok(Some(trash))
 }
 
@@ -1088,45 +921,36 @@ pub fn remove_trash(trash: &Path) -> Result<(), ApplyError> {
 /// Best-effort rollback of a [`trash_live`] move when the subsequent index commit fails.
 pub(crate) fn restore_trash(root: &Path, path: &CanonicalPath, trash: &Path) {
     if let Ok(host) = host_in_root(root, path) {
-        let _widen = host
-            .parent()
-            .map(WidenParentGuard::widen_if_needed)
-            .transpose()
-            .ok()
-            .flatten();
+        let _widen = widen_parent(&host).ok().flatten();
         let _ = fs::rename(trash, &host);
     }
 }
 
-pub(crate) fn remove_live_deferred(
-    central_root: &Path,
-    path: &CanonicalPath,
-    defer: &mut DirSyncBatch,
-) -> Result<(), ApplyError> {
-    remove_live_inner(central_root, path, Some(defer))
-}
-
-fn remove_live_inner(
+pub(crate) fn remove_live(
     central_root: &Path,
     path: &CanonicalPath,
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<(), ApplyError> {
     if path.as_str() == "/" {
         remove_path_tree(central_root, true, false)?;
-        return sync_or_defer_dir(central_root, defer);
+        return sync_dir(central_root, defer);
     }
     let host = host_in_root(central_root, path)?;
-    let _widen_parent = host
-        .parent()
-        .map(WidenParentGuard::widen_if_needed)
-        .transpose()?
-        .flatten();
+    let _widen_parent = widen_parent(&host)?;
     remove_path_tree(&host, false, true)?;
-    sync_or_defer_parent(&host, defer)
+    sync_parent(&host, defer)
 }
 
 fn is_permission_denied(err: &ApplyError) -> bool {
     matches!(err, ApplyError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied)
+}
+
+fn map_dir_open_err(path: &Path, err: io::Error) -> ApplyError {
+    if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        ApplyError::EscapesRoot
+    } else {
+        at(path)(err)
+    }
 }
 
 fn clear_errno() {
@@ -1186,11 +1010,9 @@ fn read_dir_names_fd(dir_fd: RawFd, display_path: &Path) -> Result<Vec<CString>,
             break;
         }
         let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let bytes = c_name.to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
+        if !matches!(c_name.to_bytes(), b"." | b"..") {
+            names.push(c_name.to_owned());
         }
-        names.push(c_name.to_owned());
     }
     Ok(names)
 }
@@ -1201,13 +1023,7 @@ fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, ApplyError> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(path)
         .map(OwnedFd::from)
-        .map_err(|err| {
-            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-                ApplyError::EscapesRoot
-            } else {
-                at(path)(err)
-            }
-        })
+        .map_err(|err| map_dir_open_err(path, err))
 }
 
 fn open_child_dir_nofollow(
@@ -1223,11 +1039,7 @@ fn open_child_dir_nofollow(
         )
     };
     if fd < 0 {
-        let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-            return Err(ApplyError::EscapesRoot);
-        }
-        return Err(at(display_path)(err));
+        return Err(map_dir_open_err(display_path, io::Error::last_os_error()));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
@@ -1242,6 +1054,22 @@ fn fchmod_owner_rwx(fd: RawFd, display_path: &Path) -> Result<u32, ApplyError> {
         return Err(at(display_path)(io::Error::last_os_error()));
     }
     Ok(orig)
+}
+
+fn fchmodat_nofollow(
+    parent_fd: RawFd,
+    name: &CStr,
+    mode: libc::mode_t,
+    display_path: &Path,
+) -> Result<(), ApplyError> {
+    if unsafe { libc::fchmodat(parent_fd, name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return Err(ApplyError::EscapesRoot);
+    }
+    Err(at(display_path)(err))
 }
 
 fn make_dir_owner_rwx(dir: &Path) -> Result<u32, ApplyError> {
@@ -1285,11 +1113,7 @@ fn make_child_dir_owner_rwx(
         )
     };
     if raw_fd < 0 {
-        let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-            return Err(ApplyError::EscapesRoot);
-        }
-        return Err(at(display_path)(err));
+        return Err(map_dir_open_err(display_path, io::Error::last_os_error()));
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1314,22 +1138,8 @@ fn make_child_dir_owner_rwx(
         Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES)
     ) {
         // Fallback when /proc is absent: never pass flags 0 (which follows symlinks).
-        if unsafe {
-            libc::fchmodat(
-                parent_fd,
-                name.as_ptr(),
-                new_mode,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0
-        {
-            return Ok(orig);
-        }
-        let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ELOOP)) {
-            return Err(ApplyError::EscapesRoot);
-        }
-        return Err(at(display_path)(err));
+        fchmodat_nofollow(parent_fd, name, new_mode, display_path)?;
+        return Ok(orig);
     }
     Err(at(display_path)(proc_err))
 }
@@ -1351,22 +1161,32 @@ fn make_child_dir_owner_rwx(
     // Pass AT_SYMLINK_NOFOLLOW so even if `name` is swapped to a symlink between
     // `fstatat` and `fchmodat`, the symlink target is never chmodded, and the
     // following `openat(..., O_NOFOLLOW | O_DIRECTORY)` rejects it with ELOOP.
-    if unsafe {
-        libc::fchmodat(
-            parent_fd,
-            name.as_ptr(),
-            (orig | 0o700) as libc::mode_t,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ELOOP)) {
-            return Err(ApplyError::EscapesRoot);
-        }
-        return Err(at(display_path)(err));
-    }
+    fchmodat_nofollow(parent_fd, name, (orig | 0o700) as libc::mode_t, display_path)?;
     Ok(orig)
+}
+
+fn open_new_nofollow(path: &Path) -> Result<File, ApplyError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(at(path))
+}
+
+fn open_dir_or_widen(
+    open: impl Fn() -> Result<OwnedFd, ApplyError>,
+    widen: impl FnOnce() -> Result<u32, ApplyError>,
+) -> Result<Option<(OwnedFd, Option<u32>)>, ApplyError> {
+    match open() {
+        Ok(fd) => Ok(Some((fd, None))),
+        Err(err) if is_permission_denied(&err) => {
+            let orig = widen()?;
+            Ok(Some((open()?, Some(orig))))
+        }
+        Err(ApplyError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn remove_dir_contents_fd(
@@ -1375,8 +1195,7 @@ fn remove_dir_contents_fd(
     skip_reserved: bool,
     orig_mode: &mut Option<u32>,
 ) -> Result<(), ApplyError> {
-    let names = read_dir_names_fd(dir_fd, display_path)?;
-    for c_name in names {
+    for c_name in read_dir_names_fd(dir_fd, display_path)? {
         let name_os = OsStr::from_bytes(c_name.as_bytes());
         if skip_reserved && name_os.to_str().is_some_and(is_reserved_root_entry) {
             continue;
@@ -1395,17 +1214,12 @@ fn remove_dir_contents_fd(
 
         let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
         if is_dir {
-            let mut child_orig: Option<u32> = None;
-            let child_fd = match open_child_dir_nofollow(dir_fd, &c_name, &child_display) {
-                Ok(fd) => fd,
-                Err(err) if is_permission_denied(&err) => {
-                    child_orig = Some(make_child_dir_owner_rwx(dir_fd, &c_name, &child_display)?);
-                    open_child_dir_nofollow(dir_fd, &c_name, &child_display)?
-                }
-                Err(ApplyError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                    continue;
-                }
-                Err(err) => return Err(err),
+            let Some((child_fd, mut child_orig)) = open_dir_or_widen(
+                || open_child_dir_nofollow(dir_fd, &c_name, &child_display),
+                || make_child_dir_owner_rwx(dir_fd, &c_name, &child_display),
+            )?
+            else {
+                continue;
             };
             let res = remove_dir_contents_fd(
                 child_fd.as_raw_fd(),
@@ -1454,8 +1268,7 @@ pub(crate) fn remove_path_tree(
         Err(err) => return Err(at(path)(err)),
         Ok(md) => md,
     };
-    let ft = md.file_type();
-    if ft.is_symlink() || !ft.is_dir() {
+    if md.file_type().is_symlink() || !md.file_type().is_dir() {
         return match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1463,17 +1276,12 @@ pub(crate) fn remove_path_tree(
         };
     }
 
-    let mut orig_mode: Option<u32> = None;
-    let dir_fd = match open_dir_nofollow(path) {
-        Ok(fd) => fd,
-        Err(err) if is_permission_denied(&err) => {
-            orig_mode = Some(make_dir_owner_rwx(path)?);
-            open_dir_nofollow(path)?
-        }
-        Err(ApplyError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(());
-        }
-        Err(err) => return Err(err),
+    let Some((dir_fd, mut orig_mode)) = open_dir_or_widen(
+        || open_dir_nofollow(path),
+        || make_dir_owner_rwx(path),
+    )?
+    else {
+        return Ok(());
     };
 
     let loop_res = remove_dir_contents_fd(dir_fd.as_raw_fd(), path, skip_reserved, &mut orig_mode);
@@ -1501,52 +1309,40 @@ pub fn sidecar_if_content_differs(
     previous: &FileMetadata,
     incoming: ContentHash,
 ) -> Result<(), ApplyError> {
-    if previous.kind == EntryKind::Dir || previous.content_hash == incoming {
+    if previous.is_dir() || previous.content_hash() == incoming {
         return Ok(());
     }
-    write_sidecar(live, sidecar, previous.kind)
+    write_sidecar(live, sidecar, previous.kind())
 }
 
 pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(), ApplyError> {
     if kind == EntryKind::Dir {
         return Ok(());
     }
-    enum Source {
-        File(File),
-        Bytes(Vec<u8>),
-    }
-    let mut src = match kind {
-        EntryKind::Symlink => {
-            let target = fs::read_link(live).map_err(at(live))?;
-            Source::Bytes(target.as_os_str().as_bytes().to_vec())
-        }
-        EntryKind::File => Source::File(open_nofollow_nonblock(live).map_err(at(live))?),
-        EntryKind::Dir => unreachable!(),
-    };
     let parent = sidecar.parent();
     if let Some(parent) = parent {
         create_dir_all_with_mode(parent, 0o755, None)?;
     }
     let tmp_dir = parent.unwrap_or_else(|| Path::new("."));
-    let tmp_path = unique_sidecar_tmp(tmp_dir);
-    let mut tmp_guard = TempFile(tmp_path.clone());
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp_path)
-        .map_err(at(&tmp_path))?;
-    match &mut src {
-        Source::Bytes(bytes) => dst.write_all(bytes).map_err(at(&tmp_path))?,
-        Source::File(file) => {
-            io::copy(file, &mut dst).map_err(at(&tmp_path))?;
+    let mut tmp = TempFile(tmp_dir.join(unique_tmp_name(".sidecar-tmp-")));
+    let mut dst = open_new_nofollow(tmp.path())?;
+    match kind {
+        EntryKind::Symlink => {
+            let target = fs::read_link(live).map_err(at(live))?;
+            dst.write_all(target.as_os_str().as_bytes())
+                .map_err(at(tmp.path()))?;
         }
+        EntryKind::File => {
+            let mut src = open_nofollow_nonblock(live).map_err(at(live))?;
+            io::copy(&mut src, &mut dst).map_err(at(tmp.path()))?;
+        }
+        EntryKind::Dir => unreachable!(),
     }
-    dst.sync_all().map_err(at(&tmp_path))?;
+    dst.sync_all().map_err(at(tmp.path()))?;
     drop(dst);
-    fs::rename(&tmp_path, sidecar).map_err(at(sidecar))?;
-    tmp_guard.disarm();
-    sync_parent_dir(sidecar)
+    fs::rename(tmp.path(), sidecar).map_err(at(sidecar))?;
+    tmp.disarm();
+    sync_parent(sidecar, None)
 }
 
 pub(crate) fn prepare_root(configured: &Path) -> Result<PathBuf, ApplyError> {
@@ -1557,23 +1353,25 @@ pub(crate) fn prepare_root(configured: &Path) -> Result<PathBuf, ApplyError> {
 }
 
 pub fn wipe_tmp(central_root: &Path) -> Result<(), ApplyError> {
-    let dir = central_root.join(RESERVED_TMP);
-    remove_path_tree(&dir, false, true)
+    remove_path_tree(&central_root.join(RESERVED_TMP), false, true)
 }
 
 fn apply_mode_and_mtime(path: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
-    let md = fs::symlink_metadata(path).map_err(at(path))?;
-    if md.file_type().is_symlink() {
+    if fs::symlink_metadata(path)
+        .map_err(at(path))?
+        .file_type()
+        .is_symlink()
+    {
         return Err(ApplyError::EscapesRoot);
     }
     for (what, res) in [
         (
             "mode",
-            fs::set_permissions(path, Permissions::from_mode(meta.mode & 0o7777)),
+            fs::set_permissions(path, Permissions::from_mode(meta.mode() & 0o7777)),
         ),
         (
             "mtime",
-            filetime::set_file_mtime(path, file_time(meta.mtime_ns)),
+            filetime::set_file_mtime(path, file_time(meta.mtime_ns())),
         ),
     ] {
         if let Err(err) = res {
@@ -1607,14 +1405,10 @@ fn unique_tmp_name(prefix: &str) -> String {
     )
 }
 
-fn unique_sidecar_tmp(dir: &Path) -> PathBuf {
-    dir.join(unique_tmp_name(".sidecar-tmp-"))
-}
-
-fn tmp_path(root: &Path) -> Result<PathBuf, ApplyError> {
+fn tmp_path(root: &Path, prefix: &str) -> Result<PathBuf, ApplyError> {
     let dir = root.join(RESERVED_TMP);
     fs::create_dir_all(&dir).map_err(at(&dir))?;
-    Ok(dir.join(unique_tmp_name("")))
+    Ok(dir.join(unique_tmp_name(prefix)))
 }
 
 #[cfg(test)]
@@ -1628,6 +1422,42 @@ mod tests {
         let out = f();
         unsafe { libc::umask(old) };
         out
+    }
+
+    fn atomic_put(
+        root: &Path,
+        path: &CanonicalPath,
+        meta: &FileMetadata,
+        bytes: &[u8],
+    ) -> Result<(), ApplyError> {
+        install_live(root, path, meta, None, LiveSource::Bytes(bytes), None)
+    }
+
+    fn replace_live(
+        root: &Path,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        body: &[u8],
+        previous: Option<&FileMetadata>,
+    ) -> Result<(), ApplyError> {
+        install_live(root, path, new, previous, LiveSource::Bytes(body), None)
+    }
+
+    fn install_verified(
+        root: &Path,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        previous: Option<&FileMetadata>,
+        verified: VerifiedContent,
+    ) -> Result<(), ApplyError> {
+        install_live(
+            root,
+            path,
+            new,
+            previous,
+            LiveSource::Verified(verified),
+            None,
+        )
     }
 
     #[test]
@@ -1667,17 +1497,17 @@ mod tests {
             Err(ApplyError::EscapesRoot)
         ));
         assert!(matches!(
-            remove_live(&root, &CanonicalPath::parse("/alias/important.txt").unwrap()),
+            remove_live(&root, &CanonicalPath::parse("/alias/important.txt").unwrap(), None),
             Err(ApplyError::EscapesRoot)
         ));
         assert!(matches!(
-            remove_live(&root, &CanonicalPath::parse("/c_alias/saved").unwrap()),
+            remove_live(&root, &CanonicalPath::parse("/c_alias/saved").unwrap(), None),
             Err(ApplyError::EscapesRoot)
         ));
         assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
         assert_eq!(fs::read(conflicts.join("saved")).unwrap(), b"conflict");
 
-        remove_live(&root, &CanonicalPath::parse("/alias").unwrap()).unwrap();
+        remove_live(&root, &CanonicalPath::parse("/alias").unwrap(), None).unwrap();
         assert!(!root.join("alias").exists());
         assert_eq!(fs::read(real_dir.join("important.txt")).unwrap(), b"precious");
     }
@@ -1688,8 +1518,10 @@ mod tests {
         let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
         let meta = FileMetadata::directory(1_700_000_000_000, 0o40750);
-        with_umask(0o077, || mkdir_live(&root, &CanonicalPath::parse("/nested/dir").unwrap(), &meta))
-            .unwrap();
+        with_umask(0o077, || {
+            mkdir_live(&root, &CanonicalPath::parse("/nested/dir").unwrap(), &meta, None)
+        })
+        .unwrap();
         assert_eq!(fs::symlink_metadata(root.join("nested/dir")).unwrap().mode() & 0o7777, 0o0750);
         assert_eq!(fs::symlink_metadata(root.join("nested")).unwrap().mode() & 0o7777, 0o0755);
     }
@@ -1719,7 +1551,7 @@ mod tests {
         let mut stage = BulkStage::create(&root).unwrap();
         stage.write_all(&bytes[..5]).unwrap();
         stage.write_all(&bytes[5..]).unwrap();
-        let verified = stage.finish(meta.content_hash).unwrap();
+        let verified = stage.finish(meta.content_hash()).unwrap();
         install_verified(&root, &CanonicalPath::parse("/hello.txt").unwrap(), &meta, None, verified)
             .unwrap();
 
@@ -1738,7 +1570,7 @@ mod tests {
 
         let meta = FileMetadata::directory(1_700_000_000_000, 0o40555);
         with_umask(0o077, || {
-            mkdir_live(&root, &CanonicalPath::parse("/a/b/leaf").unwrap(), &meta)
+            mkdir_live(&root, &CanonicalPath::parse("/a/b/leaf").unwrap(), &meta, None)
         })
         .unwrap();
 
@@ -1765,12 +1597,12 @@ mod tests {
         fs::set_permissions(&ro_sub, Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(&ro, Permissions::from_mode(0o555)).unwrap();
 
-        remove_live(&root, &CanonicalPath::parse("/ro").unwrap()).unwrap();
+        remove_live(&root, &CanonicalPath::parse("/ro").unwrap(), None).unwrap();
         assert!(!ro.exists());
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"untouched");
 
         // Also clean up the 0o555 leaf tree created above.
-        remove_live(&root, &CanonicalPath::parse("/a").unwrap()).unwrap();
+        remove_live(&root, &CanonicalPath::parse("/a").unwrap(), None).unwrap();
         assert!(!root.join("a").exists());
     }
 
@@ -1999,7 +1831,7 @@ mod tests {
         assert_eq!(fs::read(ro_dir.join("a.txt")).unwrap(), body2);
         assert_eq!(fs::symlink_metadata(&ro_dir).unwrap().mode() & 0o777, 0o555);
 
-        remove_live(&root, &CanonicalPath::parse("/ro/a.txt").unwrap()).unwrap();
+        remove_live(&root, &CanonicalPath::parse("/ro/a.txt").unwrap(), None).unwrap();
         assert!(!ro_dir.join("a.txt").exists());
         assert_eq!(fs::symlink_metadata(&ro_dir).unwrap().mode() & 0o777, 0o555);
 
@@ -2120,7 +1952,7 @@ mod tests {
         fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(&ro_parent, Permissions::from_mode(0o555)).unwrap();
 
-        remove_live(&root, &CanonicalPath::parse("/ro_parent/locked").unwrap()).unwrap();
+        remove_live(&root, &CanonicalPath::parse("/ro_parent/locked").unwrap(), None).unwrap();
 
         assert!(fs::symlink_metadata(&locked).is_err());
         assert_eq!(
