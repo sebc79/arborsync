@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use arborsync_core::control::{MasterControlReq, MasterControlResp};
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::master::{
-    AnnouncePlan, FulfillPlan, Master, MasterError, PreparedDelete, Reply, StartRecoveryRequest,
-    reclaim_trash, survey_central,
+    FulfillJob, Master, MasterError, MasterStep, Reply, StartRecoveryRequest, reclaim_trash,
+    survey_central,
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
@@ -340,7 +340,7 @@ async fn authenticate_peer(
             return None;
         }
     };
-    let peer = match transport::peer_static_key(&conn) {
+    let peer = match conn.peer_public_key() {
         Ok(peer) => peer,
         Err(err) => {
             record_failed_attempt(limiter, ip, &format!("missing static key: {err}"));
@@ -559,57 +559,52 @@ impl SessionDrive<'_> {
             return Ok(true);
         }
         let (peer, session_id) = (self.peer, self.session_id);
-        match msg {
-            msg @ (ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::RecoveryPush { .. }) => {
-                let Some(plan) = self.call_live(move |m| m.plan_announce(peer, msg)).await? else {
-                    return Ok(true);
-                };
-                match plan {
-                    AnnouncePlan::Reply(reply) => self.dispatch(reply).await,
-                    AnnouncePlan::Signature(job) => {
-                        let tx = self.write_tx.clone();
-                        daemon::spawn_signature_jobs(self.sig_sem, vec![job], "master signature join", move |msgs| {
-                            let _ = enqueue_control(&tx, msgs);
-                        });
-                        flush_outbox(self.master, peer, self.write_tx).await?;
-                        Ok(false)
+        let Some((step, fulfill_id)) = self
+            .call_live(move |m| {
+                let step = m.step_session(Some(session_id), peer, msg)?;
+                let fulfill_id = matches!(step, MasterStep::FulfillBulk(_))
+                    .then(|| m.begin_fulfill(peer));
+                Ok((step, fulfill_id))
+            })
+            .await?
+        else {
+            return Ok(true);
+        };
+        match step {
+            MasterStep::Reply(reply) => self.dispatch(reply).await,
+            MasterStep::Signature(job) => {
+                let tx = self.write_tx.clone();
+                daemon::spawn_signature_jobs(
+                    self.sig_sem,
+                    vec![job],
+                    "master signature join",
+                    move |msgs| {
+                        let _ = enqueue_control(&tx, msgs);
+                    },
+                );
+                flush_outbox(self.master, peer, self.write_tx).await?;
+                Ok(false)
+            }
+            MasterStep::ReclaimTrash { reply, trash } => {
+                let hangup = self.dispatch(Reply::Send(reply)).await?;
+                tokio::spawn(async move {
+                    let logged = trash.clone();
+                    match tokio::task::spawn_blocking(move || reclaim_trash(&trash)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.display()),
+                        Err(err) => log::warn!("reclaim {}: {err}", logged.display()),
                     }
-                }
+                });
+                Ok(hangup)
             }
-            ProtocolMessage::SignatureRequest { checkout_id, path, want_hash, signature } => {
-                let Some((plan, fulfill_id)) = self
-                    .call_live(move |st| match st.plan_fulfill(peer, checkout_id, path, want_hash, signature)? {
-                        FulfillPlan::Send(out) => Ok((FulfillPlan::Send(out), None)),
-                        job @ FulfillPlan::BulkHost { .. } => Ok((job, Some(st.begin_fulfill(peer)))),
-                    })
-                    .await?
-                else {
-                    return Ok(true);
-                };
-                match plan {
-                    FulfillPlan::Send(out) => self.dispatch(Reply::Send(out)).await,
-                    job @ FulfillPlan::BulkHost { .. } => {
-                        self.spawn_bulk_fulfill(job, fulfill_id.expect("fulfill id"));
-                        Ok(false)
-                    }
-                }
-            }
-            msg @ (ProtocolMessage::Delete { .. } | ProtocolMessage::RecoveryDelete { .. }) => {
-                let Some(prepared) = self.call_live(move |m| m.prepare_delete_msg(peer, msg)).await? else {
-                    return Ok(true);
-                };
-                self.finish_prepared_delete(prepared).await
-            }
-            other => {
-                let Some(reply) = self.call_live(move |m| m.handle_session(session_id, peer, other)).await? else {
-                    return Ok(true);
-                };
-                self.dispatch(reply).await
+            MasterStep::FulfillBulk(job) => {
+                self.spawn_bulk_fulfill(job, fulfill_id.expect("fulfill id"));
+                Ok(false)
             }
         }
     }
 
-    fn spawn_bulk_fulfill(&self, job: FulfillPlan, fulfill_id: u64) {
+    fn spawn_bulk_fulfill(&self, job: FulfillJob, fulfill_id: u64) {
         let (conn, write_tx, master, sem, peer) = (
             self.conn.clone(),
             self.write_tx.clone(),
@@ -623,7 +618,7 @@ impl SessionDrive<'_> {
             let master_bytes = master.clone();
             match daemon::send_prepared_fulfill(
                 &conn,
-                move || job.prepare_stream(),
+                job,
                 move |bytes| master_bytes.send(move |st| st.note_bulk_out(peer, bytes)),
             ).await {
                 Ok(FulfillSent::Bulk) => {}
@@ -637,24 +632,6 @@ impl SessionDrive<'_> {
                 Err(err) => log::warn!("master fulfill: {err:#}"),
             }
         });
-    }
-
-    async fn finish_prepared_delete(&self, prepared: PreparedDelete) -> anyhow::Result<bool> {
-        match prepared {
-            PreparedDelete::Reply(out) => self.dispatch(Reply::Send(out)).await,
-            PreparedDelete::Reclaim { reply, trash } => {
-                let hangup = self.dispatch(Reply::Send(reply)).await?;
-                tokio::spawn(async move {
-                    let logged = trash.clone();
-                    match tokio::task::spawn_blocking(move || reclaim_trash(&trash)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => log::warn!("reclaim {}: {err}", logged.display()),
-                        Err(err) => log::warn!("reclaim {}: {err}", logged.display()),
-                    }
-                });
-                Ok(hangup)
-            }
-        }
     }
 
     async fn dispatch(&self, reply: Reply) -> anyhow::Result<bool> {
@@ -671,15 +648,7 @@ impl SessionDrive<'_> {
             Reply::Quiet => {}
             Reply::Send(out) => enqueue_control(self.write_tx, vec![out])?,
             Reply::SendMany(msgs) => enqueue_control(self.write_tx, msgs)?,
-            Reply::Bulk(xfer) => {
-                let (conn, sem) = (self.conn.clone(), Arc::clone(self.outbound_bulk_sem));
-                tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else { return };
-                    if let Err(err) = transport::write_bulk(&conn, &xfer).await {
-                        log::warn!("master bulk send: {err:#}");
-                    }
-                });
-            }
+            Reply::Bulk(_) => anyhow::bail!("bulk reply must start via FulfillBulk"),
         }
         flush_outbox(self.master, self.peer, self.write_tx).await?;
         Ok(false)
@@ -1135,7 +1104,7 @@ mod tests {
     async fn atomic_delete_isolates_trash_before_accept_and_prevents_resurrection_on_restart() {
         use arborsync_core::LoadedMaster;
         use arborsync_core::keys::format_hex_key;
-        use arborsync_core::master::PreparedDelete;
+        use arborsync_core::master::MasterStep;
         use arborsync_core::merkle::file_node;
         use arborsync_core::meta::FileMetadata;
         use arborsync_core::storage::RedbStorage;
@@ -1167,11 +1136,19 @@ mod tests {
         std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
         std::fs::write(sandbox.central_root().join("src/big/leaf/f.txt"), b"bye").unwrap();
 
-        let PreparedDelete::Reclaim { reply, trash } = master
-            .prepare_delete(ALICE, "src".into(), p("/src/big"), file_node(&dir))
+        let MasterStep::ReclaimTrash { reply, trash } = master
+            .step_session(
+                None,
+                ALICE,
+                ProtocolMessage::Delete {
+                    checkout_id: "src".into(),
+                    path: p("/src/big"),
+                    basis: file_node(&dir),
+                },
+            )
             .unwrap()
         else {
-            panic!("expected Reclaim");
+            panic!("expected ReclaimTrash");
         };
         assert!(matches!(reply, ProtocolMessage::CasAccept { file_node: None, .. }));
         assert!(!sandbox.central_root().join("src/big").exists());

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use arborsync_core::config::{LoadedMaster, LoadedSlave};
 use arborsync_core::hash::ContentHash;
-use arborsync_core::master::{ApplyBulkPlan, PreparedDelete, Reply, reclaim_trash};
+use arborsync_core::master::{ApplyBulkPlan, MasterStep, Reply, reclaim_trash};
 use arborsync_core::merkle::file_node;
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::protocol::{BulkEncoding, ProtocolMessage, decode_control, encode_control};
@@ -262,11 +262,11 @@ fn master_prepare_apply_bulk_enforces_acl_before_pending_or_live_match() {
 
     master.sub_backup(&[("bak", "/")]);
     let secret_meta = master.meta(&p("/secret/key.txt")).unwrap().unwrap();
-    let PreparedDelete::Reclaim { trash, .. } = master
-        .prepare_delete(BACKUP, "bak".into(), p("/secret/key.txt"), file_node(&secret_meta))
+    let MasterStep::ReclaimTrash { trash, .. } = master
+        .step_session(None, BACKUP, delete_msg("bak", "/secret/key.txt", file_node(&secret_meta)))
         .unwrap()
     else {
-        panic!("expected Reclaim");
+        panic!("expected ReclaimTrash");
     };
     check_err(&mut master, ALICE, "src", "/secret/key.txt", "outside_central");
     reclaim_trash(&trash).unwrap();

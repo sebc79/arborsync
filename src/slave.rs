@@ -11,8 +11,7 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::path::local_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
 use arborsync_core::slave::{
-    HandlePlan, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError,
-    prepare_fulfill_from_host,
+    FulfillJob, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, SlaveStep,
 };
 use arborsync_core::status::SlaveStatus;
 use arborsync_core::transport::{
@@ -541,7 +540,7 @@ async fn connect_and_open(
         connected = connect_any(kind, &addrs, secret, &pins) => connected?,
     };
     let mut conn_guard = SessionConnGuard { endpoint, conn: conn.clone(), reason: b"session_end" };
-    let peer = transport::peer_static_key(&conn)?;
+    let peer = conn.peer_public_key()?;
     if let Err(Reply::Hangup { reason }) = slave.call(move |s| s.pin_check(peer)).await {
         anyhow::bail!("{reason}");
     }
@@ -920,7 +919,7 @@ type AskKey = (String, CanonicalPath, ContentHash);
 type IsLarge = bool;
 
 struct ParkedAsk {
-    msg: ProtocolMessage,
+    job: FulfillJob,
     size: Option<u64>,
 }
 
@@ -996,28 +995,17 @@ impl Outbound {
     }
 
     async fn ingest(&mut self, slave: &SlaveHandle, conn: &Connection, msg: ProtocolMessage) -> anyhow::Result<()> {
-        if let ProtocolMessage::SignatureRequest { ref checkout_id, ref path, want_hash, .. } = msg {
-            let key = (checkout_id.clone(), path.clone(), want_hash);
-            let (msg_log, ck, p) = (msg.clone(), checkout_id.clone(), path.clone());
-            let (admission, size) = slave
-                .call(move |s| {
-                    s.note_inbound(&msg_log);
-                    let size = s.announced_size(&ck, &p).ok().flatten();
-                    (s.tune().fulfill_admission().expect("slave role"), size)
-                })
-                .await;
-            if self.suppress_ask(&key) {
-                return Ok(());
-            }
-            if !self.admits(admission, size) {
-                self.parked.insert(key, ParkedAsk { msg, size });
-                return Ok(());
-            }
-            return self.start_ask(slave, conn, msg, size).await;
-        }
-        match slave.call(move |s| s.handle_plan(msg)).await? {
-            HandlePlan::Reply(reply) => self.push_reply(reply),
-            HandlePlan::Signature { job, also_send } => {
+        let (step, admission) = slave
+            .call(move |s| {
+                let step = s.step(msg)?;
+                let admission = matches!(step, SlaveStep::FulfillBulk { .. })
+                    .then(|| s.tune().fulfill_admission().expect("slave role"));
+                Ok::<_, SlaveError>((step, admission))
+            })
+            .await?;
+        match step {
+            SlaveStep::Reply(reply) => self.push_reply(reply),
+            SlaveStep::Signature { job, also_send } => {
                 self.enqueue(also_send)?;
                 let tx = self.urgent_tx.clone();
                 daemon::spawn_signature_jobs(&self.sig_sem, vec![job], "slave signature join", move |msgs| {
@@ -1025,6 +1013,18 @@ impl Outbound {
                         let _ = tx.send(msg);
                     }
                 });
+                Ok(())
+            }
+            SlaveStep::FulfillBulk { job, size } => {
+                let key = (job.checkout_id.clone(), job.path.clone(), job.want_hash);
+                if self.suppress_ask(&key) {
+                    return Ok(());
+                }
+                if !self.admits(admission.expect("admission"), size) {
+                    self.parked.insert(key, ParkedAsk { job, size });
+                    return Ok(());
+                }
+                self.start_ask(slave, conn, job, size);
                 Ok(())
             }
         }
@@ -1063,39 +1063,14 @@ impl Outbound {
         admission.admits(self.sending.len(), self.sending.values().any(|&large| large), size)
     }
 
-    async fn start_ask(
-        &mut self,
-        slave: &SlaveHandle,
-        conn: &Connection,
-        msg: ProtocolMessage,
-        size: Option<u64>,
-    ) -> anyhow::Result<()> {
-        let ProtocolMessage::SignatureRequest { checkout_id, path, want_hash, signature } = msg else {
-            return Ok(());
-        };
-        let (ck, p) = (checkout_id.clone(), path.clone());
-        let Some(host) = slave
-            .call(move |s| {
-                if !s.has_checkout(&ck) {
-                    return Ok(None);
-                }
-                match s.bulk_host(&ck, &p) {
-                    Ok(host) => Ok(Some(host)),
-                    Err(SlaveError::UnknownCheckout(_)) => Ok(None),
-                    Err(err) => Err(err),
-                }
-            })
-            .await?
-        else {
-            return Ok(());
-        };
-        let key = (checkout_id.clone(), path.clone(), want_hash);
+    fn start_ask(&mut self, slave: &SlaveHandle, conn: &Connection, job: FulfillJob, size: Option<u64>) {
+        let key = (job.checkout_id.clone(), job.path.clone(), job.want_hash);
         self.sending.insert(key.clone(), size.is_some_and(FulfillAdmission::is_large));
         let (conn, tx, status) = (conn.clone(), self.bulk_tx.clone(), slave.clone());
         tokio::spawn(async move {
             let sent = daemon::send_prepared_fulfill(
                 &conn,
-                move || prepare_fulfill_from_host(checkout_id, path, want_hash, &signature, &host),
+                job,
                 move |bytes| status.send(move |s| s.note_bulk_out(bytes)),
             ).await;
             let (result, control) = match sent {
@@ -1105,7 +1080,6 @@ impl Outbound {
             };
             let _ = tx.send(BulkDone { result, key, control });
         });
-        Ok(())
     }
 
     async fn on_bulk_done(&mut self, slave: &SlaveHandle, conn: &Connection, done: BulkDone) -> anyhow::Result<()> {
@@ -1133,13 +1107,33 @@ impl Outbound {
     }
 
     async fn kick(&mut self, slave: &SlaveHandle, conn: &Connection) -> anyhow::Result<()> {
+        if self.parked.is_empty() {
+            return Ok(());
+        }
         let admission = slave.call(|s| s.tune().fulfill_admission().expect("slave role")).await;
         loop {
             let (sending, any_large) = (self.sending.len(), self.sending.values().any(|&l| l));
-            let Some(ask) = self.parked.pop_first_where(|a| admission.admits(sending, any_large, a.size)) else {
+            let Some(mut ask) = self.parked.pop_first_where(|a| admission.admits(sending, any_large, a.size)) else {
                 return Ok(());
             };
-            self.start_ask(slave, conn, ask.msg, ask.size).await?;
+            let (ck, p) = (ask.job.checkout_id.clone(), ask.job.path.clone());
+            let Some(host) = slave
+                .call(move |s| {
+                    if !s.has_checkout(&ck) {
+                        return Ok(None);
+                    }
+                    match s.bulk_host(&ck, &p) {
+                        Ok(host) => Ok(Some(host)),
+                        Err(SlaveError::UnknownCheckout(_)) => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                })
+                .await?
+            else {
+                continue;
+            };
+            ask.job.host = host;
+            self.start_ask(slave, conn, ask.job, ask.size);
         }
     }
 }
@@ -1190,7 +1184,8 @@ mod tests {
         outbound.parked.insert(
             key.clone(),
             ParkedAsk {
-                msg: ProtocolMessage::SignatureRequest {
+                job: FulfillJob {
+                    host: PathBuf::from("/tmp/a.txt"),
                     checkout_id: "src".into(),
                     path: key.1.clone(),
                     want_hash: key.2,

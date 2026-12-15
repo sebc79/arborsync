@@ -511,8 +511,8 @@ fn cmd_epochs(config: Option<PathBuf>) -> anyhow::Result<()> {
         Some(MasterControlResp::Status(views)) => print_master_views(&views, false),
         Some(other) => bail!("unexpected control response: {other:?}"),
         None => {
-            let views = match open_snapshot(cfg.db_path())? {
-                Some(snap) => master_offline_status(&cfg, &snap.store)?,
+            let views = match open_offline_store(cfg.db_path(), cfg.control_socket())? {
+                Some(store) => master_offline_status(&cfg, &store)?,
                 None => Vec::new(),
             };
             print_master_views(&views, true);
@@ -547,8 +547,8 @@ fn cmd_status(config: Option<PathBuf>) -> anyhow::Result<()> {
                 }
                 Some(other) => bail!("unexpected control response: {other:?}"),
                 None => {
-                    let snap = open_snapshot(cfg.db_path())?;
-                    let views = slave_offline_status(&cfg, snap.as_ref().map(|s| &s.store))?;
+                    let store = open_offline_store(cfg.db_path(), cfg.control_socket())?;
+                    let views = slave_offline_status(&cfg, store.as_ref())?;
                     print_slave_views(cfg.slave_id(), &views, true);
                 }
             }
@@ -645,35 +645,46 @@ fn print_slave_views(slave_id: &str, views: &[SlaveCheckoutRecoveryView], offlin
     }
 }
 
-struct Snapshot {
-    store: RedbStorage,
-    _copy: Option<tempfile::TempPath>,
-}
-
-fn open_snapshot(db: &Path) -> anyhow::Result<Option<Snapshot>> {
+fn open_offline_store(db: &Path, control_socket: &Path) -> anyhow::Result<Option<RedbStorage>> {
     if !db.exists() {
         return Ok(None);
     }
     match RedbStorage::open_existing(db) {
-        Ok(store) => Ok(Some(Snapshot { store, _copy: None })),
-        Err(err) if err.is_index_locked() => {
-            let mut tmp = tempfile::Builder::new()
-                .prefix("arborsync-recover-")
-                .suffix(".redb")
-                .tempfile()
-                .context("create temporary index snapshot")?;
-            let mut src =
-                fs::File::open(db).with_context(|| format!("open locked index {}", db.display()))?;
-            std::io::copy(&mut src, tmp.as_file_mut())
-                .with_context(|| format!("copy locked index {}", db.display()))?;
-            let copy = tmp.into_temp_path();
-            let store = RedbStorage::open_existing(&copy)
-                .with_context(|| format!("open copy of {}", db.display()))?;
-            Ok(Some(Snapshot {
-                store,
-                _copy: Some(copy),
-            }))
-        }
+        Ok(store) => Ok(Some(store)),
+        Err(err) if err.is_index_locked() => bail!(
+            "index {} is locked by another process and control socket {} is unavailable",
+            db.display(),
+            control_socket.display()
+        ),
         Err(err) => Err(err).with_context(|| format!("open index {}", db.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_offline_store_handles_absent_unlocked_and_locked_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let sock = dir.path().join("control.sock");
+
+        assert!(open_offline_store(&db_path, &sock).unwrap().is_none());
+
+        {
+            let _created = RedbStorage::open(&db_path).unwrap();
+        }
+        assert!(open_offline_store(&db_path, &sock).unwrap().is_some());
+
+        let _held = RedbStorage::open(&db_path).unwrap();
+        let Err(err) = open_offline_store(&db_path, &sock) else {
+            panic!("expected locked index error");
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("locked") && msg.contains("control socket"),
+            "unexpected locked error: {msg}"
+        );
     }
 }

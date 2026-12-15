@@ -11,7 +11,9 @@ use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
 use arborsync_core::master::{Master, MasterError, Reply as MasterReply};
 use arborsync_core::protocol::{BulkHeader, ProtocolMessage};
 use arborsync_core::slave::{Reply as SlaveReply, Slave, SlaveError};
-use arborsync_core::transfer::{ApplyBulkOutcome, ApplyBulkPlan, PreparedFulfill, SignatureJob};
+use arborsync_core::transfer::{
+    ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, PreparedFulfill, SignatureJob,
+};
 use arborsync_core::transport::{
     self, Connection, RecvStream, copy_bulk_body_async, read_bulk_header,
 };
@@ -291,15 +293,16 @@ pub enum FulfillSent {
     Control(ProtocolMessage),
 }
 
-pub async fn send_prepared_fulfill<E: Display + Send + 'static>(
+pub async fn send_prepared_fulfill(
     conn: &Connection,
-    prepare: impl FnOnce() -> Result<PreparedFulfill, E> + Send + 'static,
+    job: FulfillJob,
     on_bulk_bytes: impl FnOnce(u64),
 ) -> anyhow::Result<FulfillSent> {
-    let prepared = tokio::task::spawn_blocking(prepare)
+    let host = job.host.clone();
+    let prepared = tokio::task::spawn_blocking(move || job.prepare_stream())
         .await
         .map_err(|err| anyhow::anyhow!("fulfill join: {err}"))?
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
+        .with_context(|| host.display().to_string())?;
     match prepared {
         PreparedFulfill::Bulk(bulk) => {
             on_bulk_bytes(bulk.header.size);

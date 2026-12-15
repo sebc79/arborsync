@@ -7,8 +7,8 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{
-    ApplyBulkPlan, CasDecision, CentralWalk, Master, PreparedDelete, Reply, decide_cas,
-    reclaim_trash, recompute_index, survey_central,
+    ApplyBulkPlan, CasDecision, CentralWalk, Master, MasterStep, Reply, decide_cas, reclaim_trash,
+    recompute_index, survey_central,
 };
 use arborsync_core::merkle::{self, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
@@ -842,11 +842,11 @@ fn directory_delete_reclaims_off_the_index_commit() {
     let directory = master.seed_dir(ALICE, "src", "/src/big");
     std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
 
-    let PreparedDelete::Reclaim { reply, trash } = master
-        .prepare_delete(ALICE, "src".into(), p("/src/big"), file_node(&directory))
+    let MasterStep::ReclaimTrash { reply, trash } = master
+        .step_session(None, ALICE, delete_msg("src", "/src/big", file_node(&directory)))
         .unwrap()
     else {
-        panic!("expected reclaim");
+        panic!("expected ReclaimTrash");
     };
     assert!(matches!(reply, ProtocolMessage::CasAccept { file_node: None, .. }));
     assert!(master.meta(&p("/src/big")).unwrap().is_none() && !sandbox.central_exists("src/big") && trash.join("leaf").is_dir());
@@ -1034,8 +1034,11 @@ fn finish_apply_bulk_rejects_when_path_overlaps_active_wipe() {
     stage.write_all(body).unwrap();
     let outcome = job.complete_whole(stage);
 
-    let PreparedDelete::Reclaim { trash, .. } = master.prepare_delete(ALICE, "src".into(), p("/src/dir"), file_node(&dir_m)).unwrap() else {
-        panic!("expected Reclaim");
+    let MasterStep::ReclaimTrash { trash, .. } = master
+        .step_session(None, ALICE, delete_msg("src", "/src/dir", file_node(&dir_m)))
+        .unwrap()
+    else {
+        panic!("expected ReclaimTrash");
     };
     assert!(matches!(
         master.finish_apply_bulk(BACKUP, outcome).unwrap(),

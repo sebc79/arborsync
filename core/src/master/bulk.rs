@@ -6,44 +6,11 @@ use crate::hash::ContentHash;
 use crate::merkle::file_node;
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::protocol::{BulkHeader, ProtocolMessage};
-use crate::transfer;
 
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillPlan, Master, MasterError, PendingKey,
-    PreparedFulfill, Reply, SignatureJob, WriteAuthority,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Master, MasterError, MasterStep,
+    PendingKey, Reply, SignatureJob, WriteAuthority,
 };
-
-impl FulfillPlan {
-    pub fn run(self) -> Result<Reply, MasterError> {
-        let host = match &self {
-            Self::BulkHost { host, .. } => Some(host.clone()),
-            Self::Send(_) => None,
-        };
-        match self.prepare_stream()? {
-            PreparedFulfill::Control(msg) => Ok(Reply::Send(msg)),
-            PreparedFulfill::Bulk(bulk) => Ok(Reply::Bulk(
-                bulk.into_transfer()
-                    .map_err(MasterError::io(host.as_deref().unwrap_or(std::path::Path::new(""))))?,
-            )),
-        }
-    }
-
-    /// Prepare a streaming bulk send without loading a whole regular file into
-    /// RAM. Intended to run on a blocking thread off the engine mutex.
-    pub fn prepare_stream(self) -> Result<PreparedFulfill, MasterError> {
-        match self {
-            Self::Send(msg) => Ok(PreparedFulfill::Control(msg)),
-            Self::BulkHost {
-                host,
-                checkout_id,
-                path,
-                want_hash,
-                signature,
-            } => transfer::prepare_fulfill_host(checkout_id, path, want_hash, &signature, &host)
-                .map_err(MasterError::io(&host)),
-        }
-    }
-}
 
 impl Master {
     pub fn apply_bulk(
@@ -354,48 +321,23 @@ impl Master {
             .collect()
     }
 
-    pub fn plan_fulfill(
-        &mut self,
+    pub(super) fn on_signature_request(
+        &self,
         peer: [u8; 32],
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
         signature: Vec<u8>,
-    ) -> Result<FulfillPlan, MasterError> {
-        let slave = self.status_slave(&peer);
-        self.status.inbound(
-            slave.as_deref(),
-            &ProtocolMessage::SignatureRequest {
-                checkout_id: checkout_id.clone(),
-                path: path.clone(),
-                want_hash,
-                signature: signature.clone(),
-            },
-        );
-        let plan = self.plan_fulfill_inner(peer, checkout_id, path, want_hash, signature)?;
-        if let FulfillPlan::Send(msg) = &plan {
-            self.status.outbound(slave.as_deref(), msg);
-        }
-        Ok(plan)
-    }
-
-    pub(super) fn plan_fulfill_inner(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        path: CanonicalPath,
-        want_hash: ContentHash,
-        signature: Vec<u8>,
-    ) -> Result<FulfillPlan, MasterError> {
+    ) -> Result<MasterStep, MasterError> {
         if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, true) {
-            return Ok(FulfillPlan::Send(msg));
+            return Ok(MasterStep::Reply(Reply::Send(msg)));
         }
-        Ok(FulfillPlan::BulkHost {
+        Ok(MasterStep::FulfillBulk(FulfillJob {
             host: canonical_to_host(&self.central_root, &path),
             checkout_id,
             path,
             want_hash,
             signature,
-        })
+        }))
     }
 }

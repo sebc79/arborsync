@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::apply;
 use crate::bulk_tracker::FinishDecision;
@@ -6,9 +6,10 @@ use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, canonical_to_host, conflict_sidecar_path};
 use crate::protocol::{BulkHeader, ProtocolMessage};
-use crate::transfer;
 
-use super::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, Reply, Slave, SlaveError};
+use super::{
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, Slave, SlaveError, SlaveStep,
+};
 
 impl Slave {
     pub fn apply_bulk(&mut self, header: BulkHeader, body: &[u8]) -> Result<Reply, SlaveError> {
@@ -154,24 +155,41 @@ impl Slave {
     }
 
     pub(super) fn on_signature_request(
-        &mut self,
+        &self,
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
         signature: Vec<u8>,
-    ) -> Result<Reply, SlaveError> {
+    ) -> Result<SlaveStep, SlaveError> {
         let host = self.host_for(&checkout_id, &path)?;
-        match fulfill_from_host(
-            checkout_id.clone(),
-            path.clone(),
-            want_hash,
-            &signature,
-            &host,
-        )? {
-            Reply::Send(mut msgs) => {
-                let aborted = msgs.iter().any(|msg| {
-                    matches!(msg, ProtocolMessage::Error { code, .. } if code == "missing_hash")
-                });
+        let size = self.meta(&checkout_id, &path)?.map(|meta| meta.size());
+        Ok(SlaveStep::FulfillBulk {
+            job: FulfillJob {
+                host,
+                checkout_id,
+                path,
+                want_hash,
+                signature,
+            },
+            size,
+        })
+    }
+
+    pub(super) fn run_fulfill_sync(&mut self, job: FulfillJob) -> Result<Reply, SlaveError> {
+        let (checkout_id, path, want_hash, host) = (
+            job.checkout_id.clone(),
+            job.path.clone(),
+            job.want_hash,
+            job.host.clone(),
+        );
+        match job.into_bulk_or_control().map_err(SlaveError::io(&host))? {
+            Ok(xfer) => Ok(Reply::Bulk(xfer)),
+            Err(msg) => {
+                let aborted = matches!(
+                    &msg,
+                    ProtocolMessage::Error { code, .. } if code == "missing_hash"
+                );
+                let mut msgs = vec![msg];
                 if aborted {
                     msgs.extend(self.on_outbound_fulfill_aborted_inner(
                         &checkout_id,
@@ -181,7 +199,6 @@ impl Slave {
                 }
                 Ok(Reply::Send(msgs))
             }
-            other => Ok(other),
         }
     }
 
@@ -191,14 +208,6 @@ impl Slave {
         path: &CanonicalPath,
     ) -> Result<PathBuf, SlaveError> {
         self.host_for(checkout_id, path)
-    }
-
-    pub fn announced_size(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Result<Option<u64>, SlaveError> {
-        Ok(self.meta(checkout_id, path)?.map(|meta| meta.size()))
     }
 
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
@@ -212,32 +221,4 @@ impl Slave {
         self.pending.retain(|(_, p), _| p != path);
         self.pending_pulls.retain(|(_, p)| p != path);
     }
-}
-
-pub fn fulfill_from_host(
-    checkout_id: String,
-    path: CanonicalPath,
-    want_hash: ContentHash,
-    signature: &[u8],
-    host: &Path,
-) -> Result<Reply, SlaveError> {
-    match prepare_fulfill_from_host(checkout_id, path, want_hash, signature, host)? {
-        transfer::PreparedFulfill::Bulk(bulk) => Ok(Reply::Bulk(
-            bulk.into_transfer().map_err(SlaveError::io(host))?,
-        )),
-        transfer::PreparedFulfill::Control(msg) => Ok(Reply::Send(vec![msg])),
-    }
-}
-
-/// Prepare a streaming bulk send from `host` without buffering a whole regular
-/// file into RAM.
-pub fn prepare_fulfill_from_host(
-    checkout_id: String,
-    path: CanonicalPath,
-    want_hash: ContentHash,
-    signature: &[u8],
-    host: &Path,
-) -> Result<transfer::PreparedFulfill, SlaveError> {
-    transfer::prepare_fulfill_host(checkout_id, path, want_hash, signature, host)
-        .map_err(SlaveError::io(host))
 }

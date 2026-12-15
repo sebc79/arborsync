@@ -1,7 +1,6 @@
 //! One synchronous writer of the global index.
 //! The binary serializes QUIC, `notify`, and rate limits into
-//! [`Master::handle`], [`Master::prepare_delete`], [`Master::note_local`],
-//! and [`Master::poll`].
+//! [`Master::step_session`], [`Master::note_local`], and [`Master::poll`].
 
 mod bulk;
 mod local;
@@ -22,7 +21,7 @@ use tokio::sync::Notify;
 use crate::apply;
 use crate::bulk_tracker::BulkApplyTracker;
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
-use crate::hash::{ContentHash, FileNode};
+use crate::hash::FileNode;
 use crate::hashing::HashKey;
 use crate::index;
 use crate::inflight::Inflight;
@@ -34,12 +33,13 @@ use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
-use crate::transfer::{BulkTransfer, PreparedFulfill, SignatureJob};
+use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
 use roster::{InterestKey, NotSubscribed, Roster, Session};
 
 pub use crate::apply::{ApplyError, BulkStage, VerifiedContent};
+pub use crate::transfer::FulfillJob;
 pub use local::{CentralWalk, recompute_index, survey_central};
 pub use recovery::{
     RecoveryControlError, StartRecoveryOutcome, StartRecoveryRequest, abort_recovery_offline,
@@ -60,37 +60,26 @@ pub enum Reply {
     Bulk(BulkTransfer),
 }
 
-/// Result of handling a slave delete or recovery delete on master.
+/// Unified outcome of one inbound control message on [`Master`].
 ///
-/// When `Reclaim` is returned, the live entry has ALREADY been atomically moved
-/// out of the live tree into `.arborsync-tmp/` and parent-fsynced before the
-/// index commit and `CasAccept`. The caller only needs to remove the isolated
-/// `trash` path on a background thread; a crash before background cleanup
-/// completes cannot resurrect the deleted path because startup wipes
-/// `.arborsync-tmp/`.
+/// Off-actor disk work (Copia signature generation, background trash
+/// reclamation, and bulk file streaming) is returned explicitly so the daemon
+/// runs it off-actor while sync entrypoints ([`Master::handle`],
+/// [`Master::handle_session`]) execute the exact same transition path inline.
 #[derive(Debug)]
-pub enum PreparedDelete {
-    Reply(ProtocolMessage),
-    Reclaim {
+pub enum MasterStep {
+    Reply(Reply),
+    Signature(SignatureJob),
+    /// The live entry has ALREADY been atomically moved into `.arborsync-tmp/`
+    /// and parent-fsynced before the index commit and `CasAccept`. The caller
+    /// only needs to remove `trash` via [`reclaim_trash`]; a crash before
+    /// background cleanup cannot resurrect the path because startup wipes
+    /// `.arborsync-tmp/`.
+    ReclaimTrash {
         reply: ProtocolMessage,
         trash: PathBuf,
     },
-}
-
-pub enum FulfillPlan {
-    BulkHost {
-        host: PathBuf,
-        checkout_id: String,
-        path: CanonicalPath,
-        want_hash: ContentHash,
-        signature: Vec<u8>,
-    },
-    Send(ProtocolMessage),
-}
-
-pub enum AnnouncePlan {
-    Reply(Reply),
-    Signature(SignatureJob),
+    FulfillBulk(FulfillJob),
 }
 
 type PendingKey = ([u8; 32], String, CanonicalPath);
@@ -263,30 +252,78 @@ impl Master {
         self.handle_with_session(Some(session_id), peer, msg)
     }
 
+    /// Execute one inbound control message under the actor, returning any
+    /// off-actor disk work explicitly as a [`MasterStep`].
+    pub fn step_session(
+        &mut self,
+        session_id: Option<u64>,
+        peer: [u8; 32],
+        msg: ProtocolMessage,
+    ) -> Result<MasterStep, MasterError> {
+        let slave = self.status_slave(&peer);
+        self.status.inbound(slave.as_deref(), &msg);
+        let step = self.step_message(session_id, peer, msg)?;
+        match &step {
+            MasterStep::Reply(reply) => self.record_reply(slave.as_deref(), reply),
+            MasterStep::Signature(job) => {
+                self.status.outbound(
+                    slave.as_deref(),
+                    &ProtocolMessage::SignatureRequest {
+                        checkout_id: job.checkout_id.clone(),
+                        path: job.path.clone(),
+                        want_hash: job.want_hash,
+                        signature: Vec::new(),
+                    },
+                );
+            }
+            MasterStep::ReclaimTrash { reply, .. } => {
+                self.status.outbound(slave.as_deref(), reply);
+            }
+            MasterStep::FulfillBulk(_) => {}
+        }
+        Ok(step)
+    }
+
     fn handle_with_session(
         &mut self,
         session_id: Option<u64>,
         peer: [u8; 32],
         msg: ProtocolMessage,
     ) -> Result<Reply, MasterError> {
-        let slave = self.status_slave(&peer);
-        self.status.inbound(slave.as_deref(), &msg);
-        let reply = self.handle_message(session_id, peer, msg)?;
-        self.record_reply(slave.as_deref(), &reply);
-        Ok(reply)
+        match self.step_session(session_id, peer, msg)? {
+            MasterStep::Reply(reply) => Ok(reply),
+            MasterStep::Signature(job) => {
+                let host = job.host.clone();
+                Ok(Reply::Send(job.try_build().map_err(MasterError::io(&host))?))
+            }
+            MasterStep::ReclaimTrash { reply, trash } => {
+                apply::remove_trash(&trash)?;
+                Ok(Reply::Send(reply))
+            }
+            MasterStep::FulfillBulk(job) => {
+                let host = job.host.clone();
+                let reply = match job.into_bulk_or_control().map_err(MasterError::io(&host))? {
+                    Ok(xfer) => Reply::Bulk(xfer),
+                    Err(msg) => Reply::Send(msg),
+                };
+                let slave = self.status_slave(&peer);
+                self.record_reply(slave.as_deref(), &reply);
+                Ok(reply)
+            }
+        }
     }
 
-    fn handle_message(
+    fn step_message(
         &mut self,
         session_id: Option<u64>,
         peer: [u8; 32],
         msg: ProtocolMessage,
-    ) -> Result<Reply, MasterError> {
+    ) -> Result<MasterStep, MasterError> {
         if self.cfg.acl_for_public_key(&peer).is_none() {
-            return Ok(Reply::Hangup {
+            return Ok(MasterStep::Reply(Reply::Hangup {
                 reason: "unknown static key".into(),
                 rate_limit: true,
-            });
+            }));
         }
         match msg {
             ProtocolMessage::Subscribe {
@@ -295,53 +332,57 @@ impl Master {
             } => {
                 if let Some(acl) = self.cfg.acl_for_public_key(&peer) {
                     if acl.id() != slave_id {
-                        return Ok(Reply::Hangup {
+                        return Ok(MasterStep::Reply(Reply::Hangup {
                             reason: format!("slave_id {slave_id} is not bound to this key"),
                             rate_limit: true,
-                        });
+                        }));
                     }
                 }
-                self.on_subscribe(session_id, peer, slave_id, checkouts)
+                Ok(MasterStep::Reply(
+                    self.on_subscribe(session_id, peer, slave_id, checkouts)?,
+                ))
             }
             ProtocolMessage::FileAnnounce {
                 checkout_id,
                 path,
                 new,
                 basis,
-            } => Ok(Reply::Send(self.on_announce(
+            } => self.on_announce(
                 peer,
                 checkout_id,
                 path,
                 new,
                 IncomingAuthority::SteadyCas(basis),
-            )?)),
+            ),
             ProtocolMessage::Delete {
                 checkout_id,
                 path,
                 basis,
-            } => Ok(Reply::Send(self.on_delete(
+            } => self.on_delete(
                 peer,
                 checkout_id,
                 path,
                 IncomingAuthority::SteadyCas(Some(basis)),
                 false,
-            )?)),
+            ),
             ProtocolMessage::Rename {
                 checkout_id,
                 from,
                 to,
                 from_basis,
                 to_new,
-            } => self.on_rename(peer, checkout_id, from, to, from_basis, to_new),
+            } => Ok(MasterStep::Reply(
+                self.on_rename(peer, checkout_id, from, to, from_basis, to_new)?,
+            )),
             ProtocolMessage::Disconnect { .. } => {
                 match session_id {
                     Some(id) => self.detach_session(id, peer),
                     None => self.disconnect(peer),
                 }
-                Ok(Reply::Hangup {
+                Ok(MasterStep::Reply(Reply::Hangup {
                     reason: "peer disconnect".into(),
                     rate_limit: false,
-                })
+                }))
             }
             ProtocolMessage::Error { code, message } => {
                 if matches!(code.as_str(), "missing_hash" | "wiping") {
@@ -352,81 +393,79 @@ impl Master {
                 let slave = self.status_slave(&peer);
                 self.status
                     .error(slave.as_deref(), format!("error:{code}:{message}"));
-                Ok(Reply::Quiet)
+                Ok(MasterStep::Reply(Reply::Quiet))
             }
             ProtocolMessage::SignatureRequest {
                 checkout_id,
                 path,
                 want_hash,
                 signature,
-            } => self
-                .plan_fulfill_inner(peer, checkout_id, path, want_hash, signature)?
-                .run(),
+            } => self.on_signature_request(peer, checkout_id, path, want_hash, signature),
             ProtocolMessage::RootReport {
                 checkout_id,
                 path,
                 root,
-            } => Ok(Reply::Send(self.on_root_report(
+            } => Ok(MasterStep::Reply(Reply::Send(self.on_root_report(
                 peer,
                 checkout_id,
                 path,
                 root,
-            )?)),
+            )?))),
             ProtocolMessage::DirListRequest {
                 checkout_id,
                 path,
                 after,
-            } => Ok(Reply::Send(self.on_dir_list(
+            } => Ok(MasterStep::Reply(Reply::Send(self.on_dir_list(
                 peer,
                 checkout_id,
                 path,
                 after,
-            )?)),
-            ProtocolMessage::EpochReport { checkouts, claims } => {
-                self.on_epoch_report(peer, checkouts, claims)
-            }
+            )?))),
+            ProtocolMessage::EpochReport { checkouts, claims } => Ok(MasterStep::Reply(
+                self.on_epoch_report(peer, checkouts, claims)?,
+            )),
             ProtocolMessage::RecoveryPush {
                 checkout_id,
                 epoch_id,
                 path,
                 new,
-            } => Ok(Reply::Send(self.on_announce(
+            } => self.on_announce(
                 peer,
                 checkout_id,
                 path,
                 new,
                 IncomingAuthority::Recovery(epoch_id),
-            )?)),
+            ),
             ProtocolMessage::RecoveryDelete {
                 checkout_id,
                 epoch_id,
                 path,
                 recursive,
-            } => Ok(Reply::Send(self.on_delete(
+            } => self.on_delete(
                 peer,
                 checkout_id,
                 path,
                 IncomingAuthority::Recovery(epoch_id),
                 recursive,
-            )?)),
+            ),
             ProtocolMessage::RecoveryRootReport {
                 checkout_id,
                 epoch_id,
                 path,
                 root,
                 rescan_complete,
-            } => self.on_recovery_root_report(
+            } => Ok(MasterStep::Reply(self.on_recovery_root_report(
                 peer,
                 checkout_id,
                 epoch_id,
                 path,
                 root,
                 rescan_complete,
-            ),
-            other => Ok(Reply::Send(ProtocolMessage::error(
+            )?)),
+            other => Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
                 "unsupported",
                 format!("{other:?}"),
-            ))),
+            )))),
         }
     }
 
@@ -691,60 +730,6 @@ impl Master {
             .map_err(MasterError::index)
     }
 
-    /// Handle `FileAnnounce` or `RecoveryPush` under the mutex, deferring Copia
-    /// signature generation to an off-lock [`SignatureJob`] when a live basis exists.
-    pub fn plan_announce(
-        &mut self,
-        peer: [u8; 32],
-        msg: ProtocolMessage,
-    ) -> Result<AnnouncePlan, MasterError> {
-        let slave = self.status_slave(&peer);
-        self.status.inbound(slave.as_deref(), &msg);
-        if self.cfg.acl_for_public_key(&peer).is_none() {
-            let reply = Reply::Hangup {
-                reason: "unknown static key".into(),
-                rate_limit: true,
-            };
-            self.record_reply(slave.as_deref(), &reply);
-            return Ok(AnnouncePlan::Reply(reply));
-        }
-        let (checkout_id, path, new, incoming) = match msg {
-            ProtocolMessage::FileAnnounce {
-                checkout_id,
-                path,
-                new,
-                basis,
-            } => (checkout_id, path, new, IncomingAuthority::SteadyCas(basis)),
-            ProtocolMessage::RecoveryPush {
-                checkout_id,
-                epoch_id,
-                path,
-                new,
-            } => (checkout_id, path, new, IncomingAuthority::Recovery(epoch_id)),
-            other => {
-                let reply = Reply::Send(ProtocolMessage::error("unsupported", format!("{other:?}")));
-                self.record_reply(slave.as_deref(), &reply);
-                return Ok(AnnouncePlan::Reply(reply));
-            }
-        };
-        let plan = self.on_announce_plan(peer, checkout_id, path, new, incoming)?;
-        match &plan {
-            AnnouncePlan::Reply(reply) => self.record_reply(slave.as_deref(), reply),
-            AnnouncePlan::Signature(job) => {
-                self.status.outbound(
-                    slave.as_deref(),
-                    &ProtocolMessage::SignatureRequest {
-                        checkout_id: job.checkout_id.clone(),
-                        path: job.path.clone(),
-                        want_hash: job.want_hash,
-                        signature: Vec::new(),
-                    },
-                );
-            }
-        }
-        Ok(plan)
-    }
-
     fn on_announce(
         &mut self,
         peer: [u8; 32],
@@ -752,35 +737,17 @@ impl Master {
         path: CanonicalPath,
         new: FileMetadata,
         incoming: IncomingAuthority,
-    ) -> Result<ProtocolMessage, MasterError> {
-        match self.on_announce_plan(peer, checkout_id, path, new, incoming)? {
-            AnnouncePlan::Reply(Reply::Send(msg)) => Ok(msg),
-            AnnouncePlan::Reply(_) => unreachable!("on_announce_plan only produces Reply::Send"),
-            AnnouncePlan::Signature(job) => {
-                let host = job.host.clone();
-                job.try_build().map_err(MasterError::io(&host))
-            }
-        }
-    }
-
-    fn on_announce_plan(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        path: CanonicalPath,
-        new: FileMetadata,
-        incoming: IncomingAuthority,
-    ) -> Result<AnnouncePlan, MasterError> {
+    ) -> Result<MasterStep, MasterError> {
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
             Ok(pair) => pair,
-            Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
+            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
         };
         let authority = match self.authorize_write(&session.slave, &checkout, &path, incoming) {
             Ok(auth) => auth,
-            Err(msg) => return Ok(AnnouncePlan::Reply(Reply::Send(msg))),
+            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
         };
         if path.as_str() == "/" && !new.is_dir() {
-            return Ok(AnnouncePlan::Reply(Reply::Send(ProtocolMessage::error(
+            return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
                 "invalid_root",
                 "cannot delete or replace root /",
             ))));
@@ -797,12 +764,12 @@ impl Master {
                 if let Some(reject) =
                     self.check_cas_replace(&checkout_id, &path, current.as_ref(), *basis, new.kind())?
                 {
-                    return Ok(AnnouncePlan::Reply(Reply::Send(reject)));
+                    return Ok(MasterStep::Reply(Reply::Send(reject)));
                 }
             }
             WriteAuthority::Recovery { .. } => {
                 if current.as_ref() == Some(&new) {
-                    return Ok(AnnouncePlan::Reply(Reply::Send(
+                    return Ok(MasterStep::Reply(Reply::Send(
                         ProtocolMessage::CasAccept {
                             checkout_id,
                             path,
@@ -844,7 +811,7 @@ impl Master {
             if let WriteAuthority::Recovery { ref prefix, .. } = authority {
                 self.bump_recovery_writes(prefix)?;
             }
-            return Ok(AnnouncePlan::Reply(Reply::Send(
+            return Ok(MasterStep::Reply(Reply::Send(
                 ProtocolMessage::CasAccept {
                     checkout_id,
                     path,
@@ -870,7 +837,7 @@ impl Master {
             Instant::now(),
         );
         if skip_live || kind != EntryKind::File {
-            return Ok(AnnouncePlan::Reply(Reply::Send(
+            return Ok(MasterStep::Reply(Reply::Send(
                 ProtocolMessage::SignatureRequest {
                     checkout_id,
                     path,
@@ -879,7 +846,7 @@ impl Master {
                 },
             )));
         }
-        Ok(AnnouncePlan::Signature(SignatureJob {
+        Ok(MasterStep::Signature(SignatureJob {
             checkout_id,
             path,
             want_hash,
@@ -896,101 +863,20 @@ impl Master {
         path: CanonicalPath,
         incoming: IncomingAuthority,
         recursive: bool,
-    ) -> Result<ProtocolMessage, MasterError> {
-        match self.run_delete(peer, checkout_id, path, incoming, recursive)? {
-            PreparedDelete::Reply(msg) => Ok(msg),
-            PreparedDelete::Reclaim { reply, trash } => {
-                apply::remove_trash(&trash)?;
-                Ok(reply)
-            }
-        }
-    }
-
-    /// Atomically move the live entry into `.arborsync-tmp/` (crash-durable before
-    /// the index commit), commit the delete, and return any isolated trash path
-    /// for asynchronous reclamation via [`reclaim_trash`].
-    pub fn prepare_delete(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        path: CanonicalPath,
-        basis: FileNode,
-    ) -> Result<PreparedDelete, MasterError> {
-        self.prepare_delete_msg(
-            peer,
-            ProtocolMessage::Delete {
-                checkout_id,
-                path,
-                basis,
-            },
-        )
-    }
-
-    /// Handle `Delete` or `RecoveryDelete` with off-actor trash reclamation.
-    pub fn prepare_delete_msg(
-        &mut self,
-        peer: [u8; 32],
-        msg: ProtocolMessage,
-    ) -> Result<PreparedDelete, MasterError> {
-        let slave = self.status_slave(&peer);
-        self.status.inbound(slave.as_deref(), &msg);
-        let (checkout_id, path, incoming, recursive) = match msg {
-            ProtocolMessage::Delete {
-                checkout_id,
-                path,
-                basis,
-            } => (
-                checkout_id,
-                path,
-                IncomingAuthority::SteadyCas(Some(basis)),
-                false,
-            ),
-            ProtocolMessage::RecoveryDelete {
-                checkout_id,
-                epoch_id,
-                path,
-                recursive,
-            } => (
-                checkout_id,
-                path,
-                IncomingAuthority::Recovery(epoch_id),
-                recursive,
-            ),
-            other => {
-                let err = ProtocolMessage::error("unsupported", format!("{other:?}"));
-                self.record_reply(slave.as_deref(), &Reply::Send(err.clone()));
-                return Ok(PreparedDelete::Reply(err));
-            }
-        };
-        let prepared = self.run_delete(peer, checkout_id, path, incoming, recursive)?;
-        let reply = match &prepared {
-            PreparedDelete::Reply(msg) | PreparedDelete::Reclaim { reply: msg, .. } => msg.clone(),
-        };
-        self.record_reply(slave.as_deref(), &Reply::Send(reply));
-        Ok(prepared)
-    }
-
-    fn run_delete(
-        &mut self,
-        peer: [u8; 32],
-        checkout_id: String,
-        path: CanonicalPath,
-        incoming: IncomingAuthority,
-        recursive: bool,
-    ) -> Result<PreparedDelete, MasterError> {
+    ) -> Result<MasterStep, MasterError> {
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, true) {
             Ok(pair) => pair,
-            Err(msg) => return Ok(PreparedDelete::Reply(msg)),
+            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
         };
         let authority = match self.authorize_write(&session.slave, &checkout, &path, incoming) {
             Ok(auth) => auth,
-            Err(msg) => return Ok(PreparedDelete::Reply(msg)),
+            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
         };
         if path.as_str() == "/" {
-            return Ok(PreparedDelete::Reply(ProtocolMessage::error(
+            return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
                 "invalid_root",
                 "cannot delete or replace root /",
-            )));
+            ))));
         }
         match authority {
             WriteAuthority::SteadyCas { .. } => {
@@ -1002,36 +888,36 @@ impl Master {
         let previous = match authority {
             WriteAuthority::SteadyCas { basis } => {
                 if let CasDecision::Reject { current } = decide_cas(current.as_ref(), basis, None) {
-                    return Ok(PreparedDelete::Reply(ProtocolMessage::CasReject {
+                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasReject {
                         checkout_id,
                         path,
                         current,
-                    }));
+                    })));
                 }
                 if current.as_ref().is_some_and(FileMetadata::is_dir)
                     && self.dir_has_children(&path)?
                 {
-                    return Ok(PreparedDelete::Reply(ProtocolMessage::CasReject {
+                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasReject {
                         checkout_id,
                         path,
                         current,
-                    }));
+                    })));
                 }
                 current.expect("delete CAS accepted a live path")
             }
             WriteAuthority::Recovery { .. } => {
                 let Some(previous) = current else {
-                    return Ok(PreparedDelete::Reply(ProtocolMessage::CasAccept {
+                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasAccept {
                         checkout_id,
                         path,
                         file_node: None,
-                    }));
+                    })));
                 };
                 if previous.is_dir() && !recursive && self.dir_has_children(&path)? {
-                    return Ok(PreparedDelete::Reply(ProtocolMessage::error(
+                    return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
                         "dir_not_empty",
                         path.as_str(),
-                    )));
+                    ))));
                 }
                 previous
             }
@@ -1059,11 +945,11 @@ impl Master {
             file_node: None,
         };
         Ok(match trash {
-            Some(trash) => PreparedDelete::Reclaim {
+            Some(trash) => MasterStep::ReclaimTrash {
                 reply: accept,
                 trash,
             },
-            None => PreparedDelete::Reply(accept),
+            None => MasterStep::Reply(Reply::Send(accept)),
         })
     }
 

@@ -11,7 +11,7 @@ use crate::protocol::ProtocolMessage;
 
 use super::outbound::{DirCasBasis, DirtyMode};
 use super::recovery::OutboundMode;
-use super::{HandlePlan, RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved};
+use super::{RenameAction, Reply, Slave, SlaveError, SlaveStep, decide_rename, is_reserved};
 
 impl Slave {
     pub(super) fn on_rename(
@@ -21,7 +21,7 @@ impl Slave {
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
-    ) -> Result<HandlePlan, SlaveError> {
+    ) -> Result<SlaveStep, SlaveError> {
         let central = self.checkout(&checkout_id)?.central.clone();
         if from == central
             || to == central
@@ -30,10 +30,10 @@ impl Slave {
             || self.is_inbound_blocked(&checkout_id, &from)
             || self.is_inbound_blocked(&checkout_id, &to)
         {
-            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         if from.covers(&to) || to.covers(&from) {
-            return Ok(HandlePlan::Reply(Reply::Send(vec![
+            return Ok(SlaveStep::Reply(Reply::Send(vec![
                 ProtocolMessage::error(
                     "invalid_rename",
                     format!("cannot rename {} to {}", from.as_str(), to.as_str()),
@@ -75,7 +75,7 @@ impl Slave {
                     Some(to_new.content_hash()),
                 )?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(HandlePlan::Reply(Reply::Send(self.pump_and_report()?)))
+                Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
             RenameAction::CreateAtTo => {
                 self.sidecar_local(&checkout_id, &to, to_local.as_ref(), to_new.content_hash())?;
@@ -99,7 +99,7 @@ impl Slave {
                     }
                     self.apply_rename(&checkout_id, from, to, to_new)?;
                     self.clear_convergence_cache(&checkout_id);
-                    Ok(HandlePlan::Reply(Reply::Send(self.pump_and_report()?)))
+                    Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
                 } else {
                     if from_local.as_ref().is_some_and(FileMetadata::is_dir) {
                         self.sidecar_dir_contents(&checkout_id, &from)?;

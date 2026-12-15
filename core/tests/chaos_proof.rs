@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use arborsync_core::config::{LoadedMaster, LoadedSlave};
 use arborsync_core::hash::{ContentHash, DirNode, SubtreeRoot};
 use arborsync_core::master::{
-    Master, PreparedDelete, Reply as MasterReply, StartRecoveryRequest, recompute_index,
+    Master, MasterStep, Reply as MasterReply, StartRecoveryRequest, recompute_index,
 };
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{self, EntryKind, FileMetadata, hash_bytes};
@@ -32,7 +32,7 @@ use arborsync_core::path::{
 use arborsync_core::protocol::{BulkHeader, ProtocolMessage};
 use arborsync_core::recovery::RecoveryPhaseView;
 use arborsync_core::rules::roots_match_for_checkout;
-use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave, fulfill_from_host};
+use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave};
 use arborsync_core::storage::{CheckoutId, RedbStorage};
 use arborsync_core::test_support::{
     ALICE, SyncSandbox, announce, delete_msg, dir_list_req, file_meta, p, rename_msg, root_report,
@@ -427,12 +427,7 @@ impl ChaosCluster {
         match frame {
             Frame::CtrlToMaster(msg) => {
                 self.log(format!("M<-S({:02x}): {}", peer[0], msg_tag(&msg)));
-                let reply = match msg {
-                    ProtocolMessage::SignatureRequest { checkout_id, path, want_hash, signature } => {
-                        self.master_mut().plan_fulfill(peer, checkout_id, path, want_hash, signature).unwrap().run().unwrap()
-                    }
-                    other => self.master_mut().handle(peer, other).unwrap(),
-                };
+                let reply = self.master_mut().handle(peer, msg).unwrap();
                 self.handle_master_reply(peer, reply);
             }
             Frame::BulkToMaster(header, body) => {
@@ -451,26 +446,7 @@ impl ChaosCluster {
                         | ProtocolMessage::DirListResponse { .. } | ProtocolMessage::RootAck { .. }
                 );
                 let unsynced = if mutates { self.snapshot_unsynced_local(peer) } else { Vec::new() };
-                let reply = match msg {
-                    ProtocolMessage::SignatureRequest { checkout_id, path, want_hash, signature } => {
-                        let slave = self.slaves.get_mut(&peer).unwrap().slave_mut();
-                        if !slave.has_checkout(&checkout_id) {
-                            SlaveReply::Send(Vec::new())
-                        } else {
-                            let host = slave.bulk_host(&checkout_id, &path).unwrap();
-                            match fulfill_from_host(checkout_id.clone(), path.clone(), want_hash, &signature, &host).unwrap() {
-                                SlaveReply::Send(mut msgs) => {
-                                    if msgs.iter().any(|m| matches!(m, ProtocolMessage::Error { code, .. } if code == "missing_hash")) {
-                                        msgs.extend(slave.on_outbound_fulfill_aborted(&checkout_id, &path, want_hash).unwrap());
-                                    }
-                                    SlaveReply::Send(msgs)
-                                }
-                                other => other,
-                            }
-                        }
-                    }
-                    other => self.slaves.get_mut(&peer).unwrap().slave_mut().handle(other).unwrap(),
-                };
+                let reply = self.slaves.get_mut(&peer).unwrap().slave_mut().handle(msg).unwrap();
                 self.assert_no_silent_data_loss(peer, &unsynced, &tag);
                 self.finish_slave_delivery(peer, reply);
             }
@@ -1016,12 +992,12 @@ fn online_delete_and_master_trash_crash_restart_prevent_resurrection() {
     fs::remove_dir(alice_src.join("crash_dir")).unwrap();
     fs::remove_dir(bob_src.join("crash_dir")).unwrap();
     let dir_m = c.master().meta(&p("/src/crash_dir")).unwrap().unwrap();
-    let PreparedDelete::Reclaim { trash, .. } = c
+    let MasterStep::ReclaimTrash { trash, .. } = c
         .master_mut()
-        .prepare_delete(ALICE, "src".into(), p("/src/crash_dir"), file_node(&dir_m))
+        .step_session(None, ALICE, delete_msg("src", "/src/crash_dir", file_node(&dir_m)))
         .unwrap()
     else {
-        panic!("expected PreparedDelete::Reclaim");
+        panic!("expected MasterStep::ReclaimTrash");
     };
     assert!(trash.exists() && !c.central_root.join("src/crash_dir").exists());
 

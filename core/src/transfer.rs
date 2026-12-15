@@ -122,6 +122,39 @@ pub enum PreparedFulfill {
     Control(ProtocolMessage),
 }
 
+/// Off-mutex bulk fulfill job produced by `Master` or `Slave`.
+#[derive(Clone, Debug)]
+pub struct FulfillJob {
+    pub host: PathBuf,
+    pub checkout_id: String,
+    pub path: CanonicalPath,
+    pub want_hash: ContentHash,
+    pub signature: Vec<u8>,
+}
+
+impl FulfillJob {
+    /// Prepare a streaming bulk send without loading a whole regular file into
+    /// RAM. Intended to run on a blocking thread off the engine mutex.
+    pub fn prepare_stream(self) -> io::Result<PreparedFulfill> {
+        prepare_fulfill_host(
+            self.checkout_id,
+            self.path,
+            self.want_hash,
+            &self.signature,
+            &self.host,
+        )
+    }
+
+    /// Execute synchronously into either an in-memory [`BulkTransfer`] or a
+    /// control fallback message (for example `missing_hash`).
+    pub fn into_bulk_or_control(self) -> io::Result<Result<BulkTransfer, ProtocolMessage>> {
+        match self.prepare_stream()? {
+            PreparedFulfill::Bulk(bulk) => Ok(Ok(bulk.into_transfer()?)),
+            PreparedFulfill::Control(msg) => Ok(Err(msg)),
+        }
+    }
+}
+
 /// Off-mutex signature generation job produced by `Master` or `Slave`.
 #[derive(Clone, Debug)]
 pub struct SignatureJob {

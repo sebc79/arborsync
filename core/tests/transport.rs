@@ -120,9 +120,7 @@ async fn mutual_auth_and_pinning(kind: TransportKind) {
     .expect("good handshake timed out")
     .unwrap();
     assert_eq!(server_conn.peer_public_key().unwrap(), slave_pub);
-    assert_eq!(transport::peer_static_key(&server_conn).unwrap(), slave_pub);
     assert_eq!(client_conn.peer_public_key().unwrap(), master_pub);
-    assert_eq!(transport::peer_static_key(&client_conn).unwrap(), master_pub);
     assert_ne!(server_conn.stable_id(), client_conn.stable_id());
     client_conn.close(b"done");
     server_conn.close(b"done");
@@ -234,16 +232,14 @@ async fn subscribe_over_tls_acks_pinned_slave(kind: TransportKind) {
 
     let server_task = tokio::spawn(async move {
         let conn = server.accept().await.expect("accept").await.expect("hs");
-        let peer = transport::peer_static_key(&conn).unwrap();
+        let peer = conn.peer_public_key().unwrap();
         let (send, mut recv) = transport::accept_control(&conn).await.unwrap();
         let msg = read_ctrl(&mut recv).await;
         (peer, msg, send, recv, conn)
     });
 
     let conn = connect(&client, addr).await.unwrap();
-    slave
-        .pin_check(transport::peer_static_key(&conn).unwrap())
-        .unwrap();
+    slave.pin_check(conn.peer_public_key().unwrap()).unwrap();
     let (mut send, mut recv) = transport::open_control(&conn).await.unwrap();
     transport::write_frame(&mut send, &slave.subscribe())
         .await

@@ -37,7 +37,7 @@ use outbound::{DirCasBasis, DirtyMode, OutboundState, RejectedClaim};
 
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
-pub use bulk::{fulfill_from_host, prepare_fulfill_from_host};
+pub use crate::transfer::FulfillJob;
 pub use recovery::offline_recovery_status;
 
 struct StagedAnnounce {
@@ -56,11 +56,21 @@ pub enum Reply {
     Bulk(BulkTransfer),
 }
 
-pub enum HandlePlan {
+/// Unified outcome of one inbound control message on [`Slave`].
+///
+/// Off-actor disk work (Copia signature generation and bulk file streaming)
+/// is returned explicitly so the daemon runs it off-actor while
+/// [`Slave::handle`] executes the exact same transition path inline.
+#[derive(Debug)]
+pub enum SlaveStep {
     Reply(Reply),
     Signature {
         job: SignatureJob,
         also_send: Vec<ProtocolMessage>,
+    },
+    FulfillBulk {
+        job: FulfillJob,
+        size: Option<u64>,
     },
 }
 
@@ -514,26 +524,30 @@ impl Slave {
     }
 
     pub fn handle(&mut self, msg: ProtocolMessage) -> Result<Reply, SlaveError> {
-        match self.handle_plan(msg)? {
-            HandlePlan::Reply(reply) => Ok(reply),
-            HandlePlan::Signature { job, also_send } => {
+        match self.step(msg)? {
+            SlaveStep::Reply(reply) => Ok(reply),
+            SlaveStep::Signature { job, also_send } => {
                 let host = job.host.clone();
                 let mut msgs = vec![job.try_build().map_err(SlaveError::io(&host))?];
                 msgs.extend(also_send);
                 Ok(Reply::Send(msgs))
             }
+            SlaveStep::FulfillBulk { job, .. } => {
+                let reply = self.run_fulfill_sync(job)?;
+                self.record_reply(&reply);
+                Ok(reply)
+            }
         }
     }
 
-    /// Handle an inbound control message under the mutex, deferring Copia
-    /// signature generation to an off-lock [`SignatureJob`] when a live basis
-    /// may exist.
-    pub fn handle_plan(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
+    /// Execute one inbound control message under the actor, returning any
+    /// off-actor disk work explicitly as a [`SlaveStep`].
+    pub fn step(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
         self.status.inbound(None, &msg);
-        let plan = self.handle_message(msg)?;
-        match &plan {
-            HandlePlan::Reply(reply) => self.record_reply(reply),
-            HandlePlan::Signature { job, also_send } => {
+        let step = self.step_message(msg)?;
+        match &step {
+            SlaveStep::Reply(reply) => self.record_reply(reply),
+            SlaveStep::Signature { job, also_send } => {
                 self.status.outbound(
                     None,
                     &ProtocolMessage::SignatureRequest {
@@ -547,33 +561,34 @@ impl Slave {
                     self.status.outbound(None, msg);
                 }
             }
+            SlaveStep::FulfillBulk { .. } => {}
         }
-        Ok(plan)
+        Ok(step)
     }
 
-    fn handle_message(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
-        match self.handle_message_inner(msg) {
-            Err(SlaveError::UnknownCheckout(_)) => Ok(HandlePlan::Reply(Reply::Send(Vec::new()))),
+    fn step_message(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
+        match self.step_message_inner(msg) {
+            Err(SlaveError::UnknownCheckout(_)) => Ok(SlaveStep::Reply(Reply::Send(Vec::new()))),
             other => other,
         }
     }
 
-    fn handle_message_inner(&mut self, msg: ProtocolMessage) -> Result<HandlePlan, SlaveError> {
+    fn step_message_inner(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
         match msg {
-            ProtocolMessage::SubscribeAck { .. } => Ok(HandlePlan::Reply(self.on_subscribe_ack()?)),
+            ProtocolMessage::SubscribeAck { .. } => Ok(SlaveStep::Reply(self.on_subscribe_ack()?)),
             ProtocolMessage::RecoveryState { entries } => {
-                Ok(HandlePlan::Reply(self.on_recovery_state(entries)?))
+                Ok(SlaveStep::Reply(self.on_recovery_state(entries)?))
             }
             ProtocolMessage::EpochCleared {
                 checkout_id,
                 epochs,
-            } => Ok(HandlePlan::Reply(
+            } => Ok(SlaveStep::Reply(
                 self.on_epoch_cleared(&checkout_id, epochs)?,
             )),
             ProtocolMessage::SubscribeReject {
                 reason,
                 denied_centrals,
-            } => Ok(HandlePlan::Reply(
+            } => Ok(SlaveStep::Reply(
                 self.on_subscribe_reject(reason, denied_centrals)?,
             )),
             ProtocolMessage::RootAck {
@@ -581,7 +596,7 @@ impl Slave {
                 path,
                 matched,
                 ..
-            } => Ok(HandlePlan::Reply(self.on_root_ack(
+            } => Ok(SlaveStep::Reply(self.on_root_ack(
                 &checkout_id,
                 path,
                 matched,
@@ -592,7 +607,7 @@ impl Slave {
                 after,
                 entries,
                 more,
-            } => Ok(HandlePlan::Reply(self.on_dir_list(
+            } => Ok(SlaveStep::Reply(self.on_dir_list(
                 checkout_id,
                 path,
                 after,
@@ -609,7 +624,7 @@ impl Slave {
                 checkout_id,
                 path,
                 basis,
-            } => Ok(HandlePlan::Reply(self.on_delete(
+            } => Ok(SlaveStep::Reply(self.on_delete(
                 checkout_id,
                 path,
                 basis,
@@ -625,7 +640,7 @@ impl Slave {
                 checkout_id,
                 path,
                 file_node,
-            } => Ok(HandlePlan::Reply(Reply::Send(self.on_cas_accept(
+            } => Ok(SlaveStep::Reply(Reply::Send(self.on_cas_accept(
                 &checkout_id,
                 &path,
                 file_node,
@@ -637,7 +652,7 @@ impl Slave {
             } => self.on_cas_reject(checkout_id, path, current),
             ProtocolMessage::Disconnect { reason } => {
                 self.reset_session_state();
-                Ok(HandlePlan::Reply(Reply::Hangup { reason }))
+                Ok(SlaveStep::Reply(Reply::Hangup { reason }))
             }
             ProtocolMessage::Error { code, message } => {
                 let mut should_pump = false;
@@ -670,20 +685,15 @@ impl Slave {
                 if code == "wiping" {
                     out.extend(self.maybe_emit_convergence_reports()?);
                 }
-                Ok(HandlePlan::Reply(Reply::Send(out)))
+                Ok(SlaveStep::Reply(Reply::Send(out)))
             }
             ProtocolMessage::SignatureRequest {
                 checkout_id,
                 path,
                 want_hash,
                 signature,
-            } => Ok(HandlePlan::Reply(self.on_signature_request(
-                checkout_id,
-                path,
-                want_hash,
-                signature,
-            )?)),
-            other => Ok(HandlePlan::Reply(Reply::Send(vec![
+            } => self.on_signature_request(checkout_id, path, want_hash, signature),
+            other => Ok(SlaveStep::Reply(Reply::Send(vec![
                 ProtocolMessage::error("unsupported", format!("{other:?}")),
             ]))),
         }
@@ -728,14 +738,14 @@ impl Slave {
         path: CanonicalPath,
         new: FileMetadata,
         basis: Option<FileNode>,
-    ) -> Result<HandlePlan, SlaveError> {
+    ) -> Result<SlaveStep, SlaveError> {
         if self.reserved_inbound(&checkout_id, &path)? {
-            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         if self.is_inbound_blocked(&checkout_id, &path) {
             self.pending_pulls
                 .remove(&(checkout_id.clone(), path.clone()));
-            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         let was_pending_pull = self
             .pending_pulls
@@ -764,7 +774,7 @@ impl Slave {
                     Some(new.content_hash()),
                 )?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(HandlePlan::Reply(Reply::Send(self.pump_and_report()?)))
+                Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
             ReplicaAction::ApplyMetaOnly => {
                 self.pending.remove(&(checkout_id.clone(), path.clone()));
@@ -772,7 +782,7 @@ impl Slave {
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 self.apply_meta(&checkout_id, &path, &new, current.as_ref())?;
                 self.clear_convergence_cache(&checkout_id);
-                Ok(HandlePlan::Reply(Reply::Send(self.pump_and_report()?)))
+                Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
             ReplicaAction::SidecarThenApply => {
                 self.sidecar_local(&checkout_id, &path, current.as_ref(), new.content_hash())?;
@@ -854,10 +864,10 @@ impl Slave {
         checkout_id: String,
         path: CanonicalPath,
         current: Option<FileMetadata>,
-    ) -> Result<HandlePlan, SlaveError> {
+    ) -> Result<SlaveStep, SlaveError> {
         if self.is_inbound_blocked(&checkout_id, &path) {
             let _ = self.outbound.on_cas_reject(&checkout_id, &path);
-            return Ok(HandlePlan::Reply(Reply::Send(Vec::new())));
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         let rejected = self.outbound.on_cas_reject(&checkout_id, &path);
         let mut preserve_recreated = false;
@@ -905,7 +915,7 @@ impl Slave {
                                     to_new: to_new.clone(),
                                 }];
                                 msgs.extend(self.pump_outbound_to_pending()?);
-                                return Ok(HandlePlan::Reply(Reply::Send(msgs)));
+                                return Ok(SlaveStep::Reply(Reply::Send(msgs)));
                             }
                         }
                     }
@@ -980,7 +990,7 @@ impl Slave {
                                 basis: new_basis,
                             }];
                             msgs.extend(self.pump_outbound_to_pending()?);
-                            return Ok(HandlePlan::Reply(Reply::Send(msgs)));
+                            return Ok(SlaveStep::Reply(Reply::Send(msgs)));
                         }
                     }
                 }
@@ -998,7 +1008,7 @@ impl Slave {
             self.outbound
                 .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
             let out = self.pump_outbound_to_pending()?;
-            return Ok(HandlePlan::Reply(Reply::Send(out)));
+            return Ok(SlaveStep::Reply(Reply::Send(out)));
         }
         let indexed = self.meta(&checkout_id, &path)?;
         let local = self
@@ -1012,28 +1022,28 @@ impl Slave {
         let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
         self.outbound
             .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
-        let plan = match current {
+        let step = match current {
             None => {
                 if local.as_ref().is_some_and(FileMetadata::is_dir) {
                     self.sidecar_dir_contents(&checkout_id, &path)?;
                 }
                 self.remove_path(&checkout_id, &path, local.as_ref())?;
-                HandlePlan::Reply(Reply::Send(Vec::new()))
+                SlaveStep::Reply(Reply::Send(Vec::new()))
             }
             Some(winner) => self.apply_new(&checkout_id, path, winner)?,
         };
         let pumped = self.pump_outbound_to_pending()?;
         if pumped.is_empty() {
-            return Ok(plan);
+            return Ok(step);
         }
-        Ok(match plan {
-            HandlePlan::Reply(Reply::Send(mut msgs)) => {
+        Ok(match step {
+            SlaveStep::Reply(Reply::Send(mut msgs)) => {
                 msgs.extend(pumped);
-                HandlePlan::Reply(Reply::Send(msgs))
+                SlaveStep::Reply(Reply::Send(msgs))
             }
-            HandlePlan::Signature { job, mut also_send } => {
+            SlaveStep::Signature { job, mut also_send } => {
                 also_send.extend(pumped);
-                HandlePlan::Signature { job, also_send }
+                SlaveStep::Signature { job, also_send }
             }
             other => other,
         })
@@ -1044,10 +1054,10 @@ impl Slave {
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
-    ) -> Result<HandlePlan, SlaveError> {
+    ) -> Result<SlaveStep, SlaveError> {
         let previous = self.meta(checkout_id, &path)?;
         match new.kind() {
-            EntryKind::Dir => Ok(HandlePlan::Reply(self.finish_apply(
+            EntryKind::Dir => Ok(SlaveStep::Reply(self.finish_apply(
                 checkout_id,
                 path,
                 new,
@@ -1070,7 +1080,7 @@ impl Slave {
                     Instant::now(),
                 );
                 if skip_live || kind != EntryKind::File {
-                    return Ok(HandlePlan::Reply(Reply::Send(vec![
+                    return Ok(SlaveStep::Reply(Reply::Send(vec![
                         ProtocolMessage::SignatureRequest {
                             checkout_id: checkout_id.into(),
                             path,
@@ -1079,7 +1089,7 @@ impl Slave {
                         },
                     ])));
                 }
-                Ok(HandlePlan::Signature {
+                Ok(SlaveStep::Signature {
                     job: SignatureJob {
                         checkout_id: checkout_id.into(),
                         path,
@@ -1146,10 +1156,6 @@ impl Slave {
         }
         let ck = self.checkout(checkout_id)?.id.clone();
         self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf)
-    }
-
-    pub fn note_inbound(&mut self, msg: &ProtocolMessage) {
-        self.status.inbound(None, msg);
     }
 
     pub fn note_outbound(&mut self, msg: &ProtocolMessage) {
