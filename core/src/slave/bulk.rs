@@ -345,19 +345,13 @@ impl Slave {
     }
 
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        if self.pending.len() > 0 {
-            let outbound = &mut self.outbound;
-            let operations = &mut self.operations;
-            self.pending.retain(|&transfer_id, entry| {
-                if entry.checkout_id == checkout_id && prefix.covers(&entry.path) {
-                    outbound.release(entry.extra.claim_id);
-                    let removed = operations.remove(&transfer_id);
-                    debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
-                    false
-                } else {
-                    true
-                }
-            });
+        for (transfer_id, entry) in self
+            .pending
+            .remove_by_checkout_under(&(), checkout_id, prefix)
+        {
+            self.outbound.release(entry.extra.claim_id);
+            let removed = self.operations.remove(&transfer_id);
+            debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
         }
         if !self.pending_pulls.is_empty() {
             let outbound = &mut self.outbound;
@@ -373,19 +367,10 @@ impl Slave {
     }
 
     pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {
-        if self.pending.len() > 0 {
-            let outbound = &mut self.outbound;
-            let operations = &mut self.operations;
-            self.pending.retain(|&transfer_id, entry| {
-                if entry.checkout_id == checkout_id {
-                    outbound.release(entry.extra.claim_id);
-                    let removed = operations.remove(&transfer_id);
-                    debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
-                    false
-                } else {
-                    true
-                }
-            });
+        for (transfer_id, entry) in self.pending.remove_by_checkout(&(), checkout_id) {
+            self.outbound.release(entry.extra.claim_id);
+            let removed = self.operations.remove(&transfer_id);
+            debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
         }
         if !self.pending_pulls.is_empty() {
             let outbound = &mut self.outbound;

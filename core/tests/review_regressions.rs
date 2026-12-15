@@ -2469,3 +2469,197 @@ fn changed_wins_over_metadata_in_same_batch_and_during_inflight_hash() {
         ));
     }
 }
+
+#[test]
+fn master_large_independent_pending_batch_scales_linearly() {
+    use std::time::{Duration, Instant};
+
+    use arborsync_core::master::{ApplyBulkPlan, Reply as MasterReply};
+    use arborsync_core::protocol::TransferId;
+
+    fn run_batch(count: usize) -> Duration {
+        let s = SyncSandbox::new();
+        let mut m = alice_master(&s, MemoryContent::new());
+        m.sub_alice();
+
+        let msgs: Vec<ProtocolMessage> = (0..count)
+            .map(|i| {
+                let body = format!("payload-{i}");
+                ProtocolMessage::FileAnnounce {
+                    transfer_id: TransferId((i as u64) + 1),
+                    checkout_id: "src".into(),
+                    path: p(&format!("/src/dir_{:02}/file_{:04}.txt", i / 100, i)),
+                    new: file_meta(body.as_bytes()),
+                    basis: None,
+                }
+            })
+            .collect();
+
+        let start = Instant::now();
+        for msg in msgs {
+            let reply = m.handle(ALICE, msg).unwrap();
+            assert!(
+                matches!(reply, MasterReply::Send(ProtocolMessage::SignatureRequest { .. })),
+                "expected SignatureRequest, got {reply:?}"
+            );
+        }
+        let elapsed = start.elapsed();
+
+        let status = m.take_status();
+        assert_eq!(status.slaves.len(), 1);
+        assert_eq!(status.slaves[0].queues.pending, count);
+        assert_eq!(status.queues.pending, count);
+        elapsed
+    }
+
+    // Warm up allocator / redb paths so the 1,000 vs 4,000 ratio reflects steady-state scaling.
+    let _ = run_batch(100);
+    let t_1000 = run_batch(1_000);
+    let t_4000 = run_batch(4_000);
+    let ratio = t_4000.as_secs_f64() / t_1000.as_secs_f64().max(1e-9);
+    eprintln!(
+        "master pending batch scaling: n=1000 {t_1000:?}, n=4000 {t_4000:?}, ratio={ratio:.2}x"
+    );
+    assert!(
+        t_4000 < Duration::from_secs(5),
+        "4,000 simultaneous pending announces took too long: {t_4000:?}"
+    );
+    assert!(
+        ratio < 9.0,
+        "expected linear O(N) scaling (ratio ~4x, well below 16x quadratic): 1000={t_1000:?}, 4000={t_4000:?}, ratio={ratio:.2}x"
+    );
+
+    // Replacing a pending announce at the same (peer, checkout_id, path) drops the prior
+    // pending transfer (and any active_bulks entry) without disturbing other peers or checkouts.
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.sub_backup(&[("bak", "/"), ("bak_src", "/src")]);
+
+    let announce_id = |tid: u64, ck: &str, path: &str, body: &[u8]| ProtocolMessage::FileAnnounce {
+        transfer_id: TransferId(tid),
+        checkout_id: ck.into(),
+        path: p(path),
+        new: file_meta(body),
+        basis: None,
+    };
+
+    let (id_a1, _, _) = m.expect_sig_req(ALICE, announce_id(101, "src", "/src/overlap.txt", b"alice-v1"));
+    let (id_b1, _, _) = m.expect_sig_req(BACKUP, announce_id(201, "bak", "/src/overlap.txt", b"backup-bak"));
+    let (id_b2, _, _) = m.expect_sig_req(BACKUP, announce_id(202, "bak_src", "/src/overlap.txt", b"backup-src"));
+
+    // Start reconstructing ALICE's id_a1 so it is also present in active_bulks.
+    let ApplyBulkPlan::Reconstruct(stale_job) = m
+        .prepare_apply_bulk(
+            ALICE,
+            whole_header_id(id_a1, "src", "/src/overlap.txt", b"alice-v1"),
+        )
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for id_a1");
+    };
+
+    // ALICE announces v2 at the same (peer, checkout_id, path); id_a1 must be dropped in O(1).
+    let (id_a2, _, _) = m.expect_sig_req(ALICE, announce_id(102, "src", "/src/overlap.txt", b"alice-v2"));
+    assert_ne!(id_a1, id_a2);
+
+    // Stale reconstruction for id_a1 must fail with UnknownTransfer and not commit v1.
+    let mut stage = stale_job.open_stage().unwrap();
+    std::io::Write::write_all(&mut stage, b"alice-v1").unwrap();
+    let stale_outcome = stale_job.complete_whole(stage);
+    assert!(matches!(
+        m.finish_apply_bulk(ALICE, stale_outcome).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == id_a1
+    ));
+    assert_eq!(m.meta(&p("/src/overlap.txt")).unwrap(), None);
+
+    // Both BACKUP checkouts sharing the exact same path remain pending and intact.
+    let status = m.take_status();
+    let alice_pending = status
+        .slaves
+        .iter()
+        .find(|p| p.slave_id == "dev-alice")
+        .unwrap()
+        .queues
+        .pending;
+    let backup_pending = status
+        .slaves
+        .iter()
+        .find(|p| p.slave_id == "backup-1")
+        .unwrap()
+        .queues
+        .pending;
+    assert_eq!(alice_pending, 1);
+    assert_eq!(backup_pending, 2);
+
+    assert!(matches!(
+        m.prepare_apply_bulk(
+            BACKUP,
+            whole_header_id(id_b1, "bak", "/src/overlap.txt", b"backup-bak"),
+        )
+        .unwrap(),
+        ApplyBulkPlan::Reconstruct(_)
+    ));
+    m.cancel_apply_bulk(&(BACKUP, id_b1));
+    assert!(matches!(
+        m.prepare_apply_bulk(
+            BACKUP,
+            whole_header_id(id_b2, "bak_src", "/src/overlap.txt", b"backup-src"),
+        )
+        .unwrap(),
+        ApplyBulkPlan::Reconstruct(_)
+    ));
+    m.cancel_apply_bulk(&(BACKUP, id_b2));
+
+    // Replacing BACKUP's "bak" slot leaves BACKUP's "bak_src" slot untouched.
+    let (id_b1_v2, _, _) = m.expect_sig_req(
+        BACKUP,
+        announce_id(203, "bak", "/src/overlap.txt", b"backup-bak-v2"),
+    );
+    assert_ne!(id_b1, id_b1_v2);
+    assert!(matches!(
+        m.apply_bulk(
+            BACKUP,
+            whole_header_id(id_b1, "bak", "/src/overlap.txt", b"backup-bak"),
+            b"backup-bak",
+        )
+        .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == id_b1
+    ));
+    assert!(matches!(
+        m.prepare_apply_bulk(
+            BACKUP,
+            whole_header_id(id_b2, "bak_src", "/src/overlap.txt", b"backup-src"),
+        )
+        .unwrap(),
+        ApplyBulkPlan::Reconstruct(_)
+    ));
+    m.cancel_apply_bulk(&(BACKUP, id_b2));
+
+    // ALICE's replacement id_a2 commits cleanly.
+    assert!(matches!(
+        m.apply_bulk(
+            ALICE,
+            whole_header_id(id_a2, "src", "/src/overlap.txt", b"alice-v2"),
+            b"alice-v2",
+        )
+        .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        })) if id == id_a2
+    ));
+    assert_eq!(
+        fs::read(s.central_root().join("src/overlap.txt")).unwrap(),
+        b"alice-v2"
+    );
+}

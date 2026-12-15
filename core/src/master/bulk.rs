@@ -116,6 +116,7 @@ impl Master {
             self.recheck_authority_failure(&session.slave, &checkout, &header.path, &authority)
         {
             self.pending.remove(&key);
+            self.active_bulks.remove(&key);
             return Ok(ApplyBulkPlan::Done(Reply::Send(
                 ProtocolMessage::transfer_failed(
                     reply_id,
@@ -340,16 +341,11 @@ impl Master {
 
     pub(super) fn retain_pending(
         &mut self,
-        mut keep: impl FnMut(&PendingKey, &mut PendingEntry<MasterPendingMeta>) -> bool,
+        keep: impl FnMut(&PendingKey, &PendingEntry<MasterPendingMeta>) -> bool,
     ) {
-        let active = &mut self.active_bulks;
-        self.pending.retain(|key, entry| {
-            let kept = keep(key, entry);
-            if !kept {
-                active.remove(key);
-            }
-            kept
-        });
+        for key in self.pending.retain(keep) {
+            self.active_bulks.remove(&key);
+        }
     }
 
     /// Drop in-flight applies for `peer` without touching the roster.
@@ -357,12 +353,15 @@ impl Master {
     /// A replaced session must not call [`Self::disconnect`]: the new task may
     /// already own this peer. The old bulk is dead either way.
     pub fn drop_pending(&mut self, peer: [u8; 32]) {
-        self.pending.retain(|(p, _), _| *p != peer);
-        self.active_bulks.retain(|(p, _), _| *p != peer);
+        for key in self.pending.remove_by_scope(&peer) {
+            self.active_bulks.remove(&key);
+        }
     }
 
     pub(super) fn drop_pending_checkout(&mut self, peer: [u8; 32], checkout: &str) {
-        self.retain_pending(|(p, _), entry| !(*p == peer && entry.checkout_id == checkout));
+        for (key, _) in self.pending.remove_by_checkout(&peer, checkout) {
+            self.active_bulks.remove(&key);
+        }
     }
 
     pub(super) fn drop_pending_peer_checkout_path(
@@ -371,9 +370,9 @@ impl Master {
         checkout: &str,
         path: &CanonicalPath,
     ) {
-        self.retain_pending(|(p, _), entry| {
-            !(*p == peer && entry.checkout_id == checkout && &entry.path == path)
-        });
+        for key in self.pending.remove_by_slot(&peer, checkout, path) {
+            self.active_bulks.remove(&key);
+        }
     }
 
     pub(super) fn drop_pending_peer_checkout_under(
@@ -382,13 +381,31 @@ impl Master {
         checkout: &str,
         prefix: &CanonicalPath,
     ) {
-        self.retain_pending(|(p, _), entry| {
-            !(*p == peer && entry.checkout_id == checkout && prefix.covers(&entry.path))
-        });
+        for (key, _) in self
+            .pending
+            .remove_by_checkout_under(&peer, checkout, prefix)
+        {
+            self.active_bulks.remove(&key);
+        }
     }
 
     pub(super) fn drop_pending_under(&mut self, prefix: &CanonicalPath) {
         self.retain_pending(|_, entry| !prefix.covers(&entry.path));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_pending_invariants(&self) {
+        self.pending.assert_index_invariants();
+        for (key, path) in &self.active_bulks {
+            let entry = self
+                .pending
+                .get(key)
+                .unwrap_or_else(|| panic!("active_bulks key {key:?} missing from pending"));
+            assert_eq!(
+                &entry.path, path,
+                "active_bulks path diverged from pending for {key:?}"
+            );
+        }
     }
 
     /// Plan off-lock `SignatureRequest` re-asks for pending origin-bytes rows
@@ -401,11 +418,10 @@ impl Master {
         let gap = self.reask_interval();
         let due: Vec<PendingKey> = self
             .pending
-            .keys()
+            .keys_for_scope(&peer)
             .filter(|&key| {
                 self.pending.get(key).is_some_and(|row| {
-                    key.0 == peer
-                        && !self.active_bulks.contains_key(key)
+                    !self.active_bulks.contains_key(key)
                         && now.saturating_duration_since(row.asked_at) >= gap
                 })
             })
@@ -413,10 +429,9 @@ impl Master {
             .collect();
         let mut jobs = Vec::with_capacity(due.len());
         for key in due {
-            let Some(row) = self.pending.get_mut(&key) else {
+            let Some(row) = self.pending.touch_asked_at(&key, now) else {
                 continue;
             };
-            row.asked_at = now;
             let transfer_id = row.transfer_id;
             let kind = row.new.kind();
             let want_hash = row.new.content_hash();

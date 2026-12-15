@@ -1,7 +1,7 @@
 //! Shared pending bulk-apply tracking, retry, and verification state machine
 //! used by both [`crate::master::Master`] and [`crate::slave::Slave`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::Instant;
 
@@ -51,15 +51,99 @@ pub(crate) enum FinishDecision<K, M> {
     },
 }
 
-pub(crate) struct BulkApplyTracker<K, M> {
-    waiting: HashMap<K, PendingEntry<M>>,
+/// Derives the logical isolation scope for keys stored in [`BulkApplyTracker`]
+/// (`()` on `Slave`, peer key `[u8; 32]` on `Master`).
+pub(crate) trait PendingKeyScope {
+    type Scope: Eq + Hash + Clone;
+
+    fn scope(&self) -> Self::Scope;
 }
 
-impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
+impl PendingKeyScope for TransferId {
+    type Scope = ();
+
+    fn scope(&self) -> Self::Scope {}
+}
+
+impl PendingKeyScope for ([u8; 32], TransferId) {
+    type Scope = [u8; 32];
+
+    fn scope(&self) -> Self::Scope {
+        self.0
+    }
+}
+
+type SlotIndex<K> =
+    HashMap<<K as PendingKeyScope>::Scope, HashMap<String, HashMap<CanonicalPath, HashSet<K>>>>;
+
+pub(crate) struct BulkApplyTracker<K: PendingKeyScope, M> {
+    waiting: HashMap<K, PendingEntry<M>>,
+    /// Secondary index `scope -> checkout_id -> path -> keys`, kept in strict
+    /// 1-to-1 consistency with `waiting`; empty inner collections are pruned.
+    by_slot: SlotIndex<K>,
+    /// Secondary index `scope -> keys`, kept in strict 1-to-1 consistency with
+    /// `waiting`; empty sets are pruned.
+    by_scope: HashMap<K::Scope, HashSet<K>>,
+}
+
+fn unindex_from<K: PendingKeyScope + Eq + Hash>(
+    by_slot: &mut SlotIndex<K>,
+    by_scope: &mut HashMap<K::Scope, HashSet<K>>,
+    key: &K,
+    checkout_id: &str,
+    path: &CanonicalPath,
+) {
+    let scope = key.scope();
+    if let Some(checkouts) = by_slot.get_mut(&scope) {
+        if let Some(paths) = checkouts.get_mut(checkout_id) {
+            if let Some(keys) = paths.get_mut(path) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    paths.remove(path);
+                }
+            }
+            if paths.is_empty() {
+                checkouts.remove(checkout_id);
+            }
+        }
+        if checkouts.is_empty() {
+            by_slot.remove(&scope);
+        }
+    }
+    if let Some(scope_keys) = by_scope.get_mut(&scope) {
+        scope_keys.remove(key);
+        if scope_keys.is_empty() {
+            by_scope.remove(&scope);
+        }
+    }
+}
+
+impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     pub(crate) fn new() -> Self {
         Self {
             waiting: HashMap::new(),
+            by_slot: HashMap::new(),
+            by_scope: HashMap::new(),
         }
+    }
+
+    fn index_key(&mut self, key: &K, checkout_id: &str, path: &CanonicalPath) {
+        let scope = key.scope();
+        let checkouts = self.by_slot.entry(scope.clone()).or_default();
+        if !checkouts.contains_key(checkout_id) {
+            checkouts.insert(checkout_id.to_owned(), HashMap::new());
+        }
+        checkouts
+            .get_mut(checkout_id)
+            .expect("inserted checkout")
+            .entry(path.clone())
+            .or_default()
+            .insert(key.clone());
+        self.by_scope.entry(scope).or_default().insert(key.clone());
+    }
+
+    fn unindex_key(&mut self, key: &K, checkout_id: &str, path: &CanonicalPath) {
+        unindex_from(&mut self.by_slot, &mut self.by_scope, key, checkout_id, path);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -73,6 +157,10 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         extra: M,
         now: Instant,
     ) {
+        if let Some(old) = self.waiting.remove(&key) {
+            self.unindex_key(&key, &old.checkout_id, &old.path);
+        }
+        self.index_key(&key, &checkout_id, &path);
         self.waiting.insert(
             key,
             PendingEntry {
@@ -138,7 +226,7 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                     let path = pending.path.clone();
                     let want = pending.new.size();
                     let got = verified.len();
-                    self.waiting.remove(&key);
+                    self.remove(&key);
                     return FinishDecision::Failed {
                         id,
                         checkout_id,
@@ -146,7 +234,7 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                         failure: TransferFailure::SizeMismatch { got, want },
                     };
                 }
-                let entry = self.waiting.remove(&key).expect("pending");
+                let entry = self.remove(&key).expect("pending");
                 FinishDecision::Commit { entry, verified }
             }
             ApplyBulkOutcome::Failed {
@@ -177,7 +265,7 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                     };
                 }
                 if pending.retried {
-                    let entry = self.waiting.remove(&key).expect("pending");
+                    let entry = self.remove(&key).expect("pending");
                     return FinishDecision::Failed {
                         id: entry.transfer_id,
                         checkout_id: entry.checkout_id,
@@ -199,35 +287,277 @@ impl<K: Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     }
 
     pub(crate) fn remove(&mut self, key: &K) -> Option<PendingEntry<M>> {
-        self.waiting.remove(key)
+        let entry = self.waiting.remove(key)?;
+        self.unindex_key(key, &entry.checkout_id, &entry.path);
+        Some(entry)
+    }
+
+    pub(crate) fn remove_by_slot(
+        &mut self,
+        scope: &K::Scope,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Vec<K> {
+        let Some(keys) = self.by_slot.get_mut(scope).and_then(|checkouts| {
+            let keys = checkouts.get_mut(checkout_id)?.remove(path)?;
+            if checkouts.get(checkout_id).is_some_and(HashMap::is_empty) {
+                checkouts.remove(checkout_id);
+            }
+            Some(keys)
+        }) else {
+            return Vec::new();
+        };
+        if self.by_slot.get(scope).is_some_and(HashMap::is_empty) {
+            self.by_slot.remove(scope);
+        }
+        let mut removed = Vec::with_capacity(keys.len());
+        if let Some(scope_keys) = self.by_scope.get_mut(scope) {
+            for key in keys {
+                scope_keys.remove(&key);
+                let entry = self.waiting.remove(&key);
+                debug_assert!(entry.is_some());
+                removed.push(key);
+            }
+            if scope_keys.is_empty() {
+                self.by_scope.remove(scope);
+            }
+        } else {
+            debug_assert!(keys.is_empty(), "by_slot had keys missing from by_scope");
+        }
+        removed
+    }
+
+    pub(crate) fn remove_by_checkout(
+        &mut self,
+        scope: &K::Scope,
+        checkout_id: &str,
+    ) -> Vec<(K, PendingEntry<M>)> {
+        let Some(paths) = self
+            .by_slot
+            .get_mut(scope)
+            .and_then(|checkouts| checkouts.remove(checkout_id))
+        else {
+            return Vec::new();
+        };
+        if self.by_slot.get(scope).is_some_and(HashMap::is_empty) {
+            self.by_slot.remove(scope);
+        }
+        let mut removed = Vec::new();
+        if let Some(scope_keys) = self.by_scope.get_mut(scope) {
+            for (_, keys) in paths {
+                for key in keys {
+                    scope_keys.remove(&key);
+                    let entry = self.waiting.remove(&key);
+                    debug_assert!(entry.is_some());
+                    if let Some(entry) = entry {
+                        removed.push((key, entry));
+                    }
+                }
+            }
+            if scope_keys.is_empty() {
+                self.by_scope.remove(scope);
+            }
+        } else {
+            debug_assert!(paths.is_empty(), "by_slot had checkout missing from by_scope");
+        }
+        removed
+    }
+
+    pub(crate) fn remove_by_checkout_under(
+        &mut self,
+        scope: &K::Scope,
+        checkout_id: &str,
+        prefix: &CanonicalPath,
+    ) -> Vec<(K, PendingEntry<M>)> {
+        let mut removed = Vec::new();
+        let Some(checkouts) = self.by_slot.get_mut(scope) else {
+            return removed;
+        };
+        let Some(paths) = checkouts.get_mut(checkout_id) else {
+            return removed;
+        };
+        let waiting = &mut self.waiting;
+        let mut scope_keys = self.by_scope.get_mut(scope);
+        paths.retain(|path, keys| {
+            if prefix.covers(path) {
+                for key in keys.drain() {
+                    if let Some(sk) = scope_keys.as_mut() {
+                        sk.remove(&key);
+                    }
+                    let entry = waiting.remove(&key);
+                    debug_assert!(entry.is_some());
+                    if let Some(entry) = entry {
+                        removed.push((key, entry));
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if paths.is_empty() {
+            checkouts.remove(checkout_id);
+            if checkouts.is_empty() {
+                self.by_slot.remove(scope);
+            }
+        }
+        if self.by_scope.get(scope).is_some_and(HashSet::is_empty) {
+            self.by_scope.remove(scope);
+        }
+        removed
+    }
+
+    pub(crate) fn remove_by_scope(&mut self, scope: &K::Scope) -> Vec<K> {
+        self.by_slot.remove(scope);
+        let Some(scope_keys) = self.by_scope.remove(scope) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::with_capacity(scope_keys.len());
+        for key in scope_keys {
+            let entry = self.waiting.remove(&key);
+            debug_assert!(entry.is_some());
+            removed.push(key);
+        }
+        removed
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<&PendingEntry<M>> {
         self.waiting.get(key)
     }
 
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut PendingEntry<M>> {
-        self.waiting.get_mut(key)
+    pub(crate) fn touch_asked_at(&mut self, key: &K, now: Instant) -> Option<&PendingEntry<M>> {
+        let entry = self.waiting.get_mut(key)?;
+        entry.asked_at = now;
+        Some(&*entry)
     }
 
-    pub(crate) fn retain(&mut self, keep: impl FnMut(&K, &mut PendingEntry<M>) -> bool) {
-        self.waiting.retain(keep);
+    pub(crate) fn retain(
+        &mut self,
+        mut keep: impl FnMut(&K, &PendingEntry<M>) -> bool,
+    ) -> Vec<K> {
+        let mut removed = Vec::new();
+        let by_slot = &mut self.by_slot;
+        let by_scope = &mut self.by_scope;
+        self.waiting.retain(|key, entry| {
+            if keep(key, entry) {
+                true
+            } else {
+                unindex_from(by_slot, by_scope, key, &entry.checkout_id, &entry.path);
+                removed.push(key.clone());
+                false
+            }
+        });
+        removed
     }
 
     pub(crate) fn clear(&mut self) {
         self.waiting.clear();
+        self.by_slot.clear();
+        self.by_scope.clear();
     }
 
     pub(crate) fn len(&self) -> usize {
         self.waiting.len()
     }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
-        self.waiting.keys()
+    pub(crate) fn len_for_scope(&self, scope: &K::Scope) -> usize {
+        self.by_scope.get(scope).map_or(0, HashSet::len)
+    }
+
+    pub(crate) fn keys_for_scope(&self, scope: &K::Scope) -> impl Iterator<Item = &K> {
+        self.by_scope.get(scope).into_iter().flat_map(HashSet::iter)
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &PendingEntry<M>> {
         self.waiting.values()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_index_invariants(&self)
+    where
+        K: std::fmt::Debug,
+        K::Scope: std::fmt::Debug,
+    {
+        for (key, entry) in &self.waiting {
+            let scope = key.scope();
+            let slot_keys = self
+                .by_slot
+                .get(&scope)
+                .and_then(|checkouts| checkouts.get(&entry.checkout_id))
+                .and_then(|paths| paths.get(&entry.path));
+            assert!(
+                slot_keys.is_some_and(|keys| keys.contains(key)),
+                "waiting key {key:?} missing from by_slot for ({scope:?}, {}, {})",
+                entry.checkout_id,
+                entry.path.as_str()
+            );
+            let scope_keys = self.by_scope.get(&scope);
+            assert!(
+                scope_keys.is_some_and(|keys| keys.contains(key)),
+                "waiting key {key:?} missing from by_scope for {scope:?}"
+            );
+        }
+
+        let mut slot_total = 0usize;
+        for (scope, checkouts) in &self.by_slot {
+            assert!(
+                !checkouts.is_empty(),
+                "empty checkout map in by_slot for {scope:?}"
+            );
+            for (checkout_id, paths) in checkouts {
+                assert!(
+                    !paths.is_empty(),
+                    "empty path map in by_slot for ({scope:?}, {checkout_id})"
+                );
+                for (path, keys) in paths {
+                    assert!(
+                        !keys.is_empty(),
+                        "empty key set in by_slot for ({scope:?}, {checkout_id}, {})",
+                        path.as_str()
+                    );
+                    for key in keys {
+                        slot_total += 1;
+                        assert_eq!(
+                            &key.scope(),
+                            scope,
+                            "by_slot key {key:?} stored under wrong scope {scope:?}"
+                        );
+                        let entry = self.waiting.get(key).unwrap_or_else(|| {
+                            panic!("by_slot key {key:?} missing from waiting")
+                        });
+                        assert_eq!(&entry.checkout_id, checkout_id);
+                        assert_eq!(&entry.path, path);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            slot_total,
+            self.waiting.len(),
+            "by_slot total key count diverged from waiting"
+        );
+
+        let mut scope_total = 0usize;
+        for (scope, keys) in &self.by_scope {
+            assert!(!keys.is_empty(), "empty key set in by_scope for {scope:?}");
+            for key in keys {
+                scope_total += 1;
+                assert_eq!(
+                    &key.scope(),
+                    scope,
+                    "by_scope key {key:?} stored under wrong scope {scope:?}"
+                );
+                assert!(
+                    self.waiting.contains_key(key),
+                    "by_scope key {key:?} missing from waiting"
+                );
+            }
+        }
+        assert_eq!(
+            scope_total,
+            self.waiting.len(),
+            "by_scope total key count diverged from waiting"
+        );
     }
 }
 
@@ -254,7 +584,9 @@ mod tests {
         let id = TransferId(1);
 
         let mut tracker: BulkApplyTracker<TransferId, u32> = BulkApplyTracker::new();
+        tracker.assert_index_invariants();
         tracker.track(id, id, "src".into(), p("/src/a.txt"), meta, 7, Instant::now());
+        tracker.assert_index_invariants();
 
         let header = BulkHeader {
             transfer_id: id,
@@ -286,6 +618,7 @@ mod tests {
             _ => panic!("expected Commit"),
         }
         assert_eq!(tracker.len(), 0);
+        tracker.assert_index_invariants();
     }
 
     #[test]
@@ -306,6 +639,7 @@ mod tests {
             (),
             Instant::now(),
         );
+        tracker.assert_index_invariants();
 
         let mut stage = BulkStage::create(dir.path()).unwrap();
         stage.write_all(body).unwrap();
@@ -330,6 +664,7 @@ mod tests {
             _ => panic!("expected SizeMismatch Failed"),
         }
         assert_eq!(tracker.len(), 0);
+        tracker.assert_index_invariants();
     }
 
     #[test]
@@ -352,6 +687,7 @@ mod tests {
             (),
             Instant::now(),
         );
+        tracker.assert_index_invariants();
 
         let mut stage = BulkStage::create(dir.path()).unwrap();
         stage.write_all(body1).unwrap();
@@ -421,6 +757,7 @@ mod tests {
             _ => panic!("expected Retry"),
         }
         assert!(tracker.get(&id).unwrap().retried);
+        tracker.assert_index_invariants();
 
         match tracker.finish(ApplyBulkOutcome::Failed {
             key: id,
@@ -439,5 +776,170 @@ mod tests {
             _ => panic!("expected KeepLive"),
         }
         assert_eq!(tracker.len(), 0);
+        tracker.assert_index_invariants();
+    }
+
+    fn meta_for(body: &[u8]) -> FileMetadata {
+        FileMetadata::file(body.len() as u64, 100, 0o100644, hash_bytes(body))
+    }
+
+    #[test]
+    fn tracker_secondary_indexes_stay_consistent_across_all_mutations() {
+        let peer_a = [0xA1; 32];
+        let peer_b = [0xB2; 32];
+        let peer_c = [0xC3; 32];
+        let now = Instant::now();
+
+        let mut tracker: BulkApplyTracker<([u8; 32], TransferId), u32> = BulkApplyTracker::new();
+        tracker.assert_index_invariants();
+
+        // Multiple keys on the SAME (scope, checkout_id, path) plus another scope
+        // sharing the exact same (checkout_id, path).
+        let k_a1 = (peer_a, TransferId(1));
+        let k_a2 = (peer_a, TransferId(2));
+        let k_a3 = (peer_a, TransferId(3));
+        let k_a4 = (peer_a, TransferId(4));
+        let k_b1 = (peer_b, TransferId(1));
+        let k_b2 = (peer_b, TransferId(2));
+
+        tracker.track(k_a1, k_a1.1, "src".into(), p("/src/shared.txt"), meta_for(b"a1"), 1, now);
+        tracker.track(k_a2, k_a2.1, "src".into(), p("/src/shared.txt"), meta_for(b"a2"), 2, now);
+        tracker.track(k_a3, k_a3.1, "src".into(), p("/src/other.txt"), meta_for(b"a3"), 3, now);
+        tracker.track(k_a4, k_a4.1, "alt".into(), p("/src/shared.txt"), meta_for(b"a4"), 4, now);
+        tracker.track(k_b1, k_b1.1, "src".into(), p("/src/shared.txt"), meta_for(b"b1"), 5, now);
+        tracker.track(k_b2, k_b2.1, "src".into(), p("/src/dir/child.txt"), meta_for(b"b2"), 6, now);
+        tracker.assert_index_invariants();
+
+        assert_eq!(tracker.len(), 6);
+        assert_eq!(tracker.len_for_scope(&peer_a), 4);
+        assert_eq!(tracker.len_for_scope(&peer_b), 2);
+        assert_eq!(tracker.len_for_scope(&peer_c), 0);
+
+        let a_keys: HashSet<_> = tracker.keys_for_scope(&peer_a).copied().collect();
+        assert_eq!(a_keys, HashSet::from([k_a1, k_a2, k_a3, k_a4]));
+        let b_keys: HashSet<_> = tracker.keys_for_scope(&peer_b).copied().collect();
+        assert_eq!(b_keys, HashSet::from([k_b1, k_b2]));
+        assert_eq!(tracker.keys_for_scope(&peer_c).count(), 0);
+
+        // remove_by_slot on a missing scope / checkout / path is a no-op.
+        assert!(tracker.remove_by_slot(&peer_c, "src", &p("/src/shared.txt")).is_empty());
+        assert!(tracker.remove_by_slot(&peer_a, "nope", &p("/src/shared.txt")).is_empty());
+        assert!(tracker.remove_by_slot(&peer_a, "src", &p("/src/nope.txt")).is_empty());
+        tracker.assert_index_invariants();
+
+        // remove_by_slot removes BOTH keys on (peer_a, "src", "/src/shared.txt"),
+        // leaving peer_b's entry at the exact same ("src", "/src/shared.txt") and
+        // peer_a's other checkouts/paths untouched.
+        let removed_slot: HashSet<_> = tracker
+            .remove_by_slot(&peer_a, "src", &p("/src/shared.txt"))
+            .into_iter()
+            .collect();
+        assert_eq!(removed_slot, HashSet::from([k_a1, k_a2]));
+        assert!(tracker.get(&k_a1).is_none());
+        assert!(tracker.get(&k_a2).is_none());
+        assert!(tracker.get(&k_a3).is_some());
+        assert!(tracker.get(&k_a4).is_some());
+        assert!(tracker.get(&k_b1).is_some());
+        assert_eq!(tracker.len_for_scope(&peer_a), 2);
+        tracker.assert_index_invariants();
+
+        // Overwriting an existing key moves it cleanly from old slot to new slot
+        // and prunes the old empty path/checkout entries.
+        tracker.track(
+            k_a3,
+            k_a3.1,
+            "moved".into(),
+            p("/src/sub/relocated.txt"),
+            meta_for(b"a3-moved"),
+            30,
+            now,
+        );
+        tracker.assert_index_invariants();
+        assert!(tracker.remove_by_slot(&peer_a, "src", &p("/src/other.txt")).is_empty());
+        assert_eq!(tracker.get(&k_a3).unwrap().extra, 30);
+
+        // Overwriting the same key in place on the same slot stays consistent.
+        tracker.track(
+            k_a3,
+            k_a3.1,
+            "moved".into(),
+            p("/src/sub/relocated.txt"),
+            meta_for(b"a3-v2"),
+            31,
+            now,
+        );
+        tracker.assert_index_invariants();
+        assert_eq!(tracker.get(&k_a3).unwrap().extra, 31);
+
+        // touch_asked_at updates only asked_at without disturbing indexes.
+        let later = now + std::time::Duration::from_secs(10);
+        assert_eq!(tracker.touch_asked_at(&k_a3, later).unwrap().asked_at, later);
+        tracker.assert_index_invariants();
+
+        // remove_by_checkout_under removes only matching prefix in that (scope, checkout).
+        let k_a5 = (peer_a, TransferId(5));
+        tracker.track(k_a5, k_a5.1, "moved".into(), p("/src/outside.txt"), meta_for(b"a5"), 50, now);
+        tracker.assert_index_invariants();
+        let under = tracker.remove_by_checkout_under(&peer_a, "moved", &p("/src/sub"));
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].0, k_a3);
+        assert!(tracker.get(&k_a5).is_some());
+        assert!(tracker.get(&k_b2).is_some());
+        tracker.assert_index_invariants();
+
+        // remove_by_checkout removes only that checkout for that scope.
+        let ck_removed = tracker.remove_by_checkout(&peer_a, "moved");
+        assert_eq!(ck_removed.len(), 1);
+        assert_eq!(ck_removed[0].0, k_a5);
+        assert!(tracker.get(&k_a4).is_some());
+        tracker.assert_index_invariants();
+
+        // remove_by_scope drops all remaining keys for peer_a and prunes peer_a completely,
+        // leaving peer_b untouched.
+        let scope_removed = tracker.remove_by_scope(&peer_a);
+        assert_eq!(scope_removed, vec![k_a4]);
+        assert_eq!(tracker.len_for_scope(&peer_a), 0);
+        assert_eq!(tracker.len_for_scope(&peer_b), 2);
+        assert!(tracker.remove_by_scope(&peer_a).is_empty());
+        tracker.assert_index_invariants();
+
+        // retain removes un-retained keys from waiting + secondary indexes and returns them.
+        let retained_dropped = tracker.retain(|_, entry| !p("/src/dir").covers(&entry.path));
+        assert_eq!(retained_dropped, vec![k_b2]);
+        assert!(tracker.get(&k_b2).is_none());
+        assert!(tracker.get(&k_b1).is_some());
+        tracker.assert_index_invariants();
+
+        // finish (Commit / Retry / SizeMismatch / KeepLive) on scoped keys maintains invariants.
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = BulkStage::create(dir.path()).unwrap();
+        stage.write_all(b"b1").unwrap();
+        let verified_b1 = stage.finish(hash_bytes(b"b1")).unwrap();
+        assert!(matches!(
+            tracker.finish(ApplyBulkOutcome::Ready {
+                key: k_b1,
+                transfer_id: k_b1.1,
+                checkout_id: "src".into(),
+                path: p("/src/shared.txt"),
+                verified: verified_b1,
+                want_hash: hash_bytes(b"b1"),
+            }),
+            FinishDecision::Commit { .. }
+        ));
+        assert_eq!(tracker.len(), 0);
+        tracker.assert_index_invariants();
+
+        // Seed two more entries and test remove + clear.
+        let k_c1 = (peer_c, TransferId(10));
+        let k_c2 = (peer_c, TransferId(11));
+        tracker.track(k_c1, k_c1.1, "src".into(), p("/src/one.txt"), meta_for(b"1"), 1, now);
+        tracker.track(k_c2, k_c2.1, "src".into(), p("/src/two.txt"), meta_for(b"2"), 2, now);
+        tracker.assert_index_invariants();
+        assert!(tracker.remove(&k_c1).is_some());
+        tracker.assert_index_invariants();
+        tracker.clear();
+        assert_eq!(tracker.len(), 0);
+        assert_eq!(tracker.len_for_scope(&peer_c), 0);
+        tracker.assert_index_invariants();
     }
 }

@@ -498,6 +498,7 @@ impl Slave {
 
     #[cfg(test)]
     fn assert_operation_invariants(&self) {
+        self.pending.assert_index_invariants();
         let mut expected = self.outbound.transfer_operations();
 
         // 1. Every `self.pending` entry must match an `Inbound` entry in both

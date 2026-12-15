@@ -649,11 +649,7 @@ impl Master {
             .by_slave
             .iter()
             .map(|(id, session)| {
-                let pending = self
-                    .pending
-                    .keys()
-                    .filter(|key| key.0 == session.peer)
-                    .count();
+                let pending = self.pending.len_for_scope(&session.peer);
                 PeerLive {
                     slave_id: id.as_str().to_string(),
                     checkouts: session.checkouts.len(),
@@ -1742,5 +1738,107 @@ mod tests {
         assert!(recompute_index(&store).unwrap());
         assert_eq!(store.get_dir_node(&ck, &src).unwrap(), Some(good));
         assert!(!recompute_index(&store).unwrap());
+    }
+
+    #[test]
+    fn master_pending_and_active_bulks_invariants_hold_across_slot_replace_and_drops() {
+        use crate::test_support::{
+            ALICE, BACKUP, announce, file_meta, p, subscribe, whole_header_id,
+        };
+
+        let sandbox = SyncSandbox::new();
+        let cfg_path = sandbox.write_master_config(vec![
+            SlaveAcl {
+                id: "dev-alice".into(),
+                public_keys: vec![format_hex_key(&ALICE)],
+                allowed_prefixes: vec!["/src".into()],
+            },
+            SlaveAcl {
+                id: "backup-1".into(),
+                public_keys: vec![format_hex_key(&BACKUP)],
+                allowed_prefixes: vec!["/".into()],
+            },
+        ]);
+        let mut master =
+            Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store()).unwrap();
+        master.assert_pending_invariants();
+
+        master
+            .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .unwrap();
+        master
+            .handle(
+                BACKUP,
+                subscribe("backup-1", &[("bak", "/"), ("bak2", "/src")]),
+            )
+            .unwrap();
+
+        let extract_id = |reply: Reply| match reply {
+            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+
+        let id_a1 = extract_id(
+            master
+                .handle(ALICE, announce("src", "/src/x.txt", file_meta(b"a-v1"), None))
+                .unwrap(),
+        );
+        let id_b1 = extract_id(
+            master
+                .handle(BACKUP, announce("bak", "/src/x.txt", file_meta(b"b-1"), None))
+                .unwrap(),
+        );
+        let id_b2 = extract_id(
+            master
+                .handle(BACKUP, announce("bak2", "/src/x.txt", file_meta(b"b-2"), None))
+                .unwrap(),
+        );
+        master.assert_pending_invariants();
+
+        // Put ALICE's id_a1 into active_bulks, then supersede it on the same slot.
+        let plan = master
+            .prepare_apply_bulk(ALICE, whole_header_id(id_a1, "src", "/src/x.txt", b"a-v1"))
+            .unwrap();
+        assert!(matches!(plan, ApplyBulkPlan::Reconstruct(_)));
+        assert!(master.active_bulks.contains_key(&(ALICE, id_a1)));
+        master.assert_pending_invariants();
+
+        let id_a2 = extract_id(
+            master
+                .handle(ALICE, announce("src", "/src/x.txt", file_meta(b"a-v2"), None))
+                .unwrap(),
+        );
+        assert_ne!(id_a1, id_a2);
+        assert!(master.pending.get(&(ALICE, id_a1)).is_none());
+        assert!(!master.active_bulks.contains_key(&(ALICE, id_a1)));
+        assert!(master.pending.get(&(ALICE, id_a2)).is_some());
+        assert!(master.pending.get(&(BACKUP, id_b1)).is_some());
+        assert!(master.pending.get(&(BACKUP, id_b2)).is_some());
+        master.assert_pending_invariants();
+
+        // plan_reask_idle for BACKUP touches only BACKUP's 2 pending rows.
+        let future = Instant::now() + Duration::from_secs(60);
+        let reasks = master.plan_reask_idle(BACKUP, future);
+        assert_eq!(reasks.len(), 2);
+        master.assert_pending_invariants();
+
+        // drop_pending_checkout drops only the named checkout for that peer.
+        master.drop_pending_checkout(BACKUP, "bak");
+        assert!(master.pending.get(&(BACKUP, id_b1)).is_none());
+        assert!(master.pending.get(&(BACKUP, id_b2)).is_some());
+        assert!(master.pending.get(&(ALICE, id_a2)).is_some());
+        master.assert_pending_invariants();
+
+        // drop_pending drops only BACKUP's remaining entries.
+        master.drop_pending(BACKUP);
+        assert!(master.pending.get(&(BACKUP, id_b2)).is_none());
+        assert!(master.pending.get(&(ALICE, id_a2)).is_some());
+        master.assert_pending_invariants();
+
+        // drop_pending_under clears ALICE's remaining entry.
+        master.drop_pending_under(&p("/src"));
+        assert_eq!(master.pending.len(), 0);
+        assert!(master.active_bulks.is_empty());
+        master.assert_pending_invariants();
     }
 }
