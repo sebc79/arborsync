@@ -352,7 +352,12 @@ impl Slave {
         let found = meta::collect_from_path(&host)
             .map_err(SlaveError::io(&host))?
             .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
-        apply::mkdir_live(&local, &relative, &found, None)?;
+        apply::mutate(
+            &local,
+            &relative,
+            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(found.clone())),
+            None,
+        )?;
         let ck = self.checkout(checkout_id)?.id.clone();
         if self.meta(checkout_id, path)?.is_none() {
             self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
@@ -663,8 +668,7 @@ impl Slave {
                 let master_dir = matches!(master_child, Some(DirChild::Directory { .. }));
                 let slave_dir = matches!(slave_child, Some(DirChild::Directory { .. }));
                 if slave_child.is_some() && master_dir != slave_dir {
-                    self.sidecar_diverged(checkout_id, &child_path)?;
-                    self.remove_path(checkout_id, &child_path, local_meta.as_ref())?;
+                    self.drop_local(checkout_id, &child_path)?;
                 }
                 if master_dir {
                     self.ensure_local_dir(checkout_id, &child_path)?;
@@ -693,7 +697,7 @@ impl Slave {
                 }
             }
             WalkAction::DropLocal => {
-                self.drop_local(checkout_id, &child_path, local_meta.as_ref())?;
+                self.drop_local(checkout_id, &child_path)?;
                 self.clear_convergence_cache(checkout_id);
             }
             WalkAction::AuthoritativePush => {

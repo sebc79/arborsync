@@ -99,13 +99,40 @@ impl Master {
             }));
         }
 
-        apply::rename_live(&self.central_root, &from, &to, &to_new)?;
+        let expected_from = apply::ExpectedEntry::from_meta(&from_previous);
+        let committed = match apply::mutate_rename(
+            &self.central_root,
+            &from,
+            &to,
+            expected_from,
+            &to_new,
+        )? {
+            apply::RenameMutationResult::Applied(committed) => committed,
+            apply::RenameMutationResult::DivergedFrom(obs) => {
+                return Ok(Reply::Send(ProtocolMessage::CasReject {
+                    checkout_id,
+                    path: from,
+                    current: obs.into_meta(),
+                }));
+            }
+            apply::RenameMutationResult::DivergedTo(obs) => {
+                return Ok(Reply::Send(ProtocolMessage::CasReject {
+                    checkout_id,
+                    path: to,
+                    current: obs.into_meta(),
+                }));
+            }
+        };
         self.inflight.arm(to.clone(), to_new.inflight_hash());
         let origin = Origin::Slave {
             slave: session.slave,
             checkout,
         };
-        self.commit_rename(&origin, &from, &to, &from_previous, &to_new)?;
+        if let Err(err) = self.commit_rename(&origin, &from, &to, &from_previous, &to_new) {
+            committed.rollback();
+            self.inflight.disarm(&to);
+            return Err(err);
+        }
         let accept_from = ProtocolMessage::CasAccept {
             checkout_id: checkout_id.clone(),
             path: from,

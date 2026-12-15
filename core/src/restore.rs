@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::apply;
 use crate::index::{self, LastSynced, LeafChange};
 use crate::merkle::file_node;
-use crate::meta::{self, EntryKind, FileMetadata};
+use crate::meta::{self, FileMetadata};
 use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, local_paths_overlap,
     resolve_existing_ancestor, strip_central,
@@ -350,7 +350,12 @@ fn apply_disk(
         .collect();
     deletes.sort_by_key(|p| std::cmp::Reverse(p.depth()));
     for path in deletes {
-        apply::remove_live(central_root, path, Some(&mut dirty_dirs))?;
+        apply::mutate(
+            central_root,
+            path,
+            apply::Mutation::ForceRemove { recursive: true },
+            Some(&mut dirty_dirs),
+        )?;
     }
 
     let mut writes: Vec<&CanonicalPath> = changes
@@ -378,7 +383,12 @@ fn apply_disk(
     }
     dirs.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
     for (path, meta) in dirs {
-        apply::mkdir_live(central_root, path, meta, Some(&mut dirty_dirs))?;
+        apply::mutate(
+            central_root,
+            path,
+            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(meta.clone())),
+            Some(&mut dirty_dirs),
+        )?;
         let host = confine_host(central_root, path)?;
         let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
         committed.insert(path.clone(), live);
@@ -396,44 +406,37 @@ fn install(
     meta: &FileMetadata,
     dirty_dirs: &mut apply::DirSyncBatch,
 ) -> Result<(), RestoreError> {
-    let host = confine_host(central_root, path)?;
-    match fs::symlink_metadata(&host) {
-        Ok(md) => {
-            let ft = md.file_type();
-            let same_kind = match meta.kind() {
-                EntryKind::File => ft.is_file(),
-                EntryKind::Dir => ft.is_dir(),
-                EntryKind::Symlink => ft.is_symlink(),
-            };
-            if !same_kind {
-                apply::remove_live(central_root, path, Some(dirty_dirs))?;
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(io_at(&host, err)),
-    }
     let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match meta {
         FileMetadata::Dir { .. } => {
             let writable = meta.clone().with_mode((meta.mode() & 0o7777) | 0o700);
-            apply::mkdir_live(central_root, path, &writable, Some(dirty_dirs))?;
-        }
-        FileMetadata::File { .. } => apply::install_live(
-            central_root,
-            path,
-            meta,
-            None,
-            apply::LiveSource::HostFile(&src_host),
-            Some(dirty_dirs),
-        )?,
-        FileMetadata::Symlink { .. } => {
-            let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
-            apply::install_live(
+            apply::mutate(
                 central_root,
                 path,
-                meta,
-                None,
-                apply::LiveSource::SymlinkTarget(link_target.as_os_str()),
+                apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(writable)),
+                Some(dirty_dirs),
+            )?;
+        }
+        FileMetadata::File { .. } => {
+            apply::mutate(
+                central_root,
+                path,
+                apply::Mutation::ForceInstall(apply::PreparedEntry::File(
+                    apply::LiveSource::HostFile(&src_host),
+                    meta.clone(),
+                )),
+                Some(dirty_dirs),
+            )?;
+        }
+        FileMetadata::Symlink { .. } => {
+            let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
+            apply::mutate(
+                central_root,
+                path,
+                apply::Mutation::ForceInstall(apply::PreparedEntry::Symlink(
+                    apply::LiveSource::SymlinkTarget(link_target.as_os_str()),
+                    meta.clone(),
+                )),
                 Some(dirty_dirs),
             )?;
         }

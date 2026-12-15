@@ -262,7 +262,7 @@ pub(crate) fn open_regular_nofollow(host: &Path) -> io::Result<(fs::File, fs::Me
     Ok((file, md))
 }
 
-fn hash_open_file(file: &mut fs::File) -> io::Result<ContentHash> {
+pub(crate) fn hash_open_file(file: &mut fs::File) -> io::Result<ContentHash> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(file)?;
     Ok(ContentHash::from_bytes(*hasher.finalize().as_bytes()))
@@ -281,6 +281,119 @@ pub enum Collected {
     Present(FileMetadata),
     Absent,
     Skipped,
+}
+
+/// Metadata collected with rescan-cache hash reuse (when kind, size, and mtime
+/// match a prior indexed row). Suitable for change detection and rescans, NOT
+/// for authorizing destructive mutations or conflict-preservation bypasses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedMetadata(FileMetadata);
+
+impl CachedMetadata {
+    pub fn new(meta: FileMetadata) -> Self {
+        Self(meta)
+    }
+
+    pub fn as_meta(&self) -> &FileMetadata {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> FileMetadata {
+        self.0
+    }
+}
+
+/// Metadata verified directly against live filesystem bytes (regular files
+/// opened with `O_NOFOLLOW | O_NONBLOCK` and hashed via BLAKE3, symlinks read
+/// via `read_link`, directories statted via `lstat`). Required for decisions
+/// that authorize discarding or overwriting user data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedMetadata(FileMetadata);
+
+impl VerifiedMetadata {
+    pub(crate) fn from_disk(meta: FileMetadata) -> Self {
+        Self(meta)
+    }
+
+    pub fn as_meta(&self) -> &FileMetadata {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> FileMetadata {
+        self.0
+    }
+
+    pub fn file_node(&self) -> crate::hash::FileNode {
+        crate::merkle::file_node(&self.0)
+    }
+
+    pub fn kind(&self) -> EntryKind {
+        self.0.kind()
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.0.is_dir()
+    }
+
+    pub fn content_hash(&self) -> ContentHash {
+        self.0.content_hash()
+    }
+
+    pub fn content(&self) -> Option<(u64, ContentHash)> {
+        self.0.content()
+    }
+
+    pub fn mode(&self) -> u32 {
+        self.0.mode()
+    }
+}
+
+/// Verified observation of a single filesystem path. Distinguishes genuinely
+/// absent paths from unreadable/special paths without reusing cached hashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observation {
+    Absent,
+    Present(VerifiedMetadata),
+    Unreadable,
+}
+
+impl Observation {
+    pub fn present(&self) -> Option<&VerifiedMetadata> {
+        match self {
+            Self::Present(meta) => Some(meta),
+            Self::Absent | Self::Unreadable => None,
+        }
+    }
+
+    pub fn into_present(self) -> Option<VerifiedMetadata> {
+        match self {
+            Self::Present(meta) => Some(meta),
+            Self::Absent | Self::Unreadable => None,
+        }
+    }
+
+    pub fn as_meta(&self) -> Option<&FileMetadata> {
+        self.present().map(VerifiedMetadata::as_meta)
+    }
+}
+
+/// Fully observe `host` on disk without ever reusing cached hashes.
+pub fn observe_path(host: &Path) -> Result<Observation, io::Error> {
+    Ok(match collect_from_path_status(host)? {
+        Collected::Present(meta) => Observation::Present(VerifiedMetadata::from_disk(meta)),
+        Collected::Absent => Observation::Absent,
+        Collected::Skipped => Observation::Unreadable,
+    })
+}
+
+/// Observe `host` using the rescan cache optimization when size and mtime match
+/// `previous`. Returns [`CachedMetadata`] so callers cannot accidentally pass
+/// cached hashes into verified-only destructive code paths.
+pub fn collect_cached(
+    host: &Path,
+    previous: Option<&FileMetadata>,
+) -> Result<Option<CachedMetadata>, io::Error> {
+    Ok(collect_for_rescan(host, previous)?.map(CachedMetadata::new))
 }
 
 /// Read one host path as an index row (`spec.md` §6). `None` for a path

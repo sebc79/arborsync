@@ -152,24 +152,59 @@ impl Master {
                         return Ok(Reply::Send(reject));
                     }
                 }
-                self.publish_with(&entry.path, &entry.new, |root| {
-                    apply::install_live(
-                        root,
-                        &entry.path,
-                        &entry.new,
-                        live.as_ref(),
-                        apply::LiveSource::Verified(verified),
-                        None,
-                    )
-                })?;
-                self.commit(
-                    &entry.extra.origin,
-                    &entry.path,
-                    Some(&entry.new),
-                    live.as_ref(),
-                )?;
-                if let WriteAuthority::Recovery { ref prefix, .. } = entry.extra.authority {
-                    self.bump_recovery_writes(prefix)?;
+                let prepared = apply::PreparedEntry::from_source(
+                    entry.new.clone(),
+                    apply::LiveSource::Verified(verified),
+                );
+                let mutation = match &entry.extra.authority {
+                    WriteAuthority::SteadyCas { basis: None } => apply::Mutation::Create(prepared),
+                    WriteAuthority::SteadyCas { basis: Some(_) } => apply::Mutation::Replace {
+                        expected: apply::ExpectedEntry::from_meta(
+                            live.as_ref()
+                                .expect("SteadyCas replace has indexed live"),
+                        ),
+                        new: prepared,
+                    },
+                    WriteAuthority::Recovery { .. } => apply::Mutation::ForceInstall(prepared),
+                };
+                self.inflight
+                    .arm(entry.path.clone(), entry.new.inflight_hash());
+                let committed = match apply::mutate(&self.central_root, &entry.path, mutation, None)
+                {
+                    Ok(apply::MutationResult::Applied(committed)) => committed,
+                    Ok(apply::MutationResult::Diverged(obs)) => {
+                        self.inflight.disarm(&entry.path);
+                        return Ok(Reply::Send(ProtocolMessage::CasReject {
+                            checkout_id: entry.checkout_id,
+                            path: entry.path,
+                            current: obs.into_meta(),
+                        }));
+                    }
+                    Err(err) => {
+                        self.inflight.disarm(&entry.path);
+                        return Err(err.into());
+                    }
+                };
+                let db_res = self
+                    .index_ancestors(&entry.path)
+                    .and_then(|()| {
+                        self.commit(
+                            &entry.extra.origin,
+                            &entry.path,
+                            Some(&entry.new),
+                            live.as_ref(),
+                        )
+                    })
+                    .and_then(|()| match &entry.extra.authority {
+                        WriteAuthority::Recovery { prefix, .. } => {
+                            self.bump_recovery_writes(prefix)
+                        }
+                        WriteAuthority::SteadyCas { .. } => Ok(()),
+                    });
+                if let Err(err) = db_res {
+                    committed.rollback();
+                    self.inflight.disarm(&entry.path);
+                    return Err(err);
                 }
                 Ok(Reply::Send(ProtocolMessage::CasAccept {
                     checkout_id: entry.checkout_id,

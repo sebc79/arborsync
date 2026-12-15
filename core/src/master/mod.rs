@@ -792,32 +792,70 @@ impl Master {
         if meta_only_update || new.is_dir() {
             self.pending
                 .remove(&(peer, checkout_id.clone(), path.clone()));
-            self.publish_with(&path, &new, |root| {
-                if meta_only_update {
-                    apply::apply_meta_live(root, &path, &new)
-                } else {
-                    apply::install_live(
-                        root,
-                        &path,
-                        &new,
-                        current.as_ref(),
-                        apply::LiveSource::Bytes(&[]),
-                        None,
-                    )
+            let mutation = if meta_only_update {
+                apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone()))
+            } else {
+                match &authority {
+                    WriteAuthority::SteadyCas { basis: None } => {
+                        apply::Mutation::Create(apply::PreparedEntry::Dir(new.clone()))
+                    }
+                    WriteAuthority::SteadyCas { basis: Some(_) } => apply::Mutation::Replace {
+                        expected: apply::ExpectedEntry::from_meta(
+                            current
+                                .as_ref()
+                                .expect("SteadyCas replace has indexed current"),
+                        ),
+                        new: apply::PreparedEntry::Dir(new.clone()),
+                    },
+                    WriteAuthority::Recovery { .. } => {
+                        apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(new.clone()))
+                    }
                 }
-            })?;
-            let committed = file_node(&new);
-            self.commit(&origin, &path, Some(&new), current.as_ref())?;
-            if let WriteAuthority::Recovery { ref prefix, .. } = authority {
-                self.bump_recovery_writes(prefix)?;
+            };
+            self.inflight.arm(path.clone(), new.inflight_hash());
+            let applied = match apply::mutate(&self.central_root, &path, mutation, None) {
+                Ok(apply::MutationResult::Applied(committed)) => Some(committed),
+                Ok(apply::MutationResult::Diverged(obs)) => {
+                    self.inflight.disarm(&path);
+                    if meta_only_update {
+                        None
+                    } else {
+                        return Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::CasReject {
+                            checkout_id,
+                            path,
+                            current: obs.into_meta(),
+                        })));
+                    }
+                }
+                Err(err) => {
+                    self.inflight.disarm(&path);
+                    return Err(err.into());
+                }
+            };
+            if let Some(committed) = applied {
+                let committed_node = file_node(&new);
+                let db_res = self
+                    .index_ancestors(&path)
+                    .and_then(|()| self.commit(&origin, &path, Some(&new), current.as_ref()))
+                    .and_then(|()| match &authority {
+                        WriteAuthority::Recovery { prefix, .. } => {
+                            self.bump_recovery_writes(prefix)
+                        }
+                        WriteAuthority::SteadyCas { .. } => Ok(()),
+                    });
+                if let Err(err) = db_res {
+                    committed.rollback();
+                    self.inflight.disarm(&path);
+                    return Err(err);
+                }
+                return Ok(MasterStep::Reply(Reply::Send(
+                    ProtocolMessage::CasAccept {
+                        checkout_id,
+                        path,
+                        file_node: Some(committed_node),
+                    },
+                )));
             }
-            return Ok(MasterStep::Reply(Reply::Send(
-                ProtocolMessage::CasAccept {
-                    checkout_id,
-                    path,
-                    file_node: Some(committed),
-                },
-            )));
         }
 
         let host = canonical_to_host(&self.central_root, &path);
@@ -926,19 +964,40 @@ impl Master {
             slave: session.slave,
             checkout,
         };
-        let trash = apply::trash_live(&self.central_root, &path)?;
-        let committed = self
+        let mutation = match &authority {
+            WriteAuthority::SteadyCas { .. } => apply::Mutation::Remove {
+                expected: apply::ExpectedEntry::from_meta(&previous),
+            },
+            WriteAuthority::Recovery { .. } => apply::Mutation::ForceRemove { recursive },
+        };
+        let mut committed = match apply::mutate(&self.central_root, &path, mutation, None)? {
+            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Diverged(obs) => {
+                return Ok(MasterStep::Reply(Reply::Send(match &authority {
+                    WriteAuthority::SteadyCas { .. } => ProtocolMessage::CasReject {
+                        checkout_id,
+                        path,
+                        current: obs.into_meta(),
+                    },
+                    WriteAuthority::Recovery { .. } => {
+                        ProtocolMessage::error("dir_not_empty", path.as_str())
+                    }
+                })));
+            }
+        };
+        let db_res = self
             .commit_remove(&origin, &path, &previous)
             .and_then(|()| match &authority {
                 WriteAuthority::Recovery { prefix, .. } => self.bump_recovery_writes(prefix),
                 WriteAuthority::SteadyCas { .. } => Ok(()),
             });
-        if let Err(err) = committed {
-            if let Some(trash) = trash.as_deref() {
-                apply::restore_trash(&self.central_root, &path, trash);
-            }
+        if let Err(err) = db_res {
+            committed.rollback();
             return Err(err);
         }
+        let trash = committed
+            .take_displaced()
+            .map(apply::DisplacedEntry::into_trash_path);
         let accept = ProtocolMessage::CasAccept {
             checkout_id,
             path,
@@ -1281,21 +1340,6 @@ impl Master {
         Ok(())
     }
 
-    fn publish_with(
-        &mut self,
-        path: &CanonicalPath,
-        new: &FileMetadata,
-        write: impl FnOnce(&Path) -> Result<(), ApplyError>,
-    ) -> Result<(), MasterError> {
-        self.inflight.arm(path.clone(), new.inflight_hash());
-        let outcome = self
-            .index_ancestors(path)
-            .and_then(|()| write(&self.central_root).map_err(MasterError::from));
-        if outcome.is_err() {
-            self.inflight.disarm(path);
-        }
-        outcome
-    }
 }
 
 pub fn reclaim_trash(trash: &Path) -> Result<(), MasterError> {

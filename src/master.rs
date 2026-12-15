@@ -1136,7 +1136,8 @@ mod tests {
         std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
         std::fs::write(sandbox.central_root().join("src/big/leaf/f.txt"), b"bye").unwrap();
 
-        let MasterStep::ReclaimTrash { reply, trash } = master
+        // Steady-state Delete refuses to delete a directory containing unindexed children.
+        let steady = master
             .step_session(
                 None,
                 ALICE,
@@ -1144,6 +1145,49 @@ mod tests {
                     checkout_id: "src".into(),
                     path: p("/src/big"),
                     basis: file_node(&dir),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            steady,
+            MasterStep::Reply(arborsync_core::master::Reply::Send(
+                ProtocolMessage::CasReject { .. }
+            ))
+        ));
+        assert!(sandbox.central_root().join("src/big/leaf/f.txt").is_file());
+
+        // Recursive recovery delete isolates the subtree into trash before accept.
+        let started = master
+            .start_recovery(arborsync_core::master::StartRecoveryRequest {
+                prefix: p("/src"),
+                source_slave: "dev-alice".into(),
+                source_checkout: "src".into(),
+                token: Some("rec-trash-restart".into()),
+                replace: false,
+            })
+            .unwrap();
+        master
+            .handle(
+                ALICE,
+                ProtocolMessage::EpochReport {
+                    checkouts: Vec::new(),
+                    claims: vec![arborsync_core::recovery::RecoveryClaim {
+                        checkout_id: "src".into(),
+                        prefix: p("/src"),
+                        token: "rec-trash-restart".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        let MasterStep::ReclaimTrash { reply, trash } = master
+            .step_session(
+                None,
+                ALICE,
+                ProtocolMessage::RecoveryDelete {
+                    checkout_id: "src".into(),
+                    path: p("/src/big"),
+                    epoch_id: started.view.epoch_id,
+                    recursive: true,
                 },
             )
             .unwrap()

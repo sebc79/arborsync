@@ -777,12 +777,20 @@ fn directory_cas_survives_when_dir_metadata_is_eperm() {
 
     let objects = sandbox.central_root().join("src/arborsync/.git/objects/39");
     std::fs::create_dir_all(&objects).unwrap();
+    master.rescan().unwrap();
+    let existing = master
+        .meta(&p("/src/arborsync/.git/objects/39"))
+        .unwrap()
+        .unwrap();
     let status = std::process::Command::new("chflags").args(["uchg", objects.to_str().unwrap()]).status().expect("chflags");
     assert!(status.success(), "chflags uchg failed");
 
     let announced = dir_meta();
     let path = "/src/arborsync/.git/objects/39";
-    let res = master.handle(ALICE, announce("src", path, announced.clone(), None));
+    let res = master.handle(
+        ALICE,
+        announce("src", path, announced.clone(), Some(file_node(&existing))),
+    );
     let _ = std::process::Command::new("chflags").args(["nouchg", objects.to_str().unwrap()]).status();
     assert!(matches!(
         res.unwrap(),
@@ -842,8 +850,47 @@ fn directory_delete_reclaims_off_the_index_commit() {
     let directory = master.seed_dir(ALICE, "src", "/src/big");
     std::fs::create_dir(sandbox.central_root().join("src/big/leaf")).unwrap();
 
+    // Steady-state Delete must refuse to remove a directory with an unindexed child.
+    let (rejected_path, _) =
+        master.expect_cas_reject(ALICE, delete_msg("src", "/src/big", file_node(&directory)));
+    assert_eq!(rejected_path, p("/src/big"));
+    assert!(sandbox.central_root().join("src/big/leaf").is_dir());
+
+    // Recursive recovery delete isolates the subtree into trash off the index commit.
+    let started = master
+        .start_recovery(arborsync_core::master::StartRecoveryRequest {
+            prefix: p("/src"),
+            source_slave: "dev-alice".into(),
+            source_checkout: "src".into(),
+            token: Some("rec-trash-test".into()),
+            replace: false,
+        })
+        .unwrap();
+    let epoch_id = started.view.epoch_id;
+    master
+        .handle(
+            ALICE,
+            ProtocolMessage::EpochReport {
+                checkouts: Vec::new(),
+                claims: vec![arborsync_core::recovery::RecoveryClaim {
+                    checkout_id: "src".into(),
+                    prefix: p("/src"),
+                    token: "rec-trash-test".into(),
+                }],
+            },
+        )
+        .unwrap();
     let MasterStep::ReclaimTrash { reply, trash } = master
-        .step_session(None, ALICE, delete_msg("src", "/src/big", file_node(&directory)))
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryDelete {
+                checkout_id: "src".into(),
+                path: p("/src/big"),
+                epoch_id,
+                recursive: true,
+            },
+        )
         .unwrap()
     else {
         panic!("expected ReclaimTrash");
@@ -851,14 +898,30 @@ fn directory_delete_reclaims_off_the_index_commit() {
     assert!(matches!(reply, ProtocolMessage::CasAccept { file_node: None, .. }));
     assert!(master.meta(&p("/src/big")).unwrap().is_none() && !sandbox.central_exists("src/big") && trash.join("leaf").is_dir());
 
-    master.expect_cas_accept(ALICE, announce("src", "/src/other", directory.clone(), None));
+    master.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryPush {
+            checkout_id: "src".into(),
+            path: p("/src/other"),
+            new: directory.clone(),
+            epoch_id,
+        },
+    );
     assert!(sandbox.central_root().join("src/other").is_dir());
 
     master.rescan().unwrap();
     assert!(master.meta(&p("/src/big")).unwrap().is_none() && master.meta(&p("/src/big/leaf")).unwrap().is_none());
     assert!(master.meta(&p("/src/other")).unwrap().is_some());
 
-    master.expect_cas_accept(ALICE, announce("src", "/src/big/again", directory, None));
+    master.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryPush {
+            checkout_id: "src".into(),
+            path: p("/src/big/again"),
+            new: directory,
+            epoch_id,
+        },
+    );
     assert!(sandbox.central_root().join("src/big/again").is_dir());
 
     reclaim_trash(&trash).unwrap();
@@ -903,7 +966,14 @@ fn failed_publish_disarms_inflight() {
     let blocker = sandbox.central_root().join("src/hello.txt");
     std::fs::create_dir_all(&blocker).unwrap();
 
-    assert!(master.handle(ALICE, announce("src", "/src/hello.txt", file_meta(b"hello"), None)).is_err());
+    // Conditional create rejects an unindexed blocker directory with CasReject
+    // and disarms inflight so subsequent local changes still announce.
+    let (rejected, current) = master.expect_cas_reject(
+        ALICE,
+        announce("src", "/src/hello.txt", file_meta(b"hello"), None),
+    );
+    assert_eq!(rejected, p("/src/hello.txt"));
+    assert!(current.is_some_and(|m| m.is_dir()));
     std::fs::remove_dir(&blocker).unwrap();
     sandbox.tree(&sandbox.central_root()).file("src/hello.txt", b"hello");
     let out = master.plan_local(LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
@@ -1034,18 +1104,17 @@ fn finish_apply_bulk_rejects_when_path_overlaps_active_wipe() {
     stage.write_all(body).unwrap();
     let outcome = job.complete_whole(stage);
 
-    let MasterStep::ReclaimTrash { trash, .. } = master
+    let MasterStep::Reply(Reply::Send(ProtocolMessage::CasAccept { file_node: None, .. })) = master
         .step_session(None, ALICE, delete_msg("src", "/src/dir", file_node(&dir_m)))
         .unwrap()
     else {
-        panic!("expected ReclaimTrash");
+        panic!("expected CasAccept for empty dir delete");
     };
     assert!(matches!(
         master.finish_apply_bulk(BACKUP, outcome).unwrap(),
         Reply::Send(ProtocolMessage::Error { code, .. }) if code == "unknown_transfer"
     ));
     assert!(!sandbox.central_exists("src/dir/new.txt") && master.meta(&p("/src/dir/new.txt")).unwrap().is_none());
-    reclaim_trash(&trash).unwrap();
 }
 
 #[test]

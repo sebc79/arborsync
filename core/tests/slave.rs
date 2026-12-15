@@ -612,12 +612,14 @@ fn failed_apply_disarms_inflight() {
     let mut slave = alice_slave(&sandbox, MemoryContent::with_bodies(&[b"hello"]));
     let local = slave.local("src");
     let blocker = local.join("hello.txt");
-    std::fs::create_dir_all(&blocker).unwrap();
-    std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::write(&blocker, b"unreadable-local").unwrap();
+    std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o000)).unwrap();
 
+    // Refuses to discard an unreadable local file, rolls it back intact, and disarms inflight.
     assert!(slave.handle(announce("src", "/src/hello.txt", file_meta(b"hello"), None)).is_err());
-    std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::remove_dir(&blocker).unwrap();
+    std::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"unreadable-local");
+    std::fs::remove_file(&blocker).unwrap();
 
     sandbox.tree(&local).file("hello.txt", b"hello");
     let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();

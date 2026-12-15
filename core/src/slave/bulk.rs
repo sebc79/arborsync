@@ -4,11 +4,12 @@ use crate::apply;
 use crate::bulk_tracker::FinishDecision;
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
-use crate::path::{CanonicalPath, canonical_to_host, conflict_sidecar_path};
+use crate::path::CanonicalPath;
 use crate::protocol::{BulkHeader, ProtocolMessage};
 
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, Slave, SlaveError, SlaveStep,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, SidecarPolicy, Slave,
+    SlaveError, SlaveStep,
 };
 
 impl Slave {
@@ -76,7 +77,7 @@ impl Slave {
                 &entry.checkout_id,
                 entry.path,
                 entry.new,
-                entry.extra.accepted_content,
+                entry.extra.sidecar_policy,
                 verified,
             ),
             FinishDecision::CheckLive { key, want_hash } => {
@@ -110,44 +111,19 @@ impl Slave {
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
-        accepted_content: Option<ContentHash>,
+        sidecar_policy: SidecarPolicy,
         verified: apply::VerifiedContent,
     ) -> Result<Reply, SlaveError> {
         if self.is_inbound_blocked(checkout_id, &path) {
             return Ok(Reply::Send(Vec::new()));
         }
-        let previous = self.meta(checkout_id, &path)?;
-        let live_now = self.live_meta(checkout_id, &path, previous.as_ref())?;
-        if let Some(live) = &live_now {
-            if live.is_dir() && !new.is_dir() {
-                self.sidecar_dir_contents(checkout_id, &path)?;
-            } else if !live.is_dir()
-                && live.content_hash() != new.content_hash()
-                && !self.suppress_sidecar(checkout_id, &path)
-            {
-                let agreed = self.last_synced_content(checkout_id, &path)?;
-                if accepted_content != Some(live.content_hash())
-                    && agreed != Some(live.content_hash())
-                {
-                    let (local, relative) = self.checkout_target(checkout_id, &path)?;
-                    let host = canonical_to_host(&local, &relative);
-                    let sidecar = conflict_sidecar_path(&local, &path, &live.content_hash());
-                    apply::write_sidecar(&host, &sidecar, live.kind())?;
-                }
-            }
-        } else if previous.as_ref().is_some_and(FileMetadata::is_dir) && !new.is_dir() {
-            self.sidecar_dir_contents(checkout_id, &path)?;
-        }
-        self.publish_to_checkout(checkout_id, &path, &new, true, |local, relative| {
-            apply::install_live(
-                local,
-                relative,
-                &new,
-                previous.as_ref(),
-                apply::LiveSource::Verified(verified),
-                None,
-            )
-        })?;
+        self.install_to_checkout(
+            checkout_id,
+            &path,
+            &new,
+            apply::LiveSource::Verified(verified),
+            sidecar_policy,
+        )?;
         self.outbound
             .clear_dirty_for_path(checkout_id, &path, new.is_dir());
         self.clear_convergence_cache(checkout_id);

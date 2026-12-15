@@ -814,8 +814,8 @@ impl Slave {
             e.prefix == *path && matches!(e.kind, WireRecoveryKind::Sealed { sealed_root: None })
         });
         if sealed_absent && *path != central {
-            if let Some(local_meta) = self.meta(checkout_id, path)? {
-                self.drop_local(checkout_id, path, Some(&local_meta))?;
+            if self.meta(checkout_id, path)?.is_some() {
+                self.drop_local(checkout_id, path)?;
                 self.clear_convergence_cache(checkout_id);
                 return Ok(Some(self.maybe_emit_convergence_reports()?));
             }
@@ -848,9 +848,8 @@ impl Slave {
         match self.meta(checkout_id, path)? {
             Some(ref m) if m.is_dir() => {}
             other => {
-                if let Some(ref m) = other {
-                    self.sidecar_diverged(checkout_id, path)?;
-                    self.remove_path(checkout_id, path, Some(m))?;
+                if other.is_some() {
+                    self.drop_local(checkout_id, path)?;
                 }
                 self.ensure_local_dir(checkout_id, path)?;
                 self.clear_convergence_cache(checkout_id);
