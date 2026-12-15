@@ -1,7 +1,8 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::apply;
-use crate::bulk_tracker::FinishDecision;
+use crate::bulk_tracker::{FinishDecision, PendingEntry};
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
@@ -11,7 +12,7 @@ use crate::protocol::{
 
 use super::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, SidecarPolicy, Slave,
-    SlaveError, SlaveStep,
+    SlaveError, SlavePendingMeta, SlaveStep,
 };
 
 impl Slave {
@@ -60,10 +61,14 @@ impl Slave {
         }
         let key = header.transfer_id;
         if self.is_inbound_blocked(&header.checkout_id, &header.path) {
-            if let Some(entry) = self.pending.get(&key) {
-                if entry.checkout_id == header.checkout_id && entry.path == header.path {
-                    self.pending.remove(&key);
-                }
+            let matches_pending = self
+                .pending
+                .get(&key)
+                .is_some_and(|entry| {
+                    entry.checkout_id == header.checkout_id && entry.path == header.path
+                });
+            if matches_pending {
+                self.remove_pending_inbound(key);
             }
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
@@ -88,13 +93,16 @@ impl Slave {
 
     pub fn finish_apply_bulk(&mut self, outcome: ApplyBulkOutcome) -> Result<Reply, SlaveError> {
         match self.pending.finish(outcome) {
-            FinishDecision::Commit { entry, verified } => self.finish_verified(
-                &entry.checkout_id,
-                entry.path,
-                entry.new,
-                entry.extra.sidecar_policy,
-                verified,
-            ),
+            FinishDecision::Commit { entry, verified } => {
+                self.outbound.release(entry.extra.claim_id);
+                self.finish_verified(
+                    &entry.checkout_id,
+                    entry.path,
+                    entry.new,
+                    entry.extra.sidecar_policy,
+                    verified,
+                )
+            }
             FinishDecision::CheckLive {
                 transfer_id,
                 checkout_id,
@@ -108,12 +116,17 @@ impl Slave {
                 checkout_id,
                 path,
                 failure,
-            } => Ok(Reply::Send(vec![ProtocolMessage::transfer_failed(
-                id,
-                checkout_id,
-                path,
-                failure,
-            )])),
+            } => {
+                if self.pending.get(&id).is_none() {
+                    self.outbound.release_inbound_transfer(id);
+                }
+                Ok(Reply::Send(vec![ProtocolMessage::transfer_failed(
+                    id,
+                    checkout_id,
+                    path,
+                    failure,
+                )]))
+            }
         }
     }
 
@@ -226,15 +239,115 @@ impl Slave {
         self.host_for(checkout_id, path)
     }
 
+    pub(super) fn track_pending_inbound(
+        &mut self,
+        transfer_id: TransferId,
+        checkout_id: &str,
+        path: CanonicalPath,
+        new: FileMetadata,
+        sidecar_policy: SidecarPolicy,
+    ) {
+        self.drop_pending_checkout_path(checkout_id, &path);
+        let claim_id = self
+            .outbound
+            .record_inbound_transfer(transfer_id, checkout_id, path.clone());
+        self.pending.track(
+            transfer_id,
+            transfer_id,
+            checkout_id.into(),
+            path,
+            new,
+            SlavePendingMeta {
+                sidecar_policy,
+                claim_id,
+            },
+            Instant::now(),
+        );
+    }
+
+    pub(super) fn remove_pending_inbound(
+        &mut self,
+        transfer_id: TransferId,
+    ) -> Option<PendingEntry<SlavePendingMeta>> {
+        let entry = self.pending.remove(&transfer_id)?;
+        self.outbound.release(entry.extra.claim_id);
+        Some(entry)
+    }
+
     pub(super) fn drop_pending_checkout_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        self.pending
-            .retain(|_, entry| !(entry.checkout_id == checkout_id && &entry.path == path));
+        for transfer_id in self.outbound.inbound_transfer_ids_at(checkout_id, path) {
+            let _ = self.remove_pending_inbound(transfer_id);
+        }
     }
 
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        self.pending
-            .retain(|_, entry| !(entry.checkout_id == checkout_id && prefix.covers(&entry.path)));
-        self.pending_pulls
-            .retain(|(ck, path)| !(ck == checkout_id && prefix.covers(path)));
+        if self.pending.len() > 0 {
+            let outbound = &mut self.outbound;
+            self.pending.retain(|_, entry| {
+                if entry.checkout_id == checkout_id && prefix.covers(&entry.path) {
+                    outbound.release(entry.extra.claim_id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !self.pending_pulls.is_empty() {
+            let outbound = &mut self.outbound;
+            self.pending_pulls.retain(|(ck, path)| {
+                if ck == checkout_id && prefix.covers(path) {
+                    outbound.release_inbound_pull(ck, path);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {
+        if self.pending.len() > 0 {
+            let outbound = &mut self.outbound;
+            self.pending.retain(|_, entry| {
+                if entry.checkout_id == checkout_id {
+                    outbound.release(entry.extra.claim_id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !self.pending_pulls.is_empty() {
+            let outbound = &mut self.outbound;
+            self.pending_pulls.retain(|(ck, path)| {
+                if ck == checkout_id {
+                    outbound.release_inbound_pull(ck, path);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    pub(super) fn clear_all_inflight(&mut self) {
+        self.pending.clear();
+        self.pending_pulls.clear();
+        self.outbound.clear_all();
+    }
+
+    pub(super) fn insert_pending_pull(&mut self, checkout_id: &str, path: CanonicalPath) {
+        if self.pending_pulls.insert((checkout_id.into(), path.clone())) {
+            self.outbound.record_inbound_pull(checkout_id, path);
+        }
+    }
+
+    pub(super) fn remove_pending_pull(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {
+        if self.pending_pulls.remove(&(checkout_id.into(), path.clone())) {
+            self.outbound.release_inbound_pull(checkout_id, path);
+            true
+        } else {
+            false
+        }
     }
 }

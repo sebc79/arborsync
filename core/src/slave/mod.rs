@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use crate::apply;
 use crate::bulk_tracker::BulkApplyTracker;
@@ -34,7 +33,7 @@ use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
-use outbound::{DirCasBasis, DirtyMode, OutboundState, ResolvedClaim};
+use outbound::{ClaimId, DirCasBasis, DirtyMode, OutboundState, ResolvedClaim};
 use recovery::SourceState;
 
 pub use crate::apply::ApplyError;
@@ -49,6 +48,7 @@ struct StagedAnnounce {
     found: FileMetadata,
     last_synced: Option<FileNode>,
     dirty: bool,
+    claim_id: Option<ClaimId>,
 }
 
 #[derive(Debug)]
@@ -173,6 +173,7 @@ pub(super) enum SidecarPolicy {
 
 struct SlavePendingMeta {
     sidecar_policy: SidecarPolicy,
+    claim_id: ClaimId,
 }
 
 /// Queues the slave binary owns and the core cannot see.
@@ -276,6 +277,9 @@ impl Slave {
     }
 
     fn invalidate_hash_matching(&mut self, mut pred: impl FnMut(&HashKey) -> bool) {
+        if self.active_hash_gen.is_empty() && self.pending_hash.is_empty() {
+            return;
+        }
         let mut dropped: Vec<(String, CanonicalPath)> = Vec::new();
         self.active_hash_gen.retain(|key, _| {
             if pred(key) {
@@ -359,9 +363,7 @@ impl Slave {
     /// disconnecting mid-rescan or mid-hash never wedges a later session.
     pub fn reset_session_state(&mut self) {
         self.subscribed = false;
-        self.pending.clear();
-        self.pending_pulls.clear();
-        self.outbound.clear_all();
+        self.clear_all_inflight();
         self.crawl.clear();
         self.invalidate_all_hashes();
         for checkout in self.checkouts.values_mut() {
@@ -593,8 +595,7 @@ impl Slave {
                     .delete_checkout(&checkout.id)
                     .map_err(SlaveError::index)?;
             }
-            self.pending.retain(|_, entry| entry.checkout_id != *id);
-            self.pending_pulls.retain(|(checkout, _)| checkout != id);
+            self.drop_pending_checkout(id);
             self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
             self.invalidate_hash_checkout(id);
@@ -793,13 +794,10 @@ impl Slave {
         }
         let policy = self.path_policy(&checkout_id, &path);
         if policy.inbound_blocked {
-            self.pending_pulls
-                .remove(&(checkout_id.clone(), path.clone()));
+            self.remove_pending_pull(&checkout_id, &path);
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
-        let was_pending_pull = self
-            .pending_pulls
-            .remove(&(checkout_id.clone(), path.clone()));
+        let was_pending_pull = self.remove_pending_pull(&checkout_id, &path);
         let indexed = self.meta(&checkout_id, &path)?;
         let live_obs = self.observe_live(&checkout_id, &path)?;
         if matches!(live_obs, Observation::Unreadable) && !policy.suppress_sidecar {
@@ -960,9 +958,8 @@ impl Slave {
         } = result;
 
         // 1. Check whether `id` matches an inbound bulk pull tracked in `self.pending`.
-        if let Some(entry) = self.pending.remove(&id) {
-            self.pending_pulls
-                .remove(&(entry.checkout_id.clone(), entry.path.clone()));
+        if let Some(entry) = self.remove_pending_inbound(id) {
+            self.remove_pending_pull(&entry.checkout_id, &entry.path);
             let wiping = matches!(outcome, TransferOutcome::Failed(TransferFailure::Wiping));
             let mut out = if wiping {
                 Vec::new()
@@ -1235,7 +1232,7 @@ impl Slave {
             }
             TransferOutcome::Failed(failure) => match failure {
                 TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
-                    self.outbound.drop_checkout(&checkout_id);
+                    self.outbound.clear_outbound_checkout(&checkout_id);
                     self.invalidate_hash_checkout(&checkout_id);
                     Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
                 }
@@ -1286,16 +1283,13 @@ impl Slave {
                 let skip_live = previous.as_ref().is_some_and(|live| live.kind() != new.kind());
                 let want_hash = new.content_hash();
                 let kind = new.kind();
-                self.drop_pending_checkout_path(checkout_id, &path);
                 let transfer_id = self.alloc_transfer_id();
-                self.pending.track(
+                self.track_pending_inbound(
                     transfer_id,
-                    transfer_id,
-                    checkout_id.into(),
+                    checkout_id,
                     path.clone(),
                     new,
-                    SlavePendingMeta { sidecar_policy },
-                    Instant::now(),
+                    sidecar_policy,
                 );
                 if skip_live || kind != EntryKind::File {
                     return Ok(SlaveStep::Reply(Reply::Send(vec![

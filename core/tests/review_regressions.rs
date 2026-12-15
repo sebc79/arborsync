@@ -916,3 +916,206 @@ fn recovery_commits_update_index_and_writes_atomically_and_diverged_delete_allow
             if prefix == "/src"
     ));
 }
+
+#[test]
+fn large_independent_batch_end_to_end_schedules_and_settles_linearly() {
+    use std::time::{Duration, Instant};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let local = a.local("src");
+
+    const DIRS: usize = 20;
+    const FILES_PER_DIR: usize = 50;
+    const TOTAL_FILES: usize = DIRS * FILES_PER_DIR;
+
+    let mut events = Vec::with_capacity(DIRS + TOTAL_FILES);
+    for d in 0..DIRS {
+        let dir_rel = format!("pkg_{d:02}");
+        fs::create_dir_all(local.join(&dir_rel)).unwrap();
+        events.push(LocalEvent::Changed(p(&format!("/src/{dir_rel}"))));
+        for f in 0..FILES_PER_DIR {
+            let file_rel = format!("{dir_rel}/file_{f:03}.txt");
+            fs::write(local.join(&file_rel), format!("payload-{d}-{f}")).unwrap();
+            events.push(LocalEvent::Changed(p(&format!("/src/{file_rel}"))));
+        }
+    }
+
+    let start = Instant::now();
+    let plan = a.plan_local_batch("src", events).unwrap();
+    let plan_elapsed = start.elapsed();
+
+    // All 20 directories announce immediately with Point locks, pipelining all 1,000 child
+    // files into plan.hash in the exact same batch.
+    assert_eq!(plan.send.len(), DIRS);
+    assert_eq!(plan.hash.len(), TOTAL_FILES);
+
+    let dones: Vec<_> = plan
+        .hash
+        .into_iter()
+        .map(|need| {
+            a.start_hashed(&need.key);
+            need.run()
+        })
+        .collect();
+
+    let commit_start = Instant::now();
+    let file_msgs = a.commit_hashed_batch(dones).unwrap();
+    let commit_elapsed = commit_start.elapsed();
+    assert_eq!(file_msgs.len(), TOTAL_FILES);
+
+    let settle_start = Instant::now();
+    for msg in plan.send.into_iter().chain(file_msgs.into_iter()) {
+        let ProtocolMessage::FileAnnounce {
+            transfer_id,
+            path,
+            new,
+            ..
+        } = msg
+        else {
+            panic!("expected FileAnnounce, got {msg:?}");
+        };
+        let follow = a.send(cas_accept(
+            transfer_id,
+            "src",
+            path.as_str(),
+            Some(file_node(&new)),
+        ));
+        assert!(follow.is_empty(), "unexpected follow-up on settle: {follow:?}");
+    }
+    let settle_elapsed = settle_start.elapsed();
+
+    eprintln!(
+        "e2e large batch ({DIRS} dirs + {TOTAL_FILES} files): plan={plan_elapsed:?}, commit={commit_elapsed:?}, settle={settle_elapsed:?}"
+    );
+    assert!(
+        plan_elapsed + commit_elapsed < Duration::from_secs(10),
+        "end-to-end batch scheduling unexpectedly slow: plan={plan_elapsed:?}, commit={commit_elapsed:?}"
+    );
+
+    // Follow-up local edit dispatches immediately, proving no lock leaked.
+    let target = local.join("pkg_00/file_000.txt");
+    fs::write(&target, b"updated-after-batch").unwrap();
+    let next = a
+        .note_local("src", LocalEvent::Changed(p("/src/pkg_00/file_000.txt")))
+        .unwrap();
+    assert!(matches!(
+        &next[..],
+        [ProtocolMessage::FileAnnounce { path, new, .. }]
+            if path == &p("/src/pkg_00/file_000.txt")
+                && new.content_hash() == hash_bytes(b"updated-after-batch")
+    ));
+}
+
+#[test]
+fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let local = a.local("src");
+
+    // 1. Inbound pending bulk transfer blocks local dirty on the same path while
+    //    allowing unrelated sibling files in the same batch to dispatch immediately.
+    let incoming_meta = file_meta(b"master-v1");
+    let sig_req = a.send(announce("src", "/src/locked.txt", incoming_meta, None));
+    let pending_id = match &sig_req[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+
+    fs::write(local.join("locked.txt"), b"local-draft").unwrap();
+    fs::write(local.join("free.txt"), b"free-payload").unwrap();
+    let out = a
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Changed(p("/src/locked.txt")),
+                LocalEvent::Changed(p("/src/free.txt")),
+            ],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            &out[..],
+            [ProtocolMessage::FileAnnounce { path, .. }] if path == &p("/src/free.txt")
+        ),
+        "only unrelated sibling should dispatch while /src/locked.txt has pending inbound: {out:?}"
+    );
+
+    // Failing the inbound transfer releases its lock and unblocks the deferred local edit.
+    let unblocked = a.send(ProtocolMessage::TransferResult(TransferResult {
+        id: pending_id,
+        checkout_id: "src".into(),
+        path: p("/src/locked.txt"),
+        outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+    }));
+    assert!(
+        unblocked.is_empty(),
+        "local edit still requires hashing off-actor before announcing"
+    );
+    let after_hash = a.drain_hashes().unwrap();
+    assert!(
+        matches!(
+            &after_hash[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p("/src/locked.txt") && new.content_hash() == hash_bytes(b"local-draft")
+        ),
+        "deferred local edit must dispatch after pending inbound fails: {after_hash:?}"
+    );
+
+    // 2. Inbound pending_pull (from DirListResponse -> Pull) also blocks local dirty on
+    //    overlapping paths, and releases cleanly once DirListResponse or FileAnnounce settles it.
+    let pull_meta = file_meta(b"pulled-from-master");
+    let _ = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_file("pulled.txt", &pull_meta)],
+        false,
+    ));
+
+    fs::write(local.join("pulled.txt"), b"local-while-pulling").unwrap();
+    fs::write(local.join("sibling.txt"), b"sibling-bytes").unwrap();
+    let batch = a
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Changed(p("/src/pulled.txt")),
+                LocalEvent::Changed(p("/src/sibling.txt")),
+            ],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            &batch[..],
+            [ProtocolMessage::FileAnnounce { path, .. }] if path == &p("/src/sibling.txt")
+        ),
+        "only sibling should dispatch while /src/pulled.txt is in pending_pulls: {batch:?}"
+    );
+
+    // Resolving the pull via FileAnnounce -> bulk apply releases the inbound pull & transfer locks.
+    let pull_sig = a.send(announce("src", "/src/pulled.txt", pull_meta, None));
+    let pull_xfer_id = match &pull_sig[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest for pulled file, got {other:?}"),
+    };
+    a.apply_bulk(
+        whole_header_id(pull_xfer_id, "src", "/src/pulled.txt", b"pulled-from-master"),
+        b"pulled-from-master",
+    )
+    .unwrap();
+    assert_eq!(fs::read(local.join("pulled.txt")).unwrap(), b"pulled-from-master");
+
+    // A subsequent local edit on /src/pulled.txt must dispatch immediately (no leaked pull lock).
+    fs::write(local.join("pulled.txt"), b"post-pull-edit").unwrap();
+    let followup = a
+        .note_local("src", LocalEvent::Changed(p("/src/pulled.txt")))
+        .unwrap();
+    assert!(
+        matches!(
+            &followup[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p("/src/pulled.txt") && new.content_hash() == hash_bytes(b"post-pull-edit")
+        ),
+        "local edit after pull completion must not be blocked: {followup:?}"
+    );
+}

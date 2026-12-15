@@ -187,9 +187,7 @@ impl Slave {
 
     pub(super) fn on_subscribe_ack(&mut self) -> Result<Reply, SlaveError> {
         self.subscribed = true;
-        self.pending.clear();
-        self.pending_pulls.clear();
-        self.outbound.clear_all();
+        self.clear_all_inflight();
         self.invalidate_all_hashes();
         let ids = self.sorted_checkout_ids();
         for id in &ids {
@@ -267,8 +265,7 @@ impl Slave {
         entries: Vec<DirChild>,
         more: bool,
     ) -> Result<Reply, SlaveError> {
-        self.pending_pulls
-            .remove(&(checkout_id.clone(), path.clone()));
+        self.remove_pending_pull(&checkout_id, &path);
         self.maybe_materialize_sealed_dir(&checkout_id, &path)?;
         let ck = self.checkout(&checkout_id)?.id.clone();
         let page_end = entries
@@ -644,8 +641,7 @@ impl Slave {
                     self.ensure_local_dir(checkout_id, &child_path)?;
                     self.clear_convergence_cache(checkout_id);
                 } else {
-                    self.pending_pulls
-                        .insert((checkout_id.into(), child_path.clone()));
+                    self.insert_pending_pull(checkout_id, child_path.clone());
                 }
                 plan.send.push(dir_list_request(checkout_id, child_path));
             }
