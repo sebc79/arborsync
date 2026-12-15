@@ -472,7 +472,7 @@ impl WidenParentGuard {
         let md = match fs::symlink_metadata(dir) {
             Ok(md) if md.file_type().is_dir() => md,
             Ok(_) => return Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if meta::is_absent_err(&err) => return Ok(None),
             Err(err) => return Err(at(dir)(err)),
         };
         if (md.mode() & 0o700) == 0o700 {
@@ -706,7 +706,7 @@ pub(crate) fn install_live(
 /// reading a regular file into one buffer.
 pub fn content_matches(host: &Path, want: ContentHash) -> io::Result<bool> {
     match fs::symlink_metadata(host) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) if meta::is_absent_err(&err) => Ok(false),
         Err(err) => Err(err),
         Ok(md) if md.file_type().is_symlink() => {
             Ok(hash_bytes(fs::read_link(host)?.as_os_str().as_bytes()) == want)
@@ -890,11 +890,11 @@ pub fn trash_live(root: &Path, path: &CanonicalPath) -> Result<Option<PathBuf>, 
     let _widen_parent = widen_parent(&host)?;
     match fs::rename(&host, &trash) {
         Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if meta::is_absent_err(&err) => return Ok(None),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             let md = match fs::symlink_metadata(&host) {
                 Ok(md) => md,
-                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(meta_err) if meta::is_absent_err(&meta_err) => return Ok(None),
                 Err(meta_err) => return Err(at(&host)(meta_err)),
             };
             if !md.file_type().is_dir() {
@@ -903,7 +903,7 @@ pub fn trash_live(root: &Path, path: &CanonicalPath) -> Result<Option<PathBuf>, 
             let _ = make_dir_owner_rwx(&host)?;
             match fs::rename(&host, &trash) {
                 Ok(()) => {}
-                Err(retry_err) if retry_err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(retry_err) if meta::is_absent_err(&retry_err) => return Ok(None),
                 Err(retry_err) => return Err(at(&host)(retry_err)),
             }
         }
@@ -936,6 +936,9 @@ pub(crate) fn remove_live(
         return sync_dir(central_root, defer);
     }
     let host = host_in_root(central_root, path)?;
+    if matches!(fs::symlink_metadata(&host), Err(ref err) if meta::is_absent_err(err)) {
+        return Ok(());
+    }
     let _widen_parent = widen_parent(&host)?;
     remove_path_tree(&host, false, true)?;
     sync_parent(&host, defer)
@@ -1264,14 +1267,14 @@ pub(crate) fn remove_path_tree(
     remove_self: bool,
 ) -> Result<(), ApplyError> {
     let md = match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if meta::is_absent_err(&err) => return Ok(()),
         Err(err) => return Err(at(path)(err)),
         Ok(md) => md,
     };
     if md.file_type().is_symlink() || !md.file_type().is_dir() {
         return match fs::remove_file(path) {
             Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) if meta::is_absent_err(&err) => Ok(()),
             Err(err) => Err(at(path)(err)),
         };
     }

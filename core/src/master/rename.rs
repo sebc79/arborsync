@@ -9,6 +9,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::ProtocolMessage;
+use crate::rules::{RenameFanoutRoute, route_rename_fanout};
 use crate::storage::CheckoutId;
 
 use super::roster::{InterestKey, Origin};
@@ -142,9 +143,7 @@ impl Master {
             && keys.iter().any(|key| {
                 !origin.committed(key)
                     && self.roster.central_of(key).is_some_and(|central| {
-                        let covers_from = central.covers(from);
-                        let covers_to = central.covers(to);
-                        (covers_from && !covers_to) || from.covers(central)
+                        route_rename_fanout(central, from, to) == RenameFanoutRoute::DeleteFrom
                     })
             });
         let from_entries = if need_from_tree {
@@ -165,9 +164,7 @@ impl Master {
             && keys.iter().any(|key| {
                 !origin.committed(key)
                     && self.roster.central_of(key).is_some_and(|central| {
-                        let covers_from = central.covers(from);
-                        let covers_to = central.covers(to);
-                        (!covers_from && covers_to) || to.covers(central)
+                        route_rename_fanout(central, from, to) == RenameFanoutRoute::AnnounceTo
                     })
             });
         let to_entries = if need_to_tree {
@@ -189,73 +186,77 @@ impl Master {
                 continue;
             };
             let checkout_id = key.checkout.as_str().to_string();
-            let covers_from = central.covers(from);
-            let covers_to = central.covers(to);
-            let from_covers_central = from_previous.is_dir() && from.covers(&central);
-            let to_covers_central = to_new.is_dir() && to.covers(&central);
-
-            if covers_from && covers_to && from != &central && to != &central {
-                let payload = Fanout::Rename {
-                    from: from.clone(),
-                    to: to.clone(),
-                    from_basis: file_node(from_previous),
-                    to_new: to_new.clone(),
-                };
-                self.roster
-                    .push(&key, payload.to_message(checkout_id, from));
-            } else if (covers_from && !covers_to) || from_covers_central {
-                if from_previous.is_dir() {
-                    for (entry_path, entry_meta) in &from_entries {
-                        if central.covers(entry_path)
-                            && entry_path != &central
-                            && !path_is_reserved(&central, entry_path)
-                        {
-                            self.roster.push(
-                                &key,
-                                ProtocolMessage::Delete {
-                                    checkout_id: checkout_id.clone(),
-                                    path: entry_path.clone(),
-                                    basis: file_node(entry_meta),
-                                },
-                            );
-                        }
-                    }
-                } else if from != &central && !path_is_reserved(&central, from) {
-                    self.roster.push(
-                        &key,
-                        ProtocolMessage::Delete {
-                            checkout_id,
-                            path: from.clone(),
-                            basis: file_node(from_previous),
-                        },
-                    );
+            match route_rename_fanout(&central, from, to) {
+                RenameFanoutRoute::Rename => {
+                    let payload = Fanout::Rename {
+                        from: from.clone(),
+                        to: to.clone(),
+                        from_basis: file_node(from_previous),
+                        to_new: to_new.clone(),
+                    };
+                    self.roster
+                        .push(&key, payload.to_message(checkout_id, from));
                 }
-            } else if (!covers_from && covers_to) || to_covers_central {
-                if to_new.is_dir() {
-                    for (entry_path, entry_meta) in &to_entries {
-                        if central.covers(entry_path) && !path_is_reserved(&central, entry_path) {
-                            self.roster.push(
-                                &key,
-                                ProtocolMessage::FileAnnounce {
-                                    checkout_id: checkout_id.clone(),
-                                    path: entry_path.clone(),
-                                    new: entry_meta.clone(),
-                                    basis: None,
-                                },
-                            );
+                RenameFanoutRoute::DeleteFrom => {
+                    if from_previous.is_dir() {
+                        for (entry_path, entry_meta) in &from_entries {
+                            if central.covers(entry_path)
+                                && entry_path != &central
+                                && !path_is_reserved(&central, entry_path)
+                            {
+                                self.roster.push(
+                                    &key,
+                                    ProtocolMessage::Delete {
+                                        checkout_id: checkout_id.clone(),
+                                        path: entry_path.clone(),
+                                        basis: file_node(entry_meta),
+                                    },
+                                );
+                            }
                         }
+                    } else if central.covers(from)
+                        && from != &central
+                        && !path_is_reserved(&central, from)
+                    {
+                        self.roster.push(
+                            &key,
+                            ProtocolMessage::Delete {
+                                checkout_id,
+                                path: from.clone(),
+                                basis: file_node(from_previous),
+                            },
+                        );
                     }
-                } else if !path_is_reserved(&central, to) {
-                    self.roster.push(
-                        &key,
-                        ProtocolMessage::FileAnnounce {
-                            checkout_id,
-                            path: to.clone(),
-                            new: to_new.clone(),
-                            basis: None,
-                        },
-                    );
                 }
+                RenameFanoutRoute::AnnounceTo => {
+                    if to_new.is_dir() {
+                        for (entry_path, entry_meta) in &to_entries {
+                            if central.covers(entry_path) && !path_is_reserved(&central, entry_path)
+                            {
+                                self.roster.push(
+                                    &key,
+                                    ProtocolMessage::FileAnnounce {
+                                        checkout_id: checkout_id.clone(),
+                                        path: entry_path.clone(),
+                                        new: entry_meta.clone(),
+                                        basis: None,
+                                    },
+                                );
+                            }
+                        }
+                    } else if central.covers(to) && !path_is_reserved(&central, to) {
+                        self.roster.push(
+                            &key,
+                            ProtocolMessage::FileAnnounce {
+                                checkout_id,
+                                path: to.clone(),
+                                new: to_new.clone(),
+                                basis: None,
+                            },
+                        );
+                    }
+                }
+                RenameFanoutRoute::Skip => {}
             }
         }
         Ok(())

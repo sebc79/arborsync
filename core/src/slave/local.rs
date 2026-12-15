@@ -10,7 +10,7 @@ use crate::protocol::ProtocolMessage;
 use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
-use super::outbound::{DirtyMode, LockKind};
+use super::outbound::{DirCasBasis, DirtyMode, LockKind};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -379,6 +379,7 @@ impl Slave {
         };
         let mut msgs = Vec::with_capacity(entries.len());
         let mut remaining = HashSet::with_capacity(entries.len());
+        let mut dir_bases = HashMap::new();
         for (entry_path, entry_meta) in entries {
             if self.outbound_mode(checkout_id, &entry_path) != OutboundMode::Steady {
                 continue;
@@ -386,6 +387,16 @@ impl Slave {
             let basis = self
                 .last_synced(checkout_id, &entry_path)?
                 .unwrap_or_else(|| file_node(&entry_meta));
+            if entry_meta.is_dir() {
+                dir_bases.insert(
+                    entry_path.clone(),
+                    DirCasBasis {
+                        basis,
+                        mode: entry_meta.mode(),
+                        retried: false,
+                    },
+                );
+            }
             remaining.insert(entry_path.clone());
             msgs.push(ProtocolMessage::Delete {
                 checkout_id: checkout_id.into(),
@@ -394,7 +405,7 @@ impl Slave {
             });
         }
         self.outbound
-            .record_delete(checkout_id, path.clone(), remaining);
+            .record_delete(checkout_id, path.clone(), remaining, dir_bases);
         self.write_index(&ck, path, None, index::LastSynced::Keep)?;
         Ok(msgs)
     }

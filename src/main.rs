@@ -1,5 +1,6 @@
 mod actor;
 mod cli;
+mod daemon;
 mod hash_pump;
 mod keygen;
 mod master;

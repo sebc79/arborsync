@@ -290,30 +290,6 @@ pub fn subtree_root_opt(
     }
 }
 
-/// Compare a follower checkout's reported subtree root against master's.
-///
-/// For paths strictly below `central`, absence (`None`) and an empty directory
-/// (`Some(empty_dir_node)`) are distinct so a deleted empty subdirectory cannot
-/// silently pass convergence. For `path == central` (a checkout's own root,
-/// which always exists on disk on the slave), an empty checkout root matches an
-/// absent central prefix.
-pub fn roots_match_for_checkout(
-    central: &CanonicalPath,
-    path: &CanonicalPath,
-    slave_root: Option<SubtreeRoot>,
-    master_root: Option<SubtreeRoot>,
-) -> bool {
-    if slave_root == master_root {
-        return true;
-    }
-    if path == central && path.as_str() != "/" {
-        let empty = Some(SubtreeRoot::from(empty_dir_node()));
-        return (slave_root == empty && master_root.is_none())
-            || (slave_root.is_none() && master_root == empty);
-    }
-    false
-}
-
 pub fn root_is_dirty(store: &RedbStorage, ck: &CheckoutId) -> Result<bool, RedbStoreError> {
     let txn = store.begin_read()?;
     let root = CanonicalPath::root();

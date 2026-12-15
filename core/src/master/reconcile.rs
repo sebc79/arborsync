@@ -7,6 +7,7 @@ use crate::path::{CanonicalPath, EntryName};
 use crate::protocol::{
     CheckoutAck, CheckoutRef, MAX_DIR_LIST_PAYLOAD, ProtocolMessage, dir_list_fixed_payload_len,
 };
+use crate::rules::roots_match_for_checkout;
 use crate::storage::CheckoutId;
 
 use super::roster::{CheckoutName, SlaveId};
@@ -105,15 +106,22 @@ impl Master {
         path: CanonicalPath,
         root: SubtreeRoot,
     ) -> Result<ProtocolMessage, MasterError> {
-        if let Err(msg) = self.check_session_path(&peer, &checkout_id, &path, false) {
-            return Ok(msg);
-        }
+        let (session, _) = match self.check_session_path(&peer, &checkout_id, &path, false) {
+            Ok(pair) => pair,
+            Err(msg) => return Ok(msg),
+        };
         let master_root = index::subtree_root(&self.store, &CheckoutId::master(), &path)
             .map_err(MasterError::index)?;
+        let matched = roots_match_for_checkout(
+            &session.central,
+            &path,
+            Some(root),
+            Some(master_root),
+        );
         Ok(ProtocolMessage::RootAck {
             checkout_id,
             path,
-            matched: root == master_root,
+            matched,
             master_root,
         })
     }

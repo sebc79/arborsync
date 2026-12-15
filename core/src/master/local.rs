@@ -144,14 +144,48 @@ impl Master {
     }
 
     fn commit_staged_local(&mut self, staged: Vec<StagedLocal>) -> Result<(), MasterError> {
+        self.commit_staged_rows(staged, None, true)
+    }
+
+    fn commit_staged_rows(
+        &mut self,
+        staged: Vec<StagedLocal>,
+        indexed: Option<&BTreeMap<CanonicalPath, FileMetadata>>,
+        ensure_ancestors: bool,
+    ) -> Result<(), MasterError> {
         if staged.is_empty() {
             return Ok(());
         }
+        let mut dir_descendants: Vec<Option<Vec<(CanonicalPath, FileMetadata)>>> =
+            Vec::with_capacity(staged.len());
         for row in &staged {
             if row.new.is_some() {
-                self.index_ancestors(&row.path)?;
+                if ensure_ancestors {
+                    self.index_ancestors(&row.path)?;
+                }
+                dir_descendants.push(None);
             } else {
                 self.drop_pending_under(&row.path);
+                let is_dir = row.previous.as_ref().is_some_and(FileMetadata::is_dir);
+                if is_dir && self.has_descendant_delete_interest(&Origin::Local, &row.path) {
+                    let mut entries = match indexed {
+                        Some(map) => map
+                            .iter()
+                            .filter(|(p, _)| row.path.covers(p))
+                            .map(|(p, m)| (p.clone(), m.clone()))
+                            .collect(),
+                        None => self
+                            .store
+                            .range_meta(&CheckoutId::master(), &row.path)
+                            .map_err(MasterError::index)?,
+                    };
+                    entries.sort_by(|(a, _), (b, _)| {
+                        b.depth().cmp(&a.depth()).then_with(|| a.cmp(b))
+                    });
+                    dir_descendants.push(Some(entries));
+                } else {
+                    dir_descendants.push(None);
+                }
             }
         }
         let changes: Vec<index::LeafChange<'_>> = staged
@@ -163,18 +197,22 @@ impl Master {
             })
             .collect();
         self.write_indexes(changes)?;
-        for row in staged {
-            let payload = match (row.new, row.previous) {
-                (Some(new), previous) => Fanout::Announce {
-                    new,
-                    basis: previous.as_ref().map(file_node),
-                },
-                (None, Some(previous)) => Fanout::Remove {
-                    basis: file_node(&previous),
-                },
-                (None, None) => continue,
-            };
-            self.fanout(&Origin::Local, &row.path, &payload);
+        for (row, descendants) in staged.into_iter().zip(dir_descendants) {
+            match (row.new, row.previous) {
+                (Some(new), previous) => {
+                    let payload = Fanout::Announce {
+                        new,
+                        basis: previous.as_ref().map(file_node),
+                    };
+                    self.fanout(&Origin::Local, &row.path, &payload);
+                }
+                (None, Some(previous)) => {
+                    let keys = self.delete_interest_keys(&row.path, previous.is_dir());
+                    let desc = descendants.as_deref().unwrap_or(&[]);
+                    self.fanout_remove(&Origin::Local, &row.path, &previous, &keys, desc);
+                }
+                (None, None) => {}
+            }
         }
         Ok(())
     }
@@ -310,37 +348,7 @@ impl Master {
             }
         }
 
-        if staged.is_empty() {
-            return Ok(());
-        }
-        for row in &staged {
-            if row.new.is_none() {
-                self.drop_pending_under(&row.path);
-            }
-        }
-        let changes: Vec<index::LeafChange<'_>> = staged
-            .iter()
-            .map(|row| index::LeafChange {
-                path: &row.path,
-                meta: row.new.as_ref(),
-                last_synced: index::LastSynced::AdoptLeaf,
-            })
-            .collect();
-        self.write_indexes(changes)?;
-        for row in staged {
-            let payload = match (row.new, row.previous) {
-                (Some(new), previous) => Fanout::Announce {
-                    new,
-                    basis: previous.as_ref().map(file_node),
-                },
-                (None, Some(previous)) => Fanout::Remove {
-                    basis: file_node(&previous),
-                },
-                (None, None) => continue,
-            };
-            self.fanout(&Origin::Local, &row.path, &payload);
-        }
-        Ok(())
+        self.commit_staged_rows(staged, Some(&indexed), false)
     }
 
     fn still_needs_hash(&self, need: &HashNeed) -> Result<bool, MasterError> {

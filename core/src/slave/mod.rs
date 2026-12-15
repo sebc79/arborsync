@@ -27,12 +27,13 @@ use crate::path::{
 };
 use crate::protocol::{CheckoutRef, ProtocolMessage};
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
+use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
-use outbound::{DirtyMode, OutboundState, RejectedClaim};
+use outbound::{DirCasBasis, DirtyMode, OutboundState, RejectedClaim};
 
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -104,91 +105,10 @@ impl SlaveError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplicaAction {
-    Apply,
-    NoopRefresh,
-    SidecarThenApply,
-    ApplyMetaOnly,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteAction {
-    AlreadyGone,
-    Remove,
-    SidecarThenRemove,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RenameAction {
-    Apply,
-    NoopRefresh,
-    SidecarThenApply,
-    CreateAtTo,
-}
-
-pub fn decide_incoming(
-    local: Option<&FileMetadata>,
-    basis: Option<FileNode>,
-    new: &FileMetadata,
-) -> ReplicaAction {
-    let Some(local) = local else {
-        return ReplicaAction::Apply;
-    };
-    let live = file_node(local);
-    if live == file_node(new) {
-        return ReplicaAction::NoopRefresh;
-    }
-    if basis == Some(live) {
-        return ReplicaAction::Apply;
-    }
-    if local.kind() != new.kind() || local.content_hash() != new.content_hash() {
-        return ReplicaAction::SidecarThenApply;
-    }
-    ReplicaAction::ApplyMetaOnly
-}
-
-pub fn decide_master_won_delete(
-    local: Option<&FileMetadata>,
-    basis: FileNode,
-    last_synced: Option<FileNode>,
-    last_content: Option<ContentHash>,
-) -> DeleteAction {
-    let Some(local) = local else {
-        return DeleteAction::AlreadyGone;
-    };
-    let live = file_node(local);
-    if live == basis || last_synced == Some(live) || local.is_dir() {
-        return DeleteAction::Remove;
-    }
-    if last_content == Some(local.content_hash()) {
-        return DeleteAction::Remove;
-    }
-    DeleteAction::SidecarThenRemove
-}
-
-pub fn decide_rename(
-    from_local: Option<&FileMetadata>,
-    to_local: Option<&FileMetadata>,
-    from_basis: FileNode,
-    last_synced_from: Option<FileNode>,
-    to_new: &FileMetadata,
-) -> RenameAction {
-    match from_local {
-        None if to_local.is_some_and(|local| file_node(local) == file_node(to_new)) => {
-            RenameAction::NoopRefresh
-        }
-        None => RenameAction::CreateAtTo,
-        Some(from) => {
-            let live = file_node(from);
-            if live == from_basis || last_synced_from == Some(live) || from.is_dir() {
-                RenameAction::Apply
-            } else {
-                RenameAction::SidecarThenApply
-            }
-        }
-    }
-}
+pub use crate::rules::{
+    DeleteAction, RenameAction, ReplicaAction, decide_incoming, decide_master_won_delete,
+    decide_rename,
+};
 
 struct Checkout {
     id: CheckoutId,
@@ -930,7 +850,54 @@ impl Slave {
         let rejected = self.outbound.on_cas_reject(&checkout_id, &path);
         let mut preserve_recreated = false;
         match &rejected {
-            RejectedClaim::Rename { from, to } => {
+            RejectedClaim::Rename {
+                from,
+                to,
+                from_dir,
+            } => {
+                if path == *from {
+                    if let Some((prev, to_new)) = from_dir {
+                        if let Some(new_basis) = should_retry_dir_mtime_cas(
+                            prev.basis,
+                            prev.mode,
+                            prev.retried,
+                            current.as_ref(),
+                        ) {
+                            let from_host = self.host_for(&checkout_id, from)?;
+                            let to_host = self.host_for(&checkout_id, to)?;
+                            let from_gone = meta::probe_presence(&from_host)
+                                .map_err(SlaveError::io(&from_host))?
+                                == meta::PathPresence::Gone;
+                            let to_is_dir = fs::symlink_metadata(&to_host)
+                                .map(|m| m.file_type().is_dir())
+                                .unwrap_or(false);
+                            if from_gone && to_is_dir {
+                                self.outbound.record_rename(
+                                    &checkout_id,
+                                    from.clone(),
+                                    to.clone(),
+                                    Some((
+                                        DirCasBasis {
+                                            basis: new_basis,
+                                            mode: prev.mode,
+                                            retried: true,
+                                        },
+                                        to_new.clone(),
+                                    )),
+                                );
+                                let mut msgs = vec![ProtocolMessage::Rename {
+                                    checkout_id,
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                    from_basis: new_basis,
+                                    to_new: to_new.clone(),
+                                }];
+                                msgs.extend(self.pump_outbound_to_pending()?);
+                                return Ok(HandlePlan::Reply(Reply::Send(msgs)));
+                            }
+                        }
+                    }
+                }
                 match self.undo_rename_disk(&checkout_id, from, to) {
                     Ok(true) => {
                         let moved = self.meta(&checkout_id, to)?;
@@ -976,7 +943,35 @@ impl Slave {
                     }
                 }
             }
-            RejectedClaim::Delete => {
+            RejectedClaim::Delete { dir_basis } => {
+                if let Some(prev) = dir_basis {
+                    if let Some(new_basis) = should_retry_dir_mtime_cas(
+                        prev.basis,
+                        prev.mode,
+                        prev.retried,
+                        current.as_ref(),
+                    ) {
+                        let host = self.host_for(&checkout_id, &path)?;
+                        if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                            self.outbound.record_delete_dir_retry(
+                                &checkout_id,
+                                path.clone(),
+                                DirCasBasis {
+                                    basis: new_basis,
+                                    mode: prev.mode,
+                                    retried: true,
+                                },
+                            );
+                            let mut msgs = vec![ProtocolMessage::Delete {
+                                checkout_id,
+                                path,
+                                basis: new_basis,
+                            }];
+                            msgs.extend(self.pump_outbound_to_pending()?);
+                            return Ok(HandlePlan::Reply(Reply::Send(msgs)));
+                        }
+                    }
+                }
                 if current.is_none() {
                     let host = self.host_for(&checkout_id, &path)?;
                     if meta::still_present(&host).map_err(SlaveError::io(&host))? {

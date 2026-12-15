@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use crate::hash::ContentHash;
+use crate::hash::{ContentHash, FileNode};
 use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
@@ -77,6 +77,13 @@ fn announce_lock(kind: EntryKind) -> LockKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DirCasBasis {
+    pub(super) basis: FileNode,
+    pub(super) mode: u32,
+    pub(super) retried: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OutboundOp {
     Hashing {
         path: CanonicalPath,
@@ -89,12 +96,14 @@ enum OutboundOp {
     Delete {
         root: CanonicalPath,
         remaining: HashSet<CanonicalPath>,
+        dir_bases: HashMap<CanonicalPath, DirCasBasis>,
     },
     Rename {
         from: CanonicalPath,
         to: CanonicalPath,
         from_accepted: bool,
         to_accepted: bool,
+        from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
 }
 
@@ -122,10 +131,13 @@ struct Claim {
 pub(super) enum RejectedClaim {
     None,
     Announce,
-    Delete,
+    Delete {
+        dir_basis: Option<DirCasBasis>,
+    },
     Rename {
         from: CanonicalPath,
         to: CanonicalPath,
+        from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
 }
 
@@ -254,10 +266,48 @@ impl OutboundState {
         checkout_id: &str,
         root: CanonicalPath,
         remaining: HashSet<CanonicalPath>,
+        dir_bases: HashMap<CanonicalPath, DirCasBasis>,
     ) {
         if !remaining.is_empty() {
-            self.push_claim(checkout_id, OutboundOp::Delete { root, remaining });
+            self.push_claim(
+                checkout_id,
+                OutboundOp::Delete {
+                    root,
+                    remaining,
+                    dir_bases,
+                },
+            );
         }
+    }
+
+    pub(super) fn record_delete_dir_retry(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+        dir_basis: DirCasBasis,
+    ) {
+        for claim in &mut self.claims {
+            if claim.checkout_id != checkout_id {
+                continue;
+            }
+            if let OutboundOp::Delete {
+                root,
+                remaining,
+                dir_bases,
+            } = &mut claim.op
+            {
+                if root.covers(&path) {
+                    remaining.insert(path.clone());
+                    dir_bases.insert(path, dir_basis);
+                    return;
+                }
+            }
+        }
+        let mut remaining = HashSet::with_capacity(1);
+        remaining.insert(path.clone());
+        let mut dir_bases = HashMap::with_capacity(1);
+        dir_bases.insert(path.clone(), dir_basis);
+        self.record_delete(checkout_id, path, remaining, dir_bases);
     }
 
     pub(super) fn record_rename(
@@ -265,6 +315,7 @@ impl OutboundState {
         checkout_id: &str,
         from: CanonicalPath,
         to: CanonicalPath,
+        from_dir: Option<(DirCasBasis, FileMetadata)>,
     ) {
         self.push_claim(
             checkout_id,
@@ -273,6 +324,7 @@ impl OutboundState {
                 to,
                 from_accepted: false,
                 to_accepted: false,
+                from_dir,
             },
         );
     }
@@ -334,8 +386,13 @@ impl OutboundState {
                     *to_accepted = true;
                     *from_accepted
                 }
-                OutboundOp::Delete { remaining, .. } if !is_some && remaining.contains(path) => {
+                OutboundOp::Delete {
+                    remaining,
+                    dir_bases,
+                    ..
+                } if !is_some && remaining.contains(path) => {
                     remaining.remove(path);
+                    dir_bases.remove(path);
                     remaining.is_empty()
                 }
                 OutboundOp::Announce { path: p, .. } if is_some && p == path => true,
@@ -358,20 +415,31 @@ impl OutboundState {
                 continue;
             }
             match &mut claim.op {
-                OutboundOp::Rename { from, to, .. } if from == path || to == path => {
+                OutboundOp::Rename {
+                    from,
+                    to,
+                    from_dir,
+                    ..
+                } if from == path || to == path => {
                     let rejected = RejectedClaim::Rename {
                         from: from.clone(),
                         to: to.clone(),
+                        from_dir: from_dir.take(),
                     };
                     self.claims.remove(i);
                     return rejected;
                 }
-                OutboundOp::Delete { remaining, .. } if remaining.contains(path) => {
+                OutboundOp::Delete {
+                    remaining,
+                    dir_bases,
+                    ..
+                } if remaining.contains(path) => {
                     remaining.remove(path);
+                    let dir_basis = dir_bases.remove(path);
                     if remaining.is_empty() {
                         self.claims.remove(i);
                     }
-                    return RejectedClaim::Delete;
+                    return RejectedClaim::Delete { dir_basis };
                 }
                 OutboundOp::Announce { path: p, .. } if p == path => {
                     self.claims.remove(i);
@@ -875,7 +943,7 @@ mod tests {
     #[test]
     fn rename_claim_waits_for_both_accepts() {
         let mut state = OutboundState::new();
-        state.record_rename("src", p("/src/a"), p("/src/b"));
+        state.record_rename("src", p("/src/a"), p("/src/b"), None);
         assert_eq!(state.rename_count(), 1);
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
@@ -897,12 +965,13 @@ mod tests {
             "src",
             p("/src/d"),
             HashSet::from([p("/src/d/a"), p("/src/d/b"), p("/src/d")]),
+            HashMap::new(),
         );
         assert!(state.is_blocked("src", &p("/src/d/new"), LockKind::Point));
 
         assert_eq!(
             state.on_cas_reject("src", &p("/src/d/a")),
-            RejectedClaim::Delete
+            RejectedClaim::Delete { dir_basis: None }
         );
         assert!(
             state.is_blocked("src", &p("/src/d/b"), LockKind::Point),

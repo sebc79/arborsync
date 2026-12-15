@@ -13,6 +13,8 @@ use crate::protocol::{
     BulkEncoding, BulkHeader, MAX_CONTROL_FRAME, ProtocolMessage, encode_control,
 };
 
+pub use crate::apply::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan};
+
 pub const MIN_DELTA_BASIS: u64 = 4096;
 
 /// Copia's default block size (`SyncConfig::default().block_size`).
@@ -322,13 +324,13 @@ pub fn prepare_fulfill_host(
     };
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return missing(),
+        Err(err) if meta::is_absent_err(&err) => return missing(),
         Err(err) => return Err(err),
     };
     if md.file_type().is_symlink() {
         let target = match fs::read_link(host) {
             Ok(target) => target,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return missing(),
+            Err(err) if meta::is_absent_err(&err) => return missing(),
             Err(err) => return Err(err),
         };
         let bytes = target.as_os_str().as_bytes().to_vec();

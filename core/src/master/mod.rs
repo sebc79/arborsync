@@ -31,6 +31,7 @@ use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
 use crate::protocol::ProtocolMessage;
 use crate::recovery::EpochId;
+use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, PreparedFulfill, SignatureJob};
@@ -131,41 +132,12 @@ impl MasterError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CasDecision {
-    Accept,
-    Reject { current: Option<FileMetadata> },
-}
-
-/// Pure CAS check. `new_kind` is `None` for a delete.
-pub fn decide_cas(
-    current: Option<&FileMetadata>,
-    basis: Option<FileNode>,
-    new_kind: Option<EntryKind>,
-) -> CasDecision {
-    let reject = || CasDecision::Reject {
-        current: current.cloned(),
-    };
-    match (current, basis) {
-        (None, None) if new_kind.is_some() => CasDecision::Accept,
-        (Some(live), Some(basis)) => {
-            if file_node(live) != basis {
-                reject()
-            } else {
-                CasDecision::Accept
-            }
-        }
-        _ => reject(),
-    }
-}
+pub use crate::rules::{CasDecision, decide_cas};
 
 enum Fanout {
     Announce {
         new: FileMetadata,
         basis: Option<FileNode>,
-    },
-    Remove {
-        basis: FileNode,
     },
     Rename {
         from: CanonicalPath,
@@ -182,11 +154,6 @@ impl Fanout {
                 checkout_id,
                 path: path.clone(),
                 new: new.clone(),
-                basis: *basis,
-            },
-            Self::Remove { basis } => ProtocolMessage::Delete {
-                checkout_id,
-                path: path.clone(),
                 basis: *basis,
             },
             Self::Rename {
@@ -1073,7 +1040,7 @@ impl Master {
         };
         let trash = apply::trash_live(&self.central_root, &path)?;
         let committed = self
-            .commit_delete(&origin, &path, &previous, &authority)
+            .commit_remove(&origin, &path, &previous)
             .and_then(|()| match &authority {
                 WriteAuthority::Recovery { prefix, .. } => self.bump_recovery_writes(prefix),
                 WriteAuthority::SteadyCas { .. } => Ok(()),
@@ -1098,73 +1065,104 @@ impl Master {
         })
     }
 
-    fn commit_delete(
+    fn has_descendant_delete_interest(&self, origin: &Origin, path: &CanonicalPath) -> bool {
+        self.roster.interested_under(path).iter().any(|key| {
+            !origin.committed(key)
+                && self.roster.central_of(key).is_some_and(|central| {
+                    route_delete_fanout(central, path) == DeleteFanoutRoute::DeleteDescendants
+                })
+        })
+    }
+
+    fn commit_remove(
         &mut self,
         origin: &Origin,
         path: &CanonicalPath,
         previous: &FileMetadata,
-        authority: &WriteAuthority,
     ) -> Result<(), MasterError> {
-        if !matches!(authority, WriteAuthority::Recovery { .. }) || !previous.is_dir() {
-            return self.commit(origin, path, None, Some(previous));
-        }
         self.drop_pending_under(path);
-        let narrower_keys: Vec<InterestKey> = self
-            .roster
-            .interested_under(path)
-            .into_iter()
-            .filter(|key| !origin.committed(key))
-            .collect();
-        let narrower_entries = if narrower_keys.is_empty() {
-            Vec::new()
-        } else {
+        let keys = self.delete_interest_keys(path, previous.is_dir());
+        let need_descendants =
+            previous.is_dir() && self.has_descendant_delete_interest(origin, path);
+        let descendants = if need_descendants {
             let mut entries = self
                 .store
                 .range_meta(&CheckoutId::master(), path)
                 .map_err(MasterError::index)?;
             entries.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
             entries
+        } else {
+            Vec::new()
         };
 
         self.write_index(path, None, index::LastSynced::AdoptLeaf)?;
+        self.fanout_remove(origin, path, previous, &keys, &descendants);
+        Ok(())
+    }
 
-        let basis = file_node(previous);
-        for key in self.roster.interested(path) {
-            if origin.committed(&key) {
-                continue;
-            }
-            if self.roster.central_of(&key).is_some_and(|c| c != path) {
-                self.roster.push(
-                    &key,
-                    ProtocolMessage::Delete {
-                        checkout_id: key.checkout.as_str().to_string(),
-                        path: path.clone(),
-                        basis,
-                    },
-                );
-            }
-        }
-        for key in narrower_keys {
-            let Some(central) = self.roster.central_of(&key).cloned() else {
-                continue;
-            };
-            for (entry_path, entry_meta) in &narrower_entries {
-                if central.covers(entry_path)
-                    && entry_path != &central
-                    && !path_is_reserved(&central, entry_path)
-                {
-                    self.roster.push(
-                        &key,
-                        ProtocolMessage::Delete {
-                            checkout_id: key.checkout.as_str().to_string(),
-                            path: entry_path.clone(),
-                            basis: file_node(entry_meta),
-                        },
-                    );
+    fn delete_interest_keys(&self, path: &CanonicalPath, is_dir: bool) -> Vec<InterestKey> {
+        let mut keys = self.roster.interested(path);
+        if is_dir {
+            let mut seen: HashSet<InterestKey> = keys.iter().cloned().collect();
+            for key in self.roster.interested_under(path) {
+                if seen.insert(key.clone()) {
+                    keys.push(key);
                 }
             }
         }
-        Ok(())
+        keys
+    }
+
+    fn fanout_remove(
+        &mut self,
+        origin: &Origin,
+        path: &CanonicalPath,
+        previous: &FileMetadata,
+        keys: &[InterestKey],
+        descendants: &[(CanonicalPath, FileMetadata)],
+    ) {
+        let basis = file_node(previous);
+        for key in keys {
+            if origin.committed(key) {
+                continue;
+            }
+            let Some(central) = self.roster.central_of(key).cloned() else {
+                continue;
+            };
+            let checkout_id = key.checkout.as_str().to_string();
+            match route_delete_fanout(&central, path) {
+                DeleteFanoutRoute::DeletePath => {
+                    self.roster.push(
+                        key,
+                        ProtocolMessage::Delete {
+                            checkout_id,
+                            path: path.clone(),
+                            basis,
+                        },
+                    );
+                }
+                DeleteFanoutRoute::DeleteDescendants => {
+                    if previous.is_dir() {
+                        for (entry_path, entry_meta) in descendants {
+                            if central.covers(entry_path)
+                                && entry_path != &central
+                                && !path_is_reserved(&central, entry_path)
+                            {
+                                self.roster.push(
+                                    key,
+                                    ProtocolMessage::Delete {
+                                        checkout_id: checkout_id.clone(),
+                                        path: entry_path.clone(),
+                                        basis: file_node(entry_meta),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                DeleteFanoutRoute::Skip => {}
+            }
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -1347,23 +1345,22 @@ impl Master {
         new: Option<&FileMetadata>,
         previous: Option<&FileMetadata>,
     ) -> Result<(), MasterError> {
-        if new.is_none() {
-            self.drop_pending_under(path);
+        match (new, previous) {
+            (Some(new), previous) => {
+                self.write_index(path, Some(new), index::LastSynced::AdoptLeaf)?;
+                let payload = Fanout::Announce {
+                    new: new.clone(),
+                    basis: previous.map(file_node),
+                };
+                self.fanout(origin, path, &payload);
+                Ok(())
+            }
+            (None, Some(previous)) => self.commit_remove(origin, path, previous),
+            (None, None) => {
+                self.drop_pending_under(path);
+                self.write_index(path, None, index::LastSynced::AdoptLeaf)
+            }
         }
-        self.write_index(path, new, index::LastSynced::AdoptLeaf)?;
-
-        let payload = match (new, previous) {
-            (Some(new), previous) => Fanout::Announce {
-                new: new.clone(),
-                basis: previous.map(file_node),
-            },
-            (None, Some(previous)) => Fanout::Remove {
-                basis: file_node(previous),
-            },
-            (None, None) => return Ok(()),
-        };
-        self.fanout(origin, path, &payload);
-        Ok(())
     }
 
     fn index_ancestors(&mut self, path: &CanonicalPath) -> Result<(), MasterError> {

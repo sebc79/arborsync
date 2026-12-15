@@ -78,6 +78,7 @@ dependencies = [
  "log",
  "notify",
  "notify-debouncer-full",
+ "serde",
  "tempfile",
  "tokio",
  "toml",

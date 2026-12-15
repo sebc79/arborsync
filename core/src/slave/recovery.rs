@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::path::Path;
 
 use crate::config::LoadedSlave;
@@ -870,7 +869,7 @@ fn path_has_non_reserved_entries(
     let host = canonical_to_host(local, &relative);
     let md = match fs::symlink_metadata(&host) {
         Ok(md) => md,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if crate::meta::is_absent_err(&err) => return Ok(false),
         Err(err) => return Err(SlaveError::io(&host)(err)),
     };
     if !md.file_type().is_dir() {

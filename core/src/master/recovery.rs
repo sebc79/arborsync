@@ -13,6 +13,7 @@ use crate::recovery::{
     MasterRecoveryView, RecoveryClaim, RecoveryEntry, RecoveryPhaseView, SealedEpoch,
     SlaveConvergenceView, SlaveEpochRecord, prefixes_overlap, unix_now, valid_token,
 };
+use crate::rules::roots_match_for_checkout;
 use crate::storage::{CheckoutId, RedbStorage};
 
 use super::roster::{CheckoutName, SlaveId};
@@ -584,8 +585,7 @@ impl Master {
             .find(|(_, m)| m.epoch_id() == epoch_id)
             .map(|(p, m)| (p.clone(), m.clone()))
         else {
-            let matched =
-                index::roots_match_for_checkout(&session.central, &path, root, master_root);
+            let matched = roots_match_for_checkout(&session.central, &path, root, master_root);
             return Ok(Reply::Send(root_ack(matched)));
         };
 
@@ -617,7 +617,7 @@ impl Master {
             MasterRecoveryMark::Replacing { .. } => Ok(Reply::Send(root_ack(false))),
             MasterRecoveryMark::Sealed(sealed) => {
                 if !rescan_complete
-                    || !index::roots_match_for_checkout(&session.central, &path, root, master_root)
+                    || !roots_match_for_checkout(&session.central, &path, root, master_root)
                 {
                     return Ok(Reply::Send(root_ack(false)));
                 }

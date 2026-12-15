@@ -9,7 +9,7 @@ use crate::meta::{self, FileMetadata, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::ProtocolMessage;
 
-use super::outbound::DirtyMode;
+use super::outbound::{DirCasBasis, DirtyMode};
 use super::recovery::OutboundMode;
 use super::{HandlePlan, RenameAction, Reply, Slave, SlaveError, decide_rename, is_reserved};
 
@@ -208,8 +208,18 @@ impl Slave {
         let ck = self.checkout(checkout_id)?.id.clone();
         self.index_ancestors(checkout_id, &to, index::LastSynced::Keep)?;
         self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
+        let from_dir = from_prev.is_dir().then(|| {
+            (
+                DirCasBasis {
+                    basis: from_basis,
+                    mode: from_prev.mode(),
+                    retried: false,
+                },
+                found.clone(),
+            )
+        });
         self.outbound
-            .record_rename(checkout_id, from.clone(), to.clone());
+            .record_rename(checkout_id, from.clone(), to.clone(), from_dir);
         if from_present {
             self.outbound
                 .mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);

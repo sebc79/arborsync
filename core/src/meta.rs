@@ -191,8 +191,10 @@ pub(crate) enum PathPresence {
     Unreadable,
 }
 
-fn is_absent_err(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR)
+pub(crate) fn is_absent_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || err.kind() == io::ErrorKind::NotADirectory
+        || err.raw_os_error() == Some(libc::ENOTDIR)
 }
 
 pub(crate) fn probe_presence(host: &Path) -> io::Result<PathPresence> {
@@ -236,7 +238,7 @@ fn mtime_ns(md: &fs::Metadata) -> i64 {
 }
 
 pub(crate) fn is_missing_or_non_regular(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::NotFound
+    is_absent_err(err)
         || err.kind() == io::ErrorKind::InvalidInput
         || matches!(
             err.raw_os_error(),
@@ -318,7 +320,7 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
                         hash_bytes(bytes),
                     )));
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
+                Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     log::warn!("skipping {}: permission denied", host.display());
                     return Ok(Collected::Skipped);
@@ -349,7 +351,7 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
 
         let (mut file, fmd) = match open_regular_nofollow(host) {
             Ok(pair) => pair,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Collected::Absent),
+            Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok(Collected::Skipped);
@@ -438,7 +440,7 @@ pub fn inspect_for_hash(
                     hash_bytes(bytes),
                 )))
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Inspected::Absent),
+            Err(err) if is_absent_err(&err) => Ok(Inspected::Absent),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
                 Ok(Inspected::Skipped)

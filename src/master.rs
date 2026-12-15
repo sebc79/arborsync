@@ -1,65 +1,44 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
-use arborsync_core::control::{self, MasterControlReq, MasterControlResp};
-use arborsync_core::hashing::{HashKey, HashNeed};
-use arborsync_core::keys::{format_hex_key, public_from_secret, read_static_key};
+use arborsync_core::control::{MasterControlReq, MasterControlResp};
+use arborsync_core::hashing::HashNeed;
 use arborsync_core::master::{
-    AnnouncePlan, ApplyBulkPlan, FulfillPlan, Master, MasterError, PreparedDelete, Reply,
-    StartRecoveryRequest, reclaim_trash, survey_central,
+    AnnouncePlan, FulfillPlan, Master, MasterError, PreparedDelete, Reply, StartRecoveryRequest,
+    reclaim_trash, survey_central,
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::protocol::ProtocolMessage;
-use arborsync_core::transfer::{PreparedFulfill, SignatureJob};
 use arborsync_core::transport::{
     self, AttemptLimiter, Connection, Incoming, PeerAllowlist, SendStream, TransportError,
-    copy_bulk_body_async, listen_with, read_bulk_header,
+    listen_with,
 };
 use arborsync_core::{LoadedMaster, ReloadError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::actor::Actor;
+use crate::daemon::{
+    self, FulfillSent, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK, MAX_SIGNATURES,
+};
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
 
 const OUTBOX_BACKPRESSURE: usize = 32;
-const MAX_INBOUND_BULK: usize = 16;
 const MAX_OUTBOUND_BULK: usize = 16;
-const MAX_SIGNATURES: usize = 16;
 const MAX_PREAUTH_ACCEPTS: usize = 64;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 type MasterHandle = Actor<Master>;
 
-struct ControlSocketGuard {
-    socket: PathBuf,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ControlSocketGuard {
-    fn drop(&mut self) {
-        self.task.abort();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTypeExt;
-            if let Ok(meta) = std::fs::symlink_metadata(&self.socket) {
-                if meta.file_type().is_socket() {
-                    let _ = std::fs::remove_file(&self.socket);
-                }
-            }
-        }
-    }
-}
-
 struct SessionEntry {
     slave_id: String,
-    replaced: tokio::sync::watch::Sender<bool>,
+    replaced: watch::Sender<bool>,
     conn: Option<Connection>,
 }
 
@@ -80,30 +59,21 @@ struct SessionTable {
 
 impl SessionTable {
     fn can_admit(&self, slave_id: &str, max_connections: usize) -> bool {
-        self.active_by_slave.contains_key(slave_id)
-            || self.active_by_slave.len() < max_connections
+        self.active_by_slave.contains_key(slave_id) || self.active_by_slave.len() < max_connections
     }
 
     fn register(
         &mut self,
         session_id: u64,
         slave_id: String,
-        replaced: tokio::sync::watch::Sender<bool>,
+        replaced: watch::Sender<bool>,
         conn: Option<Connection>,
     ) {
-        self.by_id.insert(
-            session_id,
-            SessionEntry {
-                slave_id: slave_id.clone(),
-                replaced,
-                conn,
-            },
-        );
-        if let Some(prev_id) = self.active_by_slave.insert(slave_id, session_id) {
-            if prev_id != session_id {
-                if let Some(previous) = self.by_id.get(&prev_id) {
-                    previous.close(b"replaced");
-                }
+        let entry = SessionEntry { slave_id: slave_id.clone(), replaced, conn };
+        self.by_id.insert(session_id, entry);
+        if let Some(prev) = self.active_by_slave.insert(slave_id, session_id).filter(|&p| p != session_id) {
+            if let Some(previous) = self.by_id.get(&prev) {
+                previous.close(b"replaced");
             }
         }
     }
@@ -117,10 +87,8 @@ impl SessionTable {
     }
 
     fn close_slave(&mut self, slave_id: &str, reason: &[u8]) {
-        if let Some(session_id) = self.active_by_slave.remove(slave_id) {
-            if let Some(entry) = self.by_id.get(&session_id) {
-                entry.close(reason);
-            }
+        if let Some(entry) = self.active_by_slave.remove(slave_id).and_then(|id| self.by_id.get(&id)) {
+            entry.close(reason);
         }
     }
 
@@ -140,18 +108,8 @@ struct SessionGuard {
 }
 
 impl SessionGuard {
-    fn new(
-        sessions: Arc<Mutex<SessionTable>>,
-        master: MasterHandle,
-        session_id: u64,
-        peer: [u8; 32],
-    ) -> Self {
-        Self {
-            sessions,
-            master,
-            session_id,
-            peer,
-        }
+    fn new(sessions: Arc<Mutex<SessionTable>>, master: MasterHandle, session_id: u64, peer: [u8; 32]) -> Self {
+        Self { sessions, master, session_id, peer }
     }
 }
 
@@ -160,35 +118,26 @@ impl Drop for SessionGuard {
         if let Ok(mut table) = self.sessions.lock() {
             table.remove(self.session_id);
         }
-        let session_id = self.session_id;
-        let peer = self.peer;
-        self.master
-            .send(move |st| st.detach_session(session_id, peer));
+        let (session_id, peer) = (self.session_id, self.peer);
+        self.master.send(move |st| st.detach_session(session_id, peer));
     }
 }
 
 pub fn run(config: Option<PathBuf>) -> anyhow::Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(run_async(config))
+    daemon::run_tokio(run_async(config))
 }
 
 async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let (config_path, cfg) = crate::load_master_config(config)?;
     apply_file_log_level(cfg.log_level());
-
-    let secret = read_static_key(cfg.master_key_path())
-        .with_context(|| format!("read {}", cfg.master_key_path().display()))?;
-    let pin = format_hex_key(&public_from_secret(&secret));
-    log::info!("master public key {pin}");
-
+    let secret = daemon::load_static_key(cfg.master_key_path(), "master")?;
     let store = crate::open_db(cfg.db_path(), "index")?;
-    let listen_addr = cfg.listen_addr();
-    let transport_kind = cfg.transport();
-    let max_attempts = cfg.max_connection_attempts_per_minute();
-    let allowlist = PeerAllowlist::new(
-        cfg.slaves()
-            .iter()
-            .flat_map(|acl| acl.public_keys().iter().copied()),
+    let (listen_addr, transport_kind, max_attempts) = (
+        cfg.listen_addr(),
+        cfg.transport(),
+        cfg.max_connection_attempts_per_minute(),
     );
+    let allowlist = PeerAllowlist::new(cfg.slaves().iter().flat_map(|a| a.public_keys().iter().copied()));
 
     let (master, _actor_thread) = Actor::spawn("master-actor", Master::open(cfg, store)?);
     let (socket, mode, workers, workers_spec, central_root, status_every) = master
@@ -204,68 +153,32 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         })
         .await;
 
-    let _control_socket = {
-        let ctrl_master = master.clone();
-        match control::serve_control(socket.clone(), mode, move |req| {
-            handle_master_control(ctrl_master.clone(), req)
-        }) {
-            Ok(task) => Some(ControlSocketGuard { socket, task }),
-            Err(err) => {
-                log::warn!("control socket {}: {err}", socket.display());
-                None
-            }
-        }
-    };
+    let ctrl_master = master.clone();
+    let _control_socket = daemon::spawn_control_socket(socket, mode, move |req| {
+        handle_master_control(ctrl_master.clone(), req)
+    });
     log::info!("tune hashing.workers={workers} from={workers_spec}");
     let endpoint = listen_with(transport_kind, listen_addr, &secret, allowlist.clone())?;
     log::info!("master transport {transport_kind}");
-    log::info!(
-        "master watching {} and listening on {}",
-        central_root.display(),
-        endpoint.local_addr()?
-    );
+    log::info!("master watching {} and listening on {}", central_root.display(), endpoint.local_addr()?);
 
     let mut shutdown = crate::Shutdown::install();
-    let (watch_handle, mut watch_control) = watch_channel();
-    let watched = master.clone();
+    let (watch_handle, watch_control) = watch_channel();
     let (hash_tx, hash_rx) = unbounded_channel::<Vec<HashNeed>>();
     let hash_pump = tokio::spawn(run_master_hash_pump(master.clone(), hash_rx));
-    let watch_thread = std::thread::spawn(move || {
-        let mut rescan_on_arm = true;
-        loop {
-            let Some((debounce, rescan_every)) = watched.call_blocking(|st| {
-                (
-                    Duration::from_millis(st.watcher_debounce_ms()),
-                    Duration::from_secs(st.rescan_interval_seconds()),
-                )
-            }) else {
-                return;
-            };
-            match watch_central(
-                &watched,
-                debounce,
-                rescan_every,
-                rescan_on_arm,
-                &mut watch_control,
-                &hash_tx,
-            ) {
-                Ok(WatchCommand::Stop) => return,
-                Ok(WatchCommand::Restart) => {
-                    rescan_on_arm = true;
-                }
-                Err(err) => {
-                    log::warn!("filesystem watcher stopped: {err}");
-                    if watch_control.wait_backoff(Duration::from_secs(1))
-                        == Some(WatchCommand::Stop)
-                    {
-                        return;
-                    }
-                    rescan_on_arm = true;
-                    log::warn!("rescanning and re-arming");
-                }
-            }
-        }
-    });
+    let watched = master.clone();
+    let watch_thread = daemon::spawn_watch_thread(
+        master.clone(),
+        true,
+        "filesystem watcher stopped".into(),
+        true,
+        watch_control,
+        |st| (Duration::from_millis(st.watcher_debounce_ms()), Duration::from_secs(st.rescan_interval_seconds())),
+        || false,
+        move |debounce, rescan_every, rescan_on_arm, ctrl| {
+            watch_central(&watched, debounce, rescan_every, rescan_on_arm, ctrl, &hash_tx)
+        },
+    );
 
     let limiter = Arc::new(Mutex::new(AttemptLimiter::new(max_attempts)));
     let sessions = Arc::new(Mutex::new(SessionTable::default()));
@@ -277,9 +190,7 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
         tokio::select! {
             _ = shutdown.recv() => break,
             incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else {
-                    break;
-                };
+                let Some(incoming) = incoming else { break };
                 let ip = incoming.remote_address().ip();
                 if limiter.lock().expect("limiter").limited(ip, Instant::now()) {
                     incoming.ignore();
@@ -290,35 +201,21 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
                     incoming.ignore();
                     continue;
                 };
-                let master = master.clone();
-                let limiter = limiter.clone();
-                let sessions = sessions.clone();
+                let (m, lim, sess) = (master.clone(), Arc::clone(&limiter), Arc::clone(&sessions));
                 tokio::spawn(async move {
-                    if let Err(err) =
-                        accept_session(incoming, preauth_permit, master.clone(), limiter, sessions)
-                            .await
-                    {
-                        log::warn!("{err:#}");
+                    if let Err(err) = accept_session(incoming, preauth_permit, m.clone(), lim, sess).await {
                         let msg = format!("{err:#}");
-                        master.send(move |st| st.note_status_error(None, msg));
+                        log::warn!("{msg}");
+                        m.send(move |st| st.note_status_error(None, msg));
                     }
                 });
             }
             _ = reload.next() => {
                 reload_master_from_disk(
-                    &config_path,
-                    &master,
-                    &allowlist,
-                    &limiter,
-                    &sessions,
-                    &watch_handle,
-                    &mut status_clock,
-                )
-                .await;
+                    &config_path, &master, &allowlist, &limiter, &sessions, &watch_handle, &mut status_clock,
+                ).await;
             }
-            _ = status_clock.tick() => {
-                emit_master_status(&master).await;
-            }
+            _ = status_clock.tick() => emit_master_status(&master).await,
         }
     }
 
@@ -336,42 +233,17 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn handle_master_control(
-    master: MasterHandle,
-    req: MasterControlReq,
-) -> MasterControlResp {
+async fn handle_master_control(master: MasterHandle, req: MasterControlReq) -> MasterControlResp {
     match req {
-        MasterControlReq::StartRecovery {
-            prefix,
-            source_slave,
-            source_checkout,
-            token,
-            replace,
-        } => {
-            let res = master
-                .call(move |m| {
-                    m.start_recovery(StartRecoveryRequest {
-                        prefix,
-                        source_slave,
-                        source_checkout,
-                        token,
-                        replace,
-                    })
-                })
-                .await;
-            match res {
-                Ok(outcome) => MasterControlResp::Started {
-                    view: outcome.view,
-                    source_already_armed: outcome.source_already_armed,
-                },
+        MasterControlReq::StartRecovery { prefix, source_slave, source_checkout, token, replace } => {
+            let req = StartRecoveryRequest { prefix, source_slave, source_checkout, token, replace };
+            match master.call(move |m| m.start_recovery(req)).await {
+                Ok(out) => MasterControlResp::Started { view: out.view, source_already_armed: out.source_already_armed },
                 Err(err) => MasterControlResp::Error(err.to_string()),
             }
         }
         MasterControlReq::AbortRecovery { prefix, policy } => {
-            let res = master
-                .call(move |m| m.abort_recovery(&prefix, policy))
-                .await;
-            match res {
+            match master.call(move |m| m.abort_recovery(&prefix, policy)).await {
                 Ok(msg) => MasterControlResp::Aborted(msg),
                 Err(err) => MasterControlResp::Error(err.to_string()),
             }
@@ -391,45 +263,21 @@ async fn reload_master_from_disk(
     watch_handle: &WatchHandle,
     status_clock: &mut crate::status::Clock,
 ) {
-    let path_buf = path.to_path_buf();
-    let loaded = tokio::task::spawn_blocking(move || LoadedMaster::load(&path_buf)).await;
-    let next = match loaded {
-        Ok(Ok(cfg)) => cfg,
-        Ok(Err(err)) => {
-            log::warn!("reload {}: {err}", path.display());
-            return;
-        }
-        Err(err) => {
-            log::warn!("reload {}: {err}", path.display());
-            return;
-        }
-    };
-    let next_keys: Vec<[u8; 32]> = next
-        .slaves()
-        .iter()
-        .flat_map(|acl| acl.public_keys().iter().copied())
-        .collect();
+    let Some(next) = daemon::load_config_async(path, LoadedMaster::load).await else { return };
+    let next_keys: Vec<[u8; 32]> = next.slaves().iter().flat_map(|a| a.public_keys().iter().copied()).collect();
     let result = master
         .call(move |st| {
-            let old_debounce = st.watcher_debounce_ms();
-            let old_rescan = st.rescan_interval_seconds();
-            st
-                .reload(next)
-                .map(|plan| (plan, old_debounce, old_rescan))
+            let old = (st.watcher_debounce_ms(), st.rescan_interval_seconds());
+            st.reload(next).map(|plan| (plan, old))
         })
         .await;
     match result {
-        Ok((plan, old_debounce, old_rescan)) => {
+        Ok((plan, (old_debounce, old_rescan))) => {
             allowlist.replace(next_keys);
-            limiter
-                .lock()
-                .expect("limiter")
-                .set_max(plan.max_connection_attempts_per_minute);
+            limiter.lock().expect("limiter").set_max(plan.max_connection_attempts_per_minute);
             apply_file_log_level(&plan.log_level);
             status_clock.set_interval(plan.status_interval_seconds);
-            if plan.watcher_debounce_ms != old_debounce
-                || plan.rescan_interval_seconds != old_rescan
-            {
+            if plan.watcher_debounce_ms != old_debounce || plan.rescan_interval_seconds != old_rescan {
                 watch_handle.restart();
             }
             let mut live = sessions.lock().expect("sessions");
@@ -446,17 +294,101 @@ async fn reload_master_from_disk(
 
 async fn emit_master_status(master: &MasterHandle) {
     let lines = master
-        .call(|st| {
-            let period = st.status_interval_seconds();
-            if period == 0 {
-                Vec::new()
-            } else {
-                st.take_status().lines(period)
-            }
+        .call(|st| match st.status_interval_seconds() {
+            0 => Vec::new(),
+            period => st.take_status().lines(period),
         })
         .await;
     for line in lines {
         log::info!("{line}");
+    }
+}
+
+fn record_failed_attempt(limiter: &Mutex<AttemptLimiter>, ip: IpAddr, detail: &str) {
+    let tag = if limiter.lock().expect("limiter").allow(ip, Instant::now()) { "" } else { "rate-limited " };
+    log::warn!("{tag}{detail} from {ip}");
+}
+
+async fn authenticate_peer(
+    incoming: Incoming,
+    master: &MasterHandle,
+    limiter: &Mutex<AttemptLimiter>,
+) -> Option<(Connection, [u8; 32], String, usize)> {
+    let ip = incoming.remote_address().ip();
+    if limiter.lock().expect("limiter").limited(ip, Instant::now()) {
+        incoming.ignore();
+        return None;
+    }
+    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(TransportError::UnauthorizedPeer)) => {
+            record_failed_attempt(limiter, ip, "unknown static key");
+            return None;
+        }
+        Ok(Err(err)) => {
+            record_failed_attempt(limiter, ip, &format!("handshake failed: {err}"));
+            return None;
+        }
+        Err(_) => {
+            record_failed_attempt(limiter, ip, "handshake timed out");
+            return None;
+        }
+    };
+    let peer = match transport::peer_static_key(&conn) {
+        Ok(peer) => peer,
+        Err(err) => {
+            record_failed_attempt(limiter, ip, &format!("missing static key: {err}"));
+            conn.close(b"missing static key");
+            return None;
+        }
+    };
+    let (slave_id, max_connections) = master
+        .call(move |st| (st.authorize_peer(&peer).map(str::to_owned), st.max_connections() as usize))
+        .await;
+    let Some(slave_id) = slave_id else {
+        record_failed_attempt(limiter, ip, "unknown static key");
+        conn.close(b"unknown static key");
+        return None;
+    };
+    Some((conn, peer, slave_id, max_connections))
+}
+
+async fn race_handshake<T, E: Into<anyhow::Error>>(
+    stop_rx: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+    conn: &Connection,
+    close_reason: &[u8],
+    timeout_msg: &str,
+    mut write_err_rx: Option<&mut UnboundedReceiver<TransportError>>,
+    fut: impl Future<Output = Result<T, E>>,
+) -> anyhow::Result<Option<T>> {
+    tokio::pin!(fut);
+    loop {
+        if *stop_rx.borrow() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return Ok(None);
+                }
+            }
+            Some(err) = async {
+                match write_err_rx.as_deref_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => return Err(err.into()),
+            res = tokio::time::timeout_at(deadline, &mut fut) => match res {
+                Ok(Ok(val)) => return Ok(Some(val)),
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => {
+                    conn.close(close_reason);
+                    anyhow::bail!("{timeout_msg}");
+                }
+            },
+        }
     }
 }
 
@@ -468,74 +400,11 @@ async fn accept_session(
     sessions: Arc<Mutex<SessionTable>>,
 ) -> anyhow::Result<()> {
     let ip = incoming.remote_address().ip();
-    if limiter.lock().expect("limiter").limited(ip, Instant::now()) {
-        incoming.ignore();
-        return Ok(());
-    }
-    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(TransportError::UnauthorizedPeer)) => {
-            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
-            if allowed {
-                log::warn!("unknown static key from {ip}");
-            } else {
-                log::warn!("rate-limited unknown key from {ip}");
-            }
-            return Ok(());
-        }
-        Ok(Err(err)) => {
-            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
-            if allowed {
-                log::warn!("handshake failed from {ip}: {err}");
-            } else {
-                log::warn!("rate-limited handshake failure from {ip}: {err}");
-            }
-            return Ok(());
-        }
-        Err(_) => {
-            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
-            if allowed {
-                log::warn!("handshake timed out from {ip}");
-            } else {
-                log::warn!("rate-limited handshake timeout from {ip}");
-            }
-            return Ok(());
-        }
-    };
-    let peer = match transport::peer_static_key(&conn) {
-        Ok(peer) => peer,
-        Err(err) => {
-            let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
-            if allowed {
-                log::warn!("missing static key from {ip}: {err}");
-            } else {
-                log::warn!("rate-limited missing static key from {ip}");
-            }
-            conn.close(b"missing static key");
-            return Ok(());
-        }
-    };
-    let (slave_id, max_connections) = master
-        .call(move |st| {
-            (
-                st.authorize_peer(&peer).map(str::to_owned),
-                st.max_connections() as usize,
-            )
-        })
-        .await;
-    let Some(slave_id) = slave_id else {
-        let allowed = limiter.lock().expect("limiter").allow(ip, Instant::now());
-        if allowed {
-            log::warn!("unknown static key from {ip}");
-        } else {
-            log::warn!("rate-limited unknown key from {ip}");
-        }
-        conn.close(b"unknown static key");
+    let Some((conn, peer, slave_id, max_connections)) = authenticate_peer(incoming, &master, &limiter).await else {
         return Ok(());
     };
-
     let session_id = conn.stable_id();
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     let _session_guard = {
         let mut live = sessions.lock().expect("sessions");
         if !live.can_admit(&slave_id, max_connections) {
@@ -546,39 +415,22 @@ async fn accept_session(
         SessionGuard::new(Arc::clone(&sessions), master.clone(), session_id, peer)
     };
 
-    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let (mut send, mut recv) = loop {
-        if *stop_rx.borrow() {
-            return Ok(());
-        }
-        tokio::select! {
-            biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    return Ok(());
-                }
-            }
-            res = tokio::time::timeout_at(handshake_deadline, transport::accept_control(&conn)) => {
-                match res {
-                    Ok(Ok(streams)) => break streams,
-                    Ok(Err(err)) => return Err(err.into()),
-                    Err(_) => {
-                        conn.close(b"handshake timeout");
-                        anyhow::bail!("control stream accept timed out for {slave_id}");
-                    }
-                }
-            }
-        }
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let Some((mut send, mut recv)) = race_handshake(
+        &mut stop_rx, deadline, &conn, b"handshake timeout",
+        &format!("control stream accept timed out for {slave_id}"),
+        None,
+        transport::accept_control(&conn),
+    ).await? else {
+        return Ok(());
     };
+
     let (write_tx, mut write_rx) = unbounded_channel::<Vec<ProtocolMessage>>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
     let outbox_notify = Arc::new(Notify::new());
-    let outbox_for_actor = Arc::clone(&outbox_notify);
+    let notify_actor = Arc::clone(&outbox_notify);
     let reask_every = master
-        .call(move |st| {
-            st.arm_session_notifies(session_id, outbox_for_actor);
-            st.reask_interval()
-        })
+        .call(move |st| { st.arm_session_notifies(session_id, notify_actor); st.reask_interval() })
         .await;
     let writer_master = master.clone();
     tokio::spawn(async move {
@@ -599,6 +451,7 @@ async fn accept_session(
             }
         }
     });
+
     let reask_sleep = tokio::time::sleep(reask_every);
     tokio::pin!(reask_sleep);
     let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
@@ -606,164 +459,54 @@ async fn accept_session(
     let sig_sem = Arc::new(Semaphore::new(MAX_SIGNATURES));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     let drive = SessionDrive {
-        master: &master,
-        session_id,
-        peer,
-        slave_id: &slave_id,
-        conn: &conn,
-        write_tx: &write_tx,
-        limiter: &limiter,
-        ip,
-        outbound_bulk_sem: &outbound_bulk_sem,
-        sig_sem: &sig_sem,
-        stop_rx: stop_rx.clone(),
+        master: &master, session_id, peer, slave_id: &slave_id, conn: &conn,
+        write_tx: &write_tx, limiter: &limiter, ip,
+        outbound_bulk_sem: &outbound_bulk_sem, sig_sem: &sig_sem, stop_rx: stop_rx.clone(),
     };
-    loop {
-        if *stop_rx.borrow() {
-            return Ok(());
-        }
-        let frame = tokio::select! {
-            biased;
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    return Ok(());
-                }
-                continue;
-            }
-            Some(err) = write_err_rx.recv() => return Err(err.into()),
-            res = tokio::time::timeout_at(handshake_deadline, transport::read_frame(&mut recv)) => {
-                match res {
-                    Ok(frame) => frame,
-                    Err(_) => {
-                        conn.close(b"subscribe timeout");
-                        anyhow::bail!("initial Subscribe timed out for {slave_id}");
-                    }
-                }
-            }
-        };
-        let msg = frame?;
-        if !matches!(msg, ProtocolMessage::Subscribe { .. }) {
-            conn.close(b"expected subscribe");
-            anyhow::bail!("expected Subscribe from {slave_id}");
-        }
-        if drive.drive_control(msg).await? {
-            return Ok(());
-        }
-        break;
+
+    let Some(first_msg) = race_handshake(
+        &mut stop_rx, deadline, &conn, b"subscribe timeout",
+        &format!("initial Subscribe timed out for {slave_id}"),
+        Some(&mut write_err_rx),
+        transport::read_frame(&mut recv),
+    ).await? else {
+        return Ok(());
+    };
+    if !matches!(first_msg, ProtocolMessage::Subscribe { .. }) {
+        conn.close(b"expected subscribe");
+        anyhow::bail!("expected Subscribe from {slave_id}");
+    }
+    if drive.drive_control(first_msg).await? {
+        return Ok(());
     }
     drop(preauth_permit);
+
     loop {
         if *stop_rx.borrow() {
             break;
         }
         tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    break;
-                }
-            }
-            frame = transport::read_frame(&mut recv) => {
-                let msg = frame?;
-                if drive.drive_control(msg).await? {
-                    break;
-                }
-            }
+            _ = stop_rx.changed() => if *stop_rx.borrow() { break },
+            frame = transport::read_frame(&mut recv) => if drive.drive_control(frame?).await? { break },
             incoming = transport::accept_bulk_with_permit(&conn, &inbound_bulk_sem) => {
-                let (mut recv, permit) = incoming?;
-                let master_bg = master.clone();
-                bulk_in.spawn(async move {
-                    let _permit = permit;
-                    let header = read_bulk_header(&mut recv).await?;
-                    let header_for_prep = header.clone();
-                    let plan = master_bg
-                        .call(move |st| {
-                            st.begin_apply_bulk(peer, header_for_prep.size);
-                            st.prepare_apply_bulk(peer, header_for_prep)
-                        })
-                        .await?;
-                    let reply = match plan {
-                        ApplyBulkPlan::Done(reply) => {
-                            copy_bulk_body_async(&mut recv, header.size, &mut tokio::io::sink())
-                                .await?;
-                            master_bg
-                                .call(move |st| {
-                                    st.end_apply_bulk(peer, &reply);
-                                    reply
-                                })
-                                .await
-                        }
-                        ApplyBulkPlan::Reconstruct(job) => {
-                            let cancel_key =
-                                (peer, header.checkout_id.clone(), header.path.clone());
-                            let outcome = match transport::receive_bulk_outcome(
-                                &mut recv,
-                                header.size,
-                                job,
-                            )
-                            .await
-                            {
-                                Ok(outcome) => outcome,
-                                Err(err) => {
-                                    master_bg.send(move |st| {
-                                        st.cancel_apply_bulk(&cancel_key);
-                                    });
-                                    return Err(err.into());
-                                }
-                            };
-                            master_bg
-                                .call(move |st| {
-                                    let reply = st.finish_apply_bulk(peer, outcome)?;
-                                    st.end_apply_bulk(peer, &reply);
-                                    Ok::<_, MasterError>(reply)
-                                })
-                                .await?
-                        }
-                    };
-                    Ok(reply)
-                });
+                let (recv, permit) = incoming?;
+                bulk_in.spawn(daemon::receive_bulk_stream(master.clone(), peer, recv, permit));
             }
             Some(joined) = bulk_in.join_next(), if !bulk_in.is_empty() => {
-                let reply = joined
-                    .map_err(|err| anyhow::anyhow!("master bulk task join: {err}"))??;
-                if drive.dispatch(reply).await? {
-                    break;
-                }
+                let reply = joined.map_err(|err| anyhow::anyhow!("master bulk task join: {err}"))??;
+                if drive.dispatch(reply).await? { break }
             }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
-            _ = outbox_notify.notified() => {
-                flush_outbox(&master, peer, &write_tx).await?;
-            }
+            _ = outbox_notify.notified() => flush_outbox(&master, peer, &write_tx).await?,
             _ = &mut reask_sleep => {
                 let (jobs, next_every) = master
-                    .call(move |st| {
-                        (
-                            st.plan_reask_idle(peer, Instant::now()),
-                            st.reask_interval(),
-                        )
-                    })
+                    .call(move |st| (st.plan_reask_idle(peer, Instant::now()), st.reask_interval()))
                     .await;
-                reask_sleep
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + next_every);
-                if !jobs.is_empty() {
-                    let write_tx = write_tx.clone();
-                    let sem = sig_sem.clone();
-                    tokio::spawn(async move {
-                        let Ok(_permit) = sem.acquire_owned().await else {
-                            return;
-                        };
-                        match tokio::task::spawn_blocking(move || {
-                            jobs.into_iter().map(SignatureJob::build).collect::<Vec<_>>()
-                        })
-                        .await
-                        {
-                            Ok(asks) => {
-                                let _ = enqueue_control(&write_tx, asks);
-                            }
-                            Err(err) => log::warn!("master reask signature join: {err}"),
-                        }
-                    });
-                }
+                reask_sleep.as_mut().reset(tokio::time::Instant::now() + next_every);
+                let tx = write_tx.clone();
+                daemon::spawn_signature_jobs(&sig_sem, jobs, "master reask signature join", move |asks| {
+                    let _ = enqueue_control(&tx, asks);
+                });
             }
         }
     }
@@ -778,10 +521,10 @@ struct SessionDrive<'a> {
     conn: &'a Connection,
     write_tx: &'a UnboundedSender<Vec<ProtocolMessage>>,
     limiter: &'a Mutex<AttemptLimiter>,
-    ip: std::net::IpAddr,
+    ip: IpAddr,
     outbound_bulk_sem: &'a Arc<Semaphore>,
     sig_sem: &'a Arc<Semaphore>,
-    stop_rx: tokio::sync::watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
 }
 
 struct FulfillGuard {
@@ -797,148 +540,97 @@ impl Drop for FulfillGuard {
 }
 
 impl SessionDrive<'_> {
+    async fn call_live<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Master) -> Result<T, MasterError> + Send + 'static,
+    ) -> anyhow::Result<Option<T>> {
+        let stop_rx = self.stop_rx.clone();
+        Ok(self.master.call(move |m| if *stop_rx.borrow() { Ok(None) } else { f(m).map(Some) }).await?)
+    }
+
     async fn drive_control(&self, msg: ProtocolMessage) -> anyhow::Result<bool> {
         if *self.stop_rx.borrow() {
             return Ok(true);
         }
-        let peer = self.peer;
-        let session_id = self.session_id;
+        let (peer, session_id) = (self.peer, self.session_id);
         match msg {
-            msg @ (ProtocolMessage::FileAnnounce { .. }
-            | ProtocolMessage::RecoveryPush { .. }) => {
-                let stop_rx = self.stop_rx.clone();
-                let plan = self
-                    .master
-                    .call(move |m| {
-                        if *stop_rx.borrow() {
-                            return Ok(None);
-                        }
-                        m.plan_announce(peer, msg).map(Some)
-                    })
-                    .await?;
-                let Some(plan) = plan else {
+            msg @ (ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::RecoveryPush { .. }) => {
+                let Some(plan) = self.call_live(move |m| m.plan_announce(peer, msg)).await? else {
                     return Ok(true);
                 };
                 match plan {
                     AnnouncePlan::Reply(reply) => self.dispatch(reply).await,
                     AnnouncePlan::Signature(job) => {
-                        let write_tx = self.write_tx.clone();
-                        let sem = self.sig_sem.clone();
-                        tokio::spawn(async move {
-                            let Ok(_permit) = sem.acquire_owned().await else {
-                                return;
-                            };
-                            match tokio::task::spawn_blocking(move || job.build()).await {
-                                Ok(msg) => {
-                                    let _ = enqueue_control(&write_tx, vec![msg]);
-                                }
-                                Err(err) => log::warn!("master signature join: {err}"),
-                            }
+                        let tx = self.write_tx.clone();
+                        daemon::spawn_signature_jobs(self.sig_sem, vec![job], "master signature join", move |msgs| {
+                            let _ = enqueue_control(&tx, msgs);
                         });
-                        flush_outbox(self.master, self.peer, self.write_tx).await?;
+                        flush_outbox(self.master, peer, self.write_tx).await?;
                         Ok(false)
                     }
                 }
             }
-            ProtocolMessage::SignatureRequest {
-                checkout_id,
-                path,
-                want_hash,
-                signature,
-            } => {
-                let stop_rx = self.stop_rx.clone();
-                let plan = self
-                    .master
-                    .call(move |st| {
-                        if *stop_rx.borrow() {
-                            return Ok::<_, MasterError>(None);
-                        }
-                        match st.plan_fulfill(peer, checkout_id, path, want_hash, signature)? {
-                            FulfillPlan::Send(out) => Ok(Some((FulfillPlan::Send(out), None))),
-                            job @ FulfillPlan::BulkHost { .. } => {
-                                let fulfill_id = st.begin_fulfill(peer);
-                                Ok(Some((job, Some(fulfill_id))))
-                            }
-                        }
+            ProtocolMessage::SignatureRequest { checkout_id, path, want_hash, signature } => {
+                let Some((plan, fulfill_id)) = self
+                    .call_live(move |st| match st.plan_fulfill(peer, checkout_id, path, want_hash, signature)? {
+                        FulfillPlan::Send(out) => Ok((FulfillPlan::Send(out), None)),
+                        job @ FulfillPlan::BulkHost { .. } => Ok((job, Some(st.begin_fulfill(peer)))),
                     })
-                    .await?;
-                let Some((plan, fulfill_id)) = plan else {
+                    .await?
+                else {
                     return Ok(true);
                 };
                 match plan {
                     FulfillPlan::Send(out) => self.dispatch(Reply::Send(out)).await,
                     job @ FulfillPlan::BulkHost { .. } => {
-                        let conn = self.conn.clone();
-                        let write_tx = self.write_tx.clone();
-                        let master = self.master.clone();
-                        let sem = self.outbound_bulk_sem.clone();
-                        let fulfill_id = fulfill_id.expect("fulfill id");
-                        tokio::spawn(async move {
-                            let _guard = FulfillGuard {
-                                master: master.clone(),
-                                id: fulfill_id,
-                            };
-                            let Ok(_permit) = sem.acquire_owned().await else {
-                                return;
-                            };
-                            match tokio::task::spawn_blocking(move || job.prepare_stream()).await {
-                                Ok(Ok(PreparedFulfill::Bulk(prepared))) => {
-                                    let bytes = prepared.header.size;
-                                    master.send(move |st| st.note_bulk_out(peer, bytes));
-                                    if let Err(err) =
-                                        transport::write_bulk_stream(&conn, prepared).await
-                                    {
-                                        log::warn!("master bulk send: {err:#}");
-                                    }
-                                }
-                                Ok(Ok(PreparedFulfill::Control(out))) => {
-                                    let out_log = out.clone();
-                                    master.send(move |st| st.note_outbound(peer, &out_log));
-                                    if let Err(err) = enqueue_control(&write_tx, vec![out]) {
-                                        log::warn!("master fulfill: {err:#}");
-                                    }
-                                }
-                                Ok(Err(err)) => log::warn!("master fulfill: {err}"),
-                                Err(err) => log::warn!("master fulfill join: {err}"),
-                            }
-                        });
+                        self.spawn_bulk_fulfill(job, fulfill_id.expect("fulfill id"));
                         Ok(false)
                     }
                 }
             }
             msg @ (ProtocolMessage::Delete { .. } | ProtocolMessage::RecoveryDelete { .. }) => {
-                let stop_rx = self.stop_rx.clone();
-                let prepared = self
-                    .master
-                    .call(move |m| {
-                        if *stop_rx.borrow() {
-                            return Ok(None);
-                        }
-                        m.prepare_delete_msg(peer, msg).map(Some)
-                    })
-                    .await?;
-                let Some(prepared) = prepared else {
+                let Some(prepared) = self.call_live(move |m| m.prepare_delete_msg(peer, msg)).await? else {
                     return Ok(true);
                 };
                 self.finish_prepared_delete(prepared).await
             }
             other => {
-                let stop_rx = self.stop_rx.clone();
-                let reply = self
-                    .master
-                    .call(move |m| {
-                        if *stop_rx.borrow() {
-                            return Ok(None);
-                        }
-                        m.handle_session(session_id, peer, other).map(Some)
-                    })
-                    .await?;
-                let Some(reply) = reply else {
+                let Some(reply) = self.call_live(move |m| m.handle_session(session_id, peer, other)).await? else {
                     return Ok(true);
                 };
                 self.dispatch(reply).await
             }
         }
+    }
+
+    fn spawn_bulk_fulfill(&self, job: FulfillPlan, fulfill_id: u64) {
+        let (conn, write_tx, master, sem, peer) = (
+            self.conn.clone(),
+            self.write_tx.clone(),
+            self.master.clone(),
+            Arc::clone(self.outbound_bulk_sem),
+            self.peer,
+        );
+        tokio::spawn(async move {
+            let _guard = FulfillGuard { master: master.clone(), id: fulfill_id };
+            let Ok(_permit) = sem.acquire_owned().await else { return };
+            let master_bytes = master.clone();
+            match daemon::send_prepared_fulfill(
+                &conn,
+                move || job.prepare_stream(),
+                move |bytes| master_bytes.send(move |st| st.note_bulk_out(peer, bytes)),
+            ).await {
+                Ok(FulfillSent::Bulk) => {}
+                Ok(FulfillSent::Control(out)) => {
+                    let out_log = out.clone();
+                    master.send(move |st| st.note_outbound(peer, &out_log));
+                    if let Err(err) = enqueue_control(&write_tx, vec![out]) {
+                        log::warn!("master fulfill: {err:#}");
+                    }
+                }
+                Err(err) => log::warn!("master fulfill: {err:#}"),
+            }
+        });
     }
 
     async fn finish_prepared_delete(&self, prepared: PreparedDelete) -> anyhow::Result<bool> {
@@ -963,59 +655,33 @@ impl SessionDrive<'_> {
         match reply {
             Reply::Hangup { reason, rate_limit } => {
                 if rate_limit {
-                    self.limiter
-                        .lock()
-                        .expect("limiter")
-                        .allow(self.ip, Instant::now());
+                    self.limiter.lock().expect("limiter").allow(self.ip, Instant::now());
                 }
                 log::info!("hangup {}: {reason}", self.slave_id);
-                let session_id = self.session_id;
-                let peer = self.peer;
-                self.master
-                    .call(move |st| st.detach_session(session_id, peer))
-                    .await;
-                Ok(true)
+                let (session_id, peer) = (self.session_id, self.peer);
+                self.master.call(move |st| st.detach_session(session_id, peer)).await;
+                return Ok(true);
             }
-            Reply::Quiet => {
-                flush_outbox(self.master, self.peer, self.write_tx).await?;
-                Ok(false)
-            }
-            Reply::Send(out) => {
-                enqueue_control(self.write_tx, vec![out])?;
-                flush_outbox(self.master, self.peer, self.write_tx).await?;
-                Ok(false)
-            }
-            Reply::SendMany(msgs) => {
-                enqueue_control(self.write_tx, msgs)?;
-                flush_outbox(self.master, self.peer, self.write_tx).await?;
-                Ok(false)
-            }
+            Reply::Quiet => {}
+            Reply::Send(out) => enqueue_control(self.write_tx, vec![out])?,
+            Reply::SendMany(msgs) => enqueue_control(self.write_tx, msgs)?,
             Reply::Bulk(xfer) => {
-                let conn = self.conn.clone();
-                let sem = self.outbound_bulk_sem.clone();
+                let (conn, sem) = (self.conn.clone(), Arc::clone(self.outbound_bulk_sem));
                 tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
-                        return;
-                    };
+                    let Ok(_permit) = sem.acquire_owned().await else { return };
                     if let Err(err) = transport::write_bulk(&conn, &xfer).await {
                         log::warn!("master bulk send: {err:#}");
                     }
                 });
-                flush_outbox(self.master, self.peer, self.write_tx).await?;
-                Ok(false)
             }
         }
+        flush_outbox(self.master, self.peer, self.write_tx).await?;
+        Ok(false)
     }
 }
 
-async fn write_priority(
-    send: &mut SendStream,
-    master: &MasterHandle,
-    peer: [u8; 32],
-) -> Result<(), TransportError> {
-    let Some(priority) = master.try_call(move |st| st.poll_priority(peer)).await else {
-        return Ok(());
-    };
+async fn write_priority(send: &mut SendStream, master: &MasterHandle, peer: [u8; 32]) -> Result<(), TransportError> {
+    let Some(priority) = master.try_call(move |st| st.poll_priority(peer)).await else { return Ok(()) };
     for msg in priority {
         transport::write_frame(send, &msg).await?;
     }
@@ -1036,38 +702,22 @@ async fn flush_outbox(
             pending
         })
         .await;
-    if pending.is_empty() {
-        return Ok(());
-    }
     enqueue_control(write_tx, pending)
 }
 
-fn enqueue_control(
-    write_tx: &UnboundedSender<Vec<ProtocolMessage>>,
-    msgs: Vec<ProtocolMessage>,
-) -> anyhow::Result<()> {
-    if msgs.is_empty() {
-        return Ok(());
-    }
-    write_tx
-        .send(msgs)
-        .map_err(|_| anyhow::anyhow!("control writer closed"))
+fn enqueue_control(write_tx: &UnboundedSender<Vec<ProtocolMessage>>, msgs: Vec<ProtocolMessage>) -> anyhow::Result<()> {
+    if msgs.is_empty() { Ok(()) } else { daemon::send_control(write_tx, msgs) }
 }
 
 fn rescan_off_lock(master: &MasterHandle) -> anyhow::Result<arborsync_core::HashPlan> {
-    let Some((root, store)) = master.call_blocking(|st| {
-        (
-            st.central_root().to_path_buf(),
-            st.storage_handle(),
-        )
-    }) else {
-        anyhow::bail!("master actor stopped");
-    };
+    let (root, store) = master
+        .call_blocking(|st| (st.central_root().to_path_buf(), st.storage_handle()))
+        .ok_or_else(|| anyhow::anyhow!("master actor stopped"))?;
     let walk = survey_central(&root, &store)?;
-    let Some(res) = master.call_blocking(move |st| st.adopt_survey(walk)) else {
-        anyhow::bail!("master actor stopped");
-    };
-    Ok(res?)
+    master
+        .call_blocking(move |st| st.adopt_survey(walk))
+        .ok_or_else(|| anyhow::anyhow!("master actor stopped"))?
+        .map_err(Into::into)
 }
 
 fn watch_central(
@@ -1082,12 +732,7 @@ fn watch_central(
         return Ok(WatchCommand::Stop);
     };
     crate::watch::run_watch_loop(
-        &root,
-        debounce,
-        rescan_every,
-        rescan_on_arm,
-        "watch error, rescanning",
-        control,
+        &root, debounce, rescan_every, rescan_on_arm, "watch error, rescanning", control,
         |host| host_to_canonical(&root, host).ok(),
         |events| {
             let Some(res) = master.call_blocking(move |st| {
@@ -1102,90 +747,35 @@ fn watch_central(
             submit_master_hashes(hash_tx, res?);
             Ok(())
         },
-        || {
-            submit_master_hashes(hash_tx, rescan_off_lock(master)?.hash);
-            Ok(())
-        },
+        || { submit_master_hashes(hash_tx, rescan_off_lock(master)?.hash); Ok(()) },
     )
 }
 
 fn submit_master_hashes(hash_tx: &UnboundedSender<Vec<HashNeed>>, needs: Vec<HashNeed>) {
-    if needs.is_empty() {
-        return;
-    }
-    if hash_tx.send(needs).is_err() {
+    if !needs.is_empty() && hash_tx.send(needs).is_err() {
         log::warn!("master hash pump closed");
     }
 }
 
-async fn run_master_hash_pump(
-    master: MasterHandle,
-    mut needs_rx: UnboundedReceiver<Vec<HashNeed>>,
-) {
+async fn run_master_hash_pump(master: MasterHandle, mut needs_rx: UnboundedReceiver<Vec<HashNeed>>) {
     let mut pump = HashPump::new();
     let mut rx_open = true;
     while rx_open || pump.has_inflight() || pump.queued_len() > 0 {
         tokio::select! {
-            maybe_needs = needs_rx.recv(), if rx_open => {
-                match maybe_needs {
-                    Some(needs) => offer_master_hashes(&master, &mut pump, needs).await,
-                    None => rx_open = false,
-                }
-            }
+            maybe_needs = needs_rx.recv(), if rx_open => match maybe_needs {
+                Some(needs) => daemon::offer_hashes(&master, &mut pump, needs).await,
+                None => rx_open = false,
+            },
             Some(first) = pump.next_done(), if pump.has_inflight() => {
-                pump.absorb_ready(first);
-                kick_master_hashes(&master, &mut pump).await;
-                if let Some(batch) = pump.take_ready_batch() {
-                    let follow = master
-                        .try_call(move |st| st.commit_hashed_batch(batch))
-                        .await;
-                    match follow {
-                        Some(Ok(plan)) => offer_master_hashes(&master, &mut pump, plan.hash).await,
+                if let Some(batch) = daemon::finish_hash_step(&master, &mut pump, first).await {
+                    match master.try_call(move |st| st.commit_hashed_batch(batch)).await {
+                        Some(Ok(plan)) => daemon::offer_hashes(&master, &mut pump, plan.hash).await,
                         Some(Err(err)) => log::warn!("commit hashed batch: {err}"),
                         None => break,
                     }
                 }
             }
         }
-    }
-}
-
-async fn offer_master_hashes(master: &MasterHandle, pump: &mut HashPump, needs: Vec<HashNeed>) {
-    if needs.is_empty() {
-        return;
-    }
-    let Some(cap) = master
-        .try_call(|st| st.tune().hashing_workers().get())
-        .await
-    else {
-        return;
-    };
-    let mut started: Vec<HashKey> = Vec::new();
-    pump.offer(needs, cap, |key| started.push(key.clone()));
-    if !started.is_empty() {
-        master.send(move |st| {
-            for key in &started {
-                st.start_hashed(key);
-            }
-        });
-    }
-}
-
-async fn kick_master_hashes(master: &MasterHandle, pump: &mut HashPump) {
-    let Some(cap) = master
-        .try_call(|st| st.tune().hashing_workers().get())
-        .await
-    else {
-        return;
-    };
-    let mut started: Vec<HashKey> = Vec::new();
-    pump.kick(cap, |key| started.push(key.clone()));
-    if !started.is_empty() {
-        master.send(move |st| {
-            for key in &started {
-                st.start_hashed(key);
-            }
-        });
     }
 }
 
