@@ -144,7 +144,7 @@ Tightening `allowed_prefixes` drops those checkouts from interest and leaves the
 | CAS, fan-out, roster, off-actor seal verify, `MasterStep` | `core/src/master/` |
 | Consolidated `OperationRegistry` (`operations.rs`), outbound scheduler, apply, walk, `SlaveStep` | `core/src/slave/` |
 | Recovery types & local control socket | `core/src/recovery.rs`, `core/src/control.rs` |
-| Streaming `BulkStage`, 4-stage apply tx, 4-state recovery, isolate-first rollback, sidecar | `core/src/apply/` (`mod`, `transaction`, `displacement`, `recovery`, `rollback`, `staging`, `filesystem`, `sidecar`) |
+| Streaming `BulkStage`, 4-stage apply tx, 3-bucket recovery, isolate-first rollback, sidecar | `core/src/apply/` (`mod`, `transaction`, `displacement`, `recovery`, `rollback`, `staging`, `filesystem`, `sidecar`) |
 | Pending bulk tracker (`BulkApplyTracker` O(1) indexes & validated `settle_matching`) | `core/src/bulk_tracker.rs` |
 | `copia` signature, streaming `FulfillJob`, patch | `core/src/transfer.rs` |
 | Status ledger (`idle`/`busy`/`stuck`/`failed`) | `core/src/status.rs` |

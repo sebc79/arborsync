@@ -75,7 +75,7 @@ key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
 7. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
 8. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
 9. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
-10. `committed_mutations` — master & slave: 16-byte random `MutationId` → empty marker written atomically in the index `write_batch` whenever a filesystem mutation creates a durable v2 `.arborsync-tmp/displaced/*.record`, enabling 4-state startup crash recovery (`core/src/apply/recovery.rs`) without resurrecting committed deletes; pruned best-effort after reclaiming/detaching the displaced entry or on startup recovery.
+10. `committed_mutations` — master & slave: 16-byte random `MutationId` → empty marker written atomically in the index `write_batch` whenever a filesystem mutation creates a durable v2 `.arborsync-tmp/displaced/*.record`, enabling 3-bucket crash-restartable startup recovery (`core/src/apply/recovery.rs`) without resurrecting committed deletes or retained conflicts; pruned best-effort after reclaiming/detaching the displaced entry or on startup recovery.
 
 The `u16le` schema prefix on `meta` rows prevents an incompatible encoding change from silently misinterpreting stored rows (`RedbStoreError::UnsupportedMetaSchema`).
 
