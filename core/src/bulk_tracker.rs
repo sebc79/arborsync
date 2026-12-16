@@ -9,7 +9,9 @@ use crate::apply::{ApplyBulkOutcome, VerifiedContent};
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
-use crate::protocol::{BulkHeader, ProtocolMessage, TransferFailure, TransferId};
+use crate::protocol::{
+    BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+};
 
 pub(crate) struct PendingEntry<M> {
     pub transfer_id: TransferId,
@@ -290,6 +292,35 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         let entry = self.waiting.remove(key)?;
         self.unindex_key(key, &entry.checkout_id, &entry.path);
         Some(entry)
+    }
+
+    /// Conditionally settle a tracked pending bulk transfer from an inbound
+    /// `TransferResult`.
+    ///
+    /// Only `TransferOutcome::Failed(_)` is a permitted terminal inbound
+    /// settlement outcome; `Accepted(_)` and `Rejected(_)` are ignored without
+    /// mutating the tracker. The tracked entry's `checkout_id` and `path` must
+    /// match before removal so mismatched results never disturb live transfers
+    /// or secondary indexes.
+    pub(crate) fn settle_matching(
+        &mut self,
+        key: &K,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        outcome: &TransferOutcome,
+    ) -> Option<PendingEntry<M>> {
+        if !matches!(outcome, TransferOutcome::Failed(_)) {
+            return None;
+        }
+        let matches = self
+            .waiting
+            .get(key)
+            .is_some_and(|entry| entry.checkout_id == checkout_id && entry.path == *path);
+        if matches {
+            self.remove(key)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn remove_by_slot(
@@ -940,6 +971,172 @@ mod tests {
         tracker.clear();
         assert_eq!(tracker.len(), 0);
         assert_eq!(tracker.len_for_scope(&peer_c), 0);
+        tracker.assert_index_invariants();
+    }
+
+    #[test]
+    fn tracker_settle_matching_validates_key_checkout_path_and_outcome() {
+        let peer_a = [0xA1; 32];
+        let peer_b = [0xB2; 32];
+        let peer_c = [0xC3; 32];
+        let now = Instant::now();
+        let id1 = TransferId(1);
+        let meta_a = meta_for(b"alpha");
+        let meta_b = meta_for(b"beta");
+
+        let mut tracker: BulkApplyTracker<([u8; 32], TransferId), u32> = BulkApplyTracker::new();
+        tracker.track(
+            (peer_a, id1),
+            id1,
+            "src".into(),
+            p("/src/x"),
+            meta_a.clone(),
+            42,
+            now,
+        );
+        tracker.track(
+            (peer_b, id1),
+            id1,
+            "src".into(),
+            p("/src/x"),
+            meta_b,
+            99,
+            now,
+        );
+        tracker.assert_index_invariants();
+
+        let failed = TransferOutcome::Failed(TransferFailure::MissingHash);
+
+        // Wrong path must not remove or drift indexes.
+        assert!(
+            tracker
+                .settle_matching(&(peer_a, id1), "src", &p("/src/other"), &failed)
+                .is_none()
+        );
+        assert_eq!(tracker.len(), 2);
+        tracker.assert_index_invariants();
+
+        // Wrong checkout must not remove or drift indexes.
+        assert!(
+            tracker
+                .settle_matching(&(peer_a, id1), "bak", &p("/src/x"), &failed)
+                .is_none()
+        );
+        assert_eq!(tracker.len(), 2);
+        tracker.assert_index_invariants();
+
+        // Unknown transfer id and unknown scope must not remove or drift indexes.
+        assert!(
+            tracker
+                .settle_matching(&(peer_a, TransferId(999)), "src", &p("/src/x"), &failed)
+                .is_none()
+        );
+        assert!(
+            tracker
+                .settle_matching(&(peer_c, id1), "src", &p("/src/x"), &failed)
+                .is_none()
+        );
+        assert_eq!(tracker.len(), 2);
+        tracker.assert_index_invariants();
+
+        // Disallowed outcomes (Accepted / Rejected) must not remove even with exact identity.
+        for disallowed in [
+            TransferOutcome::Accepted(None),
+            TransferOutcome::Accepted(Some(crate::merkle::file_node(&meta_a))),
+            TransferOutcome::Rejected(None),
+            TransferOutcome::Rejected(Some(meta_a.clone())),
+        ] {
+            assert!(
+                tracker
+                    .settle_matching(&(peer_a, id1), "src", &p("/src/x"), &disallowed)
+                    .is_none()
+            );
+            assert_eq!(tracker.len(), 2);
+            assert!(tracker.get(&(peer_a, id1)).is_some());
+            tracker.assert_index_invariants();
+        }
+
+        // Exact (key, checkout_id, path, Failed(_)) settles and removes only that entry.
+        let settled = tracker
+            .settle_matching(&(peer_a, id1), "src", &p("/src/x"), &failed)
+            .expect("matching Failed should settle");
+        assert_eq!(settled.transfer_id, id1);
+        assert_eq!(settled.checkout_id, "src");
+        assert_eq!(settled.path, p("/src/x"));
+        assert_eq!(settled.extra, 42);
+        assert!(tracker.get(&(peer_a, id1)).is_none());
+        assert_eq!(tracker.len_for_scope(&peer_a), 0);
+        assert!(tracker.get(&(peer_b, id1)).is_some());
+        assert_eq!(tracker.len(), 1);
+        tracker.assert_index_invariants();
+
+        // Duplicate settlement for the already-settled entry returns None cleanly.
+        assert!(
+            tracker
+                .settle_matching(&(peer_a, id1), "src", &p("/src/x"), &failed)
+                .is_none()
+        );
+        assert_eq!(tracker.len(), 1);
+        tracker.assert_index_invariants();
+    }
+
+    #[test]
+    fn tracker_matching_pending_requires_matching_checkout_path_and_hash() {
+        let body = b"exact-payload";
+        let hash = hash_bytes(body);
+        let id = TransferId(7);
+
+        let mut tracker: BulkApplyTracker<TransferId, ()> = BulkApplyTracker::new();
+        tracker.track(
+            id,
+            id,
+            "src".into(),
+            p("/src/x.txt"),
+            meta_for(body),
+            (),
+            Instant::now(),
+        );
+        tracker.assert_index_invariants();
+
+        let exact = BulkHeader {
+            transfer_id: id,
+            path: p("/src/x.txt"),
+            checkout_id: "src".into(),
+            want_hash: hash,
+            encoding: BulkEncoding::Whole,
+            size: body.len() as u64,
+        };
+        assert!(tracker.matching_pending(&id, &exact).is_some());
+
+        // Same transfer_id and want_hash, wrong checkout_id -> must NOT match.
+        let wrong_checkout = BulkHeader {
+            checkout_id: "bak".into(),
+            ..exact.clone()
+        };
+        assert!(tracker.matching_pending(&id, &wrong_checkout).is_none());
+
+        // Same transfer_id and want_hash, wrong path -> must NOT match.
+        let wrong_path = BulkHeader {
+            path: p("/src/other.txt"),
+            ..exact.clone()
+        };
+        assert!(tracker.matching_pending(&id, &wrong_path).is_none());
+
+        // Same transfer_id, checkout_id, and path, wrong want_hash -> must NOT match.
+        let wrong_hash = BulkHeader {
+            want_hash: hash_bytes(b"different"),
+            ..exact.clone()
+        };
+        assert!(tracker.matching_pending(&id, &wrong_hash).is_none());
+
+        // Mismatched header transfer_id for live key -> must NOT match.
+        let wrong_tid = BulkHeader {
+            transfer_id: TransferId(8),
+            ..exact
+        };
+        assert!(tracker.matching_pending(&id, &wrong_tid).is_none());
+
+        assert_eq!(tracker.len(), 1);
         tracker.assert_index_invariants();
     }
 }

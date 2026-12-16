@@ -1331,16 +1331,26 @@ impl Slave {
             outcome,
         } = result;
 
-        // Inbound transfers only settle remotely on `Failed(_)`; never let an
-        // unexpected `Accepted`/`Rejected` consume or mutate a live inbound op.
-        if matches!(
-            (&outcome, self.operations.get(&id)),
-            (
-                TransferOutcome::Accepted(_) | TransferOutcome::Rejected(_),
-                Some(PendingOperation::Inbound { .. })
-            )
-        ) {
-            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+        // Inbound transfers settle exclusively through `BulkApplyTracker::settle_matching`,
+        // matching `(id, checkout_id, path)` and permitting only `TransferOutcome::Failed(_)`.
+        if matches!(self.operations.get(&id), Some(PendingOperation::Inbound { .. })) {
+            let Some(entry) = self.settle_pending_inbound(id, &checkout_id, &path, &outcome) else {
+                return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+            };
+            let TransferOutcome::Failed(failure) = outcome else {
+                unreachable!("BulkApplyTracker::settle_matching only accepts Failed");
+            };
+            self.remove_pending_pull(&entry.checkout_id, &entry.path);
+            let wiping = matches!(failure, TransferFailure::Wiping);
+            let mut out = if wiping {
+                Vec::new()
+            } else {
+                self.pump_outbound_to_pending()?
+            };
+            if wiping {
+                out.extend(self.maybe_emit_convergence_reports()?);
+            }
+            return Ok(SlaveStep::Reply(Reply::Send(out)));
         }
 
         let Some(op) = self.take_matching_operation(id, &checkout_id, &path) else {
@@ -1348,28 +1358,9 @@ impl Slave {
         };
 
         match (op, outcome) {
-            (
-                PendingOperation::Inbound { checkout_id, path },
-                TransferOutcome::Failed(failure),
-            ) => {
-                let removed = self.remove_consumed_pending_inbound(id);
-                debug_assert!(removed.is_some());
-                self.remove_pending_pull(&checkout_id, &path);
-                let wiping = matches!(failure, TransferFailure::Wiping);
-                let mut out = if wiping {
-                    Vec::new()
-                } else {
-                    self.pump_outbound_to_pending()?
-                };
-                if wiping {
-                    out.extend(self.maybe_emit_convergence_reports()?);
-                }
-                Ok(SlaveStep::Reply(Reply::Send(out)))
+            (PendingOperation::Inbound { .. }, _) => {
+                unreachable!("PendingOperation::Inbound settled via BulkApplyTracker::settle_matching")
             }
-            (
-                PendingOperation::Inbound { .. },
-                TransferOutcome::Accepted(_) | TransferOutcome::Rejected(_),
-            ) => unreachable!("non-Failed outcome for Inbound guarded before consume"),
             (op, TransferOutcome::Accepted(node)) => {
                 match op {
                     PendingOperation::Inbound { .. } => unreachable!(),
@@ -2583,6 +2574,32 @@ mod tests {
         assert!(!slave.operations.contains_key(&o1_id));
         assert!(!slave.operations.contains_key(&o2_id));
         assert!(slave.operations.contains_key(&in_id));
+
+        // Mismatched checkout/path and disallowed Accepted/Rejected on live inbound op must be no-ops.
+        for bogus in [
+            ProtocolMessage::transfer_failed(
+                in_id,
+                "src",
+                p("/docs/in.txt"),
+                TransferFailure::MissingHash,
+            ),
+            ProtocolMessage::transfer_failed(
+                in_id,
+                "docs",
+                p("/docs/other.txt"),
+                TransferFailure::MissingHash,
+            ),
+            ProtocolMessage::transfer_accepted(in_id, "docs", p("/docs/in.txt"), None),
+            ProtocolMessage::transfer_rejected(in_id, "docs", p("/docs/in.txt"), None),
+        ] {
+            let Reply::Send(msgs) = slave.handle(bogus).unwrap() else {
+                panic!("expected Reply::Send");
+            };
+            assert!(msgs.is_empty());
+            slave.assert_operation_invariants();
+            assert!(slave.operations.contains_key(&in_id));
+            assert!(slave.pending.get(&in_id).is_some());
+        }
 
         // Local terminal bulk failure (KeepLive) removes inbound op cleanly.
         let corrupt_hdr = BulkHeader {

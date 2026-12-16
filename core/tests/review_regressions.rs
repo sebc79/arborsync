@@ -3253,3 +3253,208 @@ fn off_actor_verify_seal_invalidated_by_concurrent_watcher_and_preserves_unrelat
     );
     assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
 }
+
+#[test]
+fn master_ignores_mismatched_failure() {
+    use arborsync_core::master::Reply as MasterReply;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    let body = b"real-upload-bytes";
+    let (id, _, _) = m.expect_sig_req(ALICE, announce("src", P, file_meta(body), None));
+
+    // Deliver a TransferResult(Failed(MissingHash)) with matching id but mismatched path.
+    let quiet = m
+        .handle(
+            ALICE,
+            ProtocolMessage::TransferResult(TransferResult {
+                id,
+                checkout_id: "src".into(),
+                path: p("/src/other"),
+                outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+            }),
+        )
+        .unwrap();
+    assert!(matches!(quiet, MasterReply::Quiet));
+
+    // The live pending transfer for /src/x must survive and commit cleanly.
+    let reply = m
+        .apply_bulk(ALICE, whole_header_id(id, "src", P, body), body)
+        .unwrap();
+    assert!(
+        matches!(
+            &reply,
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                checkout_id,
+                path,
+                outcome: TransferOutcome::Accepted(_),
+                ..
+            })) if checkout_id == "src" && path == &p(P)
+        ),
+        "expected Accepted for /src/x after mismatched failure, got {reply:?}"
+    );
+    assert!(s.central_exists("src/x"));
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body);
+}
+
+#[test]
+fn master_ignores_mismatched_checkout_and_disallowed_outcomes_on_pending_upload() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    use arborsync_core::master::{ApplyBulkPlan, Reply as MasterReply};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    let alice_pending = |m: &mut TestMaster| {
+        m.take_status()
+            .slaves
+            .into_iter()
+            .find(|peer| peer.slave_id == "dev-alice")
+            .unwrap()
+            .queues
+            .pending
+    };
+
+    let body1 = b"pending-upload-v1";
+    let (id1, _, _) = m.expect_sig_req(ALICE, announce("src", P, file_meta(body1), None));
+    assert_eq!(alice_pending(&mut m), 1);
+
+    let deliver_bogus = |m: &mut TestMaster, id| {
+        for result in [
+            TransferResult {
+                id,
+                checkout_id: "bak".into(),
+                path: p(P),
+                outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+            },
+            TransferResult {
+                id,
+                checkout_id: "src".into(),
+                path: p("/src/other"),
+                outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+            },
+            TransferResult {
+                id,
+                checkout_id: "src".into(),
+                path: p(P),
+                outcome: TransferOutcome::Accepted(None),
+            },
+            TransferResult {
+                id,
+                checkout_id: "src".into(),
+                path: p(P),
+                outcome: TransferOutcome::Rejected(None),
+            },
+        ] {
+            let reply = m
+                .handle(ALICE, ProtocolMessage::TransferResult(result))
+                .unwrap();
+            assert!(matches!(reply, MasterReply::Quiet));
+        }
+    };
+
+    // 1. Before `prepare_apply_bulk`: mismatched checkout/path and Accepted/Rejected
+    //    must leave `pending` completely untouched.
+    deliver_bogus(&mut m, id1);
+    assert_eq!(alice_pending(&mut m), 1);
+
+    // Mismatched BulkHeader (same TransferId & want_hash, wrong path) must not match pending.
+    let bad_hdr = whole_header_id(id1, "src", "/src/other", body1);
+    assert!(matches!(
+        m.prepare_apply_bulk(ALICE, bad_hdr).unwrap(),
+        ApplyBulkPlan::Done(MasterReply::Send(ProtocolMessage::TransferResult(
+            TransferResult {
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            }
+        )))
+    ));
+    assert_eq!(alice_pending(&mut m), 1);
+
+    // 2. Enter `active_bulks` via `prepare_apply_bulk`, then repeat all bogus TransferResults.
+    let ApplyBulkPlan::Reconstruct(job1) = m
+        .prepare_apply_bulk(ALICE, whole_header_id(id1, "src", P, body1))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for live pending upload");
+    };
+    let future = Instant::now() + Duration::from_secs(60);
+    assert!(
+        m.reask_idle(ALICE, future).is_empty(),
+        "in-flight active bulk must suppress idle re-ask"
+    );
+
+    deliver_bogus(&mut m, id1);
+    assert_eq!(alice_pending(&mut m), 1);
+    assert!(
+        m.reask_idle(ALICE, future).is_empty(),
+        "bogus TransferResults must not evict entry from active_bulks"
+    );
+
+    // Real bulk finishes and commits cleanly.
+    let mut stage1 = job1.open_stage().unwrap();
+    stage1.write_all(body1).unwrap();
+    let outcome1 = job1.complete_whole(stage1);
+    let reply1 = m.finish_apply_bulk(ALICE, outcome1).unwrap();
+    assert!(
+        matches!(
+            &reply1,
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                checkout_id,
+                path,
+                outcome: TransferOutcome::Accepted(_),
+                ..
+            })) if checkout_id == "src" && path == &p(P)
+        ),
+        "expected Accepted after bogus results during active bulk, got {reply1:?}"
+    );
+    assert_eq!(alice_pending(&mut m), 0);
+    assert!(s.central_exists("src/x"));
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body1);
+
+    // 3. Start a second transfer, enter `active_bulks`, and deliver a matching `Failed(MissingHash)`:
+    //    this MUST settle and remove the pending transfer cleanly.
+    let body2 = b"pending-upload-v2";
+    let (id2, _, _) = m.expect_sig_req(ALICE, announce("src", "/src/y", file_meta(body2), None));
+    assert_eq!(alice_pending(&mut m), 1);
+    let ApplyBulkPlan::Reconstruct(job2) = m
+        .prepare_apply_bulk(ALICE, whole_header_id(id2, "src", "/src/y", body2))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for second pending upload");
+    };
+
+    let settled = m
+        .handle(
+            ALICE,
+            ProtocolMessage::TransferResult(TransferResult {
+                id: id2,
+                checkout_id: "src".into(),
+                path: p("/src/y"),
+                outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+            }),
+        )
+        .unwrap();
+    assert!(matches!(settled, MasterReply::Quiet));
+    assert_eq!(alice_pending(&mut m), 0);
+    assert!(m.reask_idle(ALICE, future).is_empty());
+
+    // Subsequent bulk completion for the settled transfer fails with UnknownTransfer.
+    let mut stage2 = job2.open_stage().unwrap();
+    stage2.write_all(body2).unwrap();
+    let outcome2 = job2.complete_whole(stage2);
+    assert!(matches!(
+        m.finish_apply_bulk(ALICE, outcome2).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == id2
+    ));
+    assert!(!s.central_exists("src/y"));
+}

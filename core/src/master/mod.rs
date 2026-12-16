@@ -461,8 +461,13 @@ impl Master {
             ProtocolMessage::TransferResult(result) => {
                 if !result.id.is_none() {
                     let key = (peer, result.id);
-                    self.pending.remove(&key);
-                    self.active_bulks.remove(&key);
+                    if self
+                        .pending
+                        .settle_matching(&key, &result.checkout_id, &result.path, &result.outcome)
+                        .is_some()
+                    {
+                        self.active_bulks.remove(&key);
+                    }
                 }
                 Ok(MasterStep::Reply(Reply::Quiet))
             }
@@ -1882,6 +1887,155 @@ mod tests {
         master.drop_pending_under(&p("/src"));
         assert_eq!(master.pending.len(), 0);
         assert!(master.active_bulks.is_empty());
+        master.assert_pending_invariants();
+    }
+
+    #[test]
+    fn master_transfer_result_settlement_validates_and_preserves_active_bulks_invariants() {
+        use crate::protocol::{TransferOutcome, TransferResult};
+        use crate::test_support::{
+            ALICE, BACKUP, announce, file_meta, p, subscribe, whole_header_id,
+        };
+
+        let sandbox = SyncSandbox::new();
+        let cfg_path = sandbox.write_master_config(vec![
+            SlaveAcl {
+                id: "dev-alice".into(),
+                public_keys: vec![format_hex_key(&ALICE)],
+                allowed_prefixes: vec!["/src".into()],
+            },
+            SlaveAcl {
+                id: "backup-1".into(),
+                public_keys: vec![format_hex_key(&BACKUP)],
+                allowed_prefixes: vec!["/".into()],
+            },
+        ]);
+        let mut master =
+            Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store()).unwrap();
+        master
+            .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .unwrap();
+        master
+            .handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+            .unwrap();
+
+        let extract_id = |reply: Reply| match reply {
+            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+
+        let id1 = extract_id(
+            master
+                .handle(ALICE, announce("src", "/src/x", file_meta(b"payload-1"), None))
+                .unwrap(),
+        );
+        let plan = master
+            .prepare_apply_bulk(ALICE, whole_header_id(id1, "src", "/src/x", b"payload-1"))
+            .unwrap();
+        let ApplyBulkPlan::Reconstruct(job1) = plan else {
+            panic!("expected Reconstruct");
+        };
+        assert!(master.pending.get(&(ALICE, id1)).is_some());
+        assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+        master.assert_pending_invariants();
+
+        // Wrong path, wrong checkout, wrong peer, Accepted, Rejected all leave pending + active_bulks untouched.
+        for (sender, result) in [
+            (
+                ALICE,
+                TransferResult {
+                    id: id1,
+                    checkout_id: "src".into(),
+                    path: p("/src/other"),
+                    outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+                },
+            ),
+            (
+                ALICE,
+                TransferResult {
+                    id: id1,
+                    checkout_id: "bak".into(),
+                    path: p("/src/x"),
+                    outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+                },
+            ),
+            (
+                BACKUP,
+                TransferResult {
+                    id: id1,
+                    checkout_id: "src".into(),
+                    path: p("/src/x"),
+                    outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+                },
+            ),
+            (
+                ALICE,
+                TransferResult {
+                    id: id1,
+                    checkout_id: "src".into(),
+                    path: p("/src/x"),
+                    outcome: TransferOutcome::Accepted(None),
+                },
+            ),
+            (
+                ALICE,
+                TransferResult {
+                    id: id1,
+                    checkout_id: "src".into(),
+                    path: p("/src/x"),
+                    outcome: TransferOutcome::Rejected(None),
+                },
+            ),
+        ] {
+            let reply = master
+                .handle(sender, ProtocolMessage::TransferResult(result))
+                .unwrap();
+            assert!(matches!(reply, Reply::Quiet));
+            assert!(master.pending.get(&(ALICE, id1)).is_some());
+            assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+            master.assert_pending_invariants();
+        }
+
+        // Real bulk finishes cleanly and commits.
+        let outcome1 = job1.run_slice(b"payload-1").unwrap();
+        let done = master.finish_apply_bulk(ALICE, outcome1).unwrap();
+        assert!(matches!(
+            done,
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Accepted(_),
+                ..
+            }))
+        ));
+        assert!(master.pending.get(&(ALICE, id1)).is_none());
+        assert!(!master.active_bulks.contains_key(&(ALICE, id1)));
+        master.assert_pending_invariants();
+
+        // Matching Failed(MissingHash) settles BOTH pending and active_bulks cleanly.
+        let id2 = extract_id(
+            master
+                .handle(ALICE, announce("src", "/src/y", file_meta(b"payload-2"), None))
+                .unwrap(),
+        );
+        let plan2 = master
+            .prepare_apply_bulk(ALICE, whole_header_id(id2, "src", "/src/y", b"payload-2"))
+            .unwrap();
+        assert!(matches!(plan2, ApplyBulkPlan::Reconstruct(_)));
+        assert!(master.active_bulks.contains_key(&(ALICE, id2)));
+
+        let settled = master
+            .handle(
+                ALICE,
+                ProtocolMessage::TransferResult(TransferResult {
+                    id: id2,
+                    checkout_id: "src".into(),
+                    path: p("/src/y"),
+                    outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+                }),
+            )
+            .unwrap();
+        assert!(matches!(settled, Reply::Quiet));
+        assert!(master.pending.get(&(ALICE, id2)).is_none());
+        assert!(!master.active_bulks.contains_key(&(ALICE, id2)));
         master.assert_pending_invariants();
     }
 }

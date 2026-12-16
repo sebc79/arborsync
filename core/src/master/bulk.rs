@@ -166,7 +166,6 @@ impl Master {
             } => (*key, *transfer_id, checkout_id.clone(), path.clone(), *want_hash),
         };
         let key_peer = key.0;
-        self.active_bulks.remove(&key);
         let (session, checkout) =
             match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
                 Ok(pair) => pair,
@@ -204,6 +203,9 @@ impl Master {
                     && entry.new.content_hash() == want_hash
             })
             .map(|entry| entry.extra.reply_id);
+        if matched_reply_id.is_some() {
+            self.active_bulks.remove(&key);
+        }
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
                 let reply_id = entry.extra.reply_id;

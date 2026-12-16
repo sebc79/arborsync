@@ -308,12 +308,19 @@ impl Slave {
         Some(entry)
     }
 
-    pub(super) fn remove_consumed_pending_inbound(
+    pub(super) fn settle_pending_inbound(
         &mut self,
         transfer_id: TransferId,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        outcome: &TransferOutcome,
     ) -> Option<PendingEntry<SlavePendingMeta>> {
-        let entry = self.pending.remove(&transfer_id)?;
+        let entry = self
+            .pending
+            .settle_matching(&transfer_id, checkout_id, path, outcome)?;
         self.outbound.release(entry.extra.claim_id);
+        let removed = self.operations.remove(&transfer_id);
+        debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
         Some(entry)
     }
 
