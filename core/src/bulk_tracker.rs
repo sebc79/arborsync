@@ -1,7 +1,7 @@
 //! Shared pending bulk-apply tracking, retry, and verification state machine
 //! used by both [`crate::master::Master`] and [`crate::slave::Slave`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::time::Instant;
 
@@ -32,9 +32,10 @@ pub(crate) enum FinishDecision<K, M> {
         entry: PendingEntry<M>,
         verified: VerifiedContent,
     },
-    /// No matching pending entry (absent or mismatched transfer/hash).
-    /// Caller should check whether the live path already matches `want_hash`.
-    CheckLive {
+    /// No matching pending entry (absent or mismatched transfer/checkout/path/hash).
+    /// Caller may replay a cached terminal outcome for this exact transfer
+    /// identity, or otherwise reply with `UnknownTransfer`.
+    NotPending {
         #[allow(dead_code)]
         key: K,
         transfer_id: TransferId,
@@ -201,7 +202,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                 want_hash,
             } => {
                 let Some(pending) = self.waiting.get(&key) else {
-                    return FinishDecision::CheckLive {
+                    return FinishDecision::NotPending {
                         key,
                         transfer_id,
                         checkout_id,
@@ -214,7 +215,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                     || pending.path != path
                     || want_hash != pending.new.content_hash()
                 {
-                    return FinishDecision::CheckLive {
+                    return FinishDecision::NotPending {
                         key,
                         transfer_id,
                         checkout_id,
@@ -598,6 +599,194 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     }
 }
 
+pub(crate) const DEFAULT_COMPLETED_CACHE_CAP: usize = 1024;
+
+struct CompletedTransfer<R> {
+    checkout_id: String,
+    path: CanonicalPath,
+    want_hash: ContentHash,
+    outcome: R,
+}
+
+/// Bounded per-scope FIFO cache of terminal bulk transfer outcomes.
+///
+/// Replays an exact historical outcome only when the transfer key, checkout,
+/// path, and `want_hash` all match a transfer that genuinely reached a
+/// terminal decision in the current session/checkout lifetime.
+pub(crate) struct CompletedTransferCache<K: PendingKeyScope, R> {
+    per_scope_cap: usize,
+    entries: HashMap<K, CompletedTransfer<R>>,
+    order: HashMap<K::Scope, VecDeque<K>>,
+}
+
+impl<K: PendingKeyScope + Eq + Hash + Clone, R> CompletedTransferCache<K, R> {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(DEFAULT_COMPLETED_CACHE_CAP)
+    }
+
+    pub(crate) fn with_capacity(per_scope_cap: usize) -> Self {
+        Self {
+            per_scope_cap,
+            entries: HashMap::new(),
+            order: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        key: K,
+        checkout_id: String,
+        path: CanonicalPath,
+        want_hash: ContentHash,
+        outcome: R,
+    ) {
+        if self.per_scope_cap == 0 {
+            return;
+        }
+        let value = CompletedTransfer {
+            checkout_id,
+            path,
+            want_hash,
+            outcome,
+        };
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        let scope = key.scope();
+        let queue = self.order.entry(scope).or_default();
+        while queue.len() >= self.per_scope_cap {
+            if let Some(evicted) = queue.pop_front() {
+                let removed = self.entries.remove(&evicted);
+                debug_assert!(removed.is_some());
+            }
+        }
+        queue.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        key: &K,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        want_hash: ContentHash,
+    ) -> Option<&R> {
+        self.entries.get(key).and_then(|entry| {
+            (entry.checkout_id == checkout_id
+                && entry.path == *path
+                && entry.want_hash == want_hash)
+                .then_some(&entry.outcome)
+        })
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) {
+        if self.entries.remove(key).is_some() {
+            let scope = key.scope();
+            if let Some(queue) = self.order.get_mut(&scope) {
+                queue.retain(|k| k != key);
+                if queue.is_empty() {
+                    self.order.remove(&scope);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_scope(&mut self, scope: &K::Scope) {
+        let Some(queue) = self.order.remove(scope) else {
+            return;
+        };
+        for key in queue {
+            let removed = self.entries.remove(&key);
+            debug_assert!(removed.is_some());
+        }
+    }
+
+    pub(crate) fn clear_checkout(&mut self, scope: &K::Scope, checkout_id: &str) {
+        let Some(queue) = self.order.get_mut(scope) else {
+            return;
+        };
+        let entries = &mut self.entries;
+        queue.retain(|key| {
+            let matches = entries
+                .get(key)
+                .is_some_and(|entry| entry.checkout_id == checkout_id);
+            if matches {
+                entries.remove(key);
+                false
+            } else {
+                true
+            }
+        });
+        if queue.is_empty() {
+            self.order.remove(scope);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len_for_scope(&self, scope: &K::Scope) -> usize {
+        self.order.get(scope).map_or(0, VecDeque::len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_invariants(&self)
+    where
+        K: std::fmt::Debug,
+        K::Scope: std::fmt::Debug,
+    {
+        for key in self.entries.keys() {
+            let scope = key.scope();
+            assert!(
+                self.order
+                    .get(&scope)
+                    .is_some_and(|queue| queue.iter().any(|k| k == key)),
+                "completed cache key {key:?} missing from order queue for {scope:?}"
+            );
+        }
+
+        let mut total = 0usize;
+        for (scope, queue) in &self.order {
+            assert!(
+                !queue.is_empty(),
+                "empty order queue left in completed cache for {scope:?}"
+            );
+            assert!(
+                queue.len() <= self.per_scope_cap,
+                "completed cache scope {scope:?} len {} exceeds cap {}",
+                queue.len(),
+                self.per_scope_cap
+            );
+            let mut seen = HashSet::with_capacity(queue.len());
+            for key in queue {
+                total += 1;
+                assert!(
+                    seen.insert(key),
+                    "duplicate key {key:?} in completed cache order queue for {scope:?}"
+                );
+                assert_eq!(
+                    &key.scope(),
+                    scope,
+                    "completed cache key {key:?} stored under wrong scope {scope:?}"
+                );
+                assert!(
+                    self.entries.contains_key(key),
+                    "completed cache order key {key:?} missing from entries"
+                );
+            }
+        }
+        assert_eq!(
+            total,
+            self.entries.len(),
+            "completed cache order total diverged from entries"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -738,10 +927,10 @@ mod tests {
             verified: verified1,
             want_hash: hash1,
         }) {
-            FinishDecision::CheckLive { want_hash, .. } => {
+            FinishDecision::NotPending { want_hash, .. } => {
                 assert_eq!(want_hash, hash1, "must pass want_hash, not pending hash");
             }
-            _ => panic!("expected CheckLive"),
+            _ => panic!("expected NotPending"),
         }
         assert_eq!(tracker.len(), 1);
 
@@ -1144,5 +1333,146 @@ mod tests {
 
         assert_eq!(tracker.len(), 1);
         tracker.assert_index_invariants();
+    }
+
+    #[test]
+    fn completed_cache_replays_exact_match_and_rejects_mismatches() {
+        let peer_a = [0xA1; 32];
+        let peer_b = [0xB2; 32];
+        let h1 = hash_bytes(b"payload-1");
+        let h2 = hash_bytes(b"payload-2");
+        let k1 = (peer_a, TransferId(1));
+
+        let mut cache: CompletedTransferCache<([u8; 32], TransferId), &'static str> =
+            CompletedTransferCache::with_capacity(4);
+        cache.assert_invariants();
+
+        cache.record(k1, "src".into(), p("/src/x.txt"), h1, "accepted-v1");
+        cache.assert_invariants();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.len_for_scope(&peer_a), 1);
+
+        // Exact identity matches.
+        assert_eq!(
+            cache.lookup(&k1, "src", &p("/src/x.txt"), h1),
+            Some(&"accepted-v1")
+        );
+
+        // Mismatched checkout_id, path, want_hash, transfer_id, or peer must miss.
+        assert_eq!(cache.lookup(&k1, "bak", &p("/src/x.txt"), h1), None);
+        assert_eq!(cache.lookup(&k1, "src", &p("/src/other.txt"), h1), None);
+        assert_eq!(cache.lookup(&k1, "src", &p("/src/x.txt"), h2), None);
+        assert_eq!(
+            cache.lookup(&(peer_a, TransferId(2)), "src", &p("/src/x.txt"), h1),
+            None
+        );
+        assert_eq!(
+            cache.lookup(&(peer_b, TransferId(1)), "src", &p("/src/x.txt"), h1),
+            None
+        );
+
+        // Updating an existing key replaces in place without duplicating queue entries.
+        cache.record(k1, "src".into(), p("/src/x.txt"), h2, "accepted-v2");
+        cache.assert_invariants();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.len_for_scope(&peer_a), 1);
+        assert_eq!(cache.lookup(&k1, "src", &p("/src/x.txt"), h1), None);
+        assert_eq!(
+            cache.lookup(&k1, "src", &p("/src/x.txt"), h2),
+            Some(&"accepted-v2")
+        );
+
+        // Removing a single key cleans both entries and order and prunes empty scope.
+        cache.remove(&k1);
+        cache.assert_invariants();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.len_for_scope(&peer_a), 0);
+        assert_eq!(cache.lookup(&k1, "src", &p("/src/x.txt"), h2), None);
+    }
+
+    #[test]
+    fn completed_cache_enforces_per_scope_fifo_eviction_and_zero_cap() {
+        let peer_a = [0xA1; 32];
+        let peer_b = [0xB2; 32];
+        let h = hash_bytes(b"same");
+
+        let mut zero: CompletedTransferCache<TransferId, u32> =
+            CompletedTransferCache::with_capacity(0);
+        zero.record(TransferId(1), "src".into(), p("/src/a"), h, 1);
+        assert_eq!(zero.len(), 0);
+        assert_eq!(zero.lookup(&TransferId(1), "src", &p("/src/a"), h), None);
+        zero.assert_invariants();
+
+        let mut cache: CompletedTransferCache<([u8; 32], TransferId), u64> =
+            CompletedTransferCache::with_capacity(3);
+        cache.record((peer_b, TransferId(99)), "bak".into(), p("/bak/keep"), h, 99);
+        for i in 1..=5u64 {
+            cache.record((peer_a, TransferId(i)), "src".into(), p("/src/f"), h, i);
+            cache.assert_invariants();
+        }
+        assert_eq!(cache.len_for_scope(&peer_a), 3);
+        assert_eq!(cache.len_for_scope(&peer_b), 1);
+        assert_eq!(cache.len(), 4);
+
+        // Oldest two entries (1, 2) evicted from peer_a; 3, 4, 5 retained.
+        for evicted in 1..=2u64 {
+            assert_eq!(
+                cache.lookup(&(peer_a, TransferId(evicted)), "src", &p("/src/f"), h),
+                None
+            );
+        }
+        for kept in 3..=5u64 {
+            assert_eq!(
+                cache.lookup(&(peer_a, TransferId(kept)), "src", &p("/src/f"), h),
+                Some(&kept)
+            );
+        }
+        // Peer B's scope is unaffected by peer A's evictions.
+        assert_eq!(
+            cache.lookup(&(peer_b, TransferId(99)), "bak", &p("/bak/keep"), h),
+            Some(&99)
+        );
+    }
+
+    #[test]
+    fn completed_cache_clear_scope_and_clear_checkout_are_isolated() {
+        let peer_a = [0xA1; 32];
+        let peer_b = [0xB2; 32];
+        let h = hash_bytes(b"body");
+
+        let mut cache: CompletedTransferCache<([u8; 32], TransferId), &'static str> =
+            CompletedTransferCache::with_capacity(8);
+        cache.record((peer_a, TransferId(1)), "src".into(), p("/src/a"), h, "a-src-1");
+        cache.record((peer_a, TransferId(2)), "src".into(), p("/src/b"), h, "a-src-2");
+        cache.record((peer_a, TransferId(3)), "docs".into(), p("/docs/c"), h, "a-docs-3");
+        cache.record((peer_b, TransferId(1)), "src".into(), p("/src/a"), h, "b-src-1");
+        cache.record((peer_b, TransferId(2)), "bak".into(), p("/bak/d"), h, "b-bak-2");
+        cache.assert_invariants();
+
+        // clear_checkout removes only (peer_a, "src"), preserving peer_a's "docs" and peer_b's "src".
+        cache.clear_checkout(&peer_a, "src");
+        cache.assert_invariants();
+        assert_eq!(cache.lookup(&(peer_a, TransferId(1)), "src", &p("/src/a"), h), None);
+        assert_eq!(cache.lookup(&(peer_a, TransferId(2)), "src", &p("/src/b"), h), None);
+        assert_eq!(
+            cache.lookup(&(peer_a, TransferId(3)), "docs", &p("/docs/c"), h),
+            Some(&"a-docs-3")
+        );
+        assert_eq!(
+            cache.lookup(&(peer_b, TransferId(1)), "src", &p("/src/a"), h),
+            Some(&"b-src-1")
+        );
+
+        // Removing peer_a's last checkout prunes peer_a's scope cleanly.
+        cache.clear_checkout(&peer_a, "docs");
+        cache.assert_invariants();
+        assert_eq!(cache.len_for_scope(&peer_a), 0);
+        assert_eq!(cache.len_for_scope(&peer_b), 2);
+
+        // clear_scope removes all entries for peer_b cleanly.
+        cache.clear_scope(&peer_b);
+        cache.assert_invariants();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.len_for_scope(&peer_b), 0);
     }
 }

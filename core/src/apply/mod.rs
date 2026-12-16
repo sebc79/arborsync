@@ -7,15 +7,13 @@ mod staging;
 mod transaction;
 
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::hash::{ContentHash, FileNode};
-use crate::meta::{self, EntryKind, FileMetadata, Observation, VerifiedMetadata, hash_bytes, hash_file};
+use crate::hash::FileNode;
+use crate::meta::{EntryKind, FileMetadata, Observation, VerifiedMetadata};
 use crate::path::{CanonicalPath, confine_host};
 use crate::storage::RedbStoreError;
 
@@ -265,20 +263,6 @@ impl ObservedEntry {
             Self::Present(meta) | Self::NonEmptyDir(meta) => Some(meta.into_inner()),
             Self::Absent | Self::NonDirAncestor | Self::Unreadable => None,
         }
-    }
-}
-
-/// True when the live file or symlink target hashes to `want`, without
-/// reading a regular file into one buffer.
-pub fn content_matches(host: &Path, want: ContentHash) -> io::Result<bool> {
-    match fs::symlink_metadata(host) {
-        Err(err) if meta::is_absent_err(&err) => Ok(false),
-        Err(err) => Err(err),
-        Ok(md) if md.file_type().is_symlink() => {
-            Ok(hash_bytes(fs::read_link(host)?.as_os_str().as_bytes()) == want)
-        }
-        Ok(md) if md.file_type().is_file() => Ok(hash_file(host)? == want),
-        Ok(_) => Ok(false),
     }
 }
 

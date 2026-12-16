@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::apply;
-use crate::bulk_tracker::BulkApplyTracker;
+use crate::bulk_tracker::{BulkApplyTracker, CompletedTransferCache};
 use crate::config::{LoadedMaster, MasterReload, ReloadError};
 use crate::hash::FileNode;
 use crate::hashing::HashKey;
@@ -27,7 +27,7 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
-use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
+use crate::protocol::{ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult};
 use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
@@ -196,6 +196,7 @@ pub struct Master {
     central_root: PathBuf,
     roster: Roster,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
+    completed_transfers: CompletedTransferCache<PendingKey, TransferResult>,
     active_bulks: HashMap<PendingKey, CanonicalPath>,
     next_transfer_id: u64,
     fulfilling: HashMap<u64, [u8; 32]>,
@@ -223,6 +224,7 @@ impl Master {
             central_root,
             roster: Roster::default(),
             pending: BulkApplyTracker::new(),
+            completed_transfers: CompletedTransferCache::new(),
             active_bulks: HashMap::new(),
             next_transfer_id: 1,
             fulfilling: HashMap::new(),
@@ -866,7 +868,9 @@ impl Master {
                     *basis,
                     new.kind(),
                 )? {
-                    return Ok(MasterStep::Reply(Reply::Send(reject)));
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::TransferResult(reject),
+                    )));
                 }
             }
             WriteAuthority::Recovery { prefix, .. } => {
@@ -1026,6 +1030,7 @@ impl Master {
         } else {
             self.alloc_transfer_id()
         };
+        self.completed_transfers.remove(&(peer, pull_id));
         self.pending.track(
             (peer, pull_id),
             pull_id,
@@ -1600,33 +1605,33 @@ impl Master {
         current: Option<&FileMetadata>,
         basis: Option<FileNode>,
         new_kind: EntryKind,
-    ) -> Result<Option<ProtocolMessage>, MasterError> {
+    ) -> Result<Option<TransferResult>, MasterError> {
         if let CasDecision::Reject { current } = decide_cas(current, basis, Some(new_kind)) {
-            return Ok(Some(ProtocolMessage::transfer_rejected(
-                transfer_id,
-                checkout_id,
-                path.clone(),
-                current,
-            )));
+            return Ok(Some(TransferResult {
+                id: transfer_id,
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
+                outcome: TransferOutcome::Rejected(current),
+            }));
         }
         if current.is_some_and(FileMetadata::is_dir)
             && new_kind != EntryKind::Dir
             && self.dir_has_children(path)?
         {
-            return Ok(Some(ProtocolMessage::transfer_rejected(
-                transfer_id,
-                checkout_id,
-                path.clone(),
-                current.cloned(),
-            )));
+            return Ok(Some(TransferResult {
+                id: transfer_id,
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
+                outcome: TransferOutcome::Rejected(current.cloned()),
+            }));
         }
         if self.has_non_dir_ancestor(path)? {
-            return Ok(Some(ProtocolMessage::transfer_rejected(
-                transfer_id,
-                checkout_id,
-                path.clone(),
-                current.cloned(),
-            )));
+            return Ok(Some(TransferResult {
+                id: transfer_id,
+                checkout_id: checkout_id.into(),
+                path: path.clone(),
+                outcome: TransferOutcome::Rejected(current.cloned()),
+            }));
         }
         Ok(None)
     }

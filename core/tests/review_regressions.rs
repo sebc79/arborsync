@@ -4600,3 +4600,579 @@ fn cross_checkout_dir_rename_announce_to_fans_out_remapped_descendants_with_upda
         ]
     );
 }
+
+#[test]
+fn same_content_recreate_settles_old_upload() {
+    use arborsync_core::master::Reply;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_both();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let basis = m.seed_file(ALICE, "src", P, b"basis");
+    a.seed_remote_file("src", P, b"basis");
+    m.poll(ALICE);
+    m.poll(BACKUP);
+    let live = a.local("src").join("x");
+    let body = b"same bytes";
+    fs::write(&live, body).unwrap();
+    let upload = a
+        .note_local("src", LocalEvent::Changed(p(P)))
+        .unwrap()
+        .remove(0);
+    let ProtocolMessage::FileAnnounce {
+        transfer_id: id,
+        ref new,
+        ..
+    } = upload
+    else {
+        panic!()
+    };
+    let expected = file_node(new);
+    let (pull, _, _) = m.expect_sig_req(ALICE, upload);
+    assert_eq!(pull, id);
+    m.expect_cas_accept(BACKUP, delete_msg("bak", P, file_node(&basis)));
+    let winner = m.seed_file(BACKUP, "bak", P, body);
+    assert_ne!(file_node(&winner), expected);
+    a.offer(body);
+    for msg in m.poll(ALICE) {
+        a.send_and_drain(msg);
+    }
+    assert_eq!(fs::read(&live).unwrap(), body);
+    let Reply::Send(msg) = m
+        .apply_bulk(ALICE, whole_header_id(id, "src", P, body), body)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(
+            &msg,
+            ProtocolMessage::TransferResult(TransferResult {
+                id: rid,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            }) if *rid == id
+        ),
+        "invalidated upload must fail with UnknownTransfer, got {msg:?}"
+    );
+    a.send_and_drain(msg);
+    fs::write(&live, b"next local edit").unwrap();
+    let next = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert!(
+        matches!(next.as_slice(), [ProtocolMessage::FileAnnounce { .. }]),
+        "next edit blocked: {next:?}"
+    );
+}
+
+#[test]
+fn master_replays_only_genuine_completed_transfers_never_live_byte_coincidences() {
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_both();
+
+    // 1. Alice genuinely commits upload id1 with body1 and metadata m1.
+    let body1 = b"alice-original-v1";
+    let m1 = file_meta_at(body1, MTIME, 0o100644);
+    let id1 = TransferId(11);
+    let (pull1, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: id1,
+            checkout_id: "src".into(),
+            path: p(P),
+            new: m1.clone(),
+            basis: None,
+        },
+    );
+    assert_eq!(pull1, id1);
+    let hdr1 = whole_header_id(id1, "src", P, body1);
+    assert!(matches!(
+        m.apply_bulk(ALICE, hdr1.clone(), body1).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            checkout_id,
+            path,
+            outcome: TransferOutcome::Accepted(Some(node)),
+        })) if id == id1 && checkout_id == "src" && path == p(P) && node == file_node(&m1)
+    ));
+
+    // 2. Backup overwrites `/src/x` with completely different bytes & metadata.
+    let body2 = b"backup-overwrote-with-different-bytes";
+    let m2 = file_meta_at(body2, MTIME + 50, 0o100755);
+    let (pull_b, _, _) = m.expect_sig_req(
+        BACKUP,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId(11),
+            checkout_id: "bak".into(),
+            path: p(P),
+            new: m2.clone(),
+            basis: Some(file_node(&m1)),
+        },
+    );
+    assert!(matches!(
+        m.apply_bulk(BACKUP, whole_header_id(pull_b, "bak", P, body2), body2)
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&m2)
+    ));
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body2);
+
+    // 3. Duplicate bulk for Alice's committed id1 MUST still replay Alice's exact
+    //    original Accepted(Some(file_node(&m1))) even though disk now holds body2/m2!
+    assert!(matches!(
+        m.apply_bulk(ALICE, hdr1.clone(), body1).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            checkout_id,
+            path,
+            outcome: TransferOutcome::Accepted(Some(node)),
+        })) if id == id1 && checkout_id == "src" && path == p(P) && node == file_node(&m1)
+    ));
+    // And replaying must not touch central disk.
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body2);
+
+    // 4. Mismatched want_hash, path, or peer for the same TransferId must miss and return UnknownTransfer.
+    assert!(matches!(
+        m.apply_bulk(ALICE, whole_header_id(id1, "src", P, body2), body2)
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == id1
+    ));
+    assert!(matches!(
+        m.apply_bulk(ALICE, whole_header_id(id1, "src", "/src/other", body1), body1)
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == id1
+    ));
+    // Backup sending Alice's TransferId=11 with body1 (not Backup's body2) must miss too.
+    assert!(matches!(
+        m.apply_bulk(BACKUP, whole_header_id(id1, "bak", P, body1), body1)
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == id1
+    ));
+
+    // 5. An invalidated/never-committed transfer whose want_hash matches current live
+    //    bytes on disk MUST return Failed(UnknownTransfer), never Accepted!
+    let stale_id = TransferId(12);
+    let m_stale = file_meta_at(body2, MTIME + 99, 0o100644);
+    let (pull_stale, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: stale_id,
+            checkout_id: "src".into(),
+            path: p(P),
+            new: m_stale,
+            basis: Some(file_node(&m2)),
+        },
+    );
+    // Invalidate via a Delete from Backup, then recreate with the exact same bytes `body2`.
+    m.expect_cas_accept(BACKUP, delete_msg("bak", P, file_node(&m2)));
+    m.seed_file(BACKUP, "bak", P, body2);
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body2);
+    assert!(matches!(
+        m.apply_bulk(ALICE, whole_header_id(pull_stale, "src", P, body2), body2)
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == pull_stale
+    ));
+
+    // 6. Terminal CAS Rejected and SizeMismatch outcomes are also cached and replayed verbatim.
+    let rej_body = b"stale-cas-upload";
+    let rej_meta = file_meta_at(rej_body, MTIME + 110, 0o100644);
+    let rej_id = TransferId(13);
+    let current_x = m.meta(&p(P)).unwrap().unwrap();
+    let (pull_rej, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: rej_id,
+            checkout_id: "src".into(),
+            path: p(P),
+            new: rej_meta,
+            basis: Some(file_node(&current_x)),
+        },
+    );
+    let winner_body = b"concurrent-winner";
+    let winner_after = file_meta_at(winner_body, MTIME + 115, 0o100644);
+    let (pull_win, _, _) = m.expect_sig_req(
+        BACKUP,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId(100),
+            checkout_id: "bak".into(),
+            path: p(P),
+            new: winner_after.clone(),
+            basis: Some(file_node(&current_x)),
+        },
+    );
+    assert!(matches!(
+        m.apply_bulk(
+            BACKUP,
+            whole_header_id(pull_win, "bak", P, winner_body),
+            winner_body,
+        )
+        .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&winner_after)
+    ));
+    let rej_hdr = whole_header_id(pull_rej, "src", P, rej_body);
+    for _ in 0..2 {
+        assert!(matches!(
+            m.apply_bulk(ALICE, rej_hdr.clone(), rej_body).unwrap(),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Rejected(Some(cur)),
+                ..
+            })) if id == rej_id && cur == winner_after
+        ));
+    }
+
+    let lied_body = b"five!";
+    let lied_meta =
+        arborsync_core::meta::FileMetadata::file(999, MTIME + 120, 0o100644, hash_bytes(lied_body));
+    let lied_id = TransferId(14);
+    let (pull_lied, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: lied_id,
+            checkout_id: "src".into(),
+            path: p("/src/lied"),
+            new: lied_meta,
+            basis: None,
+        },
+    );
+    let lied_hdr = whole_header_id(pull_lied, "src", "/src/lied", lied_body);
+    for _ in 0..2 {
+        assert!(matches!(
+            m.apply_bulk(ALICE, lied_hdr.clone(), lied_body).unwrap(),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Failed(TransferFailure::SizeMismatch { got: 5, want: 999 }),
+                ..
+            })) if id == lied_id
+        ));
+    }
+}
+
+#[test]
+fn master_clears_completed_transfers_on_disconnect_and_checkout_drop() {
+    use arborsync_core::config::LoadedMaster;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.sub_backup(&[("bak", "/"), ("bak_src", "/src")]);
+
+    let body_a = b"alice-session-1";
+    let meta_a = file_meta_at(body_a, MTIME, 0o100644);
+    let id1 = TransferId(1);
+    let (pull_a, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: id1,
+            checkout_id: "src".into(),
+            path: p("/src/a"),
+            new: meta_a.clone(),
+            basis: None,
+        },
+    );
+    let hdr_a = whole_header_id(pull_a, "src", "/src/a", body_a);
+    assert!(matches!(
+        m.apply_bulk(ALICE, hdr_a.clone(), body_a).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&meta_a)
+    ));
+
+    let body_b = b"backup-file";
+    let meta_b = file_meta_at(body_b, MTIME, 0o100644);
+    let (pull_b, _, _) = m.expect_sig_req(
+        BACKUP,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: id1,
+            checkout_id: "bak_src".into(),
+            path: p("/src/b"),
+            new: meta_b.clone(),
+            basis: None,
+        },
+    );
+    let hdr_b = whole_header_id(pull_b, "bak_src", "/src/b", body_b);
+    assert!(matches!(
+        m.apply_bulk(BACKUP, hdr_b.clone(), body_b).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&meta_b)
+    ));
+
+    // Before disconnect, duplicate replays Accepted.
+    assert!(matches!(
+        m.apply_bulk(ALICE, hdr_a.clone(), body_a).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&meta_a)
+    ));
+
+    // Disconnect + reconnect Alice (restarting TransferId at 1): old session cache MUST be cleared.
+    m.disconnect(ALICE);
+    m.sub_alice();
+    assert!(matches!(
+        m.apply_bulk(ALICE, hdr_a.clone(), body_a).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == pull_a
+    ));
+
+    // Backup's cached outcome MUST remain intact after Alice disconnected.
+    assert!(matches!(
+        m.apply_bulk(BACKUP, hdr_b.clone(), body_b).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&meta_b)
+    ));
+
+    // Re-subscribing Backup (session replace) clears Backup's cache too.
+    m.sub_backup(&[("bak", "/"), ("bak_src", "/src")]);
+    assert!(matches!(
+        m.apply_bulk(BACKUP, hdr_b.clone(), body_b).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == pull_b
+    ));
+
+    // Commit two transfers across Backup's two checkouts ("bak" on `/` and "bak_src" on `/src`),
+    // then narrow Backup's ACL via reload so `"bak"` is dropped while `"bak_src"` remains.
+    let body_c = b"backup-root-file";
+    let meta_c = file_meta_at(body_c, MTIME + 1, 0o100644);
+    let (pull_c, _, _) = m.expect_sig_req(
+        BACKUP,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId(2),
+            checkout_id: "bak".into(),
+            path: p("/root_only.txt"),
+            new: meta_c.clone(),
+            basis: None,
+        },
+    );
+    let hdr_c = whole_header_id(pull_c, "bak", "/root_only.txt", body_c);
+    assert!(matches!(
+        m.apply_bulk(BACKUP, hdr_c.clone(), body_c).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&meta_c)
+    ));
+
+    let body_d = b"backup-src-file";
+    let meta_d = file_meta_at(body_d, MTIME + 2, 0o100644);
+    let (pull_d, _, _) = m.expect_sig_req(
+        BACKUP,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId(3),
+            checkout_id: "bak_src".into(),
+            path: p("/src/kept.txt"),
+            new: meta_d.clone(),
+            basis: None,
+        },
+    );
+    let hdr_d = whole_header_id(pull_d, "bak_src", "/src/kept.txt", body_d);
+    assert!(matches!(
+        m.apply_bulk(BACKUP, hdr_d.clone(), body_d).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&meta_d)
+    ));
+
+    // Narrow Backup's ACL to `["/src"]`, dropping checkout `"bak"` (`/`), while keeping `"bak_src"`.
+    let narrowed_cfg = s.write_master_config(vec![
+        slave_acl("dev-alice", ALICE, &["/src"]),
+        slave_acl("backup-1", BACKUP, &["/src"]),
+    ]);
+    m.reload(LoadedMaster::load(&narrowed_cfg).unwrap()).unwrap();
+
+    // `"bak_src"`'s cached outcome MUST survive dropping `"bak"`.
+    assert!(matches!(
+        m.apply_bulk(BACKUP, hdr_d, body_d).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&meta_d)
+    ));
+    // `"bak"` was dropped, so it returns not_subscribed (`UnknownCheckout`).
+    assert!(matches!(
+        m.apply_bulk(BACKUP, hdr_c, body_c).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownCheckout),
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn slave_replays_only_completed_inbound_transfers_never_live_byte_coincidences() {
+    use std::io::Write;
+
+    use arborsync_core::meta::FileMetadata;
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::slave::{ApplyBulkPlan as SlaveApplyPlan, Reply as SlaveReply};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    // 1. Genuine inbound bulk commits -> duplicate replays silent empty ack even after overwrite.
+    let v1 = b"inbound-v1";
+    let m1 = file_meta_at(v1, MTIME, 0o100644);
+    let id1 = match &a.send(announce("src", P, m1.clone(), None))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let hdr1 = whole_header_id(id1, "src", P, v1);
+    assert!(matches!(
+        a.apply_bulk(hdr1.clone(), v1).unwrap(),
+        SlaveReply::Send(msgs) if msgs.is_empty()
+    ));
+    assert_eq!(fs::read(a.local("src").join("x")).unwrap(), v1);
+
+    // Overwrite live file with v2.
+    let v2 = b"inbound-v2-different";
+    let m2 = file_meta_at(v2, MTIME + 10, 0o100644);
+    let id2 = match &a.send(announce("src", P, m2.clone(), Some(file_node(&m1))))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    assert!(matches!(
+        a.apply_bulk(whole_header_id(id2, "src", P, v2), v2).unwrap(),
+        SlaveReply::Send(msgs) if msgs.is_empty()
+    ));
+    assert_eq!(fs::read(a.local("src").join("x")).unwrap(), v2);
+
+    // Duplicate bulk for genuinely committed id1 STILL silently acks (empty Send) without clobbering v2.
+    assert!(matches!(
+        a.apply_bulk(hdr1.clone(), v1).unwrap(),
+        SlaveReply::Send(msgs) if msgs.is_empty()
+    ));
+    assert_eq!(fs::read(a.local("src").join("x")).unwrap(), v2);
+
+    // 2. Unknown TransferId whose want_hash matches live disk bytes (`v2`) MUST return
+    //    Failed(UnknownTransfer), NOT silent empty ack!
+    let unknown_id = TransferId(999);
+    assert!(matches!(
+        a.apply_bulk(whole_header_id(unknown_id, "src", P, v2), v2)
+            .unwrap(),
+        SlaveReply::Send(msgs) if matches!(
+            &msgs[..],
+            [ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            })] if *id == unknown_id
+        )
+    ));
+
+    // 3. Invalidated inbound bulk staged before a Delete + recreate with the same bytes (`v3`)
+    //    MUST return Failed(UnknownTransfer) on finish_apply_bulk, NOT silent empty ack!
+    let v3 = b"recreated-same-bytes";
+    let m3 = file_meta_at(v3, MTIME + 20, 0o100644);
+    let id3 = match &a.send(announce("src", P, m3.clone(), Some(file_node(&m2))))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let SlaveApplyPlan::Reconstruct(job3) = a
+        .prepare_apply_bulk(whole_header_id(id3, "src", P, v3))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct");
+    };
+    let mut stage3 = job3.open_stage().unwrap();
+    stage3.write_all(v3).unwrap();
+    let outcome3 = job3.complete_whole(stage3);
+
+    // Delete invalidates id3; a fresh announce + bulk installs the exact same bytes `v3` under id4.
+    a.send(delete_msg("src", P, file_node(&m2)));
+    let id4 = match &a.send(announce("src", P, file_meta_at(v3, MTIME + 25, 0o100644), None))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    assert!(matches!(
+        a.apply_bulk(whole_header_id(id4, "src", P, v3), v3).unwrap(),
+        SlaveReply::Send(msgs) if msgs.is_empty()
+    ));
+    assert_eq!(fs::read(a.local("src").join("x")).unwrap(), v3);
+
+    assert!(matches!(
+        a.finish_apply_bulk(outcome3).unwrap(),
+        SlaveReply::Send(msgs) if matches!(
+            &msgs[..],
+            [ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            })] if *id == id3
+        )
+    ));
+
+    // 4. Genuine SizeMismatch terminal failure is cached and replayed on duplicate bulk.
+    let lied_body = b"five!";
+    let bogus = FileMetadata::file(999, MTIME + 30, 0o100644, hash_bytes(lied_body));
+    let id_bad = match &a.send(announce("src", "/src/lied", bogus, None))[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let hdr_bad = whole_header_id(id_bad, "src", "/src/lied", lied_body);
+    for _ in 0..2 {
+        assert!(matches!(
+            a.apply_bulk(hdr_bad.clone(), lied_body).unwrap(),
+            SlaveReply::Send(msgs) if matches!(
+                &msgs[..],
+                [ProtocolMessage::TransferResult(TransferResult {
+                    id,
+                    outcome: TransferOutcome::Failed(TransferFailure::SizeMismatch { got: 5, want: 999 }),
+                    ..
+                })] if *id == id_bad
+            )
+        ));
+    }
+
+    // 5. Disconnect / reset_session_state clears completed_inbound so old id1 no longer silently acks.
+    a.reset_session_state();
+    assert!(matches!(
+        a.apply_bulk(hdr1, v1).unwrap(),
+        SlaveReply::Send(msgs) if matches!(
+            &msgs[..],
+            [ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            })] if *id == id1
+        )
+    ));
+}

@@ -8,7 +8,7 @@ use crate::protocol::{
     BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 
-use super::operations::InboundBulkFinish;
+use super::operations::{InboundBulkFinish, SlaveCompletedInbound};
 use super::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, SidecarPolicy, Slave,
     SlaveError, SlaveStep,
@@ -70,12 +70,12 @@ impl Slave {
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
         let Some(new_kind) = self.outbound.prepare_inbound_bulk(&header) else {
-            return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
+            return Ok(ApplyBulkPlan::Done(self.replay_completed_or_unknown(
                 header.transfer_id,
                 &header.checkout_id,
                 &header.path,
                 header.want_hash,
-            )?));
+            )));
         };
         let host = self.host_for(&header.checkout_id, &header.path)?;
         let previous = self.meta(&header.checkout_id, &header.path)?;
@@ -88,6 +88,7 @@ impl Slave {
     pub fn finish_apply_bulk(&mut self, outcome: ApplyBulkOutcome) -> Result<Reply, SlaveError> {
         match self.outbound.finish_inbound_bulk(outcome) {
             InboundBulkFinish::Commit {
+                transfer_id,
                 checkout_id,
                 path,
                 new,
@@ -95,14 +96,26 @@ impl Slave {
                 verified,
             } => {
                 self.outbound.remove_inbound_pull(&checkout_id, &path);
-                self.finish_verified(&checkout_id, path, new, sidecar_policy, verified)
+                self.finish_verified(
+                    transfer_id,
+                    &checkout_id,
+                    path,
+                    new,
+                    sidecar_policy,
+                    verified,
+                )
             }
-            InboundBulkFinish::CheckLive {
+            InboundBulkFinish::NotPending {
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
-            } => self.accept_if_live_matches(transfer_id, &checkout_id, &path, want_hash),
+            } => Ok(self.replay_completed_or_unknown(
+                transfer_id,
+                &checkout_id,
+                &path,
+                want_hash,
+            )),
             InboundBulkFinish::Retry(msg) => Ok(Reply::Send(vec![msg])),
             InboundBulkFinish::Failed {
                 id,
@@ -129,30 +142,41 @@ impl Slave {
         }
     }
 
-    fn accept_if_live_matches(
+    fn replay_completed_or_unknown(
         &self,
         transfer_id: TransferId,
         checkout_id: &str,
         path: &CanonicalPath,
         want_hash: ContentHash,
-    ) -> Result<Reply, SlaveError> {
+    ) -> Reply {
         if !self.checkouts.contains_key(checkout_id) {
-            return Ok(Reply::Send(Vec::new()));
+            return Reply::Send(Vec::new());
         }
-        let host = self.host_for(checkout_id, path)?;
-        if apply::content_matches(&host, want_hash).map_err(SlaveError::io(&host))? {
-            return Ok(Reply::Send(Vec::new()));
+        match self
+            .outbound
+            .lookup_completed_inbound(transfer_id, checkout_id, path, want_hash)
+        {
+            Some(SlaveCompletedInbound::Applied) => Reply::Send(Vec::new()),
+            Some(SlaveCompletedInbound::Failed(failure)) => Reply::Send(vec![
+                ProtocolMessage::transfer_failed(
+                    transfer_id,
+                    checkout_id,
+                    path.clone(),
+                    failure.clone(),
+                ),
+            ]),
+            None => Reply::Send(vec![ProtocolMessage::transfer_failed(
+                transfer_id,
+                checkout_id,
+                path.clone(),
+                TransferFailure::UnknownTransfer,
+            )]),
         }
-        Ok(Reply::Send(vec![ProtocolMessage::transfer_failed(
-            transfer_id,
-            checkout_id,
-            path.clone(),
-            TransferFailure::UnknownTransfer,
-        )]))
     }
 
     fn finish_verified(
         &mut self,
+        transfer_id: TransferId,
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
@@ -162,6 +186,7 @@ impl Slave {
         if self.is_inbound_blocked(checkout_id, &path) {
             return Ok(Reply::Send(self.pump_and_report()?));
         }
+        let want_hash = new.content_hash();
         self.install_to_checkout(
             checkout_id,
             &path,
@@ -169,6 +194,13 @@ impl Slave {
             apply::LiveSource::Verified(verified),
             sidecar_policy,
         )?;
+        self.outbound.record_completed_inbound(
+            transfer_id,
+            checkout_id.to_string(),
+            path.clone(),
+            want_hash,
+            SlaveCompletedInbound::Applied,
+        );
         self.outbound
             .clear_dirty_for_path(checkout_id, &path, new.is_dir());
         self.clear_convergence_cache(checkout_id);

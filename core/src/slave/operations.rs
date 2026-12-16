@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::apply;
-use crate::bulk_tracker::{BulkApplyTracker, FinishDecision};
+use crate::bulk_tracker::{BulkApplyTracker, CompletedTransferCache, FinishDecision};
 use crate::hash::{ContentHash, FileNode};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::CanonicalPath;
@@ -462,15 +462,22 @@ pub(super) enum SettledOperation {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SlaveCompletedInbound {
+    Applied,
+    Failed(TransferFailure),
+}
+
 pub(super) enum InboundBulkFinish {
     Commit {
+        transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
         verified: apply::VerifiedContent,
     },
-    CheckLive {
+    NotPending {
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
@@ -532,6 +539,7 @@ pub(super) struct OperationRegistry {
     transfer_to_claim: HashMap<TransferId, ClaimId>,
     recovery_by_checkout: HashMap<String, HashSet<ClaimId>>,
     pending_bulk: BulkApplyTracker<TransferId, ClaimId>,
+    completed_inbound: CompletedTransferCache<TransferId, SlaveCompletedInbound>,
     rename_count: usize,
     pull_count: usize,
     pub(super) dirty: BTreeMap<(String, usize, CanonicalPath), DirtyMode>,
@@ -547,6 +555,7 @@ impl OperationRegistry {
             transfer_to_claim: HashMap::new(),
             recovery_by_checkout: HashMap::new(),
             pending_bulk: BulkApplyTracker::new(),
+            completed_inbound: CompletedTransferCache::new(),
             rename_count: 0,
             pull_count: 0,
             dirty: BTreeMap::new(),
@@ -1087,6 +1096,7 @@ impl OperationRegistry {
                 sidecar_policy,
             },
         );
+        self.completed_inbound.remove(&transfer_id);
         self.pending_bulk.track(
             transfer_id,
             transfer_id,
@@ -1105,7 +1115,39 @@ impl OperationRegistry {
             .map(|entry| entry.new.kind())
     }
 
+    pub(super) fn record_completed_inbound(
+        &mut self,
+        transfer_id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        want_hash: ContentHash,
+        outcome: SlaveCompletedInbound,
+    ) {
+        if !transfer_id.is_none() {
+            self.completed_inbound
+                .record(transfer_id, checkout_id, path, want_hash, outcome);
+        }
+    }
+
+    pub(super) fn lookup_completed_inbound(
+        &self,
+        transfer_id: TransferId,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        want_hash: ContentHash,
+    ) -> Option<&SlaveCompletedInbound> {
+        if transfer_id.is_none() {
+            return None;
+        }
+        self.completed_inbound
+            .lookup(&transfer_id, checkout_id, path, want_hash)
+    }
+
     pub(super) fn finish_inbound_bulk(&mut self, outcome: ApplyBulkOutcome) -> InboundBulkFinish {
+        let want_hash = match &outcome {
+            ApplyBulkOutcome::Ready { want_hash, .. }
+            | ApplyBulkOutcome::Failed { want_hash, .. } => *want_hash,
+        };
         match self.pending_bulk.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
                 let released = self
@@ -1115,6 +1157,7 @@ impl OperationRegistry {
                     unreachable!("pending_bulk claim must be InboundTransfer");
                 };
                 InboundBulkFinish::Commit {
+                    transfer_id: entry.transfer_id,
                     checkout_id: entry.checkout_id,
                     path: entry.path,
                     new: entry.new,
@@ -1122,13 +1165,13 @@ impl OperationRegistry {
                     verified,
                 }
             }
-            FinishDecision::CheckLive {
+            FinishDecision::NotPending {
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
                 ..
-            } => InboundBulkFinish::CheckLive {
+            } => InboundBulkFinish::NotPending {
                 transfer_id,
                 checkout_id,
                 path,
@@ -1146,6 +1189,15 @@ impl OperationRegistry {
                 } else {
                     false
                 };
+                if released {
+                    self.record_completed_inbound(
+                        id,
+                        checkout_id.clone(),
+                        path.clone(),
+                        want_hash,
+                        SlaveCompletedInbound::Failed(failure.clone()),
+                    );
+                }
                 InboundBulkFinish::Failed {
                     id,
                     checkout_id,
@@ -1384,6 +1436,7 @@ impl OperationRegistry {
         self.transfer_to_claim.clear();
         self.recovery_by_checkout.clear();
         self.pending_bulk.clear();
+        self.completed_inbound.clear_scope(&());
         self.rename_count = 0;
         self.pull_count = 0;
         self.dirty.clear();
@@ -1449,6 +1502,7 @@ impl OperationRegistry {
                 self.release(id);
             }
         }
+        self.completed_inbound.clear_checkout(&(), checkout_id);
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
         self.rename_hints.drop_checkout(checkout_id);
     }
@@ -1502,6 +1556,7 @@ impl OperationRegistry {
     #[cfg(test)]
     pub(super) fn assert_invariants(&self) {
         self.pending_bulk.assert_index_invariants();
+        self.completed_inbound.assert_invariants();
 
         let mut expected_tries: HashMap<String, CheckoutLockTrie> = HashMap::new();
         let mut expected_hashing: HashMap<(String, CanonicalPath), ClaimId> = HashMap::new();
