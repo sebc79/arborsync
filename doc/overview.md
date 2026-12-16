@@ -73,7 +73,7 @@ sequenceDiagram
 
 The fast path is the watcher. `notify-debouncer-full` keeps Create, Write, Remove, Rename, and `Modify(Metadata)`. The binary maps `notify::Event` to `WatchEvent`, then core `to_local_events` produces `LocalEvent`. A same-window same-checkout rename is one `ProtocolMessage::Rename`. Unpaired or cross-checkout rename stays Delete plus Create. Apply is `fs::rename` plus index update, not a bulk copy. Config reload also uses `notify-debouncer-full` on the config's parent directory.
 
-The slave updates that checkout's index and, when `FileNode` is not `last_synced`, sends `FileAnnounce`. Inbound control transitions return unified `MasterStep` / `SlaveStep` effects so disk-heavy work (Copia signature generation, bulk file streaming via `FulfillJob` → `PreparedFulfill`, and background trash reclamation via `CommittedMutation::into_trash_path` / `remove_trash`) runs off the actor thread. The recipient sends `SignatureRequest`; the sender opens a unidirectional bulk stream carrying either whole bytes (streamed directly from an open regular file via `BulkSource::File`) or a `copia` delta. A whole-file apply streams each chunk directly into `.arborsync-tmp` with incremental `BLAKE3` (`BulkStage` → `VerifiedContent`), `fsync`s, then publishes through conditional 4-stage apply transactions (`PreparedMutation` → `AppliedMutation` → `ValidatedMutation` → `CommittedMutation`) with durable crash-recovery manifests in `.arborsync-tmp/displaced/`. A delta patches onto a tmp file the same way.
+The slave updates that checkout's index and, when `FileNode` is not `last_synced`, sends `FileAnnounce`. Inbound control transitions return unified `MasterStep` / `SlaveStep` effects so disk-heavy work (Copia signature generation, bulk file streaming via `FulfillJob` → `PreparedFulfill`, off-actor two-phase recovery seal verification via `MasterStep::VerifyRecoverySeal`, and background trash reclamation via `CommittedMutation::into_trash_path_with_store` / `remove_trash`) runs off the actor thread. The recipient sends `SignatureRequest`; the sender opens a unidirectional bulk stream carrying either whole bytes (streamed directly from an open regular file via `BulkSource::File`) or a `copia` delta. A whole-file apply streams each chunk directly into `.arborsync-tmp` with incremental `BLAKE3` (`BulkStage` → `VerifiedContent`), `fsync`s, then publishes through conditional 4-stage apply transactions (`PreparedMutation` → `AppliedMutation` → `ValidatedMutation` → `CommittedMutation`) in `core/src/apply/` with durable v2 `.arborsync-tmp/displaced/*.record` manifests linked by `MutationId` to `COMMITTED_MUTATIONS` in `redb` and isolate-first, validate-second rollback. A delta patches onto a tmp file the same way.
 
 `commit_leaves`, `commit_leaves_with_dirs`, and `rename_subtree` update `META`, the parent-indexed `CHILDREN` table, every dirty ancestor `DIR_NODES`, and `LAST_SYNCED` inside a single `redb` ACID write batch (no in-memory directory cache). Slave `rescan` and batched hashed announces (up to 64 ready or when hashing workers are idle) share a single `commit_leaves` batch. Each dirty ancestor computes its `DirNode` directly from its UTF-8-ordered direct-child range in `CHILDREN` (`hash_dir_from_children`). The master then fans out to connected interested checkouts (steady-state and recovery writes share one unified `WriteAuthority` pipeline).
 
@@ -140,12 +140,12 @@ Tightening `allowed_prefixes` drops those checkouts from interest and leaves the
 | `FileNode` and `DirNode` | `core/src/merkle.rs`, `core/src/hash.rs` |
 | Stat, `FileMetadata` enum, hash, skip devices | `core/src/meta.rs` |
 | Atomic leaf/subtree commits & `recompute_all` | `core/src/index.rs` |
-| redb tables (`META`, `DIR_NODES`, `CHILDREN`, recovery) | `core/src/storage.rs` |
-| CAS, fan-out, roster, recovery, `MasterStep` | `core/src/master/` |
-| Announce, outbound scheduler, apply, walk, `SlaveStep` | `core/src/slave/` |
+| redb tables (10: `META`, `DIR_NODES`, `CHILDREN`, recovery, `COMMITTED_MUTATIONS`) | `core/src/storage.rs` |
+| CAS, fan-out, roster, off-actor seal verify, `MasterStep` | `core/src/master/` |
+| Consolidated `OperationRegistry` (`operations.rs`), outbound scheduler, apply, walk, `SlaveStep` | `core/src/slave/` |
 | Recovery types & local control socket | `core/src/recovery.rs`, `core/src/control.rs` |
-| Streaming `BulkStage`, 4-stage apply tx, displaced rescue, sidecar | `core/src/apply.rs` |
-| Pending bulk tracker (`BulkApplyTracker` O(1) path index) | `core/src/bulk_tracker.rs` |
+| Streaming `BulkStage`, 4-stage apply tx, 4-state recovery, isolate-first rollback, sidecar | `core/src/apply/` (`mod`, `transaction`, `displacement`, `recovery`, `rollback`, `staging`, `filesystem`, `sidecar`) |
+| Pending bulk tracker (`BulkApplyTracker` O(1) indexes & validated `settle_matching`) | `core/src/bulk_tracker.rs` |
 | `copia` signature, streaming `FulfillJob`, patch | `core/src/transfer.rs` |
 | Status ledger (`idle`/`busy`/`stuck`/`failed`) | `core/src/status.rs` |
 | Single-owner actor & shared daemon shell | `src/actor.rs`, `src/daemon.rs` |

@@ -64,7 +64,7 @@ The parent-indexed `children` table uses:
 key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
 ```
 
-`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 9 `redb` tables in `core/src/storage.rs`:
+`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 10 `redb` tables in `core/src/storage.rs`:
 
 1. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 2`, encoding the `FileMetadata` enum `File | Dir | Symlink`).
 2. `dir_nodes` — `(ck, path)` → 32 raw bytes (`DirNode`).
@@ -75,6 +75,7 @@ key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
 7. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
 8. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
 9. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
+10. `committed_mutations` — master & slave: 16-byte random `MutationId` → empty marker written atomically in the index `write_batch` whenever a filesystem mutation creates a durable v2 `.arborsync-tmp/displaced/*.record`, enabling 4-state startup crash recovery (`core/src/apply/recovery.rs`) without resurrecting committed deletes; pruned best-effort after reclaiming/detaching the displaced entry or on startup recovery.
 
 The `u16le` schema prefix on `meta` rows prevents an incompatible encoding change from silently misinterpreting stored rows (`RedbStoreError::UnsupportedMetaSchema`).
 
@@ -92,7 +93,7 @@ All index mutations flow through `index::commit_leaves`, `index::commit_leaves_w
 
 Slave `rescan` commits every changed leaf and local delete in one `commit_leaves` batch, and batched hashed announces (up to 64 ready or when hashing workers are idle) share one `commit_leaves` batch. Origin `TransferResult` (`Accepted`) writes `last_synced` in a following batch. Stored keys are rebuilt with `CanonicalPath::from_stored`, avoiding re-parsing.
 
-If apply-to-disk fails, do not commit. If commit fails, `TargetIdentity`-verified rollback restores the displaced entry (without clobbering concurrent external writers or deleting the displaced entry on rollback failure), and startup `recover_and_wipe_tmp` resolves any un-reclaimed `.arborsync-tmp/displaced/*.record` manifests before rescan + reconcile align `last_synced` / `DirNode`.
+If apply-to-disk fails, do not commit. When a recoverable displacement occurs, its v2 `.record` `MutationId` is recorded in `committed_mutations` inside the same `write_batch` as the index update. If commit fails, isolate-first `TargetIdentity`-verified rollback (`core/src/apply/rollback.rs`, checking `(dev, ino)` plus expected `ExpectedEntry`) restores the displaced entry without clobbering concurrent or same-inode in-place external writes (preserving both versions on mismatch), and startup `recover_and_wipe_tmp_with_store` (`core/src/apply/recovery.rs`) resolves any un-reclaimed `.arborsync-tmp/displaced/*.record` manifests against `committed_mutations` before rescan + reconcile align `last_synced` / `DirNode`.
 
 ## Queries
 

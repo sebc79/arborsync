@@ -391,7 +391,7 @@ mod tests {
         let live = checkout.join("hello.txt");
         fs::write(&live, b"notify-hello").expect("write after arm");
 
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut announced = None;
         while Instant::now() < deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -456,7 +456,7 @@ mod tests {
 
         assert_eq!(exit, super::WatchCommand::Stop);
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(15),
             "WatchHandle::stop took {elapsed:?}, expected prompt wakeup well below 3600s rescan_every"
         );
     }

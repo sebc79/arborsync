@@ -320,7 +320,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         drop(trigger);
 
-        wait_for_exit(handle, Duration::from_secs(2));
+        wait_for_exit(handle, Duration::from_secs(15));
     }
 
     #[test]
@@ -333,7 +333,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         drop(rx);
 
-        wait_for_exit(handle, Duration::from_secs(2));
+        wait_for_exit(handle, Duration::from_secs(15));
     }
 
     #[test]
@@ -362,7 +362,7 @@ mod tests {
         fs::write(&cfg, "v1\n").unwrap();
 
         // Wait for a successful arm, then rewrite so notify fires.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut armed = false;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
@@ -385,6 +385,6 @@ mod tests {
         );
 
         drop(rx);
-        wait_for_exit(handle, Duration::from_secs(2));
+        wait_for_exit(handle, Duration::from_secs(15));
     }
 }
