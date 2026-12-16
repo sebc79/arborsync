@@ -11,7 +11,7 @@ Normative source: `spec.md` §11 and §12. Implementation lives in `core/src/tra
   - Deterministic self-signed X.509v3 Ed25519 leaf certificates (`CN=arborsync`) synthesized from the 32-byte seed. No intermediates are allowed.
   - Strict SPKI pinning: the slave verifies the master's leaf certificate SPKI against `master_public_keys` (`PinnedServerVerifier`); the master verifies the slave's leaf certificate SPKI against a live-reloadable `PeerAllowlist` (`AllowlistClientVerifier`).
   - TLS 1.3 only (TLS 1.2 is rejected), Ed25519 signatures only, session tickets and resumption disabled (`send_tls13_tickets = 0`, `NoServerSessionStorage`, `Resumption::disabled()`), no 0-RTT, no shared PSK.
-  - **ALPN domain separation:** `arborsync-quic-v1` on QUIC and `arborsync-tcp-v1` on TCP. Cross-transport ALPN mismatches fail handshake verification.
+  - **ALPN domain separation:** `arborsync-quic-v2` on QUIC and `arborsync-tcp-v2` on TCP. Cross-transport ALPN mismatches fail handshake verification.
 
 ## Endpoints
 
@@ -47,13 +47,13 @@ Bulk header uses the same `u32be length || bincode(BulkHeader)` framing (rejecti
 - **Cancel-safe reads:** `ControlReader` buffers partial reads in a cursor-based `ControlBuffer` (shrinking back to 64 KiB after large frames), so cancelling `read_frame` inside `tokio::select!` never discards already-read bytes or misaligns the next length prefix.
 - **Bounded bulk admission:** `accept_bulk_with_permit` acquires an `OwnedSemaphorePermit` (`MAX_INBOUND_BULK = 16`) before `accept_uni`, and hands each accepted stream to a spawned task (`receive_bulk_stream`) so a tick or control event never drops a `RecvStream` mid-body.
 - **Single-owner actors + off-actor I/O:** Both daemons run `Master` and `Slave` inside single-owner `Actor<S>` threads (`src/actor.rs`) and return explicit `MasterStep` / `SlaveStep` effects (`SignatureJob`, `FulfillJob`, `ReclaimTrash`) so Copia signatures, bulk streaming, and trash cleanup run off the actor and session loops (`src/daemon.rs`).
-- **Dedicated control writers and priority lanes:** Both roles drain outbound control frames on dedicated writer tasks so `read_frame` and `accept_uni` never block on a full stream window. On the slave, `urgent_tx` (pulls after `CasReject`, `Subscribe`, `EpochReport`, recovery control) is prioritized ahead of bulk/walk announces. Outbound slave fulfills are admitted by `FulfillAdmission` (`[tune.fulfill_parked].inflight`, default 4 small + 1 large `>= 16 MiB`); outbound master fulfills are bounded by `MAX_OUTBOUND_BULK = 16`.
+- **Dedicated control writers and priority lanes:** Both roles drain outbound control frames on dedicated writer tasks so `read_frame` and `accept_uni` never block on a full stream window. On the slave, `urgent_tx` (pulls after `TransferResult` (`Rejected`), `Subscribe`, `EpochReport`, recovery control) is prioritized ahead of bulk/walk announces. Outbound slave fulfills are admitted by `FulfillAdmission` (`[tune.fulfill_parked].inflight`, default 4 small + 1 large `>= 16 MiB`); outbound master fulfills are bounded by `MAX_OUTBOUND_BULK = 16`.
 - **Protocol-driven liveness (`reask_idle`):** Master's `plan_reask_idle` periodically re-sends `SignatureRequest`s for pending origin-bytes rows that have no active bulk stream in flight once they have waited at least one `reask_interval` (`status_interval_seconds`, or 5 s when status logging is disabled). A late bulk whose pending row already cleared still applies if live bytes already hash to `want_hash`.
 - **Keep-alive:** Both QUIC (`TransportConfig`) and TCP (`run_driver` + `ActivityTrack`) use a 10 s keep-alive interval (`KEEP_ALIVE`) and a 30 s idle timeout (`MAX_IDLE_MS`). No application `Heartbeat` message.
 
 ## Control reader and wire encoding
 
-`decode_control` reads `version` first, then `ProtocolMessage`, requiring exact consumption of the length-prefixed payload (`FrameError::TrailingBytes` on extra bytes). Any version other than `1` is `FrameError::UnsupportedVersion`.
+`decode_control` reads `version` first, then `ProtocolMessage`, requiring exact consumption of the length-prefixed payload (`FrameError::TrailingBytes` on extra bytes). Any version other than `2` is `FrameError::UnsupportedVersion`.
 
 Wire frames (`Envelope` and `BulkHeader`) use `bincode::config::standard()`. On-disk `meta` rows carry an explicit `u16le META_SCHEMA_VERSION` prefix (`META_SCHEMA_VERSION = 2` for the `FileMetadata` enum; see `indexing.md`) so wire changes and storage schema stay decoupled.
 
@@ -70,7 +70,7 @@ Exact types: `spec.md` §11 (`core/src/protocol.rs`).
 | `DirListRequest` | slave (reconcile walk) |
 | `DirListResponse` | master (directory listing from `CHILDREN` table; returns `FileAnnounce` if target is a file) |
 | `FileAnnounce` / `Delete` / `Rename` | either side |
-| `CasAccept` / `CasReject` | master |
+| `TransferResult` | master (`Accepted` / `Rejected` / `Failed` per `TransferId`) |
 | `SignatureRequest` | recipient needing bytes (applying slave, or master pulling a slave write) |
 | bulk `Whole` / `Delta` | sender holding `want_hash` |
 | `RecoveryState` / `EpochCleared` | master (priority control lane) |
@@ -101,7 +101,7 @@ When a session exits (normal close or I/O error), `SessionGuard` drops its table
 ## Security
 
 - Mutual TLS 1.3 authentication (`rustls` + `ring`) with deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning.
-- ALPN domain separation (`arborsync-quic-v1` vs `arborsync-tcp-v1`).
+- ALPN domain separation (`arborsync-quic-v2` vs `arborsync-tcp-v2`).
 - Forward secrecy via TLS 1.3 ephemeral key exchange; session tickets, resumption, and 0-RTT are disabled.
 - Prefix ACL enforced on `Subscribe` and on every slave-originated mutation (`spec.md` §4).
 - No shared cluster secret that makes slaves interchangeable.
@@ -112,8 +112,8 @@ Rotation procedures: `spec.md` §4.
 ## Errors
 
 - Handshake failure, SPKI pin mismatch, ALPN mismatch, or unknown client key: disconnect, log at `warn` without printing secret keys, and count against `AttemptLimiter`.
-- Protocol version other than `1`, frame length over `MAX_CONTROL_FRAME`, bincode error, or trailing bytes inside a frame: disconnect (never attempt to resync a corrupted control stream).
-- `Error` on a still-valid session: recorded in `StatusLedger` and not echoed (`Reply::Quiet` on master, empty reply on slave); `missing_hash` drops the pending bulk row so reconcile or the slave outbound scheduler can retry cleanly.
+- Protocol version other than `2`, frame length over `MAX_CONTROL_FRAME`, bincode error, or trailing bytes inside a frame: disconnect (never attempt to resync a corrupted control stream).
+- `TransferResult` (`Failed`) carries structured per-transfer terminal failures (`MissingHash`, `KeepLive`, `DirNotEmpty`, `RecoveryInProgress`, `EpochUnapplied`, etc.) so both sides settle the exact `TransferId` cleanly. `Error` on a still-valid session is recorded in `StatusLedger` and not echoed (`Reply::Quiet` on master, empty reply on slave).
 
 ## Implementation & test surface
 

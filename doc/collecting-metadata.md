@@ -47,7 +47,8 @@ UTF-8 only. Reject non-UTF-8 names (log, skip). `central_root` and each `local` 
 2. Classify: file, dir, symlink, or other. Other (devices, sockets, FIFOs): log a warn with the host path and return `None`.
 3. Fill `size`, `mtime_ns`, and `mode`. `mtime_ns` is `st_mtime * 1e9 + st_mtime_nsec` from `symlink_metadata` (negative stamps included). Do not use `Metadata::modified()` and do not skip the path when that clock is missing.
 4. **Hash decision:**
-   - File (`collect_for_rescan`): hash if no index row, or stored size, mtime, or kind differ. Mode is not a miss. The returned row carries the fresh mode. Rescan, Create, Write, Metadata, and Rename use this.
+   - File (`collect_for_rescan`): hash if no index row, or stored size, mtime, or kind differ. Mode is not a miss. The returned row carries the fresh mode. Periodic rescans, `LocalEvent::Metadata`, `Rename`, and master `survey_central` use this.
+   - `LocalEvent::Changed` (Create/Write watcher events) forces a regular-file rehash on both master and slave (`force_rehash`), catching same-size, same-mtime rewrites without reusing the cached hash.
    - `collect_from_path` hashes a file unconditionally. The miss path falls through to it.
    - Symlink: always read the target and hash it (`inspect_for_hash` does not reuse by size/mtime).
    - Dir: no content hash. Always re-collect.
@@ -55,7 +56,7 @@ UTF-8 only. Reject non-UTF-8 names (log, skip). `central_root` and each `local` 
 
 Rescan is a **full `stat` walk** of the checkout or `central_root`. It is not limited to “changed subtrees.”
 
-**Watcher:** after debounce, re-read each affected path with `collect_for_rescan`. ENOENT during that read is treated as delete.
+**Watcher:** after debounce, `LocalEvent::Changed` forces a regular-file rehash while `LocalEvent::Metadata` reuses the cached hash when kind, size, and mtime match (`collect_for_rescan`). ENOENT during that read is treated as delete.
 
 ## Unix mode
 
@@ -79,7 +80,7 @@ Do not resolve in-tree links during scan, index, or apply. Resolving duplicates 
 
 ## Batching
 
-Index writes commit through `index::commit_leaves`, `index::commit_leaves_with_dirs`, and `index::rename_subtree` inside a single `redb` ACID write batch covering `meta`, the parent-indexed `children` table, affected ancestor `dir_nodes`, and `last_synced` (no in-memory directory cache). Slave `rescan` commits every changed leaf and local delete in one `commit_leaves` batch, and batched hashed announces (up to 64 ready or when hashing workers are idle) share a single `commit_leaves` batch. Each dirty ancestor recomputes its `DirNode` directly from its direct-child range in `children` (`hash_dir_from_children`). `CasAccept` on the origin slave writes `last_synced` in a following batch.
+Index writes commit through `index::commit_leaves`, `index::commit_leaves_with_dirs`, and `index::rename_subtree` inside a single `redb` ACID write batch covering `meta`, the parent-indexed `children` table, affected ancestor `dir_nodes`, and `last_synced` (no in-memory directory cache). Slave `rescan` commits every changed leaf and local delete in one `commit_leaves` batch, and batched hashed announces (up to 64 ready or when hashing workers are idle) share a single `commit_leaves` batch. Each dirty ancestor recomputes its `DirNode` directly from its direct-child range in `children` (`hash_dir_from_children`). `TransferResult` (`Accepted`) on the origin slave writes `last_synced` in a following batch.
 
 ## Hardlinks
 

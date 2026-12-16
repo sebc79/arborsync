@@ -252,7 +252,7 @@ pub(crate) enum DiskOp {
         mtime: MtimeNs,
     },
     /// New bytes, same length and mtime as the live file.
-    /// Spec: other trees keep the previous bytes.
+    /// Spec: watcher `LocalEvent::Changed` forces a regular-file rehash and replicates the new bytes.
     RetouchSameStamp {
         actor: Actor,
         path: RelPath,

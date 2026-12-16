@@ -10,7 +10,7 @@ The binary is `arborsync`. The library is `arborsync-core`. Tests drive `Master`
 
 There is one master and many slaves. There is no second master, no shard, and no shared cluster secret.
 
-The master binds `central_root` on disk and listens on UDP and/or TCP (`transport = "both"` by default). Each slave opens one QUIC or TCP connection and authenticates mutually with TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning (no session tickets/resumption, ALPN `arborsync-quic-v1` vs `arborsync-tcp-v1`). After the handshake, the master looks the peer's verified 32-byte Ed25519 public key up in `[[slaves]]`. The matching row supplies `slave_id` and `allowed_prefixes`. An unknown key is rejected during TLS verification.
+The master binds `central_root` on disk and listens on UDP and/or TCP (`transport = "both"` by default). Each slave opens one QUIC or TCP connection and authenticates mutually with TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning (no session tickets/resumption, ALPN `arborsync-quic-v2` vs `arborsync-tcp-v2`). After the handshake, the master looks the peer's verified 32-byte Ed25519 public key up in `[[slaves]]`. The matching row supplies `slave_id` and `allowed_prefixes`. An unknown key is rejected during TLS verification.
 
 A slave then sends `Subscribe` with checkout ids and central prefixes only. Local paths stay on the slave. The master records interest for the connected session and forgets it on disconnect. Offline slaves keep no queue. Catch-up is reconnect plus reconcile.
 
@@ -67,17 +67,17 @@ sequenceDiagram
         Master->>Slave: SignatureRequest
         Slave->>Master: bulk Whole or Delta
     end
-    Master->>Slave: CasAccept or CasReject
+    Master->>Slave: TransferResult (Accepted / Rejected / Failed)
     Master->>Other: FileAnnounce, Delete, or Rename
 ```
 
 The fast path is the watcher. `notify-debouncer-full` keeps Create, Write, Remove, Rename, and `Modify(Metadata)`. The binary maps `notify::Event` to `WatchEvent`, then core `to_local_events` produces `LocalEvent`. A same-window same-checkout rename is one `ProtocolMessage::Rename`. Unpaired or cross-checkout rename stays Delete plus Create. Apply is `fs::rename` plus index update, not a bulk copy. Config reload also uses `notify-debouncer-full` on the config's parent directory.
 
-The slave updates that checkout's index and, when `FileNode` is not `last_synced`, sends `FileAnnounce`. Inbound control transitions return unified `MasterStep` / `SlaveStep` effects so disk-heavy work (Copia signature generation, bulk file streaming via `FulfillJob` → `PreparedFulfill`, and background trash reclamation via `trash_live` / `reclaim_trash`) runs off the actor thread. The recipient sends `SignatureRequest`; the sender opens a unidirectional bulk stream carrying either whole bytes (streamed directly from an open regular file via `BulkSource::File`) or a `copia` delta. A whole-file apply streams each chunk directly into `.arborsync-tmp` with incremental `BLAKE3` (`BulkStage` → `VerifiedContent`), `fsync`s, then atomically `rename`s onto the live path. A delta patches onto a tmp file the same way.
+The slave updates that checkout's index and, when `FileNode` is not `last_synced`, sends `FileAnnounce`. Inbound control transitions return unified `MasterStep` / `SlaveStep` effects so disk-heavy work (Copia signature generation, bulk file streaming via `FulfillJob` → `PreparedFulfill`, and background trash reclamation via `CommittedMutation::into_trash_path` / `remove_trash`) runs off the actor thread. The recipient sends `SignatureRequest`; the sender opens a unidirectional bulk stream carrying either whole bytes (streamed directly from an open regular file via `BulkSource::File`) or a `copia` delta. A whole-file apply streams each chunk directly into `.arborsync-tmp` with incremental `BLAKE3` (`BulkStage` → `VerifiedContent`), `fsync`s, then publishes through conditional 4-stage apply transactions (`PreparedMutation` → `AppliedMutation` → `ValidatedMutation` → `CommittedMutation`) with durable crash-recovery manifests in `.arborsync-tmp/displaced/`. A delta patches onto a tmp file the same way.
 
 `commit_leaves`, `commit_leaves_with_dirs`, and `rename_subtree` update `META`, the parent-indexed `CHILDREN` table, every dirty ancestor `DIR_NODES`, and `LAST_SYNCED` inside a single `redb` ACID write batch (no in-memory directory cache). Slave `rescan` and batched hashed announces (up to 64 ready or when hashing workers are idle) share a single `commit_leaves` batch. Each dirty ancestor computes its `DirNode` directly from its UTF-8-ordered direct-child range in `CHILDREN` (`hash_dir_from_children`). The master then fans out to connected interested checkouts (steady-state and recovery writes share one unified `WriteAuthority` pipeline).
 
-`inflight` remembers the content hash just applied so the local watcher does not re-announce the write. The map expires after twice the debounce. The code arms it before the live `rename`, `mkdir`, or meta apply, including dirs (`ContentHash::ZERO`) and meta-only apply. A type-change vacate can look like `Remove`; that event is dropped while the path is armed.
+There is no time-based `inflight` echo suppression map. Applied writes update disk and index atomically so subsequent watcher events matching the indexed `FileMetadata` are idempotent no-ops while immediate real edits are never swallowed; per-path monotonic hash generations (`active_hash_gen`) discard delayed stale off-actor hashes.
 
 ## CAS and the sidecar
 
@@ -85,10 +85,10 @@ The master is the replica of record. Pure zero-I/O protocol decisions live in `c
 
 - Create: `basis` is `None`. Accept if the path is absent.
 - Update or delete: accept if the live `FileNode` equals `basis`.
-- Success: `CasAccept`. The origin slave sets `last_synced` from that reply.
-- Failure: `CasReject`. The slave writes its bytes under `.arborsync-conflicts` when content differs, then adopts the winner.
+- Success: `TransferResult` (`Accepted`). The origin slave sets `last_synced` from that reply.
+- Failure: `TransferResult` (`Rejected`). The slave writes its bytes under `.arborsync-conflicts` when content differs, then adopts the winner. Non-CAS terminal errors return `TransferResult` (`Failed(TransferFailure)`).
 
-The sidecar path is `{local}/.arborsync-conflicts/{canonical}--{first 16 hex chars of the losing content hash}`. Announce apply, `CasReject`, and incoming `Delete` skip the sidecar when only metadata changed.
+The sidecar path is `{local}/.arborsync-conflicts/{canonical}--{first 16 hex chars of the losing content hash}`. Announce apply, `TransferResult` (`Rejected`), and incoming `Delete` skip the sidecar when only metadata changed.
 
 Type change (file to dir, or the reverse) is one master transaction. The master accepts when `FileNode(previous)` equals `basis`, deletes the old kind, creates the new kind, and fans out one `FileAnnounce`.
 
@@ -102,12 +102,12 @@ After `SubscribeAck`, after every rescan, and after reconnect, the slave sends `
 
 - Local equals last-synced and master differs: pull.
 - Master equals last-synced and local differs: announce.
-- Both differ: announce, then expect `CasAccept` or `CasReject`.
+- Both differ: announce, then expect `TransferResult` (`Accepted` or `Rejected`).
 - Name only on the slave: announce create, including when local still equals `last_synced`. That agreement is cleared first. `Master::open` surveys the disk, so an index row for a file that is gone does not keep the roots matched.
 
-Initial populate is the same walk with `last_synced` empty. A directory that exists only on the slave is announced, then the slave sends `DirListRequest` for that path so nested leftover files are in the same session. The slave binary writes those announces on a task that does not own `read_control`, so inbound `SignatureRequest`s can start leftover bulk. File reads for those asks run off the actor and session tasks. `kick` admits the next parked ask from the size stored when the ask was parked, not a redb walk of the parked set. Leftover dir-list pages wait while asks are parked or in flight. Rescan hashing still steps during that fulfill. A second ask for the same path and hash is dropped while that ask is parked or in flight. After the send finishes, master's protocol-driven `reask_idle` (`plan_reask_idle`) re-asks pending origin-bytes rows that have no active bulk stream in flight once they exceed one re-ask interval (independent of telemetry). A late bulk whose pending row is gone still applies when the live file already matches. A pull `SignatureRequest` after `CasReject` uses an urgent writer lane (`urgent_tx`) so master copies are not stuck behind the leftover announce flood.
+Initial populate is the same walk with `last_synced` empty. A directory that exists only on the slave is announced, then the slave sends `DirListRequest` for that path so nested leftover files are in the same session. The slave binary writes those announces on a task that does not own `read_control`, so inbound `SignatureRequest`s can start leftover bulk. File reads for those asks run off the actor and session tasks. `kick` admits the next parked ask from the size stored when the ask was parked, not a redb walk of the parked set. Leftover dir-list pages wait while asks are parked or in flight. Rescan hashing still steps during that fulfill. A second ask for the same path and hash is dropped while that ask is parked or in flight. After the send finishes, master's protocol-driven `reask_idle` (`plan_reask_idle`) re-asks pending origin-bytes rows that have no active bulk stream in flight once they exceed one re-ask interval (independent of telemetry). A late bulk whose pending row is gone still applies when the live file already matches. A pull `SignatureRequest` after `TransferResult` (`Rejected`) uses an urgent writer lane (`urgent_tx`) so master copies are not stuck behind the leftover announce flood.
 
-Rescan is a full `stat` walk, not a dirty-subtree walk. `collect_for_rescan` hashes again only when kind, size, or mtime disagree with the index. Mode is not a miss. Create, Write, Metadata, Rename, and master `survey_central` use that path too. The 60 s timer is `recv_timeout` on the notify channel, so a busy tree delays rescan. Rescan `lstat` runs off the actor and session tasks, 64 names at a time, so `read_control` and the hash pump stay live while those stats are in flight. A partial directory is not a delete. A dir-list `Delete` waits until that rescan finishes. The session announces new index rows as stats return, and sends `RootReport` on `SubscribeAck` before the walk finishes so leftover copy can start. Known index rows still reconcile via that `RootReport`. Interval `status` keeps printing. The slave watch thread queues a rescan; the session drains it. The master watch thread surveys `central_root` off-actor (reading a consistent `redb` read snapshot) and submits confirmed rows to `Actor<Master>`, so inbound applies never block behind the walk.
+Rescan is a full `stat` walk, not a dirty-subtree walk. `collect_for_rescan` hashes again only when kind, size, or mtime disagree with the index. Mode is not a miss. `LocalEvent::Metadata`, `Rename`, and master `survey_central` reuse cached hashes the same way, whereas `LocalEvent::Changed` (Create/Write watcher events) forces a regular-file rehash on both master and slave. The 60 s timer is `recv_timeout` on the notify channel, so a busy tree delays rescan. Rescan `lstat` runs off the actor and session tasks, 64 names at a time, so `read_control` and the hash pump stay live while those stats are in flight. A partial directory is not a delete. A dir-list `Delete` waits until that rescan finishes. The session announces new index rows as stats return, and sends `RootReport` on `SubscribeAck` before the walk finishes so leftover copy can start. Known index rows still reconcile via that `RootReport`. Interval `status` keeps printing. The slave watch thread queues a rescan; the session drains it. The master watch thread surveys `central_root` off-actor (reading a consistent `redb` read snapshot) and submits confirmed rows to `Actor<Master>`, so inbound applies never block behind the walk.
 
 ## Identity and reload
 
@@ -144,13 +144,13 @@ Tightening `allowed_prefixes` drops those checkouts from interest and leaves the
 | CAS, fan-out, roster, recovery, `MasterStep` | `core/src/master/` |
 | Announce, outbound scheduler, apply, walk, `SlaveStep` | `core/src/slave/` |
 | Recovery types & local control socket | `core/src/recovery.rs`, `core/src/control.rs` |
-| Streaming `BulkStage`, `trash_live`, rename, sidecar | `core/src/apply.rs` |
+| Streaming `BulkStage`, 4-stage apply tx, displaced rescue, sidecar | `core/src/apply.rs` |
+| Pending bulk tracker (`BulkApplyTracker` O(1) path index) | `core/src/bulk_tracker.rs` |
 | `copia` signature, streaming `FulfillJob`, patch | `core/src/transfer.rs` |
 | Status ledger (`idle`/`busy`/`stuck`/`failed`) | `core/src/status.rs` |
 | Single-owner actor & shared daemon shell | `src/actor.rs`, `src/daemon.rs` |
 | Accept, watch, SIGHUP, CLI subcommands | `src/master.rs`, `src/slave.rs`, `src/reload.rs`, `src/watch.rs`, `src/recover.rs`, `src/path_dump.rs` |
 | Watch kinds to `LocalEvent` | `core/src/watch.rs` |
-| Echo `inflight` | `core/src/inflight.rs` |
 | Live adversarial chaos proof suite | `core/tests/chaos_proof.rs` |
 
 Tests construct `Master` and `Slave` over `RedbStorage::in_memory()` (or on-disk tempfiles) and drive `Master::handle` / `Master::step_session` and `Slave::handle` / `Slave::step` directly, executing the exact same transition paths as the daemons. Live transport tests in `core/tests/transport.rs` and `tests/sync.rs` cover both QUIC/UDP and TCP (`tokio-rustls` + `yamux`).

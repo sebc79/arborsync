@@ -49,9 +49,9 @@ flowchart LR
 
 - **Path-Merkle directory hash trees (`BLAKE3` + `redb`):** Files and symlinks hash into `FileNode` (kind, content hash, size, nanosecond mtime, Unix mode); directories hash into `DirNode` over UTF-8-sorted children. `FileMetadata` is a typed enum (`File | Dir | Symlink`, schema v2), and a parent-indexed `CHILDREN` table updates atomically with `META` and `DIR_NODES` inside a single `redb` ACID write batch (`commit_leaves` / `rename_subtree`).
 - **Recipient-driven delta transfer (`copia`):** Changed files transfer via rolling block deltas against the recipient's live basis, falling back cleanly to whole-file streaming for new files, small files (`< 4 KiB`), symlinks, or oversized signatures. Senders stream regular files directly from open file descriptors in bounded chunks (`FulfillJob`), and receivers stream whole-file chunks (`<= 16 MiB`) directly to `.arborsync-tmp` with incremental `BLAKE3` verification (`BulkStage` → `VerifiedContent`), keeping peak memory bounded even on multi-gigabyte files.
-- **Mixed QUIC/UDP & multiplexed TCP (`TLS 1.3 mTLS`):** Authenticated with mutual TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning (ephemeral forward secrecy, no session tickets/resumption, no shared PSK, no 0-RTT, ALPN domain separation `arborsync-quic-v1` vs `arborsync-tcp-v1`). By default (`transport = "both"`), one master accepts QUIC/UDP (`quinn`) and multiplexed TCP (`tokio-rustls` + `yamux`) slaves simultaneously on the same port.
-- **Atomic writes & faithful Unix metadata:** Every apply stages into `{root}/.arborsync-tmp`, verifies `BLAKE3`, `fsync`s, and atomically `rename`s into place; deletes move live paths into `.arborsync-tmp` atomically before index commit and reclaim them off-actor (`trash_live`). Symlink-safe permission widening (`AT_SYMLINK_NOFOLLOW`, and Linux `O_PATH` + `/proc/self/fd`) handles read-only trees safely. Preserves Unix mode (`rwx` + setuid/setgid/sticky), nanosecond `mtime` (including negative timestamps), empty directories, and in-tree symlinks (stored as targets, never followed outside the checkout). Special files (devices, sockets, FIFOs) are skipped safely.
-- **Single-owner actors, real-time watching & self-healing rescans:** `Actor<Master>` and `Actor<Slave>` serialize state transitions on dedicated OS threads with off-actor I/O (`MasterStep` / `SlaveStep`) and pure zero-I/O protocol rules (`core/src/rules.rs`). Recursive debounced watching (`notify-debouncer-full`) detects creates, writes, deletes, metadata edits, and same-window renames (`fs::rename` without transferring bytes). Periodic full-stat rescans catch missed events while reusing cached hashes whenever kind, size, and mtime match. Echo suppression prevents sync loops.
+- **Mixed QUIC/UDP & multiplexed TCP (`TLS 1.3 mTLS`):** Authenticated with mutual TLS 1.3 (`rustls` + `ring`) using deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning (ephemeral forward secrecy, no session tickets/resumption, no shared PSK, no 0-RTT, ALPN domain separation `arborsync-quic-v2` vs `arborsync-tcp-v2`). By default (`transport = "both"`), one master accepts QUIC/UDP (`quinn`) and multiplexed TCP (`tokio-rustls` + `yamux`) slaves simultaneously on the same port.
+- **Atomic writes & faithful Unix metadata:** Every apply stages into `{root}/.arborsync-tmp`, verifies `BLAKE3`, `fsync`s, and applies through conditional 4-stage transactions that retain displaced entries with durable crash-recovery manifests in `.arborsync-tmp/displaced/` until the index commits, then reclaim trash off-actor. Symlink-safe permission widening (`AT_SYMLINK_NOFOLLOW`, and Linux `O_PATH` + `/proc/self/fd`) handles read-only trees safely. Preserves Unix mode (`rwx` + setuid/setgid/sticky), nanosecond `mtime` (including negative timestamps), empty directories, and in-tree symlinks (stored as targets, never followed outside the checkout). Special files (devices, sockets, FIFOs) are skipped safely.
+- **Single-owner actors, real-time watching & self-healing rescans:** `Actor<Master>` and `Actor<Slave>` serialize state transitions on dedicated OS threads with off-actor I/O (`MasterStep` / `SlaveStep`) and pure zero-I/O protocol rules (`core/src/rules.rs`). Recursive debounced watching (`notify-debouncer-full`) detects creates, writes, deletes, metadata edits, and same-window renames (`fs::rename` without transferring bytes). Periodic full-stat rescans catch missed events while reusing cached hashes whenever kind, size, and mtime match; write/create watcher events force a regular-file rehash. Idempotent full-state echo handling and per-path hash generations prevent sync loops.
 - **Zero-downtime online recovery & epoch fencing:** `arborsync recover` repairs central (or a prefix) from an authoritative slave over the live connection — with two-key confirmation tokens, automatic push-only shielding, Merkle convergence proofs with immediate auto-sealing, server-side epoch fencing against stale slaves, and quarantine for brand-new non-empty checkouts. Cold offline restores from a local directory are supported via `arborsync restore`.
 - **Live configuration reload & built-in observability:** `SIGHUP` and an automatic config-directory watcher reload ACLs, key pins, checkouts, intervals, log levels, and tuning knobs without restarting. Structured interval `status` logs report health (`idle`/`busy`/`stuck`/`failed`), counters, and queue depths; local Unix `control.sock` powers `arborsync recover` and `arborsync path`.
 
@@ -187,23 +187,23 @@ sequenceDiagram
     participant Other as Other Interested Checkout
 
     Disk->>Slave: watcher event or periodic rescan
-    Slave->>Master: FileAnnounce (metadata + basis FileNode)
+    Slave->>Master: FileAnnounce (transfer_id, metadata, basis FileNode)
     alt Master needs file bytes
-        Master->>Slave: SignatureRequest (copia signature or Whole)
-        Slave->>Master: Bulk stream (Whole or Delta, <=16 MiB chunks)
+        Master->>Slave: SignatureRequest (transfer_id, copia signature or Whole)
+        Slave->>Master: Bulk stream (transfer_id, Whole or Delta, <=16 MiB chunks)
     end
     alt basis matches master's live FileNode
-        Master->>Slave: CasAccept
+        Master->>Slave: TransferResult (Accepted)
         Master->>Other: FileAnnounce / Delete / Rename
     else concurrent edit won on master
-        Master->>Slave: CasReject (current FileMetadata)
+        Master->>Slave: TransferResult (Rejected, current FileMetadata)
         Note over Slave: Copy losing bytes to .arborsync-conflicts/
         Slave->>Master: SignatureRequest (pull winner)
         Master->>Slave: Bulk stream (Whole or Delta)
     end
 ```
 
-- **Winner vs. loser:** The master commits whichever change passes CAS on `FileNode`. On `CasReject` (or conflicting incoming `FileAnnounce`/`Delete`), if the local file's `content_hash` differs, the slave preserves the losing bytes at:
+- **Winner vs. loser:** The master commits whichever change passes CAS on `FileNode`. On `TransferResult` (`Rejected`) (or conflicting incoming `FileAnnounce`/`Delete`), if the local file's `content_hash` differs, the slave preserves the losing bytes at:
   ```text
   {checkout_local}/.arborsync-conflicts/{canonical-relative}--{first-16-hex-of-content-hash}
   ```
@@ -214,12 +214,14 @@ sequenceDiagram
 
 | Property | Behavior |
 |---|---|
-| Handshake | Mutual TLS 1.3 (`rustls` + `ring`) with deterministic self-signed X.509v3 Ed25519 certs, strict leaf SPKI pinning, no session tickets/resumption, ALPN `arborsync-quic-v1` (QUIC) / `arborsync-tcp-v1` (TCP) |
+| Handshake | Mutual TLS 1.3 (`rustls` + `ring`) with deterministic self-signed X.509v3 Ed25519 certs, strict leaf SPKI pinning, no session tickets/resumption, ALPN `arborsync-quic-v2` (QUIC) / `arborsync-tcp-v2` (TCP) |
 | Identity | Persisted 32-byte Ed25519 static key per node (`0600`), pinned as `hex:<64 hex chars>` |
 | Transports | Master: `both` (default), `quic`, or `tcp` on `listen_addr` (default `0.0.0.0:8443`). Slave: `quic` (default, `quinn`) or `tcp` (`tokio-rustls` + `yamux`) |
 | Streams | 1 long-lived bidirectional control stream + on-demand unidirectional bulk streams |
 | Keep-alive & reconnect | 10 s keep-alive, 30 s idle timeout; exponential reconnect backoff (`1 s -> 60 s`) |
 | Rate limiting | Unknown-key, failed handshake, and `slave_id`-mismatch disconnects rate-limited per source IP (`max_connection_attempts_per_minute`) |
+
+> **Protocol v2 compatibility:** Wire protocol v2 (`Envelope.version = 2`) introduces per-transfer `TransferId`s and explicit `TransferResult` (`Accepted` / `Rejected` / `Failed`) outcomes over ALPNs `arborsync-quic-v2` and `arborsync-tcp-v2`. It is wire-incompatible with protocol v1 (`arborsync-quic-v1` / `arborsync-tcp-v1`), which is rejected during the TLS ALPN handshake; upgrade the master and all slaves together.
 
 ---
 
@@ -419,7 +421,7 @@ Start with [`doc/overview.md`](doc/overview.md) for the mental model and [`doc/s
 | [`doc/building-updating-merkle-trees.md`](doc/building-updating-merkle-trees.md) | `FileNode` / `DirNode` encodings and tree-walk reconciliation |
 | [`doc/collecting-metadata.md`](doc/collecting-metadata.md) | `stat` collection, Unix modes, mtimes, symlinks, and skipped kinds |
 | [`doc/indexing.md`](doc/indexing.md) | `redb` tables, schema versioning, and atomic write batches |
-| [`doc/filesystem-scanning-watching.md`](doc/filesystem-scanning-watching.md) | Debounced watching, same-window renames, rescans, and echo suppression |
+| [`doc/filesystem-scanning-watching.md`](doc/filesystem-scanning-watching.md) | Debounced watching, same-window renames, rescans, and echo handling |
 | [`doc/applying-updates.md`](doc/applying-updates.md) | CAS rules, atomic apply, conflict sidecars, and `copia` deltas |
 | [`doc/pushing-updates.md`](doc/pushing-updates.md) | Master fan-out, backpressure, and reconcile triggers |
 | [`doc/restoring.md`](doc/restoring.md) | Online authoritative recovery (`recover`) and offline restore (`restore`) |

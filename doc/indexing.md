@@ -64,16 +64,17 @@ The parent-indexed `children` table uses:
 key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
 ```
 
-`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 8 `redb` tables in `core/src/storage.rs`:
+`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 9 `redb` tables in `core/src/storage.rs`:
 
 1. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 2`, encoding the `FileMetadata` enum `File | Dir | Symlink`).
 2. `dir_nodes` — `(ck, path)` → 32 raw bytes (`DirNode`).
 3. `children` — `(ck, parent_path, child_name)` → 33 raw bytes (`u8 EntryKind || 32-byte FileNode/DirNode`). Maintained atomically by `put_meta`, `del_meta`, `del_meta_prefix`, `put_dir_node`, and `del_dir_node` inside the same write batch. On open, if `children` is empty while `meta` is non-empty, `RedbStorage::open` backfills `children` once in one transaction.
 4. `last_synced` — `(ck, path)` → 32 raw bytes (`FileNode`) or 64 bytes (`FileNode || content_hash`) when the agreed content hash is known. Both widths decode; incoming `Delete` uses the stored content hash to skip meta-only sidecars.
 5. `recovery_epochs` — master: canonical prefix → `bincode(MasterRecoveryMark)` (`Replacing`, `Recovering`, or `Sealed` with 128-bit `EpochId` and monotonic `seq`), plus `\0next_seq` (`u64le`).
-6. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
-7. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
-8. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
+6. `recovery_intents` — master: canonical prefix → durable pre-mutation recovery write/delete intent, cleared atomically inside the index `write_batch` alongside `recovery_epochs.has_writes` or resolved safely on reopen after crash.
+7. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
+8. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
+9. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
 
 The `u16le` schema prefix on `meta` rows prevents an incompatible encoding change from silently misinterpreting stored rows (`RedbStoreError::UnsupportedMetaSchema`).
 
@@ -89,9 +90,9 @@ All index mutations flow through `index::commit_leaves`, `index::commit_leaves_w
 
 `index::rename_subtree` performs directory and file renames atomically in one write batch: remapping `from` and all indexed descendants to `to`, moving descendant `last_synced` rows, and recomputing all affected `dir_nodes` and ancestors.
 
-Slave `rescan` commits every changed leaf and local delete in one `commit_leaves` batch, and batched hashed announces (up to 64 ready or when hashing workers are idle) share one `commit_leaves` batch. Origin `CasAccept` writes `last_synced` in a following batch. Stored keys are rebuilt with `CanonicalPath::from_stored`, avoiding re-parsing.
+Slave `rescan` commits every changed leaf and local delete in one `commit_leaves` batch, and batched hashed announces (up to 64 ready or when hashing workers are idle) share one `commit_leaves` batch. Origin `TransferResult` (`Accepted`) writes `last_synced` in a following batch. Stored keys are rebuilt with `CanonicalPath::from_stored`, avoiding re-parsing.
 
-If apply-to-disk fails, do not commit. If commit fails, the live file may already have been renamed (or on delete, `restore_trash` rolls back the atomic trash move); the next rescan + reconcile repairs `last_synced` / `DirNode`.
+If apply-to-disk fails, do not commit. If commit fails, `TargetIdentity`-verified rollback restores the displaced entry (without clobbering concurrent external writers or deleting the displaced entry on rollback failure), and startup `recover_and_wipe_tmp` resolves any un-reclaimed `.arborsync-tmp/displaced/*.record` manifests before rescan + reconcile align `last_synced` / `DirNode`.
 
 ## Queries
 

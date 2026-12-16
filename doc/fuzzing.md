@@ -53,7 +53,7 @@ These commands exited 0 after the status check below was in place.
 - `run --seed 1 --steps 16 --slaves 2`
 - `run --seed 5 --steps 16 --slaves 2`
 
-`cargo test -p arborsync-fuzz` covers a live `hello.txt` copy and a same-length, same-mtime rewrite. The slave kept the previous bytes on that rewrite.
+`cargo test -p arborsync-fuzz` covers a live `hello.txt` copy and a same-length, same-mtime rewrite. Because `LocalEvent::Changed` forces a regular-file rehash, the rewrite replicates the new bytes to the slave.
 
 ## Judge the master status line
 

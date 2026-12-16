@@ -37,10 +37,10 @@ Changed `/src/project1/file.txt`:
 
 ## Slave-originated commit
 
-1. Slave watcher or rescan sees a real local change (`FileNode != last_synced`, not `inflight`).
-2. Slave sends `FileAnnounce` with `checkout_id` = that checkout and `basis = last_synced` (`None` if never synced).
-3. Master CAS (`applying-updates.md`). On success: write `central_root`, index, `CasAccept { checkout_id, path, file_node: Some(new FileNode) }`, fan-out. On failure: `CasReject`; slave sidecars if needed and pulls.
-4. Origin slave sets `last_synced` from `CasAccept` (`None` file_node → clear `last_synced` after a delete). Other slaves set `last_synced` after they apply.
+1. Slave watcher or rescan sees a real local change (`FileNode != last_synced`, differing from the indexed `FileMetadata`).
+2. Slave sends `FileAnnounce` with `transfer_id`, `checkout_id` = that checkout, and `basis = last_synced` (`None` if never synced).
+3. Master CAS (`applying-updates.md`). On success: write `central_root`, index, `TransferResult { id, checkout_id, path, outcome: Accepted(Some(new FileNode)) }`, fan-out. On failure: `TransferResult` (`Rejected`); slave sidecars if needed and pulls. Non-CAS terminal errors return `TransferResult` (`Failed(TransferFailure)`).
+4. Origin slave sets `last_synced` from `Accepted` (`None` → clear `last_synced` after a delete). Other slaves set `last_synced` after they apply.
 
 ## Slow path (reconcile)
 
@@ -69,7 +69,7 @@ Specified: if a slave’s control stream is blocked, stop sending it more announ
 
 As built: `flush_outbox` calls `set_writable(peer, false)` when a polled batch is longer than `OUTBOX_BACKPRESSURE` (32). The writer task sets `writable` true after that batch is written. `set_writable(false)` clears leftover outbox frames and increments `fanout_dropped` on the master status line; priority recovery frames (`RecoveryState`, `EpochCleared`) bypass fan-out backpressure. Slow apply on the slave is the slave’s problem. The master does not snapshot file contents for it.
 
-`Master::pending` holds in-flight bulk after the master asked for bytes, keyed by `(peer, checkout_id, path)`. `disconnect` drops rows whose `peer` is the disconnected peer. For protocol-level liveness independent of telemetry, `Master::plan_reask_idle` (`reask_idle`) re-sends `SignatureRequest`s for pending origin-bytes rows that have no active bulk stream in flight once they have waited at least one `reask_interval` (`status_interval_seconds`, or 5 s when status logging is disabled).
+`Master::pending` (`BulkApplyTracker`) holds in-flight bulk transfers keyed by `(peer, TransferId)` with encapsulated O(1) secondary indexes (`by_slot`: `scope -> checkout_id -> path -> keys`, and `by_scope`: `scope -> keys`) so path lookups, cancellations, and `disconnect` cleanup avoid linear scans. For protocol-level liveness independent of telemetry, `Master::plan_reask_idle` (`reask_idle`) re-sends `SignatureRequest`s for pending origin-bytes rows that have no active bulk stream in flight once they have waited at least one `reask_interval` (`status_interval_seconds`, or 5 s when status logging is disabled).
 
 ## Offline
 

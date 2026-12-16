@@ -12,7 +12,11 @@ use arborsync_core::test_support::SyncSandbox;
 use arborsync_core::tune::TuneSpec;
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_arborsync"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_arborsync"));
+    cmd.env_remove("RUST_LOG")
+        .env_remove("ARBORSYNC_LOG_LEVEL")
+        .env_remove("ARBORSYNC_CONFIG");
+    cmd
 }
 
 fn master_sandbox() -> (SyncSandbox, std::path::PathBuf) {
