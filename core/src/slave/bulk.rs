@@ -1,8 +1,6 @@
 use std::path::PathBuf;
-use std::time::Instant;
 
 use crate::apply;
-use crate::bulk_tracker::{FinishDecision, PendingEntry};
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
@@ -10,9 +8,10 @@ use crate::protocol::{
     BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 
+use super::operations::InboundBulkFinish;
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, PendingOperation, Reply,
-    SidecarPolicy, Slave, SlaveError, SlavePendingMeta, SlaveStep,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, SidecarPolicy, Slave,
+    SlaveError, SlaveStep,
 };
 
 impl Slave {
@@ -61,19 +60,16 @@ impl Slave {
         }
         let key = header.transfer_id;
         if self.is_inbound_blocked(&header.checkout_id, &header.path) {
-            let matches_pending = self
-                .pending
-                .get(&key)
-                .is_some_and(|entry| {
-                    entry.checkout_id == header.checkout_id && entry.path == header.path
-                });
-            if matches_pending {
-                self.remove_pending_inbound(key);
+            if self.outbound.cancel_inbound_transfer_if_matches(
+                key,
+                &header.checkout_id,
+                &header.path,
+            ) {
                 return Ok(ApplyBulkPlan::Done(Reply::Send(self.pump_and_report()?)));
             }
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
-        let Some(entry) = self.pending.matching_pending(&key, &header) else {
+        let Some(new_kind) = self.outbound.prepare_inbound_bulk(&header) else {
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
                 header.transfer_id,
                 &header.checkout_id,
@@ -81,9 +77,6 @@ impl Slave {
                 header.want_hash,
             )?));
         };
-        debug_assert_eq!(entry.checkout_id, header.checkout_id);
-        debug_assert_eq!(entry.path, header.path);
-        let new_kind = entry.new.kind();
         let host = self.host_for(&header.checkout_id, &header.path)?;
         let previous = self.meta(&header.checkout_id, &header.path)?;
         let stage_root = self.checkout(&header.checkout_id)?.local.clone();
@@ -93,66 +86,47 @@ impl Slave {
     }
 
     pub fn finish_apply_bulk(&mut self, outcome: ApplyBulkOutcome) -> Result<Reply, SlaveError> {
-        match self.pending.finish(outcome) {
-            FinishDecision::Commit { entry, verified } => {
-                let removed = self.operations.remove(&entry.transfer_id);
-                debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
-                self.outbound.release(entry.extra.claim_id);
-                self.remove_pending_pull(&entry.checkout_id, &entry.path);
-                self.finish_verified(
-                    &entry.checkout_id,
-                    entry.path,
-                    entry.new,
-                    entry.extra.sidecar_policy,
-                    verified,
-                )
+        match self.outbound.finish_inbound_bulk(outcome) {
+            InboundBulkFinish::Commit {
+                checkout_id,
+                path,
+                new,
+                sidecar_policy,
+                verified,
+            } => {
+                self.outbound.remove_inbound_pull(&checkout_id, &path);
+                self.finish_verified(&checkout_id, path, new, sidecar_policy, verified)
             }
-            FinishDecision::CheckLive {
+            InboundBulkFinish::CheckLive {
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
-                ..
             } => self.accept_if_live_matches(transfer_id, &checkout_id, &path, want_hash),
-            FinishDecision::Retry(msg) => Ok(Reply::Send(vec![msg])),
-            FinishDecision::Failed {
+            InboundBulkFinish::Retry(msg) => Ok(Reply::Send(vec![msg])),
+            InboundBulkFinish::Failed {
                 id,
                 checkout_id,
                 path,
                 failure,
-            } => self.settle_local_inbound_failure(id, checkout_id, path, failure),
+                released,
+            } => {
+                if released {
+                    self.outbound.remove_inbound_pull(&checkout_id, &path);
+                }
+                let mut out = vec![ProtocolMessage::transfer_failed(
+                    id,
+                    checkout_id,
+                    path,
+                    failure,
+                )];
+                if released {
+                    out.extend(self.pump_outbound_to_pending()?);
+                    out.extend(self.maybe_emit_convergence_reports()?);
+                }
+                Ok(Reply::Send(out))
+            }
         }
-    }
-
-    fn settle_local_inbound_failure(
-        &mut self,
-        id: TransferId,
-        checkout_id: String,
-        path: CanonicalPath,
-        failure: TransferFailure,
-    ) -> Result<Reply, SlaveError> {
-        let released = if self.pending.get(&id).is_none() {
-            let removed_op = self.remove_matching_inbound_operation(id, &checkout_id, &path);
-            let removed_lock = self.outbound.release_inbound_transfer(id);
-            debug_assert_eq!(removed_op, removed_lock);
-            removed_op || removed_lock
-        } else {
-            false
-        };
-        if released {
-            self.remove_pending_pull(&checkout_id, &path);
-        }
-        let mut out = vec![ProtocolMessage::transfer_failed(
-            id,
-            checkout_id,
-            path,
-            failure,
-        )];
-        if released {
-            out.extend(self.pump_outbound_to_pending()?);
-            out.extend(self.maybe_emit_convergence_reports()?);
-        }
-        Ok(Reply::Send(out))
     }
 
     fn accept_if_live_matches(
@@ -262,158 +236,5 @@ impl Slave {
         path: &CanonicalPath,
     ) -> Result<PathBuf, SlaveError> {
         self.host_for(checkout_id, path)
-    }
-
-    pub(super) fn track_pending_inbound(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        new: FileMetadata,
-        sidecar_policy: SidecarPolicy,
-    ) {
-        self.drop_pending_checkout_path(checkout_id, &path);
-        let claim_id = self
-            .outbound
-            .record_inbound_transfer(transfer_id, checkout_id, path.clone());
-        self.pending.track(
-            transfer_id,
-            transfer_id,
-            checkout_id.into(),
-            path.clone(),
-            new,
-            SlavePendingMeta {
-                sidecar_policy,
-                claim_id,
-            },
-            Instant::now(),
-        );
-        self.register_operation(
-            transfer_id,
-            PendingOperation::Inbound {
-                checkout_id: checkout_id.into(),
-                path,
-            },
-        );
-    }
-
-    pub(super) fn remove_pending_inbound(
-        &mut self,
-        transfer_id: TransferId,
-    ) -> Option<PendingEntry<SlavePendingMeta>> {
-        let entry = self.pending.remove(&transfer_id)?;
-        self.outbound.release(entry.extra.claim_id);
-        let removed = self.operations.remove(&transfer_id);
-        debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
-        Some(entry)
-    }
-
-    pub(super) fn settle_pending_inbound(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        outcome: &TransferOutcome,
-    ) -> Option<PendingEntry<SlavePendingMeta>> {
-        let entry = self
-            .pending
-            .settle_matching(&transfer_id, checkout_id, path, outcome)?;
-        self.outbound.release(entry.extra.claim_id);
-        let removed = self.operations.remove(&transfer_id);
-        debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
-        Some(entry)
-    }
-
-    fn remove_matching_inbound_operation(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> bool {
-        let matches = matches!(
-            self.operations.get(&transfer_id),
-            Some(PendingOperation::Inbound {
-                checkout_id: ck,
-                path: p,
-            }) if ck == checkout_id && p == path
-        );
-        if matches {
-            self.operations.remove(&transfer_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn drop_pending_checkout_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        for transfer_id in self.outbound.inbound_transfer_ids_at(checkout_id, path) {
-            let _ = self.remove_pending_inbound(transfer_id);
-        }
-    }
-
-    pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        for (transfer_id, entry) in self
-            .pending
-            .remove_by_checkout_under(&(), checkout_id, prefix)
-        {
-            self.outbound.release(entry.extra.claim_id);
-            let removed = self.operations.remove(&transfer_id);
-            debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
-        }
-        if !self.pending_pulls.is_empty() {
-            let outbound = &mut self.outbound;
-            self.pending_pulls.retain(|(ck, path)| {
-                if ck == checkout_id && prefix.covers(path) {
-                    outbound.release_inbound_pull(ck, path);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-
-    pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {
-        for (transfer_id, entry) in self.pending.remove_by_checkout(&(), checkout_id) {
-            self.outbound.release(entry.extra.claim_id);
-            let removed = self.operations.remove(&transfer_id);
-            debug_assert!(matches!(removed, Some(PendingOperation::Inbound { .. })));
-        }
-        if !self.pending_pulls.is_empty() {
-            let outbound = &mut self.outbound;
-            self.pending_pulls.retain(|(ck, path)| {
-                if ck == checkout_id {
-                    outbound.release_inbound_pull(ck, path);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-
-    pub(super) fn clear_all_inflight(&mut self) {
-        self.pending.clear();
-        self.pending_pulls.clear();
-        self.outbound.clear_all();
-        self.operations.clear();
-        for checkout in self.checkouts.values_mut() {
-            checkout.source_state.clear_pending_ops();
-        }
-    }
-
-    pub(super) fn insert_pending_pull(&mut self, checkout_id: &str, path: CanonicalPath) {
-        if self.pending_pulls.insert((checkout_id.into(), path.clone())) {
-            self.outbound.record_inbound_pull(checkout_id, path);
-        }
-    }
-
-    pub(super) fn remove_pending_pull(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        if self.pending_pulls.remove(&(checkout_id.into(), path.clone())) {
-            self.outbound.release_inbound_pull(checkout_id, path);
-            true
-        } else {
-            false
-        }
     }
 }

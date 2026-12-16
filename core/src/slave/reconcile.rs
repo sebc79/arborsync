@@ -16,7 +16,8 @@ use crate::protocol::ProtocolMessage;
 use crate::rules::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
 
-use super::outbound::{DirtyMode, LockKind};
+use super::operations::LockKind;
+use super::outbound::DirtyMode;
 use super::{Reply, Slave, SlaveError, is_reserved};
 
 impl Slave {
@@ -187,7 +188,7 @@ impl Slave {
 
     pub(super) fn on_subscribe_ack(&mut self) -> Result<Reply, SlaveError> {
         self.subscribed = true;
-        self.clear_all_inflight();
+        self.outbound.clear_all();
         self.invalidate_all_hashes();
         let ids = self.sorted_checkout_ids();
         for id in &ids {
@@ -265,7 +266,7 @@ impl Slave {
         entries: Vec<DirChild>,
         more: bool,
     ) -> Result<Reply, SlaveError> {
-        self.remove_pending_pull(&checkout_id, &path);
+        self.outbound.remove_inbound_pull(&checkout_id, &path);
         self.maybe_materialize_sealed_dir(&checkout_id, &path)?;
         let ck = self.checkout(&checkout_id)?.id.clone();
         let page_end = entries
@@ -644,7 +645,8 @@ impl Slave {
                     self.ensure_local_dir(checkout_id, &child_path)?;
                     self.clear_convergence_cache(checkout_id);
                 } else {
-                    self.insert_pending_pull(checkout_id, child_path.clone());
+                    self.outbound
+                        .insert_inbound_pull(checkout_id, child_path.clone());
                 }
                 plan.send.push(dir_list_request(checkout_id, child_path));
             }
@@ -699,7 +701,12 @@ impl Slave {
                             && !found.is_dir()
                         {
                             let del_id = self.alloc_transfer_id();
-                            self.register_recovery_op(del_id, checkout_id, child_path.clone());
+                            self.register_recovery_op(
+                                del_id,
+                                checkout_id,
+                                epoch_id,
+                                child_path.clone(),
+                            );
                             plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id: del_id,
                                 checkout_id: checkout_id.into(),
@@ -709,7 +716,12 @@ impl Slave {
                             });
                         }
                         let push_id = self.alloc_transfer_id();
-                        self.register_recovery_op(push_id, checkout_id, child_path.clone());
+                        self.register_recovery_op(
+                            push_id,
+                            checkout_id,
+                            epoch_id,
+                            child_path.clone(),
+                        );
                         let is_dir = found.is_dir();
                         plan.send.push(ProtocolMessage::RecoveryPush {
                             transfer_id: push_id,
@@ -740,7 +752,12 @@ impl Slave {
                         }
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();
-                            self.register_recovery_op(transfer_id, checkout_id, child_path.clone());
+                            self.register_recovery_op(
+                                transfer_id,
+                                checkout_id,
+                                epoch_id,
+                                child_path.clone(),
+                            );
                             plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id,
                                 checkout_id: checkout_id.into(),
@@ -769,7 +786,12 @@ impl Slave {
                     )?);
                 } else {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(transfer_id, checkout_id, child_path.clone());
+                    self.register_recovery_op(
+                        transfer_id,
+                        checkout_id,
+                        epoch_id,
+                        child_path.clone(),
+                    );
                     plan.send.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.into(),

@@ -10,7 +10,8 @@ use crate::protocol::ProtocolMessage;
 use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
-use super::outbound::{DirCasBasis, DirtyMode, LockKind, StageMode};
+use super::operations::{DirCasBasis, LockKind};
+use super::outbound::{DirtyMode, StageMode};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -339,7 +340,7 @@ impl Slave {
             match self.outbound_mode(&row.checkout_id, &row.path) {
                 OutboundMode::Steady => {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_announce(
+                    self.outbound.register_announce(
                         row.claim_id,
                         transfer_id,
                         &row.checkout_id,
@@ -360,7 +361,12 @@ impl Slave {
                         self.outbound.release(claim_id);
                     }
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(transfer_id, &row.checkout_id, row.path.clone());
+                    self.register_recovery_op(
+                        transfer_id,
+                        &row.checkout_id,
+                        epoch_id,
+                        row.path.clone(),
+                    );
                     out.push(ProtocolMessage::RecoveryPush {
                         transfer_id,
                         checkout_id: row.checkout_id,
@@ -411,7 +417,7 @@ impl Slave {
                 self.write_index(&ck, path, None, index::LastSynced::Keep)?;
                 if policy.can_emit_recovery_delete {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(transfer_id, checkout_id, path.clone());
+                    self.register_recovery_op(transfer_id, checkout_id, epoch_id, path.clone());
                     return Ok(vec![ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.into(),
@@ -459,7 +465,8 @@ impl Slave {
             });
         }
         self.write_index(&ck, path, None, index::LastSynced::Keep)?;
-        self.register_delete(checkout_id, path.clone(), remaining);
+        self.outbound
+            .record_delete(checkout_id, path.clone(), remaining);
         Ok(msgs)
     }
 }

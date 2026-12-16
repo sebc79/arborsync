@@ -16,7 +16,7 @@ use crate::recovery::{
 use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
-use super::{Checkout, PendingOperation, Reply, Slave, SlaveError};
+use super::{Checkout, Reply, Slave, SlaveError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutboundMode {
@@ -38,12 +38,10 @@ pub(super) enum SourceState {
     Scanning {
         source: SourceRecovery,
         epoch: SourceEpoch,
-        pending: HashSet<TransferId>,
     },
     Publishing {
         source: SourceRecovery,
         epoch: SourceEpoch,
-        pending: HashSet<TransferId>,
     },
 }
 
@@ -55,104 +53,52 @@ impl SourceState {
         }
     }
 
-    pub(super) fn arm(&mut self, source: SourceRecovery) -> Vec<TransferId> {
-        let dropped = self.clear_pending_ops();
+    pub(super) fn arm(&mut self, source: SourceRecovery) {
         *self = Self::Armed(source);
-        dropped
     }
 
-    pub(super) fn disarm(&mut self) -> Vec<TransferId> {
-        let dropped = self.clear_pending_ops();
+    pub(super) fn disarm(&mut self) {
         *self = Self::Inactive;
-        dropped
     }
 
-    /// Activate `epoch` when armed, entering `Scanning` with empty `pending`
-    /// unless already active on the exact same `epoch` (preserving `Scanning` /
-    /// `Publishing` and any in-flight `pending` ops). Returns `false` when
-    /// `Inactive`.
-    #[cfg(test)]
+    /// Activate `epoch` when armed, entering `Scanning` unless already active
+    /// on the exact same `epoch` (preserving `Scanning` / `Publishing`).
+    /// Returns `false` when `Inactive`.
     pub(super) fn activate_epoch(&mut self, epoch: SourceEpoch) -> bool {
-        self.activate_epoch_with_dropped(epoch).0
-    }
-
-    pub(super) fn activate_epoch_with_dropped(
-        &mut self,
-        epoch: SourceEpoch,
-    ) -> (bool, Vec<TransferId>) {
         match std::mem::replace(self, Self::Inactive) {
-            Self::Inactive => (false, Vec::new()),
+            Self::Inactive => false,
             Self::Scanning {
                 mut source,
                 epoch: cur,
-                pending,
             } if cur == epoch => {
                 source.active_epoch_id = Some(epoch.id);
-                *self = Self::Scanning {
-                    source,
-                    epoch: cur,
-                    pending,
-                };
-                (true, Vec::new())
+                *self = Self::Scanning { source, epoch: cur };
+                true
             }
             Self::Publishing {
                 mut source,
                 epoch: cur,
-                pending,
             } if cur == epoch => {
                 source.active_epoch_id = Some(epoch.id);
-                *self = Self::Publishing {
-                    source,
-                    epoch: cur,
-                    pending,
-                };
-                (true, Vec::new())
+                *self = Self::Publishing { source, epoch: cur };
+                true
             }
-            Self::Armed(mut source) => {
+            Self::Armed(mut source)
+            | Self::Scanning { mut source, .. }
+            | Self::Publishing { mut source, .. } => {
                 source.active_epoch_id = Some(epoch.id);
-                *self = Self::Scanning {
-                    source,
-                    epoch,
-                    pending: HashSet::new(),
-                };
-                (true, Vec::new())
-            }
-            Self::Scanning {
-                mut source,
-                pending,
-                ..
-            }
-            | Self::Publishing {
-                mut source,
-                pending,
-                ..
-            } => {
-                source.active_epoch_id = Some(epoch.id);
-                *self = Self::Scanning {
-                    source,
-                    epoch,
-                    pending: HashSet::new(),
-                };
-                (true, pending.into_iter().collect())
+                *self = Self::Scanning { source, epoch };
+                true
             }
         }
     }
 
-    /// Promote `Scanning` -> `Publishing`, carrying over any in-flight `pending`
-    /// recovery operations so convergence is not reported prematurely. No-op
-    /// returning `false` in every other state.
+    /// Promote `Scanning` -> `Publishing`. No-op returning `false` in every
+    /// other state.
     pub(super) fn mark_rescan_ready(&mut self) -> bool {
         match std::mem::replace(self, Self::Inactive) {
-            Self::Scanning {
-                source,
-                epoch,
-                pending,
-            } => {
-                *self = Self::Publishing {
-                    source,
-                    epoch,
-                    pending,
-                };
+            Self::Scanning { source, epoch } => {
+                *self = Self::Publishing { source, epoch };
                 true
             }
             other => {
@@ -163,52 +109,15 @@ impl SourceState {
     }
 
     /// Demote active runtime state (`Scanning` / `Publishing`) back to
-    /// `Armed(source)`, dropping runtime epoch and pending ops while keeping
-    /// the armed shield. Keeps `Armed` / `Inactive`.
-    pub(super) fn clear_runtime(&mut self) -> Vec<TransferId> {
+    /// `Armed(source)`, keeping the armed shield. Keeps `Armed` / `Inactive`.
+    pub(super) fn clear_runtime(&mut self) {
         match std::mem::replace(self, Self::Inactive) {
-            Self::Inactive => Vec::new(),
-            Self::Armed(source) => {
+            Self::Inactive => {}
+            Self::Armed(source)
+            | Self::Scanning { source, .. }
+            | Self::Publishing { source, .. } => {
                 *self = Self::Armed(source);
-                Vec::new()
             }
-            Self::Scanning {
-                source, pending, ..
-            }
-            | Self::Publishing {
-                source, pending, ..
-            } => {
-                *self = Self::Armed(source);
-                pending.into_iter().collect()
-            }
-        }
-    }
-
-    pub(super) fn clear_pending_ops(&mut self) -> Vec<TransferId> {
-        match self {
-            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
-                pending.drain().collect()
-            }
-            Self::Inactive | Self::Armed(_) => Vec::new(),
-        }
-    }
-
-    pub(super) fn note_op_started(&mut self, id: TransferId) -> bool {
-        match self {
-            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
-                pending.insert(id);
-                true
-            }
-            Self::Inactive | Self::Armed(_) => false,
-        }
-    }
-
-    pub(super) fn note_op_finished(&mut self, id: TransferId) -> bool {
-        match self {
-            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
-                pending.remove(&id)
-            }
-            Self::Inactive | Self::Armed(_) => false,
         }
     }
 
@@ -232,7 +141,7 @@ impl SourceState {
 
     pub(super) fn active_epoch(&self) -> Option<(&SourceRecovery, SourceEpoch)> {
         match self {
-            Self::Scanning { source, epoch, .. } | Self::Publishing { source, epoch, .. } => {
+            Self::Scanning { source, epoch } | Self::Publishing { source, epoch } => {
                 Some((source, *epoch))
             }
             Self::Inactive | Self::Armed(_) => None,
@@ -241,27 +150,6 @@ impl SourceState {
 
     pub(super) fn is_publishing(&self) -> bool {
         matches!(self, Self::Publishing { .. })
-    }
-
-    pub(super) fn has_pending_ops(&self) -> bool {
-        self.pending_ops_len() > 0
-    }
-
-    pub(super) fn pending_ops_len(&self) -> usize {
-        match self {
-            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => pending.len(),
-            Self::Inactive | Self::Armed(_) => 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_ops(&self) -> Vec<TransferId> {
-        match self {
-            Self::Scanning { pending, .. } | Self::Publishing { pending, .. } => {
-                pending.iter().copied().collect()
-            }
-            Self::Inactive | Self::Armed(_) => Vec::new(),
-        }
     }
 }
 
@@ -405,7 +293,8 @@ impl Slave {
     }
 
     fn fence_checkout(&mut self, checkout_id: &str, entry: RecoveryEntry) -> Result<(), SlaveError> {
-        self.clear_outbound_under(checkout_id, &entry.prefix);
+        self.outbound
+            .clear_outbound_under(checkout_id, &entry.prefix);
         self.invalidate_hash_prefix(checkout_id, &entry.prefix);
         let checkout = self.checkout_mut(checkout_id)?;
         if let Some(slot) = checkout
@@ -488,20 +377,19 @@ impl Slave {
         self.store
             .put_source_recovery(&ck, &sr)
             .map_err(SlaveError::index)?;
-        self.clear_pending_under(checkout_id, &prefix);
-        self.clear_outbound_under(checkout_id, &prefix);
+        self.outbound.clear_inbound_under(checkout_id, &prefix);
+        self.outbound.clear_outbound_under(checkout_id, &prefix);
+        self.outbound.clear_recovery(checkout_id);
         self.invalidate_hash_prefix(checkout_id, &prefix);
 
-        let dropped = {
+        {
             let checkout = self.checkout_mut(checkout_id)?;
-            let dropped = checkout.source_state.arm(sr.clone());
+            checkout.source_state.arm(sr.clone());
             checkout.last_reported_convergence.clear();
             checkout
                 .quarantined_prefixes
                 .retain(|q| !prefixes_overlap(&prefix, q));
-            dropped
-        };
-        self.cancel_recovery_ops(dropped);
+        }
 
         let out = if self.subscribed {
             self.record_outbound(vec![self.epoch_report()])
@@ -522,13 +410,12 @@ impl Slave {
         self.store
             .delete_source_recovery(&ck)
             .map_err(SlaveError::index)?;
-        let dropped = {
+        {
             let checkout = self.checkout_mut(checkout_id)?;
-            let dropped = checkout.source_state.disarm();
+            checkout.source_state.disarm();
             checkout.last_reported_convergence.clear();
-            dropped
-        };
-        self.cancel_recovery_ops(dropped);
+        }
+        self.outbound.clear_recovery(checkout_id);
         let mut out = Vec::new();
         if self.subscribed {
             out.push(self.epoch_report());
@@ -670,30 +557,16 @@ impl Slave {
         &mut self,
         id: TransferId,
         checkout_id: &str,
+        epoch_id: EpochId,
         path: CanonicalPath,
     ) {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            if checkout.source_state.note_op_started(id) {
+            if let Some((_, active)) = checkout.source_state.active_epoch() {
+                debug_assert_eq!(active.id, epoch_id);
                 checkout.last_reported_convergence.clear();
-                self.register_operation(
-                    id,
-                    PendingOperation::Recovery {
-                        checkout_id: checkout_id.to_string(),
-                        path,
-                    },
-                );
+                self.outbound.record_recovery(id, checkout_id, epoch_id, path);
             }
         }
-    }
-
-    pub(super) fn note_recovery_op_finished(&mut self, checkout_id: &str, id: TransferId) -> bool {
-        if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            if checkout.source_state.note_op_finished(id) {
-                checkout.last_reported_convergence.clear();
-                return true;
-            }
-        }
-        false
     }
 
     pub(super) fn on_recovery_state(
@@ -723,14 +596,13 @@ impl Slave {
                                 id: entry.epoch_id,
                                 seq: entry.seq,
                             };
-                            let (updated_sr, need_rescan, is_new_epoch, dropped) = {
+                            let (updated_sr, need_rescan, is_new_epoch) = {
                                 let checkout = self.checkout_mut(id)?;
                                 let was_same_epoch = checkout
                                     .source_state
                                     .active_epoch()
                                     .is_some_and(|(_, cur)| cur == epoch);
-                                let (activated, dropped) =
-                                    checkout.source_state.activate_epoch_with_dropped(epoch);
+                                let activated = checkout.source_state.activate_epoch(epoch);
                                 debug_assert!(activated, "sr_prefix was checked above");
                                 checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                                 checkout.last_reported_convergence.clear();
@@ -740,14 +612,14 @@ impl Slave {
                                     .expect("checked above")
                                     .clone();
                                 let need_rescan = !checkout.source_state.is_publishing();
-                                (sr, need_rescan, !was_same_epoch, dropped)
+                                (sr, need_rescan, !was_same_epoch)
                             };
-                            self.cancel_recovery_ops(dropped);
                             self.store
                                 .put_source_recovery(&ck, &updated_sr)
                                 .map_err(SlaveError::index)?;
                             if is_new_epoch {
-                                self.clear_pending_under(id, &entry.prefix);
+                                self.outbound.clear_recovery(id);
+                                self.outbound.clear_inbound_under(id, &entry.prefix);
                             }
                             if need_rescan {
                                 kick_rescans.push(id.clone());
@@ -756,8 +628,8 @@ impl Slave {
                             .as_ref()
                             .is_some_and(|p| prefixes_overlap(p, &entry.prefix))
                         {
-                            let dropped = self.checkout_mut(id)?.clear_source_runtime();
-                            self.cancel_recovery_ops(dropped);
+                            self.checkout_mut(id)?.clear_source_runtime();
+                            self.outbound.clear_recovery(id);
                         } else {
                             self.fence_checkout(id, entry.clone())?;
                         }
@@ -798,14 +670,13 @@ impl Slave {
                             self.store
                                 .delete_source_recovery(&ck)
                                 .map_err(SlaveError::index)?;
-                            let dropped = {
+                            {
                                 let checkout = self.checkout_mut(id)?;
-                                let dropped = checkout.source_state.disarm();
+                                checkout.source_state.disarm();
                                 checkout.last_reported_convergence.clear();
                                 checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
-                                dropped
-                            };
-                            self.cancel_recovery_ops(dropped);
+                            }
+                            self.outbound.clear_recovery(id);
                             continue;
                         }
                         if shielded {
@@ -853,7 +724,7 @@ impl Slave {
                 WireRecoveryKind::Aborted => {
                     for id in &ids {
                         let ck = self.checkout(id)?.id.clone();
-                        let (updated_sr, dropped) = {
+                        let updated_sr = {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| {
                                 !(f.prefix == entry.prefix
@@ -870,16 +741,16 @@ impl Slave {
                                         || sr.active_epoch_id == Some(entry.epoch_id))
                             });
                             if matches_source {
-                                let dropped = checkout.clear_source_runtime();
+                                checkout.clear_source_runtime();
                                 let sr = checkout.source_state.source_mut().expect("checked");
                                 sr.active_epoch_id = None;
-                                (Some(sr.clone()), dropped)
+                                Some(sr.clone())
                             } else {
-                                (None, Vec::new())
+                                None
                             }
                         };
-                        self.cancel_recovery_ops(dropped);
                         if let Some(sr) = updated_sr {
+                            self.outbound.clear_recovery(id);
                             self.store
                                 .put_source_recovery(&ck, &sr)
                                 .map_err(SlaveError::index)?;
@@ -980,11 +851,7 @@ impl Slave {
     fn checkout_busy(&self, checkout_id: &str) -> bool {
         self.crawl.rescanning(checkout_id)
             || self.crawl.has_pages()
-            || self
-                .pending
-                .values()
-                .any(|entry| entry.checkout_id == checkout_id)
-            || self.pending_pulls.iter().any(|(cid, _)| cid == checkout_id)
+            || self.outbound.has_inbound_for_checkout(checkout_id)
             || self
                 .hashing
                 .iter()
@@ -1013,7 +880,8 @@ impl Slave {
             let mut targets = Vec::new();
             {
                 let checkout = self.checkout(&id)?;
-                if checkout.source_state.is_publishing() && !checkout.source_state.has_pending_ops()
+                if checkout.source_state.is_publishing()
+                    && !self.outbound.has_pending_recovery(&id)
                 {
                     if let Some((sr, epoch)) = checkout.source_state.active_epoch() {
                         targets.push((sr.prefix.clone(), epoch.id));
@@ -1097,7 +965,7 @@ impl Slave {
             match self.meta(checkout_id, path)? {
                 None if policy.can_emit_recovery_delete => {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(transfer_id, checkout_id, path.clone());
+                    self.register_recovery_op(transfer_id, checkout_id, epoch_id, path.clone());
                     out.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.to_string(),
@@ -1110,7 +978,7 @@ impl Slave {
                     let is_dir = meta.is_dir();
                     if !is_dir || path.as_str() != "/" {
                         let transfer_id = self.alloc_transfer_id();
-                        self.register_recovery_op(transfer_id, checkout_id, path.clone());
+                        self.register_recovery_op(transfer_id, checkout_id, epoch_id, path.clone());
                         out.push(ProtocolMessage::RecoveryPush {
                             transfer_id,
                             checkout_id: checkout_id.to_string(),
@@ -1259,6 +1127,9 @@ mod tests {
 
     #[test]
     fn source_state_transitions_and_pending_carryover() {
+        use crate::protocol::TransferOutcome;
+        use crate::slave::operations::{OperationRegistry, SettledOperation};
+
         let sr = source_recovery("/src");
         let ep1 = epoch(0x11, 1);
         let t1 = TransferId(1);
@@ -1267,17 +1138,15 @@ mod tests {
 
         // Inactive baseline and no-ops.
         let mut state = SourceState::from_option(None);
+        let mut ops = OperationRegistry::new();
         assert_eq!(state, SourceState::Inactive);
         assert!(state.source().is_none());
         assert!(state.active_epoch().is_none());
         assert!(!state.is_publishing());
-        assert!(!state.has_pending_ops());
-        assert_eq!(state.pending_ops_len(), 0);
+        assert!(!ops.has_pending_recovery("ck"));
+        assert_eq!(ops.pending_recovery_count("ck"), 0);
         assert!(!state.activate_epoch(ep1));
         assert!(!state.mark_rescan_ready());
-        state.note_op_started(t1);
-        assert!(!state.has_pending_ops());
-        assert!(!state.note_op_finished(t1));
         state.clear_runtime();
         assert_eq!(state, SourceState::Inactive);
 
@@ -1292,107 +1161,128 @@ mod tests {
         assert!(state.active_epoch().is_none());
         assert!(!state.is_publishing());
         assert!(!state.mark_rescan_ready());
-        state.note_op_started(t1);
-        assert!(!state.has_pending_ops());
-        assert!(!state.note_op_finished(t1));
         state.clear_runtime();
         assert_eq!(state, SourceState::Armed(sr.clone()));
 
-        // Armed -> Scanning with pending ops pipelined during rescan.
+        // Armed -> Scanning with pending ops tracked in the unified registry.
         assert!(state.activate_epoch(ep1));
         assert!(!state.is_publishing());
         assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep1));
         assert_eq!(state.source().and_then(|s| s.active_epoch_id), Some(ep1.id));
-        state.note_op_started(t1);
-        state.note_op_started(t2);
-        assert!(state.has_pending_ops());
-        assert_eq!(state.pending_ops_len(), 2);
+        ops.record_recovery(t1, "ck", ep1.id, p("/src/a.txt"));
+        ops.record_recovery(t2, "ck", ep1.id, p("/src/b.txt"));
+        assert!(ops.has_pending_recovery("ck"));
+        assert_eq!(ops.pending_recovery_count("ck"), 2);
 
         // Re-activating the same epoch keeps Scanning and pending ops intact.
         assert!(state.activate_epoch(ep1));
         assert!(!state.is_publishing());
-        assert_eq!(state.pending_ops_len(), 2);
+        assert_eq!(ops.pending_recovery_count("ck"), 2);
 
-        assert!(state.note_op_finished(t1));
-        assert!(!state.note_op_finished(t1));
-        assert_eq!(state.pending_ops_len(), 1);
+        assert_eq!(
+            ops.settle_transfer(t1, "ck", &p("/src/a.txt"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Recovery {
+                checkout_id: "ck".into(),
+                epoch_id: ep1.id,
+                path: p("/src/a.txt"),
+            })
+        );
+        assert_eq!(
+            ops.settle_transfer(t1, "ck", &p("/src/a.txt"), &TransferOutcome::Accepted(None)),
+            None
+        );
+        assert_eq!(ops.pending_recovery_count("ck"), 1);
 
         // Scanning -> Publishing carries remaining pending ops seamlessly.
         assert!(state.mark_rescan_ready());
         assert!(state.is_publishing());
         assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep1));
-        assert!(state.has_pending_ops());
-        assert_eq!(state.pending_ops_len(), 1);
+        assert!(ops.has_pending_recovery("ck"));
+        assert_eq!(ops.pending_recovery_count("ck"), 1);
 
         // mark_rescan_ready and same-epoch activate_epoch are no-ops on Publishing.
         assert!(!state.mark_rescan_ready());
         assert!(state.activate_epoch(ep1));
         assert!(state.is_publishing());
-        assert_eq!(state.pending_ops_len(), 1);
+        assert_eq!(ops.pending_recovery_count("ck"), 1);
 
         // Pending ops can start and finish while Publishing.
-        state.note_op_started(t3);
-        assert_eq!(state.pending_ops_len(), 2);
-        assert!(state.note_op_finished(t2));
-        assert!(state.note_op_finished(t3));
-        assert!(!state.has_pending_ops());
-        assert_eq!(state.pending_ops_len(), 0);
+        ops.record_recovery(t3, "ck", ep1.id, p("/src/c.txt"));
+        assert_eq!(ops.pending_recovery_count("ck"), 2);
+        assert!(ops
+            .settle_transfer(t2, "ck", &p("/src/b.txt"), &TransferOutcome::Accepted(None))
+            .is_some());
+        assert!(ops
+            .settle_transfer(t3, "ck", &p("/src/c.txt"), &TransferOutcome::Accepted(None))
+            .is_some());
+        assert!(!ops.has_pending_recovery("ck"));
+        assert_eq!(ops.pending_recovery_count("ck"), 0);
 
-        // clear_runtime demotes Publishing -> Armed and preserves source shield.
-        state.note_op_started(t1);
+        // clear_runtime demotes Publishing -> Armed and clears registry recovery ops.
+        ops.record_recovery(t1, "ck", ep1.id, p("/src/a.txt"));
         state.clear_runtime();
+        ops.clear_recovery("ck");
         assert!(matches!(state, SourceState::Armed(_)));
         assert!(state.active_epoch().is_none());
         assert!(!state.is_publishing());
-        assert!(!state.has_pending_ops());
+        assert!(!ops.has_pending_recovery("ck"));
         assert_eq!(state.source().map(|s| &s.prefix), Some(&p("/src")));
         assert_eq!(state.source().and_then(|s| s.active_epoch_id), Some(ep1.id));
 
         // clear_runtime demotes Scanning -> Armed dropping pending ops.
         assert!(state.activate_epoch(ep1));
-        state.note_op_started(t2);
-        assert_eq!(state.pending_ops_len(), 1);
+        ops.record_recovery(t2, "ck", ep1.id, p("/src/b.txt"));
+        assert_eq!(ops.pending_recovery_count("ck"), 1);
         state.clear_runtime();
+        ops.clear_recovery("ck");
         assert!(matches!(state, SourceState::Armed(_)));
-        assert_eq!(state.pending_ops_len(), 0);
+        assert_eq!(ops.pending_recovery_count("ck"), 0);
 
         // disarm transitions any active or armed state to Inactive.
         assert!(state.activate_epoch(ep1));
         assert!(state.mark_rescan_ready());
         state.disarm();
+        ops.clear_recovery("ck");
         assert_eq!(state, SourceState::Inactive);
         assert!(state.source().is_none());
+        ops.assert_invariants();
     }
 
     #[test]
     fn source_state_switching_epoch_resets_to_scanning_with_empty_pending() {
+        use crate::slave::operations::OperationRegistry;
+
         let ep1 = epoch(0x11, 1);
         let ep1_seq2 = epoch(0x11, 2);
         let ep2 = epoch(0x22, 3);
         let mut state = SourceState::from_option(Some(source_recovery("/src")));
+        let mut ops = OperationRegistry::new();
 
         // Scanning(ep1) with pending -> Scanning(ep1_seq2) resets pending.
         assert!(state.activate_epoch(ep1));
-        state.note_op_started(TransferId(10));
-        state.note_op_started(TransferId(11));
-        assert_eq!(state.pending_ops_len(), 2);
+        ops.record_recovery(TransferId(10), "ck", ep1.id, p("/src/a"));
+        ops.record_recovery(TransferId(11), "ck", ep1.id, p("/src/b"));
+        assert_eq!(ops.pending_recovery_count("ck"), 2);
 
         assert!(state.activate_epoch(ep1_seq2));
+        ops.clear_recovery("ck");
         assert!(!state.is_publishing());
         assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep1_seq2));
-        assert_eq!(state.pending_ops_len(), 0);
+        assert_eq!(ops.pending_recovery_count("ck"), 0);
 
         // Publishing(ep1_seq2) with pending -> Scanning(ep2) demotes and clears pending.
-        state.note_op_started(TransferId(12));
+        ops.record_recovery(TransferId(12), "ck", ep1_seq2.id, p("/src/c"));
         assert!(state.mark_rescan_ready());
         assert!(state.is_publishing());
-        assert_eq!(state.pending_ops_len(), 1);
+        assert_eq!(ops.pending_recovery_count("ck"), 1);
 
         assert!(state.activate_epoch(ep2));
+        ops.clear_recovery("ck");
         assert!(!state.is_publishing());
         assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep2));
         assert_eq!(state.source().and_then(|s| s.active_epoch_id), Some(ep2.id));
-        assert_eq!(state.pending_ops_len(), 0);
+        assert_eq!(ops.pending_recovery_count("ck"), 0);
+        ops.assert_invariants();
     }
 
     #[test]

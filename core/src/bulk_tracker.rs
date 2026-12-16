@@ -491,6 +491,12 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         self.waiting.len()
     }
 
+    pub(crate) fn has_checkout(&self, scope: &K::Scope, checkout_id: &str) -> bool {
+        self.by_slot
+            .get(scope)
+            .is_some_and(|checkouts| checkouts.contains_key(checkout_id))
+    }
+
     pub(crate) fn len_for_scope(&self, scope: &K::Scope) -> usize {
         self.by_scope.get(scope).map_or(0, HashSet::len)
     }

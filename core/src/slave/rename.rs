@@ -9,7 +9,8 @@ use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
-use super::outbound::{DirCasBasis, DirtyMode};
+use super::operations::DirCasBasis;
+use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
 use super::{
     RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, decide_rename, is_reserved,
@@ -47,8 +48,8 @@ impl Slave {
                 ),
             ])));
         }
-        self.clear_pending_under(&checkout_id, &from);
-        self.clear_pending_under(&checkout_id, &to);
+        self.outbound.clear_inbound_under(&checkout_id, &from);
+        self.outbound.clear_inbound_under(&checkout_id, &to);
         self.outbound
             .clear_dirty_for_path(&checkout_id, &from, false);
         self.outbound
@@ -291,7 +292,7 @@ impl Slave {
             )
         });
         let transfer_id = self.alloc_transfer_id();
-        self.register_rename(
+        self.outbound.record_rename(
             transfer_id,
             checkout_id,
             from.clone(),

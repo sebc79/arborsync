@@ -1,5 +1,6 @@
 mod bulk;
 mod local;
+mod operations;
 mod outbound;
 mod reconcile;
 mod recovery;
@@ -11,7 +12,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::apply;
-use crate::bulk_tracker::BulkApplyTracker;
 use crate::config::{ConfigError, LoadedSlave, ReloadError, SlaveReload};
 use crate::crawl::Crawl;
 use crate::hash::{ContentHash, FileNode, SubtreeRoot};
@@ -33,7 +33,8 @@ use crate::storage::{CheckoutId, MutationId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
-use outbound::{ClaimId, DirCasBasis, DirtyMode, OutboundState, ResolvedClaim};
+use operations::{ClaimId, DirCasBasis, OperationRegistry, SettledOperation};
+use outbound::DirtyMode;
 use recovery::SourceState;
 
 pub use crate::apply::{ApplyError, RollbackError};
@@ -152,80 +153,9 @@ impl Checkout {
         }
     }
 
-    pub(super) fn clear_source_runtime(&mut self) -> Vec<TransferId> {
-        let dropped = self.source_state.clear_runtime();
+    pub(super) fn clear_source_runtime(&mut self) {
+        self.source_state.clear_runtime();
         self.last_reported_convergence.clear();
-        dropped
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PendingOperation {
-    Inbound {
-        checkout_id: String,
-        path: CanonicalPath,
-    },
-    Announce {
-        checkout_id: String,
-        path: CanonicalPath,
-    },
-    Delete {
-        checkout_id: String,
-        path: CanonicalPath,
-    },
-    Rename {
-        checkout_id: String,
-        from: CanonicalPath,
-        to: CanonicalPath,
-    },
-    Recovery {
-        checkout_id: String,
-        path: CanonicalPath,
-    },
-}
-
-impl PendingOperation {
-    fn checkout_id(&self) -> &str {
-        match self {
-            Self::Inbound { checkout_id, .. }
-            | Self::Announce { checkout_id, .. }
-            | Self::Delete { checkout_id, .. }
-            | Self::Rename { checkout_id, .. }
-            | Self::Recovery { checkout_id, .. } => checkout_id,
-        }
-    }
-
-    fn matches(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        match self {
-            Self::Inbound {
-                checkout_id: ck,
-                path: p,
-            }
-            | Self::Announce {
-                checkout_id: ck,
-                path: p,
-            }
-            | Self::Delete {
-                checkout_id: ck,
-                path: p,
-            }
-            | Self::Recovery {
-                checkout_id: ck,
-                path: p,
-            } => ck == checkout_id && p == path,
-            Self::Rename {
-                checkout_id: ck,
-                from,
-                to,
-            } => ck == checkout_id && (path == from || path == to),
-        }
-    }
-
-    fn is_steady_outbound(&self) -> bool {
-        matches!(
-            self,
-            Self::Announce { .. } | Self::Delete { .. } | Self::Rename { .. }
-        )
     }
 }
 
@@ -240,11 +170,6 @@ pub(super) enum SidecarPolicy {
     /// the incoming entry, even if it matches `last_synced_content`. Used for
     /// conflict applies (`SidecarThenApply` and `CasReject`).
     AlwaysIfDiffers,
-}
-
-struct SlavePendingMeta {
-    sidecar_policy: SidecarPolicy,
-    claim_id: ClaimId,
 }
 
 /// Queues the slave binary owns and the core cannot see.
@@ -271,10 +196,7 @@ pub struct Slave {
     cfg: LoadedSlave,
     store: RedbStorage,
     checkouts: HashMap<String, Checkout>,
-    pending: BulkApplyTracker<TransferId, SlavePendingMeta>,
-    pending_pulls: HashSet<(String, CanonicalPath)>,
-    outbound: OutboundState,
-    operations: HashMap<TransferId, PendingOperation>,
+    outbound: OperationRegistry,
     next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
@@ -309,10 +231,7 @@ impl Slave {
             cfg,
             store,
             checkouts,
-            pending: BulkApplyTracker::new(),
-            pending_pulls: HashSet::new(),
-            outbound: OutboundState::new(),
-            operations: HashMap::new(),
+            outbound: OperationRegistry::new(),
             next_transfer_id: 1,
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
@@ -343,241 +262,30 @@ impl Slave {
         TransferId(id)
     }
 
-    fn register_operation(&mut self, id: TransferId, op: PendingOperation) {
-        debug_assert!(!id.is_none(), "cannot register TransferId::NONE");
-        let prev = self.operations.insert(id, op);
-        debug_assert!(prev.is_none(), "duplicate PendingOperation for {id:?}");
-    }
-
-    fn take_matching_operation(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Option<PendingOperation> {
-        let matched = self
-            .operations
-            .get(&id)
-            .is_some_and(|op| op.matches(checkout_id, path));
-        if matched {
-            self.operations.remove(&id)
-        } else {
-            None
-        }
-    }
-
-    fn register_announce(
-        &mut self,
-        claim_id: Option<ClaimId>,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        kind: EntryKind,
-        content_hash: ContentHash,
-    ) {
-        let replaced = match claim_id {
-            Some(claim_id) => self.outbound.promote_staged_to_announce(
-                claim_id,
-                id,
-                checkout_id,
-                path.clone(),
-                kind,
-                content_hash,
-            ),
-            None => self.outbound.record_announce(
-                id,
-                checkout_id,
-                path.clone(),
-                kind,
-                content_hash,
-            ),
-        };
-        if let Some(old_id) = replaced {
-            let removed = self.operations.remove(&old_id);
-            debug_assert!(matches!(removed, Some(PendingOperation::Announce { .. })));
-        }
-        self.register_operation(
-            id,
-            PendingOperation::Announce {
-                checkout_id: checkout_id.to_string(),
-                path,
-            },
-        );
-    }
-
-    fn register_delete(
-        &mut self,
-        checkout_id: &str,
-        root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
-    ) {
-        for (&id, (entry_path, _)) in &remaining {
-            self.register_operation(
-                id,
-                PendingOperation::Delete {
-                    checkout_id: checkout_id.to_string(),
-                    path: entry_path.clone(),
-                },
-            );
-        }
-        self.outbound.record_delete(checkout_id, root, remaining);
-    }
-
-    fn register_delete_dir_retry(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        dir_basis: DirCasBasis,
-    ) {
-        self.outbound
-            .record_delete_dir_retry(id, checkout_id, path.clone(), dir_basis);
-        self.register_operation(
-            id,
-            PendingOperation::Delete {
-                checkout_id: checkout_id.to_string(),
-                path,
-            },
-        );
-    }
-
-    fn register_rename(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
-    ) {
-        self.outbound
-            .record_rename(id, checkout_id, from.clone(), to.clone(), from_dir);
-        self.register_operation(
-            id,
-            PendingOperation::Rename {
-                checkout_id: checkout_id.to_string(),
-                from,
-                to,
-            },
-        );
-    }
-
-    fn clear_outbound_checkout(&mut self, checkout_id: &str) {
-        for id in self.outbound.clear_outbound_checkout(checkout_id) {
-            let removed = self.operations.remove(&id);
-            debug_assert!(
-                removed
-                    .as_ref()
-                    .is_some_and(PendingOperation::is_steady_outbound)
-            );
-        }
-    }
-
-    fn clear_outbound_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        for id in self.outbound.clear_under(checkout_id, prefix) {
-            let removed = self.operations.remove(&id);
-            debug_assert!(
-                removed
-                    .as_ref()
-                    .is_some_and(PendingOperation::is_steady_outbound)
-            );
-        }
-    }
-
-    fn drop_outbound_checkout(&mut self, checkout_id: &str) {
-        for id in self.outbound.drop_checkout(checkout_id) {
-            self.operations.remove(&id);
-        }
-    }
-
-    fn cancel_recovery_ops(&mut self, ids: impl IntoIterator<Item = TransferId>) {
-        for id in ids {
-            let removed = self.operations.remove(&id);
-            debug_assert!(matches!(removed, Some(PendingOperation::Recovery { .. })));
-        }
-    }
-
     #[cfg(test)]
     fn assert_operation_invariants(&self) {
-        self.pending.assert_index_invariants();
-        let mut expected = self.outbound.transfer_operations();
-
-        // 1. Every `self.pending` entry must match an `Inbound` entry in both
-        //    `self.outbound` and `self.operations`.
-        let mut inbound_in_pending = 0usize;
-        for entry in self.pending.values() {
-            inbound_in_pending += 1;
-            assert_eq!(
-                expected.get(&entry.transfer_id),
-                Some(&PendingOperation::Inbound {
-                    checkout_id: entry.checkout_id.clone(),
-                    path: entry.path.clone(),
-                }),
-                "pending inbound {:?} missing or mismatched in outbound locks",
-                entry.transfer_id
-            );
-        }
-        let inbound_in_outbound = expected
-            .values()
-            .filter(|op| matches!(op, PendingOperation::Inbound { .. }))
-            .count();
-        assert_eq!(
-            inbound_in_pending, inbound_in_outbound,
-            "pending tracker and outbound inbound locks diverged"
-        );
-
-        // 2. Every recovery pending op in every checkout's `source_state` must
-        //    appear in `self.operations` as `PendingOperation::Recovery` for that checkout.
-        let mut recovery_ids: HashMap<TransferId, String> = HashMap::new();
-        for (ck_id, checkout) in &self.checkouts {
-            for tid in checkout.source_state.pending_ops() {
-                assert!(
-                    recovery_ids.insert(tid, ck_id.clone()).is_none(),
-                    "duplicate recovery op {tid:?} across checkouts"
-                );
-                match self.operations.get(&tid) {
-                    Some(PendingOperation::Recovery { checkout_id, .. })
-                        if checkout_id == ck_id => {}
-                    other => panic!(
-                        "recovery op {tid:?} for checkout {ck_id} missing or mismatched in operations: {other:?}"
-                    ),
-                }
-            }
-        }
-
-        // 3. Every `self.operations` entry must have a non-NONE id, an existing checkout,
-        //    and match either `self.outbound` (Inbound/Announce/Delete/Rename) or
-        //    `source_state.pending_ops` (Recovery).
-        let mut seen_recovery = 0usize;
-        for (id, op) in &self.operations {
-            assert!(!id.is_none(), "TransferId::NONE registered in operations");
+        self.outbound.assert_invariants();
+        for checkout_id in self.outbound.claim_checkouts() {
             assert!(
-                self.checkouts.contains_key(op.checkout_id()),
-                "operation {id:?} references missing checkout {}",
-                op.checkout_id()
+                self.checkouts.contains_key(checkout_id),
+                "operation references missing checkout {checkout_id}"
             );
-            match op {
-                PendingOperation::Recovery { checkout_id, .. } => {
-                    assert_eq!(
-                        recovery_ids.get(id).map(String::as_str),
-                        Some(checkout_id.as_str()),
-                        "Recovery op {id:?} not tracked in checkout {checkout_id} source_state"
-                    );
-                    seen_recovery += 1;
-                }
-                other => {
-                    assert_eq!(
-                        expected.remove(id).as_ref(),
-                        Some(other),
-                        "operation {id:?} ({other:?}) diverged from outbound locks"
-                    );
-                }
-            }
         }
-        assert_eq!(seen_recovery, recovery_ids.len());
-        assert!(
-            expected.is_empty(),
-            "outbound locks hold transfers missing from operations: {expected:?}"
-        );
+        for (checkout_id, tid, epoch_id, _) in self.outbound.recovery_ops() {
+            let checkout = self
+                .checkouts
+                .get(checkout_id)
+                .expect("recovery op checkout exists");
+            let active = checkout
+                .source_state
+                .active_epoch()
+                .map(|(_, ep)| ep.id);
+            assert_eq!(
+                active,
+                Some(epoch_id),
+                "recovery op {tid:?} epoch {epoch_id:?} diverged from checkout {checkout_id} active epoch {active:?}"
+            );
+        }
     }
 
     pub(super) fn alloc_hash_gen(&mut self) -> u64 {
@@ -673,11 +381,11 @@ impl Slave {
     /// disconnecting mid-rescan or mid-hash never wedges a later session.
     pub fn reset_session_state(&mut self) {
         self.subscribed = false;
-        self.clear_all_inflight();
+        self.outbound.clear_all();
         self.crawl.clear();
         self.invalidate_all_hashes();
         for checkout in self.checkouts.values_mut() {
-            let _ = checkout.clear_source_runtime();
+            checkout.clear_source_runtime();
             checkout.recovery_fences.clear();
             checkout.quarantined_prefixes.clear();
             checkout.no_sidecar_prefixes.clear();
@@ -763,8 +471,8 @@ impl Slave {
 
     fn queue_snapshot(&self, link: &LinkState) -> Queues {
         Queues {
-            pending: self.pending.len(),
-            pending_pulls: self.pending_pulls.len(),
+            pending: self.outbound.pending_inbound_count(),
+            pending_pulls: self.outbound.pending_pull_count(),
             pending_renames: self.outbound.rename_count(),
             parked: link.parked,
             sending: link.sending,
@@ -954,9 +662,7 @@ impl Slave {
                     .delete_checkout(&checkout.id)
                     .map_err(SlaveError::index)?;
             }
-            self.drop_pending_checkout(id);
-            self.drop_outbound_checkout(id);
-            self.operations.retain(|_, op| op.checkout_id() != id);
+            self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
             self.invalidate_hash_checkout(id);
         }
@@ -1154,10 +860,10 @@ impl Slave {
         }
         let policy = self.path_policy(&checkout_id, &path);
         if policy.inbound_blocked {
-            self.remove_pending_pull(&checkout_id, &path);
+            self.outbound.remove_inbound_pull(&checkout_id, &path);
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
-        let was_pending_pull = self.remove_pending_pull(&checkout_id, &path);
+        let was_pending_pull = self.outbound.remove_inbound_pull(&checkout_id, &path);
         let indexed = self.meta(&checkout_id, &path)?;
         let live_obs = self.observe_live(&checkout_id, &path)?;
         if matches!(live_obs, Observation::Unreadable) && !policy.suppress_sidecar {
@@ -1172,7 +878,7 @@ impl Slave {
         let keep_strict_descendants = new.is_dir();
         match decide_incoming(current, effective_basis, &new) {
             ReplicaAction::NoopRefresh => {
-                self.drop_pending_checkout_path(&checkout_id, &path);
+                self.outbound.drop_inbound_at_path(&checkout_id, &path);
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 if indexed.as_ref() != Some(&new) {
@@ -1192,7 +898,7 @@ impl Slave {
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
             ReplicaAction::ApplyMetaOnly => {
-                self.drop_pending_checkout_path(&checkout_id, &path);
+                self.outbound.drop_inbound_at_path(&checkout_id, &path);
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 if self.apply_meta(&checkout_id, &path, &new)? {
@@ -1233,7 +939,7 @@ impl Slave {
         if policy.inbound_blocked {
             return Ok(Reply::Send(Vec::new()));
         }
-        self.clear_pending_under(&checkout_id, &path);
+        self.outbound.clear_inbound_under(&checkout_id, &path);
         self.outbound
             .clear_dirty_for_path(&checkout_id, &path, false);
         let indexed = self.meta(&checkout_id, &path)?;
@@ -1331,84 +1037,69 @@ impl Slave {
             outcome,
         } = result;
 
-        // Inbound transfers settle exclusively through `BulkApplyTracker::settle_matching`,
-        // matching `(id, checkout_id, path)` and permitting only `TransferOutcome::Failed(_)`.
-        if matches!(self.operations.get(&id), Some(PendingOperation::Inbound { .. })) {
-            let Some(entry) = self.settle_pending_inbound(id, &checkout_id, &path, &outcome) else {
-                return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
-            };
-            let TransferOutcome::Failed(failure) = outcome else {
-                unreachable!("BulkApplyTracker::settle_matching only accepts Failed");
-            };
-            self.remove_pending_pull(&entry.checkout_id, &entry.path);
-            let wiping = matches!(failure, TransferFailure::Wiping);
-            let mut out = if wiping {
-                Vec::new()
-            } else {
-                self.pump_outbound_to_pending()?
-            };
-            if wiping {
-                out.extend(self.maybe_emit_convergence_reports()?);
-            }
-            return Ok(SlaveStep::Reply(Reply::Send(out)));
-        }
-
-        let Some(op) = self.take_matching_operation(id, &checkout_id, &path) else {
+        let Some(settled) = self
+            .outbound
+            .settle_transfer(id, &checkout_id, &path, &outcome)
+        else {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         };
 
-        match (op, outcome) {
-            (PendingOperation::Inbound { .. }, _) => {
-                unreachable!("PendingOperation::Inbound settled via BulkApplyTracker::settle_matching")
+        match (settled, outcome) {
+            (SettledOperation::Inbound { checkout_id, path }, TransferOutcome::Failed(failure)) => {
+                self.outbound.remove_inbound_pull(&checkout_id, &path);
+                let wiping = matches!(failure, TransferFailure::Wiping);
+                let mut out = if wiping {
+                    Vec::new()
+                } else {
+                    self.pump_outbound_to_pending()?
+                };
+                if wiping {
+                    out.extend(self.maybe_emit_convergence_reports()?);
+                }
+                Ok(SlaveStep::Reply(Reply::Send(out)))
             }
-            (op, TransferOutcome::Accepted(node)) => {
-                match op {
-                    PendingOperation::Inbound { .. } => unreachable!(),
-                    PendingOperation::Rename {
+            (SettledOperation::Inbound { .. }, _) => {
+                unreachable!("InboundTransfer settles exclusively on TransferOutcome::Failed")
+            }
+            (settled, TransferOutcome::Accepted(node)) => {
+                match settled {
+                    SettledOperation::Inbound { .. } => unreachable!(),
+                    SettledOperation::Rename {
                         checkout_id,
                         from,
                         to,
+                        ..
                     } => {
-                        let claim = self.outbound.take_claim_by_id(id);
-                        debug_assert!(matches!(claim, ResolvedClaim::Rename { .. }));
                         self.write_last_synced(&checkout_id, &from, None, None)?;
                         self.write_accepted_last_synced(&checkout_id, &to, node)?;
                     }
-                    PendingOperation::Announce { checkout_id, path } => {
-                        let claim = self.outbound.take_claim_by_id(id);
-                        debug_assert!(matches!(claim, ResolvedClaim::Announce { .. }));
+                    SettledOperation::Announce { checkout_id, path }
+                    | SettledOperation::Delete {
+                        checkout_id, path, ..
+                    } => {
                         self.write_accepted_last_synced(&checkout_id, &path, node)?;
                     }
-                    PendingOperation::Delete { checkout_id, path } => {
-                        let claim = self.outbound.take_claim_by_id(id);
-                        debug_assert!(matches!(claim, ResolvedClaim::Delete { .. }));
-                        self.write_accepted_last_synced(&checkout_id, &path, node)?;
-                    }
-                    PendingOperation::Recovery { checkout_id, path } => {
-                        let was_recovery = self.note_recovery_op_finished(&checkout_id, id);
-                        debug_assert!(was_recovery);
+                    SettledOperation::Recovery {
+                        checkout_id, path, ..
+                    } => {
+                        self.clear_convergence_cache(&checkout_id);
                         self.write_accepted_last_synced(&checkout_id, &path, node)?;
                     }
                 }
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
-            (op, TransferOutcome::Rejected(current)) => {
-                self.settle_outbound_reject(id, op, &path, current)
+            (settled, TransferOutcome::Rejected(current)) => {
+                self.settle_outbound_reject(settled, &path, current)
             }
-            (op, TransferOutcome::Failed(failure)) => {
-                let (checkout_id, was_recovery) = match op {
-                    PendingOperation::Inbound { .. } => unreachable!(),
-                    PendingOperation::Announce { checkout_id, .. }
-                    | PendingOperation::Delete { checkout_id, .. }
-                    | PendingOperation::Rename { checkout_id, .. } => {
-                        let claim = self.outbound.take_claim_by_id(id);
-                        debug_assert!(!matches!(claim, ResolvedClaim::None));
-                        (checkout_id, false)
-                    }
-                    PendingOperation::Recovery { checkout_id, .. } => {
-                        let was_recovery = self.note_recovery_op_finished(&checkout_id, id);
-                        debug_assert!(was_recovery);
-                        (checkout_id, was_recovery)
+            (settled, TransferOutcome::Failed(failure)) => {
+                let (checkout_id, was_recovery) = match settled {
+                    SettledOperation::Inbound { .. } => unreachable!(),
+                    SettledOperation::Announce { checkout_id, .. }
+                    | SettledOperation::Delete { checkout_id, .. }
+                    | SettledOperation::Rename { checkout_id, .. } => (checkout_id, false),
+                    SettledOperation::Recovery { checkout_id, .. } => {
+                        self.clear_convergence_cache(&checkout_id);
+                        (checkout_id, true)
                     }
                 };
                 self.settle_outbound_failure(&checkout_id, failure, was_recovery)
@@ -1433,37 +1124,34 @@ impl Slave {
 
     fn settle_outbound_reject(
         &mut self,
-        id: TransferId,
-        op: PendingOperation,
+        settled: SettledOperation,
         result_path: &CanonicalPath,
         current: Option<FileMetadata>,
     ) -> Result<SlaveStep, SlaveError> {
-        let (checkout_id, target_path, claim, was_recovery) = match op {
-            PendingOperation::Inbound { .. } => unreachable!(),
-            PendingOperation::Announce { checkout_id, path } => {
-                let claim = self.outbound.take_claim_by_id(id);
-                debug_assert!(matches!(claim, ResolvedClaim::Announce { .. }));
-                (checkout_id, path, claim, false)
-            }
-            PendingOperation::Delete { checkout_id, path } => {
-                let claim = self.outbound.take_claim_by_id(id);
-                debug_assert!(matches!(claim, ResolvedClaim::Delete { .. }));
-                (checkout_id, path, claim, false)
-            }
-            PendingOperation::Rename {
+        let (checkout_id, target_path, was_recovery) = match &settled {
+            SettledOperation::Inbound { .. } => unreachable!(),
+            SettledOperation::Announce { checkout_id, path }
+            | SettledOperation::Delete {
+                checkout_id, path, ..
+            } => (checkout_id.clone(), path.clone(), false),
+            SettledOperation::Rename {
                 checkout_id,
                 from,
                 to,
+                ..
             } => {
-                let claim = self.outbound.take_claim_by_id(id);
-                debug_assert!(matches!(claim, ResolvedClaim::Rename { .. }));
-                let target_path = if *result_path == from { from } else { to };
-                (checkout_id, target_path, claim, false)
+                let target_path = if result_path == from {
+                    from.clone()
+                } else {
+                    to.clone()
+                };
+                (checkout_id.clone(), target_path, false)
             }
-            PendingOperation::Recovery { checkout_id, path } => {
-                let was_recovery = self.note_recovery_op_finished(&checkout_id, id);
-                debug_assert!(was_recovery);
-                (checkout_id, path, ResolvedClaim::None, was_recovery)
+            SettledOperation::Recovery {
+                checkout_id, path, ..
+            } => {
+                self.clear_convergence_cache(checkout_id);
+                (checkout_id.clone(), path.clone(), true)
             }
         };
         if !self.checkouts.contains_key(&checkout_id)
@@ -1477,8 +1165,8 @@ impl Slave {
             return Ok(SlaveStep::Reply(Reply::Send(out)));
         }
         let mut preserve_recreated = false;
-        match &claim {
-            ResolvedClaim::Rename {
+        match &settled {
+            SettledOperation::Rename {
                 from,
                 to,
                 from_dir,
@@ -1502,7 +1190,7 @@ impl Slave {
                                 .unwrap_or(false);
                             if from_gone && to_is_dir {
                                 let retry_id = self.alloc_transfer_id();
-                                self.register_rename(
+                                self.outbound.record_rename(
                                     retry_id,
                                     &checkout_id,
                                     from.clone(),
@@ -1577,7 +1265,7 @@ impl Slave {
                     }
                 }
             }
-            ResolvedClaim::Delete { dir_basis, .. } => {
+            SettledOperation::Delete { dir_basis, .. } => {
                 if let Some(prev) = dir_basis {
                     if let Some(new_basis) = should_retry_dir_mtime_cas(
                         prev.basis,
@@ -1588,7 +1276,7 @@ impl Slave {
                         let host = self.host_for(&checkout_id, &target_path)?;
                         if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
                             let retry_id = self.alloc_transfer_id();
-                            self.register_delete_dir_retry(
+                            self.outbound.record_delete_dir_retry(
                                 retry_id,
                                 &checkout_id,
                                 target_path.clone(),
@@ -1616,7 +1304,9 @@ impl Slave {
                     }
                 }
             }
-            ResolvedClaim::Announce { .. } | ResolvedClaim::None => {}
+            SettledOperation::Announce { .. }
+            | SettledOperation::Recovery { .. }
+            | SettledOperation::Inbound { .. } => {}
         }
         if preserve_recreated {
             self.write_last_synced(&checkout_id, &target_path, None, None)?;
@@ -1669,7 +1359,7 @@ impl Slave {
     ) -> Result<SlaveStep, SlaveError> {
         match failure {
             TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
-                self.clear_outbound_checkout(checkout_id);
+                self.outbound.clear_outbound_checkout(checkout_id);
                 self.invalidate_hash_checkout(checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
             }
@@ -1720,7 +1410,7 @@ impl Slave {
                 let want_hash = new.content_hash();
                 let kind = new.kind();
                 let transfer_id = self.alloc_transfer_id();
-                self.track_pending_inbound(
+                self.outbound.track_inbound_transfer(
                     transfer_id,
                     checkout_id,
                     path.clone(),
@@ -1762,7 +1452,7 @@ impl Slave {
         body: &[u8],
         sidecar_policy: SidecarPolicy,
     ) -> Result<Reply, SlaveError> {
-        self.drop_pending_checkout_path(checkout_id, &path);
+        self.outbound.drop_inbound_at_path(checkout_id, &path);
         self.install_to_checkout(
             checkout_id,
             &path,
@@ -1952,7 +1642,7 @@ impl Slave {
         path: &CanonicalPath,
         policy: SidecarPolicy,
     ) -> Result<(), SlaveError> {
-        self.clear_pending_under(checkout_id, path);
+        self.outbound.clear_inbound_under(checkout_id, path);
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let disposition = if self.suppress_sidecar(checkout_id, path) {
             apply::DisplacedDisposition::DisposableTrash
@@ -2348,7 +2038,7 @@ mod tests {
                 .unwrap();
             slave.assert_operation_invariants();
         }
-        assert!(slave.operations.is_empty());
+        assert_eq!(slave.outbound.transfer_count(), 0);
 
         // Subtree delete produces 2 TransferIds under one Delete claim; dir-mtime CAS retry registers a 3rd.
         let dir_meta = slave.meta("src", &p("/src/d")).unwrap().unwrap();
@@ -2405,7 +2095,7 @@ mod tests {
             ))
             .unwrap();
         slave.assert_operation_invariants();
-        assert!(slave.operations.is_empty());
+        assert_eq!(slave.outbound.transfer_count(), 0);
 
         // 2. Rename + dir-mtime Rename retry.
         fs::create_dir_all(src_dir.join("r1")).unwrap();
@@ -2469,7 +2159,7 @@ mod tests {
             ))
             .unwrap();
         slave.assert_operation_invariants();
-        assert!(slave.operations.is_empty());
+        assert_eq!(slave.outbound.transfer_count(), 0);
 
         // 3. Recovery op registration + epoch switch / abort / clear_outbound_checkout / reload removal.
         let (_, _) = slave
@@ -2499,13 +2189,10 @@ mod tests {
             [ProtocolMessage::RecoveryPush { transfer_id, .. }] => *transfer_id,
             other => panic!("expected RecoveryPush, got {other:?}"),
         };
-        assert!(matches!(
-            slave.operations.get(&rec_id),
-            Some(PendingOperation::Recovery { checkout_id, path })
-                if checkout_id == "src" && path == &p("/src/rec.txt")
-        ));
+        assert!(slave.outbound.contains_transfer(rec_id));
+        assert_eq!(slave.outbound.pending_recovery_count("src"), 1);
 
-        // Switching to a new epoch drops prior epoch's Recovery op cleanly from operations.
+        // Switching to a new epoch drops prior epoch's Recovery op cleanly from the registry.
         let ep2 = EpochId::from_bytes([0x22; 16]);
         slave
             .handle(ProtocolMessage::RecoveryState {
@@ -2518,7 +2205,8 @@ mod tests {
             })
             .unwrap();
         slave.assert_operation_invariants();
-        assert!(!slave.operations.contains_key(&rec_id));
+        assert!(!slave.outbound.contains_transfer(rec_id));
+        assert_eq!(slave.outbound.pending_recovery_count("src"), 0);
 
         // Start an inbound transfer on docs and an outbound announce on docs, then trigger RecoveryInProgress.
         let incoming = FileMetadata::file(4, 1_700_000_000_000, 0o100644, meta::hash_bytes(b"body"));
@@ -2571,9 +2259,9 @@ mod tests {
             ))
             .unwrap();
         slave.assert_operation_invariants();
-        assert!(!slave.operations.contains_key(&o1_id));
-        assert!(!slave.operations.contains_key(&o2_id));
-        assert!(slave.operations.contains_key(&in_id));
+        assert!(!slave.outbound.contains_transfer(o1_id));
+        assert!(!slave.outbound.contains_transfer(o2_id));
+        assert!(slave.outbound.contains_transfer(in_id));
 
         // Mismatched checkout/path and disallowed Accepted/Rejected on live inbound op must be no-ops.
         for bogus in [
@@ -2597,8 +2285,8 @@ mod tests {
             };
             assert!(msgs.is_empty());
             slave.assert_operation_invariants();
-            assert!(slave.operations.contains_key(&in_id));
-            assert!(slave.pending.get(&in_id).is_some());
+            assert!(slave.outbound.contains_transfer(in_id));
+            assert_eq!(slave.outbound.pending_inbound_count(), 1);
         }
 
         // Local terminal bulk failure (KeepLive) removes inbound op cleanly.
@@ -2612,10 +2300,10 @@ mod tests {
         };
         slave.apply_bulk(corrupt_hdr.clone(), b"bad").unwrap();
         slave.assert_operation_invariants();
-        assert!(slave.operations.contains_key(&in_id));
+        assert!(slave.outbound.contains_transfer(in_id));
         slave.apply_bulk(corrupt_hdr, b"bad").unwrap();
         slave.assert_operation_invariants();
-        assert!(!slave.operations.contains_key(&in_id));
+        assert!(!slave.outbound.contains_transfer(in_id));
 
         // Abort active recovery epoch and verify invariants + empty operations.
         slave
@@ -2629,7 +2317,7 @@ mod tests {
             })
             .unwrap();
         slave.assert_operation_invariants();
-        assert!(slave.operations.is_empty());
+        assert_eq!(slave.outbound.transfer_count(), 0);
 
         // Reload removing a checkout drops any active operations for that checkout cleanly.
         fs::write(docs_dir.join("drop.txt"), b"bye").unwrap();
@@ -2666,6 +2354,6 @@ mod tests {
             .reload(LoadedSlave::load(&next_cfg_path).unwrap())
             .unwrap();
         slave.assert_operation_invariants();
-        assert!(slave.operations.is_empty());
+        assert_eq!(slave.outbound.transfer_count(), 0);
     }
 }

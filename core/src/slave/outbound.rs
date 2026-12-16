@@ -1,14 +1,14 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
-use crate::hash::{ContentHash, FileNode};
+use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
-use crate::meta::{self, EntryKind, FileMetadata, Inspected};
+use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
-use crate::recovery::prefixes_overlap;
 use crate::watch::LocalEvent;
 
-use super::{PendingOperation, Slave, SlaveError, StagedAnnounce, is_reserved};
+use super::operations::{AbortedFulfill, CheckoutLockTrie, LockKind, OperationRegistry};
+use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DirtyMode {
@@ -48,1123 +48,14 @@ pub(super) struct RenameHint {
     pub(super) to: CanonicalPath,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LockKind {
-    Point,
-    Subtree,
-}
-
-pub(super) fn locks_conflict(
-    a_path: &CanonicalPath,
-    a_kind: LockKind,
-    b_path: &CanonicalPath,
-    b_kind: LockKind,
-) -> bool {
-    match (a_kind, b_kind) {
-        (LockKind::Point, LockKind::Point) => a_path == b_path,
-        (LockKind::Point, LockKind::Subtree) => b_path.covers(a_path),
-        (LockKind::Subtree, LockKind::Point) => a_path.covers(b_path),
-        (LockKind::Subtree, LockKind::Subtree) => prefixes_overlap(a_path, b_path),
-    }
-}
-
-fn announce_lock(kind: EntryKind) -> LockKind {
-    if kind == EntryKind::Dir {
-        LockKind::Point
-    } else {
-        LockKind::Subtree
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DirCasBasis {
-    pub(super) basis: FileNode,
-    pub(super) mode: u32,
-    pub(super) retried: bool,
-}
-
-fn path_segments(path: &CanonicalPath) -> impl Iterator<Item = &str> {
-    let rest = path.as_str().trim_start_matches('/');
-    (!rest.is_empty()).then(|| rest.split('/')).into_iter().flatten()
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-struct LockNode {
-    point_locks: u32,
-    subtree_locks: u32,
-    descendant_locks: u32,
-    structural_subtree_locks: u32,
-    children: HashMap<String, LockNode>,
-}
-
-impl LockNode {
-    fn is_empty(&self) -> bool {
-        self.point_locks == 0
-            && self.subtree_locks == 0
-            && self.descendant_locks == 0
-            && self.structural_subtree_locks == 0
-            && self.children.is_empty()
-    }
-
-    #[cfg(test)]
-    fn node_count(&self) -> usize {
-        self.children
-            .values()
-            .map(|child| 1 + child.node_count())
-            .sum()
-    }
-
-    #[cfg(test)]
-    fn assert_pruned(&self) {
-        for (seg, child) in &self.children {
-            assert!(
-                !child.is_empty(),
-                "unpruned empty LockNode child for segment {seg:?}"
-            );
-            child.assert_pruned();
-        }
-    }
-}
-
-/// Per-checkout path trie supporting O(depth) point/subtree conflict checks,
-/// O(depth) structural (rename/delete) cover checks, and automatic node pruning.
-#[derive(Default, Debug, PartialEq, Eq)]
-pub(super) struct CheckoutLockTrie {
-    root: LockNode,
-}
-
-impl CheckoutLockTrie {
-    pub(super) fn is_empty(&self) -> bool {
-        self.root.is_empty()
-    }
-
-    pub(super) fn insert(&mut self, path: &CanonicalPath, kind: LockKind, structural: bool) {
-        debug_assert!(
-            !structural || kind == LockKind::Subtree,
-            "structural locks must be Subtree locks"
-        );
-        let mut node = &mut self.root;
-        for seg in path_segments(path) {
-            node.descendant_locks = node
-                .descendant_locks
-                .checked_add(1)
-                .expect("trie descendant_locks overflow");
-            node = node.children.entry(seg.to_string()).or_default();
-        }
-        match kind {
-            LockKind::Point => {
-                node.point_locks = node
-                    .point_locks
-                    .checked_add(1)
-                    .expect("trie point_locks overflow");
-            }
-            LockKind::Subtree => {
-                node.subtree_locks = node
-                    .subtree_locks
-                    .checked_add(1)
-                    .expect("trie subtree_locks overflow");
-            }
-        }
-        if structural {
-            node.structural_subtree_locks = node
-                .structural_subtree_locks
-                .checked_add(1)
-                .expect("trie structural_subtree_locks overflow");
-        }
-    }
-
-    pub(super) fn remove(&mut self, path: &CanonicalPath, kind: LockKind, structural: bool) {
-        Self::remove_rec(&mut self.root, path_segments(path), kind, structural);
-    }
-
-    fn remove_rec<'a>(
-        node: &mut LockNode,
-        mut segs: impl Iterator<Item = &'a str>,
-        kind: LockKind,
-        structural: bool,
-    ) -> bool {
-        if let Some(seg) = segs.next() {
-            node.descendant_locks = node
-                .descendant_locks
-                .checked_sub(1)
-                .expect("trie descendant_locks underflow");
-            let child_empty = {
-                let child = node
-                    .children
-                    .get_mut(seg)
-                    .expect("trie child missing on remove");
-                Self::remove_rec(child, segs, kind, structural)
-            };
-            if child_empty {
-                node.children.remove(seg);
-            }
-        } else {
-            match kind {
-                LockKind::Point => {
-                    node.point_locks = node
-                        .point_locks
-                        .checked_sub(1)
-                        .expect("trie point_locks underflow");
-                }
-                LockKind::Subtree => {
-                    node.subtree_locks = node
-                        .subtree_locks
-                        .checked_sub(1)
-                        .expect("trie subtree_locks underflow");
-                }
-            }
-            if structural {
-                node.structural_subtree_locks = node
-                    .structural_subtree_locks
-                    .checked_sub(1)
-                    .expect("trie structural_subtree_locks underflow");
-            }
-        }
-        node.is_empty()
-    }
-
-    pub(super) fn conflicts_with(&self, path: &CanonicalPath, kind: LockKind) -> bool {
-        let mut node = &self.root;
-        for seg in path_segments(path) {
-            if node.subtree_locks > 0 {
-                return true;
-            }
-            let Some(child) = node.children.get(seg) else {
-                return false;
-            };
-            node = child;
-        }
-        if node.subtree_locks > 0 || node.point_locks > 0 {
-            return true;
-        }
-        kind == LockKind::Subtree && node.descendant_locks > 0
-    }
-
-    pub(super) fn has_structural_cover(&self, path: &CanonicalPath) -> bool {
-        let mut node = &self.root;
-        for seg in path_segments(path) {
-            if node.structural_subtree_locks > 0 {
-                return true;
-            }
-            let Some(child) = node.children.get(seg) else {
-                return false;
-            };
-            node = child;
-        }
-        node.structural_subtree_locks > 0
-    }
-
-    #[cfg(test)]
-    fn node_count(&self) -> usize {
-        self.root.node_count()
-    }
-
-    #[cfg(test)]
-    fn assert_pruned(&self) {
-        self.root.assert_pruned();
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ClaimId(u64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Blocked;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum InboundLockKind {
-    Transfer {
-        id: TransferId,
-        path: CanonicalPath,
-    },
-    Pull {
-        path: CanonicalPath,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ClaimOp {
-    Hashing {
-        path: CanonicalPath,
-    },
-    Announce {
-        id: TransferId,
-        path: CanonicalPath,
-        kind: EntryKind,
-        content_hash: ContentHash,
-    },
-    Delete {
-        root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
-    },
-    Rename {
-        id: TransferId,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
-    },
-    Staged {
-        path: CanonicalPath,
-        kind: EntryKind,
-    },
-    Inbound(InboundLockKind),
-}
-
-impl ClaimOp {
-    fn is_structural(&self) -> bool {
-        matches!(self, Self::Delete { .. } | Self::Rename { .. })
-    }
-
-    fn is_inbound(&self) -> bool {
-        matches!(self, Self::Inbound(_))
-    }
-
-    fn collect_transfer_ids(&self, out: &mut Vec<TransferId>) {
-        match self {
-            Self::Announce { id, .. }
-            | Self::Rename { id, .. }
-            | Self::Inbound(InboundLockKind::Transfer { id, .. }) => out.push(*id),
-            Self::Delete { remaining, .. } => out.extend(remaining.keys().copied()),
-            Self::Hashing { .. }
-            | Self::Staged { .. }
-            | Self::Inbound(InboundLockKind::Pull { .. }) => {}
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct LockRequest {
-    pub(super) checkout_id: String,
-    pub(super) locks: Vec<(CanonicalPath, LockKind)>,
-    pub(super) op: ClaimOp,
-}
-
-impl LockRequest {
-    pub(super) fn hashing(checkout_id: String, path: CanonicalPath) -> Self {
-        Self {
-            checkout_id,
-            locks: vec![(path.clone(), LockKind::Subtree)],
-            op: ClaimOp::Hashing { path },
-        }
-    }
-
-    pub(super) fn announce(
-        checkout_id: String,
-        id: TransferId,
-        path: CanonicalPath,
-        kind: EntryKind,
-        content_hash: ContentHash,
-    ) -> Self {
-        Self {
-            checkout_id,
-            locks: vec![(path.clone(), announce_lock(kind))],
-            op: ClaimOp::Announce {
-                id,
-                path,
-                kind,
-                content_hash,
-            },
-        }
-    }
-
-    pub(super) fn delete(
-        checkout_id: String,
-        root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
-    ) -> Self {
-        Self {
-            checkout_id,
-            locks: vec![(root.clone(), LockKind::Subtree)],
-            op: ClaimOp::Delete { root, remaining },
-        }
-    }
-
-    pub(super) fn rename(
-        checkout_id: String,
-        id: TransferId,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
-    ) -> Self {
-        Self {
-            checkout_id,
-            locks: vec![
-                (from.clone(), LockKind::Subtree),
-                (to.clone(), LockKind::Subtree),
-            ],
-            op: ClaimOp::Rename {
-                id,
-                from,
-                to,
-                from_dir,
-            },
-        }
-    }
-
-    pub(super) fn staged(checkout_id: String, path: CanonicalPath, kind: EntryKind) -> Self {
-        Self {
-            checkout_id,
-            locks: vec![(path.clone(), announce_lock(kind))],
-            op: ClaimOp::Staged { path, kind },
-        }
-    }
-
-    pub(super) fn inbound_transfer(
-        checkout_id: String,
-        id: TransferId,
-        path: CanonicalPath,
-    ) -> Self {
-        Self {
-            checkout_id,
-            locks: vec![(path.clone(), LockKind::Subtree)],
-            op: ClaimOp::Inbound(InboundLockKind::Transfer { id, path }),
-        }
-    }
-
-    pub(super) fn inbound_pull(checkout_id: String, path: CanonicalPath) -> Self {
-        Self {
-            checkout_id,
-            locks: vec![(path.clone(), LockKind::Subtree)],
-            op: ClaimOp::Inbound(InboundLockKind::Pull { path }),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ReleasedWork {
-    pub(super) claim_id: ClaimId,
-    pub(super) checkout_id: String,
-    pub(super) op: ClaimOp,
-}
-
-struct ClaimRecord {
-    checkout_id: String,
-    locks: Vec<(CanonicalPath, LockKind)>,
-    op: ClaimOp,
-}
-
-impl ClaimRecord {
-    fn conflicts_with(&self, path: &CanonicalPath, kind: LockKind) -> bool {
-        self.locks
-            .iter()
-            .any(|(lock_path, lock_kind)| locks_conflict(lock_path, *lock_kind, path, kind))
-    }
-}
-
 #[derive(Default)]
-struct CheckoutLocks {
-    trie: CheckoutLockTrie,
-    hashing_to_claim: HashMap<CanonicalPath, ClaimId>,
-    announce_to_claim: HashMap<CanonicalPath, ClaimId>,
-    inbound_pull_to_claim: HashMap<CanonicalPath, ClaimId>,
-    inbound_transfer_by_path: HashMap<CanonicalPath, Vec<TransferId>>,
-    delete_roots: HashMap<CanonicalPath, Vec<ClaimId>>,
-}
-
-impl CheckoutLocks {
-    fn is_empty(&self) -> bool {
-        self.trie.is_empty()
-            && self.hashing_to_claim.is_empty()
-            && self.announce_to_claim.is_empty()
-            && self.inbound_pull_to_claim.is_empty()
-            && self.inbound_transfer_by_path.is_empty()
-            && self.delete_roots.is_empty()
-    }
-}
-
-/// Unified checkout-scoped path lock index for all in-flight outbound claims,
-/// staged batch entries, hashing work, and authoritative inbound transfers/pulls.
-pub(super) struct PathLockIndex {
-    next_claim_id: u64,
-    checkouts: HashMap<String, CheckoutLocks>,
-    claims: HashMap<ClaimId, ClaimRecord>,
-    transfer_to_claim: HashMap<TransferId, ClaimId>,
-    rename_count: usize,
-}
-
-impl PathLockIndex {
-    pub(super) fn new() -> Self {
-        Self {
-            next_claim_id: 1,
-            checkouts: HashMap::new(),
-            claims: HashMap::new(),
-            transfer_to_claim: HashMap::new(),
-            rename_count: 0,
-        }
-    }
-
-    pub(super) fn acquire(&mut self, request: LockRequest) -> Result<ClaimId, Blocked> {
-        if let Some(ck) = self.checkouts.get(&request.checkout_id) {
-            for (path, kind) in &request.locks {
-                if ck.trie.conflicts_with(path, *kind) {
-                    return Err(Blocked);
-                }
-            }
-        }
-        Ok(self.insert_claim(request))
-    }
-
-    pub(super) fn acquire_authoritative(&mut self, request: LockRequest) -> ClaimId {
-        self.insert_claim(request)
-    }
-
-    fn insert_claim(&mut self, request: LockRequest) -> ClaimId {
-        let claim_id = ClaimId(self.next_claim_id);
-        self.next_claim_id = self.next_claim_id.checked_add(1).expect("ClaimId overflow");
-        let structural = request.op.is_structural();
-        let ck = self
-            .checkouts
-            .entry(request.checkout_id.clone())
-            .or_default();
-        for (path, kind) in &request.locks {
-            ck.trie.insert(path, *kind, structural);
-        }
-        match &request.op {
-            ClaimOp::Hashing { path } => {
-                ck.hashing_to_claim.insert(path.clone(), claim_id);
-            }
-            ClaimOp::Announce { id, path, .. } => {
-                self.transfer_to_claim.insert(*id, claim_id);
-                ck.announce_to_claim.insert(path.clone(), claim_id);
-            }
-            ClaimOp::Delete { root, remaining } => {
-                for &tid in remaining.keys() {
-                    self.transfer_to_claim.insert(tid, claim_id);
-                }
-                ck.delete_roots
-                    .entry(root.clone())
-                    .or_default()
-                    .push(claim_id);
-            }
-            ClaimOp::Rename { id, .. } => {
-                self.transfer_to_claim.insert(*id, claim_id);
-                self.rename_count += 1;
-            }
-            ClaimOp::Staged { .. } => {}
-            ClaimOp::Inbound(InboundLockKind::Transfer { id, path }) => {
-                self.transfer_to_claim.insert(*id, claim_id);
-                ck.inbound_transfer_by_path
-                    .entry(path.clone())
-                    .or_default()
-                    .push(*id);
-            }
-            ClaimOp::Inbound(InboundLockKind::Pull { path }) => {
-                ck.inbound_pull_to_claim.insert(path.clone(), claim_id);
-            }
-        }
-        self.claims.insert(
-            claim_id,
-            ClaimRecord {
-                checkout_id: request.checkout_id,
-                locks: request.locks,
-                op: request.op,
-            },
-        );
-        claim_id
-    }
-
-    pub(super) fn release(&mut self, claim_id: ClaimId) -> Option<ReleasedWork> {
-        let record = self.claims.remove(&claim_id)?;
-        let structural = record.op.is_structural();
-        if let Some(ck) = self.checkouts.get_mut(&record.checkout_id) {
-            for (path, kind) in &record.locks {
-                ck.trie.remove(path, *kind, structural);
-            }
-            match &record.op {
-                ClaimOp::Hashing { path } => {
-                    if ck.hashing_to_claim.get(path) == Some(&claim_id) {
-                        ck.hashing_to_claim.remove(path);
-                    }
-                }
-                ClaimOp::Announce { id, path, .. } => {
-                    if self.transfer_to_claim.get(id) == Some(&claim_id) {
-                        self.transfer_to_claim.remove(id);
-                    }
-                    if ck.announce_to_claim.get(path) == Some(&claim_id) {
-                        ck.announce_to_claim.remove(path);
-                    }
-                }
-                ClaimOp::Delete { root, remaining } => {
-                    for tid in remaining.keys() {
-                        if self.transfer_to_claim.get(tid) == Some(&claim_id) {
-                            self.transfer_to_claim.remove(tid);
-                        }
-                    }
-                    if let Some(ids) = ck.delete_roots.get_mut(root) {
-                        ids.retain(|&id| id != claim_id);
-                        if ids.is_empty() {
-                            ck.delete_roots.remove(root);
-                        }
-                    }
-                }
-                ClaimOp::Rename { id, .. } => {
-                    if self.transfer_to_claim.get(id) == Some(&claim_id) {
-                        self.transfer_to_claim.remove(id);
-                    }
-                    self.rename_count = self
-                        .rename_count
-                        .checked_sub(1)
-                        .expect("rename_count underflow");
-                }
-                ClaimOp::Staged { .. } => {}
-                ClaimOp::Inbound(InboundLockKind::Transfer { id, path }) => {
-                    if self.transfer_to_claim.get(id) == Some(&claim_id) {
-                        self.transfer_to_claim.remove(id);
-                    }
-                    if let Some(tids) = ck.inbound_transfer_by_path.get_mut(path) {
-                        tids.retain(|t| t != id);
-                        if tids.is_empty() {
-                            ck.inbound_transfer_by_path.remove(path);
-                        }
-                    }
-                }
-                ClaimOp::Inbound(InboundLockKind::Pull { path }) => {
-                    if ck.inbound_pull_to_claim.get(path) == Some(&claim_id) {
-                        ck.inbound_pull_to_claim.remove(path);
-                    }
-                }
-            }
-            if ck.is_empty() {
-                self.checkouts.remove(&record.checkout_id);
-            }
-        }
-        Some(ReleasedWork {
-            claim_id,
-            checkout_id: record.checkout_id,
-            op: record.op,
-        })
-    }
-
-    pub(super) fn conflicts_with(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        kind: LockKind,
-    ) -> bool {
-        self.checkouts
-            .get(checkout_id)
-            .is_some_and(|ck| ck.trie.conflicts_with(path, kind))
-    }
-
-    pub(super) fn has_structural_cover(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts
-            .get(checkout_id)
-            .is_some_and(|ck| ck.trie.has_structural_cover(path))
-    }
-
-    pub(super) fn rename_count(&self) -> usize {
-        self.rename_count
-    }
-
-    pub(super) fn has_hashing(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.checkouts
-            .get(checkout_id)
-            .is_some_and(|ck| ck.hashing_to_claim.contains_key(path))
-    }
-
-    pub(super) fn release_hashing(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        let Some(claim_id) = self
-            .checkouts
-            .get(checkout_id)
-            .and_then(|ck| ck.hashing_to_claim.get(path).copied())
-        else {
-            return false;
-        };
-        self.release(claim_id).is_some()
-    }
-
-    pub(super) fn record_announce(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        kind: EntryKind,
-        content_hash: ContentHash,
-    ) -> (ClaimId, Option<TransferId>) {
-        let replaced = self
-            .checkouts
-            .get(checkout_id)
-            .and_then(|ck| ck.announce_to_claim.get(&path).copied())
-            .and_then(|prev| self.release(prev))
-            .and_then(|work| match work.op {
-                ClaimOp::Announce { id, .. } => Some(id),
-                _ => None,
-            });
-        let claim_id = self.acquire_authoritative(LockRequest::announce(
-            checkout_id.to_string(),
-            id,
-            path,
-            kind,
-            content_hash,
-        ));
-        (claim_id, replaced)
-    }
-
-    pub(super) fn promote_staged_to_announce(
-        &mut self,
-        claim_id: ClaimId,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        kind: EntryKind,
-        content_hash: ContentHash,
-    ) -> (ClaimId, Option<TransferId>) {
-        let mut replaced = self
-            .checkouts
-            .get(checkout_id)
-            .and_then(|ck| ck.announce_to_claim.get(&path).copied())
-            .filter(|&prev| prev != claim_id)
-            .and_then(|prev| self.release(prev))
-            .and_then(|work| match work.op {
-                ClaimOp::Announce { id, .. } => Some(id),
-                _ => None,
-            });
-        let can_promote = self.claims.get(&claim_id).is_some_and(|rec| {
-            rec.checkout_id == checkout_id
-                && matches!(
-                    &rec.op,
-                    ClaimOp::Staged { path: p, kind: k }
-                        if p == &path && announce_lock(*k) == announce_lock(kind)
-                )
-        });
-        if can_promote {
-            let rec = self.claims.get_mut(&claim_id).expect("checked");
-            rec.op = ClaimOp::Announce {
-                id,
-                path: path.clone(),
-                kind,
-                content_hash,
-            };
-            self.transfer_to_claim.insert(id, claim_id);
-            self.checkouts
-                .get_mut(checkout_id)
-                .expect("staged claim holds checkout entry")
-                .announce_to_claim
-                .insert(path, claim_id);
-            (claim_id, replaced)
-        } else {
-            self.release(claim_id);
-            let (new_claim, also_replaced) =
-                self.record_announce(id, checkout_id, path, kind, content_hash);
-            if replaced.is_none() {
-                replaced = also_replaced;
-            }
-            (new_claim, replaced)
-        }
-    }
-
-    pub(super) fn record_delete_dir_retry(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        dir_basis: DirCasBasis,
-    ) -> ClaimId {
-        if let Some(claim_id) = self.find_covering_delete(checkout_id, &path) {
-            if let Some(ClaimRecord {
-                op: ClaimOp::Delete { remaining, .. },
-                ..
-            }) = self.claims.get_mut(&claim_id)
-            {
-                remaining.insert(id, (path, Some(dir_basis)));
-                self.transfer_to_claim.insert(id, claim_id);
-                return claim_id;
-            }
-        }
-        let mut remaining = HashMap::with_capacity(1);
-        remaining.insert(id, (path.clone(), Some(dir_basis)));
-        self.acquire_authoritative(LockRequest::delete(
-            checkout_id.to_string(),
-            path,
-            remaining,
-        ))
-    }
-
-    fn find_covering_delete(&self, checkout_id: &str, path: &CanonicalPath) -> Option<ClaimId> {
-        let ck = self.checkouts.get(checkout_id)?;
-        if ck.delete_roots.is_empty() {
-            return None;
-        }
-        if let Some(ids) = ck.delete_roots.get(path) {
-            if let Some(&first) = ids.first() {
-                return Some(first);
-            }
-        }
-        for anc in path.ancestors() {
-            if let Some(ids) = ck.delete_roots.get(&anc) {
-                if let Some(&first) = ids.first() {
-                    return Some(first);
-                }
-            }
-        }
-        None
-    }
-
-    pub(super) fn take_outbound_by_transfer_id(&mut self, id: TransferId) -> ResolvedClaim {
-        if id.is_none() {
-            return ResolvedClaim::None;
-        }
-        let Some(&claim_id) = self.transfer_to_claim.get(&id) else {
-            return ResolvedClaim::None;
-        };
-        enum Action {
-            Release,
-            DeleteStep {
-                checkout_id: String,
-                path: CanonicalPath,
-                dir_basis: Option<DirCasBasis>,
-                now_empty: bool,
-            },
-            Ignore,
-        }
-        let action = match self.claims.get_mut(&claim_id) {
-            Some(ClaimRecord {
-                checkout_id,
-                op: ClaimOp::Delete { remaining, .. },
-                ..
-            }) => {
-                if let Some((path, dir_basis)) = remaining.remove(&id) {
-                    self.transfer_to_claim.remove(&id);
-                    Action::DeleteStep {
-                        checkout_id: checkout_id.clone(),
-                        path,
-                        dir_basis,
-                        now_empty: remaining.is_empty(),
-                    }
-                } else {
-                    Action::Ignore
-                }
-            }
-            Some(ClaimRecord {
-                op: ClaimOp::Announce { .. } | ClaimOp::Rename { .. },
-                ..
-            }) => Action::Release,
-            _ => Action::Ignore,
-        };
-        match action {
-            Action::DeleteStep {
-                checkout_id,
-                path,
-                dir_basis,
-                now_empty,
-            } => {
-                if now_empty {
-                    self.release(claim_id);
-                }
-                ResolvedClaim::Delete {
-                    checkout_id,
-                    path,
-                    dir_basis,
-                }
-            }
-            Action::Release => match self.release(claim_id) {
-                Some(ReleasedWork {
-                    checkout_id,
-                    op: ClaimOp::Announce { path, .. },
-                    ..
-                }) => ResolvedClaim::Announce { checkout_id, path },
-                Some(ReleasedWork {
-                    checkout_id,
-                    op:
-                        ClaimOp::Rename {
-                            from,
-                            to,
-                            from_dir,
-                            ..
-                        },
-                    ..
-                }) => ResolvedClaim::Rename {
-                    checkout_id,
-                    from,
-                    to,
-                    from_dir,
-                },
-                _ => ResolvedClaim::None,
-            },
-            Action::Ignore => ResolvedClaim::None,
-        }
-    }
-
-    pub(super) fn release_announce_by_id(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        want_hash: ContentHash,
-    ) -> bool {
-        let Some(&claim_id) = self.transfer_to_claim.get(&transfer_id) else {
-            return false;
-        };
-        let matches = self.claims.get(&claim_id).is_some_and(|rec| {
-            rec.checkout_id == checkout_id
-                && matches!(
-                    &rec.op,
-                    ClaimOp::Announce { id, path: p, content_hash, .. }
-                        if *id == transfer_id && p == path && *content_hash == want_hash
-                )
-        });
-        if matches {
-            self.release(claim_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn release_inbound_transfer(&mut self, transfer_id: TransferId) -> bool {
-        let Some(&claim_id) = self.transfer_to_claim.get(&transfer_id) else {
-            return false;
-        };
-        let is_inbound = self.claims.get(&claim_id).is_some_and(|rec| {
-            matches!(
-                &rec.op,
-                ClaimOp::Inbound(InboundLockKind::Transfer { id, .. }) if *id == transfer_id
-            )
-        });
-        if is_inbound {
-            self.release(claim_id).is_some()
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn release_inbound_pull(
-        &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> bool {
-        let Some(claim_id) = self
-            .checkouts
-            .get(checkout_id)
-            .and_then(|ck| ck.inbound_pull_to_claim.get(path).copied())
-        else {
-            return false;
-        };
-        self.release(claim_id).is_some()
-    }
-
-    pub(super) fn inbound_transfer_ids_at(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Vec<TransferId> {
-        self.checkouts
-            .get(checkout_id)
-            .and_then(|ck| ck.inbound_transfer_by_path.get(path))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub(super) fn clear_all(&mut self) {
-        self.checkouts.clear();
-        self.claims.clear();
-        self.transfer_to_claim.clear();
-        self.rename_count = 0;
-    }
-
-    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
-        if !self.checkouts.contains_key(checkout_id) {
-            return Vec::new();
-        }
-        let ids: Vec<ClaimId> = self
-            .claims
-            .iter()
-            .filter_map(|(&id, rec)| {
-                (rec.checkout_id == checkout_id && !rec.op.is_inbound()).then_some(id)
-            })
-            .collect();
-        let mut released = Vec::new();
-        for id in ids {
-            if let Some(work) = self.release(id) {
-                work.op.collect_transfer_ids(&mut released);
-            }
-        }
-        released
-    }
-
-    pub(super) fn drop_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
-        if !self.checkouts.contains_key(checkout_id) {
-            return Vec::new();
-        }
-        let ids: Vec<ClaimId> = self
-            .claims
-            .iter()
-            .filter_map(|(&id, rec)| (rec.checkout_id == checkout_id).then_some(id))
-            .collect();
-        let mut released = Vec::new();
-        for id in ids {
-            if let Some(work) = self.release(id) {
-                work.op.collect_transfer_ids(&mut released);
-            }
-        }
-        released
-    }
-
-    pub(super) fn clear_outbound_under(
-        &mut self,
-        checkout_id: &str,
-        prefix: &CanonicalPath,
-    ) -> Vec<TransferId> {
-        if !self.conflicts_with(checkout_id, prefix, LockKind::Subtree) {
-            return Vec::new();
-        }
-        let ids: Vec<ClaimId> = self
-            .claims
-            .iter()
-            .filter_map(|(&id, rec)| {
-                (rec.checkout_id == checkout_id
-                    && !rec.op.is_inbound()
-                    && rec.conflicts_with(prefix, LockKind::Subtree))
-                .then_some(id)
-            })
-            .collect();
-        let mut released = Vec::new();
-        for id in ids {
-            if let Some(work) = self.release(id) {
-                work.op.collect_transfer_ids(&mut released);
-            }
-        }
-        released
-    }
-
-    #[cfg(test)]
-    pub(super) fn transfer_operations(&self) -> HashMap<TransferId, PendingOperation> {
-        let mut out = HashMap::new();
-        for rec in self.claims.values() {
-            match &rec.op {
-                ClaimOp::Announce { id, path, .. } => {
-                    out.insert(
-                        *id,
-                        PendingOperation::Announce {
-                            checkout_id: rec.checkout_id.clone(),
-                            path: path.clone(),
-                        },
-                    );
-                }
-                ClaimOp::Delete { remaining, .. } => {
-                    for (&id, (path, _)) in remaining {
-                        out.insert(
-                            id,
-                            PendingOperation::Delete {
-                                checkout_id: rec.checkout_id.clone(),
-                                path: path.clone(),
-                            },
-                        );
-                    }
-                }
-                ClaimOp::Rename { id, from, to, .. } => {
-                    out.insert(
-                        *id,
-                        PendingOperation::Rename {
-                            checkout_id: rec.checkout_id.clone(),
-                            from: from.clone(),
-                            to: to.clone(),
-                        },
-                    );
-                }
-                ClaimOp::Inbound(InboundLockKind::Transfer { id, path }) => {
-                    out.insert(
-                        *id,
-                        PendingOperation::Inbound {
-                            checkout_id: rec.checkout_id.clone(),
-                            path: path.clone(),
-                        },
-                    );
-                }
-                ClaimOp::Hashing { .. }
-                | ClaimOp::Staged { .. }
-                | ClaimOp::Inbound(InboundLockKind::Pull { .. }) => {}
-            }
-        }
-        out
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.claims.is_empty()
-            && self.checkouts.is_empty()
-            && self.transfer_to_claim.is_empty()
-            && self.rename_count == 0
-    }
-
-    #[cfg(test)]
-    fn assert_invariants(&self) {
-        let mut expected_tries: HashMap<String, CheckoutLockTrie> = HashMap::new();
-        let mut expected_renames = 0usize;
-        let mut expected_transfers = 0usize;
-        for (&claim_id, rec) in &self.claims {
-            let structural = rec.op.is_structural();
-            let trie = expected_tries.entry(rec.checkout_id.clone()).or_default();
-            for (path, kind) in &rec.locks {
-                trie.insert(path, *kind, structural);
-            }
-            let ck = self
-                .checkouts
-                .get(&rec.checkout_id)
-                .expect("claim checkout missing from checkouts map");
-            match &rec.op {
-                ClaimOp::Hashing { path } => {
-                    assert_eq!(ck.hashing_to_claim.get(path), Some(&claim_id));
-                }
-                ClaimOp::Announce { id, path, .. } => {
-                    assert_eq!(self.transfer_to_claim.get(id), Some(&claim_id));
-                    assert_eq!(ck.announce_to_claim.get(path), Some(&claim_id));
-                    expected_transfers += 1;
-                }
-                ClaimOp::Delete { root, remaining } => {
-                    assert!(
-                        ck.delete_roots
-                            .get(root)
-                            .is_some_and(|v| v.contains(&claim_id))
-                    );
-                    for tid in remaining.keys() {
-                        assert_eq!(self.transfer_to_claim.get(tid), Some(&claim_id));
-                        expected_transfers += 1;
-                    }
-                }
-                ClaimOp::Rename { id, .. } => {
-                    assert_eq!(self.transfer_to_claim.get(id), Some(&claim_id));
-                    expected_transfers += 1;
-                    expected_renames += 1;
-                }
-                ClaimOp::Staged { .. } => {}
-                ClaimOp::Inbound(InboundLockKind::Transfer { id, path }) => {
-                    assert_eq!(self.transfer_to_claim.get(id), Some(&claim_id));
-                    assert!(
-                        ck.inbound_transfer_by_path
-                            .get(path)
-                            .is_some_and(|v| v.contains(id))
-                    );
-                    expected_transfers += 1;
-                }
-                ClaimOp::Inbound(InboundLockKind::Pull { path }) => {
-                    assert_eq!(ck.inbound_pull_to_claim.get(path), Some(&claim_id));
-                }
-            }
-        }
-        assert_eq!(self.rename_count, expected_renames);
-        assert_eq!(self.transfer_to_claim.len(), expected_transfers);
-        assert_eq!(self.checkouts.len(), expected_tries.len());
-        for (ck_id, ck) in &self.checkouts {
-            assert!(!ck.is_empty(), "empty CheckoutLocks left for {ck_id}");
-            ck.trie.assert_pruned();
-            assert_eq!(
-                &ck.trie,
-                expected_tries.get(ck_id).expect("expected trie"),
-                "trie diverged from claims for checkout {ck_id}"
-            );
-        }
-    }
-}
-
-#[derive(Default)]
-struct RenameHintQueue {
+pub(super) struct RenameHintQueue {
     hints: VecDeque<RenameHint>,
     tries: HashMap<String, CheckoutLockTrie>,
 }
 
 impl RenameHintQueue {
-    fn push_back(&mut self, hint: RenameHint) {
+    pub(super) fn push_back(&mut self, hint: RenameHint) {
         if self.hints.back() != Some(&hint) {
             let trie = self.tries.entry(hint.checkout_id.clone()).or_default();
             trie.insert(&hint.from, LockKind::Subtree, true);
@@ -1173,35 +64,40 @@ impl RenameHintQueue {
         }
     }
 
-    fn take_all(&mut self) -> VecDeque<RenameHint> {
+    pub(super) fn take_all(&mut self) -> VecDeque<RenameHint> {
         self.tries.clear();
         std::mem::take(&mut self.hints)
     }
 
-    fn conflicts_with(&self, checkout_id: &str, path: &CanonicalPath, kind: LockKind) -> bool {
+    pub(super) fn conflicts_with(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        kind: LockKind,
+    ) -> bool {
         self.tries
             .get(checkout_id)
             .is_some_and(|trie| trie.conflicts_with(path, kind))
     }
 
-    fn has_structural_cover(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
+    pub(super) fn has_structural_cover(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
         self.tries
             .get(checkout_id)
             .is_some_and(|trie| trie.has_structural_cover(path))
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.hints.clear();
         self.tries.clear();
     }
 
-    fn drop_checkout(&mut self, checkout_id: &str) {
+    pub(super) fn drop_checkout(&mut self, checkout_id: &str) {
         if self.tries.remove(checkout_id).is_some() {
             self.hints.retain(|h| h.checkout_id != checkout_id);
         }
     }
 
-    fn retain_for_checkout(
+    pub(super) fn retain_for_checkout(
         &mut self,
         checkout_id: &str,
         mut should_drop: impl FnMut(&RenameHint) -> bool,
@@ -1224,48 +120,7 @@ impl RenameHintQueue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ResolvedClaim {
-    None,
-    Announce {
-        checkout_id: String,
-        path: CanonicalPath,
-    },
-    Delete {
-        checkout_id: String,
-        path: CanonicalPath,
-        dir_basis: Option<DirCasBasis>,
-    },
-    Rename {
-        checkout_id: String,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
-    },
-}
-
-/// Outbound CAS scheduler state: checkout-scoped path lock index,
-/// parents-before-children dirty paths `(checkout_id, depth, path)`, and
-/// trie-indexed queued rename hints.
-pub(super) struct OutboundState {
-    locks: PathLockIndex,
-    dirty: BTreeMap<(String, usize, CanonicalPath), DirtyMode>,
-    rename_hints: RenameHintQueue,
-}
-
-impl OutboundState {
-    pub(super) fn new() -> Self {
-        Self {
-            locks: PathLockIndex::new(),
-            dirty: BTreeMap::new(),
-            rename_hints: RenameHintQueue::default(),
-        }
-    }
-
-    pub(super) fn rename_count(&self) -> usize {
-        self.locks.rename_count()
-    }
-
+impl OperationRegistry {
     pub(super) fn mark_dirty(&mut self, checkout_id: &str, path: CanonicalPath, mode: DirtyMode) {
         let key = (checkout_id.to_string(), path.depth(), path);
         self.dirty
@@ -1292,223 +147,6 @@ impl OutboundState {
         });
     }
 
-    pub(super) fn record_hashing(&mut self, checkout_id: &str, path: CanonicalPath) -> bool {
-        if self.has_hashing(checkout_id, &path) {
-            return false;
-        }
-        self.locks
-            .acquire_authoritative(LockRequest::hashing(checkout_id.to_string(), path));
-        true
-    }
-
-    pub(super) fn has_hashing(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        self.locks.has_hashing(checkout_id, path)
-    }
-
-    pub(super) fn release_hashing(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        self.locks.release_hashing(checkout_id, path);
-    }
-
-    pub(super) fn acquire_staged(
-        &mut self,
-        checkout_id: &str,
-        path: CanonicalPath,
-        kind: EntryKind,
-    ) -> Result<ClaimId, Blocked> {
-        if self
-            .rename_hints
-            .conflicts_with(checkout_id, &path, announce_lock(kind))
-        {
-            return Err(Blocked);
-        }
-        self.locks
-            .acquire(LockRequest::staged(checkout_id.to_string(), path, kind))
-    }
-
-    pub(super) fn release(&mut self, claim_id: ClaimId) -> Option<ReleasedWork> {
-        self.locks.release(claim_id)
-    }
-
-    pub(super) fn promote_staged_to_announce(
-        &mut self,
-        claim_id: ClaimId,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        kind: EntryKind,
-        content_hash: ContentHash,
-    ) -> Option<TransferId> {
-        self.locks
-            .promote_staged_to_announce(claim_id, id, checkout_id, path, kind, content_hash)
-            .1
-    }
-
-    pub(super) fn record_announce(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        kind: EntryKind,
-        content_hash: ContentHash,
-    ) -> Option<TransferId> {
-        self.locks
-            .record_announce(id, checkout_id, path, kind, content_hash)
-            .1
-    }
-
-    pub(super) fn record_delete(
-        &mut self,
-        checkout_id: &str,
-        root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
-    ) {
-        if !remaining.is_empty() {
-            self.locks.acquire_authoritative(LockRequest::delete(
-                checkout_id.to_string(),
-                root,
-                remaining,
-            ));
-        }
-    }
-
-    pub(super) fn record_delete_dir_retry(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        dir_basis: DirCasBasis,
-    ) {
-        self.locks
-            .record_delete_dir_retry(id, checkout_id, path, dir_basis);
-    }
-
-    pub(super) fn record_rename(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
-    ) {
-        self.locks.acquire_authoritative(LockRequest::rename(
-            checkout_id.to_string(),
-            id,
-            from,
-            to,
-            from_dir,
-        ));
-    }
-
-    pub(super) fn record_inbound_transfer(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-    ) -> ClaimId {
-        self.locks
-            .acquire_authoritative(LockRequest::inbound_transfer(
-                checkout_id.to_string(),
-                id,
-                path,
-            ))
-    }
-
-    pub(super) fn release_inbound_transfer(&mut self, id: TransferId) -> bool {
-        self.locks.release_inbound_transfer(id)
-    }
-
-    pub(super) fn inbound_transfer_ids_at(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> Vec<TransferId> {
-        self.locks.inbound_transfer_ids_at(checkout_id, path)
-    }
-
-    pub(super) fn record_inbound_pull(&mut self, checkout_id: &str, path: CanonicalPath) -> ClaimId {
-        self.locks
-            .acquire_authoritative(LockRequest::inbound_pull(checkout_id.to_string(), path))
-    }
-
-    pub(super) fn release_inbound_pull(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        self.locks.release_inbound_pull(checkout_id, path);
-    }
-
-    pub(super) fn is_blocked(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        lock: LockKind,
-    ) -> bool {
-        self.locks.conflicts_with(checkout_id, path, lock)
-            || self.rename_hints.conflicts_with(checkout_id, path, lock)
-    }
-
-    pub(super) fn has_subtree_rename_or_delete(
-        &self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-    ) -> bool {
-        self.locks.has_structural_cover(checkout_id, path)
-            || self.rename_hints.has_structural_cover(checkout_id, path)
-    }
-
-    pub(super) fn take_claim_by_id(&mut self, id: TransferId) -> ResolvedClaim {
-        self.locks.take_outbound_by_transfer_id(id)
-    }
-
-    pub(super) fn release_announce_by_id(
-        &mut self,
-        transfer_id: TransferId,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        want_hash: ContentHash,
-    ) -> bool {
-        self.locks
-            .release_announce_by_id(transfer_id, checkout_id, path, want_hash)
-    }
-
-    pub(super) fn clear_all(&mut self) {
-        self.locks.clear_all();
-        self.dirty.clear();
-        self.rename_hints.clear();
-    }
-
-    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
-        let released = self.locks.clear_outbound_checkout(checkout_id);
-        self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
-        self.rename_hints.drop_checkout(checkout_id);
-        released
-    }
-
-    pub(super) fn drop_checkout(&mut self, checkout_id: &str) -> Vec<TransferId> {
-        let released = self.locks.drop_checkout(checkout_id);
-        self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
-        self.rename_hints.drop_checkout(checkout_id);
-        released
-    }
-
-    pub(super) fn clear_under(
-        &mut self,
-        checkout_id: &str,
-        prefix: &CanonicalPath,
-    ) -> Vec<TransferId> {
-        let released = self.locks.clear_outbound_under(checkout_id, prefix);
-        if !self.dirty.is_empty() {
-            self.dirty
-                .retain(|(ck, _, p), _| !(ck == checkout_id && prefixes_overlap(prefix, p)));
-        }
-        self.rename_hints.retain_for_checkout(checkout_id, |h| {
-            prefixes_overlap(prefix, &h.from) || prefixes_overlap(prefix, &h.to)
-        });
-        released
-    }
-
-    #[cfg(test)]
-    pub(super) fn transfer_operations(&self) -> HashMap<TransferId, PendingOperation> {
-        self.locks.transfer_operations()
-    }
-
     pub(super) fn clear_dirty_for_path(
         &mut self,
         checkout_id: &str,
@@ -1533,7 +171,7 @@ impl OutboundState {
 
 pub(super) enum StageMode<'a> {
     /// Batch staging during `drain_dirty_paths`: acquires a `Staged` lock in
-    /// `PathLockIndex` so subsequent entries in the same batch see conflicts in O(depth).
+    /// `OperationRegistry` so subsequent entries in the same batch see conflicts in O(depth).
     Locked(&'a mut Vec<StagedAnnounce>),
     /// Single-entry staging during `dispatch_path`: committed immediately on return.
     Direct(&'a mut Vec<StagedAnnounce>),
@@ -1585,7 +223,7 @@ impl Slave {
     /// Notify the slave that fulfilling a master `SignatureRequest` for
     /// `(transfer_id, checkout_id, path, want_hash)` aborted with `missing_hash`
     /// (e.g. the live file changed or vanished before the bulk read). Releases
-    /// the matching in-flight announce claim, marks `path` for forced
+    /// the matching in-flight announce or recovery claim, marks `path` for forced
     /// re-inspection, and pumps any newly unblocked outbound work.
     pub fn on_outbound_fulfill_aborted(
         &mut self,
@@ -1612,27 +250,13 @@ impl Slave {
         path: &CanonicalPath,
         want_hash: ContentHash,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut was_recovery = false;
-        match self.operations.get(&transfer_id) {
-            Some(PendingOperation::Announce {
-                checkout_id: ck,
-                path: p,
-            }) if ck == checkout_id && p == path => {
-                if self
-                    .outbound
-                    .release_announce_by_id(transfer_id, checkout_id, path, want_hash)
-                {
-                    self.operations.remove(&transfer_id);
-                }
-            }
-            Some(PendingOperation::Recovery {
-                checkout_id: ck,
-                path: p,
-            }) if ck == checkout_id && p == path => {
-                self.operations.remove(&transfer_id);
-                was_recovery = self.note_recovery_op_finished(checkout_id, transfer_id);
-            }
-            _ => {}
+        let was_recovery = matches!(
+            self.outbound
+                .abort_outbound_fulfill(transfer_id, checkout_id, path, want_hash),
+            AbortedFulfill::Recovery
+        );
+        if was_recovery {
+            self.clear_convergence_cache(checkout_id);
         }
         self.outbound
             .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
@@ -1833,6 +457,13 @@ impl Slave {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::EntryKind;
+    use crate::protocol::{BulkEncoding, BulkHeader, TransferFailure, TransferOutcome};
+    use crate::recovery::{EpochId, prefixes_overlap};
+    use crate::slave::SidecarPolicy;
+    use crate::slave::operations::{
+        Blocked, ClaimOp, DirCasBasis, SettledOperation, locks_conflict,
+    };
 
     fn p(raw: &str) -> CanonicalPath {
         CanonicalPath::parse(raw).unwrap()
@@ -1840,7 +471,7 @@ mod tests {
 
     #[test]
     fn dirty_pop_yields_parents_before_children() {
-        let mut state = OutboundState::new();
+        let mut state = OperationRegistry::new();
         state.mark_dirty("src", p("/src/d/child"), DirtyMode::CHANGED);
         state.mark_dirty("src", p("/src"), DirtyMode::METADATA);
         state.mark_dirty("src", p("/src/d"), DirtyMode::CHANGED);
@@ -1964,9 +595,9 @@ mod tests {
 
     #[test]
     fn dir_announce_point_lock_pipelines_children_but_blocks_duplicate_and_subtree_ops() {
-        let mut state = OutboundState::new();
+        let mut state = OperationRegistry::new();
         let id = TransferId(1);
-        state.record_announce(id, "src", p("/src/d"), EntryKind::Dir, ContentHash::ZERO);
+        state.register_announce(None, id, "src", p("/src/d"), EntryKind::Dir, ContentHash::ZERO);
 
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Subtree));
@@ -1974,45 +605,70 @@ mod tests {
         assert!(!state.is_blocked("src", &p("/src/d/a.txt"), LockKind::Point));
         assert!(!state.is_blocked("src", &p("/src/d/a.txt"), LockKind::Subtree));
 
+        // Mismatched checkout/path must not settle or unlock.
         assert_eq!(
-            state.take_claim_by_id(id),
-            ResolvedClaim::Announce {
+            state.settle_transfer(id, "other", &p("/src/d"), &TransferOutcome::Accepted(None)),
+            None
+        );
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/other"), &TransferOutcome::Accepted(None)),
+            None
+        );
+        assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
+
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Announce {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
-            }
+            })
         );
         assert!(!state.is_blocked("src", &p("/src/d"), LockKind::Point));
+        state.assert_invariants();
     }
 
     #[test]
     fn rename_claim_resolves_on_single_transfer_result() {
-        let mut state = OutboundState::new();
+        let mut state = OperationRegistry::new();
         let id = TransferId(7);
         state.record_rename(id, "src", p("/src/a"), p("/src/b"), None);
         assert_eq!(state.rename_count(), 1);
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
 
-        assert_eq!(state.take_claim_by_id(TransferId(99)), ResolvedClaim::None);
+        assert_eq!(
+            state.settle_transfer(
+                TransferId(99),
+                "src",
+                &p("/src/b"),
+                &TransferOutcome::Accepted(None),
+            ),
+            None
+        );
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/c"), &TransferOutcome::Accepted(None)),
+            None
+        );
         assert_eq!(state.rename_count(), 1);
 
         assert_eq!(
-            state.take_claim_by_id(id),
-            ResolvedClaim::Rename {
+            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Rename {
                 checkout_id: "src".into(),
                 from: p("/src/a"),
                 to: p("/src/b"),
                 from_dir: None,
-            }
+            })
         );
         assert_eq!(state.rename_count(), 0);
         assert!(!state.is_blocked("src", &p("/src/a"), LockKind::Point));
         assert!(!state.is_blocked("src", &p("/src/b"), LockKind::Point));
+        state.assert_invariants();
     }
 
     #[test]
     fn delete_claim_stays_locked_until_all_remaining_paths_resolve() {
-        let mut state = OutboundState::new();
+        let mut state = OperationRegistry::new();
         let (id_a, id_b, id_d) = (TransferId(10), TransferId(11), TransferId(12));
         state.record_delete(
             "src",
@@ -2025,13 +681,19 @@ mod tests {
         );
         assert!(state.is_blocked("src", &p("/src/d/new"), LockKind::Point));
 
+        // Wrong path for id_a must not consume it.
         assert_eq!(
-            state.take_claim_by_id(id_a),
-            ResolvedClaim::Delete {
+            state.settle_transfer(id_a, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None)),
+            None
+        );
+
+        assert_eq!(
+            state.settle_transfer(id_a, "src", &p("/src/d/a"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/a"),
                 dir_basis: None,
-            }
+            })
         );
         assert!(
             state.is_blocked("src", &p("/src/d/b"), LockKind::Point),
@@ -2039,42 +701,53 @@ mod tests {
         );
 
         assert_eq!(
-            state.take_claim_by_id(id_b),
-            ResolvedClaim::Delete {
+            state.settle_transfer(id_b, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/b"),
                 dir_basis: None,
-            }
+            })
         );
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
 
         assert_eq!(
-            state.take_claim_by_id(id_d),
-            ResolvedClaim::Delete {
+            state.settle_transfer(id_d, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
                 dir_basis: None,
-            }
+            })
         );
         assert!(!state.is_blocked("src", &p("/src/d"), LockKind::Point));
+        assert!(state.is_empty());
+        state.assert_invariants();
     }
 
     #[test]
     fn release_announce_by_id_matches_exact_id_and_hash_only() {
-        let mut state = OutboundState::new();
+        let mut state = OperationRegistry::new();
         let h1 = crate::meta::hash_bytes(b"v1");
         let h2 = crate::meta::hash_bytes(b"v2");
         let id = TransferId(5);
-        state.record_announce(id, "src", p("/src/f.txt"), EntryKind::File, h1);
+        state.register_announce(None, id, "src", p("/src/f.txt"), EntryKind::File, h1);
 
-        assert!(!state.release_announce_by_id(TransferId(6), "src", &p("/src/f.txt"), h1));
-        assert!(!state.release_announce_by_id(id, "src", &p("/src/f.txt"), h2));
+        assert_eq!(
+            state.abort_outbound_fulfill(TransferId(6), "src", &p("/src/f.txt"), h1),
+            AbortedFulfill::None
+        );
+        assert_eq!(
+            state.abort_outbound_fulfill(id, "src", &p("/src/f.txt"), h2),
+            AbortedFulfill::None
+        );
         assert!(state.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
 
-        assert!(state.release_announce_by_id(id, "src", &p("/src/f.txt"), h1));
+        assert_eq!(
+            state.abort_outbound_fulfill(id, "src", &p("/src/f.txt"), h1),
+            AbortedFulfill::Announce
+        );
         assert!(!state.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
-        assert!(state.locks.is_empty());
-        state.locks.assert_invariants();
+        assert!(state.is_empty());
+        state.assert_invariants();
     }
 
     #[test]
@@ -2180,115 +853,117 @@ mod tests {
 
     #[test]
     fn path_lock_index_acquire_release_matrix_and_pruning() {
-        let mut index = PathLockIndex::new();
+        let mut reg = OperationRegistry::new();
 
         // 1. Root Point lock pipelines children, blocks duplicate root and root Subtree.
-        let root_pt = index
-            .acquire(LockRequest::staged("src".into(), p("/"), EntryKind::Dir))
+        let root_pt = reg
+            .acquire_staged("src", p("/"), EntryKind::Dir)
             .expect("root point lock");
         assert_eq!(
-            index.acquire(LockRequest::staged("src".into(), p("/"), EntryKind::Dir)),
+            reg.acquire_staged("src", p("/"), EntryKind::Dir),
             Err(Blocked)
         );
         assert_eq!(
-            index.acquire(LockRequest::staged("src".into(), p("/"), EntryKind::File)),
+            reg.acquire_staged("src", p("/"), EntryKind::File),
             Err(Blocked)
         );
         // Child /src/a acquires cleanly under root Point lock.
-        let child_file = index
-            .acquire(LockRequest::staged(
-                "src".into(),
-                p("/src/a"),
-                EntryKind::File,
-            ))
+        let child_file = reg
+            .acquire_staged("src", p("/src/a"), EntryKind::File)
             .expect("child file under root point lock");
         // Sibling prefix /src2 and other checkout "bak" never conflict.
-        let sibling_prefix = index
-            .acquire(LockRequest::staged(
-                "src".into(),
-                p("/src2/a"),
-                EntryKind::File,
-            ))
+        let sibling_prefix = reg
+            .acquire_staged("src", p("/src2/a"), EntryKind::File)
             .expect("sibling prefix /src2");
-        let other_ck = index
-            .acquire(LockRequest::staged(
-                "bak".into(),
-                p("/src/a"),
-                EntryKind::File,
-            ))
+        let other_ck = reg
+            .acquire_staged("bak", p("/src/a"), EntryKind::File)
             .expect("other checkout isolated");
         // Ancestor Subtree lock on /src is blocked by descendant /src/a.
         assert_eq!(
-            index.acquire(LockRequest::hashing("src".into(), p("/src"))),
+            reg.acquire_op("src", ClaimOp::Hashing { path: p("/src") }),
             Err(Blocked)
         );
         // Point lock on /src is NOT blocked by descendant /src/a!
-        let dir_pt = index
-            .acquire(LockRequest::staged("src".into(), p("/src"), EntryKind::Dir))
+        let dir_pt = reg
+            .acquire_staged("src", p("/src"), EntryKind::Dir)
             .expect("ancestor point lock allowed with locked child");
-        index.assert_invariants();
+        reg.assert_invariants();
 
         // Promote Staged dir_pt -> Announce and verify transfer resolution.
-        index.promote_staged_to_announce(
-            dir_pt,
+        reg.register_announce(
+            Some(dir_pt),
             TransferId(10),
             "src",
             p("/src"),
             EntryKind::Dir,
             ContentHash::ZERO,
         );
-        index.assert_invariants();
+        reg.assert_invariants();
         assert_eq!(
-            index.take_outbound_by_transfer_id(TransferId(10)),
-            ResolvedClaim::Announce {
+            reg.settle_transfer(
+                TransferId(10),
+                "src",
+                &p("/src"),
+                &TransferOutcome::Accepted(None),
+            ),
+            Some(SettledOperation::Announce {
                 checkout_id: "src".into(),
                 path: p("/src"),
-            }
+            })
         );
         // Release remaining locks from phase 1.
         for claim in [root_pt, child_file, sibling_prefix, other_ck] {
-            assert!(index.release(claim).is_some());
+            assert!(reg.release(claim).is_some());
         }
-        assert!(index.is_empty());
-        index.assert_invariants();
+        assert!(reg.is_empty());
+        reg.assert_invariants();
 
         // 2. Multi-lock Rename: atomic conflict check (if `to` conflicts, `from` is NOT leaked).
-        let blocker = index
-            .acquire(LockRequest::hashing("src".into(), p("/src/dst/busy")))
+        let blocker = reg
+            .acquire_op(
+                "src",
+                ClaimOp::Hashing {
+                    path: p("/src/dst/busy"),
+                },
+            )
             .expect("blocker");
         assert_eq!(
-            index.acquire(LockRequest::rename(
-                "src".into(),
-                TransferId(20),
-                p("/src/old"),
-                p("/src/dst"),
-                None,
-            )),
+            reg.acquire_op(
+                "src",
+                ClaimOp::Rename {
+                    transfer_id: TransferId(20),
+                    from: p("/src/old"),
+                    to: p("/src/dst"),
+                    from_dir: None,
+                },
+            ),
             Err(Blocked)
         );
-        assert!(!index.conflicts_with("src", &p("/src/old"), LockKind::Subtree));
-        assert_eq!(index.rename_count(), 0);
-        index.assert_invariants();
+        assert!(!reg.is_blocked("src", &p("/src/old"), LockKind::Subtree));
+        assert_eq!(reg.rename_count(), 0);
+        reg.assert_invariants();
 
-        assert!(index.release(blocker).is_some());
-        let ren = index
-            .acquire(LockRequest::rename(
-                "src".into(),
-                TransferId(20),
-                p("/src/old"),
-                p("/src/dst"),
-                None,
-            ))
+        assert!(reg.release(blocker).is_some());
+        let ren = reg
+            .acquire_op(
+                "src",
+                ClaimOp::Rename {
+                    transfer_id: TransferId(20),
+                    from: p("/src/old"),
+                    to: p("/src/dst"),
+                    from_dir: None,
+                },
+            )
             .expect("rename acquires atomically");
-        assert_eq!(index.rename_count(), 1);
-        assert!(index.has_structural_cover("src", &p("/src/old/child")));
-        assert!(index.has_structural_cover("src", &p("/src/dst/child")));
-        assert!(!index.has_structural_cover("src", &p("/src")));
-        index.assert_invariants();
-        let released = index.release(ren).expect("release rename");
+        assert_eq!(reg.rename_count(), 1);
+        assert!(reg.has_subtree_rename_or_delete("src", &p("/src/old/child")));
+        assert!(reg.has_subtree_rename_or_delete("src", &p("/src/dst/child")));
+        assert!(!reg.has_subtree_rename_or_delete("src", &p("/src")));
+        reg.assert_invariants();
+        let released = reg.release(ren).expect("release rename");
         assert_eq!(released.claim_id, ren);
-        assert_eq!(index.rename_count(), 0);
-        assert!(index.is_empty());
+        assert_eq!(reg.rename_count(), 0);
+        assert!(reg.is_empty());
 
         // 3. Multi-TransferId Delete + record_delete_dir_retry attachment and fallback.
         let basis = DirCasBasis {
@@ -2299,104 +974,203 @@ mod tests {
         let mut rem = HashMap::new();
         rem.insert(TransferId(30), (p("/src/d/sub"), Some(basis.clone())));
         rem.insert(TransferId(31), (p("/src/d"), Some(basis.clone())));
-        let _del = index
-            .acquire(LockRequest::delete("src".into(), p("/src/d"), rem))
+        let _del = reg
+            .acquire_op(
+                "src",
+                ClaimOp::Delete {
+                    root: p("/src/d"),
+                    remaining: rem,
+                },
+            )
             .expect("delete claim");
-        assert!(index.has_structural_cover("src", &p("/src/d/sub/x")));
-        assert!(!index.has_structural_cover("src", &p("/src")));
-        index.assert_invariants();
+        assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/sub/x")));
+        assert!(!reg.has_subtree_rename_or_delete("src", &p("/src")));
+        reg.assert_invariants();
 
         assert_eq!(
-            index.take_outbound_by_transfer_id(TransferId(30)),
-            ResolvedClaim::Delete {
+            reg.settle_transfer(
+                TransferId(30),
+                "src",
+                &p("/src/d/sub"),
+                &TransferOutcome::Accepted(None),
+            ),
+            Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/sub"),
                 dir_basis: Some(basis.clone()),
-            }
+            })
         );
         // Attach retry onto the existing covering /src/d delete claim.
         let retry_basis = DirCasBasis {
             retried: true,
             ..basis.clone()
         };
-        index.record_delete_dir_retry(TransferId(32), "src", p("/src/d/sub"), retry_basis.clone());
-        index.assert_invariants();
+        reg.record_delete_dir_retry(TransferId(32), "src", p("/src/d/sub"), retry_basis.clone());
+        reg.assert_invariants();
         assert_eq!(
-            index.take_outbound_by_transfer_id(TransferId(31)),
-            ResolvedClaim::Delete {
+            reg.settle_transfer(
+                TransferId(31),
+                "src",
+                &p("/src/d"),
+                &TransferOutcome::Accepted(None),
+            ),
+            Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
                 dir_basis: Some(basis.clone()),
-            }
+            })
         );
         // Still locked while TransferId(32) remains!
-        assert!(index.conflicts_with("src", &p("/src/d/other"), LockKind::Point));
+        assert!(reg.is_blocked("src", &p("/src/d/other"), LockKind::Point));
         assert_eq!(
-            index.take_outbound_by_transfer_id(TransferId(32)),
-            ResolvedClaim::Delete {
+            reg.settle_transfer(
+                TransferId(32),
+                "src",
+                &p("/src/d/sub"),
+                &TransferOutcome::Accepted(None),
+            ),
+            Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/sub"),
                 dir_basis: Some(retry_basis.clone()),
-            }
+            })
         );
-        assert!(index.is_empty());
+        assert!(reg.is_empty());
 
         // Retry with no covering delete claim creates a fresh Delete claim on that path.
-        index.record_delete_dir_retry(TransferId(33), "src", p("/src/d"), retry_basis.clone());
-        assert!(index.has_structural_cover("src", &p("/src/d/child")));
+        reg.record_delete_dir_retry(TransferId(33), "src", p("/src/d"), retry_basis.clone());
+        assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/child")));
         assert_eq!(
-            index.take_outbound_by_transfer_id(TransferId(33)),
-            ResolvedClaim::Delete {
+            reg.settle_transfer(
+                TransferId(33),
+                "src",
+                &p("/src/d"),
+                &TransferOutcome::Accepted(None),
+            ),
+            Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
                 dir_basis: Some(retry_basis),
-            }
+            })
         );
-        assert!(index.is_empty());
+        assert!(reg.is_empty());
 
-        // 4. Authoritative Inbound (Transfer + Pull) coexists with outbound yet blocks new acquires
-        //    and survives clear_outbound_under / clear_outbound_checkout.
-        let (out_ann, _) = index.record_announce(
+        // 4. Authoritative Inbound (Transfer + Pull) and Recovery coexist with outbound,
+        //    survive clear_outbound_under, and maintain exact secondary-index bijections.
+        let out_ann = reg.register_announce(
+            None,
             TransferId(40),
             "src",
             p("/src/f.txt"),
             EntryKind::File,
             ContentHash::ZERO,
         );
-        let in_xfer = index.acquire_authoritative(LockRequest::inbound_transfer(
-            "src".into(),
+        let meta_f = FileMetadata::file(4, 1_700_000_000_000, 0o100644, meta::hash_bytes(b"body"));
+        let in_xfer = reg.track_inbound_transfer(
             TransferId(41),
+            "src",
             p("/src/f.txt"),
-        ));
-        let in_pull = index.acquire_authoritative(LockRequest::inbound_pull(
-            "src".into(),
-            p("/src/f.txt"),
-        ));
-        assert!(!index.has_structural_cover("src", &p("/src/f.txt")));
+            meta_f.clone(),
+            SidecarPolicy::AlwaysIfDiffers,
+        );
+        assert!(reg.insert_inbound_pull("src", p("/src/f.txt")));
+        // Duplicate pull on the exact same path is a no-op.
+        assert!(!reg.insert_inbound_pull("src", p("/src/f.txt")));
+        assert_eq!(reg.pending_pull_count(), 1);
+        assert_eq!(reg.pending_inbound_count(), 1);
+        assert!(reg.has_inbound_for_checkout("src"));
+
+        let ep = EpochId::from_bytes([0x55; 16]);
+        let _rec1 = reg.record_recovery(TransferId(42), "src", ep, p("/src/r1.txt"));
+        let _rec2 = reg.record_recovery(TransferId(43), "src", ep, p("/src/r2.txt"));
+        assert!(reg.has_pending_recovery("src"));
+        assert_eq!(reg.pending_recovery_count("src"), 2);
+        // Recovery ops carry no path locks and do not block unrelated paths.
+        assert!(!reg.is_blocked("src", &p("/src/r1.txt"), LockKind::Subtree));
+
+        assert!(!reg.has_subtree_rename_or_delete("src", &p("/src/f.txt")));
         assert_eq!(
-            index.acquire(LockRequest::hashing("src".into(), p("/src/f.txt"))),
+            reg.acquire_op(
+                "src",
+                ClaimOp::Hashing {
+                    path: p("/src/f.txt"),
+                },
+            ),
             Err(Blocked)
         );
         assert_eq!(
-            index.inbound_transfer_ids_at("src", &p("/src/f.txt")),
-            vec![TransferId(41)]
+            reg.prepare_inbound_bulk(&BulkHeader {
+                transfer_id: TransferId(41),
+                checkout_id: "src".into(),
+                path: p("/src/f.txt"),
+                want_hash: meta_f.content_hash(),
+                encoding: BulkEncoding::Whole,
+                size: 4,
+            }),
+            Some(EntryKind::File)
         );
-        index.assert_invariants();
+        reg.assert_invariants();
 
-        // clear_outbound_under drops outbound Announce but keeps authoritative Inbound locks.
-        index.clear_outbound_under("src", &p("/src"));
-        assert!(index.release(out_ann).is_none());
-        assert!(index.conflicts_with("src", &p("/src/f.txt"), LockKind::Point));
-        index.assert_invariants();
+        // clear_outbound_under drops outbound Announce but keeps Inbound and Recovery ops.
+        reg.clear_outbound_under("src", &p("/src"));
+        assert!(reg.release(out_ann).is_none());
+        assert!(reg.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
+        assert_eq!(reg.pending_recovery_count("src"), 2);
+        reg.assert_invariants();
 
-        // Releasing both inbound locks empties and prunes the trie completely.
-        assert!(index.release_inbound_transfer(TransferId(41)));
-        assert!(index.release(in_xfer).is_none());
-        assert!(index.conflicts_with("src", &p("/src/f.txt"), LockKind::Point));
-        assert!(index.release_inbound_pull("src", &p("/src/f.txt")));
-        assert!(index.release(in_pull).is_none());
-        assert!(index.is_empty());
-        index.assert_invariants();
+        // InboundTransfer ignores Accepted/Rejected and settles on Failed.
+        assert_eq!(
+            reg.settle_transfer(
+                TransferId(41),
+                "src",
+                &p("/src/f.txt"),
+                &TransferOutcome::Accepted(None),
+            ),
+            None
+        );
+        assert_eq!(
+            reg.settle_transfer(
+                TransferId(41),
+                "src",
+                &p("/src/f.txt"),
+                &TransferOutcome::Failed(TransferFailure::MissingHash),
+            ),
+            Some(SettledOperation::Inbound {
+                checkout_id: "src".into(),
+                path: p("/src/f.txt"),
+            })
+        );
+        assert!(reg.release(in_xfer).is_none());
+        assert_eq!(reg.pending_inbound_count(), 0);
+        assert!(reg.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
+
+        // Removing pull unlocks /src/f.txt completely.
+        assert!(reg.remove_inbound_pull("src", &p("/src/f.txt")));
+        assert!(!reg.remove_inbound_pull("src", &p("/src/f.txt")));
+        assert_eq!(reg.pending_pull_count(), 0);
+        assert!(!reg.has_inbound_for_checkout("src"));
+        assert!(!reg.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
+        reg.assert_invariants();
+
+        // Settle one recovery op and clear the rest.
+        assert_eq!(
+            reg.settle_transfer(
+                TransferId(42),
+                "src",
+                &p("/src/r1.txt"),
+                &TransferOutcome::Accepted(None),
+            ),
+            Some(SettledOperation::Recovery {
+                checkout_id: "src".into(),
+                epoch_id: ep,
+                path: p("/src/r1.txt"),
+            })
+        );
+        assert_eq!(reg.pending_recovery_count("src"), 1);
+        reg.clear_recovery("src");
+        assert!(!reg.has_pending_recovery("src"));
+        assert!(reg.is_empty());
+        reg.assert_invariants();
     }
 
     #[test]
@@ -2492,7 +1266,7 @@ mod tests {
                 .map(|i| p(&format!("/src/pkg_{:02}/mod_{:03}/other_{:05}.rs", i / 100, i / 20, i)))
                 .collect();
 
-            let mut state = OutboundState::new();
+            let mut state = OperationRegistry::new();
             let start = Instant::now();
 
             for path in &paths {
@@ -2513,15 +1287,15 @@ mod tests {
             let mut transfer_ids = Vec::with_capacity(n);
             for (idx, (claim_id, ck, path)) in staged.into_iter().enumerate() {
                 let tid = TransferId((idx + 1) as u64);
-                state.promote_staged_to_announce(
-                    claim_id,
+                state.register_announce(
+                    Some(claim_id),
                     tid,
                     &ck,
-                    path,
+                    path.clone(),
                     EntryKind::File,
                     ContentHash::ZERO,
                 );
-                transfer_ids.push(tid);
+                transfer_ids.push((tid, path));
             }
 
             for (locked, free) in paths.iter().zip(probes.iter()) {
@@ -2530,16 +1304,16 @@ mod tests {
                 assert!(!state.has_subtree_rename_or_delete("src", locked));
             }
 
-            for tid in transfer_ids {
+            for (tid, path) in transfer_ids {
                 assert!(matches!(
-                    state.take_claim_by_id(tid),
-                    ResolvedClaim::Announce { .. }
+                    state.settle_transfer(tid, "src", &path, &TransferOutcome::Accepted(None)),
+                    Some(SettledOperation::Announce { .. })
                 ));
             }
 
             let elapsed = start.elapsed();
-            assert!(state.locks.is_empty());
-            state.locks.assert_invariants();
+            assert!(state.is_empty());
+            state.assert_invariants();
             elapsed
         }
 
