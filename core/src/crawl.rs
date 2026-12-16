@@ -118,7 +118,7 @@ impl Crawl {
         let Some(walk) = self.rescans.front() else {
             return false;
         };
-        !walk.collect_done() || walk.awaiting_hash.is_empty()
+        walk.inflight_stat == 0 && (!walk.collect_done() || walk.awaiting_hash.is_empty())
     }
 
     pub(crate) fn has_rescan(&self) -> bool {

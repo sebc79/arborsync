@@ -8713,3 +8713,278 @@ fn rename_fallback_dir_rehashes_same_stat_and_detects_vanished_children() {
         hash_bytes(b"vanished")
     );
 }
+
+#[test]
+fn same_stat_during_sidecar_immediate_rescan_does_not_hang() {
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let incoming = b"incoming-master-file";
+    let user_bytes = vec![65u8; incoming.len()];
+    assert_ne!(user_bytes.as_slice(), incoming);
+
+    let sig_req = a.send(announce("src", P, file_meta(incoming), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id, .. }] = sig_req.as_slice() else {
+        panic!("expected SignatureRequest for incoming file, got {sig_req:?}");
+    };
+    let id = *id;
+
+    let h = host.clone();
+    let r = root.clone();
+    let u = user_bytes.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let orig_md = fs::symlink_metadata(&h).unwrap();
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&orig_md);
+        fs::write(&h, &u).unwrap();
+        filetime::set_file_mtime(&h, orig_mtime).unwrap();
+    });
+    let _reply = a
+        .apply_bulk(whole_header_id(id, "src", P, incoming), incoming)
+        .unwrap();
+    t.join().unwrap();
+
+    // Immediately call `rescan("src")` WITHOUT calling `drain_hashes()` first.
+    let rescanned = a.rescan("src").unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), user_bytes);
+    assert_eq!(
+        a.last_synced("src", &p(P)).unwrap(),
+        None,
+        "last_synced must stay None after same-stat divergence"
+    );
+    let indexed = a.meta("src", &p(P)).unwrap().expect("user bytes indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(&user_bytes));
+    assert_ne!(indexed.content_hash(), hash_bytes(incoming));
+    assert!(!a.crawl_pending());
+
+    assert!(
+        rescanned.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis: None, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(&user_bytes)
+        )),
+        "immediate rescan must drain forced hash and emit FileAnnounce for user's new bytes: {rescanned:?}"
+    );
+    let expected_root = dir_node(&[dir_file("x", &indexed)]);
+    assert!(
+        rescanned.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "immediate rescan must emit RootReport reflecting user's new bytes: {rescanned:?}"
+    );
+}
+
+#[test]
+fn diverged_back_to_old_stat_immediate_rescan_updates_stale_index() {
+    use arborsync_core::merkle::dir_node;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old_bytes = b"old user file";
+    let new_bytes = b"new user file";
+    assert_eq!(old_bytes.len(), new_bytes.len());
+
+    let old = a.seed_remote_file("src", P, old_bytes);
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    let old_md = fs::symlink_metadata(&host).unwrap();
+    let old_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+    let old_mode = old_md.mode() & 0o777;
+
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let incoming = b"incoming-remote-version";
+    let sig_req = a.send(announce(
+        "src",
+        P,
+        file_meta(incoming),
+        Some(file_node(&old)),
+    ));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id, .. }] = sig_req.as_slice() else {
+        panic!("expected SignatureRequest, got {sig_req:?}");
+    };
+    let id = *id;
+
+    let h = host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_file(&h).unwrap();
+        fs::write(&h, new_bytes).unwrap();
+        fs::set_permissions(&h, fs::Permissions::from_mode(old_mode)).unwrap();
+        filetime::set_file_mtime(&h, old_mtime).unwrap();
+    });
+    let _reply = a
+        .apply_bulk(whole_header_id(id, "src", P, incoming), incoming)
+        .unwrap();
+    t.join().unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), new_bytes);
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        Some(old.clone()),
+        "diverged apply must leave prior indexed row untouched until forced rehash runs"
+    );
+
+    // Immediately call `rescan("src")` WITHOUT calling `drain_hashes()` first:
+    // `rescan` must drain the forced-rehash job BEFORE walking `/src/x` so the
+    // same-stat row is NOT cached as stale `old_bytes`.
+    let rescanned = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+
+    let expected_new = file_meta(new_bytes);
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        Some(expected_new.clone()),
+        "immediate rescan must update stale index row to new user file"
+    );
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(file_node(&old)));
+    assert!(
+        rescanned.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P) && new == &expected_new && *basis == Some(file_node(&old))
+        )),
+        "immediate rescan must emit FileAnnounce for forced rehash: {rescanned:?}"
+    );
+    let expected_root = dir_node(&[dir_file("x", &expected_new)]);
+    assert!(
+        rescanned.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "immediate rescan must emit RootReport with updated new user file hash: {rescanned:?}"
+    );
+}
+
+#[test]
+fn rescan_breaks_cleanly_when_external_hash_job_is_in_flight() {
+    use arborsync_core::hashing::HashKey;
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let host = a.local("src").join("x");
+    fs::write(&host, b"v1").unwrap();
+    let announced = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let [ProtocolMessage::FileAnnounce { transfer_id: tid, .. }] = announced.as_slice() else {
+        panic!("expected FileAnnounce for /src/x, got {announced:?}");
+    };
+    let tid = *tid;
+
+    // Modify `/src/x` and abort the outbound fulfill so `pending_hash` queues a
+    // forced-rehash job for `/src/x`, then remove it via `take_hash_jobs()` to
+    // simulate an external async hash worker holding the `Hashing` claim.
+    fs::write(&host, b"v2-external-hash").unwrap();
+    let _ = a
+        .on_outbound_fulfill_aborted(tid, "src", &p(P), hash_bytes(b"v1"))
+        .unwrap();
+    let in_flight = a.take_hash_jobs();
+    assert_eq!(in_flight.len(), 1);
+    assert_eq!(
+        in_flight[0].key,
+        HashKey::Checkout {
+            id: "src".into(),
+            path: p(P),
+        }
+    );
+    assert!(!a.crawl_pending());
+
+    // Calling `rescan("src")` while `in_flight` is held externally must break
+    // cleanly instead of spinning forever on `walk.awaiting_hash`.
+    let partial = a.rescan("src").unwrap();
+    assert!(
+        a.crawl_pending(),
+        "rescan must remain pending while external hash worker still owns /src/x"
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "rescan must not emit RootReport while /src/x hash is still in flight: {partial:?}"
+    );
+
+    // Deliver the external worker's hash result and finish the crawl.
+    let dones: Vec<_> = in_flight
+        .into_iter()
+        .map(|need| {
+            a.start_hashed(&need.key);
+            need.run()
+        })
+        .collect();
+    let hashed = a.commit_hashed_batch(dones).unwrap();
+    assert!(
+        hashed.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"v2-external-hash")
+        )),
+        "delivering external hash must emit FileAnnounce: {hashed:?}"
+    );
+
+    let finished = a.finish_crawl().unwrap();
+    assert!(!a.crawl_pending());
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"v2-external-hash"));
+    let expected_root = dir_node(&[dir_file("x", &indexed)]);
+    assert!(
+        finished.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "finish_crawl must complete rescan and emit RootReport: {finished:?}"
+    );
+
+    // Also verify `rescan` breaks cleanly when an external stat batch is in flight.
+    a.request_rescan("src").unwrap();
+    let stats = a.take_rescan_stats().unwrap();
+    assert!(!stats.is_empty());
+    let stat_partial = a.rescan("src").unwrap();
+    assert!(stat_partial.is_empty());
+    assert!(a.crawl_pending());
+    let stated = stats.into_iter().map(|st| st.inspect()).collect();
+    let mut stat_done = a.apply_rescan_stats(stated).unwrap();
+    stat_done.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+    assert!(
+        stat_done.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "completing in-flight stats + finish_crawl must emit RootReport: {stat_done:?}"
+    );
+}

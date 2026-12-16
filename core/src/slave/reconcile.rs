@@ -142,33 +142,42 @@ impl Slave {
     }
 
     pub fn finish_crawl(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = Vec::new();
-        while self.crawl.pending() || !self.pending_hash.is_empty() {
-            let mut jobs = self.take_hash_jobs();
-            if self.crawl.pending() {
-                let plan = self.step_crawl(usize::MAX)?;
-                for msg in &plan.send {
-                    self.status.outbound(None, msg);
-                }
-                out.extend(plan.send);
-                jobs.extend(plan.hash);
-            }
-            if !jobs.is_empty() {
-                out.extend(self.drain_hash_jobs(jobs)?);
-            } else if !self.crawl.runnable() {
-                break;
-            }
-        }
-        Ok(out)
+        self.drain_crawl_until(|s| s.crawl.pending() || !s.pending_hash.is_empty())
     }
 
     pub fn rescan(&mut self, checkout_id: &str) -> Result<Vec<ProtocolMessage>, SlaveError> {
         self.start_rescan(checkout_id)?;
+        self.drain_crawl_until(|s| s.crawl.has_rescan())
+    }
+
+    /// Synchronously drain queued hash jobs and crawl steps while `keep_going`
+    /// holds.
+    ///
+    /// Pre-existing `pending_hash` jobs are drained BEFORE stepping the crawl so
+    /// forced-rehash work (for example from `on_commit_diverged` on a
+    /// same-size/same-mtime replacement) commits into `redb` and releases its
+    /// `Hashing` claim before `RescanWalk` inspects the path or emits a
+    /// `RootReport`. Breaks cleanly when no local hash jobs remain and the
+    /// front crawl item is blocked on externally held hash or stat work.
+    fn drain_crawl_until(
+        &mut self,
+        mut keep_going: impl FnMut(&Self) -> bool,
+    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = Vec::new();
-        while self.crawl.has_rescan() {
+        while keep_going(self) {
+            let pending = self.take_hash_jobs();
+            if !pending.is_empty() {
+                out.extend(self.drain_hash_jobs(pending)?);
+                continue;
+            }
+            if !self.crawl.runnable() {
+                break;
+            }
             let plan = self.step_crawl(usize::MAX)?;
             out.extend(plan.send);
-            out.extend(self.drain_hash_jobs(plan.hash)?);
+            if !plan.hash.is_empty() {
+                out.extend(self.drain_hash_jobs(plan.hash)?);
+            }
         }
         for msg in &out {
             self.status.outbound(None, msg);
