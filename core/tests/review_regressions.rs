@@ -8177,3 +8177,255 @@ fn recreate_during_walk_drop_local() {
         "drain_hashes after WalkAction::DropLocal divergence must report real non-empty root: {drained:?}"
     );
 }
+
+#[test]
+fn true_pre_v3_db_migrates_on_open_and_reopens_without_scanning() {
+    use arborsync_core::hash::{ContentHash, FileNode};
+    use arborsync_core::merkle::{DirChild, dir_node};
+    use arborsync_core::meta::{EntryKind, FileMetadata};
+    use arborsync_core::path::EntryName;
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+    use redb::{Database, TableDefinition};
+    use serde::Serialize;
+
+    const SCHEMA_META_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("schema_meta");
+    const META_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+    const DIR_NODES_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dir_nodes");
+    const CHILDREN_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("children");
+    const LAST_SYNCED_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("last_synced");
+
+    #[derive(Serialize)]
+    #[serde(rename = "FileMetadata")]
+    enum LegacyWireMeta {
+        File {
+            size: u64,
+            mtime_ns: i64,
+            mode: u32,
+            content_hash: ContentHash,
+        },
+        Dir {
+            mtime_ns: i64,
+            mode: u32,
+        },
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("index.redb");
+    drop(RedbStorage::open(&db_path).unwrap());
+
+    let ck = CheckoutId::master();
+    let content_hash = hash_bytes(b"true-pre-v3-payload");
+    let x_canon = FileMetadata::file(19, 1_700_000_000_000_000_000, 0o100644, content_hash);
+    let src_canon = FileMetadata::directory(1_700_000_000_000_000_000, 0o040755);
+
+    let mut legacy_buf = [0u8; 53];
+    legacy_buf[0] = u8::from(EntryKind::File);
+    legacy_buf[1..33].copy_from_slice(x_canon.content_hash().as_bytes());
+    legacy_buf[33..41].copy_from_slice(&x_canon.size().to_be_bytes());
+    legacy_buf[41..49].copy_from_slice(&x_canon.mtime_ns().to_be_bytes());
+    legacy_buf[49..53].copy_from_slice(&0o644u32.to_be_bytes());
+    let legacy_x_node = FileNode::from_bytes(*blake3::hash(&legacy_buf).as_bytes());
+    assert_ne!(legacy_x_node, file_node(&x_canon));
+
+    let stale_src = dir_node(&[DirChild::File {
+        name: EntryName::parse("x").unwrap(),
+        node: legacy_x_node,
+    }]);
+    let stale_root = dir_node(&[dir_child_dir("src", stale_src)]);
+
+    // Construct a genuine pre-v3 DB with NO `schema_meta` table.
+    {
+        let db = Database::open(&db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        let _ = txn.delete_table(SCHEMA_META_T).unwrap();
+        {
+            let mut meta_t = txn.open_table(META_T).unwrap();
+            let mut dir_t = txn.open_table(DIR_NODES_T).unwrap();
+            let mut child_t = txn.open_table(CHILDREN_T).unwrap();
+            let mut ls_t = txn.open_table(LAST_SYNCED_T).unwrap();
+
+            let mut src_val = 2u16.to_le_bytes().to_vec();
+            src_val.extend(
+                bincode::serde::encode_to_vec(
+                    &LegacyWireMeta::Dir {
+                        mtime_ns: src_canon.mtime_ns(),
+                        mode: 0o755,
+                    },
+                    bincode::config::standard(),
+                )
+                .unwrap(),
+            );
+            meta_t.insert(b"\0/src".as_slice(), src_val.as_slice()).unwrap();
+
+            let mut x_val = 2u16.to_le_bytes().to_vec();
+            x_val.extend(
+                bincode::serde::encode_to_vec(
+                    &LegacyWireMeta::File {
+                        size: x_canon.size(),
+                        mtime_ns: x_canon.mtime_ns(),
+                        mode: 0o644,
+                        content_hash,
+                    },
+                    bincode::config::standard(),
+                )
+                .unwrap(),
+            );
+            meta_t.insert(b"\0/src/x".as_slice(), x_val.as_slice()).unwrap();
+
+            let mut x_child = [0u8; 33];
+            x_child[0] = u8::from(EntryKind::File);
+            x_child[1..33].copy_from_slice(legacy_x_node.as_bytes());
+            child_t
+                .insert(b"\0/src\0x".as_slice(), x_child.as_slice())
+                .unwrap();
+
+            let mut src_child = [0u8; 33];
+            src_child[0] = u8::from(EntryKind::Dir);
+            src_child[1..33].copy_from_slice(stale_src.as_bytes());
+            child_t
+                .insert(b"\0/\0src".as_slice(), src_child.as_slice())
+                .unwrap();
+
+            dir_t
+                .insert(b"\0/src".as_slice(), stale_src.as_bytes().as_slice())
+                .unwrap();
+            dir_t
+                .insert(b"\0/".as_slice(), stale_root.as_bytes().as_slice())
+                .unwrap();
+
+            let mut ls_val = [0u8; 64];
+            ls_val[..32].copy_from_slice(legacy_x_node.as_bytes());
+            ls_val[32..64].copy_from_slice(content_hash.as_bytes());
+            ls_t.insert(b"\0/src/x".as_slice(), ls_val.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let expected_src = dir_node(&[dir_file("x", &x_canon)]);
+    let expected_root = dir_node(&[dir_child_dir("src", expected_src)]);
+
+    // 1. Opening via `RedbStorage::open` immediately migrates BEFORE any `rescan()`.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(store.last_open_migration_rows_scanned(), 2);
+        assert_eq!(store.get_meta(&ck, &p("/src")).unwrap(), Some(src_canon));
+        assert_eq!(store.get_meta(&ck, &p(P)).unwrap(), Some(x_canon.clone()));
+        assert_eq!(store.get_dir_node(&ck, &p("/src")).unwrap(), Some(expected_src));
+        assert_eq!(store.get_dir_node(&ck, &p("/")).unwrap(), Some(expected_root));
+        assert_eq!(
+            store.get_last_synced(&ck, &p(P)).unwrap(),
+            Some(file_node(&x_canon))
+        );
+    }
+
+    // 2. Reopening a second time is O(1): 0 META rows scanned, all Merkle roots intact.
+    {
+        let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.last_open_migration_rows_scanned(),
+            0,
+            "second open must skip META scan in O(1)"
+        );
+        assert_eq!(reopened.get_dir_node(&ck, &p("/src")).unwrap(), Some(expected_src));
+        assert_eq!(reopened.get_dir_node(&ck, &p("/")).unwrap(), Some(expected_root));
+    }
+
+    // 3. Slave rescan self-heals an externally patched v2 row in an already-v3 DB
+    //    and emits a canonical `RootReport`.
+    {
+        use arborsync_core::config::LoadedSlave;
+        use arborsync_core::slave::Slave;
+        use std::os::unix::fs::PermissionsExt;
+
+        let s = SyncSandbox::new();
+        let slave_local = s.slave_root("dev-alice").join("src");
+        fs::create_dir_all(&slave_local).unwrap();
+        let host_x = slave_local.join("x");
+        fs::write(&host_x, b"slave-self-heal-body").unwrap();
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let slave_db = s.slave_db("dev-alice");
+        let slave_cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &slave_local)]);
+        let (slave_src_meta, slave_x_meta) = {
+            let store = RedbStorage::open(&slave_db).unwrap();
+            let mut slave = Slave::open(LoadedSlave::load(&slave_cfg_path).unwrap(), store.clone()).unwrap();
+            let _ = slave.rescan("src").unwrap();
+            (
+                store.get_meta(&CheckoutId::new("src"), &p("/src")).unwrap().unwrap(),
+                store.get_meta(&CheckoutId::new("src"), &p(P)).unwrap().unwrap(),
+            )
+        };
+
+        // Externally patch `/src/x` back to legacy v2 (0o644) while leaving `schema_meta = 3`.
+        let mut s_legacy_buf = [0u8; 53];
+        s_legacy_buf[0] = u8::from(EntryKind::File);
+        s_legacy_buf[1..33].copy_from_slice(slave_x_meta.content_hash().as_bytes());
+        s_legacy_buf[33..41].copy_from_slice(&slave_x_meta.size().to_be_bytes());
+        s_legacy_buf[41..49].copy_from_slice(&slave_x_meta.mtime_ns().to_be_bytes());
+        s_legacy_buf[49..53].copy_from_slice(&0o644u32.to_be_bytes());
+        let s_legacy_node = FileNode::from_bytes(*blake3::hash(&s_legacy_buf).as_bytes());
+        let s_stale_src = dir_node(&[DirChild::File {
+            name: EntryName::parse("x").unwrap(),
+            node: s_legacy_node,
+        }]);
+        let s_stale_root = dir_node(&[dir_child_dir("src", s_stale_src)]);
+
+        {
+            let db = Database::open(&slave_db).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut meta_t = txn.open_table(META_T).unwrap();
+                let mut dir_t = txn.open_table(DIR_NODES_T).unwrap();
+                let mut child_t = txn.open_table(CHILDREN_T).unwrap();
+                let mut x_val = 2u16.to_le_bytes().to_vec();
+                x_val.extend(
+                    bincode::serde::encode_to_vec(
+                        &LegacyWireMeta::File {
+                            size: slave_x_meta.size(),
+                            mtime_ns: slave_x_meta.mtime_ns(),
+                            mode: 0o644,
+                            content_hash: slave_x_meta.content_hash(),
+                        },
+                        bincode::config::standard(),
+                    )
+                    .unwrap(),
+                );
+                meta_t.insert(b"src\0/src/x".as_slice(), x_val.as_slice()).unwrap();
+                let mut x_child = [0u8; 33];
+                x_child[0] = u8::from(EntryKind::File);
+                x_child[1..33].copy_from_slice(s_legacy_node.as_bytes());
+                child_t.insert(b"src\0/src\0x".as_slice(), x_child.as_slice()).unwrap();
+                let mut src_child = [0u8; 33];
+                src_child[0] = u8::from(EntryKind::Dir);
+                src_child[1..33].copy_from_slice(s_stale_src.as_bytes());
+                child_t.insert(b"src\0/\0src".as_slice(), src_child.as_slice()).unwrap();
+                dir_t.insert(b"src\0/src".as_slice(), s_stale_src.as_bytes().as_slice()).unwrap();
+                dir_t.insert(b"src\0/".as_slice(), s_stale_root.as_bytes().as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let _ = slave_src_meta;
+
+        // Open skips scan in O(1), then `rescan("src")` self-heals and emits canonical RootReport!
+        let store = RedbStorage::open(&slave_db).unwrap();
+        assert_eq!(store.last_open_migration_rows_scanned(), 0);
+        let mut slave = Slave::open(LoadedSlave::load(&slave_cfg_path).unwrap(), store.clone()).unwrap();
+        let msgs = slave.rescan("src").unwrap();
+
+        let expected_slave_src = dir_node(&[dir_file("x", &slave_x_meta)]);
+        assert_eq!(
+            store.get_dir_node(&CheckoutId::new("src"), &p("/src")).unwrap(),
+            Some(expected_slave_src)
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::RootReport { checkout_id, path, root }
+                    if checkout_id == "src"
+                        && path == &p("/src")
+                        && root.as_bytes() == expected_slave_src.as_bytes()
+            )),
+            "slave rescan must self-heal legacy row BEFORE emitting RootReport: {msgs:?}"
+        );
+    }
+}

@@ -5,6 +5,8 @@ use arborsync_core::test_support::p;
 use redb::{Database, ReadableTable, TableDefinition};
 
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+const SCHEMA_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("schema_meta");
+const SCHEMA_META_VERSION_KEY: &[u8] = b"meta_schema_version";
 
 fn open_tmp() -> (tempfile::TempDir, RedbStorage) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -351,9 +353,37 @@ fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
             .unwrap();
     }
 
+    // 1. Unsupported `schema_meta` database version is refused immediately on `RedbStorage::open`.
     for unsupported in [0u16, 1u16, 4u16, 99u16] {
         let db = Database::open(&path).unwrap();
         let txn = db.begin_write().unwrap();
+        {
+            let mut sm = txn.open_table(SCHEMA_META).unwrap();
+            sm.insert(
+                SCHEMA_META_VERSION_KEY,
+                unsupported.to_le_bytes().as_slice(),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        drop(db);
+
+        let open_err = match RedbStorage::open(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("expected open to refuse schema_meta version {unsupported}"),
+        };
+        assert_eq!(
+            open_err.to_string(),
+            format!("unsupported meta schema version {unsupported}")
+        );
+    }
+
+    // 2. Unsupported `meta` row prefix is refused on `get_meta` AND on `RedbStorage::open`
+    //    when migrating a pre-v3 database (no `schema_meta` table).
+    for unsupported in [0u16, 1u16, 4u16, 99u16] {
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        let _ = txn.delete_table(SCHEMA_META).unwrap();
         {
             let mut table = txn.open_table(META).unwrap();
             let (key, value) = {
@@ -370,7 +400,7 @@ fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
 
         let open_err = match RedbStorage::open(&path) {
             Err(err) => err,
-            Ok(_) => panic!("expected open to refuse schema version {unsupported}"),
+            Ok(_) => panic!("expected open to refuse meta row schema version {unsupported}"),
         };
         assert_eq!(
             open_err.to_string(),

@@ -296,6 +296,9 @@ impl Master {
     /// or changed while the walk ran is left for the session that wrote it.
     pub fn adopt_survey(&mut self, walk: CentralWalk) -> Result<HashPlan, MasterError> {
         self.apply_survey(&walk)?;
+        self.store
+            .repair_legacy_meta_if_seen()
+            .map_err(MasterError::index)?;
         let mut plan = HashPlan::default();
         for mut need in walk.needs {
             if let HashKey::Central(path) = &need.key {

@@ -692,6 +692,9 @@ impl Slave {
         if !changes.is_empty() {
             self.write_indexes(&walk.ck, changes)?;
         }
+        self.store
+            .repair_legacy_meta_if_seen()
+            .map_err(SlaveError::index)?;
         let checkout_id = walk.checkout_id;
         let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;
         out.extend(self.on_rescan_committed(&checkout_id)?);

@@ -3,6 +3,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::AtomicUsize;
 
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -24,6 +27,10 @@ const LEGACY_META_SCHEMA_VERSION: u16 = 2;
 /// Current layout: canonical POSIX file-type bits in `meta` with matching
 /// derived `children` and `dir_nodes` hashes.
 const META_SCHEMA_VERSION: u16 = 3;
+/// Key inside [`SCHEMA_META`] storing the completed `meta` schema version (`u16le`).
+const SCHEMA_META_VERSION_KEY: &[u8] = b"meta_schema_version";
+/// Maximum number of `META` rows inspected per batch during v2 -> v3 migration.
+const MIGRATION_BATCH_SIZE: usize = 1024;
 
 fn encode_meta(meta: &FileMetadata) -> Result<Vec<u8>, RedbStoreError> {
     let mut out = META_SCHEMA_VERSION.to_le_bytes().to_vec();
@@ -41,10 +48,30 @@ fn split_meta_version(bytes: &[u8]) -> Result<(u16, &[u8]), RedbStoreError> {
     Ok((u16::from_le_bytes([prefix[0], prefix[1]]), body))
 }
 
+fn decode_schema_version(bytes: &[u8]) -> Result<u16, RedbStoreError> {
+    let raw: [u8; 2] = bytes
+        .try_into()
+        .map_err(|_| RedbStoreError::Bincode("schema_meta version is not 2 bytes".into()))?;
+    Ok(u16::from_le_bytes(raw))
+}
+
 fn decode_meta(bytes: &[u8]) -> Result<FileMetadata, RedbStoreError> {
+    decode_meta_with_flag(bytes, None)
+}
+
+fn decode_meta_with_flag(
+    bytes: &[u8],
+    saw_legacy_meta: Option<&AtomicBool>,
+) -> Result<FileMetadata, RedbStoreError> {
     let (version, body) = split_meta_version(bytes)?;
-    if version != META_SCHEMA_VERSION && version != LEGACY_META_SCHEMA_VERSION {
-        return Err(RedbStoreError::UnsupportedMetaSchema(version));
+    match version {
+        META_SCHEMA_VERSION => {}
+        LEGACY_META_SCHEMA_VERSION => {
+            if let Some(flag) = saw_legacy_meta {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        other => return Err(RedbStoreError::UnsupportedMetaSchema(other)),
     }
     let (meta, _) = bincode::serde::decode_from_slice(body, bincode::config::standard())
         .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
@@ -99,6 +126,7 @@ impl MutationId {
     }
 }
 
+const SCHEMA_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("schema_meta");
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const DIR_NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dir_nodes");
 const CHILDREN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("children");
@@ -159,32 +187,95 @@ from_redb!(
 #[derive(Clone)]
 pub struct RedbStorage {
     db: Arc<Database>,
+    saw_legacy_meta: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
+    last_open_migration_rows_scanned: Arc<AtomicUsize>,
 }
 
 impl RedbStorage {
     pub fn open(path: &Path) -> Result<Self, RedbStoreError> {
         let db = Database::create(path)?;
-        Self::ensure_tables(&db)?;
-        Ok(Self { db: Arc::new(db) })
+        let scanned = Self::ensure_tables(&db)?;
+        let _ = scanned;
+        Ok(Self {
+            db: Arc::new(db),
+            saw_legacy_meta: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
+            last_open_migration_rows_scanned: Arc::new(AtomicUsize::new(scanned)),
+        })
     }
 
     /// Open a database that already exists without creating a file or writing table headers.
     pub fn open_existing(path: &Path) -> Result<Self, RedbStoreError> {
         Ok(Self {
             db: Arc::new(Database::open(path)?),
+            saw_legacy_meta: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
+            last_open_migration_rows_scanned: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     /// In-memory redb database for tests.
     pub fn in_memory() -> Result<Self, RedbStoreError> {
         let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
-        Self::ensure_tables(&db)?;
-        Ok(Self { db: Arc::new(db) })
+        let scanned = Self::ensure_tables(&db)?;
+        let _ = scanned;
+        Ok(Self {
+            db: Arc::new(db),
+            saw_legacy_meta: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
+            last_open_migration_rows_scanned: Arc::new(AtomicUsize::new(scanned)),
+        })
     }
 
-    fn ensure_tables(db: &Database) -> Result<(), RedbStoreError> {
+    /// Number of `META` rows inspected during the most recent `open` / `in_memory`
+    /// startup migration check (`0` when `SCHEMA_META` already matches v3).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_open_migration_rows_scanned(&self) -> usize {
+        self.last_open_migration_rows_scanned
+            .load(Ordering::Acquire)
+    }
+
+    /// Self-healing fallback: if any prior read on this storage handle decoded an
+    /// unexpected schema-v2 `META` row (for example, an externally patched row in
+    /// an already-v3 database), run the bounded-batch v2 -> v3 migration atomically
+    /// and refresh `SCHEMA_META`. Returns `Ok(true)` when migration ran.
+    pub fn repair_legacy_meta_if_seen(&self) -> Result<bool, RedbStoreError> {
+        if !self.saw_legacy_meta.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !self.saw_legacy_meta.swap(false, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        let result = (|| -> Result<(), RedbStoreError> {
+            let txn = self.db.begin_write()?;
+            {
+                let mut schema_meta = txn.open_table(SCHEMA_META)?;
+                let mut meta = txn.open_table(META)?;
+                let mut dir_nodes = txn.open_table(DIR_NODES)?;
+                let mut children = txn.open_table(CHILDREN)?;
+                let mut last_synced = txn.open_table(LAST_SYNCED)?;
+
+                migrate_meta_v2_to_v3(&mut meta, &mut dir_nodes, &mut children, &mut last_synced)?;
+                schema_meta.insert(
+                    SCHEMA_META_VERSION_KEY,
+                    META_SCHEMA_VERSION.to_le_bytes().as_slice(),
+                )?;
+            }
+            txn.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            self.saw_legacy_meta.store(true, Ordering::Release);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn ensure_tables(db: &Database) -> Result<usize, RedbStoreError> {
         let txn = db.begin_write()?;
         for table in [
+            SCHEMA_META,
             META,
             DIR_NODES,
             CHILDREN,
@@ -198,24 +289,72 @@ impl RedbStorage {
         ] {
             txn.open_table(table)?;
         }
-        {
+        let rows_scanned = {
+            let mut schema_meta = txn.open_table(SCHEMA_META)?;
             let mut meta = txn.open_table(META)?;
             let mut dir_nodes = txn.open_table(DIR_NODES)?;
             let mut children = txn.open_table(CHILDREN)?;
             let mut last_synced = txn.open_table(LAST_SYNCED)?;
 
+            let stored_version = schema_meta
+                .get(SCHEMA_META_VERSION_KEY)?
+                .map(|v| decode_schema_version(v.value()))
+                .transpose()?;
+
+            if let Some(version) = stored_version {
+                if version != META_SCHEMA_VERSION && version != LEGACY_META_SCHEMA_VERSION {
+                    return Err(RedbStoreError::UnsupportedMetaSchema(version));
+                }
+            }
+
             if children.is_empty()? && !meta.is_empty()? {
                 backfill_children_from_meta(&meta, &dir_nodes, &mut children)?;
             }
 
-            migrate_meta_v2_to_v3(&mut meta, &mut dir_nodes, &mut children, &mut last_synced)?;
-        }
+            match stored_version {
+                Some(META_SCHEMA_VERSION) => 0,
+                Some(LEGACY_META_SCHEMA_VERSION) => {
+                    let scanned = migrate_meta_v2_to_v3(
+                        &mut meta,
+                        &mut dir_nodes,
+                        &mut children,
+                        &mut last_synced,
+                    )?;
+                    schema_meta.insert(
+                        SCHEMA_META_VERSION_KEY,
+                        META_SCHEMA_VERSION.to_le_bytes().as_slice(),
+                    )?;
+                    scanned
+                }
+                None => {
+                    let scanned = if meta.is_empty()? {
+                        0
+                    } else {
+                        migrate_meta_v2_to_v3(
+                            &mut meta,
+                            &mut dir_nodes,
+                            &mut children,
+                            &mut last_synced,
+                        )?
+                    };
+                    schema_meta.insert(
+                        SCHEMA_META_VERSION_KEY,
+                        META_SCHEMA_VERSION.to_le_bytes().as_slice(),
+                    )?;
+                    scanned
+                }
+                Some(other) => return Err(RedbStoreError::UnsupportedMetaSchema(other)),
+            }
+        };
         txn.commit()?;
-        Ok(())
+        Ok(rows_scanned)
     }
 
     pub fn begin_read(&self) -> Result<RedbReadTxn, RedbStoreError> {
-        Ok(RedbReadTxn::new(self.db.begin_read()?))
+        Ok(RedbReadTxn::new(
+            self.db.begin_read()?,
+            Arc::clone(&self.saw_legacy_meta),
+        ))
     }
 
     pub fn get_meta(
@@ -283,6 +422,7 @@ impl RedbStorage {
     pub fn begin_write(&self) -> Result<RedbWriteTxn, RedbStoreError> {
         Ok(RedbWriteTxn {
             txn: self.db.begin_write()?,
+            saw_legacy_meta: Arc::clone(&self.saw_legacy_meta),
         })
     }
 
@@ -751,6 +891,7 @@ impl RedbStorage {
 /// Consistent read snapshot backed by a single redb read transaction with cached table handles.
 pub struct RedbReadTxn {
     txn: redb::ReadTransaction,
+    saw_legacy_meta: Arc<AtomicBool>,
     meta: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
     dir_nodes: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
     children: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
@@ -758,9 +899,10 @@ pub struct RedbReadTxn {
 }
 
 impl RedbReadTxn {
-    fn new(txn: redb::ReadTransaction) -> Self {
+    fn new(txn: redb::ReadTransaction, saw_legacy_meta: Arc<AtomicBool>) -> Self {
         Self {
             txn,
+            saw_legacy_meta,
             meta: OnceCell::new(),
             dir_nodes: OnceCell::new(),
             children: OnceCell::new(),
@@ -795,7 +937,9 @@ impl RedbReadTxn {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<Option<FileMetadata>, RedbStoreError> {
-        get_row_from_table(self.meta_table()?, ck, path, decode_meta)
+        get_row_from_table(self.meta_table()?, ck, path, |bytes| {
+            decode_meta_with_flag(bytes, Some(&self.saw_legacy_meta))
+        })
     }
 
     pub fn get_dir_node(
@@ -819,7 +963,9 @@ impl RedbReadTxn {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
+        collect_prefix(self.meta_table()?, ck, prefix, |bytes| {
+            decode_meta_with_flag(bytes, Some(&self.saw_legacy_meta))
+        })
     }
 
     /// Visit direct Merkle children of `dir` directly from the parent-indexed `CHILDREN` table
@@ -890,11 +1036,12 @@ fn open_cached_read_table<'a>(
 
 pub struct RedbWriteTxn {
     txn: redb::WriteTransaction,
+    saw_legacy_meta: Arc<AtomicBool>,
 }
 
 impl RedbWriteTxn {
     pub fn batch(&mut self) -> RedbWriteBatch<'_> {
-        RedbWriteBatch::new(&self.txn)
+        RedbWriteBatch::new(&self.txn, &self.saw_legacy_meta)
     }
 
     pub fn commit(self) -> Result<(), RedbStoreError> {
@@ -905,6 +1052,7 @@ impl RedbWriteTxn {
 
 pub struct RedbWriteBatch<'txn> {
     txn: &'txn redb::WriteTransaction,
+    saw_legacy_meta: &'txn AtomicBool,
     meta: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     dir_nodes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     children: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
@@ -915,9 +1063,10 @@ pub struct RedbWriteBatch<'txn> {
 }
 
 impl<'txn> RedbWriteBatch<'txn> {
-    fn new(txn: &'txn redb::WriteTransaction) -> Self {
+    fn new(txn: &'txn redb::WriteTransaction, saw_legacy_meta: &'txn AtomicBool) -> Self {
         Self {
             txn,
+            saw_legacy_meta,
             meta: None,
             dir_nodes: None,
             children: None,
@@ -1005,7 +1154,10 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<Option<FileMetadata>, RedbStoreError> {
-        get_row_from_table(self.meta_table()?, ck, path, decode_meta)
+        let saw_legacy = self.saw_legacy_meta;
+        get_row_from_table(self.meta_table()?, ck, path, |bytes| {
+            decode_meta_with_flag(bytes, Some(saw_legacy))
+        })
     }
 
     pub fn get_last_synced_row(
@@ -1021,7 +1173,10 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
-        collect_prefix(self.meta_table()?, ck, prefix, decode_meta)
+        let saw_legacy = self.saw_legacy_meta;
+        collect_prefix(self.meta_table()?, ck, prefix, |bytes| {
+            decode_meta_with_flag(bytes, Some(saw_legacy))
+        })
     }
 
     pub fn range_last_synced(
@@ -1434,7 +1589,7 @@ fn get_row_from_table<T, R>(
     table: &R,
     ck: &CheckoutId,
     path: &CanonicalPath,
-    decode: fn(&[u8]) -> Result<T, RedbStoreError>,
+    mut decode: impl FnMut(&[u8]) -> Result<T, RedbStoreError>,
 ) -> Result<Option<T>, RedbStoreError>
 where
     R: ReadableTable<&'static [u8], &'static [u8]>,
@@ -1471,7 +1626,7 @@ fn collect_prefix<T, R>(
     table: &R,
     ck: &CheckoutId,
     prefix: &CanonicalPath,
-    decode: fn(&[u8]) -> Result<T, RedbStoreError>,
+    mut decode: impl FnMut(&[u8]) -> Result<T, RedbStoreError>,
 ) -> Result<Vec<(CanonicalPath, T)>, RedbStoreError>
 where
     R: ReadableTable<&'static [u8], &'static [u8]>,
@@ -1624,62 +1779,111 @@ fn backfill_children_from_meta(
     Ok(())
 }
 
+/// Exact immediate lexicographical successor of `key` in byte-slice order:
+/// for any byte slice `s`, `s > key` iff `s >= lex_successor(key)`.
+fn lex_successor(key: &[u8]) -> Vec<u8> {
+    let mut next = Vec::with_capacity(key.len() + 1);
+    next.extend_from_slice(key);
+    next.push(0);
+    next
+}
+
 /// Atomically migrate schema-v2 `META` rows (which could persist non-canonical
-/// POSIX file-type bits) to schema v3, repairing derived `CHILDREN` and
-/// ancestor `DIR_NODES` Merkle hashes bottom-up and conservatively updating
-/// `LAST_SYNCED` only when it matches the exact pre-upgrade legacy `FileNode`.
+/// POSIX file-type bits) to schema v3 in bounded [`MIGRATION_BATCH_SIZE`]
+/// batches, repairing derived `CHILDREN` and ancestor `DIR_NODES` Merkle hashes
+/// bottom-up and conservatively updating `LAST_SYNCED` only when it matches the
+/// exact pre-upgrade legacy `FileNode`. Returns the total number of `META` rows
+/// inspected.
 fn migrate_meta_v2_to_v3(
     meta: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     dir_nodes: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     children: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     last_synced: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
-) -> Result<(), RedbStoreError> {
-    let mut legacy_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for row in meta.iter()? {
-        let (key, value) = row?;
-        let raw_val = value.value();
-        let (version, _) = split_meta_version(raw_val)?;
-        match version {
-            META_SCHEMA_VERSION => {}
-            LEGACY_META_SCHEMA_VERSION => {
-                legacy_rows.push((key.value().to_vec(), raw_val.to_vec()));
-            }
-            other => return Err(RedbStoreError::UnsupportedMetaSchema(other)),
-        }
-    }
-    if legacy_rows.is_empty() {
-        return Ok(());
-    }
-
+) -> Result<usize, RedbStoreError> {
     let mut dirty_dirs: HashMap<CheckoutId, BTreeSet<(usize, CanonicalPath)>> = HashMap::new();
+    let mut next_start: Option<Vec<u8>> = None;
+    let mut total_scanned: usize = 0;
+    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
-    for (raw_key, raw_val) in legacy_rows {
-        let Some((ck, path)) = parse_storage_key(&raw_key) else {
-            return Err(RedbStoreError::Bincode(
-                "malformed meta key during schema v2 -> v3 migration".into(),
-            ));
-        };
-        let (canonical_meta, raw_mode) =
-            decode_wire_with_raw_mode(&raw_val[2..]).map_err(RedbStoreError::Bincode)?;
+    loop {
+        batch.clear();
+        let mut inspected: usize = 0;
+        let mut last_seen_key: Option<Vec<u8>> = None;
+        let mut hit_end = false;
 
-        // Always upgrade the `META` row to schema v3 with canonical POSIX mode.
-        let upgraded_meta = encode_meta(&canonical_meta)?;
-        meta.insert(raw_key.as_slice(), upgraded_meta.as_slice())?;
+        {
+            let mut range = match next_start.as_deref() {
+                Some(start) => meta.range(start..)?,
+                None => meta.iter()?,
+            };
+            while inspected < MIGRATION_BATCH_SIZE {
+                let Some(row) = range.next() else {
+                    hit_end = true;
+                    break;
+                };
+                let (key, value) = row?;
+                inspected += 1;
+                total_scanned += 1;
+                let raw_key = key.value();
+                let raw_val = value.value();
+                let (version, _) = split_meta_version(raw_val)?;
+                match version {
+                    META_SCHEMA_VERSION => {}
+                    LEGACY_META_SCHEMA_VERSION => {
+                        batch.push((raw_key.to_vec(), raw_val.to_vec()));
+                    }
+                    other => return Err(RedbStoreError::UnsupportedMetaSchema(other)),
+                }
+                if inspected == MIGRATION_BATCH_SIZE {
+                    last_seen_key = Some(raw_key.to_vec());
+                }
+            }
+        }
 
-        let mode_changed = raw_mode != canonical_meta.mode();
+        for (raw_key, raw_val) in batch.drain(..) {
+            let Some((ck, path)) = parse_storage_key(&raw_key) else {
+                return Err(RedbStoreError::Bincode(
+                    "malformed meta key during schema v2 -> v3 migration".into(),
+                ));
+            };
+            let (canonical_meta, raw_mode) =
+                decode_wire_with_raw_mode(&raw_val[2..]).map_err(RedbStoreError::Bincode)?;
 
-        if matches!(canonical_meta.kind(), EntryKind::File | EntryKind::Symlink) {
-            if let Some(ckey) = child_key_for_path(&ck, &path) {
-                let canonical_node = file_node(&canonical_meta);
-                let expected_child =
-                    encode_child_value(canonical_meta.kind(), canonical_node.as_bytes());
+            // Always upgrade the `META` row to schema v3 with canonical POSIX mode.
+            let upgraded_meta = encode_meta(&canonical_meta)?;
+            meta.insert(raw_key.as_slice(), upgraded_meta.as_slice())?;
+
+            let mode_changed = raw_mode != canonical_meta.mode();
+
+            if matches!(canonical_meta.kind(), EntryKind::File | EntryKind::Symlink) {
+                if let Some(ckey) = child_key_for_path(&ck, &path) {
+                    let canonical_node = file_node(&canonical_meta);
+                    let expected_child =
+                        encode_child_value(canonical_meta.kind(), canonical_node.as_bytes());
+                    let child_differs = children
+                        .get(ckey.as_slice())?
+                        .is_none_or(|v| v.value() != expected_child.as_slice());
+                    if child_differs {
+                        children.insert(ckey.as_slice(), expected_child.as_slice())?;
+                    }
+                    if child_differs || mode_changed {
+                        if let Some(parent) = path.parent() {
+                            dirty_dirs
+                                .entry(ck.clone())
+                                .or_default()
+                                .insert((parent.depth(), parent));
+                        }
+                    }
+                }
+            } else if let Some(ckey) = child_key_for_path(&ck, &path) {
+                let dir_hash = get_row_from_table(dir_nodes, &ck, &path, decode_dir_node)?
+                    .unwrap_or_else(empty_dir_node);
+                let expected_child = encode_child_value(EntryKind::Dir, dir_hash.as_bytes());
                 let child_differs = children
                     .get(ckey.as_slice())?
                     .is_none_or(|v| v.value() != expected_child.as_slice());
                 if child_differs {
                     children.insert(ckey.as_slice(), expected_child.as_slice())?;
-                }
-                if child_differs || mode_changed {
                     if let Some(parent) = path.parent() {
                         dirty_dirs
                             .entry(ck.clone())
@@ -1688,44 +1892,36 @@ fn migrate_meta_v2_to_v3(
                     }
                 }
             }
-        } else if let Some(ckey) = child_key_for_path(&ck, &path) {
-            let dir_hash = get_row_from_table(dir_nodes, &ck, &path, decode_dir_node)?
-                .unwrap_or_else(empty_dir_node);
-            let expected_child = encode_child_value(EntryKind::Dir, dir_hash.as_bytes());
-            let child_differs = children
-                .get(ckey.as_slice())?
-                .is_none_or(|v| v.value() != expected_child.as_slice());
-            if child_differs {
-                children.insert(ckey.as_slice(), expected_child.as_slice())?;
-                if let Some(parent) = path.parent() {
-                    dirty_dirs
-                        .entry(ck.clone())
-                        .or_default()
-                        .insert((parent.depth(), parent));
+
+            if mode_changed {
+                let legacy_node = file_node_with_raw_mode(&canonical_meta, raw_mode);
+                let existing_last_synced = last_synced
+                    .get(raw_key.as_slice())?
+                    .map(|v| LastSyncedRow::decode(v.value()))
+                    .transpose()?;
+                if let Some(stored_row) = existing_last_synced {
+                    let content_matches = stored_row
+                        .content_hash
+                        .is_none_or(|hash| hash == canonical_meta.content_hash());
+                    if stored_row.node == legacy_node && content_matches {
+                        let updated = LastSyncedRow {
+                            node: file_node(&canonical_meta),
+                            content_hash: stored_row.content_hash,
+                        }
+                        .encode();
+                        last_synced.insert(raw_key.as_slice(), updated.as_slice())?;
+                    }
                 }
             }
         }
 
-        if mode_changed {
-            let legacy_node = file_node_with_raw_mode(&canonical_meta, raw_mode);
-            let existing_last_synced = last_synced
-                .get(raw_key.as_slice())?
-                .map(|v| LastSyncedRow::decode(v.value()))
-                .transpose()?;
-            if let Some(stored_row) = existing_last_synced {
-                let content_matches = stored_row
-                    .content_hash
-                    .is_none_or(|hash| hash == canonical_meta.content_hash());
-                if stored_row.node == legacy_node && content_matches {
-                    let updated = LastSyncedRow {
-                        node: file_node(&canonical_meta),
-                        content_hash: stored_row.content_hash,
-                    }
-                    .encode();
-                    last_synced.insert(raw_key.as_slice(), updated.as_slice())?;
-                }
-            }
+        if hit_end {
+            break;
         }
+        let Some(last_key) = last_seen_key else {
+            break;
+        };
+        next_start = Some(lex_successor(&last_key));
     }
 
     for (ck, mut dirty) in dirty_dirs {
@@ -1760,7 +1956,7 @@ fn migrate_meta_v2_to_v3(
         }
     }
 
-    Ok(())
+    Ok(total_scanned)
 }
 
 fn delete_children_prefix(
@@ -2413,10 +2609,12 @@ mod prefix_keys {
 
         let other_root_dn = crate::merkle::dir_node(&[dir_child_file("only", other_node)]);
 
-        // Populate raw v2 database directly via redb.
+        // Populate raw v2 database directly via redb (without `schema_meta`,
+        // matching a genuine pre-v3 database created before `schema_meta` existed).
         {
             let db = Database::open(&db_path).unwrap();
             let txn = db.begin_write().unwrap();
+            let _ = txn.delete_table(SCHEMA_META).unwrap();
             {
                 let mut meta_t = txn.open_table(META).unwrap();
                 let mut dir_t = txn.open_table(DIR_NODES).unwrap();
@@ -2632,6 +2830,7 @@ mod prefix_keys {
         // Opening via `RedbStorage::open` atomically migrates v2 -> v3 and repairs Merkle rows.
         {
             let store = RedbStorage::open(&db_path).unwrap();
+            assert_eq!(store.last_open_migration_rows_scanned(), 9);
             assert_eq!(store.get_meta(&ck, &p("/a/b/c/file")).unwrap(), Some(file_canon.clone()));
             assert_eq!(store.get_meta(&ck, &p("/a/b/link")).unwrap(), Some(link_canon.clone()));
             assert_eq!(store.get_meta(&ck, &p("/a/b/dir")).unwrap(), Some(dir_canon.clone()));
@@ -2652,8 +2851,9 @@ mod prefix_keys {
         assert_eq!(versions.len(), 9);
         assert!(versions.iter().all(|(_, ver)| *ver == META_SCHEMA_VERSION));
 
-        // Idempotency: reopening a second time leaves every Merkle root and row identical.
+        // Idempotency: reopening a second time skips scanning META in O(1) and leaves every row identical.
         let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.last_open_migration_rows_scanned(), 0);
         assert_eq!(reopened.get_dir_node(&ck, &p("/a/b/c")).unwrap(), Some(expected_abc));
         assert_eq!(reopened.get_dir_node(&ck, &p("/a/b/dir")).unwrap(), Some(dir_dn));
         assert_eq!(reopened.get_dir_node(&ck, &p("/a/b")).unwrap(), Some(expected_ab));
@@ -2680,6 +2880,7 @@ mod prefix_keys {
         {
             let db = Database::open(&db_path).unwrap();
             let txn = db.begin_write().unwrap();
+            let _ = txn.delete_table(SCHEMA_META).unwrap();
             {
                 let mut meta_t = txn.open_table(META).unwrap();
                 let mut dir_t = txn.open_table(DIR_NODES).unwrap();
@@ -2713,6 +2914,7 @@ mod prefix_keys {
         }
 
         let store = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(store.last_open_migration_rows_scanned(), 2);
         let expected_src = crate::merkle::dir_node(&[dir_child_file("x", file_node(&file_canon))]);
         let expected_root = crate::merkle::dir_node(&[dir_child_dir("src", expected_src)]);
         assert_eq!(store.get_dir_node(&ck, &p("/src")).unwrap(), Some(expected_src));
@@ -2751,6 +2953,12 @@ mod prefix_keys {
             let db = Database::open(&db_path).unwrap();
             let txn = db.begin_write().unwrap();
             {
+                let mut sm_t = txn.open_table(SCHEMA_META).unwrap();
+                sm_t.insert(
+                    SCHEMA_META_VERSION_KEY,
+                    LEGACY_META_SCHEMA_VERSION.to_le_bytes().as_slice(),
+                )
+                .unwrap();
                 let mut meta_t = txn.open_table(META).unwrap();
                 let mut child_t = txn.open_table(CHILDREN).unwrap();
                 let mut ls_t = txn.open_table(LAST_SYNCED).unwrap();
@@ -2847,6 +3055,7 @@ mod prefix_keys {
         }
 
         let store = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(store.last_open_migration_rows_scanned(), 5);
         let snap = store.begin_read().unwrap();
 
         // File A upgraded to canonical file_node preserving Some(h_a).
@@ -2912,6 +3121,7 @@ mod prefix_keys {
             {
                 let db = Database::open(&db_path).unwrap();
                 let txn = db.begin_write().unwrap();
+                let _ = txn.delete_table(SCHEMA_META).unwrap();
                 {
                     let mut meta_t = txn.open_table(META).unwrap();
                     // Write a valid v2 row plus an unsupported-version row to verify atomic rollback.
@@ -2958,5 +3168,397 @@ mod prefix_keys {
             assert!(versions.contains(&(storage_key(&ck, &p("/a")), LEGACY_META_SCHEMA_VERSION)));
             assert!(versions.contains(&(storage_key(&ck, &p("/z")), unsupported)));
         }
+    }
+
+    #[test]
+    fn reopening_migrated_v3_db_skips_meta_scan_in_o1() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let ck = CheckoutId::master();
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            assert_eq!(store.last_open_migration_rows_scanned(), 0);
+            store
+                .write_batch(|batch| {
+                    for d in 0..30 {
+                        let dpath = p(&format!("/d{d:02}"));
+                        batch.put_meta(&ck, &dpath, &FileMetadata::directory(1, 0o040755))?;
+                        for i in 0..99 {
+                            let fpath = p(&format!("/d{d:02}/f{i:03}"));
+                            let mut h = [0u8; 32];
+                            h[0] = d as u8;
+                            h[1] = i as u8;
+                            batch.put_meta(
+                                &ck,
+                                &fpath,
+                                &FileMetadata::file(
+                                    (i + 1) as u64,
+                                    1000 + i as i64,
+                                    0o100644,
+                                    ContentHash::from_bytes(h),
+                                ),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(read_raw_meta_versions(&db_path).len(), 3000);
+
+        let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.last_open_migration_rows_scanned(),
+            0,
+            "reopening an already-v3 database must scan 0 META rows"
+        );
+        assert!(
+            reopened
+                .get_meta(&ck, &p("/d29/f098"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bounded_batch_migration_upgrades_multi_batch_legacy_v2_db_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        drop(RedbStorage::open(&db_path).unwrap());
+
+        let ck = CheckoutId::master();
+        // 25 directories x (1 dir + 99 leaves) = 2,500 META rows (> 2 full 1024-row batches).
+        const NUM_DIRS: usize = 25;
+        const LEAVES_PER_DIR: usize = 99;
+        const TOTAL_ROWS: usize = NUM_DIRS * (1 + LEAVES_PER_DIR);
+        const {
+            assert!(TOTAL_ROWS == 2500);
+            assert!(TOTAL_ROWS > 2 * MIGRATION_BATCH_SIZE);
+        }
+
+        let leaf_name = |i: usize| -> String {
+            match i {
+                // Prefix-extending names to stress-test `lex_successor` across boundaries.
+                0 => "k".to_string(),
+                1 => "k0".to_string(),
+                2 => "k00".to_string(),
+                3 => "k_".to_string(),
+                _ => format!("f{i:03}"),
+            }
+        };
+
+        let mut expected_dir_nodes: Vec<(CanonicalPath, DirNode)> = Vec::with_capacity(NUM_DIRS);
+        let mut expected_upgraded_last_synced: Vec<(CanonicalPath, FileNode, ContentHash)> =
+            Vec::new();
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            // Genuine pre-v3 DB: NO `schema_meta` table on disk!
+            let _ = txn.delete_table(SCHEMA_META).unwrap();
+            {
+                let mut meta_t = txn.open_table(META).unwrap();
+                let mut dir_t = txn.open_table(DIR_NODES).unwrap();
+                let mut child_t = txn.open_table(CHILDREN).unwrap();
+                let mut ls_t = txn.open_table(LAST_SYNCED).unwrap();
+
+                let mut stale_root_children: Vec<DirChild> = Vec::with_capacity(NUM_DIRS);
+
+                for d in 0..NUM_DIRS {
+                    let dname = format!("d{d:02}");
+                    let dpath = p(&format!("/{dname}"));
+                    let dir_ver = if d % 3 == 0 {
+                        META_SCHEMA_VERSION
+                    } else {
+                        LEGACY_META_SCHEMA_VERSION
+                    };
+                    let dir_raw_mode = if d % 3 == 1 { 0o755 } else { 0o040755 };
+                    let dir_val = encode_meta_with_version(
+                        dir_ver,
+                        &LegacyWireMeta::Dir {
+                            mtime_ns: (d + 1) as i64,
+                            mode: dir_raw_mode,
+                        },
+                    );
+                    meta_t
+                        .insert(storage_key(&ck, &dpath).as_slice(), dir_val.as_slice())
+                        .unwrap();
+
+                    let mut stale_children: Vec<DirChild> = Vec::with_capacity(LEAVES_PER_DIR);
+                    let mut canon_children: Vec<DirChild> = Vec::with_capacity(LEAVES_PER_DIR);
+
+                    for i in 0..LEAVES_PER_DIR {
+                        let name = leaf_name(i);
+                        let fpath = p(&format!("/{dname}/{name}"));
+                        let mut hash_bytes = [0u8; 32];
+                        hash_bytes[0] = d as u8;
+                        hash_bytes[1] = i as u8;
+                        hash_bytes[2] = 0xAB;
+                        let content_hash = ContentHash::from_bytes(hash_bytes);
+                        let size = (d * 100 + i + 1) as u64;
+                        let mtime_ns = (d * 1000 + i + 10) as i64;
+
+                        let (raw_ver, raw_wire, canon_meta, raw_mode) = match (d + i) % 4 {
+                            0 => {
+                                // Legacy v2 file with non-canonical 0o644 mode + matching LAST_SYNCED.
+                                let canon = FileMetadata::file(size, mtime_ns, 0o100644, content_hash);
+                                (
+                                    LEGACY_META_SCHEMA_VERSION,
+                                    LegacyWireMeta::File {
+                                        size,
+                                        mtime_ns,
+                                        mode: 0o644,
+                                        content_hash,
+                                    },
+                                    canon,
+                                    0o644u32,
+                                )
+                            }
+                            1 => {
+                                // Legacy v2 symlink with non-canonical 0o120755 mode.
+                                let canon =
+                                    FileMetadata::symlink(size, mtime_ns, 0o120777, content_hash);
+                                (
+                                    LEGACY_META_SCHEMA_VERSION,
+                                    LegacyWireMeta::Symlink {
+                                        size,
+                                        mtime_ns,
+                                        mode: 0o120755,
+                                        content_hash,
+                                    },
+                                    canon,
+                                    0o120755u32,
+                                )
+                            }
+                            2 => {
+                                // Legacy v2 file with already-canonical 0o100644 mode.
+                                let canon = FileMetadata::file(size, mtime_ns, 0o100644, content_hash);
+                                (
+                                    LEGACY_META_SCHEMA_VERSION,
+                                    LegacyWireMeta::File {
+                                        size,
+                                        mtime_ns,
+                                        mode: 0o100644,
+                                        content_hash,
+                                    },
+                                    canon,
+                                    0o100644u32,
+                                )
+                            }
+                            _ => {
+                                // Already-v3 canonical file mixed into the same DB.
+                                let canon = FileMetadata::file(size, mtime_ns, 0o100644, content_hash);
+                                (
+                                    META_SCHEMA_VERSION,
+                                    LegacyWireMeta::File {
+                                        size,
+                                        mtime_ns,
+                                        mode: 0o100644,
+                                        content_hash,
+                                    },
+                                    canon,
+                                    0o100644u32,
+                                )
+                            }
+                        };
+
+                        let encoded_val = encode_meta_with_version(raw_ver, &raw_wire);
+                        meta_t
+                            .insert(storage_key(&ck, &fpath).as_slice(), encoded_val.as_slice())
+                            .unwrap();
+
+                        let legacy_node = file_node_with_raw_mode(&canon_meta, raw_mode);
+                        let canon_node = file_node(&canon_meta);
+                        let ckey = child_key_for_path(&ck, &fpath).unwrap();
+                        let stale_cval =
+                            encode_child_value(canon_meta.kind(), legacy_node.as_bytes());
+                        child_t
+                            .insert(ckey.as_slice(), stale_cval.as_slice())
+                            .unwrap();
+
+                        if (d + i) % 4 == 0 {
+                            let ls = LastSyncedRow {
+                                node: legacy_node,
+                                content_hash: Some(content_hash),
+                            }
+                            .encode();
+                            put_row(&mut ls_t, &ck, &fpath, ls.as_slice()).unwrap();
+                            expected_upgraded_last_synced.push((fpath, canon_node, content_hash));
+                        }
+
+                        let (stale_child, canon_child) = match canon_meta.kind() {
+                            EntryKind::File => (
+                                dir_child_file(&name, legacy_node),
+                                dir_child_file(&name, canon_node),
+                            ),
+                            EntryKind::Symlink => (
+                                dir_child_symlink(&name, legacy_node),
+                                dir_child_symlink(&name, canon_node),
+                            ),
+                            EntryKind::Dir => unreachable!(),
+                        };
+                        stale_children.push(stale_child);
+                        canon_children.push(canon_child);
+                    }
+
+                    stale_children.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+                    canon_children.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+                    let stale_dn = crate::merkle::dir_node(&stale_children);
+                    let expected_dn = crate::merkle::dir_node(&canon_children);
+                    assert_ne!(stale_dn, expected_dn);
+
+                    put_row(&mut dir_t, &ck, &dpath, stale_dn.as_bytes()).unwrap();
+                    let d_ckey = child_key_for_path(&ck, &dpath).unwrap();
+                    let d_cval = encode_child_value(EntryKind::Dir, stale_dn.as_bytes());
+                    child_t.insert(d_ckey.as_slice(), d_cval.as_slice()).unwrap();
+
+                    stale_root_children.push(dir_child_dir(&dname, stale_dn));
+                    expected_dir_nodes.push((dpath, expected_dn));
+                }
+
+                stale_root_children.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+                let stale_root = crate::merkle::dir_node(&stale_root_children);
+                put_row(&mut dir_t, &ck, &p("/"), stale_root.as_bytes()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let mut expected_root_children: Vec<DirChild> = expected_dir_nodes
+            .iter()
+            .map(|(path, dn)| dir_child_dir(path.name(), *dn))
+            .collect();
+        expected_root_children.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+        let expected_root = crate::merkle::dir_node(&expected_root_children);
+
+        // First open migrates all 2,500 rows across 3 bounded batches atomically.
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            assert_eq!(store.last_open_migration_rows_scanned(), TOTAL_ROWS);
+
+            let snap = store.begin_read().unwrap();
+            for (dpath, expected_dn) in &expected_dir_nodes {
+                let dmeta = snap.get_meta(&ck, dpath).unwrap().unwrap();
+                assert_eq!(dmeta.mode(), 0o040755);
+                assert_eq!(snap.get_dir_node(&ck, dpath).unwrap(), Some(*expected_dn));
+                // Verify CHILDREN directly hashes to the exact expected DirNode.
+                let mut visited = Vec::new();
+                snap.visit_dir_children(&ck, dpath, None, |child| {
+                    visited.push(child);
+                    Ok(ControlFlow::Continue(()))
+                })
+                .unwrap();
+                assert_eq!(visited.len(), LEAVES_PER_DIR);
+                assert_eq!(crate::merkle::dir_node(&visited), *expected_dn);
+            }
+            assert_eq!(snap.get_dir_node(&ck, &p("/")).unwrap(), Some(expected_root));
+
+            for (fpath, canon_node, content_hash) in &expected_upgraded_last_synced {
+                let fmeta = snap.get_meta(&ck, fpath).unwrap().unwrap();
+                assert_eq!(fmeta.mode(), 0o100644);
+                assert_eq!(
+                    snap.get_last_synced_row(&ck, fpath).unwrap(),
+                    Some(LastSyncedRow {
+                        node: *canon_node,
+                        content_hash: Some(*content_hash),
+                    })
+                );
+            }
+        }
+
+        // Every raw META row now carries schema version 3.
+        let versions = read_raw_meta_versions(&db_path);
+        assert_eq!(versions.len(), TOTAL_ROWS);
+        assert!(versions.iter().all(|(_, ver)| *ver == META_SCHEMA_VERSION));
+
+        // Reopening a second time scans 0 rows in O(1) and preserves every root.
+        let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.last_open_migration_rows_scanned(), 0);
+        assert_eq!(
+            reopened.get_dir_node(&ck, &p("/")).unwrap(),
+            Some(expected_root)
+        );
+    }
+
+    #[test]
+    fn bounded_batch_migration_rolls_back_earlier_batches_on_later_unsupported_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        drop(RedbStorage::open(&db_path).unwrap());
+
+        let ck = CheckoutId::master();
+        let h = ContentHash::from_bytes([0x5A; 32]);
+        let count = MIGRATION_BATCH_SIZE + 50;
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            let _ = txn.delete_table(SCHEMA_META).unwrap();
+            {
+                let mut meta_t = txn.open_table(META).unwrap();
+                for i in 0..count {
+                    let version = if i == count - 1 {
+                        4u16
+                    } else {
+                        LEGACY_META_SCHEMA_VERSION
+                    };
+                    let val = encode_meta_with_version(
+                        version,
+                        &LegacyWireMeta::File {
+                            size: 1,
+                            mtime_ns: 1,
+                            mode: 0o644,
+                            content_hash: h,
+                        },
+                    );
+                    meta_t
+                        .insert(
+                            storage_key(&ck, &p(&format!("/f{i:04}"))).as_slice(),
+                            val.as_slice(),
+                        )
+                        .unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+
+        let err = match RedbStorage::open(&db_path) {
+            Err(err) => err,
+            Ok(_) => panic!("expected UnsupportedMetaSchema(4) across batch boundary"),
+        };
+        assert!(matches!(err, RedbStoreError::UnsupportedMetaSchema(4)));
+
+        // Earlier batch rows (0..1024) must have been rolled back atomically to v2!
+        let versions = read_raw_meta_versions(&db_path);
+        assert_eq!(versions.len(), count);
+        assert!(versions.contains(&(storage_key(&ck, &p("/f0000")), LEGACY_META_SCHEMA_VERSION)));
+        assert!(versions.contains(&(
+            storage_key(&ck, &p(&format!("/f{:04}", MIGRATION_BATCH_SIZE - 1))),
+            LEGACY_META_SCHEMA_VERSION,
+        )));
+    }
+
+    #[test]
+    fn future_schema_meta_version_is_refused_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        drop(RedbStorage::open(&db_path).unwrap());
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut sm_t = txn.open_table(SCHEMA_META).unwrap();
+                sm_t.insert(SCHEMA_META_VERSION_KEY, 4u16.to_le_bytes().as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let err = match RedbStorage::open(&db_path) {
+            Err(err) => err,
+            Ok(_) => panic!("expected UnsupportedMetaSchema(4)"),
+        };
+        assert!(matches!(err, RedbStoreError::UnsupportedMetaSchema(4)));
     }
 }

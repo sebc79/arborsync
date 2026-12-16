@@ -29,6 +29,7 @@ impl RedbStorage {
 
     pub fn write_batch<T>(&self, f: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>) -> Result<T, RedbStoreError>;
     pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError>;
+    pub fn repair_legacy_meta_if_seen(&self) -> Result<bool, RedbStoreError>;
 }
 
 impl RedbWriteBatch<'_> {
@@ -64,18 +65,19 @@ The parent-indexed `children` table uses:
 key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
 ```
 
-`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 10 `redb` tables in `core/src/storage.rs`:
+`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 11 `redb` tables in `core/src/storage.rs`:
 
-1. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 3`, canonical POSIX file-type bits in `FileMetadata` with matching derived `children`/`dir_nodes` hashes; schema v2 rows are migrated atomically on `RedbStorage::open` and still decoded read-only by `RedbStorage::open_existing`).
-2. `dir_nodes` — `(ck, path)` → 32 raw bytes (`DirNode`).
-3. `children` — `(ck, parent_path, child_name)` → 33 raw bytes (`u8 EntryKind || 32-byte FileNode/DirNode`). Maintained atomically by `put_meta`, `del_meta`, `del_meta_prefix`, `put_dir_node`, and `del_dir_node` inside the same write batch. On open, if `children` is empty while `meta` is non-empty, `RedbStorage::open` backfills `children` once in one transaction.
-4. `last_synced` — `(ck, path)` → 32 raw bytes (`FileNode`) or 64 bytes (`FileNode || content_hash`) when the agreed content hash is known. Both widths decode; incoming `Delete` uses the stored content hash to skip meta-only sidecars.
-5. `recovery_epochs` — master: canonical prefix → `bincode(MasterRecoveryMark)` (`Replacing`, `Recovering`, or `Sealed` with 128-bit `EpochId` and monotonic `seq`), plus `\0next_seq` (`u64le`).
-6. `recovery_intents` — master: canonical prefix → durable pre-mutation recovery write/delete intent, cleared atomically inside the index `write_batch` alongside `recovery_epochs.has_writes` or resolved safely on reopen after crash.
-7. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
-8. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
-9. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
-10. `committed_mutations` — master & slave: 16-byte random `MutationId` → empty marker written atomically in the index `write_batch` whenever a filesystem mutation creates a durable v2 `.arborsync-tmp/displaced/*.record`, enabling 3-bucket crash-restartable startup recovery (`core/src/apply/recovery.rs`) without resurrecting committed deletes or retained conflicts; pruned best-effort after reclaiming/detaching the displaced entry or on startup recovery.
+1. `schema_meta` — database-global schema version metadata (`b"meta_schema_version"` → `u16le META_SCHEMA_VERSION`). Serves as an O(1) startup completion marker: reopening an already-v3 database skips scanning `meta` completely (0 rows scanned), unknown/future schema versions fail fast with `RedbStoreError::UnsupportedMetaSchema`, and fresh or pre-v3 databases stamp v3 atomically once migration completes.
+2. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 3`, canonical POSIX file-type bits in `FileMetadata` with matching derived `children`/`dir_nodes` hashes; pre-v3 databases are migrated atomically on `RedbStorage::open` in bounded `1024`-row batches, `RedbStorage::open_existing` decodes v2 read-only, and unexpected v2 rows encountered during reads trip a zero-hot-path-overhead `saw_legacy_meta` flag repaired via `repair_legacy_meta_if_seen` at rescan commit).
+3. `dir_nodes` — `(ck, path)` → 32 raw bytes (`DirNode`).
+4. `children` — `(ck, parent_path, child_name)` → 33 raw bytes (`u8 EntryKind || 32-byte FileNode/DirNode`). Maintained atomically by `put_meta`, `del_meta`, `del_meta_prefix`, `put_dir_node`, and `del_dir_node` inside the same write batch. On open, if `children` is empty while `meta` is non-empty, `RedbStorage::open` backfills `children` once in one transaction.
+5. `last_synced` — `(ck, path)` → 32 raw bytes (`FileNode`) or 64 bytes (`FileNode || content_hash`) when the agreed content hash is known. Both widths decode; incoming `Delete` uses the stored content hash to skip meta-only sidecars.
+6. `recovery_epochs` — master: canonical prefix → `bincode(MasterRecoveryMark)` (`Replacing`, `Recovering`, or `Sealed` with 128-bit `EpochId` and monotonic `seq`), plus `\0next_seq` (`u64le`).
+7. `recovery_intents` — master: canonical prefix → durable pre-mutation recovery write/delete intent, cleared atomically inside the index `write_batch` alongside `recovery_epochs.has_writes` or resolved safely on reopen after crash.
+8. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
+9. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
+10. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
+11. `committed_mutations` — master & slave: 16-byte random `MutationId` → empty marker written atomically in the index `write_batch` whenever a filesystem mutation creates a durable v2 `.arborsync-tmp/displaced/*.record`, enabling 3-bucket crash-restartable startup recovery (`core/src/apply/recovery.rs`) without resurrecting committed deletes or retained conflicts; pruned best-effort after reclaiming/detaching the displaced entry or on startup recovery.
 
 The `u16le` schema prefix on `meta` rows prevents an incompatible encoding change from silently misinterpreting stored rows (`RedbStoreError::UnsupportedMetaSchema`).
 
@@ -112,7 +114,7 @@ Directory child lists for reconcile (`list_children_page`, `list_children_range`
 
 ## Crash safety
 
-redb WAL + atomic commit. `RedbStorage::open` creates any missing tables, backfills `children` once if needed, and atomically migrates any legacy schema-v2 `meta` rows to schema v3 (canonicalizing POSIX file-type bits, repairing derived `children` and ancestor `dir_nodes` bottom-up, and conservatively updating `last_synced` only when it matches the exact pre-upgrade legacy `FileNode`). Because `meta`, `children`, and `dir_nodes` always commit together inside one ACID transaction, hot-path directory repair is unnecessary: `Master::open` surveys `central_root` on startup to align disk and index, `Slave::open` rescans any checkout lacking a `/` `dir_nodes` row, and offline `arborsync recompute` (`index::recompute_all`) exists for manual maintenance if an operator ever wants a full bottom-up verification/rebuild.
+redb WAL + atomic commit. `RedbStorage::open` creates any missing tables and inspects `schema_meta[b"meta_schema_version"]` in O(1): an already-v3 database skips scanning `meta` completely (0 rows scanned), an unknown or future schema version fails fast with `RedbStoreError::UnsupportedMetaSchema`, and a fresh or pre-v3 database (missing `schema_meta` or version `2`) backfills `children` once if needed and atomically migrates legacy schema-v2 `meta` rows to schema v3 in bounded `1024`-row batches (`MIGRATION_BATCH_SIZE`, using lexicographical successor cursors so memory stays bounded regardless of tree size) before stamping `schema_meta = 3` in the same transaction (canonicalizing POSIX file-type bits, repairing derived `children` and ancestor `dir_nodes` bottom-up, and conservatively updating `last_synced` only when it matches the exact pre-upgrade legacy `FileNode`). As a self-healing fallback, decoding any unexpected schema-v2 row during normal reads sets an atomic `saw_legacy_meta` flag (zero overhead on v3 reads) and `repair_legacy_meta_if_seen` runs the bounded-batch atomic repair during `Master::adopt_survey` / `Master::rescan` and `Slave::commit_rescan` (before emitting `RootReport`). Because `meta`, `children`, and `dir_nodes` always commit together inside one ACID transaction, hot-path directory repair is unnecessary: `Master::open` surveys `central_root` on startup to align disk and index, `Slave::open` rescans any checkout lacking a `/` `dir_nodes` row, and offline `arborsync recompute` (`index::recompute_all`) exists for manual maintenance if an operator ever wants a full bottom-up verification/rebuild.
 
 There is no “graceful degradation to read-only with automatic reconnect” — this is a local file, not a server. Open errors are fatal to startup (log and exit). Runtime commit errors are logged; the daemon stays up and retries on the next event.
 
