@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::io;
 
 use crate::apply;
 use crate::crawl::{
     DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked,
 };
+use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
-use crate::meta::{self, FileMetadata, Inspected};
+use crate::meta::{self, DirMetadata, EntryKind, FileMetadata, Inspected};
 use crate::path::{
     CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
 };
@@ -18,7 +19,7 @@ use crate::storage::CheckoutId;
 
 use super::operations::LockKind;
 use super::outbound::DirtyMode;
-use super::{Reply, Slave, SlaveError, is_reserved};
+use super::{Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
 
 impl Slave {
     pub fn crawl_pending(&self) -> bool {
@@ -317,34 +318,105 @@ impl Slave {
     ) -> Result<(), SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let host = confine_host(&local, &relative)?;
-        fs::create_dir_all(&host).map_err(SlaveError::io(&host))?;
-        let found = meta::collect_from_path(&host)
-            .map_err(SlaveError::io(&host))?
-            .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
+        let default_dir = DirMetadata::new(0, 0o040755);
+
+        // Step 1: Attempt conditional creation via the no-replace mutation layer
+        // (never calling raw `fs::create_dir_all`, which follows symlinks).
         let validated = match apply::PreparedMutation::execute(
             &local,
             &relative,
-            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(found.clone())),
+            apply::Mutation::Create(apply::PreparedEntry::Dir(default_dir)),
             apply::DisplacedDisposition::DisposableTrash,
             None,
         )? {
             apply::TxOutcome::Ready(validated) => validated,
-            apply::TxOutcome::Diverged(_) => {
-                unreachable!("ForceInstall(Dir) never diverges")
+            apply::TxOutcome::Diverged(obs) => {
+                // Existing real directory on disk: preserve it and its children
+                // untouched, only ensuring its verified DirMetadata is indexed.
+                if let Some(existing_dir) = obs.as_meta().and_then(FileMetadata::as_dir) {
+                    return self.index_ensured_dir(checkout_id, path, existing_dir);
+                }
+                if matches!(obs, apply::ObservedEntry::NonDirAncestor) {
+                    return Err(SlaveError::Io {
+                        path: host,
+                        source: io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "cannot create directory under non-directory ancestor",
+                        ),
+                    });
+                }
+                if matches!(obs, apply::ObservedEntry::Unreadable)
+                    && !self.suppress_sidecar(checkout_id, path)
+                {
+                    return Err(self.unreadable_err(checkout_id, path)?);
+                }
+
+                // Unexpected non-directory occupant (e.g. unindexed local symlink
+                // pointing to a directory, dangling symlink, or regular file):
+                // replace with a real directory while preserving the displaced
+                // occupant as a conflict sidecar before committing the index.
+                let disposition = if self.suppress_sidecar(checkout_id, path) {
+                    apply::DisplacedDisposition::DisposableTrash
+                } else {
+                    apply::DisplacedDisposition::PreserveAsConflict {
+                        canonical_path: path.clone(),
+                    }
+                };
+                match apply::PreparedMutation::execute(
+                    &local,
+                    &relative,
+                    apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(default_dir)),
+                    disposition,
+                    None,
+                )? {
+                    apply::TxOutcome::Ready(validated) => validated,
+                    apply::TxOutcome::Diverged(_) => {
+                        unreachable!("ForceInstall(Dir) never diverges")
+                    }
+                }
             }
         };
+
+        struct EnsuredDirPlan {
+            dir_file_meta: FileMetadata,
+            need_index: bool,
+            missing_ancestors: Vec<(CanonicalPath, FileMetadata)>,
+        }
+
         let ck = self.checkout(checkout_id)?.id.clone();
-        let pre_commit = (|| -> Result<(bool, Vec<(CanonicalPath, FileMetadata)>), SlaveError> {
-            let need_index = self.meta(checkout_id, path)?.is_none();
-            let missing = if need_index {
+        let pre_commit = (|| -> Result<EnsuredDirPlan, SlaveError> {
+            if let Some(displaced) = validated.displaced() {
+                self.preserve_displaced(
+                    checkout_id,
+                    path,
+                    displaced,
+                    Some(EntryKind::Dir),
+                    ContentHash::ZERO,
+                    SidecarPolicy::AlwaysIfDiffers,
+                )?;
+            }
+            let dir_meta = meta::collect_dir_metadata(&host)
+                .map_err(SlaveError::io(&host))?
+                .unwrap_or(default_dir);
+            let dir_file_meta = dir_meta.into_file_metadata();
+            let need_index = self.meta(checkout_id, path)?.as_ref() != Some(&dir_file_meta);
+            let missing_ancestors = if need_index {
                 self.collect_missing_ancestors(checkout_id, path)?
             } else {
                 Vec::new()
             };
-            Ok((need_index, missing))
+            Ok(EnsuredDirPlan {
+                dir_file_meta,
+                need_index,
+                missing_ancestors,
+            })
         })();
-        let (need_index, missing_ancestors) = match pre_commit {
-            Ok(pair) => pair,
+        let EnsuredDirPlan {
+            dir_file_meta,
+            need_index,
+            missing_ancestors,
+        } = match pre_commit {
+            Ok(plan) => plan,
             Err(err) => {
                 if let Err(rb_err) = validated.rollback() {
                     log::error!(
@@ -356,7 +428,11 @@ impl Slave {
         };
         let (committed, ()) = match validated.commit_with(|mutation_id| {
             if !need_index {
-                debug_assert!(mutation_id.is_none());
+                if let Some(id) = mutation_id {
+                    self.store
+                        .write_batch(|batch| batch.put_committed_mutation(id))
+                        .map_err(SlaveError::index)?;
+                }
                 return Ok(());
             }
             let mut changes: Vec<index::LeafChange<'_>> =
@@ -370,7 +446,7 @@ impl Slave {
             }
             changes.push(index::LeafChange {
                 path,
-                meta: Some(&found),
+                meta: Some(&dir_file_meta),
                 last_synced: index::LastSynced::Keep,
             });
             index::commit_leaves_with_hook(
@@ -400,9 +476,43 @@ impl Slave {
             for (dir, meta) in &missing_ancestors {
                 self.invalidate_hash_for_write(checkout_id, dir, meta.is_dir());
             }
-            self.invalidate_hash_for_write(checkout_id, path, found.is_dir());
+            self.invalidate_hash_for_write(checkout_id, path, true);
         }
         committed.reclaim_with_store(&self.store)?;
+        Ok(())
+    }
+
+    fn index_ensured_dir(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        dir_meta: DirMetadata,
+    ) -> Result<(), SlaveError> {
+        let dir_file_meta = dir_meta.into_file_metadata();
+        if self.meta(checkout_id, path)?.as_ref() == Some(&dir_file_meta) {
+            return Ok(());
+        }
+        let ck = self.checkout(checkout_id)?.id.clone();
+        let missing_ancestors = self.collect_missing_ancestors(checkout_id, path)?;
+        let mut changes: Vec<index::LeafChange<'_>> =
+            Vec::with_capacity(missing_ancestors.len() + 1);
+        for (dir, meta) in &missing_ancestors {
+            changes.push(index::LeafChange {
+                path: dir,
+                meta: Some(meta),
+                last_synced: index::LastSynced::Keep,
+            });
+        }
+        changes.push(index::LeafChange {
+            path,
+            meta: Some(&dir_file_meta),
+            last_synced: index::LastSynced::Keep,
+        });
+        index::commit_leaves(&self.store, &ck, changes).map_err(SlaveError::index)?;
+        for (dir, meta) in &missing_ancestors {
+            self.invalidate_hash_for_write(checkout_id, dir, meta.is_dir());
+        }
+        self.invalidate_hash_for_write(checkout_id, path, true);
         Ok(())
     }
 

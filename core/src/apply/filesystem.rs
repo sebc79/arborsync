@@ -1309,10 +1309,11 @@ mod tests {
         meta: &FileMetadata,
         defer: Option<&mut DirSyncBatch>,
     ) -> Result<(), ApplyError> {
+        let dir_meta = meta.as_dir().expect("mkdir_live requires Dir metadata");
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
             root,
             path,
-            Mutation::ForceInstall(PreparedEntry::Dir(meta.clone())),
+            Mutation::ForceInstall(PreparedEntry::Dir(dir_meta)),
             DisplacedDisposition::DisposableTrash,
             defer,
         )?

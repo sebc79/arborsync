@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::FileNode;
-use crate::meta::{EntryKind, FileMetadata, Observation, VerifiedMetadata};
+use crate::meta::{
+    DirMetadata, FileMetadata, Observation, RegularFileMetadata, SymlinkMetadata, VerifiedMetadata,
+};
 use crate::path::{CanonicalPath, confine_host};
 use crate::storage::RedbStoreError;
 
@@ -183,30 +185,75 @@ impl ExpectedEntry {
 pub(crate) enum LiveSource<'a> {
     Bytes(&'a [u8]),
     Verified(VerifiedContent),
+}
+
+pub(crate) enum FileSource<'a> {
+    Bytes(&'a [u8]),
+    Verified(VerifiedContent),
     HostFile(&'a Path),
-    SymlinkTarget(&'a OsStr),
+}
+
+pub(crate) enum SymlinkSource<'a> {
+    Bytes(&'a [u8]),
+    Verified(VerifiedContent),
+    Target(&'a OsStr),
 }
 
 /// Prepared target entry for a filesystem mutation.
+///
+/// Each variant pairs a kind-specific content source with kind-specific
+/// metadata so mismatched entry kinds or source types are unrepresentable at
+/// compile time.
 pub(crate) enum PreparedEntry<'a> {
-    File(LiveSource<'a>, FileMetadata),
-    Symlink(LiveSource<'a>, FileMetadata),
-    Dir(FileMetadata),
+    File(FileSource<'a>, RegularFileMetadata),
+    Symlink(SymlinkSource<'a>, SymlinkMetadata),
+    Dir(DirMetadata),
     MetaOnly(FileMetadata),
 }
 
 impl<'a> PreparedEntry<'a> {
     pub(crate) fn from_source(meta: FileMetadata, source: LiveSource<'a>) -> Self {
-        match meta.kind() {
-            EntryKind::File => Self::File(source, meta),
-            EntryKind::Symlink => Self::Symlink(source, meta),
-            EntryKind::Dir => Self::Dir(meta),
+        match meta {
+            FileMetadata::File {
+                size,
+                mtime_ns,
+                mode,
+                content_hash,
+            } => {
+                let file_source = match source {
+                    LiveSource::Bytes(bytes) => FileSource::Bytes(bytes),
+                    LiveSource::Verified(verified) => FileSource::Verified(verified),
+                };
+                Self::File(
+                    file_source,
+                    RegularFileMetadata::new(size, mtime_ns, mode, content_hash),
+                )
+            }
+            FileMetadata::Symlink {
+                size,
+                mtime_ns,
+                content_hash,
+                ..
+            } => {
+                let sym_source = match source {
+                    LiveSource::Bytes(bytes) => SymlinkSource::Bytes(bytes),
+                    LiveSource::Verified(verified) => SymlinkSource::Verified(verified),
+                };
+                Self::Symlink(
+                    sym_source,
+                    SymlinkMetadata::new(size, mtime_ns, content_hash),
+                )
+            }
+            FileMetadata::Dir { mtime_ns, mode } => Self::Dir(DirMetadata::new(mtime_ns, mode)),
         }
     }
 
-    pub(crate) fn meta(&self) -> &FileMetadata {
+    pub(crate) fn file_metadata(&self) -> FileMetadata {
         match self {
-            Self::File(_, m) | Self::Symlink(_, m) | Self::Dir(m) | Self::MetaOnly(m) => m,
+            Self::File(_, m) => m.into_file_metadata(),
+            Self::Symlink(_, m) => m.into_file_metadata(),
+            Self::Dir(m) => m.into_file_metadata(),
+            Self::MetaOnly(m) => m.clone(),
         }
     }
 }
@@ -255,6 +302,13 @@ impl ObservedEntry {
             Observation::Absent => Self::Absent,
             Observation::Present(meta) => Self::Present(meta),
             Observation::Unreadable => Self::Unreadable,
+        }
+    }
+
+    pub fn as_meta(&self) -> Option<&FileMetadata> {
+        match self {
+            Self::Present(meta) | Self::NonEmptyDir(meta) => Some(meta.as_meta()),
+            Self::Absent | Self::NonDirAncestor | Self::Unreadable => None,
         }
     }
 

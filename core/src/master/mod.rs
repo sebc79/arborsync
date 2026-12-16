@@ -945,28 +945,30 @@ impl Master {
             }
         }
 
-        if meta_only_update || new.is_dir() {
-            self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
-            let mutation = if meta_only_update {
-                apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone()))
-            } else {
-                match &authority {
-                    WriteAuthority::SteadyCas { basis: None } => {
-                        apply::Mutation::Create(apply::PreparedEntry::Dir(new.clone()))
-                    }
-                    WriteAuthority::SteadyCas { basis: Some(_) } => apply::Mutation::Replace {
-                        expected: apply::ExpectedEntry::from_meta(
-                            current
-                                .as_ref()
-                                .expect("SteadyCas replace has indexed current"),
-                        ),
-                        new: apply::PreparedEntry::Dir(new.clone()),
-                    },
-                    WriteAuthority::Recovery { .. } => {
-                        apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(new.clone()))
-                    }
+        let dir_or_meta_mutation = if meta_only_update {
+            Some(apply::Mutation::ForceInstall(
+                apply::PreparedEntry::MetaOnly(new.clone()),
+            ))
+        } else {
+            new.as_dir().map(|dir_meta| match &authority {
+                WriteAuthority::SteadyCas { basis: None } => {
+                    apply::Mutation::Create(apply::PreparedEntry::Dir(dir_meta))
                 }
-            };
+                WriteAuthority::SteadyCas { basis: Some(_) } => apply::Mutation::Replace {
+                    expected: apply::ExpectedEntry::from_meta(
+                        current
+                            .as_ref()
+                            .expect("SteadyCas replace has indexed current"),
+                    ),
+                    new: apply::PreparedEntry::Dir(dir_meta),
+                },
+                WriteAuthority::Recovery { .. } => {
+                    apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(dir_meta))
+                }
+            })
+        };
+        if let Some(mutation) = dir_or_meta_mutation {
+            self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
             let disposition = match &authority {
                 WriteAuthority::SteadyCas { .. } => apply::DisplacedDisposition::RestoreIfMissing,
                 WriteAuthority::Recovery { .. } => apply::DisplacedDisposition::DisposableTrash,

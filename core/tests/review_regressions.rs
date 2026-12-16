@@ -5716,3 +5716,170 @@ fn master_active_recovery_large_batch_scales_linearly() {
         b"sibling-zero"
     );
 }
+
+#[test]
+fn reconcile_local_link_to_dir() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    fs::create_dir_all(root.join("folder")).unwrap();
+    fs::write(root.join("folder/inside.txt"), b"keep-folder-intact").unwrap();
+    std::os::unix::fs::symlink("folder", &host).unwrap();
+
+    let reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let idx = a.meta("src", &p(P)).unwrap();
+    let conflicts: Vec<_> = fs::read_dir(root.join(".arborsync-conflicts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        !conflicts.is_empty(),
+        "expected conflict sidecar for displaced symlink (reply={reply:?})"
+    );
+    let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(b"folder"));
+    assert!(
+        sidecar.exists(),
+        "expected symlink target sidecar at {}",
+        sidecar.display()
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), b"folder");
+    assert!(
+        idx.as_ref().unwrap().is_dir(),
+        "index must record a dir, got {idx:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir(), "disk must hold a real dir");
+    assert!(!disk_md.file_type().is_symlink(), "disk must not remain a symlink");
+    assert!(root.join("folder").is_dir());
+    assert_eq!(
+        fs::read(root.join("folder/inside.txt")).unwrap(),
+        b"keep-folder-intact"
+    );
+}
+
+#[test]
+fn reconcile_local_regular_file_at_master_dir_preserves_conflict() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    let original = b"unindexed local file content";
+    fs::write(&host, original).unwrap();
+
+    let _reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(original));
+    assert!(
+        sidecar.exists(),
+        "expected regular file sidecar at {}",
+        sidecar.display()
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), original);
+    let idx = a.meta("src", &p(P)).unwrap();
+    assert!(
+        idx.as_ref().unwrap().is_dir(),
+        "index must record a dir, got {idx:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir(), "disk must hold a real dir");
+}
+
+#[test]
+fn reconcile_local_dangling_symlink_at_master_dir_preserves_conflict() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    let target = "does-not-exist-anywhere";
+    std::os::unix::fs::symlink(target, &host).unwrap();
+
+    let _reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(target.as_bytes()));
+    assert!(
+        sidecar.exists(),
+        "expected dangling symlink sidecar at {}",
+        sidecar.display()
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), target.as_bytes());
+    let idx = a.meta("src", &p(P)).unwrap();
+    assert!(
+        idx.as_ref().unwrap().is_dir(),
+        "index must record a dir, got {idx:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir(), "disk must hold a real dir");
+    assert!(!disk_md.file_type().is_symlink());
+}
+
+#[test]
+fn reconcile_existing_unindexed_local_dir_preserved_without_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    fs::create_dir_all(&host).unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(host.join("keep.txt"), b"local-child-data").unwrap();
+
+    let _reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let conflicts: Vec<_> = fs::read_dir(root.join(".arborsync-conflicts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        conflicts.is_empty(),
+        "existing real dir must not produce conflict sidecars, got {conflicts:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir());
+    assert_eq!(disk_md.permissions().mode() & 0o7777, 0o750);
+    assert_eq!(
+        fs::read(host.join("keep.txt")).unwrap(),
+        b"local-child-data"
+    );
+    let idx = a.meta("src", &p(P)).unwrap().expect("dir must be indexed");
+    assert!(idx.is_dir(), "index must record a dir, got {idx:?}");
+    assert_eq!(idx.mode() & 0o7777, 0o750);
+}

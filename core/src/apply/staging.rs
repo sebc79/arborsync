@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::hash::ContentHash;
-use crate::meta::{self, EntryKind, FileMetadata, hash_bytes};
+use crate::meta::{self, EntryKind, RegularFileMetadata, SymlinkMetadata, hash_bytes};
 use crate::path::CanonicalPath;
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
@@ -14,7 +14,7 @@ use super::filesystem::{
     file_time, open_new_nofollow, open_nofollow_nonblock, remove_path_tree, set_symlink_mtime,
     tmp_path,
 };
-use super::{ApplyError, LiveSource, PreparedEntry, at};
+use super::{ApplyError, FileSource, SymlinkSource, at};
 
 /// Maximum symlink target size staged inline in RAM to avoid writing/fsyncing/re-reading
 /// a throwaway temp file during bulk verification.
@@ -468,26 +468,24 @@ fn verify_size_and_hash(
     Ok(())
 }
 
+pub(super) enum StageableEntry<'a> {
+    File(FileSource<'a>, RegularFileMetadata),
+    Symlink(SymlinkSource<'a>, SymlinkMetadata),
+    Dir,
+}
+
 pub(super) fn stage_prepared(
     root: &Path,
-    entry: PreparedEntry<'_>,
+    entry: StageableEntry<'_>,
 ) -> Result<StagedEntry, ApplyError> {
     match entry {
-        PreparedEntry::File(source, meta) => {
-            let FileMetadata::File {
-                size,
-                content_hash,
-                mode,
-                mtime_ns,
-            } = meta
-            else {
-                return Err(at(root)(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "PreparedEntry::File requires FileMetadata::File",
-                )));
-            };
+        StageableEntry::File(source, meta) => {
+            let size = meta.size();
+            let content_hash = meta.content_hash();
+            let mode = meta.mode();
+            let mtime_ns = meta.mtime_ns();
             let tmp = match source {
-                LiveSource::Bytes(bytes) => {
+                FileSource::Bytes(bytes) => {
                     check_size(bytes.len() as u64, size)?;
                     let mut stage = BulkStage::create(root)?;
                     stage.write_all(bytes).map_err(at(stage.path()))?;
@@ -497,7 +495,7 @@ pub(super) fn stage_prepared(
                         VerifiedBacking::Bytes(_) => unreachable!(),
                     }
                 }
-                LiveSource::Verified(mut verified) => {
+                FileSource::Verified(mut verified) => {
                     verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
                     match &mut verified.backing {
                         VerifiedBacking::File(tmp) => tmp.take(),
@@ -509,18 +507,12 @@ pub(super) fn stage_prepared(
                         }
                     }
                 }
-                LiveSource::HostFile(src_host) => {
+                FileSource::HostFile(src_host) => {
                     let mut src = open_nofollow_nonblock(src_host).map_err(at(src_host))?;
                     let mut stage = BulkStage::open(root, false)?;
                     io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
                     stage.sync()?;
                     stage.tmp.take()
-                }
-                LiveSource::SymlinkTarget(_) => {
-                    return Err(at(root)(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "mismatched live source for regular file",
-                    )));
                 }
             };
             fs::set_permissions(tmp.path(), Permissions::from_mode(mode & 0o7777))
@@ -528,35 +520,20 @@ pub(super) fn stage_prepared(
             filetime::set_file_mtime(tmp.path(), file_time(mtime_ns)).map_err(at(tmp.path()))?;
             Ok(StagedEntry(tmp.into_path()))
         }
-        PreparedEntry::Symlink(source, meta) => {
-            let FileMetadata::Symlink {
-                size,
-                content_hash,
-                mtime_ns,
-                ..
-            } = meta
-            else {
-                return Err(at(root)(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "PreparedEntry::Symlink requires FileMetadata::Symlink",
-                )));
-            };
+        StageableEntry::Symlink(source, meta) => {
+            let size = meta.size();
+            let content_hash = meta.content_hash();
+            let mtime_ns = meta.mtime_ns();
             let target_bytes: Vec<u8> = match source {
-                LiveSource::Bytes(bytes) => {
+                SymlinkSource::Bytes(bytes) => {
                     verify_size_and_hash(bytes.len() as u64, hash_bytes(bytes), size, content_hash)?;
                     bytes.to_vec()
                 }
-                LiveSource::Verified(verified) => {
+                SymlinkSource::Verified(verified) => {
                     verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
                     verified.into_bytes()?
                 }
-                LiveSource::SymlinkTarget(link_target) => link_target.as_bytes().to_vec(),
-                LiveSource::HostFile(_) => {
-                    return Err(at(root)(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "mismatched live source for symlink",
-                    )));
-                }
+                SymlinkSource::Target(link_target) => link_target.as_bytes().to_vec(),
             };
             let tmp = StagedEntry(tmp_path(root, "sym-")?);
             std::os::unix::fs::symlink(OsStr::from_bytes(&target_bytes), tmp.path())
@@ -564,7 +541,7 @@ pub(super) fn stage_prepared(
             set_symlink_mtime(tmp.path(), mtime_ns)?;
             Ok(tmp)
         }
-        PreparedEntry::Dir(_) => {
+        StageableEntry::Dir => {
             // Stage with 0o700 so moving across parents (updating `..`) succeeds even
             // if the target directory mode is 0o555 or 0o000; final mode/mtime are
             // applied at `target` right after installation.
@@ -574,10 +551,6 @@ pub(super) fn stage_prepared(
                 .map_err(at(tmp.path()))?;
             Ok(tmp)
         }
-        PreparedEntry::MetaOnly(_) => Err(at(root)(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cannot stage MetaOnly entry",
-        ))),
     }
 }
 
@@ -587,7 +560,10 @@ mod tests {
 
     use super::*;
     use crate::apply::test_helpers::atomic_put;
-    use crate::apply::{DisplacedDisposition, Mutation, PreparedMutation, TxOutcome};
+    use crate::apply::{
+        DisplacedDisposition, LiveSource, Mutation, PreparedEntry, PreparedMutation, TxOutcome,
+    };
+    use crate::meta::FileMetadata;
     use crate::path::RESERVED_TMP;
 
     fn install_verified(

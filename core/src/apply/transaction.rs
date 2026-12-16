@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::meta::{self, FileMetadata, Observation, VerifiedMetadata};
+use crate::meta::{self, DirMetadata, FileMetadata, Observation, VerifiedMetadata};
 use crate::path::CanonicalPath;
 use crate::storage::{MutationId, RedbStorage};
 
@@ -19,7 +19,7 @@ use super::filesystem::{
     restore_entry_meta, set_symlink_mtime, sync_dir, sync_parent, widen_parent,
 };
 use super::rollback::{RollbackPlan, TargetIdentity, execute_rollback};
-use super::staging::{StagedEntry, stage_prepared};
+use super::staging::{StageableEntry, StagedEntry, stage_prepared};
 use super::{
     ApplyError, ExpectedEntry, Mutation, ObservedEntry, PreparedEntry, RollbackError,
     apply_err_into_io, at, host_in_root,
@@ -40,7 +40,7 @@ pub(crate) enum RenameOutcome<T> {
 
 enum PreparedAction {
     CreateDir {
-        meta: FileMetadata,
+        meta: DirMetadata,
     },
     CreateLeaf {
         staged: StagedEntry,
@@ -61,10 +61,10 @@ enum PreparedAction {
         pre_verified: VerifiedMetadata,
     },
     ForceRootDir {
-        meta: FileMetadata,
+        meta: DirMetadata,
     },
     ForceInstallDir {
-        meta: FileMetadata,
+        meta: DirMetadata,
     },
     ForceInstallLeaf {
         staged: StagedEntry,
@@ -320,12 +320,13 @@ fn observe_for_divergence(target: &Path) -> Result<ObservedEntry, ApplyError> {
 
 fn finish_applied(
     target: &Path,
-    new_dir_meta: Option<&FileMetadata>,
+    new_dir_meta: Option<DirMetadata>,
     defer: Option<&mut DirSyncBatch>,
     mut applied: AppliedMutation,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
     if let Some(meta) = new_dir_meta {
-        if let Err(err) = apply_mode_and_mtime(target, meta) {
+        let dir_file_meta = meta.into_file_metadata();
+        if let Err(err) = apply_mode_and_mtime(target, &dir_file_meta) {
             if let Err(rb_err) = applied.rollback() {
                 log::error!("rollback failed after apply_mode_and_mtime error ({err}): {rb_err}");
             }
@@ -542,9 +543,16 @@ impl PreparedMutation {
                 }
                 match entry {
                     PreparedEntry::Dir(meta) => PreparedAction::CreateDir { meta },
-                    PreparedEntry::File(..) | PreparedEntry::Symlink(..) => {
-                        let new_meta = entry.meta().clone();
-                        let staged = stage_prepared(root, entry)?;
+                    PreparedEntry::File(source, meta) => {
+                        let new_meta = meta.into_file_metadata();
+                        let staged = stage_prepared(root, StageableEntry::File(source, meta))?;
+                        let (staged_id, _) = TargetIdentity::for_staged(staged.path(), &new_meta)
+                            .map_err(at(staged.path()))?;
+                        PreparedAction::CreateLeaf { staged, staged_id }
+                    }
+                    PreparedEntry::Symlink(source, meta) => {
+                        let new_meta = meta.into_file_metadata();
+                        let staged = stage_prepared(root, StageableEntry::Symlink(source, meta))?;
                         let (staged_id, _) = TargetIdentity::for_staged(staged.path(), &new_meta)
                             .map_err(at(staged.path()))?;
                         PreparedAction::CreateLeaf { staged, staged_id }
@@ -561,7 +569,7 @@ impl PreparedMutation {
                 } else if path.as_str() == "/" {
                     match new {
                         PreparedEntry::Dir(meta) => PreparedAction::MetaInPlace {
-                            meta,
+                            meta: meta.into_file_metadata(),
                             expected: Some(expected),
                         },
                         _ => return Err(ApplyError::EscapesRoot),
@@ -571,7 +579,7 @@ impl PreparedMutation {
                         unreachable!()
                     };
                     PreparedAction::MetaInPlace {
-                        meta,
+                        meta: meta.into_file_metadata(),
                         expected: Some(expected),
                     }
                 } else {
@@ -589,8 +597,16 @@ impl PreparedMutation {
                             pre_verified,
                         )));
                     }
-                    let new_meta = new.meta().clone();
-                    let staged = stage_prepared(root, new)?;
+                    let new_meta = new.file_metadata();
+                    let stageable = match new {
+                        PreparedEntry::File(source, meta) => StageableEntry::File(source, meta),
+                        PreparedEntry::Symlink(source, meta) => {
+                            StageableEntry::Symlink(source, meta)
+                        }
+                        PreparedEntry::Dir(_) => StageableEntry::Dir,
+                        PreparedEntry::MetaOnly(_) => unreachable!(),
+                    };
+                    let staged = stage_prepared(root, stageable)?;
                     PreparedAction::Replace {
                         expected,
                         staged,
@@ -625,9 +641,21 @@ impl PreparedMutation {
                 }
                 _ if path.as_str() == "/" => return Err(ApplyError::EscapesRoot),
                 PreparedEntry::Dir(meta) => PreparedAction::ForceInstallDir { meta },
-                PreparedEntry::File(..) | PreparedEntry::Symlink(..) => {
-                    let new_meta = entry.meta().clone();
-                    let staged = stage_prepared(root, entry)?;
+                PreparedEntry::File(source, meta) => {
+                    let new_meta = meta.into_file_metadata();
+                    let staged = stage_prepared(root, StageableEntry::File(source, meta))?;
+                    let (staged_id, staged_meta) =
+                        TargetIdentity::for_staged(staged.path(), &new_meta)
+                            .map_err(at(staged.path()))?;
+                    PreparedAction::ForceInstallLeaf {
+                        staged,
+                        staged_id,
+                        staged_meta,
+                    }
+                }
+                PreparedEntry::Symlink(source, meta) => {
+                    let new_meta = meta.into_file_metadata();
+                    let staged = stage_prepared(root, StageableEntry::Symlink(source, meta))?;
                     let (staged_id, staged_meta) =
                         TargetIdentity::for_staged(staged.path(), &new_meta)
                             .map_err(at(staged.path()))?;
@@ -717,8 +745,9 @@ impl PreparedMutation {
                 defer,
             ),
             PreparedAction::ForceRootDir { meta } => {
+                let dir_file_meta = meta.into_file_metadata();
                 create_dir_all_with_mode(&target, meta.mode() & 0o7777, defer)?;
-                apply_mode_and_mtime(&target, &meta)?;
+                apply_mode_and_mtime(&target, &dir_file_meta)?;
                 Ok(TxOutcome::Ready(AppliedMutation {
                     displaced: None,
                     rollback: RollbackPlan::None,
@@ -809,7 +838,7 @@ fn apply_create_dir(
     root: &Path,
     target_rel: &CanonicalPath,
     target: PathBuf,
-    meta: FileMetadata,
+    meta: DirMetadata,
     disposition: &DisplacedDisposition,
     mut defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
@@ -839,7 +868,7 @@ fn apply_create_dir(
                 },
                 check: PostApplyCheck::None,
             };
-            finish_applied(&target, Some(&meta), defer, applied)
+            finish_applied(&target, Some(meta), defer, applied)
         }
         Err(err) if is_exists_err(&err) => {
             cleanup_empty_parents(&created_parents);
@@ -920,8 +949,8 @@ fn apply_replace(
     disposition: &DisplacedDisposition,
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
-    let new_is_dir = new_meta.is_dir();
-    let dir_meta = new_is_dir.then_some(&new_meta);
+    let dir_meta = new_meta.as_dir();
+    let new_is_dir = dir_meta.is_some();
     let _widen = widen_parent(&target)?;
 
     match try_swap_with_record(
@@ -1106,7 +1135,7 @@ fn install_over_moved_displaced(
     mut staged: StagedEntry,
     staged_id: TargetIdentity,
     staged_meta: &FileMetadata,
-    dir_meta: Option<&FileMetadata>,
+    dir_meta: Option<DirMetadata>,
     disposition: &DisplacedDisposition,
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
@@ -1146,10 +1175,11 @@ fn apply_force_install_dir(
     root: &Path,
     target_rel: &CanonicalPath,
     target: PathBuf,
-    meta: FileMetadata,
+    meta: DirMetadata,
     disposition: &DisplacedDisposition,
     mut defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    let dir_file_meta = meta.into_file_metadata();
     let created_parents = match ensure_mutation_parents(&target, defer.as_deref_mut(), true)? {
         Ok(dirs) => dirs,
         Err(()) => unreachable!("error_on_non_dir=true"),
@@ -1158,7 +1188,7 @@ fn apply_force_install_dir(
         match fs::symlink_metadata(&target) {
             Ok(md) if md.file_type().is_dir() => {
                 let orig = FileMetadata::directory(mtime_ns_from_md(&md), md.mode());
-                apply_mode_and_mtime(&target, &meta)?;
+                apply_mode_and_mtime(&target, &dir_file_meta)?;
                 let post_md = fs::symlink_metadata(&target).unwrap_or(md);
                 let installed = TargetIdentity::from_metadata_and_expected(
                     &post_md,
@@ -1180,11 +1210,11 @@ fn apply_force_install_dir(
                 }));
             }
             Ok(_) => {
-                let staged = stage_prepared(root, PreparedEntry::Dir(meta.clone()))?;
+                let staged = stage_prepared(root, StageableEntry::Dir)?;
                 let _widen = widen_parent(&target)?;
                 match try_swap_with_record(
                     staged,
-                    &meta,
+                    &dir_file_meta,
                     None,
                     &target,
                     root,
@@ -1204,7 +1234,7 @@ fn apply_force_install_dir(
                             },
                             check: PostApplyCheck::None,
                         };
-                        return finish_applied(&target, Some(&meta), defer, applied);
+                        return finish_applied(&target, Some(meta), defer, applied);
                     }
                     SwapOutcome::Unsupported(staged, staged_id) => {
                         return install_over_moved_displaced(
@@ -1213,8 +1243,8 @@ fn apply_force_install_dir(
                             target,
                             staged,
                             staged_id,
-                            &meta,
-                            Some(&meta),
+                            &dir_file_meta,
+                            Some(meta),
                             disposition,
                             defer,
                         );
@@ -1249,7 +1279,7 @@ fn apply_force_install_dir(
                             },
                             check: PostApplyCheck::None,
                         };
-                        return finish_applied(&target, Some(&meta), defer, applied);
+                        return finish_applied(&target, Some(meta), defer, applied);
                     }
                     Err(create_err) if is_exists_err(&create_err) && attempt < 3 => continue,
                     Err(create_err) => {
@@ -1785,9 +1815,9 @@ mod tests {
     use crate::apply::filesystem::rename_noreplace_with_os;
     use crate::apply::test_helpers::{atomic_put, remove_live, replace_live};
     use crate::apply::{
-        LiveSource, RootRole, prepare_root, prepare_slave_root, write_sidecar_hashed,
+        FileSource, RootRole, prepare_root, prepare_slave_root, write_sidecar_hashed,
     };
-    use crate::meta::{EntryKind, hash_bytes};
+    use crate::meta::{EntryKind, RegularFileMetadata, hash_bytes};
     use crate::path::conflict_sidecar_path;
 
     #[test]
@@ -1888,7 +1918,7 @@ mod tests {
         fs::write(&existing, b"local").unwrap();
 
         let incoming = b"incoming";
-        let meta = FileMetadata::file(
+        let meta = RegularFileMetadata::new(
             incoming.len() as u64,
             1_700_000_000_000,
             0o100644,
@@ -1897,7 +1927,7 @@ mod tests {
         let res = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/src/x").unwrap(),
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(incoming), meta)),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(incoming), meta)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -1914,7 +1944,7 @@ mod tests {
         let under_file = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/src/x/child").unwrap(),
-            Mutation::Create(PreparedEntry::Dir(FileMetadata::directory(
+            Mutation::Create(PreparedEntry::Dir(DirMetadata::new(
                 1_700_000_000_000,
                 0o040755,
             ))),
@@ -1934,12 +1964,17 @@ mod tests {
         let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
 
         let v1 = b"abc";
-        let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let m1 = RegularFileMetadata::new(
+            v1.len() as u64,
+            1_700_000_000_000,
+            0o100644,
+            hash_bytes(v1),
+        );
         let path = CanonicalPath::parse("/f.txt").unwrap();
         let TxOutcome::Ready(created) = PreparedMutation::execute(
             &root,
             &path,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1.clone())),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(v1), m1)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -1961,13 +1996,20 @@ mod tests {
 
         // Conditional Replace expecting v1 must diverge and preserve "xyz".
         let v2 = b"new-content";
-        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_000_001, 0o100644, hash_bytes(v2));
+        let m2 = RegularFileMetadata::new(
+            v2.len() as u64,
+            1_700_000_000_001,
+            0o100644,
+            hash_bytes(v2),
+        );
         let res = PreparedMutation::execute(
             &root,
             &path,
             Mutation::Replace {
-                expected: ExpectedEntry::ExactNode(crate::merkle::file_node(&m1)),
-                new: PreparedEntry::File(LiveSource::Bytes(v2), m2.clone()),
+                expected: ExpectedEntry::ExactNode(crate::merkle::file_node(
+                    &m1.into_file_metadata(),
+                )),
+                new: PreparedEntry::File(FileSource::Bytes(v2), m2),
             },
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1988,7 +2030,7 @@ mod tests {
             &path,
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(actual.as_meta()),
-                new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
+                new: PreparedEntry::File(FileSource::Bytes(v2), m2),
             },
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -2010,12 +2052,13 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
 
-        let d_meta = FileMetadata::directory(1_700_000_000_000, 0o040755);
+        let d_dir = DirMetadata::new(1_700_000_000_000, 0o040755);
+        let d_meta = d_dir.into_file_metadata();
         let d_path = CanonicalPath::parse("/d").unwrap();
         let TxOutcome::Ready(created_d) = PreparedMutation::execute(
             &root,
             &d_path,
-            Mutation::Create(PreparedEntry::Dir(d_meta.clone())),
+            Mutation::Create(PreparedEntry::Dir(d_dir)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -2065,12 +2108,13 @@ mod tests {
         assert!(root.join("d").is_dir());
 
         // Conditional rename refuses to overwrite an existing destination.
-        let a_meta = FileMetadata::file(1, 1_700_000_000_000, 0o100644, hash_bytes(b"a"));
-        let b_meta = FileMetadata::file(1, 1_700_000_000_000, 0o100644, hash_bytes(b"b"));
+        let a_file = RegularFileMetadata::new(1, 1_700_000_000_000, 0o100644, hash_bytes(b"a"));
+        let a_meta = a_file.into_file_metadata();
+        let b_file = RegularFileMetadata::new(1, 1_700_000_000_000, 0o100644, hash_bytes(b"b"));
         let TxOutcome::Ready(ca) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/a").unwrap(),
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"a"), a_meta.clone())),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(b"a"), a_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -2085,7 +2129,7 @@ mod tests {
         let TxOutcome::Ready(cb) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/b").unwrap(),
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"b"), b_meta)),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(b"b"), b_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -2142,7 +2186,7 @@ mod tests {
         let host = root.join("item.txt");
         fs::write(&host, b"old").unwrap();
         let new_bytes = b"new";
-        let new_meta = FileMetadata::file(
+        let new_meta = RegularFileMetadata::new(
             new_bytes.len() as u64,
             1_700_000_010_000,
             0o100644,
@@ -2152,7 +2196,7 @@ mod tests {
             &root,
             &CanonicalPath::parse("/item.txt").unwrap(),
             Mutation::ForceInstall(PreparedEntry::File(
-                LiveSource::Bytes(new_bytes),
+                FileSource::Bytes(new_bytes),
                 new_meta,
             )),
             DisplacedDisposition::PreserveAsConflict {
@@ -2240,11 +2284,16 @@ mod tests {
         let path = CanonicalPath::parse("/doc.txt").unwrap();
         let host = root.join("doc.txt");
         let v1 = b"version-one";
-        let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let m1 = RegularFileMetadata::new(
+            v1.len() as u64,
+            1_700_000_000_000,
+            0o100644,
+            hash_bytes(v1),
+        );
         let TxOutcome::Ready(seed) = PreparedMutation::execute(
             &root,
             &path,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1)),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(v1), m1)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -2261,13 +2310,18 @@ mod tests {
         // 1. When `db_commit` returns `Err`, `commit_with` automatically rolls back
         //    the filesystem mutation and restores `v1` without leaving displaced files.
         let v2 = b"version-two";
-        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
+        let m2 = RegularFileMetadata::new(
+            v2.len() as u64,
+            1_700_000_001_000,
+            0o100644,
+            hash_bytes(v2),
+        );
         let TxOutcome::Ready(validated_err) = PreparedMutation::execute(
             &root,
             &path,
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(live_v1.as_meta()),
-                new: PreparedEntry::File(LiveSource::Bytes(v2), m2.clone()),
+                new: PreparedEntry::File(FileSource::Bytes(v2), m2),
             },
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -2300,7 +2354,7 @@ mod tests {
             &path,
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(live_v1_after_rb.as_meta()),
-                new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
+                new: PreparedEntry::File(FileSource::Bytes(v2), m2),
             },
             DisplacedDisposition::RestoreIfMissing,
             None,

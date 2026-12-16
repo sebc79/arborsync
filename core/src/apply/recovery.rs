@@ -1239,10 +1239,10 @@ mod tests {
     use super::*;
     use crate::apply::displacement::displaced_dir_for;
     use crate::apply::{
-        LiveSource, Mutation, PreparedEntry, PreparedMutation, TxOutcome,
+        FileSource, Mutation, PreparedEntry, PreparedMutation, TxOutcome,
         write_test_displaced_record_v2,
     };
-    use crate::meta::hash_bytes;
+    use crate::meta::{RegularFileMetadata, hash_bytes};
     use crate::path::{CanonicalPath, conflict_sidecar_path};
     use crate::storage::MutationId;
 
@@ -1256,7 +1256,7 @@ mod tests {
         let local_bytes = b"precious-unsynced-file";
         fs::write(root.join("note.txt"), local_bytes).unwrap();
         let remote_bytes = b"incoming-master-file";
-        let remote_meta = FileMetadata::file(
+        let remote_meta = RegularFileMetadata::new(
             remote_bytes.len() as u64,
             1_700_000_001_000,
             0o100644,
@@ -1266,7 +1266,7 @@ mod tests {
             &root,
             &CanonicalPath::parse("/note.txt").unwrap(),
             Mutation::ForceInstall(PreparedEntry::File(
-                LiveSource::Bytes(remote_bytes),
+                FileSource::Bytes(remote_bytes),
                 remote_meta,
             )),
             DisplacedDisposition::PreserveAsConflict {
@@ -1293,7 +1293,7 @@ mod tests {
         fs::write(root.join("pkg/sub/b.txt"), b"dir-file-b").unwrap();
         symlink("../target", root.join("pkg/link")).unwrap();
         let replacement = b"file-replacing-dir";
-        let rep_meta = FileMetadata::file(
+        let rep_meta = RegularFileMetadata::new(
             replacement.len() as u64,
             1_700_000_002_000,
             0o100644,
@@ -1303,7 +1303,7 @@ mod tests {
             &root,
             &CanonicalPath::parse("/pkg").unwrap(),
             Mutation::ForceInstall(PreparedEntry::File(
-                LiveSource::Bytes(replacement),
+                FileSource::Bytes(replacement),
                 rep_meta,
             )),
             DisplacedDisposition::PreserveAsConflict {
@@ -1429,7 +1429,7 @@ mod tests {
         let host = root.join("locked.txt");
         fs::write(&host, local_bytes).unwrap();
         let incoming = b"incoming";
-        let meta = FileMetadata::file(
+        let meta = RegularFileMetadata::new(
             incoming.len() as u64,
             1_700_000_020_000,
             0o100644,
@@ -1438,7 +1438,7 @@ mod tests {
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/locked.txt").unwrap(),
-            Mutation::ForceInstall(PreparedEntry::File(LiveSource::Bytes(incoming), meta)),
+            Mutation::ForceInstall(PreparedEntry::File(FileSource::Bytes(incoming), meta)),
             DisplacedDisposition::PreserveAsConflict {
                 canonical_path: CanonicalPath::parse("/src/locked.txt").unwrap(),
             },

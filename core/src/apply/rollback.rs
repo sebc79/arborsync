@@ -965,10 +965,10 @@ mod tests {
     use super::*;
     use crate::apply::displacement::{displaced_dir_for, retained_dir_for};
     use crate::apply::{
-        DisplacedDisposition, LiveSource, Mutation, PreparedEntry, PreparedMutation,
+        DisplacedDisposition, FileSource, Mutation, PreparedEntry, PreparedMutation,
         PreparedRename, RenameOutcome, RootRole, TxOutcome, prepare_root, prepare_slave_root,
     };
-    use crate::meta::hash_bytes;
+    use crate::meta::{RegularFileMetadata, hash_bytes};
     use crate::path::{CanonicalPath, RESERVED_TMP, conflict_sidecar_path};
 
     #[test]
@@ -981,11 +981,16 @@ mod tests {
         fs::write(&host, v1).unwrap();
 
         let v2 = b"installed-v2";
-        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
+        let m2 = RegularFileMetadata::new(
+            v2.len() as u64,
+            1_700_000_001_000,
+            0o100644,
+            hash_bytes(v2),
+        );
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/doc.txt").unwrap(),
-            Mutation::ForceInstall(PreparedEntry::File(LiveSource::Bytes(v2), m2)),
+            Mutation::ForceInstall(PreparedEntry::File(FileSource::Bytes(v2), m2)),
             DisplacedDisposition::PreserveAsConflict {
                 canonical_path: CanonicalPath::parse("/src/doc.txt").unwrap(),
             },
@@ -1045,11 +1050,17 @@ mod tests {
         let f_path = CanonicalPath::parse("/doc.txt").unwrap();
         let f_host = root.join("doc.txt");
         let v1 = b"original-v1";
-        let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let m1_file = RegularFileMetadata::new(
+            v1.len() as u64,
+            1_700_000_000_000,
+            0o100644,
+            hash_bytes(v1),
+        );
+        let m1 = m1_file.into_file_metadata();
         let TxOutcome::Ready(seed) = PreparedMutation::execute(
             &root,
             &f_path,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1.clone())),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(v1), m1_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -1063,13 +1074,18 @@ mod tests {
             .unwrap();
 
         let v2 = b"installed-v2";
-        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
+        let m2 = RegularFileMetadata::new(
+            v2.len() as u64,
+            1_700_000_001_000,
+            0o100644,
+            hash_bytes(v2),
+        );
         let TxOutcome::Ready(validated_replace) = PreparedMutation::execute(
             &root,
             &f_path,
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(&m1),
-                new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
+                new: PreparedEntry::File(FileSource::Bytes(v2), m2),
             },
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1128,7 +1144,7 @@ mod tests {
         let c_path = CanonicalPath::parse("/created.txt").unwrap();
         let c_host = root.join("created.txt");
         let c_bytes = b"created-abc";
-        let c_meta = FileMetadata::file(
+        let c_meta = RegularFileMetadata::new(
             c_bytes.len() as u64,
             1_700_000_002_000,
             0o100644,
@@ -1137,7 +1153,7 @@ mod tests {
         let TxOutcome::Ready(validated_create) = PreparedMutation::execute(
             &root,
             &c_path,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(c_bytes), c_meta)),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(c_bytes), c_meta)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -1175,16 +1191,17 @@ mod tests {
         let r_from = CanonicalPath::parse("/r_from.txt").unwrap();
         let r_to = CanonicalPath::parse("/r_to.txt").unwrap();
         let r_bytes = b"rename-orig";
-        let r_meta = FileMetadata::file(
+        let r_file = RegularFileMetadata::new(
             r_bytes.len() as u64,
             1_700_000_003_000,
             0o100644,
             hash_bytes(r_bytes),
         );
+        let r_meta = r_file.into_file_metadata();
         let TxOutcome::Ready(seed_r) = PreparedMutation::execute(
             &root,
             &r_from,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(r_bytes), r_meta.clone())),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(r_bytes), r_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -1247,11 +1264,17 @@ mod tests {
         //    and replace `root/src` with a symlink pointing outside root.
         let p_rep = CanonicalPath::parse("/src/rep.txt").unwrap();
         let v1 = b"rep-orig-v1";
-        let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let m1_file = RegularFileMetadata::new(
+            v1.len() as u64,
+            1_700_000_000_000,
+            0o100644,
+            hash_bytes(v1),
+        );
+        let m1 = m1_file.into_file_metadata();
         let TxOutcome::Ready(seed) = PreparedMutation::execute(
             &root,
             &p_rep,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1.clone())),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(v1), m1_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -1265,13 +1288,18 @@ mod tests {
             .unwrap();
 
         let v2 = b"rep-new-v2";
-        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
+        let m2 = RegularFileMetadata::new(
+            v2.len() as u64,
+            1_700_000_001_000,
+            0o100644,
+            hash_bytes(v2),
+        );
         let TxOutcome::Ready(validated_rep) = PreparedMutation::execute(
             &root,
             &p_rep,
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(&m1),
-                new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
+                new: PreparedEntry::File(FileSource::Bytes(v2), m2),
             },
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1314,7 +1342,7 @@ mod tests {
         //    and replace `root/created_dir` with a symlink pointing outside root.
         let p_create = CanonicalPath::parse("/created_dir/c.txt").unwrap();
         let c_bytes = b"created-bytes";
-        let c_meta = FileMetadata::file(
+        let c_meta = RegularFileMetadata::new(
             c_bytes.len() as u64,
             1_700_000_002_000,
             0o100644,
@@ -1323,7 +1351,7 @@ mod tests {
         let TxOutcome::Ready(validated_create) = PreparedMutation::execute(
             &root,
             &p_create,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(c_bytes), c_meta)),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(c_bytes), c_meta)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )
@@ -1347,19 +1375,17 @@ mod tests {
         // 3. Conditional Remove rollback: replace `root/rm_dir` with symlink to outside dir.
         let p_rm = CanonicalPath::parse("/rm_dir/gone.txt").unwrap();
         let rm_bytes = b"removed-bytes";
-        let rm_meta = FileMetadata::file(
+        let rm_file = RegularFileMetadata::new(
             rm_bytes.len() as u64,
             1_700_000_003_000,
             0o100644,
             hash_bytes(rm_bytes),
         );
+        let rm_meta = rm_file.into_file_metadata();
         let TxOutcome::Ready(seed_rm) = PreparedMutation::execute(
             &root,
             &p_rm,
-            Mutation::Create(PreparedEntry::File(
-                LiveSource::Bytes(rm_bytes),
-                rm_meta.clone(),
-            )),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(rm_bytes), rm_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
         )

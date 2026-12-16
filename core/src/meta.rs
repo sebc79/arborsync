@@ -49,10 +49,278 @@ impl<'de> Deserialize<'de> for EntryKind {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum MetaError {
     #[error("unknown entry kind {0}")]
     UnknownKind(u8),
+    #[error("expected {expected:?} metadata, got {actual:?}")]
+    WrongKind {
+        expected: EntryKind,
+        actual: EntryKind,
+    },
+}
+
+/// POSIX permission-bit mask (`rwxrwxrwx` + setuid/setgid/sticky).
+const PERM_BITS: u32 = 0o7777;
+/// POSIX file-type bit for regular files (`S_IFREG`).
+pub const FILE_TYPE_BIT: u32 = 0o100000;
+/// POSIX file-type bit for directories (`S_IFDIR`).
+pub const DIR_TYPE_BIT: u32 = 0o040000;
+
+/// Guaranteed directory metadata. Enforces the POSIX `S_IFDIR` file-type bit
+/// (`0o040000`) on construction so directory-only mutations and index writes
+/// cannot accept regular-file or symlink metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirMetadata {
+    mtime_ns: i64,
+    mode: u32,
+}
+
+impl DirMetadata {
+    pub const fn new(mtime_ns: i64, mode: u32) -> Self {
+        Self {
+            mtime_ns,
+            mode: (mode & PERM_BITS) | DIR_TYPE_BIT,
+        }
+    }
+
+    pub const fn mtime_ns(&self) -> i64 {
+        self.mtime_ns
+    }
+
+    pub const fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    pub const fn with_mode(self, mode: u32) -> Self {
+        Self::new(self.mtime_ns, mode)
+    }
+
+    pub const fn with_mtime(self, mtime_ns: i64) -> Self {
+        Self {
+            mtime_ns,
+            mode: self.mode,
+        }
+    }
+
+    pub const fn into_file_metadata(self) -> FileMetadata {
+        FileMetadata::Dir {
+            mtime_ns: self.mtime_ns,
+            mode: self.mode,
+        }
+    }
+
+    pub const fn as_file_metadata(&self) -> FileMetadata {
+        self.into_file_metadata()
+    }
+}
+
+impl From<DirMetadata> for FileMetadata {
+    fn from(meta: DirMetadata) -> Self {
+        meta.into_file_metadata()
+    }
+}
+
+impl TryFrom<FileMetadata> for DirMetadata {
+    type Error = MetaError;
+
+    fn try_from(meta: FileMetadata) -> Result<Self, Self::Error> {
+        Self::try_from(&meta)
+    }
+}
+
+impl TryFrom<&FileMetadata> for DirMetadata {
+    type Error = MetaError;
+
+    fn try_from(meta: &FileMetadata) -> Result<Self, Self::Error> {
+        match *meta {
+            FileMetadata::Dir { mtime_ns, mode } => Ok(Self::new(mtime_ns, mode)),
+            _ => Err(MetaError::WrongKind {
+                expected: EntryKind::Dir,
+                actual: meta.kind(),
+            }),
+        }
+    }
+}
+
+/// Guaranteed regular-file metadata. Enforces the POSIX `S_IFREG` file-type bit
+/// (`0o100000`) on construction so file-only staging and apply paths cannot
+/// accept directory or symlink metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegularFileMetadata {
+    size: u64,
+    mtime_ns: i64,
+    mode: u32,
+    content_hash: ContentHash,
+}
+
+impl RegularFileMetadata {
+    pub const fn new(size: u64, mtime_ns: i64, mode: u32, content_hash: ContentHash) -> Self {
+        Self {
+            size,
+            mtime_ns,
+            mode: (mode & PERM_BITS) | FILE_TYPE_BIT,
+            content_hash,
+        }
+    }
+
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub const fn mtime_ns(&self) -> i64 {
+        self.mtime_ns
+    }
+
+    pub const fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    pub const fn content_hash(&self) -> ContentHash {
+        self.content_hash
+    }
+
+    pub const fn with_mode(self, mode: u32) -> Self {
+        Self::new(self.size, self.mtime_ns, mode, self.content_hash)
+    }
+
+    pub const fn with_mtime(self, mtime_ns: i64) -> Self {
+        Self { mtime_ns, ..self }
+    }
+
+    pub const fn into_file_metadata(self) -> FileMetadata {
+        FileMetadata::File {
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+            mode: self.mode,
+            content_hash: self.content_hash,
+        }
+    }
+
+    pub const fn as_file_metadata(&self) -> FileMetadata {
+        self.into_file_metadata()
+    }
+}
+
+impl From<RegularFileMetadata> for FileMetadata {
+    fn from(meta: RegularFileMetadata) -> Self {
+        meta.into_file_metadata()
+    }
+}
+
+impl TryFrom<FileMetadata> for RegularFileMetadata {
+    type Error = MetaError;
+
+    fn try_from(meta: FileMetadata) -> Result<Self, Self::Error> {
+        Self::try_from(&meta)
+    }
+}
+
+impl TryFrom<&FileMetadata> for RegularFileMetadata {
+    type Error = MetaError;
+
+    fn try_from(meta: &FileMetadata) -> Result<Self, Self::Error> {
+        match *meta {
+            FileMetadata::File {
+                size,
+                mtime_ns,
+                mode,
+                content_hash,
+            } => Ok(Self::new(size, mtime_ns, mode, content_hash)),
+            _ => Err(MetaError::WrongKind {
+                expected: EntryKind::File,
+                actual: meta.kind(),
+            }),
+        }
+    }
+}
+
+/// Guaranteed symlink metadata. Enforces canonical [`SYMLINK_MODE`] (`0o120777`)
+/// on construction so symlink-only staging and apply paths cannot accept
+/// regular-file or directory metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymlinkMetadata {
+    size: u64,
+    mtime_ns: i64,
+    mode: u32,
+    content_hash: ContentHash,
+}
+
+impl SymlinkMetadata {
+    pub const fn new(target_len: u64, mtime_ns: i64, content_hash: ContentHash) -> Self {
+        Self {
+            size: target_len,
+            mtime_ns,
+            mode: SYMLINK_MODE,
+            content_hash,
+        }
+    }
+
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub const fn mtime_ns(&self) -> i64 {
+        self.mtime_ns
+    }
+
+    pub const fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    pub const fn content_hash(&self) -> ContentHash {
+        self.content_hash
+    }
+
+    pub const fn with_mtime(self, mtime_ns: i64) -> Self {
+        Self { mtime_ns, ..self }
+    }
+
+    pub const fn into_file_metadata(self) -> FileMetadata {
+        FileMetadata::Symlink {
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+            mode: self.mode,
+            content_hash: self.content_hash,
+        }
+    }
+
+    pub const fn as_file_metadata(&self) -> FileMetadata {
+        self.into_file_metadata()
+    }
+}
+
+impl From<SymlinkMetadata> for FileMetadata {
+    fn from(meta: SymlinkMetadata) -> Self {
+        meta.into_file_metadata()
+    }
+}
+
+impl TryFrom<FileMetadata> for SymlinkMetadata {
+    type Error = MetaError;
+
+    fn try_from(meta: FileMetadata) -> Result<Self, Self::Error> {
+        Self::try_from(&meta)
+    }
+}
+
+impl TryFrom<&FileMetadata> for SymlinkMetadata {
+    type Error = MetaError;
+
+    fn try_from(meta: &FileMetadata) -> Result<Self, Self::Error> {
+        match *meta {
+            FileMetadata::Symlink {
+                size,
+                mtime_ns,
+                content_hash,
+                ..
+            } => Ok(Self::new(size, mtime_ns, content_hash)),
+            _ => Err(MetaError::WrongKind {
+                expected: EntryKind::Symlink,
+                actual: meta.kind(),
+            }),
+        }
+    }
 }
 
 /// Index row for a path. Directories carry no size or content hash at the type
@@ -119,6 +387,18 @@ impl FileMetadata {
 
     pub fn is_symlink(&self) -> bool {
         matches!(self, Self::Symlink { .. })
+    }
+
+    pub fn as_dir(&self) -> Option<DirMetadata> {
+        DirMetadata::try_from(self).ok()
+    }
+
+    pub fn as_file(&self) -> Option<RegularFileMetadata> {
+        RegularFileMetadata::try_from(self).ok()
+    }
+
+    pub fn as_symlink(&self) -> Option<SymlinkMetadata> {
+        SymlinkMetadata::try_from(self).ok()
     }
 
     pub fn size(&self) -> u64 {
@@ -331,6 +611,18 @@ impl VerifiedMetadata {
         self.0.is_dir()
     }
 
+    pub fn as_dir(&self) -> Option<DirMetadata> {
+        self.0.as_dir()
+    }
+
+    pub fn as_file(&self) -> Option<RegularFileMetadata> {
+        self.0.as_file()
+    }
+
+    pub fn as_symlink(&self) -> Option<SymlinkMetadata> {
+        self.0.as_symlink()
+    }
+
     pub fn content_hash(&self) -> ContentHash {
         self.0.content_hash()
     }
@@ -400,6 +692,22 @@ pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error>
         Collected::Present(meta) => Some(meta),
         Collected::Absent | Collected::Skipped => None,
     })
+}
+
+/// Stat `host` via `lstat` and return [`DirMetadata`] only when `host` is a
+/// real directory on disk (never following symlinks and never opening/hashing
+/// regular files).
+pub fn collect_dir_metadata(host: &Path) -> Result<Option<DirMetadata>, io::Error> {
+    match fs::symlink_metadata(host) {
+        Ok(md) if md.file_type().is_dir() => Ok(Some(DirMetadata::new(mtime_ns(&md), md.mode()))),
+        Ok(_) => Ok(None),
+        Err(err) if is_absent_err(&err) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            log::warn!("skipping {}: permission denied", host.display());
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Like [`collect_from_path`], but distinguishes genuinely absent (`NotFound`)
@@ -754,5 +1062,93 @@ mod tests {
             1_700_000_000_123_456_789
         );
         assert_eq!(mtime_ns_from_parts(-1, 500_000_000), -500_000_000);
+    }
+
+    #[test]
+    fn typed_kind_metadata_conversions_and_mode_normalization() {
+        let hash = hash_bytes(b"payload");
+
+        // DirMetadata normalizes S_IFDIR and rejects non-dir FileMetadata.
+        let dir = DirMetadata::new(42, 0o750);
+        assert_eq!(dir.mtime_ns(), 42);
+        assert_eq!(dir.mode(), 0o040750);
+        assert_eq!(dir.with_mode(0o100700).mode(), 0o040700);
+        assert_eq!(dir.with_mtime(99).mtime_ns(), 99);
+        let dir_fm: FileMetadata = dir.into();
+        assert_eq!(dir_fm, FileMetadata::directory(42, 0o040750));
+        assert_eq!(dir_fm.as_dir(), Some(dir));
+        assert_eq!(dir_fm.as_file(), None);
+        assert_eq!(dir_fm.as_symlink(), None);
+        assert_eq!(DirMetadata::try_from(dir_fm.clone()), Ok(dir));
+        assert_eq!(
+            RegularFileMetadata::try_from(dir_fm.clone()),
+            Err(MetaError::WrongKind {
+                expected: EntryKind::File,
+                actual: EntryKind::Dir,
+            })
+        );
+        assert_eq!(
+            SymlinkMetadata::try_from(dir_fm),
+            Err(MetaError::WrongKind {
+                expected: EntryKind::Symlink,
+                actual: EntryKind::Dir,
+            })
+        );
+
+        // RegularFileMetadata normalizes S_IFREG and rejects non-file FileMetadata.
+        let file = RegularFileMetadata::new(7, 100, 0o640, hash);
+        assert_eq!(file.size(), 7);
+        assert_eq!(file.mtime_ns(), 100);
+        assert_eq!(file.mode(), 0o100640);
+        assert_eq!(file.content_hash(), hash);
+        assert_eq!(file.with_mode(0o040600).mode(), 0o100600);
+        let file_fm: FileMetadata = file.into();
+        assert_eq!(file_fm, FileMetadata::file(7, 100, 0o100640, hash));
+        assert_eq!(file_fm.as_file(), Some(file));
+        assert_eq!(file_fm.as_dir(), None);
+        assert_eq!(file_fm.as_symlink(), None);
+        assert_eq!(RegularFileMetadata::try_from(file_fm.clone()), Ok(file));
+        assert_eq!(
+            DirMetadata::try_from(file_fm),
+            Err(MetaError::WrongKind {
+                expected: EntryKind::Dir,
+                actual: EntryKind::File,
+            })
+        );
+
+        // SymlinkMetadata normalizes SYMLINK_MODE and rejects non-symlink FileMetadata.
+        let sym = SymlinkMetadata::new(6, 200, hash);
+        assert_eq!(sym.size(), 6);
+        assert_eq!(sym.mtime_ns(), 200);
+        assert_eq!(sym.mode(), SYMLINK_MODE);
+        assert_eq!(sym.content_hash(), hash);
+        let sym_fm: FileMetadata = sym.into();
+        assert_eq!(sym_fm, FileMetadata::symlink(6, 200, SYMLINK_MODE, hash));
+        assert_eq!(sym_fm.as_symlink(), Some(sym));
+        assert_eq!(sym_fm.as_dir(), None);
+        assert_eq!(sym_fm.as_file(), None);
+        assert_eq!(SymlinkMetadata::try_from(sym_fm.clone()), Ok(sym));
+        assert_eq!(
+            DirMetadata::try_from(sym_fm),
+            Err(MetaError::WrongKind {
+                expected: EntryKind::Dir,
+                actual: EntryKind::Symlink,
+            })
+        );
+
+        // collect_dir_metadata returns Some only for real dirs, never symlinks-to-dir or files.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        let link_to_dir = tmp.path().join("link_to_dir");
+        let regular = tmp.path().join("file");
+        fs::create_dir(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_to_dir).unwrap();
+        fs::write(&regular, b"hi").unwrap();
+
+        let got = collect_dir_metadata(&real_dir).unwrap().expect("real dir");
+        assert_eq!(got.mode() & !PERM_BITS, DIR_TYPE_BIT);
+        assert_eq!(collect_dir_metadata(&link_to_dir).unwrap(), None);
+        assert_eq!(collect_dir_metadata(&regular).unwrap(), None);
+        assert_eq!(collect_dir_metadata(&tmp.path().join("missing")).unwrap(), None);
     }
 }
