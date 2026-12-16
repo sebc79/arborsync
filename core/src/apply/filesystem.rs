@@ -153,6 +153,11 @@ pub(super) fn mtime_ns_from_md(md: &fs::Metadata) -> i64 {
     total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
+pub(super) fn ctime_ns_from_md(md: &fs::Metadata) -> i64 {
+    let total = i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec());
+    total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 pub(super) fn hash_open_file_counted(file: &mut File) -> io::Result<(ContentHash, u64)> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
@@ -168,6 +173,41 @@ pub(super) fn hash_open_file_counted(file: &mut File) -> io::Result<(ContentHash
     Ok((ContentHash::from_bytes(*hasher.finalize().as_bytes()), total))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StatSnapshot {
+    pub(crate) kind: EntryKind,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) ctime_ns: i64,
+    pub(crate) mode: u32,
+}
+
+impl StatSnapshot {
+    pub(crate) fn from_md(kind: EntryKind, md: &fs::Metadata) -> Self {
+        Self {
+            kind,
+            dev: md.dev(),
+            ino: md.ino(),
+            size: md.len(),
+            mtime_ns: mtime_ns_from_md(md),
+            ctime_ns: ctime_ns_from_md(md),
+            mode: md.mode(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StableStatObservation {
+    Absent,
+    Unreadable,
+    Present(VerifiedMetadata, StatSnapshot),
+    /// An external writer holding an open fd or hard link mutated the entry
+    /// concurrently during observation.
+    ConcurrentlyMutated,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum StableObservation {
     Absent,
@@ -178,54 +218,72 @@ pub(super) enum StableObservation {
     ConcurrentlyMutated,
 }
 
-pub(super) fn observe_path_once_stable(path: &Path) -> io::Result<StableObservation> {
+pub(crate) fn observe_path_once_stable_with_stat(path: &Path) -> io::Result<StableStatObservation> {
     let md = match fs::symlink_metadata(path) {
         Ok(md) => md,
-        Err(err) if meta::is_absent_err(&err) => return Ok(StableObservation::Absent),
+        Err(err) if meta::is_absent_err(&err) => return Ok(StableStatObservation::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(StableObservation::Unreadable);
+            return Ok(StableStatObservation::Unreadable);
         }
         Err(err) => return Err(err),
     };
     let ft = md.file_type();
     if ft.is_symlink() {
-        let link_mtime_ns = mtime_ns_from_md(&md);
+        let before = StatSnapshot::from_md(EntryKind::Symlink, &md);
         return match fs::read_link(path) {
             Ok(target) => {
+                let after_md = match fs::symlink_metadata(path) {
+                    Ok(after_md) => after_md,
+                    Err(err) if meta::is_absent_err(&err) => {
+                        return Ok(StableStatObservation::ConcurrentlyMutated);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        return Ok(StableStatObservation::Unreadable);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if !after_md.file_type().is_symlink()
+                    || StatSnapshot::from_md(EntryKind::Symlink, &after_md) != before
+                {
+                    return Ok(StableStatObservation::ConcurrentlyMutated);
+                }
                 let bytes = target.as_os_str().as_bytes();
-                Ok(StableObservation::Present(VerifiedMetadata::from_disk(
-                    FileMetadata::symlink(
+                Ok(StableStatObservation::Present(
+                    VerifiedMetadata::from_disk(FileMetadata::symlink(
                         bytes.len() as u64,
-                        link_mtime_ns,
+                        before.mtime_ns,
                         meta::SYMLINK_MODE,
                         hash_bytes(bytes),
-                    ),
-                )))
+                    )),
+                    before,
+                ))
             }
-            Err(err) if meta::is_absent_err(&err) => Ok(StableObservation::Absent),
+            Err(err) if meta::is_absent_err(&err) => Ok(StableStatObservation::Absent),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                Ok(StableObservation::Unreadable)
+                Ok(StableStatObservation::Unreadable)
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                Ok(StableObservation::ConcurrentlyMutated)
+                Ok(StableStatObservation::ConcurrentlyMutated)
             }
             Err(err) => Err(err),
         };
     }
     if ft.is_dir() {
-        return Ok(StableObservation::Present(VerifiedMetadata::from_disk(
-            FileMetadata::directory(mtime_ns_from_md(&md), md.mode()),
-        )));
+        let stat = StatSnapshot::from_md(EntryKind::Dir, &md);
+        return Ok(StableStatObservation::Present(
+            VerifiedMetadata::from_disk(FileMetadata::directory(stat.mtime_ns, stat.mode)),
+            stat,
+        ));
     }
     if !ft.is_file() {
-        return Ok(StableObservation::Unreadable);
+        return Ok(StableStatObservation::Unreadable);
     }
 
     let (mut file, before) = match meta::open_regular_nofollow(path) {
         Ok(pair) => pair,
-        Err(err) if meta::is_absent_err(&err) => return Ok(StableObservation::Absent),
+        Err(err) if meta::is_absent_err(&err) => return Ok(StableStatObservation::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(StableObservation::Unreadable);
+            return Ok(StableStatObservation::Unreadable);
         }
         Err(err)
             if err.kind() == io::ErrorKind::InvalidInput
@@ -234,36 +292,49 @@ pub(super) fn observe_path_once_stable(path: &Path) -> io::Result<StableObservat
                     Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
                 ) =>
         {
-            return Ok(StableObservation::ConcurrentlyMutated);
+            return Ok(StableStatObservation::ConcurrentlyMutated);
         }
         Err(err) => return Err(err),
     };
+    if before.dev() != md.dev() || before.ino() != md.ino() {
+        return Ok(StableStatObservation::ConcurrentlyMutated);
+    }
     let (hash, read_len) = match hash_open_file_counted(&mut file) {
         Ok(pair) => pair,
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(StableObservation::Unreadable);
+            return Ok(StableStatObservation::Unreadable);
         }
         Err(err) => return Err(err),
     };
     let after = file.metadata()?;
-    let mutated = read_len != before.len()
-        || after.len() != before.len()
-        || after.mtime() != before.mtime()
-        || after.mtime_nsec() != before.mtime_nsec()
-        || after.ctime() != before.ctime()
-        || after.ctime_nsec() != before.ctime_nsec()
-        || after.mode() != before.mode();
-    if mutated {
+    let before_stat = StatSnapshot::from_md(EntryKind::File, &before);
+    let after_stat = StatSnapshot::from_md(EntryKind::File, &after);
+    if read_len != before_stat.size || after_stat != before_stat {
         log::warn!(
             "regular file {} (nlink={}) mutated via external open fd or hard link during verification",
             path.display(),
             after.nlink()
         );
-        return Ok(StableObservation::ConcurrentlyMutated);
+        return Ok(StableStatObservation::ConcurrentlyMutated);
     }
-    Ok(StableObservation::Present(VerifiedMetadata::from_disk(
-        FileMetadata::file(before.len(), mtime_ns_from_md(&before), before.mode(), hash),
-    )))
+    Ok(StableStatObservation::Present(
+        VerifiedMetadata::from_disk(FileMetadata::file(
+            before_stat.size,
+            before_stat.mtime_ns,
+            before_stat.mode,
+            hash,
+        )),
+        before_stat,
+    ))
+}
+
+pub(super) fn observe_path_once_stable(path: &Path) -> io::Result<StableObservation> {
+    Ok(match observe_path_once_stable_with_stat(path)? {
+        StableStatObservation::Absent => StableObservation::Absent,
+        StableStatObservation::Unreadable => StableObservation::Unreadable,
+        StableStatObservation::Present(meta, _) => StableObservation::Present(meta),
+        StableStatObservation::ConcurrentlyMutated => StableObservation::ConcurrentlyMutated,
+    })
 }
 
 pub(super) fn observe_path_stable(path: &Path, max_retries: usize) -> io::Result<Observation> {

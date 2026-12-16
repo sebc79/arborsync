@@ -463,11 +463,14 @@ async fn accept_session(
     let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
     let outbound_bulk_sem = Arc::new(Semaphore::new(MAX_OUTBOUND_BULK));
     let sig_sem = Arc::new(Semaphore::new(MAX_SIGNATURES));
+    let seal_sem = Arc::new(Semaphore::new(1));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
+    let mut seal_verify: JoinSet<anyhow::Result<Option<Reply>>> = JoinSet::new();
     let drive = SessionDrive {
         master: &master, session_id, peer, slave_id: &slave_id, conn: &conn,
         write_tx: &write_tx, limiter: &limiter, ip,
-        outbound_bulk_sem: &outbound_bulk_sem, sig_sem: &sig_sem, stop_rx: stop_rx.clone(),
+        outbound_bulk_sem: &outbound_bulk_sem, sig_sem: &sig_sem, seal_sem: &seal_sem,
+        stop_rx: stop_rx.clone(),
     };
 
     let Some(first_msg) = race_handshake(
@@ -482,7 +485,7 @@ async fn accept_session(
         conn.close(b"expected subscribe");
         anyhow::bail!("expected Subscribe from {slave_id}");
     }
-    if drive.drive_control(first_msg).await? {
+    if drive.drive_control(first_msg, &mut seal_verify).await? {
         return Ok(());
     }
     drop(preauth_permit);
@@ -493,7 +496,7 @@ async fn accept_session(
         }
         tokio::select! {
             _ = stop_rx.changed() => if *stop_rx.borrow() { break },
-            frame = transport::read_frame(&mut recv) => if drive.drive_control(frame?).await? { break },
+            frame = transport::read_frame(&mut recv) => if drive.drive_control(frame?, &mut seal_verify).await? { break },
             incoming = transport::accept_bulk_with_permit(&conn, &inbound_bulk_sem) => {
                 let (recv, permit) = incoming?;
                 bulk_in.spawn(daemon::receive_bulk_stream(master.clone(), peer, recv, permit));
@@ -501,6 +504,13 @@ async fn accept_session(
             Some(joined) = bulk_in.join_next(), if !bulk_in.is_empty() => {
                 let reply = joined.map_err(|err| anyhow::anyhow!("master bulk task join: {err}"))??;
                 if drive.dispatch(reply).await? { break }
+            }
+            Some(joined) = seal_verify.join_next(), if !seal_verify.is_empty() => {
+                if let Some(reply) = joined
+                    .map_err(|err| anyhow::anyhow!("master recovery seal verify task join: {err}"))??
+                {
+                    if drive.dispatch(reply).await? { break }
+                }
             }
             Some(err) = write_err_rx.recv() => return Err(err.into()),
             _ = outbox_notify.notified() => flush_outbox(&master, peer, &write_tx).await?,
@@ -530,6 +540,7 @@ struct SessionDrive<'a> {
     ip: IpAddr,
     outbound_bulk_sem: &'a Arc<Semaphore>,
     sig_sem: &'a Arc<Semaphore>,
+    seal_sem: &'a Arc<Semaphore>,
     stop_rx: watch::Receiver<bool>,
 }
 
@@ -554,7 +565,11 @@ impl SessionDrive<'_> {
         Ok(self.master.call(move |m| if *stop_rx.borrow() { Ok(None) } else { f(m).map(Some) }).await?)
     }
 
-    async fn drive_control(&self, msg: ProtocolMessage) -> anyhow::Result<bool> {
+    async fn drive_control(
+        &self,
+        msg: ProtocolMessage,
+        seal_verify: &mut JoinSet<anyhow::Result<Option<Reply>>>,
+    ) -> anyhow::Result<bool> {
         if *self.stop_rx.borrow() {
             return Ok(true);
         }
@@ -599,6 +614,39 @@ impl SessionDrive<'_> {
             }
             MasterStep::FulfillBulk(job) => {
                 self.spawn_bulk_fulfill(job, fulfill_id.expect("fulfill id"));
+                Ok(false)
+            }
+            MasterStep::VerifyRecoverySeal(job) => {
+                let master = self.master.clone();
+                let sem = Arc::clone(self.seal_sem);
+                let stop_rx = self.stop_rx.clone();
+                seal_verify.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return Ok(None);
+                    };
+                    if *stop_rx.borrow() {
+                        return Ok(None);
+                    }
+                    let outcome = tokio::task::spawn_blocking(move || job.run())
+                        .await
+                        .map_err(|err| anyhow::anyhow!("master recovery seal verify join: {err}"))??;
+                    if *stop_rx.borrow() {
+                        return Ok(None);
+                    }
+                    let Some(res) = master
+                        .try_call(move |m| {
+                            if *stop_rx.borrow() {
+                                Ok(None)
+                            } else {
+                                m.finish_verify_recovery_seal(outcome).map(Some)
+                            }
+                        })
+                        .await
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(res?)
+                });
                 Ok(false)
             }
         }

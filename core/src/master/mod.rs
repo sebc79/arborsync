@@ -41,8 +41,8 @@ pub use crate::apply::{ApplyError, BulkStage, RollbackError, VerifiedContent};
 pub use crate::transfer::FulfillJob;
 pub use local::{CentralWalk, recompute_index, survey_central};
 pub use recovery::{
-    RecoveryControlError, StartRecoveryOutcome, StartRecoveryRequest, abort_recovery_offline,
-    offline_recovery_status,
+    RecoveryControlError, SealVerifyJob, SealVerifyOutcome, StartRecoveryOutcome,
+    StartRecoveryRequest, abort_recovery_offline, offline_recovery_status,
 };
 pub use roster::{CheckoutName, Origin, SlaveId};
 
@@ -79,6 +79,10 @@ pub enum MasterStep {
         trash: PathBuf,
     },
     FulfillBulk(FulfillJob),
+    /// Two-phase uncached verification of `central_root/prefix` before sealing
+    /// an active recovery epoch. Must run off the actor and settle via
+    /// [`Master::finish_verify_recovery_seal`].
+    VerifyRecoverySeal(SealVerifyJob),
 }
 
 type PendingKey = ([u8; 32], TransferId);
@@ -334,7 +338,7 @@ impl Master {
             MasterStep::ReclaimTrash { reply, .. } => {
                 self.status.outbound(slave.as_deref(), reply);
             }
-            MasterStep::FulfillBulk(_) => {}
+            MasterStep::FulfillBulk(_) | MasterStep::VerifyRecoverySeal(_) => {}
         }
         Ok(step)
     }
@@ -364,6 +368,10 @@ impl Master {
                 let slave = self.status_slave(&peer);
                 self.record_reply(slave.as_deref(), &reply);
                 Ok(reply)
+            }
+            MasterStep::VerifyRecoverySeal(job) => {
+                let outcome = job.run()?;
+                self.finish_verify_recovery_seal(outcome)
             }
         }
     }
@@ -530,14 +538,14 @@ impl Master {
                 path,
                 root,
                 rescan_complete,
-            } => Ok(MasterStep::Reply(self.on_recovery_root_report(
+            } => self.on_recovery_root_report(
                 peer,
                 checkout_id,
                 epoch_id,
                 path,
                 root,
                 rescan_complete,
-            )?)),
+            ),
             other => Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
                 "unsupported",
                 format!("{other:?}"),
@@ -1275,6 +1283,7 @@ impl Master {
                 None => self.invalidate_hash_prefix(change.path),
             }
         }
+        self.note_central_change(path);
         if let (WriteAuthority::Recovery { prefix, .. }, Some(mark)) = (authority, updated_mark) {
             self.recovery.marks.insert(prefix.clone(), mark);
         }
@@ -1340,6 +1349,7 @@ impl Master {
 
         self.invalidate_hash_prefix(path);
         self.drop_pending_under(path);
+        self.note_central_change(path);
         if let (WriteAuthority::Recovery { prefix, .. }, Some(mark)) = (authority, updated_mark) {
             self.recovery.marks.insert(prefix.clone(), mark);
         }
@@ -1640,6 +1650,7 @@ impl Master {
         match (new, previous) {
             (Some(new), previous) => {
                 self.write_index(path, Some(new), index::LastSynced::AdoptLeaf)?;
+                self.note_central_change(path);
                 let payload = Fanout::Announce {
                     new: new.clone(),
                     basis: previous.map(file_node),
@@ -1656,6 +1667,7 @@ impl Master {
             ),
             (None, None) => {
                 self.drop_pending_under(path);
+                self.note_central_change(path);
                 self.write_index(path, None, index::LastSynced::AdoptLeaf)
             }
         }

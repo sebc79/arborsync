@@ -264,6 +264,7 @@ impl Master {
                     apply::TxOutcome::Ready(validated) => validated,
                     apply::TxOutcome::Diverged(obs) => {
                         self.clear_recovery_intent_if_clean(&entry.extra.authority, wrote_intent)?;
+                        self.note_central_change(&entry.path);
                         return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
                             reply_id,
                             entry.checkout_id,

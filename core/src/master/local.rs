@@ -37,6 +37,15 @@ impl Master {
         let mut count = 0usize;
         for event in events {
             count += 1;
+            match &event {
+                LocalEvent::Changed(path)
+                | LocalEvent::Removed(path)
+                | LocalEvent::Metadata(path) => self.note_central_change(path),
+                LocalEvent::Renamed { from, to } => {
+                    self.note_central_change(from);
+                    self.note_central_change(to);
+                }
+            }
             if self.event_under_active_recovery(&event) {
                 continue;
             }
@@ -113,6 +122,7 @@ impl Master {
             let HashKey::Central(path) = done.key else {
                 continue;
             };
+            self.note_central_change(&path);
             if self.path_under_active_recovery(&path) {
                 continue;
             }
@@ -235,6 +245,7 @@ impl Master {
             .collect();
         self.write_indexes(changes)?;
         for (row, descendants) in staged.into_iter().zip(dir_descendants) {
+            self.note_central_change(&row.path);
             match (row.new, row.previous) {
                 (Some(new), previous) => {
                     let payload = Fanout::Announce {
@@ -289,6 +300,7 @@ impl Master {
         for mut need in walk.needs {
             if let HashKey::Central(path) = &need.key {
                 if self.path_under_active_recovery(path) {
+                    self.note_central_change(path);
                     continue;
                 }
                 let current = self.meta(path)?;
@@ -337,8 +349,7 @@ impl Master {
         };
 
         for (path, previous) in &indexed {
-            if self.path_under_active_recovery(path)
-                || walk.ready.contains_key(path)
+            if walk.ready.contains_key(path)
                 || hashing.contains(path)
                 || ancestor_removed(path, &removed_dirs)
             {
@@ -346,6 +357,10 @@ impl Master {
             }
             let host = canonical_to_host(&self.central_root, path);
             if meta::probe_presence(&host).map_err(MasterError::io(&host))? != PathPresence::Gone {
+                continue;
+            }
+            if self.path_under_active_recovery(path) {
+                self.note_central_change(path);
                 continue;
             }
             if previous.is_dir() {
@@ -359,11 +374,19 @@ impl Master {
         }
 
         for (path, found) in &walk.ready {
-            if self.path_under_active_recovery(path) {
-                continue;
-            }
             let current = indexed.get(path);
             if current == Some(found) {
+                continue;
+            }
+            if self.path_under_active_recovery(path) {
+                let ancestor_dir_mtime_only = current.is_some_and(|c| {
+                    c.is_dir()
+                        && found.is_dir()
+                        && (c.mode() & 0o7777) == (found.mode() & 0o7777)
+                }) && !self.recovery.any_recovering_covers(path);
+                if !ancestor_dir_mtime_only {
+                    self.note_central_change(path);
+                }
                 continue;
             }
             let host = canonical_to_host(&self.central_root, path);

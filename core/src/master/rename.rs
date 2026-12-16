@@ -228,6 +228,8 @@ impl Master {
             index::LastSynced::AdoptLeaf,
             mutation_id,
         )?;
+        self.note_central_change(from);
+        self.note_central_change(to);
 
         let need_to_tree = to_new.is_dir()
             && keys.iter().any(|key| {

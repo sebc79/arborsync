@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use crate::hash::SubtreeRoot;
 use crate::hashing::HashKey;
 use crate::index;
 use crate::merkle::empty_dir_node;
-use crate::meta::{self, FileMetadata, Inspected, Observation, PathPresence};
+use crate::meta::{self, EntryKind, FileMetadata, Inspected, Observation, PathPresence};
 use crate::path::{
     CanonicalPath, canonical_to_host, confine_host, is_reserved_root_entry, join_central,
 };
@@ -23,7 +24,7 @@ use crate::rules::roots_match_for_checkout;
 use crate::storage::{CheckoutId, RedbStorage};
 
 use super::roster::{CheckoutName, SlaveId};
-use super::{Master, MasterError, Reply, WriteAuthority};
+use super::{Master, MasterError, MasterStep, Reply, WriteAuthority};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryControlError {
@@ -67,12 +68,479 @@ pub struct StartRecoveryOutcome {
     pub source_already_armed: bool,
 }
 
+/// Off-actor two-phase recovery seal verification job.
+///
+/// Returned by [`Master::step_session`] as [`MasterStep::VerifyRecoverySeal`] so
+/// the daemon can hash `central_root/prefix` on a blocking thread without
+/// holding the master actor, then settle the result via
+/// [`Master::finish_verify_recovery_seal`].
+#[derive(Debug)]
+pub struct SealVerifyJob {
+    pub(super) peer: [u8; 32],
+    pub(super) checkout_id: String,
+    pub(super) epoch_id: EpochId,
+    pub(super) path: CanonicalPath,
+    pub(super) prefix: CanonicalPath,
+    pub(super) reported_root: Option<SubtreeRoot>,
+    pub(super) central_root: PathBuf,
+    pub(super) verify_gen: u64,
+}
+
+/// Output of [`SealVerifyJob::run`], fed back into
+/// [`Master::finish_verify_recovery_seal`] on the master actor.
+#[derive(Debug)]
+pub struct SealVerifyOutcome {
+    pub(super) peer: [u8; 32],
+    pub(super) checkout_id: String,
+    pub(super) epoch_id: EpochId,
+    pub(super) path: CanonicalPath,
+    pub(super) prefix: CanonicalPath,
+    pub(super) reported_root: Option<SubtreeRoot>,
+    pub(super) verify_gen: u64,
+    pub(super) disk_manifest: BTreeMap<CanonicalPath, meta::VerifiedMetadata>,
+    pub(super) prefix_unverifiable: bool,
+    pub(super) saw_unverifiable: bool,
+    pub(super) concurrent_change: bool,
+}
+
+impl SealVerifyJob {
+    pub fn prefix(&self) -> &CanonicalPath {
+        &self.prefix
+    }
+
+    pub fn verify_gen(&self) -> u64 {
+        self.verify_gen
+    }
+
+    /// Execute two-phase uncached verification of `central_root/prefix` off the
+    /// master actor:
+    ///
+    /// - **Pass 1**: walk and hash every file/symlink via
+    ///   `observe_path_once_stable_with_stat`, recording stat + sorted entry
+    ///   snapshots for every visited directory and stat snapshots for every
+    ///   visited leaf.
+    /// - **Pass 2**: re-stat and re-enumerate every visited directory and
+    ///   re-stat every visited leaf (or re-verify prefix absence) so external
+    ///   writes that occur while hashing are detected even without watcher
+    ///   events.
+    pub fn run(self) -> Result<SealVerifyOutcome, MasterError> {
+        let mut disk_manifest: BTreeMap<CanonicalPath, meta::VerifiedMetadata> = BTreeMap::new();
+        let mut dir_snapshots: Vec<DirSnapshot> = Vec::new();
+        let mut leaf_snapshots: Vec<LeafSnapshot> = Vec::new();
+        let mut pending_dirs: Vec<(CanonicalPath, PathBuf, apply::StatSnapshot)> = Vec::new();
+        let mut saw_unverifiable = false;
+        let mut concurrent_change = false;
+        let mut prefix_absent = false;
+        let mut prefix_unverifiable = false;
+
+        match resolve_prefix_root(&self.central_root, &self.prefix)? {
+            PrefixRootState::Unverifiable => {
+                log::warn!(
+                    "recovery seal blocked: unverifiable ancestor for prefix {}",
+                    self.prefix.as_str()
+                );
+                prefix_unverifiable = true;
+                saw_unverifiable = true;
+            }
+            PrefixRootState::Absent => {
+                prefix_absent = true;
+            }
+            PrefixRootState::Ready(prefix_host) => {
+                match apply::observe_path_once_stable_with_stat(&prefix_host)
+                    .map_err(MasterError::io(&prefix_host))?
+                {
+                    apply::StableStatObservation::Present(verified, stat) => {
+                        let is_dir = verified.is_dir();
+                        disk_manifest.insert(self.prefix.clone(), verified);
+                        if is_dir {
+                            pending_dirs.push((self.prefix.clone(), prefix_host, stat));
+                        } else {
+                            leaf_snapshots.push(LeafSnapshot::from_stat(prefix_host, stat));
+                        }
+                    }
+                    apply::StableStatObservation::Absent => {
+                        prefix_absent = true;
+                    }
+                    apply::StableStatObservation::Unreadable => {
+                        log::warn!(
+                            "recovery seal blocked: unverifiable prefix {}",
+                            prefix_host.display()
+                        );
+                        saw_unverifiable = true;
+                    }
+                    apply::StableStatObservation::ConcurrentlyMutated => {
+                        log::warn!(
+                            "recovery seal blocked: prefix {} mutated concurrently during verification",
+                            prefix_host.display()
+                        );
+                        concurrent_change = true;
+                        saw_unverifiable = true;
+                    }
+                }
+            }
+        }
+
+        // Pass 1: enumerate directories and hash leaves with full stat snapshots.
+        while let Some((dir, dir_host, expected_stat)) = pending_dirs.pop() {
+            if concurrent_change {
+                break;
+            }
+            let at_root = dir.as_str() == "/";
+            let dir_md = match fs::symlink_metadata(&dir_host) {
+                Ok(md) if md.file_type().is_dir() => md,
+                Ok(_) => {
+                    log::warn!(
+                        "recovery seal blocked: directory {} changed type during verification",
+                        dir_host.display()
+                    );
+                    concurrent_change = true;
+                    break;
+                }
+                Err(err) if meta::is_absent_err(&err) => {
+                    log::warn!(
+                        "recovery seal blocked: directory vanished during verification: {}",
+                        dir_host.display()
+                    );
+                    concurrent_change = true;
+                    saw_unverifiable = true;
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!(
+                        "recovery seal blocked: cannot stat directory {}: {err}",
+                        dir_host.display()
+                    );
+                    saw_unverifiable = true;
+                    continue;
+                }
+                Err(err) => return Err(MasterError::io(&dir_host)(err)),
+            };
+            let dir_stat = apply::StatSnapshot::from_md(EntryKind::Dir, &dir_md);
+            if dir_stat != expected_stat {
+                log::warn!(
+                    "recovery seal blocked: directory {} changed before enumeration",
+                    dir_host.display()
+                );
+                concurrent_change = true;
+                break;
+            }
+
+            let entries = match read_dir_sorted_entries(&dir_host, at_root)? {
+                ReadDirResult::Entries(entries) => entries,
+                ReadDirResult::Absent => {
+                    log::warn!(
+                        "recovery seal blocked: directory vanished during verification: {}",
+                        dir_host.display()
+                    );
+                    concurrent_change = true;
+                    saw_unverifiable = true;
+                    break;
+                }
+                ReadDirResult::PermissionDenied => {
+                    log::warn!(
+                        "recovery seal blocked: cannot read directory {}",
+                        dir_host.display()
+                    );
+                    saw_unverifiable = true;
+                    continue;
+                }
+            };
+
+            dir_snapshots.push(DirSnapshot {
+                host: dir_host.clone(),
+                at_root,
+                dev: dir_stat.dev,
+                ino: dir_stat.ino,
+                mtime_ns: dir_stat.mtime_ns,
+                ctime_ns: dir_stat.ctime_ns,
+                mode: dir_stat.mode,
+                entries: entries.clone(),
+            });
+
+            for raw in &entries {
+                let Some(name) = raw.to_str() else {
+                    log::warn!(
+                        "recovery seal blocked: non-UTF-8 entry under {}",
+                        dir_host.display()
+                    );
+                    saw_unverifiable = true;
+                    continue;
+                };
+                let child = match join_central(&dir, name) {
+                    Ok(child) => child,
+                    Err(err) => {
+                        log::warn!(
+                            "recovery seal blocked: non-canonical entry {:?} under {}: {err}",
+                            name,
+                            dir_host.display()
+                        );
+                        saw_unverifiable = true;
+                        continue;
+                    }
+                };
+                let child_host = dir_host.join(raw);
+                match apply::observe_path_once_stable_with_stat(&child_host)
+                    .map_err(MasterError::io(&child_host))?
+                {
+                    apply::StableStatObservation::Present(verified, stat) => {
+                        let is_dir = verified.is_dir();
+                        disk_manifest.insert(child.clone(), verified);
+                        if is_dir {
+                            pending_dirs.push((child, child_host, stat));
+                        } else {
+                            leaf_snapshots.push(LeafSnapshot::from_stat(child_host, stat));
+                        }
+                    }
+                    apply::StableStatObservation::Unreadable => {
+                        log::warn!(
+                            "recovery seal blocked: unverifiable entry {}",
+                            child_host.display()
+                        );
+                        saw_unverifiable = true;
+                    }
+                    apply::StableStatObservation::Absent => {
+                        log::warn!(
+                            "recovery seal blocked: entry vanished during verification: {}",
+                            child_host.display()
+                        );
+                        concurrent_change = true;
+                        saw_unverifiable = true;
+                        break;
+                    }
+                    apply::StableStatObservation::ConcurrentlyMutated => {
+                        log::warn!(
+                            "recovery seal blocked: entry {} mutated concurrently during verification",
+                            child_host.display()
+                        );
+                        concurrent_change = true;
+                        saw_unverifiable = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: post-hash re-check of prefix absence, every visited directory, and every leaf.
+        if !concurrent_change && !prefix_unverifiable {
+            match resolve_prefix_root(&self.central_root, &self.prefix)? {
+                PrefixRootState::Unverifiable => {
+                    concurrent_change = true;
+                }
+                PrefixRootState::Absent => {
+                    if !prefix_absent {
+                        concurrent_change = true;
+                    }
+                }
+                PrefixRootState::Ready(prefix_host) => {
+                    if prefix_absent {
+                        match fs::symlink_metadata(&prefix_host) {
+                            Err(err) if meta::is_absent_err(&err) => {}
+                            Ok(_) | Err(_) => {
+                                concurrent_change = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !concurrent_change && !prefix_unverifiable {
+            for snap in &dir_snapshots {
+                let md = match fs::symlink_metadata(&snap.host) {
+                    Ok(md) if md.file_type().is_dir() => md,
+                    Ok(_) | Err(_) => {
+                        log::warn!(
+                            "recovery seal invalidated: directory {} changed or disappeared in pass 2",
+                            snap.host.display()
+                        );
+                        concurrent_change = true;
+                        break;
+                    }
+                };
+                let cur = apply::StatSnapshot::from_md(EntryKind::Dir, &md);
+                if cur.dev != snap.dev
+                    || cur.ino != snap.ino
+                    || cur.mtime_ns != snap.mtime_ns
+                    || cur.ctime_ns != snap.ctime_ns
+                    || cur.mode != snap.mode
+                {
+                    log::warn!(
+                        "recovery seal invalidated: directory {} stat changed during verification",
+                        snap.host.display()
+                    );
+                    concurrent_change = true;
+                    break;
+                }
+                match read_dir_sorted_entries(&snap.host, snap.at_root) {
+                    Ok(ReadDirResult::Entries(entries)) if entries == snap.entries => {}
+                    _ => {
+                        log::warn!(
+                            "recovery seal invalidated: directory {} entries changed during verification",
+                            snap.host.display()
+                        );
+                        concurrent_change = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !concurrent_change && !prefix_unverifiable {
+            for snap in &leaf_snapshots {
+                let md = match fs::symlink_metadata(&snap.host) {
+                    Ok(md) => md,
+                    Err(_) => {
+                        log::warn!(
+                            "recovery seal invalidated: entry {} disappeared or became unreadable in pass 2",
+                            snap.host.display()
+                        );
+                        concurrent_change = true;
+                        break;
+                    }
+                };
+                let ft = md.file_type();
+                let kind_matches = match snap.kind {
+                    EntryKind::File => ft.is_file(),
+                    EntryKind::Symlink => ft.is_symlink(),
+                    EntryKind::Dir => ft.is_dir(),
+                };
+                if !kind_matches {
+                    log::warn!(
+                        "recovery seal invalidated: entry {} kind changed during verification",
+                        snap.host.display()
+                    );
+                    concurrent_change = true;
+                    break;
+                }
+                let cur = apply::StatSnapshot::from_md(snap.kind, &md);
+                if cur.dev != snap.dev
+                    || cur.ino != snap.ino
+                    || cur.size != snap.size
+                    || cur.mtime_ns != snap.mtime_ns
+                    || cur.ctime_ns != snap.ctime_ns
+                    || cur.mode != snap.mode
+                {
+                    log::warn!(
+                        "recovery seal invalidated: entry {} stat changed during verification",
+                        snap.host.display()
+                    );
+                    concurrent_change = true;
+                    break;
+                }
+            }
+        }
+
+        Ok(SealVerifyOutcome {
+            peer: self.peer,
+            checkout_id: self.checkout_id,
+            epoch_id: self.epoch_id,
+            path: self.path,
+            prefix: self.prefix,
+            reported_root: self.reported_root,
+            verify_gen: self.verify_gen,
+            disk_manifest,
+            prefix_unverifiable,
+            saw_unverifiable,
+            concurrent_change,
+        })
+    }
+}
+
+impl SealVerifyOutcome {
+    pub fn prefix(&self) -> &CanonicalPath {
+        &self.prefix
+    }
+
+    pub fn concurrent_change(&self) -> bool {
+        self.concurrent_change
+    }
+
+    pub fn saw_unverifiable(&self) -> bool {
+        self.saw_unverifiable
+    }
+}
+
+#[derive(Debug)]
+struct DirSnapshot {
+    host: PathBuf,
+    at_root: bool,
+    dev: u64,
+    ino: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    mode: u32,
+    entries: Vec<OsString>,
+}
+
+#[derive(Debug)]
+struct LeafSnapshot {
+    host: PathBuf,
+    kind: EntryKind,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    mode: u32,
+}
+
+impl LeafSnapshot {
+    fn from_stat(host: PathBuf, stat: apply::StatSnapshot) -> Self {
+        Self {
+            host,
+            kind: stat.kind,
+            dev: stat.dev,
+            ino: stat.ino,
+            size: stat.size,
+            mtime_ns: stat.mtime_ns,
+            ctime_ns: stat.ctime_ns,
+            mode: stat.mode,
+        }
+    }
+}
+
+enum ReadDirResult {
+    Entries(Vec<OsString>),
+    Absent,
+    PermissionDenied,
+}
+
+fn read_dir_sorted_entries(dir_host: &Path, at_root: bool) -> Result<ReadDirResult, MasterError> {
+    let read_dir = match fs::read_dir(dir_host) {
+        Ok(rd) => rd,
+        Err(err) if meta::is_absent_err(&err) => return Ok(ReadDirResult::Absent),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(ReadDirResult::PermissionDenied);
+        }
+        Err(err) => return Err(MasterError::io(dir_host)(err)),
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(ReadDirResult::PermissionDenied);
+            }
+            Err(err) if meta::is_absent_err(&err) => return Ok(ReadDirResult::Absent),
+            Err(err) => return Err(MasterError::io(dir_host)(err)),
+        };
+        let raw = entry.file_name();
+        if at_root && raw.to_str().is_some_and(is_reserved_root_entry) {
+            continue;
+        }
+        entries.push(raw);
+    }
+    entries.sort();
+    Ok(ReadDirResult::Entries(entries))
+}
+
 #[derive(Default)]
 pub(super) struct RecoveryTracker {
     pub(super) marks: BTreeMap<CanonicalPath, MasterRecoveryMark>,
     active_claims: HashMap<(SlaveId, CheckoutName), RecoveryClaim>,
     session_cleared: HashMap<(SlaveId, CheckoutName), HashMap<CanonicalPath, (EpochId, u64)>>,
     session_quarantined: HashMap<(SlaveId, CheckoutName), HashSet<CanonicalPath>>,
+    change_gen: HashMap<CanonicalPath, u64>,
 }
 
 impl RecoveryTracker {
@@ -133,6 +601,28 @@ impl RecoveryTracker {
         self.marks
             .iter()
             .any(|(prefix, mark)| mark.is_recovering() && prefixes_overlap(prefix, path))
+    }
+
+    pub(super) fn any_recovering_covers(&self, path: &CanonicalPath) -> bool {
+        self.marks
+            .iter()
+            .any(|(prefix, mark)| mark.is_recovering() && prefix.covers(path))
+    }
+
+    pub(super) fn change_gen_for(&self, prefix: &CanonicalPath) -> u64 {
+        self.change_gen.get(prefix).copied().unwrap_or(0)
+    }
+
+    pub(super) fn note_central_change(&mut self, changed_path: &CanonicalPath) {
+        if changed_path.has_reserved_root_name() {
+            return;
+        }
+        for (prefix, mark) in &self.marks {
+            if mark.is_recovering() && prefixes_overlap(prefix, changed_path) {
+                let entry = self.change_gen.entry(prefix.clone()).or_insert(0);
+                *entry = entry.wrapping_add(1);
+            }
+        }
     }
 
     pub(super) fn claim_matches(
@@ -401,6 +891,10 @@ impl Master {
 
     pub(super) fn path_under_active_recovery(&self, path: &CanonicalPath) -> bool {
         self.recovery.has_active_overlapping(path)
+    }
+
+    pub(super) fn note_central_change(&mut self, changed_path: &CanonicalPath) {
+        self.recovery.note_central_change(changed_path);
     }
 
     pub(super) fn recovery_entries_for_slave(
@@ -698,10 +1192,10 @@ impl Master {
         path: CanonicalPath,
         root: Option<SubtreeRoot>,
         rescan_complete: bool,
-    ) -> Result<Reply, MasterError> {
+    ) -> Result<MasterStep, MasterError> {
         let (session, checkout) = match self.check_session_path(&peer, &checkout_id, &path, false) {
             Ok(pair) => pair,
-            Err(msg) => return Ok(Reply::Send(msg)),
+            Err(msg) => return Ok(MasterStep::Reply(Reply::Send(msg))),
         };
         let master_root = index::subtree_root_opt(&self.store, &CheckoutId::master(), &path)
             .map_err(MasterError::index)?;
@@ -720,7 +1214,10 @@ impl Master {
             .map(|(p, m)| (p.clone(), m.clone()))
         else {
             let matched = roots_match_for_checkout(&session.central, &path, root, master_root);
-            return Ok(Reply::Send(root_ack(matched, master_root)));
+            return Ok(MasterStep::Reply(Reply::Send(root_ack(
+                matched,
+                master_root,
+            ))));
         };
 
         match mark {
@@ -744,24 +1241,28 @@ impl Master {
                     || self.has_outstanding_work_overlapping(&prefix)
                     || root != master_root
                 {
-                    return Ok(Reply::Send(root_ack(false, master_root)));
+                    return Ok(MasterStep::Reply(Reply::Send(root_ack(false, master_root))));
                 }
-                let verifiable = self.verify_and_reconcile_prefix_for_seal(&prefix)?;
-                let actual_root =
-                    index::subtree_root_opt(&self.store, &CheckoutId::master(), &prefix)
-                        .map_err(MasterError::index)?;
-                let matched = verifiable && root == actual_root;
-                if matched {
-                    self.seal_active_recovery(&prefix, actual_root)?;
-                }
-                Ok(Reply::Send(root_ack(matched, actual_root)))
+                let verify_gen = self.recovery.change_gen_for(&prefix);
+                Ok(MasterStep::VerifyRecoverySeal(SealVerifyJob {
+                    peer,
+                    checkout_id,
+                    epoch_id,
+                    path,
+                    prefix,
+                    reported_root: root,
+                    central_root: self.central_root.clone(),
+                    verify_gen,
+                }))
             }
-            MasterRecoveryMark::Replacing { .. } => Ok(Reply::Send(root_ack(false, master_root))),
+            MasterRecoveryMark::Replacing { .. } => {
+                Ok(MasterStep::Reply(Reply::Send(root_ack(false, master_root))))
+            }
             MasterRecoveryMark::Sealed(sealed) => {
                 if !rescan_complete
                     || !roots_match_for_checkout(&session.central, &path, root, master_root)
                 {
-                    return Ok(Reply::Send(root_ack(false, master_root)));
+                    return Ok(MasterStep::Reply(Reply::Send(root_ack(false, master_root))));
                 }
 
                 let now = unix_now();
@@ -818,7 +1319,7 @@ impl Master {
                 }
 
                 let ack = root_ack(true, master_root);
-                Ok(if cleared.is_empty() {
+                Ok(MasterStep::Reply(if cleared.is_empty() {
                     Reply::Send(ack)
                 } else {
                     Reply::SendMany(vec![
@@ -828,9 +1329,103 @@ impl Master {
                         },
                         ack,
                     ])
-                })
+                }))
             }
         }
+    }
+
+    /// Settle the result of an off-actor [`SealVerifyJob::run`] back on the
+    /// master actor. Refuses to seal (and avoids reconciling a torn manifest)
+    /// whenever the off-actor verification observed concurrent disk changes,
+    /// the per-prefix central change generation advanced, or overlapping work
+    /// started while off-actor verification ran.
+    pub fn finish_verify_recovery_seal(
+        &mut self,
+        outcome: SealVerifyOutcome,
+    ) -> Result<Reply, MasterError> {
+        let peer = outcome.peer;
+        let reply = self.finish_verify_recovery_seal_inner(outcome)?;
+        let slave = self.status_slave(&peer);
+        self.record_reply(slave.as_deref(), &reply);
+        Ok(reply)
+    }
+
+    fn finish_verify_recovery_seal_inner(
+        &mut self,
+        outcome: SealVerifyOutcome,
+    ) -> Result<Reply, MasterError> {
+        let (session, checkout) =
+            match self.check_session_path(&outcome.peer, &outcome.checkout_id, &outcome.path, false)
+            {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    return Ok(if self.roster.slave_of(&outcome.peer).is_none() {
+                        Reply::Quiet
+                    } else {
+                        Reply::Send(msg)
+                    });
+                }
+            };
+        let master_root = index::subtree_root_opt(&self.store, &CheckoutId::master(), &outcome.path)
+            .map_err(MasterError::index)?;
+        let root_ack = |matched, current_root: Option<SubtreeRoot>| ProtocolMessage::RootAck {
+            checkout_id: outcome.checkout_id.clone(),
+            path: outcome.path.clone(),
+            matched,
+            master_root: current_root.unwrap_or_else(|| empty_dir_node().into()),
+        };
+
+        let still_active_source = match self.recovery.marks.get(&outcome.prefix) {
+            Some(MasterRecoveryMark::Recovering {
+                epoch_id,
+                source_slave,
+                source_checkout,
+                token,
+                ..
+            }) => {
+                *epoch_id == outcome.epoch_id
+                    && source_slave == session.slave.as_str()
+                    && source_checkout == checkout.as_str()
+                    && outcome.path == outcome.prefix
+                    && self.recovery.claim_matches(
+                        &session.slave,
+                        &checkout,
+                        &outcome.prefix,
+                        token.as_deref(),
+                    )
+            }
+            _ => false,
+        };
+        if !still_active_source {
+            return Ok(Reply::Send(root_ack(false, master_root)));
+        }
+
+        if outcome.concurrent_change
+            || self.recovery.change_gen_for(&outcome.prefix) != outcome.verify_gen
+            || self.has_outstanding_work_overlapping(&outcome.prefix)
+        {
+            return Ok(Reply::Send(root_ack(false, master_root)));
+        }
+
+        if outcome.prefix_unverifiable {
+            self.invalidate_hash_prefix(&outcome.prefix);
+            return Ok(Reply::Send(root_ack(false, master_root)));
+        }
+
+        let verifiable = self.reconcile_seal_manifest(
+            &outcome.prefix,
+            &outcome.disk_manifest,
+            outcome.saw_unverifiable,
+        )?;
+        let actual_root =
+            index::subtree_root_opt(&self.store, &CheckoutId::master(), &outcome.prefix)
+                .map_err(MasterError::index)?;
+        if !verifiable || actual_root != outcome.reported_root {
+            return Ok(Reply::Send(root_ack(false, actual_root)));
+        }
+
+        self.seal_active_recovery(&outcome.prefix, actual_root)?;
+        Ok(Reply::Send(root_ack(true, actual_root)))
     }
 
     fn seal_active_recovery(
@@ -873,6 +1468,7 @@ impl Master {
         self.recovery
             .marks
             .insert(prefix.clone(), MasterRecoveryMark::Sealed(sealed.clone()));
+        self.recovery.change_gen.remove(prefix);
 
         let src_slave = SlaveId::new(source_slave);
         let src_ck = CheckoutName::new(source_checkout);
@@ -942,137 +1538,15 @@ impl Master {
         })
     }
 
-    /// Walk `central_root/prefix` directly on disk without reusing cached hashes,
-    /// reconcile any discrepancies into the master index, and return `true` iff
-    /// every entry under `prefix` was verifiable (no unreadable/special files,
-    /// unreadable directories, non-UTF-8 filenames, symlink ancestors, or
-    /// concurrent disappearances).
-    fn verify_and_reconcile_prefix_for_seal(
+    /// Reconcile a consistent off-actor `disk_manifest` against the current
+    /// master index under `prefix`, returning `true` iff every entry under
+    /// `prefix` was verifiable.
+    fn reconcile_seal_manifest(
         &mut self,
         prefix: &CanonicalPath,
+        disk_manifest: &BTreeMap<CanonicalPath, meta::VerifiedMetadata>,
+        mut saw_unverifiable: bool,
     ) -> Result<bool, MasterError> {
-        let mut saw_unverifiable = false;
-        let mut live: BTreeMap<CanonicalPath, meta::VerifiedMetadata> = BTreeMap::new();
-        let mut pending_dirs: Vec<CanonicalPath> = Vec::new();
-        let prefix_absent_by_ancestor;
-
-        match resolve_prefix_root(&self.central_root, prefix)? {
-            PrefixRootState::Unverifiable => {
-                self.invalidate_hash_prefix(prefix);
-                return Ok(false);
-            }
-            PrefixRootState::Absent => {
-                prefix_absent_by_ancestor = true;
-            }
-            PrefixRootState::Ready(prefix_host) => {
-                prefix_absent_by_ancestor = false;
-                match meta::observe_path(&prefix_host).map_err(MasterError::io(&prefix_host))? {
-                    Observation::Present(verified) => {
-                        let is_dir = verified.is_dir();
-                        live.insert(prefix.clone(), verified);
-                        if is_dir {
-                            pending_dirs.push(prefix.clone());
-                        }
-                    }
-                    Observation::Absent => {}
-                    Observation::Unreadable => {
-                        log::warn!(
-                            "recovery seal blocked: unverifiable prefix {}",
-                            prefix_host.display()
-                        );
-                        saw_unverifiable = true;
-                    }
-                }
-            }
-        }
-
-        while let Some(dir) = pending_dirs.pop() {
-            let dir_host = canonical_to_host(&self.central_root, &dir);
-            let at_root = dir.as_str() == "/";
-            let read_dir = match fs::read_dir(&dir_host) {
-                Ok(rd) => rd,
-                Err(err) if meta::is_absent_err(&err) => {
-                    log::warn!(
-                        "recovery seal blocked: directory vanished during verification: {}",
-                        dir_host.display()
-                    );
-                    saw_unverifiable = true;
-                    continue;
-                }
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!(
-                        "recovery seal blocked: cannot read directory {}: {err}",
-                        dir_host.display()
-                    );
-                    saw_unverifiable = true;
-                    continue;
-                }
-                Err(err) => return Err(MasterError::io(&dir_host)(err)),
-            };
-            for entry in read_dir {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                        log::warn!(
-                            "recovery seal blocked: unreadable directory entry under {}: {err}",
-                            dir_host.display()
-                        );
-                        saw_unverifiable = true;
-                        continue;
-                    }
-                    Err(err) => return Err(MasterError::io(&dir_host)(err)),
-                };
-                let raw = entry.file_name();
-                let Some(name) = raw.to_str() else {
-                    log::warn!(
-                        "recovery seal blocked: non-UTF-8 entry under {}",
-                        dir_host.display()
-                    );
-                    saw_unverifiable = true;
-                    continue;
-                };
-                if at_root && is_reserved_root_entry(name) {
-                    continue;
-                }
-                let child = match join_central(&dir, name) {
-                    Ok(child) => child,
-                    Err(err) => {
-                        log::warn!(
-                            "recovery seal blocked: non-canonical entry {:?} under {}: {err}",
-                            name,
-                            dir_host.display()
-                        );
-                        saw_unverifiable = true;
-                        continue;
-                    }
-                };
-                let child_host = entry.path();
-                match meta::observe_path(&child_host).map_err(MasterError::io(&child_host))? {
-                    Observation::Present(verified) => {
-                        let is_dir = verified.is_dir();
-                        live.insert(child.clone(), verified);
-                        if is_dir {
-                            pending_dirs.push(child);
-                        }
-                    }
-                    Observation::Unreadable => {
-                        log::warn!(
-                            "recovery seal blocked: unverifiable entry {}",
-                            child_host.display()
-                        );
-                        saw_unverifiable = true;
-                    }
-                    Observation::Absent => {
-                        log::warn!(
-                            "recovery seal blocked: entry vanished during verification: {}",
-                            child_host.display()
-                        );
-                        saw_unverifiable = true;
-                    }
-                }
-            }
-        }
-
         let ck = CheckoutId::master();
         let indexed: BTreeMap<CanonicalPath, FileMetadata> = self
             .store
@@ -1082,26 +1556,36 @@ impl Master {
             .collect();
 
         let mut rows: Vec<(CanonicalPath, Option<FileMetadata>)> = Vec::new();
-        for path in indexed.keys().filter(|p| !live.contains_key(*p)) {
+        for path in indexed.keys().filter(|p| !disk_manifest.contains_key(*p)) {
             if path.as_str() == "/" {
                 continue;
             }
-            if prefix_absent_by_ancestor {
+            if path
+                .ancestors()
+                .any(|anc| disk_manifest.get(&anc).is_some_and(|v| !v.is_dir()))
+            {
                 rows.push((path.clone(), None));
                 continue;
             }
-            let host = canonical_to_host(&self.central_root, path);
-            match meta::probe_presence(&host).map_err(MasterError::io(&host))? {
-                PathPresence::Gone => rows.push((path.clone(), None)),
-                PathPresence::Here | PathPresence::Unreadable => {
+            match resolve_prefix_root(&self.central_root, path)? {
+                PrefixRootState::Absent => rows.push((path.clone(), None)),
+                PrefixRootState::Unverifiable => {
                     saw_unverifiable = true;
+                }
+                PrefixRootState::Ready(host) => {
+                    match meta::probe_presence(&host).map_err(MasterError::io(&host))? {
+                        PathPresence::Gone => rows.push((path.clone(), None)),
+                        PathPresence::Here | PathPresence::Unreadable => {
+                            saw_unverifiable = true;
+                        }
+                    }
                 }
             }
         }
 
         let mut missing_ancestors: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
         let mut collected_ancestors = false;
-        for (path, verified) in &live {
+        for (path, verified) in disk_manifest {
             let matches_indexed = indexed
                 .get(path)
                 .is_some_and(|cur| apply::ExpectedEntry::from_meta(cur).matches(verified));
@@ -1195,6 +1679,7 @@ impl Master {
             self.write_indexes(changes)?;
         }
         self.invalidate_hash_prefix(prefix);
+        self.note_central_change(prefix);
         Ok(())
     }
 
@@ -1273,6 +1758,7 @@ impl Master {
             .map_err(MasterError::index)?;
         let seq = mark.seq();
         self.recovery.marks.insert(req.prefix.clone(), mark);
+        self.recovery.change_gen.remove(&req.prefix);
         self.invalidate_hash_prefix(&req.prefix);
 
         let source_peer = self.roster.peer_of(&source_slave_id);
@@ -1336,6 +1822,7 @@ impl Master {
         };
         let outcome = apply_abort_to_store(&self.store, prefix, mark, policy)?;
         self.invalidate_hash_prefix(prefix);
+        self.recovery.change_gen.remove(prefix);
         match &outcome {
             AbortOutcome::ClearedReplacing => {
                 self.recovery.marks.remove(prefix);

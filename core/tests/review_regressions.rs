@@ -3018,3 +3018,238 @@ fn v2_slave_committed_and_uncommitted_crash_recovery() {
     );
     assert_eq!(fs::read(&rescued_sidecar).unwrap(), b"unsynced-local-bytes");
 }
+
+#[test]
+fn change_during_seal() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let large = s.central_root().join("src/sub/large");
+    fs::create_dir_all(large.parent().unwrap()).unwrap();
+    {
+        let mut f = fs::File::create(&large).unwrap();
+        let chunk = vec![0x5Au8; 1024 * 1024];
+        for _ in 0..128 {
+            f.write_all(&chunk).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-sealtou1");
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    let late = s.central_root().join("src/late");
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&late, b"late-concurrent-write").unwrap();
+        Instant::now()
+    });
+
+    let ack = m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap();
+    let end = Instant::now();
+    let edited = writer.join().unwrap();
+
+    assert!(
+        edited < end,
+        "concurrent write must happen before RecoveryRootReport finishes (edited={edited:?}, end={end:?})"
+    );
+    assert!(
+        !matches!(
+            ack,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "recovery MUST NOT seal when /src/late appears during verification: {ack:?}"
+    );
+    assert_ne!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+}
+
+#[test]
+fn off_actor_verify_seal_invalidated_by_concurrent_watcher_and_preserves_unrelated_prefix() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::{MasterStep, Reply as MasterReply};
+    use arborsync_core::recovery::{RecoveryPhaseView, WireRecoveryKind};
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.sub_backup(&[("bak", "/"), ("other", "/other")]);
+    m.seed_file(ALICE, "src", "/src/keep.txt", b"v1");
+    let _ = m.poll(ALICE);
+    let _ = m.poll(BACKUP);
+
+    // Part 1: Start recovery on `/src`, obtain off-actor `VerifyRecoverySeal(job)`.
+    // Concurrent writes on unrelated `/other` (both remote and local watcher) must
+    // complete without holding up or invalidating `/src`'s seal.
+    let epoch1 = start_armed_src_recovery(&mut m, "/src", "rec-offact01");
+    let _ = m.poll(BACKUP);
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    let MasterStep::VerifyRecoverySeal(job1) = m
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id: epoch1,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MasterStep::VerifyRecoverySeal for active recovery seal");
+    };
+    assert_eq!(job1.prefix(), &p("/src"));
+
+    // While `job1` is off-actor, perform steady-state remote and local writes under `/other`.
+    m.seed_file(BACKUP, "other", "/other/ok.txt", b"unrelated-remote");
+    assert_eq!(
+        fs::read(s.central_root().join("other/ok.txt")).unwrap(),
+        b"unrelated-remote"
+    );
+    assert_eq!(
+        m.meta(&p("/other/ok.txt")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"unrelated-remote")
+    );
+
+    s.tree(&s.central_root())
+        .file("other/local.txt", b"unrelated-local");
+    m.note_local(LocalEvent::Changed(p("/other/local.txt")))
+        .unwrap();
+    assert_eq!(
+        m.meta(&p("/other/local.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash(),
+        hash_bytes(b"unrelated-local")
+    );
+
+    let outcome1 = job1.run().unwrap();
+    assert!(!outcome1.concurrent_change());
+    assert!(!outcome1.saw_unverifiable());
+
+    let reply1 = m.finish_verify_recovery_seal(outcome1).unwrap();
+    assert!(
+        matches!(
+            reply1,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "unrelated /other writes must not invalidate /src seal, got {reply1:?}"
+    );
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+    let backup_msgs = m.poll(BACKUP);
+    assert!(
+        backup_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::RecoveryState { entries }
+                if entries.iter().any(|e| {
+                    e.prefix == p("/src")
+                        && e.epoch_id == epoch1
+                        && matches!(e.kind, WireRecoveryKind::Sealed { .. })
+                })
+        )),
+        "expected Sealed RecoveryState fanout to BACKUP, got {backup_msgs:?}"
+    );
+
+    // Part 2: Start another recovery on `/src`, obtain `VerifyRecoverySeal(job2)`,
+    // run `job2.run()` cleanly off-actor, THEN deliver a watcher event under `/src`
+    // (which is suppressed during active recovery!) BEFORE calling
+    // `finish_verify_recovery_seal`. The per-prefix change generation must invalidate
+    // the seal and keep recovery in `Syncing`.
+    let epoch2 = start_armed_src_recovery(&mut m, "/src", "rec-offact02");
+    let _ = m.poll(BACKUP);
+
+    let MasterStep::VerifyRecoverySeal(job2) = m
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id: epoch2,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MasterStep::VerifyRecoverySeal for second recovery");
+    };
+
+    let outcome2 = job2.run().unwrap();
+    assert!(!outcome2.concurrent_change());
+    assert!(!outcome2.saw_unverifiable());
+
+    // Watcher reports a change under recovering `/src`; watcher indexing is suppressed,
+    // yet `/src`'s central change generation MUST advance and invalidate `outcome2`.
+    let plan = m
+        .plan_local(LocalEvent::Changed(p("/src/watched.txt")))
+        .unwrap();
+    assert!(
+        plan.hash.is_empty(),
+        "watcher processing under recovering /src must remain suppressed"
+    );
+
+    let reply2 = m.finish_verify_recovery_seal(outcome2).unwrap();
+    assert!(
+        matches!(
+            reply2,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. })
+        ),
+        "concurrent watcher event under /src must invalidate off-actor seal, got {reply2:?}"
+    );
+    assert_ne!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+
+    // A subsequent clean report (with no intervening change) seals `epoch2`.
+    let reply3 = m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id: epoch2,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            reply3,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "clean retry after watcher invalidation should seal, got {reply3:?}"
+    );
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+}

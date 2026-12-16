@@ -25,7 +25,10 @@ pub(crate) use displacement::DisplacedDisposition;
 pub(crate) use displacement::write_test_displaced_record_v2;
 
 pub use filesystem::remove_trash;
-pub(crate) use filesystem::{DirSyncBatch, open_nofollow_nonblock, walk_raw_dir_tree};
+pub(crate) use filesystem::{
+    DirSyncBatch, StableStatObservation, StatSnapshot, observe_path_once_stable_with_stat,
+    open_nofollow_nonblock, walk_raw_dir_tree,
+};
 #[cfg(test)]
 pub(crate) use filesystem::file_time;
 
