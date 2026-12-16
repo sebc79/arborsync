@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
@@ -425,56 +425,69 @@ impl Master {
             .collect();
 
         for prefix in prefixes {
-            let mut live: HashMap<CanonicalPath, FileMetadata> = HashMap::new();
+            let mut live = super::recovery::ObservedTree::new();
             let prev_map = self.recovery.last_observed_for(&prefix);
 
-            // 1. Entries observed in `walk.ready` under `prefix`.
-            for (path, found) in &walk.ready {
-                if !prefix.covers(path) || path.has_reserved_root_name() {
-                    continue;
-                }
-                let prev = prev_map.and_then(|m| m.get(path));
-                if prev.is_some_and(|p| super::recovery::recovery_meta_equivalent(p, found)) {
-                    live.insert(path.clone(), found.clone());
-                    continue;
-                }
-                // `found` appears new or modified vs `last_observed`. Re-inspect
-                // live disk so a stale off-lock survey cannot invalidate a newer
-                // recovery write.
-                let host = canonical_to_host(&self.central_root, path);
-                if let Some(p) = prev {
-                    if let Inspected::Ready(cur) =
-                        meta::inspect_for_hash(&host, Some(p)).map_err(MasterError::io(&host))?
-                    {
-                        if super::recovery::recovery_meta_equivalent(p, &cur) {
-                            live.insert(path.clone(), cur);
-                            continue;
-                        }
+            // 1. Entries observed in `walk.ready` under `prefix` (prefix-bounded).
+            let mut observe_ready =
+                |path: &CanonicalPath, found: &FileMetadata| -> Result<(), MasterError> {
+                    if path.has_reserved_root_name() {
+                        return Ok(());
                     }
-                }
-                match meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))? {
-                    Inspected::Ready(cur) => {
-                        live.insert(path.clone(), cur);
+                    let prev = prev_map.and_then(|m| m.get(path));
+                    if prev.is_some_and(|p| super::recovery::recovery_meta_equivalent(p, found)) {
+                        live.insert(path.clone(), found.clone());
+                        return Ok(());
                     }
-                    Inspected::NeedHash(_) => {
-                        if let Some(cur) =
-                            meta::stat_for_recovery(&host).map_err(MasterError::io(&host))?
+                    // `found` appears new or modified vs `last_observed`. Re-inspect
+                    // live disk so a stale off-lock survey cannot invalidate a newer
+                    // recovery write.
+                    let host = canonical_to_host(&self.central_root, path);
+                    if let Some(p) = prev {
+                        if let Inspected::Ready(cur) = meta::inspect_for_hash(&host, Some(p))
+                            .map_err(MasterError::io(&host))?
                         {
-                            live.insert(path.clone(), cur);
+                            if super::recovery::recovery_meta_equivalent(p, &cur) {
+                                live.insert(path.clone(), cur);
+                                return Ok(());
+                            }
                         }
                     }
-                    Inspected::Absent | Inspected::Skipped => {}
-                }
+                    match meta::inspect_for_hash(&host, Some(found))
+                        .map_err(MasterError::io(&host))?
+                    {
+                        Inspected::Ready(cur) => {
+                            live.insert(path.clone(), cur);
+                        }
+                        Inspected::NeedHash(_) => {
+                            if let Some(cur) =
+                                meta::stat_for_recovery(&host).map_err(MasterError::io(&host))?
+                            {
+                                live.insert(path.clone(), cur);
+                            }
+                        }
+                        Inspected::Absent | Inspected::Skipped => {}
+                    }
+                    Ok(())
+                };
+            if let Some(found) = walk.ready.get(&prefix) {
+                observe_ready(&prefix, found)?;
             }
+            prefix.with_strict_descendant_bounds(|lo, hi| -> Result<(), MasterError> {
+                for (path, found) in walk.ready.range::<str, _>((lo, hi)) {
+                    observe_ready(path, found)?;
+                }
+                Ok(())
+            })?;
 
             // 2. Entries in `walk.needs` under `prefix` (unindexed or changed regular
             //    files whose stat missed the suppressed index during `survey_central`).
             for path in &need_paths {
-                if !prefix.covers(path) || path.has_reserved_root_name() || live.contains_key(*path)
+                if !prefix.covers(path) || path.has_reserved_root_name() || live.contains_key(path)
                 {
                     continue;
                 }
-                let prev = prev_map.and_then(|m| m.get(*path));
+                let prev = prev_map.and_then(|m| m.get(path));
                 let host = canonical_to_host(&self.central_root, path);
                 match meta::inspect_for_hash(&host, prev).map_err(MasterError::io(&host))? {
                     Inspected::Ready(cur) => {
@@ -511,7 +524,7 @@ impl Master {
                 }
             }
 
-            self.recovery.observe_survey(&prefix, &live, true);
+            self.recovery.observe_survey(&prefix, live, true);
         }
         Ok(())
     }

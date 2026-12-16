@@ -1,7 +1,7 @@
 //! Shared pending bulk-apply tracking, retry, and verification state machine
 //! used by both [`crate::master::Master`] and [`crate::slave::Slave`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::time::Instant;
 
@@ -77,19 +77,25 @@ impl PendingKeyScope for ([u8; 32], TransferId) {
 }
 
 type SlotIndex<K> =
-    HashMap<<K as PendingKeyScope>::Scope, HashMap<String, HashMap<CanonicalPath, HashSet<K>>>>;
+    HashMap<<K as PendingKeyScope>::Scope, HashMap<String, BTreeMap<CanonicalPath, HashSet<K>>>>;
 
 pub(crate) struct BulkApplyTracker<K: PendingKeyScope, M> {
     waiting: HashMap<K, PendingEntry<M>>,
     /// Secondary index `scope -> checkout_id -> path -> keys`, kept in strict
     /// 1-to-1 consistency with `waiting`; empty inner collections are pruned.
+    /// The innermost `BTreeMap` enables `O(log P + K log P)` prefix pruning in
+    /// [`Self::remove_by_checkout_under`].
     by_slot: SlotIndex<K>,
     /// Secondary index `scope -> keys`, kept in strict 1-to-1 consistency with
     /// `waiting`; empty sets are pruned.
     by_scope: HashMap<K::Scope, HashSet<K>>,
+    /// Secondary ordered index `path -> keys` across all scopes/checkouts, kept
+    /// in strict 1-to-1 consistency with `waiting`; empty sets are pruned.
+    /// Enables `O(log P + K log P)` prefix pruning in [`Self::remove_by_prefix`].
+    by_path: BTreeMap<CanonicalPath, HashSet<K>>,
 }
 
-fn unindex_from<K: PendingKeyScope + Eq + Hash>(
+fn unindex_slot_and_scope<K: PendingKeyScope + Eq + Hash>(
     by_slot: &mut SlotIndex<K>,
     by_scope: &mut HashMap<K::Scope, HashSet<K>>,
     key: &K,
@@ -121,12 +127,30 @@ fn unindex_from<K: PendingKeyScope + Eq + Hash>(
     }
 }
 
+fn unindex_from<K: PendingKeyScope + Eq + Hash>(
+    by_slot: &mut SlotIndex<K>,
+    by_scope: &mut HashMap<K::Scope, HashSet<K>>,
+    by_path: &mut BTreeMap<CanonicalPath, HashSet<K>>,
+    key: &K,
+    checkout_id: &str,
+    path: &CanonicalPath,
+) {
+    unindex_slot_and_scope(by_slot, by_scope, key, checkout_id, path);
+    if let Some(path_keys) = by_path.get_mut(path) {
+        path_keys.remove(key);
+        if path_keys.is_empty() {
+            by_path.remove(path);
+        }
+    }
+}
+
 impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     pub(crate) fn new() -> Self {
         Self {
             waiting: HashMap::new(),
             by_slot: HashMap::new(),
             by_scope: HashMap::new(),
+            by_path: BTreeMap::new(),
         }
     }
 
@@ -134,7 +158,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         let scope = key.scope();
         let checkouts = self.by_slot.entry(scope.clone()).or_default();
         if !checkouts.contains_key(checkout_id) {
-            checkouts.insert(checkout_id.to_owned(), HashMap::new());
+            checkouts.insert(checkout_id.to_owned(), BTreeMap::new());
         }
         checkouts
             .get_mut(checkout_id)
@@ -143,10 +167,21 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
             .or_default()
             .insert(key.clone());
         self.by_scope.entry(scope).or_default().insert(key.clone());
+        self.by_path
+            .entry(path.clone())
+            .or_default()
+            .insert(key.clone());
     }
 
     fn unindex_key(&mut self, key: &K, checkout_id: &str, path: &CanonicalPath) {
-        unindex_from(&mut self.by_slot, &mut self.by_scope, key, checkout_id, path);
+        unindex_from(
+            &mut self.by_slot,
+            &mut self.by_scope,
+            &mut self.by_path,
+            key,
+            checkout_id,
+            path,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -332,7 +367,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     ) -> Vec<K> {
         let Some(keys) = self.by_slot.get_mut(scope).and_then(|checkouts| {
             let keys = checkouts.get_mut(checkout_id)?.remove(path)?;
-            if checkouts.get(checkout_id).is_some_and(HashMap::is_empty) {
+            if checkouts.get(checkout_id).is_some_and(BTreeMap::is_empty) {
                 checkouts.remove(checkout_id);
             }
             Some(keys)
@@ -356,6 +391,16 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         } else {
             debug_assert!(keys.is_empty(), "by_slot had keys missing from by_scope");
         }
+        if let Some(path_keys) = self.by_path.get_mut(path) {
+            for key in &removed {
+                path_keys.remove(key);
+            }
+            if path_keys.is_empty() {
+                self.by_path.remove(path);
+            }
+        } else {
+            debug_assert!(removed.is_empty(), "by_slot had keys missing from by_path");
+        }
         removed
     }
 
@@ -376,7 +421,17 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         }
         let mut removed = Vec::new();
         if let Some(scope_keys) = self.by_scope.get_mut(scope) {
-            for (_, keys) in paths {
+            for (path, keys) in paths {
+                if let Some(path_keys) = self.by_path.get_mut(&path) {
+                    for key in &keys {
+                        path_keys.remove(key);
+                    }
+                    if path_keys.is_empty() {
+                        self.by_path.remove(&path);
+                    }
+                } else {
+                    debug_assert!(keys.is_empty(), "by_slot had keys missing from by_path");
+                }
                 for key in keys {
                     scope_keys.remove(&key);
                     let entry = self.waiting.remove(&key);
@@ -401,40 +456,122 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         checkout_id: &str,
         prefix: &CanonicalPath,
     ) -> Vec<(K, PendingEntry<M>)> {
-        let mut removed = Vec::new();
+        if prefix.is_root() {
+            return self.remove_by_checkout(scope, checkout_id);
+        }
         let Some(checkouts) = self.by_slot.get_mut(scope) else {
-            return removed;
+            return Vec::new();
         };
         let Some(paths) = checkouts.get_mut(checkout_id) else {
-            return removed;
+            return Vec::new();
         };
-        let waiting = &mut self.waiting;
-        let mut scope_keys = self.by_scope.get_mut(scope);
-        paths.retain(|path, keys| {
-            if prefix.covers(path) {
-                for key in keys.drain() {
-                    if let Some(sk) = scope_keys.as_mut() {
-                        sk.remove(&key);
-                    }
-                    let entry = waiting.remove(&key);
-                    debug_assert!(entry.is_some());
-                    if let Some(entry) = entry {
-                        removed.push((key, entry));
-                    }
-                }
-                false
-            } else {
-                true
-            }
+        let exact_keys = paths.remove(prefix);
+        let desc_paths = prefix.with_strict_descendant_bounds(|lo, hi| {
+            let mut iter = paths.range::<str, _>((lo, hi));
+            let Some((first, _)) = iter.next() else {
+                return Vec::new();
+            };
+            let mut keys = vec![first.clone()];
+            keys.extend(iter.map(|(k, _)| k.clone()));
+            keys
         });
+        if exact_keys.is_none() && desc_paths.is_empty() {
+            return Vec::new();
+        }
+        let mut removed_paths: Vec<(CanonicalPath, HashSet<K>)> =
+            Vec::with_capacity(usize::from(exact_keys.is_some()) + desc_paths.len());
+        if let Some(keys) = exact_keys {
+            removed_paths.push((prefix.clone(), keys));
+        }
+        for desc_path in desc_paths {
+            if let Some(keys) = paths.remove(&desc_path) {
+                removed_paths.push((desc_path, keys));
+            }
+        }
         if paths.is_empty() {
             checkouts.remove(checkout_id);
             if checkouts.is_empty() {
                 self.by_slot.remove(scope);
             }
         }
+        let mut removed = Vec::new();
+        let mut scope_keys = self.by_scope.get_mut(scope);
+        for (path, keys) in removed_paths {
+            if let Some(path_keys) = self.by_path.get_mut(&path) {
+                for key in &keys {
+                    path_keys.remove(key);
+                }
+                if path_keys.is_empty() {
+                    self.by_path.remove(&path);
+                }
+            } else {
+                debug_assert!(keys.is_empty(), "by_slot had keys missing from by_path");
+            }
+            for key in keys {
+                if let Some(sk) = scope_keys.as_mut() {
+                    sk.remove(&key);
+                }
+                let entry = self.waiting.remove(&key);
+                debug_assert!(entry.is_some());
+                if let Some(entry) = entry {
+                    removed.push((key, entry));
+                }
+            }
+        }
         if self.by_scope.get(scope).is_some_and(HashSet::is_empty) {
             self.by_scope.remove(scope);
+        }
+        removed
+    }
+
+    /// Remove every pending entry across all scopes/checkouts whose path is
+    /// covered by `prefix` (`O(log P)` with zero heap allocations when `K = 0`,
+    /// `O((K + 1) log P)` for `K` covered paths).
+    pub(crate) fn remove_by_prefix(&mut self, prefix: &CanonicalPath) -> Vec<K> {
+        if prefix.is_root() {
+            let removed: Vec<K> = self.waiting.drain().map(|(k, _)| k).collect();
+            self.by_slot.clear();
+            self.by_scope.clear();
+            self.by_path.clear();
+            return removed;
+        }
+        let exact_keys = self.by_path.remove(prefix);
+        let desc_paths = prefix.with_strict_descendant_bounds(|lo, hi| {
+            let mut iter = self.by_path.range::<str, _>((lo, hi));
+            let Some((first, _)) = iter.next() else {
+                return Vec::new();
+            };
+            let mut keys = vec![first.clone()];
+            keys.extend(iter.map(|(k, _)| k.clone()));
+            keys
+        });
+        if exact_keys.is_none() && desc_paths.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut drain_keys = |keys: HashSet<K>| {
+            for key in keys {
+                let entry = self.waiting.remove(&key);
+                debug_assert!(entry.is_some());
+                if let Some(entry) = entry {
+                    unindex_slot_and_scope(
+                        &mut self.by_slot,
+                        &mut self.by_scope,
+                        &key,
+                        &entry.checkout_id,
+                        &entry.path,
+                    );
+                }
+                removed.push(key);
+            }
+        };
+        if let Some(keys) = exact_keys {
+            drain_keys(keys);
+        }
+        for desc_path in desc_paths {
+            if let Some(keys) = self.by_path.remove(&desc_path) {
+                drain_keys(keys);
+            }
         }
         removed
     }
@@ -448,6 +585,16 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         for key in scope_keys {
             let entry = self.waiting.remove(&key);
             debug_assert!(entry.is_some());
+            if let Some(entry) = entry {
+                if let Some(path_keys) = self.by_path.get_mut(&entry.path) {
+                    path_keys.remove(&key);
+                    if path_keys.is_empty() {
+                        self.by_path.remove(&entry.path);
+                    }
+                } else {
+                    debug_assert!(false, "by_scope had key missing from by_path");
+                }
+            }
             removed.push(key);
         }
         removed
@@ -470,11 +617,12 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         let mut removed = Vec::new();
         let by_slot = &mut self.by_slot;
         let by_scope = &mut self.by_scope;
+        let by_path = &mut self.by_path;
         self.waiting.retain(|key, entry| {
             if keep(key, entry) {
                 true
             } else {
-                unindex_from(by_slot, by_scope, key, &entry.checkout_id, &entry.path);
+                unindex_from(by_slot, by_scope, by_path, key, &entry.checkout_id, &entry.path);
                 removed.push(key.clone());
                 false
             }
@@ -486,6 +634,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         self.waiting.clear();
         self.by_slot.clear();
         self.by_scope.clear();
+        self.by_path.clear();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -533,6 +682,12 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
             assert!(
                 scope_keys.is_some_and(|keys| keys.contains(key)),
                 "waiting key {key:?} missing from by_scope for {scope:?}"
+            );
+            let path_keys = self.by_path.get(&entry.path);
+            assert!(
+                path_keys.is_some_and(|keys| keys.contains(key)),
+                "waiting key {key:?} missing from by_path for {}",
+                entry.path.as_str()
             );
         }
 
@@ -595,6 +750,33 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
             scope_total,
             self.waiting.len(),
             "by_scope total key count diverged from waiting"
+        );
+
+        let mut path_total = 0usize;
+        for (path, keys) in &self.by_path {
+            assert!(
+                !keys.is_empty(),
+                "empty key set in by_path for {}",
+                path.as_str()
+            );
+            for key in keys {
+                path_total += 1;
+                let entry = self
+                    .waiting
+                    .get(key)
+                    .unwrap_or_else(|| panic!("by_path key {key:?} missing from waiting"));
+                assert_eq!(
+                    &entry.path,
+                    path,
+                    "by_path key {key:?} stored under wrong path {}",
+                    path.as_str()
+                );
+            }
+        }
+        assert_eq!(
+            path_total,
+            self.waiting.len(),
+            "by_path total key count diverged from waiting"
         );
     }
 }
@@ -1474,5 +1656,182 @@ mod tests {
         cache.assert_invariants();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.len_for_scope(&peer_b), 0);
+    }
+
+    #[test]
+    fn tracker_prefix_removals_isolate_ascii_adjacent_siblings_and_preserve_invariants() {
+        let peer_a = [0xA1; 32];
+        let peer_b = [0xB2; 32];
+        let now = Instant::now();
+
+        let mut tracker: BulkApplyTracker<([u8; 32], TransferId), u32> = BulkApplyTracker::new();
+        let seed_paths = [
+            (peer_a, "src", 1, "/src/a"),
+            (peer_a, "src", 2, "/src/a-1"),
+            (peer_a, "src", 3, "/src/a.txt"),
+            (peer_a, "src", 4, "/src/a/child"),
+            (peer_a, "src", 5, "/src/a/deep/leaf"),
+            (peer_a, "src", 6, "/src/a0"),
+            (peer_a, "src", 7, "/src/ab"),
+            (peer_a, "alt", 8, "/src/a/child"),
+            (peer_b, "src", 1, "/src/a"),
+            (peer_b, "src", 2, "/src/a/child"),
+            (peer_b, "src", 3, "/src/a-1"),
+            (peer_b, "src", 4, "/src/a.txt"),
+            (peer_b, "src", 5, "/src/a0"),
+        ];
+        for (peer, ck, tid, path) in seed_paths {
+            let key = (peer, TransferId(tid));
+            tracker.track(
+                key,
+                TransferId(tid),
+                ck.into(),
+                p(path),
+                meta_for(path.as_bytes()),
+                tid as u32,
+                now,
+            );
+        }
+        tracker.assert_index_invariants();
+        assert_eq!(tracker.len(), seed_paths.len());
+
+        // K = 0 fast path on non-matching path leaves everything untouched.
+        assert!(
+            tracker
+                .remove_by_checkout_under(&peer_a, "src", &p("/src/nonexistent"))
+                .is_empty()
+        );
+        assert!(tracker.remove_by_prefix(&p("/src/nonexistent")).is_empty());
+        assert_eq!(tracker.len(), seed_paths.len());
+        tracker.assert_index_invariants();
+
+        // `remove_by_checkout_under` removes ONLY (peer_a, "src") entries covered by `/src/a`.
+        let removed_ck: HashSet<_> = tracker
+            .remove_by_checkout_under(&peer_a, "src", &p("/src/a"))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            removed_ck,
+            HashSet::from([
+                (peer_a, TransferId(1)),
+                (peer_a, TransferId(4)),
+                (peer_a, TransferId(5)),
+            ])
+        );
+        // ASCII-adjacent siblings on (peer_a, "src") and matching paths on other checkouts/peers survive.
+        for surviving in [
+            (peer_a, TransferId(2)),
+            (peer_a, TransferId(3)),
+            (peer_a, TransferId(6)),
+            (peer_a, TransferId(7)),
+            (peer_a, TransferId(8)),
+            (peer_b, TransferId(1)),
+            (peer_b, TransferId(2)),
+            (peer_b, TransferId(3)),
+            (peer_b, TransferId(4)),
+            (peer_b, TransferId(5)),
+        ] {
+            assert!(tracker.get(&surviving).is_some(), "expected {surviving:?} to survive");
+        }
+        tracker.assert_index_invariants();
+
+        // `remove_by_prefix("/src/a")` removes remaining `/src/a` and `/src/a/child`
+        // across ALL peers/checkouts while preserving ASCII-adjacent siblings everywhere.
+        let removed_all: HashSet<_> = tracker
+            .remove_by_prefix(&p("/src/a"))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            removed_all,
+            HashSet::from([
+                (peer_a, TransferId(8)),
+                (peer_b, TransferId(1)),
+                (peer_b, TransferId(2)),
+            ])
+        );
+        for surviving in [
+            (peer_a, TransferId(2)),
+            (peer_a, TransferId(3)),
+            (peer_a, TransferId(6)),
+            (peer_a, TransferId(7)),
+            (peer_b, TransferId(3)),
+            (peer_b, TransferId(4)),
+            (peer_b, TransferId(5)),
+        ] {
+            assert!(
+                tracker.get(&surviving).is_some(),
+                "expected ASCII sibling {surviving:?} to survive remove_by_prefix"
+            );
+        }
+        tracker.assert_index_invariants();
+
+        // `remove_by_checkout_under` with root `/` clears just that checkout.
+        let root_ck = tracker.remove_by_checkout_under(&peer_b, "src", &CanonicalPath::root());
+        assert_eq!(root_ck.len(), 3);
+        assert_eq!(tracker.len_for_scope(&peer_b), 0);
+        assert_eq!(tracker.len_for_scope(&peer_a), 4);
+        tracker.assert_index_invariants();
+
+        // `remove_by_prefix("/")` clears every remaining entry cleanly.
+        let root_all = tracker.remove_by_prefix(&CanonicalPath::root());
+        assert_eq!(root_all.len(), 4);
+        assert_eq!(tracker.len(), 0);
+        tracker.assert_index_invariants();
+    }
+
+    #[test]
+    fn tracker_remove_by_prefix_and_checkout_under_scale_near_linearly() {
+        use std::time::Duration;
+
+        fn bench(n: usize) -> Duration {
+            let peer = [0xA1; 32];
+            let now = Instant::now();
+            let mut tracker: BulkApplyTracker<([u8; 32], TransferId), ()> = BulkApplyTracker::new();
+            let pending_paths: Vec<CanonicalPath> = (0..n)
+                .map(|i| p(&format!("/src/pending/d{:02}/f{:05}.txt", i / 100, i)))
+                .collect();
+            let delete_paths: Vec<CanonicalPath> = (0..n)
+                .map(|i| p(&format!("/src/deleted/d{:02}/g{:05}.txt", i / 100, i)))
+                .collect();
+
+            for (i, path) in pending_paths.iter().enumerate() {
+                let tid = TransferId((i as u64) + 1);
+                tracker.track((peer, tid), tid, "src".into(), path.clone(), meta_for(b"x"), (), now);
+            }
+
+            let start = Instant::now();
+            // N cross-scope and checkout-scoped prefix drops while N unrelated transfers are pending.
+            for path in &delete_paths {
+                assert!(tracker.remove_by_prefix(path).is_empty());
+                assert!(tracker.remove_by_checkout_under(&peer, "src", path).is_empty());
+            }
+            // Also drop half of the live pending transfers by exact path via `remove_by_prefix`.
+            for path in &pending_paths[..n / 2] {
+                assert_eq!(tracker.remove_by_prefix(path).len(), 1);
+            }
+            let elapsed = start.elapsed();
+
+            assert_eq!(tracker.len(), n - n / 2);
+            tracker.assert_index_invariants();
+            elapsed
+        }
+
+        let _ = bench(200);
+        // 8x input growth: O(N²) would be ~64x; O(N log N) is ~10x.
+        let t_small = bench(500);
+        let t_large = bench(4_000);
+        let ratio = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
+        eprintln!(
+            "bulk tracker prefix drop scaling: n=500 {t_small:?}, n=4000 {t_large:?}, ratio={ratio:.2}x"
+        );
+        assert!(
+            t_large < Duration::from_secs(2),
+            "4,000 prefix drops took too long: {t_large:?}"
+        );
+        assert!(
+            ratio < 32.0,
+            "expected near-linear O(N log N) scaling (8x input -> ~10x, well below 64x quadratic): n=500 {t_small:?}, n=4000 {t_large:?}, ratio={ratio:.2}x"
+        );
     }
 }

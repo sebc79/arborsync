@@ -124,6 +124,55 @@ impl CanonicalPath {
         }
     }
 
+    /// Invoke `f` with the exact half-open ASCII `str` range bounds covering
+    /// every strict descendant of this path in lexicographical (`Ord`) order.
+    ///
+    /// For a non-root canonical path `p` (e.g. `"/src/a"`), strict descendants
+    /// are precisely the keys in `[format!("{p}/"), format!("{p}0"))` because
+    /// `'/' == 0x2F` and `'0' == 0x30 == '/' + 1`, while `'-'` (`0x2D`) and
+    /// `'.'` (`0x2E`) sort strictly before `'/'`. Uses stack storage for paths
+    /// shorter than 256 bytes so empty-range probes perform zero heap
+    /// allocations.
+    ///
+    /// For root (`"/"`), every non-root canonical path is a strict descendant,
+    /// so `f` receives `(Bound::Excluded("/"), Bound::Unbounded)`.
+    pub(crate) fn with_strict_descendant_bounds<R>(
+        &self,
+        f: impl FnOnce(std::ops::Bound<&str>, std::ops::Bound<&str>) -> R,
+    ) -> R {
+        if self.is_root() {
+            return f(std::ops::Bound::Excluded("/"), std::ops::Bound::Unbounded);
+        }
+        let s = self.as_str();
+        const STACK_CAP: usize = 256;
+        if s.len() < STACK_CAP {
+            let mut lo = [0u8; STACK_CAP];
+            let mut hi = [0u8; STACK_CAP];
+            let n = s.len();
+            lo[..n].copy_from_slice(s.as_bytes());
+            lo[n] = b'/';
+            hi[..n].copy_from_slice(s.as_bytes());
+            hi[n] = b'0';
+            let lo_str = std::str::from_utf8(&lo[..=n]).expect("valid UTF-8 + ASCII '/'");
+            let hi_str = std::str::from_utf8(&hi[..=n]).expect("valid UTF-8 + ASCII '0'");
+            f(
+                std::ops::Bound::Included(lo_str),
+                std::ops::Bound::Excluded(hi_str),
+            )
+        } else {
+            let mut lo = String::with_capacity(s.len() + 1);
+            lo.push_str(s);
+            lo.push('/');
+            let mut hi = String::with_capacity(s.len() + 1);
+            hi.push_str(s);
+            hi.push('0');
+            f(
+                std::ops::Bound::Included(lo.as_str()),
+                std::ops::Bound::Excluded(hi.as_str()),
+            )
+        }
+    }
+
     /// True when the first component is a reserved sidecar name
     /// (`spec.md` §6). `/.arborsync-tmp/x` is reserved. `/src/.arborsync-tmp`
     /// is not.

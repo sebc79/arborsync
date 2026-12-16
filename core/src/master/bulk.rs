@@ -447,7 +447,9 @@ impl Master {
     }
 
     pub(super) fn drop_pending_under(&mut self, prefix: &CanonicalPath) {
-        self.retain_pending(|_, entry| !prefix.covers(&entry.path));
+        for key in self.pending.remove_by_prefix(prefix) {
+            self.active_bulks.remove(&key);
+        }
     }
 
     #[cfg(test)]

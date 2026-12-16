@@ -599,6 +599,120 @@ pub(super) fn recovery_meta_equivalent(a: &FileMetadata, b: &FileMetadata) -> bo
     }
 }
 
+/// Ordered in-memory observation tree for an active recovery prefix.
+///
+/// Backed by a [`BTreeMap`] keyed by [`CanonicalPath`] (whose `Ord` matches
+/// `str::cmp` and implements `Borrow<str>`). Strict descendants of a non-root
+/// path `p` occupy the exact half-open ASCII range `[format!("{p}/"), format!("{p}0"))`,
+/// giving `O(log N)` leaf updates/deletes (zero heap allocations when `K = 0`)
+/// and `O((K + 1) log N)` subtree pruning for `K` descendants.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ObservedTree {
+    entries: BTreeMap<CanonicalPath, FileMetadata>,
+}
+
+impl ObservedTree {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn from_map(entries: BTreeMap<CanonicalPath, FileMetadata>) -> Self {
+        Self { entries }
+    }
+
+    pub(super) fn get(&self, path: &CanonicalPath) -> Option<&FileMetadata> {
+        self.entries.get(path)
+    }
+
+    pub(super) fn contains_key(&self, path: &CanonicalPath) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn insert(&mut self, path: CanonicalPath, meta: FileMetadata) {
+        self.entries.insert(path, meta);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&CanonicalPath, &FileMetadata)> {
+        self.entries.iter()
+    }
+
+    /// Remove all strict descendants of `path`, leaving `path` itself and all
+    /// siblings untouched.
+    pub(super) fn remove_strict_descendants(&mut self, path: &CanonicalPath) {
+        if path.is_root() {
+            if self.entries.is_empty()
+                || (self.entries.len() == 1 && self.entries.contains_key("/"))
+            {
+                return;
+            }
+            let root = self.entries.remove("/");
+            self.entries.clear();
+            if let Some(meta) = root {
+                self.entries.insert(CanonicalPath::root(), meta);
+            }
+            return;
+        }
+        let to_remove = path.with_strict_descendant_bounds(|lo, hi| {
+            let mut iter = self.entries.range::<str, _>((lo, hi));
+            let Some((first, _)) = iter.next() else {
+                return Vec::new();
+            };
+            let mut keys = vec![first.clone()];
+            keys.extend(iter.map(|(k, _)| k.clone()));
+            keys
+        });
+        for key in to_remove {
+            self.entries.remove(&key);
+        }
+    }
+
+    /// Remove `path` itself and all strict descendants of `path`, leaving all
+    /// siblings untouched.
+    pub(super) fn remove_subtree(&mut self, path: &CanonicalPath) {
+        if path.is_root() {
+            self.entries.clear();
+            return;
+        }
+        self.entries.remove(path);
+        self.remove_strict_descendants(path);
+    }
+}
+
+impl FromIterator<(CanonicalPath, FileMetadata)> for ObservedTree {
+    fn from_iter<I: IntoIterator<Item = (CanonicalPath, FileMetadata)>>(iter: I) -> Self {
+        Self {
+            entries: iter.into_iter().collect(),
+        }
+    }
+}
+
+impl IntoIterator for ObservedTree {
+    type Item = (CanonicalPath, FileMetadata);
+    type IntoIter = std::collections::btree_map::IntoIter<CanonicalPath, FileMetadata>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a ObservedTree {
+    type Item = (&'a CanonicalPath, &'a FileMetadata);
+    type IntoIter = std::collections::btree_map::Iter<'a, CanonicalPath, FileMetadata>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RecoveryTracker {
     pub(super) marks: BTreeMap<CanonicalPath, MasterRecoveryMark>,
@@ -606,7 +720,7 @@ pub(super) struct RecoveryTracker {
     session_cleared: HashMap<(SlaveId, CheckoutName), HashMap<CanonicalPath, (EpochId, u64)>>,
     session_quarantined: HashMap<(SlaveId, CheckoutName), HashSet<CanonicalPath>>,
     change_gen: HashMap<CanonicalPath, u64>,
-    last_observed: HashMap<CanonicalPath, HashMap<CanonicalPath, FileMetadata>>,
+    last_observed: HashMap<CanonicalPath, ObservedTree>,
 }
 
 impl RecoveryTracker {
@@ -677,25 +791,18 @@ impl RecoveryTracker {
             .collect()
     }
 
-    pub(super) fn seed_observed(
-        &mut self,
-        prefix: &CanonicalPath,
-        entries: HashMap<CanonicalPath, FileMetadata>,
-    ) {
+    pub(super) fn seed_observed(&mut self, prefix: &CanonicalPath, entries: ObservedTree) {
         self.last_observed.insert(prefix.clone(), entries);
     }
 
-    pub(super) fn last_observed_for(
-        &self,
-        prefix: &CanonicalPath,
-    ) -> Option<&HashMap<CanonicalPath, FileMetadata>> {
+    pub(super) fn last_observed_for(&self, prefix: &CanonicalPath) -> Option<&ObservedTree> {
         self.last_observed.get(prefix)
     }
 
     pub(super) fn has_observed_dir(&self, prefix: &CanonicalPath, path: &CanonicalPath) -> bool {
         self.last_observed
             .get(prefix)
-            .and_then(|map| map.get(path))
+            .and_then(|tree| tree.get(path))
             .is_some_and(FileMetadata::is_dir)
     }
 
@@ -721,7 +828,7 @@ impl RecoveryTracker {
         }
         if prefix.covers(path) {
             if !new.is_dir() {
-                observed.retain(|k, _| !path.covers(k));
+                observed.remove_strict_descendants(path);
             }
             observed.insert(path.clone(), new.clone());
         }
@@ -729,7 +836,7 @@ impl RecoveryTracker {
 
     pub(super) fn record_remove(&mut self, prefix: &CanonicalPath, path: &CanonicalPath) {
         if let Some(observed) = self.last_observed.get_mut(prefix) {
-            observed.retain(|k, _| !path.covers(k));
+            observed.remove_subtree(path);
         }
     }
 
@@ -740,7 +847,7 @@ impl RecoveryTracker {
     pub(super) fn observe_survey(
         &mut self,
         prefix: &CanonicalPath,
-        live: &HashMap<CanonicalPath, FileMetadata>,
+        live: ObservedTree,
         is_full_survey: bool,
     ) -> bool {
         if !self
@@ -751,25 +858,24 @@ impl RecoveryTracker {
             return false;
         }
         let prev = self.last_observed.entry(prefix.clone()).or_default();
-        let mut changed = false;
-        for (path, new_meta) in live {
-            match prev.get(path) {
-                Some(old_meta) if recovery_meta_equivalent(old_meta, new_meta) => {}
-                _ => {
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if !changed && is_full_survey && prev.keys().any(|k| !live.contains_key(k)) {
-            changed = true;
-        }
+        let changed = if is_full_survey {
+            prev.len() != live.len()
+                || prev.iter().zip(live.iter()).any(|((pk, pm), (lk, lm))| {
+                    pk != lk || !recovery_meta_equivalent(pm, lm)
+                })
+        } else {
+            live.iter().any(|(path, new_meta)| {
+                !prev
+                    .get(path)
+                    .is_some_and(|old_meta| recovery_meta_equivalent(old_meta, new_meta))
+            })
+        };
         if changed {
             if is_full_survey {
-                *prev = live.clone();
+                *prev = live;
             } else {
                 for (path, new_meta) in live {
-                    prev.insert(path.clone(), new_meta.clone());
+                    prev.insert(path, new_meta);
                 }
             }
             let entry = self.change_gen.entry(prefix.clone()).or_insert(0);
@@ -1823,7 +1929,7 @@ impl Master {
     }
 
     fn seed_observed_from_index(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
-        let entries: HashMap<CanonicalPath, FileMetadata> = self
+        let entries: ObservedTree = self
             .store
             .range_meta(&CheckoutId::master(), prefix)
             .map_err(MasterError::index)?
@@ -1936,7 +2042,7 @@ impl Master {
             self.write_indexes(changes)?;
         }
         self.recovery
-            .seed_observed(prefix, live.into_iter().collect());
+            .seed_observed(prefix, ObservedTree::from_map(live));
         self.invalidate_hash_prefix(prefix);
         self.note_central_change(prefix);
         Ok(())
@@ -2713,5 +2819,196 @@ mod tests {
         // Restore permissions before TempDir cleanup.
         std::fs::set_permissions(&ro_host, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&locked_host, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn observed_tree_prefix_bounds_isolate_ascii_adjacent_siblings_root_and_long_paths() {
+        use crate::test_support::{dir_meta, file_meta};
+
+        let mut tree = ObservedTree::new();
+        assert!(tree.is_empty());
+
+        let siblings_and_target = [
+            ("/", dir_meta()),
+            ("/src", dir_meta()),
+            ("/src/a", dir_meta()),
+            ("/src/a space", file_meta(b"space")),
+            ("/src/a!", file_meta(b"bang")),
+            ("/src/a-1", file_meta(b"dash")),
+            ("/src/a.txt", file_meta(b"dot")),
+            ("/src/a/child", file_meta(b"child")),
+            ("/src/a/deep", dir_meta()),
+            ("/src/a/deep/leaf", file_meta(b"leaf")),
+            ("/src/a0", file_meta(b"zero")),
+            ("/src/ab", file_meta(b"b")),
+            ("/src/aé", file_meta(b"utf8")),
+        ];
+        for (path, m) in &siblings_and_target {
+            tree.insert(p(path), m.clone());
+        }
+        assert_eq!(tree.len(), siblings_and_target.len());
+
+        // `remove_strict_descendants("/src/a")` must remove ONLY `/src/a/child`,
+        // `/src/a/deep`, `/src/a/deep/leaf` and preserve `/src/a`, root, and every
+        // ASCII-adjacent / UTF-8 sibling.
+        tree.remove_strict_descendants(&p("/src/a"));
+        assert!(!tree.contains_key(&p("/src/a/child")));
+        assert!(!tree.contains_key(&p("/src/a/deep")));
+        assert!(!tree.contains_key(&p("/src/a/deep/leaf")));
+        for kept in [
+            "/",
+            "/src",
+            "/src/a",
+            "/src/a space",
+            "/src/a!",
+            "/src/a-1",
+            "/src/a.txt",
+            "/src/a0",
+            "/src/ab",
+            "/src/aé",
+        ] {
+            assert!(tree.contains_key(&p(kept)), "expected {kept} to be kept");
+        }
+        assert_eq!(tree.len(), 10);
+
+        // K = 0 fast path is an exact no-op.
+        tree.remove_strict_descendants(&p("/src/a"));
+        assert_eq!(tree.len(), 10);
+
+        // Re-add descendants, then verify `remove_subtree("/src/a")` removes
+        // `/src/a` AND its descendants while keeping all siblings and root.
+        tree.insert(p("/src/a/child"), file_meta(b"child2"));
+        tree.insert(p("/src/a/deep/leaf"), file_meta(b"leaf2"));
+        tree.remove_subtree(&p("/src/a"));
+        assert!(!tree.contains_key(&p("/src/a")));
+        assert!(!tree.contains_key(&p("/src/a/child")));
+        assert!(!tree.contains_key(&p("/src/a/deep/leaf")));
+        for kept in [
+            "/",
+            "/src",
+            "/src/a space",
+            "/src/a!",
+            "/src/a-1",
+            "/src/a.txt",
+            "/src/a0",
+            "/src/ab",
+            "/src/aé",
+        ] {
+            assert!(tree.contains_key(&p(kept)), "expected {kept} to survive remove_subtree");
+        }
+        assert_eq!(tree.len(), 9);
+
+        // Long path (> 256 bytes, exercising heap fallback in `with_strict_descendant_bounds`).
+        let long_base = format!("/src/{}/a", "segment_0123456789/".repeat(15).trim_end_matches('/'));
+        assert!(long_base.len() > 256);
+        let long_dash = format!("{long_base}-1");
+        let long_dot = format!("{long_base}.txt");
+        let long_child = format!("{long_base}/child");
+        let long_zero = format!("{long_base}0");
+        tree.insert(p(&long_base), dir_meta());
+        tree.insert(p(&long_dash), file_meta(b"ld"));
+        tree.insert(p(&long_dot), file_meta(b"ldot"));
+        tree.insert(p(&long_child), file_meta(b"lc"));
+        tree.insert(p(&long_zero), file_meta(b"lz"));
+
+        tree.remove_strict_descendants(&p(&long_base));
+        assert!(tree.contains_key(&p(&long_base)));
+        assert!(tree.contains_key(&p(&long_dash)));
+        assert!(tree.contains_key(&p(&long_dot)));
+        assert!(!tree.contains_key(&p(&long_child)));
+        assert!(tree.contains_key(&p(&long_zero)));
+
+        tree.insert(p(&long_child), file_meta(b"lc2"));
+        tree.remove_subtree(&p(&long_base));
+        assert!(!tree.contains_key(&p(&long_base)));
+        assert!(!tree.contains_key(&p(&long_child)));
+        assert!(tree.contains_key(&p(&long_dash)));
+        assert!(tree.contains_key(&p(&long_dot)));
+        assert!(tree.contains_key(&p(&long_zero)));
+
+        // Root `remove_strict_descendants("/")` preserves ONLY `"/"`.
+        tree.remove_strict_descendants(&CanonicalPath::root());
+        assert_eq!(tree.len(), 1);
+        assert!(tree.contains_key(&CanonicalPath::root()));
+
+        // Calling `remove_strict_descendants("/")` when only root exists is a no-op.
+        tree.remove_strict_descendants(&CanonicalPath::root());
+        assert_eq!(tree.len(), 1);
+        assert!(tree.contains_key(&CanonicalPath::root()));
+
+        // Root `remove_subtree("/")` empties the entire tree.
+        tree.remove_subtree(&CanonicalPath::root());
+        assert!(tree.is_empty());
+
+        // Root `remove_strict_descendants("/")` on empty tree stays empty.
+        tree.remove_strict_descendants(&CanonicalPath::root());
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn recovery_tracker_write_and_remove_scale_near_linearly() {
+        use std::time::{Duration, Instant};
+
+        use crate::test_support::{dir_meta, file_meta};
+
+        fn bench(n: usize) -> Duration {
+            let prefix = p("/src");
+            let mut tracker = RecoveryTracker::default();
+            tracker.marks.insert(
+                prefix.clone(),
+                MasterRecoveryMark::Recovering {
+                    seq: 1,
+                    epoch_id: EpochId::random(),
+                    source_slave: "dev-alice".into(),
+                    source_checkout: "src".into(),
+                    token: None,
+                    writes_applied: 0,
+                    previous_sealed: None,
+                    started_at_unix: 0,
+                },
+            );
+
+            let dir = dir_meta();
+            let paths: Vec<(CanonicalPath, CanonicalPath, FileMetadata)> = (0..n)
+                .map(|i| {
+                    let parent = p(&format!("/src/d{:02}", i / 100));
+                    let file = p(&format!("/src/d{:02}/f{:05}.txt", i / 100, i));
+                    let meta = file_meta(format!("body-{i}").as_bytes());
+                    (parent, file, meta)
+                })
+                .collect();
+
+            let start = Instant::now();
+            for (parent, file, meta) in &paths {
+                tracker.record_write(&prefix, file, meta, &[(parent.clone(), dir.clone())]);
+            }
+            for (_, file, _) in &paths {
+                tracker.record_remove(&prefix, file);
+            }
+            let elapsed = start.elapsed();
+
+            // All files removed, only parent dirs remain.
+            let remaining = tracker.last_observed_for(&prefix).unwrap();
+            assert_eq!(remaining.len(), n.div_ceil(100));
+            elapsed
+        }
+
+        // Warm up allocator.
+        let _ = bench(200);
+        // 8x input growth: O(N²) would be ~64x, whereas O(N log N) is ~10x.
+        let t_small = bench(500);
+        let t_large = bench(4_000);
+        let ratio = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
+        eprintln!(
+            "recovery tracker write+remove scaling: n=500 {t_small:?}, n=4000 {t_large:?}, ratio={ratio:.2}x"
+        );
+        assert!(
+            t_large < Duration::from_secs(2),
+            "4,000 record_write + record_remove ops took too long: {t_large:?}"
+        );
+        assert!(
+            ratio < 32.0,
+            "expected near-linear O(N log N) scaling (8x input -> ~10x, well below 64x quadratic): n=500 {t_small:?}, n=4000 {t_large:?}, ratio={ratio:.2}x"
+        );
     }
 }

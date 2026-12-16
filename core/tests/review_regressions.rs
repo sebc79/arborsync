@@ -5462,3 +5462,257 @@ fn slave_open_with_obstructed_rollback_check_ancestors_rescues_and_reopens_clean
     assert_eq!(fs::read(&sc_sym).unwrap(), b"slave-user-edit-sym");
     assert!(!local_src.join(".arborsync-tmp").exists());
 }
+
+#[test]
+fn master_active_recovery_large_batch_scales_linearly() {
+    use std::time::{Duration, Instant};
+
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = alice_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    // Pre-seed a set of obsolete central files + a directory that will be replaced
+    // by a file during active recovery, plus ASCII-adjacent sibling files.
+    let stale_count = 60usize;
+    let restore_count = 500usize;
+    let mut next_tid = 1u64;
+    let mut alloc_tid = || {
+        let id = TransferId(next_tid);
+        next_tid += 1;
+        id
+    };
+
+    for i in 0..stale_count {
+        let rel = format!("src/stale/old_{i:04}.txt");
+        let host = s.central_root().join(&rel);
+        fs::create_dir_all(host.parent().unwrap()).unwrap();
+        fs::write(&host, format!("stale-{i}")).unwrap();
+    }
+    for (rel, body) in [
+        ("src/edge/a/nested/leaf.txt", "nested-before"),
+        ("src/edge/a-1", "sibling-dash"),
+        ("src/edge/a.txt", "sibling-dot"),
+        ("src/edge/a0", "sibling-zero"),
+    ] {
+        let host = s.central_root().join(rel);
+        fs::create_dir_all(host.parent().unwrap()).unwrap();
+        fs::write(&host, body).unwrap();
+    }
+    m.rescan().unwrap();
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-scale001");
+    let started = Instant::now();
+
+    // 1. Pipeline all 500 RecoveryPushes first so `Master::pending` holds 500
+    //    entries simultaneously while RecoveryDeletes execute (exercising both
+    //    O(log P) `BulkApplyTracker::remove_by_prefix` and O(log N) `ObservedTree`).
+    let mut pending_pushes: Vec<(TransferId, String, Vec<u8>)> = Vec::with_capacity(restore_count);
+    for i in 0..restore_count {
+        let path_str = format!("/src/batch/d{:02}/file_{i:04}.txt", i / 50);
+        let body = format!("restored-body-{i}").into_bytes();
+        let tid = alloc_tid();
+        let reply = m
+            .handle(
+                ALICE,
+                ProtocolMessage::RecoveryPush {
+                    transfer_id: tid,
+                    checkout_id: "src".into(),
+                    epoch_id,
+                    path: p(&path_str),
+                    new: file_meta(&body),
+                },
+            )
+            .unwrap();
+        let pull_id = match reply {
+            MasterReply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
+            other => panic!("expected SignatureRequest for {path_str}, got {other:?}"),
+        };
+        pending_pushes.push((pull_id, path_str, body));
+    }
+
+    // 2. Delete all 60 obsolete files while the 500 pushes remain pending in `Master::pending`.
+    for i in 0..stale_count {
+        let path_str = format!("/src/stale/old_{i:04}.txt");
+        let reply = m
+            .handle(
+                ALICE,
+                ProtocolMessage::RecoveryDelete {
+                    transfer_id: alloc_tid(),
+                    checkout_id: "src".into(),
+                    epoch_id,
+                    path: p(&path_str),
+                    recursive: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                reply,
+                MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Accepted(None),
+                    ..
+                }))
+            ),
+            "expected Accepted delete for {path_str}, got {reply:?}"
+        );
+    }
+    // Remove the now-empty `/src/stale` directory too.
+    let stale_dir_reply = m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryDelete {
+                transfer_id: alloc_tid(),
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src/stale"),
+                recursive: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        stale_dir_reply,
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(None),
+            ..
+        }))
+    ));
+
+    // 3. Apply all 500 bulk bodies (with an intervening `rescan()` mid-batch to
+    //    verify `ObservedTree` stays aligned with disk across periodic rescans).
+    for (idx, (pull_id, path_str, body)) in pending_pushes.iter().enumerate() {
+        let reply = m
+            .apply_bulk(
+                ALICE,
+                whole_header_id(*pull_id, "src", path_str, body),
+                body,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                reply,
+                MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Accepted(Some(_)),
+                    ..
+                }))
+            ),
+            "expected Accepted for {path_str}, got {reply:?}"
+        );
+        if idx == restore_count / 2 {
+            m.rescan().unwrap();
+        }
+    }
+
+    // 4. Replace directory `/src/edge/a` (which had `/src/edge/a/nested/leaf.txt`)
+    //    with a regular file, verifying strict descendants are pruned while
+    //    ASCII-adjacent siblings (`a-1`, `a.txt`, `a0`) remain untouched.
+    let replace_body = b"a-is-now-a-file";
+    let replace_reply = m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryPush {
+                transfer_id: alloc_tid(),
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src/edge/a"),
+                new: file_meta(replace_body),
+            },
+        )
+        .unwrap();
+    let replace_pull_id = match replace_reply {
+        MasterReply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
+        other => panic!("expected SignatureRequest for /src/edge/a, got {other:?}"),
+    };
+    let replace_done = m
+        .apply_bulk(
+            ALICE,
+            whole_header_id(replace_pull_id, "src", "/src/edge/a", replace_body),
+            replace_body,
+        )
+        .unwrap();
+    assert!(matches!(
+        replace_done,
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(_)),
+            ..
+        }))
+    ));
+
+    // Intervening full rescan after all writes/deletes must stay consistent with
+    // `ObservedTree` and allow clean sealing.
+    m.rescan().unwrap();
+    assert_eq!(
+        m.recovery_status()[0].writes_applied,
+        (stale_count + 1 + restore_count + 1) as u64
+    );
+
+    let expected_root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+    let seal_reply = m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root: expected_root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            seal_reply,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "expected clean seal after large recovery batch, got {seal_reply:?}"
+    );
+    let elapsed = started.elapsed();
+    eprintln!(
+        "end-to-end active recovery batch (500 pushes + 61 deletes + 2 rescans + seal): {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "500-file active recovery batch took unexpectedly long: {elapsed:?}"
+    );
+
+    let views = m.recovery_status();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].phase, RecoveryPhaseView::Sealed);
+
+    // Spot-check restored files, removed stale files, dir->file replacement, and siblings.
+    assert!(!s.central_root().join("src/stale").exists());
+    assert_eq!(
+        fs::read(s.central_root().join("src/batch/d00/file_0000.txt")).unwrap(),
+        b"restored-body-0"
+    );
+    assert_eq!(
+        fs::read(s.central_root().join("src/batch/d09/file_0499.txt")).unwrap(),
+        b"restored-body-499"
+    );
+    assert_eq!(
+        fs::read(s.central_root().join("src/edge/a")).unwrap(),
+        replace_body
+    );
+    assert_eq!(m.meta(&p("/src/edge/a/nested/leaf.txt")).unwrap(), None);
+    assert_eq!(
+        fs::read(s.central_root().join("src/edge/a-1")).unwrap(),
+        b"sibling-dash"
+    );
+    assert_eq!(
+        fs::read(s.central_root().join("src/edge/a.txt")).unwrap(),
+        b"sibling-dot"
+    );
+    assert_eq!(
+        fs::read(s.central_root().join("src/edge/a0")).unwrap(),
+        b"sibling-zero"
+    );
+}
