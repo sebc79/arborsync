@@ -427,7 +427,7 @@ fn apply_meta_in_place(
     expected: Option<&ExpectedEntry>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
     match *new {
-        FileMetadata::Dir { .. } => {
+        FileMetadata::Dir(_) => {
             let md = match fs::symlink_metadata(target) {
                 Ok(md) => md,
                 Err(err) if meta::is_absent_err(&err) => {
@@ -476,12 +476,7 @@ fn apply_meta_in_place(
                 check: PostApplyCheck::None,
             }))
         }
-        FileMetadata::File {
-            size,
-            mode,
-            mtime_ns,
-            content_hash,
-        } => {
+        FileMetadata::File(file_meta) => {
             let (mut file, before) = match meta::open_regular_nofollow(target) {
                 Ok(pair) => pair,
                 Err(err) if meta::is_missing_or_non_regular(&err) => {
@@ -515,12 +510,12 @@ fn apply_meta_in_place(
                     return Ok(TxOutcome::Diverged(ObservedEntry::Present(observed)));
                 }
             }
-            if before.len() != size || actual_hash != content_hash {
+            if before.len() != file_meta.size() || actual_hash != file_meta.content_hash() {
                 return Ok(TxOutcome::Diverged(ObservedEntry::Present(observed)));
             }
-            file.set_permissions(Permissions::from_mode(mode & 0o7777))
+            file.set_permissions(Permissions::from_mode(file_meta.mode() & 0o7777))
                 .map_err(at(target))?;
-            filetime::set_file_handle_times(&file, None, Some(file_time(mtime_ns)))
+            filetime::set_file_handle_times(&file, None, Some(file_time(file_meta.mtime_ns())))
                 .map_err(at(target))?;
             let post = file.metadata().map_err(at(target))?;
             let installed = TargetIdentity::from_metadata_and_expected(
@@ -545,12 +540,7 @@ fn apply_meta_in_place(
                 check: PostApplyCheck::None,
             }))
         }
-        FileMetadata::Symlink {
-            size,
-            mtime_ns,
-            content_hash,
-            ..
-        } => {
+        FileMetadata::Symlink(sym) => {
             let md = match fs::symlink_metadata(target) {
                 Ok(md) => md,
                 Err(err) if meta::is_absent_err(&err) => {
@@ -570,10 +560,12 @@ fn apply_meta_in_place(
                     return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
                 }
             }
-            if !verified.as_meta().is_symlink() || verified.content() != Some((size, content_hash)) {
+            if !verified.as_meta().is_symlink()
+                || verified.content() != Some((sym.size(), sym.content_hash()))
+            {
                 return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
             }
-            set_symlink_mtime(target, mtime_ns)?;
+            set_symlink_mtime(target, sym.mtime_ns())?;
             let post = match fs::symlink_metadata(target) {
                 Ok(cur)
                     if cur.file_type().is_symlink()
@@ -585,12 +577,9 @@ fn apply_meta_in_place(
             };
             let installed = TargetIdentity::from_metadata_and_expected(
                 &post,
-                Some(ExpectedEntry::Exact(FileMetadata::symlink(
-                    size,
-                    mtime_ns_from_md(&post),
-                    meta::SYMLINK_MODE,
-                    content_hash,
-                ))),
+                Some(ExpectedEntry::Exact(
+                    sym.with_mtime(mtime_ns_from_md(&post)).into_file_metadata(),
+                )),
             )
             .map_err(at(target))?;
             Ok(TxOutcome::Ready(AppliedMutation {

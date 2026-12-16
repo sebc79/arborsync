@@ -66,6 +66,10 @@ const PERM_BITS: u32 = 0o7777;
 pub const FILE_TYPE_BIT: u32 = 0o100000;
 /// POSIX file-type bit for directories (`S_IFDIR`).
 pub const DIR_TYPE_BIT: u32 = 0o040000;
+/// Canonical POSIX mode for symlinks across platforms (Linux reports
+/// `0o120777`, macOS reports umask-dependent bits such as `0o120755`, and
+/// `lchmod` is not portable).
+pub const SYMLINK_MODE: u32 = 0o120777;
 
 /// Guaranteed directory metadata. Enforces the POSIX `S_IFDIR` file-type bit
 /// (`0o040000`) on construction so directory-only mutations and index writes
@@ -104,10 +108,7 @@ impl DirMetadata {
     }
 
     pub const fn into_file_metadata(self) -> FileMetadata {
-        FileMetadata::Dir {
-            mtime_ns: self.mtime_ns,
-            mode: self.mode,
-        }
+        FileMetadata::Dir(self)
     }
 
     pub const fn as_file_metadata(&self) -> FileMetadata {
@@ -117,7 +118,7 @@ impl DirMetadata {
 
 impl From<DirMetadata> for FileMetadata {
     fn from(meta: DirMetadata) -> Self {
-        meta.into_file_metadata()
+        Self::Dir(meta)
     }
 }
 
@@ -134,7 +135,7 @@ impl TryFrom<&FileMetadata> for DirMetadata {
 
     fn try_from(meta: &FileMetadata) -> Result<Self, Self::Error> {
         match *meta {
-            FileMetadata::Dir { mtime_ns, mode } => Ok(Self::new(mtime_ns, mode)),
+            FileMetadata::Dir(dir) => Ok(dir),
             _ => Err(MetaError::WrongKind {
                 expected: EntryKind::Dir,
                 actual: meta.kind(),
@@ -189,12 +190,7 @@ impl RegularFileMetadata {
     }
 
     pub const fn into_file_metadata(self) -> FileMetadata {
-        FileMetadata::File {
-            size: self.size,
-            mtime_ns: self.mtime_ns,
-            mode: self.mode,
-            content_hash: self.content_hash,
-        }
+        FileMetadata::File(self)
     }
 
     pub const fn as_file_metadata(&self) -> FileMetadata {
@@ -204,7 +200,7 @@ impl RegularFileMetadata {
 
 impl From<RegularFileMetadata> for FileMetadata {
     fn from(meta: RegularFileMetadata) -> Self {
-        meta.into_file_metadata()
+        Self::File(meta)
     }
 }
 
@@ -221,12 +217,7 @@ impl TryFrom<&FileMetadata> for RegularFileMetadata {
 
     fn try_from(meta: &FileMetadata) -> Result<Self, Self::Error> {
         match *meta {
-            FileMetadata::File {
-                size,
-                mtime_ns,
-                mode,
-                content_hash,
-            } => Ok(Self::new(size, mtime_ns, mode, content_hash)),
+            FileMetadata::File(file) => Ok(file),
             _ => Err(MetaError::WrongKind {
                 expected: EntryKind::File,
                 actual: meta.kind(),
@@ -242,7 +233,6 @@ impl TryFrom<&FileMetadata> for RegularFileMetadata {
 pub struct SymlinkMetadata {
     size: u64,
     mtime_ns: i64,
-    mode: u32,
     content_hash: ContentHash,
 }
 
@@ -251,7 +241,6 @@ impl SymlinkMetadata {
         Self {
             size: target_len,
             mtime_ns,
-            mode: SYMLINK_MODE,
             content_hash,
         }
     }
@@ -265,7 +254,7 @@ impl SymlinkMetadata {
     }
 
     pub const fn mode(&self) -> u32 {
-        self.mode
+        SYMLINK_MODE
     }
 
     pub const fn content_hash(&self) -> ContentHash {
@@ -277,12 +266,7 @@ impl SymlinkMetadata {
     }
 
     pub const fn into_file_metadata(self) -> FileMetadata {
-        FileMetadata::Symlink {
-            size: self.size,
-            mtime_ns: self.mtime_ns,
-            mode: self.mode,
-            content_hash: self.content_hash,
-        }
+        FileMetadata::Symlink(self)
     }
 
     pub const fn as_file_metadata(&self) -> FileMetadata {
@@ -292,7 +276,7 @@ impl SymlinkMetadata {
 
 impl From<SymlinkMetadata> for FileMetadata {
     fn from(meta: SymlinkMetadata) -> Self {
-        meta.into_file_metadata()
+        Self::Symlink(meta)
     }
 }
 
@@ -309,12 +293,7 @@ impl TryFrom<&FileMetadata> for SymlinkMetadata {
 
     fn try_from(meta: &FileMetadata) -> Result<Self, Self::Error> {
         match *meta {
-            FileMetadata::Symlink {
-                size,
-                mtime_ns,
-                content_hash,
-                ..
-            } => Ok(Self::new(size, mtime_ns, content_hash)),
+            FileMetadata::Symlink(sym) => Ok(sym),
             _ => Err(MetaError::WrongKind {
                 expected: EntryKind::Symlink,
                 actual: meta.kind(),
@@ -323,11 +302,25 @@ impl TryFrom<&FileMetadata> for SymlinkMetadata {
     }
 }
 
-/// Index row for a path. Directories carry no size or content hash at the type
-/// level (making invalid directory rows unrepresentable); the Merkle identity
-/// of a directory is `DirNode`, stored separately (`spec.md` §6).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// Index row for a path. Each variant wraps a normalized kind-specific
+/// metadata payload whose private fields guarantee canonical POSIX file-type
+/// bits (`S_IFREG`, `S_IFDIR`, or [`SYMLINK_MODE`]). Directories carry no size
+/// or content hash at the type level (making invalid directory rows
+/// unrepresentable); the Merkle identity of a directory is `DirNode`, stored
+/// separately (`spec.md` §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileMetadata {
+    File(RegularFileMetadata),
+    Dir(DirMetadata),
+    Symlink(SymlinkMetadata),
+}
+
+/// Wire and redb schema v2 layout for [`FileMetadata`]. Variant order, names,
+/// and field order are part of the protocol (`spec.md` §11) and storage
+/// formats and MUST NOT change.
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "FileMetadata")]
+enum WireFileMetadata {
     File {
         size: u64,
         mtime_ns: i64,
@@ -346,117 +339,163 @@ pub enum FileMetadata {
     },
 }
 
+impl Serialize for FileMetadata {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match *self {
+            Self::File(file) => WireFileMetadata::File {
+                size: file.size(),
+                mtime_ns: file.mtime_ns(),
+                mode: file.mode(),
+                content_hash: file.content_hash(),
+            },
+            Self::Dir(dir) => WireFileMetadata::Dir {
+                mtime_ns: dir.mtime_ns(),
+                mode: dir.mode(),
+            },
+            Self::Symlink(sym) => WireFileMetadata::Symlink {
+                size: sym.size(),
+                mtime_ns: sym.mtime_ns(),
+                mode: sym.mode(),
+                content_hash: sym.content_hash(),
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FileMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match WireFileMetadata::deserialize(deserializer)? {
+            WireFileMetadata::File {
+                size,
+                mtime_ns,
+                mode,
+                content_hash,
+            } => Ok(Self::file(size, mtime_ns, mode, content_hash)),
+            WireFileMetadata::Dir { mtime_ns, mode } => Ok(Self::directory(mtime_ns, mode)),
+            WireFileMetadata::Symlink {
+                size,
+                mtime_ns,
+                mode,
+                content_hash,
+            } => Ok(Self::symlink(size, mtime_ns, mode, content_hash)),
+        }
+    }
+}
+
 impl FileMetadata {
-    pub fn file(size: u64, mtime_ns: i64, mode: u32, content_hash: ContentHash) -> Self {
-        Self::File {
-            size,
-            mtime_ns,
-            mode,
-            content_hash,
-        }
+    pub const fn file(size: u64, mtime_ns: i64, mode: u32, content_hash: ContentHash) -> Self {
+        Self::File(RegularFileMetadata::new(size, mtime_ns, mode, content_hash))
     }
 
-    pub fn directory(mtime_ns: i64, mode: u32) -> Self {
-        Self::Dir { mtime_ns, mode }
+    pub const fn directory(mtime_ns: i64, mode: u32) -> Self {
+        Self::Dir(DirMetadata::new(mtime_ns, mode))
     }
 
-    pub fn symlink(target_len: u64, mtime_ns: i64, mode: u32, content_hash: ContentHash) -> Self {
-        Self::Symlink {
-            size: target_len,
-            mtime_ns,
-            mode,
-            content_hash,
-        }
+    pub const fn symlink(
+        target_len: u64,
+        mtime_ns: i64,
+        _mode: u32,
+        content_hash: ContentHash,
+    ) -> Self {
+        Self::Symlink(SymlinkMetadata::new(target_len, mtime_ns, content_hash))
     }
 
-    pub fn kind(&self) -> EntryKind {
+    pub const fn kind(&self) -> EntryKind {
         match self {
-            Self::File { .. } => EntryKind::File,
-            Self::Dir { .. } => EntryKind::Dir,
-            Self::Symlink { .. } => EntryKind::Symlink,
+            Self::File(_) => EntryKind::File,
+            Self::Dir(_) => EntryKind::Dir,
+            Self::Symlink(_) => EntryKind::Symlink,
         }
     }
 
-    pub fn is_dir(&self) -> bool {
-        matches!(self, Self::Dir { .. })
+    pub const fn is_dir(&self) -> bool {
+        matches!(self, Self::Dir(_))
     }
 
-    pub fn is_file(&self) -> bool {
-        matches!(self, Self::File { .. })
+    pub const fn is_file(&self) -> bool {
+        matches!(self, Self::File(_))
     }
 
-    pub fn is_symlink(&self) -> bool {
-        matches!(self, Self::Symlink { .. })
+    pub const fn is_symlink(&self) -> bool {
+        matches!(self, Self::Symlink(_))
     }
 
-    pub fn as_dir(&self) -> Option<DirMetadata> {
-        DirMetadata::try_from(self).ok()
-    }
-
-    pub fn as_file(&self) -> Option<RegularFileMetadata> {
-        RegularFileMetadata::try_from(self).ok()
-    }
-
-    pub fn as_symlink(&self) -> Option<SymlinkMetadata> {
-        SymlinkMetadata::try_from(self).ok()
-    }
-
-    pub fn size(&self) -> u64 {
+    pub const fn as_dir(&self) -> Option<DirMetadata> {
         match *self {
-            Self::File { size, .. } | Self::Symlink { size, .. } => size,
-            Self::Dir { .. } => 0,
+            Self::Dir(dir) => Some(dir),
+            _ => None,
         }
     }
 
-    pub fn mtime_ns(&self) -> i64 {
+    pub const fn as_file(&self) -> Option<RegularFileMetadata> {
         match *self {
-            Self::File { mtime_ns, .. }
-            | Self::Dir { mtime_ns, .. }
-            | Self::Symlink { mtime_ns, .. } => mtime_ns,
+            Self::File(file) => Some(file),
+            _ => None,
         }
     }
 
-    pub fn mode(&self) -> u32 {
+    pub const fn as_symlink(&self) -> Option<SymlinkMetadata> {
         match *self {
-            Self::File { mode, .. } | Self::Dir { mode, .. } | Self::Symlink { mode, .. } => mode,
+            Self::Symlink(sym) => Some(sym),
+            _ => None,
         }
     }
 
-    pub fn content_hash(&self) -> ContentHash {
+    pub const fn size(&self) -> u64 {
         match *self {
-            Self::File { content_hash, .. } | Self::Symlink { content_hash, .. } => content_hash,
-            Self::Dir { .. } => ContentHash::ZERO,
+            Self::File(file) => file.size(),
+            Self::Symlink(sym) => sym.size(),
+            Self::Dir(_) => 0,
         }
     }
 
-    pub fn content(&self) -> Option<(u64, ContentHash)> {
+    pub const fn mtime_ns(&self) -> i64 {
         match *self {
-            Self::File {
-                size, content_hash, ..
-            }
-            | Self::Symlink {
-                size, content_hash, ..
-            } => Some((size, content_hash)),
-            Self::Dir { .. } => None,
+            Self::File(file) => file.mtime_ns(),
+            Self::Dir(dir) => dir.mtime_ns(),
+            Self::Symlink(sym) => sym.mtime_ns(),
         }
     }
 
-    pub fn with_mode(mut self, mode: u32) -> Self {
-        match &mut self {
-            Self::File { mode: m, .. }
-            | Self::Dir { mode: m, .. }
-            | Self::Symlink { mode: m, .. } => *m = mode,
+    pub const fn mode(&self) -> u32 {
+        match *self {
+            Self::File(file) => file.mode(),
+            Self::Dir(dir) => dir.mode(),
+            Self::Symlink(sym) => sym.mode(),
         }
-        self
     }
 
-    pub fn with_mtime(mut self, mtime_ns: i64) -> Self {
-        match &mut self {
-            Self::File { mtime_ns: t, .. }
-            | Self::Dir { mtime_ns: t, .. }
-            | Self::Symlink { mtime_ns: t, .. } => *t = mtime_ns,
+    pub const fn content_hash(&self) -> ContentHash {
+        match *self {
+            Self::File(file) => file.content_hash(),
+            Self::Symlink(sym) => sym.content_hash(),
+            Self::Dir(_) => ContentHash::ZERO,
         }
-        self
+    }
+
+    pub const fn content(&self) -> Option<(u64, ContentHash)> {
+        match *self {
+            Self::File(file) => Some((file.size(), file.content_hash())),
+            Self::Symlink(sym) => Some((sym.size(), sym.content_hash())),
+            Self::Dir(_) => None,
+        }
+    }
+
+    pub const fn with_mode(self, mode: u32) -> Self {
+        match self {
+            Self::File(file) => Self::File(file.with_mode(mode)),
+            Self::Dir(dir) => Self::Dir(dir.with_mode(mode)),
+            Self::Symlink(sym) => Self::Symlink(sym),
+        }
+    }
+
+    pub const fn with_mtime(self, mtime_ns: i64) -> Self {
+        match self {
+            Self::File(file) => Self::File(file.with_mtime(mtime_ns)),
+            Self::Dir(dir) => Self::Dir(dir.with_mtime(mtime_ns)),
+            Self::Symlink(sym) => Self::Symlink(sym.with_mtime(mtime_ns)),
+        }
     }
 }
 
@@ -496,11 +535,6 @@ pub(crate) fn still_present(host: &Path) -> io::Result<bool> {
 pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
     ContentHash::from_bytes(*blake3::hash(bytes).as_bytes())
 }
-
-/// Canonical POSIX mode for symlinks across platforms (Linux reports
-/// `0o120777`, macOS reports umask-dependent bits such as `0o120755`, and
-/// `lchmod` is not portable).
-pub const SYMLINK_MODE: u32 = 0o120777;
 
 const MAX_COLLECT_RETRIES: usize = 3;
 
@@ -877,20 +911,9 @@ pub fn inspect_for_hash(
         return Ok(Inspected::Skipped);
     }
     let size = md.len();
-    if let Some(&FileMetadata::File {
-        size: prev_size,
-        mtime_ns: prev_mtime_ns,
-        content_hash,
-        ..
-    }) = previous
-    {
-        if prev_size == size && prev_mtime_ns == file_mtime_ns {
-            return Ok(Inspected::Ready(FileMetadata::file(
-                size,
-                file_mtime_ns,
-                mode,
-                content_hash,
-            )));
+    if let Some(FileMetadata::File(prev)) = previous {
+        if prev.size() == size && prev.mtime_ns() == file_mtime_ns {
+            return Ok(Inspected::Ready(prev.with_mode(mode).into_file_metadata()));
         }
     }
     Ok(Inspected::NeedHash(host.to_path_buf()))
@@ -961,7 +984,7 @@ pub(crate) fn refresh_disk_meta(
     let ft = md.file_type();
     let disk_mtime_ns = mtime_ns(&md);
     match *expected {
-        FileMetadata::Dir { .. } => {
+        FileMetadata::Dir(_) => {
             if !ft.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -970,37 +993,26 @@ pub(crate) fn refresh_disk_meta(
             }
             Ok(FileMetadata::directory(disk_mtime_ns, md.mode()))
         }
-        FileMetadata::File {
-            size, content_hash, ..
-        } => {
+        FileMetadata::File(file) => {
             if !ft.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "expected regular file on disk when refreshing metadata",
                 ));
             }
-            Ok(FileMetadata::file(
-                size,
-                disk_mtime_ns,
-                md.mode(),
-                content_hash,
-            ))
+            Ok(file
+                .with_mtime(disk_mtime_ns)
+                .with_mode(md.mode())
+                .into_file_metadata())
         }
-        FileMetadata::Symlink {
-            size, content_hash, ..
-        } => {
+        FileMetadata::Symlink(sym) => {
             if !ft.is_symlink() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "expected symlink on disk when refreshing metadata",
                 ));
             }
-            Ok(FileMetadata::symlink(
-                size,
-                disk_mtime_ns,
-                SYMLINK_MODE,
-                content_hash,
-            ))
+            Ok(sym.with_mtime(disk_mtime_ns).into_file_metadata())
         }
     }
 }
@@ -1185,5 +1197,177 @@ mod tests {
         assert_eq!(collect_dir_metadata(&link_to_dir).unwrap(), None);
         assert_eq!(collect_dir_metadata(&regular).unwrap(), None);
         assert_eq!(collect_dir_metadata(&tmp.path().join("missing")).unwrap(), None);
+    }
+
+    #[test]
+    fn file_metadata_constructors_and_mutators_enforce_canonical_modes() {
+        let hash = hash_bytes(b"canonical");
+
+        let file = FileMetadata::file(9, 100, 0o644, hash);
+        assert_eq!(file.mode(), 0o100644);
+        assert_eq!(FileMetadata::file(9, 100, 0o040644, hash), file);
+        assert_eq!(file.clone().with_mode(0o755).mode(), 0o100755);
+        assert_eq!(file.clone().with_mode(0o040755).mode(), 0o100755);
+        assert_eq!(file.clone().with_mtime(200).mtime_ns(), 200);
+
+        let dir = FileMetadata::directory(100, 0o755);
+        assert_eq!(dir.mode(), 0o040755);
+        assert_eq!(FileMetadata::directory(100, 0o100755), dir);
+        assert_eq!(dir.clone().with_mode(0o700).mode(), 0o040700);
+        assert_eq!(dir.clone().with_mode(0o100700).mode(), 0o040700);
+        assert_eq!(dir.clone().with_mtime(200).mtime_ns(), 200);
+
+        let sym = FileMetadata::symlink(4, 100, 0o755, hash);
+        assert_eq!(sym.mode(), SYMLINK_MODE);
+        assert_eq!(FileMetadata::symlink(4, 100, 0o120755, hash), sym);
+        assert_eq!(sym.clone().with_mode(0o600).mode(), SYMLINK_MODE);
+        assert_eq!(sym.clone().with_mtime(200).mtime_ns(), 200);
+    }
+
+    #[test]
+    fn wire_deserialization_normalizes_modes_and_matches_historical_layout() {
+        // Independent mirror of the historical struct-variant wire schema.
+        #[derive(Serialize, Deserialize)]
+        enum HistoricalFileMetadata {
+            File {
+                size: u64,
+                mtime_ns: i64,
+                mode: u32,
+                content_hash: ContentHash,
+            },
+            Dir {
+                mtime_ns: i64,
+                mode: u32,
+            },
+            Symlink {
+                size: u64,
+                mtime_ns: i64,
+                mode: u32,
+                content_hash: ContentHash,
+            },
+        }
+
+        let cfg = bincode::config::standard();
+        let hash = hash_bytes(b"wire-compat");
+
+        // 1. Bit-for-bit bincode + named-field TOML compatibility with historical layout.
+        let pairs = [
+            (
+                FileMetadata::file(11, 1_700_000_000_123, 0o100644, hash),
+                HistoricalFileMetadata::File {
+                    size: 11,
+                    mtime_ns: 1_700_000_000_123,
+                    mode: 0o100644,
+                    content_hash: hash,
+                },
+            ),
+            (
+                FileMetadata::directory(1_700_000_000_456, 0o040755),
+                HistoricalFileMetadata::Dir {
+                    mtime_ns: 1_700_000_000_456,
+                    mode: 0o040755,
+                },
+            ),
+            (
+                FileMetadata::symlink(6, 1_700_000_000_789, SYMLINK_MODE, hash),
+                HistoricalFileMetadata::Symlink {
+                    size: 6,
+                    mtime_ns: 1_700_000_000_789,
+                    mode: SYMLINK_MODE,
+                    content_hash: hash,
+                },
+            ),
+        ];
+        for (meta, historical) in &pairs {
+            let meta_bin = bincode::serde::encode_to_vec(meta, cfg).unwrap();
+            let hist_bin = bincode::serde::encode_to_vec(historical, cfg).unwrap();
+            assert_eq!(meta_bin, hist_bin);
+
+            let (roundtripped, used): (FileMetadata, usize) =
+                bincode::serde::decode_from_slice(&meta_bin, cfg).unwrap();
+            assert_eq!(used, meta_bin.len());
+            assert_eq!(&roundtripped, meta);
+
+            let meta_toml = toml::to_string(meta).unwrap();
+            let hist_toml = toml::to_string(historical).unwrap();
+            assert_eq!(meta_toml, hist_toml);
+            let from_toml: FileMetadata = toml::from_str(&meta_toml).unwrap();
+            assert_eq!(&from_toml, meta);
+        }
+
+        // 2. Non-canonical wire payloads normalize unconditionally on decode
+        // (both bincode and self-describing TOML).
+        let non_canonical = [
+            (
+                WireFileMetadata::File {
+                    size: 11,
+                    mtime_ns: 42,
+                    mode: 0o644,
+                    content_hash: hash,
+                },
+                FileMetadata::file(11, 42, 0o100644, hash),
+                0o100644,
+            ),
+            (
+                WireFileMetadata::File {
+                    size: 11,
+                    mtime_ns: 42,
+                    mode: 0o040644,
+                    content_hash: hash,
+                },
+                FileMetadata::file(11, 42, 0o100644, hash),
+                0o100644,
+            ),
+            (
+                WireFileMetadata::Dir {
+                    mtime_ns: 42,
+                    mode: 0o755,
+                },
+                FileMetadata::directory(42, 0o040755),
+                0o040755,
+            ),
+            (
+                WireFileMetadata::Dir {
+                    mtime_ns: 42,
+                    mode: 0o100755,
+                },
+                FileMetadata::directory(42, 0o040755),
+                0o040755,
+            ),
+            (
+                WireFileMetadata::Symlink {
+                    size: 6,
+                    mtime_ns: 42,
+                    mode: 0o777,
+                    content_hash: hash,
+                },
+                FileMetadata::symlink(6, 42, SYMLINK_MODE, hash),
+                0o120777,
+            ),
+            (
+                WireFileMetadata::Symlink {
+                    size: 6,
+                    mtime_ns: 42,
+                    mode: 0o120755,
+                    content_hash: hash,
+                },
+                FileMetadata::symlink(6, 42, SYMLINK_MODE, hash),
+                0o120777,
+            ),
+        ];
+
+        for (raw, expected, expected_mode) in &non_canonical {
+            let raw_bin = bincode::serde::encode_to_vec(raw, cfg).unwrap();
+            let (decoded_bin, used): (FileMetadata, usize) =
+                bincode::serde::decode_from_slice(&raw_bin, cfg).unwrap();
+            assert_eq!(used, raw_bin.len());
+            assert_eq!(&decoded_bin, expected);
+            assert_eq!(decoded_bin.mode(), *expected_mode);
+
+            let raw_toml = toml::to_string(raw).unwrap();
+            let decoded_toml: FileMetadata = toml::from_str(&raw_toml).unwrap();
+            assert_eq!(&decoded_toml, expected);
+            assert_eq!(decoded_toml.mode(), *expected_mode);
+        }
     }
 }

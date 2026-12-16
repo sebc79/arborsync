@@ -101,28 +101,21 @@ impl TargetIdentity {
     pub(super) fn for_staged(path: &Path, meta: &FileMetadata) -> io::Result<(Self, FileMetadata)> {
         let md = fs::symlink_metadata(path)?;
         let kind = kind_from_metadata(&md)?;
-        let (expected, actual_meta) = match meta {
-            FileMetadata::File { content_hash, .. } => {
+        let (expected, actual_meta) = match *meta {
+            FileMetadata::File(file) => {
                 let actual = FileMetadata::file(
                     md.len(),
                     mtime_ns_from_md(&md),
                     md.mode(),
-                    *content_hash,
+                    file.content_hash(),
                 );
                 (ExpectedEntry::Exact(actual.clone()), actual)
             }
-            FileMetadata::Symlink {
-                size, content_hash, ..
-            } => {
-                let actual = FileMetadata::symlink(
-                    *size,
-                    mtime_ns_from_md(&md),
-                    meta::SYMLINK_MODE,
-                    *content_hash,
-                );
+            FileMetadata::Symlink(sym) => {
+                let actual = sym.with_mtime(mtime_ns_from_md(&md)).into_file_metadata();
                 (ExpectedEntry::Exact(actual.clone()), actual)
             }
-            FileMetadata::Dir { .. } => (ExpectedEntry::Dir { mode: md.mode() }, meta.clone()),
+            FileMetadata::Dir(_) => (ExpectedEntry::Dir { mode: md.mode() }, meta.clone()),
         };
         Ok((
             Self {
@@ -176,22 +169,17 @@ impl TargetIdentity {
         if !self.matches_inode(&md) {
             return Ok(());
         }
-        self.expected = Some(match new_meta {
-            FileMetadata::Dir { .. } => ExpectedEntry::Dir { mode: md.mode() },
-            FileMetadata::File { content_hash, .. } => ExpectedEntry::Exact(FileMetadata::file(
+        self.expected = Some(match *new_meta {
+            FileMetadata::Dir(_) => ExpectedEntry::Dir { mode: md.mode() },
+            FileMetadata::File(file) => ExpectedEntry::Exact(FileMetadata::file(
                 md.len(),
                 mtime_ns_from_md(&md),
                 md.mode(),
-                *content_hash,
+                file.content_hash(),
             )),
-            FileMetadata::Symlink {
-                size, content_hash, ..
-            } => ExpectedEntry::Exact(FileMetadata::symlink(
-                *size,
-                mtime_ns_from_md(&md),
-                meta::SYMLINK_MODE,
-                *content_hash,
-            )),
+            FileMetadata::Symlink(sym) => {
+                ExpectedEntry::Exact(sym.with_mtime(mtime_ns_from_md(&md)).into_file_metadata())
+            }
         });
         Ok(())
     }
@@ -245,18 +233,10 @@ impl TargetIdentity {
             let _ = fs::set_permissions(path, Permissions::from_mode(orig_mode & 0o7777));
             return Ok(match obs_res? {
                 StableObservation::Present(v) => match v.as_meta() {
-                    FileMetadata::File {
-                        size,
-                        mtime_ns,
-                        content_hash,
-                        ..
-                    } => {
-                        let restored = VerifiedMetadata::from_disk(FileMetadata::file(
-                            *size,
-                            *mtime_ns,
-                            orig_mode,
-                            *content_hash,
-                        ));
+                    FileMetadata::File(file) => {
+                        let restored = VerifiedMetadata::from_disk(
+                            file.with_mode(orig_mode).into_file_metadata(),
+                        );
                         expected.matches(&restored)
                     }
                     _ => false,

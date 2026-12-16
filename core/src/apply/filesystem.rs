@@ -358,8 +358,8 @@ pub(super) fn cleanup_empty_parents(created_parents: &[PathBuf]) {
 
 pub(super) fn restore_entry_meta(target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
     match *meta {
-        FileMetadata::Symlink { mtime_ns, .. } => set_symlink_mtime(target, mtime_ns),
-        FileMetadata::File { .. } | FileMetadata::Dir { .. } => apply_mode_and_mtime(target, meta),
+        FileMetadata::Symlink(sym) => set_symlink_mtime(target, sym.mtime_ns()),
+        FileMetadata::File(_) | FileMetadata::Dir(_) => apply_mode_and_mtime(target, meta),
     }
 }
 

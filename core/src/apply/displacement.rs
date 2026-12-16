@@ -486,10 +486,9 @@ impl DisplacedEntry {
     fn apply_orig_dir_mode(&self, obs: Observation) -> Observation {
         match (obs, self.orig_dir_mode) {
             (Observation::Present(meta), Some(orig_mode)) if meta.is_dir() => {
-                let restored_mode = (meta.mode() & !0o7777) | (orig_mode & 0o7777);
                 Observation::Present(VerifiedMetadata::from_disk(FileMetadata::directory(
                     meta.as_meta().mtime_ns(),
-                    restored_mode,
+                    orig_mode,
                 )))
             }
             (other, _) => other,

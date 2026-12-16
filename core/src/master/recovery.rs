@@ -564,37 +564,9 @@ fn read_dir_sorted_entries(dir_host: &Path, at_root: bool) -> Result<ReadDirResu
 /// and content hash.
 pub(super) fn recovery_meta_equivalent(a: &FileMetadata, b: &FileMetadata) -> bool {
     match (a, b) {
-        (FileMetadata::Dir { mode: am, .. }, FileMetadata::Dir { mode: bm, .. }) => {
-            (am & 0o7777) == (bm & 0o7777)
-        }
-        (
-            FileMetadata::File {
-                size: asz,
-                mtime_ns: amt,
-                mode: am,
-                content_hash: ah,
-            },
-            FileMetadata::File {
-                size: bsz,
-                mtime_ns: bmt,
-                mode: bm,
-                content_hash: bh,
-            },
-        )
-        | (
-            FileMetadata::Symlink {
-                size: asz,
-                mtime_ns: amt,
-                mode: am,
-                content_hash: ah,
-            },
-            FileMetadata::Symlink {
-                size: bsz,
-                mtime_ns: bmt,
-                mode: bm,
-                content_hash: bh,
-            },
-        ) => asz == bsz && amt == bmt && (am & 0o7777) == (bm & 0o7777) && ah == bh,
+        (FileMetadata::Dir(a), FileMetadata::Dir(b)) => a.mode() == b.mode(),
+        (FileMetadata::File(a), FileMetadata::File(b)) => a == b,
+        (FileMetadata::Symlink(a), FileMetadata::Symlink(b)) => a == b,
         _ => false,
     }
 }

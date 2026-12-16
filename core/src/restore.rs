@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::apply;
 use crate::index::{self, LastSynced, LeafChange};
 use crate::merkle::file_node;
-use crate::meta::{self, DirMetadata, FileMetadata, RegularFileMetadata, SymlinkMetadata};
+use crate::meta::{self, FileMetadata};
 use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, local_paths_overlap,
     resolve_existing_ancestor, strip_central,
@@ -425,8 +425,8 @@ fn install(
 ) -> Result<(), RestoreError> {
     let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match *meta {
-        FileMetadata::Dir { mtime_ns, mode } => {
-            let writable = DirMetadata::new(mtime_ns, (mode & 0o7777) | 0o700);
+        FileMetadata::Dir(dir) => {
+            let writable = dir.with_mode((dir.mode() & 0o7777) | 0o700);
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 central_root,
                 path,
@@ -437,13 +437,7 @@ fn install(
                 commit_disposable_reclaim(validated)?;
             }
         }
-        FileMetadata::File {
-            size,
-            mtime_ns,
-            mode,
-            content_hash,
-        } => {
-            let file_meta = RegularFileMetadata::new(size, mtime_ns, mode, content_hash);
+        FileMetadata::File(file_meta) => {
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 central_root,
                 path,
@@ -457,13 +451,7 @@ fn install(
                 commit_disposable_reclaim(validated)?;
             }
         }
-        FileMetadata::Symlink {
-            size,
-            mtime_ns,
-            content_hash,
-            ..
-        } => {
-            let sym_meta = SymlinkMetadata::new(size, mtime_ns, content_hash);
+        FileMetadata::Symlink(sym_meta) => {
             let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
                 central_root,

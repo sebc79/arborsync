@@ -136,42 +136,9 @@ impl ExpectedEntry {
     pub fn matches(&self, observed: &VerifiedMetadata) -> bool {
         match self {
             Self::Exact(want) => match (want, observed.as_meta()) {
-                (
-                    FileMetadata::File {
-                        size: w_size,
-                        mtime_ns: w_mtime,
-                        mode: w_mode,
-                        content_hash: w_hash,
-                    },
-                    FileMetadata::File {
-                        size: o_size,
-                        mtime_ns: o_mtime,
-                        mode: o_mode,
-                        content_hash: o_hash,
-                    },
-                ) => {
-                    w_size == o_size
-                        && w_mtime == o_mtime
-                        && (w_mode & 0o7777) == (o_mode & 0o7777)
-                        && w_hash == o_hash
-                }
-                (
-                    FileMetadata::Symlink {
-                        size: w_size,
-                        mtime_ns: w_mtime,
-                        content_hash: w_hash,
-                        ..
-                    },
-                    FileMetadata::Symlink {
-                        size: o_size,
-                        mtime_ns: o_mtime,
-                        content_hash: o_hash,
-                        ..
-                    },
-                ) => w_size == o_size && w_mtime == o_mtime && w_hash == o_hash,
-                (FileMetadata::Dir { mode: w_mode, .. }, FileMetadata::Dir { mode: o_mode, .. }) => {
-                    (w_mode & 0o7777) == (o_mode & 0o7777)
-                }
+                (FileMetadata::File(w), FileMetadata::File(o)) => w == o,
+                (FileMetadata::Symlink(w), FileMetadata::Symlink(o)) => w == o,
+                (FileMetadata::Dir(w), FileMetadata::Dir(o)) => w.mode() == o.mode(),
                 _ => false,
             },
             Self::ExactNode(want) => observed.file_node() == *want,
@@ -214,37 +181,21 @@ pub(crate) enum PreparedEntry<'a> {
 impl<'a> PreparedEntry<'a> {
     pub(crate) fn from_source(meta: FileMetadata, source: LiveSource<'a>) -> Self {
         match meta {
-            FileMetadata::File {
-                size,
-                mtime_ns,
-                mode,
-                content_hash,
-            } => {
+            FileMetadata::File(file) => {
                 let file_source = match source {
                     LiveSource::Bytes(bytes) => FileSource::Bytes(bytes),
                     LiveSource::Verified(verified) => FileSource::Verified(verified),
                 };
-                Self::File(
-                    file_source,
-                    RegularFileMetadata::new(size, mtime_ns, mode, content_hash),
-                )
+                Self::File(file_source, file)
             }
-            FileMetadata::Symlink {
-                size,
-                mtime_ns,
-                content_hash,
-                ..
-            } => {
+            FileMetadata::Symlink(sym) => {
                 let sym_source = match source {
                     LiveSource::Bytes(bytes) => SymlinkSource::Bytes(bytes),
                     LiveSource::Verified(verified) => SymlinkSource::Verified(verified),
                 };
-                Self::Symlink(
-                    sym_source,
-                    SymlinkMetadata::new(size, mtime_ns, content_hash),
-                )
+                Self::Symlink(sym_source, sym)
             }
-            FileMetadata::Dir { mtime_ns, mode } => Self::Dir(DirMetadata::new(mtime_ns, mode)),
+            FileMetadata::Dir(dir) => Self::Dir(dir),
         }
     }
 
