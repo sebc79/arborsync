@@ -603,7 +603,7 @@ impl PreparedMutation {
                         PreparedEntry::Symlink(source, meta) => {
                             StageableEntry::Symlink(source, meta)
                         }
-                        PreparedEntry::Dir(_) => StageableEntry::Dir,
+                        PreparedEntry::Dir(meta) => StageableEntry::Dir(meta),
                         PreparedEntry::MetaOnly(_) => unreachable!(),
                     };
                     let staged = stage_prepared(root, stageable)?;
@@ -1210,7 +1210,7 @@ fn apply_force_install_dir(
                 }));
             }
             Ok(_) => {
-                let staged = stage_prepared(root, StageableEntry::Dir)?;
+                let staged = stage_prepared(root, StageableEntry::Dir(meta))?;
                 let _widen = widen_parent(&target)?;
                 match try_swap_with_record(
                     staged,

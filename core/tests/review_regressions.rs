@@ -6219,3 +6219,44 @@ fn concurrent_duplicate_after_terminal_keep_live_replays_keep_live() {
     }
     assert!(!a.local("src").join("x").exists());
 }
+
+#[test]
+fn post_crash_directory_mode_change() {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+    let s = SyncSandbox::new();
+    let cfg = two_slave_master_config(&s);
+    let root = s.central_root();
+    let target = root.join("src/x");
+    {
+        let (_db, mut m) = open_persistent_master(&s, &cfg);
+        m.sub_alice();
+        let basis = m.seed_file(ALICE, "src", P, b"basis");
+        let prev = root.join("src/prev");
+        fs::rename(&target, &prev).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let md = fs::metadata(&target).unwrap();
+        let slot = plant_master_displaced_v2(
+            &root,
+            "disp-restart",
+            arborsync_core::MutationId::random(),
+            "disp-restart.entry",
+            b"basis",
+            p(P),
+            Some((md.dev(), md.ino())),
+            Some(dir_meta()),
+            Some(basis),
+        );
+        fs::rename(prev, slot).unwrap();
+    }
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_db, _m) = open_persistent_master(&s, &cfg);
+    assert!(target.is_dir(), "new target: {:?}", fs::read(&target));
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o700);
+    // Displaced original must also be preserved in Bucket C (`retained/`).
+    let retained = root.join(".arborsync-tmp/retained/disp-restart.entry");
+    assert_eq!(fs::read(&retained).unwrap(), b"basis");
+}

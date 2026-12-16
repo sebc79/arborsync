@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::hash::ContentHash;
-use crate::meta::{self, EntryKind, RegularFileMetadata, SymlinkMetadata, hash_bytes};
+use crate::meta::{self, DirMetadata, EntryKind, RegularFileMetadata, SymlinkMetadata, hash_bytes};
 use crate::path::CanonicalPath;
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
@@ -471,7 +471,7 @@ fn verify_size_and_hash(
 pub(super) enum StageableEntry<'a> {
     File(FileSource<'a>, RegularFileMetadata),
     Symlink(SymlinkSource<'a>, SymlinkMetadata),
-    Dir,
+    Dir(DirMetadata),
 }
 
 pub(super) fn stage_prepared(
@@ -541,13 +541,16 @@ pub(super) fn stage_prepared(
             set_symlink_mtime(tmp.path(), mtime_ns)?;
             Ok(tmp)
         }
-        StageableEntry::Dir => {
-            // Stage with 0o700 so moving across parents (updating `..`) succeeds even
-            // if the target directory mode is 0o555 or 0o000; final mode/mtime are
-            // applied at `target` right after installation.
+        StageableEntry::Dir(dir) => {
+            // Preserve the intended permission bits immediately while ensuring owner
+            // `rwx` (`| 0o700`) so moving across parents (updating `..`) succeeds even
+            // if the target directory mode is read-only (e.g. 0o555 or 0o000). Normal
+            // owner-writable directories thus carry their exact intended mode before
+            // swap, while `finish_applied` still sets final mode/mtime right after.
             let tmp = StagedEntry(tmp_path(root, "dir-")?);
             fs::create_dir(tmp.path()).map_err(at(tmp.path()))?;
-            fs::set_permissions(tmp.path(), Permissions::from_mode(0o700))
+            let staged_mode = (dir.mode() & 0o7777) | 0o700;
+            fs::set_permissions(tmp.path(), Permissions::from_mode(staged_mode))
                 .map_err(at(tmp.path()))?;
             Ok(tmp)
         }
@@ -726,6 +729,40 @@ mod tests {
         assert_eq!(
             fs::read_link(root.join("link")).unwrap().as_os_str().as_bytes(),
             target
+        );
+    }
+
+    #[test]
+    fn stage_prepared_dir_preserves_intended_mode_with_owner_rwx() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        for (target_mode, expected_staged) in [
+            (0o040755u32, 0o755u32),
+            (0o040750, 0o750),
+            (0o040700, 0o700),
+            (0o040555, 0o755),
+            (0o040500, 0o700),
+            (0o040000, 0o700),
+        ] {
+            let staged =
+                stage_prepared(&root, StageableEntry::Dir(DirMetadata::new(0, target_mode)))
+                    .unwrap();
+            let md = fs::symlink_metadata(staged.path()).unwrap();
+            assert!(md.file_type().is_dir());
+            assert_eq!(
+                md.mode() & 0o777,
+                expected_staged,
+                "target mode {target_mode:#o} should stage as {expected_staged:#o}"
+            );
+            drop(staged);
+        }
+        assert_eq!(
+            fs::read_dir(root.join(RESERVED_TMP))
+                .map(|d| d.count())
+                .unwrap_or(0),
+            0
         );
     }
 }

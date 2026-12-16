@@ -28,7 +28,7 @@ pub enum FileMetadata {
 pub enum EntryKind { File = 1, Dir = 2, Symlink = 3 }
 ```
 
-`FileMetadata` is an enum so directories carry no `size` or `content_hash` at the type level (making invalid directory rows unrepresentable at compile time). When computing a directory's `FileNode`, `size()` returns `0` and `content_hash()` returns `ContentHash::ZERO`. The directory’s identity in the Merkle tree is `DirNode`, stored separately in `dir_nodes`. Do not put `DirNode` into `content_hash`.
+`FileMetadata` is an enum so directories carry no `size` or `content_hash` at the type level (making invalid directory rows unrepresentable at compile time). Kind-typed wrappers (`DirMetadata`, `RegularFileMetadata`, `SymlinkMetadata`) further enforce POSIX file-type bits on construction and pair with kind-specific `FileSource`/`SymlinkSource` inside `PreparedEntry` so apply mutations cannot mix entry kinds or sources. When computing a directory's `FileNode`, `size()` returns `0` and `content_hash()` returns `ContentHash::ZERO`. The directory’s identity in the Merkle tree is `DirNode`, stored separately in `dir_nodes`. Do not put `DirNode` into `content_hash`.
 
 ## Paths
 

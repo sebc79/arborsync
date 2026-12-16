@@ -445,7 +445,7 @@ fn staged_matches_isolated(
             Err(err) => return Err(apply_err_into_io(err)),
         }
         let eff_mode = swapped_orig_mode.unwrap_or_else(|| md.mode()) & 0o7777;
-        return Ok(eff_mode == (staged_meta.mode() & 0o7777) || eff_mode == 0o700);
+        return Ok(eff_mode == (staged_meta.mode() & 0o7777));
     }
     let id = TargetIdentity::new(
         staged_ino.0,
@@ -1238,11 +1238,12 @@ mod tests {
 
     use super::*;
     use crate::apply::displacement::displaced_dir_for;
+    use crate::apply::staging::{StageableEntry, stage_prepared};
     use crate::apply::{
         FileSource, Mutation, PreparedEntry, PreparedMutation, TxOutcome,
         write_test_displaced_record_v2,
     };
-    use crate::meta::{RegularFileMetadata, hash_bytes};
+    use crate::meta::{DirMetadata, RegularFileMetadata, hash_bytes};
     use crate::path::{CanonicalPath, conflict_sidecar_path};
     use crate::storage::MutationId;
 
@@ -2356,5 +2357,177 @@ mod tests {
             fs::read(root_s.join("sub/deep/z.txt")).unwrap(),
             b"edited-s-deep"
         );
+    }
+
+    fn seed_uncommitted_file_to_dir_swap(
+        root: &Path,
+        rel: &str,
+        orig_bytes: &[u8],
+        dir_mode: u32,
+    ) -> (PathBuf, String) {
+        let path = CanonicalPath::parse(rel).unwrap();
+        let host = root.join(rel.trim_start_matches('/'));
+        fs::create_dir_all(host.parent().unwrap()).unwrap();
+        fs::write(&host, orig_bytes).unwrap();
+        let orig_obs = meta::observe_path(&host).unwrap().into_present().unwrap();
+        let dir_meta = DirMetadata::new(1_700_000_050_000, dir_mode);
+        let TxOutcome::Ready(validated) = PreparedMutation::execute(
+            root,
+            &path,
+            Mutation::Replace {
+                expected: ExpectedEntry::from_meta(orig_obs.as_meta()),
+                new: PreparedEntry::Dir(dir_meta),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready for file->dir Replace");
+        };
+        let entry_name = validated
+            .displaced()
+            .unwrap()
+            .entry_path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        // Drop without committing or rolling back to simulate crash before redb commit.
+        drop(validated);
+        (host, entry_name)
+    }
+
+    #[test]
+    fn uncommitted_0755_dir_swap_restores_displaced_file_cleanly() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+        let (target, _) = seed_uncommitted_file_to_dir_swap(&root, "/src/x", b"basis-0755", 0o040755);
+
+        let md = fs::symlink_metadata(&target).unwrap();
+        assert!(md.file_type().is_dir());
+        assert_eq!(md.mode() & 0o777, 0o755);
+
+        prepare_root(&root, RootRole::Master).unwrap();
+        let restored_md = fs::symlink_metadata(&target).unwrap();
+        assert!(restored_md.file_type().is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"basis-0755");
+        assert!(!root.join(RESERVED_TMP).exists());
+    }
+
+    #[test]
+    fn uncommitted_readonly_0555_dir_swap_restores_displaced_file_cleanly() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+        let (target, _) = seed_uncommitted_file_to_dir_swap(&root, "/src/x", b"basis-0555", 0o040555);
+
+        let md = fs::symlink_metadata(&target).unwrap();
+        assert!(md.file_type().is_dir());
+        assert_eq!(md.mode() & 0o777, 0o555);
+
+        prepare_root(&root, RootRole::Master).unwrap();
+        let restored_md = fs::symlink_metadata(&target).unwrap();
+        assert!(restored_md.file_type().is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"basis-0555");
+        assert!(!root.join(RESERVED_TMP).exists());
+    }
+
+    #[test]
+    fn uncommitted_0555_dir_swap_with_changed_live_mode_preserves_dir_and_quarantines_displaced() {
+        for changed_mode in [0o755u32, 0o700u32] {
+            let base = tempfile::tempdir().unwrap();
+            let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+            let (target, entry_name) =
+                seed_uncommitted_file_to_dir_swap(&root, "/src/x", b"basis-ro-changed", 0o040555);
+
+            // Simulate either a crash before final `chmod 0o555` (leaving widened staging
+            // mode `0o755`) or a post-crash user `chmod 0o700`.
+            fs::set_permissions(&target, Permissions::from_mode(changed_mode)).unwrap();
+
+            prepare_root(&root, RootRole::Master).unwrap();
+            let live_md = fs::symlink_metadata(&target).unwrap();
+            assert!(
+                live_md.file_type().is_dir(),
+                "live dir must stay intact for mode {changed_mode:#o}"
+            );
+            assert_eq!(live_md.mode() & 0o777, changed_mode);
+            assert!(!displaced_dir_for(&root).exists());
+            let retained = retained_dir_for(&root).join(&entry_name);
+            assert_eq!(fs::read(&retained).unwrap(), b"basis-ro-changed");
+
+            // Second restart remains idempotent and preserves both live dir and quarantined file.
+            prepare_root(&root, RootRole::Master).unwrap();
+            assert!(fs::symlink_metadata(&target).unwrap().file_type().is_dir());
+            assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, changed_mode);
+            assert_eq!(fs::read(&retained).unwrap(), b"basis-ro-changed");
+        }
+    }
+
+    #[test]
+    fn uncommitted_0755_dir_swap_crashed_before_swap_disposes_staged_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+        let target = root.join("src/x");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"original-untouched").unwrap();
+        let target_md_before = fs::symlink_metadata(&target).unwrap();
+
+        let dir_meta = DirMetadata::new(1_700_000_060_000, 0o040755);
+        let mut staged = stage_prepared(&root, StageableEntry::Dir(dir_meta)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(staged.path()).unwrap().mode() & 0o777,
+            0o755,
+            "owner-writable staged dir must already carry its exact intended mode"
+        );
+
+        let displaced = displaced_dir_for(&root);
+        fs::create_dir_all(&displaced).unwrap();
+        let slot = displaced.join("disp-preswap.entry");
+        fs::rename(staged.path(), &slot).unwrap();
+        staged.disarm();
+        let slot_md = fs::symlink_metadata(&slot).unwrap();
+
+        write_test_displaced_record_v2(
+            &root,
+            "disp-preswap",
+            MutationId::random(),
+            "disp-preswap.entry",
+            CanonicalPath::parse("/src/x").unwrap(),
+            None,
+            Some((slot_md.dev(), slot_md.ino())),
+            Some(dir_meta.into_file_metadata()),
+            None,
+            DisplacedDisposition::RestoreIfMissing,
+        )
+        .unwrap();
+
+        prepare_root(&root, RootRole::Master).unwrap();
+        let target_md_after = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(
+            (target_md_before.dev(), target_md_before.ino()),
+            (target_md_after.dev(), target_md_after.ino())
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"original-untouched");
+        assert!(
+            !root.join(RESERVED_TMP).exists(),
+            "Step 3 must dispose unused staged dir cleanly without quarantining"
+        );
+    }
+
+    #[test]
+    fn uncommitted_0700_dir_swap_with_matching_staged_meta_restores_displaced_file_cleanly() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+        let (target, _) = seed_uncommitted_file_to_dir_swap(&root, "/src/x", b"basis-0700", 0o040700);
+
+        let md = fs::symlink_metadata(&target).unwrap();
+        assert!(md.file_type().is_dir());
+        assert_eq!(md.mode() & 0o777, 0o700);
+
+        prepare_root(&root, RootRole::Master).unwrap();
+        let restored_md = fs::symlink_metadata(&target).unwrap();
+        assert!(restored_md.file_type().is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"basis-0700");
+        assert!(!root.join(RESERVED_TMP).exists());
     }
 }

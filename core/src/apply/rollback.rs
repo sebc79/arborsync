@@ -968,7 +968,7 @@ mod tests {
         DisplacedDisposition, FileSource, Mutation, PreparedEntry, PreparedMutation,
         PreparedRename, RenameOutcome, RootRole, TxOutcome, prepare_root, prepare_slave_root,
     };
-    use crate::meta::{RegularFileMetadata, hash_bytes};
+    use crate::meta::{DirMetadata, RegularFileMetadata, hash_bytes};
     use crate::path::{CanonicalPath, RESERVED_TMP, conflict_sidecar_path};
 
     #[test]
@@ -1432,5 +1432,74 @@ mod tests {
             !outside_rm.join("gone.txt").exists(),
             "displaced file must NOT be restored outside root through symlink ancestor"
         );
+    }
+
+    #[test]
+    fn live_rollback_preserves_directory_mode_change_and_rolls_back_unmodified_dirs() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+
+        // 1. Replace file with 0o755 dir, then user chmods to 0o700 before rollback:
+        //    live rollback MUST detect the mode change (no 0o700 wildcard!), preserve the
+        //    0o700 directory live, and quarantine the displaced original in retained/.
+        let p_changed = CanonicalPath::parse("/dir_changed").unwrap();
+        let host_changed = root.join("dir_changed");
+        fs::write(&host_changed, b"orig-file").unwrap();
+        let orig_obs = meta::observe_path(&host_changed)
+            .unwrap()
+            .into_present()
+            .unwrap();
+        let TxOutcome::Ready(validated_changed) = PreparedMutation::execute(
+            &root,
+            &p_changed,
+            Mutation::Replace {
+                expected: ExpectedEntry::from_meta(orig_obs.as_meta()),
+                new: PreparedEntry::Dir(DirMetadata::new(1_700_000_000_000, 0o040755)),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(fs::symlink_metadata(&host_changed).unwrap().mode() & 0o777, 0o755);
+        fs::set_permissions(&host_changed, Permissions::from_mode(0o700)).unwrap();
+
+        let rb_err = validated_changed
+            .rollback()
+            .expect_err("rollback must not discard user chmod 0o700 on installed 0o755 dir");
+        let kept = match rb_err {
+            RollbackError::TargetChanged {
+                ref target,
+                retained_displaced: Some(ref kept),
+            } if target == &host_changed => kept.clone(),
+            other => panic!("unexpected rollback error: {other:?}"),
+        };
+        assert!(fs::symlink_metadata(&host_changed).unwrap().file_type().is_dir());
+        assert_eq!(fs::symlink_metadata(&host_changed).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(&kept).unwrap(), b"orig-file");
+
+        // 2. Replace file with unmodified 0o555 read-only dir: rollback restores file cleanly.
+        let p_ro = CanonicalPath::parse("/dir_ro").unwrap();
+        let host_ro = root.join("dir_ro");
+        fs::write(&host_ro, b"orig-ro-file").unwrap();
+        let ro_obs = meta::observe_path(&host_ro).unwrap().into_present().unwrap();
+        let TxOutcome::Ready(validated_ro) = PreparedMutation::execute(
+            &root,
+            &p_ro,
+            Mutation::Replace {
+                expected: ExpectedEntry::from_meta(ro_obs.as_meta()),
+                new: PreparedEntry::Dir(DirMetadata::new(1_700_000_000_000, 0o040555)),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(fs::symlink_metadata(&host_ro).unwrap().mode() & 0o777, 0o555);
+        validated_ro.rollback().unwrap();
+        assert!(fs::symlink_metadata(&host_ro).unwrap().file_type().is_file());
+        assert_eq!(fs::read(&host_ro).unwrap(), b"orig-ro-file");
     }
 }
