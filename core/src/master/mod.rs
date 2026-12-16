@@ -1764,11 +1764,11 @@ impl Master {
                 continue;
             }
             let host = confine_host(&self.central_root, &dir)?;
-            let Some(found) = meta::collect_from_path(&host).map_err(MasterError::io(&host))?
+            let Some(found) = meta::collect_dir_metadata(&host).map_err(MasterError::io(&host))?
             else {
                 continue;
             };
-            missing.push((dir, found));
+            missing.push((dir, found.into_file_metadata()));
         }
         Ok(missing)
     }

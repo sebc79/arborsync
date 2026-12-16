@@ -17,6 +17,7 @@ use crate::recovery::{
 use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
+use super::reconcile::EnsuredDir;
 use super::{Checkout, Reply, Slave, SlaveError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1046,10 +1047,10 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<EnsuredDir, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
         if *path == central || self.is_inbound_blocked(checkout_id, path) {
-            return Ok(());
+            return Ok(EnsuredDir::Ready);
         }
         let sealed_present = self.checkout(checkout_id)?.recovery_fences.iter().any(|e| {
             e.prefix == *path
@@ -1061,19 +1062,19 @@ impl Slave {
                 )
         });
         if !sealed_present {
-            return Ok(());
+            return Ok(EnsuredDir::Ready);
         }
         match self.meta(checkout_id, path)? {
-            Some(ref m) if m.is_dir() => {}
+            Some(ref m) if m.is_dir() => Ok(EnsuredDir::Ready),
             other => {
                 if other.is_some() {
                     self.drop_local(checkout_id, path)?;
                 }
-                self.ensure_local_dir(checkout_id, path)?;
+                let ensured = self.ensure_local_dir(checkout_id, path)?;
                 self.clear_convergence_cache(checkout_id);
+                Ok(ensured)
             }
         }
-        Ok(())
     }
 }
 

@@ -6260,3 +6260,133 @@ fn post_crash_directory_mode_change() {
     let retained = root.join(".arborsync-tmp/retained/disp-restart.entry");
     assert_eq!(fs::read(&retained).unwrap(), b"basis");
 }
+
+#[test]
+fn changed_during_sidecar() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    let h = host.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !root.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_dir(&h).unwrap();
+        fs::write(&h, b"new user file").unwrap();
+    });
+    let reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir("x", arborsync_core::merkle::empty_dir_node())],
+        false,
+    ));
+    t.join().unwrap();
+    let index = a.meta("src", &p(P)).unwrap();
+    assert!(
+        !index.as_ref().is_some_and(|m| m.is_dir()),
+        "index must not record fabricated dir: {index:?}"
+    );
+    assert_eq!(fs::read(&host).unwrap(), b"new user file");
+    // Must NOT have requested children for the diverged non-dir path:
+    assert!(
+        !reply.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::DirListRequest { path, .. } if path == &p(P)
+        )),
+        "should not request DirList for diverged path: {reply:?}"
+    );
+    // Conflict sidecar for the displaced 16MB file must exist and .arborsync-tmp/displaced must be clean!
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(conflict_entries.len(), 1, "expected 1 conflict sidecar: {conflict_entries:?}");
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    // Draining pending hashes scheduled by the divergence must observe
+    // "new user file" and announce it cleanly to the master.
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        announced.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && !new.is_dir() && new.content_hash() == hash_bytes(b"new user file")
+        )),
+        "draining hashes after divergence must announce the new user file: {announced:?}"
+    );
+    let indexed_after = a.meta("src", &p(P)).unwrap().expect("new file indexed");
+    assert!(!indexed_after.is_dir());
+    assert_eq!(indexed_after.content_hash(), hash_bytes(b"new user file"));
+}
+
+#[test]
+fn changed_during_sidecar_rescan_also_announces_new_file() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    let h = host.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !root.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_dir(&h).unwrap();
+        fs::write(&h, b"new user file via rescan").unwrap();
+    });
+    let reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir("x", arborsync_core::merkle::empty_dir_node())],
+        false,
+    ));
+    t.join().unwrap();
+    assert!(
+        !reply.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::DirListRequest { path, .. } if path == &p(P)
+        )),
+        "should not request DirList for diverged path: {reply:?}"
+    );
+
+    // Simulate a reconnect before the queued hash ran: SubscribeAck clears
+    // outbound/hash state and starts a fresh rescan, which must observe and
+    // announce the real user file cleanly.
+    let mut rescan_msgs = a.send(subscribe_ack_empty("src", "/src"));
+    rescan_msgs.extend(a.finish_crawl().unwrap());
+    assert!(
+        rescan_msgs.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P)
+                    && !new.is_dir()
+                    && new.content_hash() == hash_bytes(b"new user file via rescan")
+        )),
+        "rescan after divergence must announce the new user file: {rescan_msgs:?}"
+    );
+    let indexed = a.meta("src", &p(P)).unwrap().expect("rescan indexed new file");
+    assert!(!indexed.is_dir());
+    assert_eq!(
+        indexed.content_hash(),
+        hash_bytes(b"new user file via rescan")
+    );
+}

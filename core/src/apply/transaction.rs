@@ -18,6 +18,7 @@ use super::filesystem::{
     observe_path_once_stable, rename_noreplace, rename_noreplace_with_dir_widen,
     restore_entry_meta, set_symlink_mtime, sync_dir, sync_parent, widen_parent,
 };
+use super::recovery::{TargetSlotState, is_obstructed_ancestor_io, probe_target_slot};
 use super::rollback::{RollbackPlan, TargetIdentity, execute_rollback};
 use super::staging::{StageableEntry, StagedEntry, stage_prepared};
 use super::{
@@ -179,6 +180,81 @@ impl CommittedMutation {
 impl ValidatedMutation {
     pub(crate) fn displaced(&self) -> Option<&DisplacedEntry> {
         self.displaced.as_ref()
+    }
+
+    /// Re-verify that the exact directory installed or updated by this mutation
+    /// still occupies `target_rel` under `root` without following any symlink
+    /// ancestor, matching its captured `(dev, ino)` and directory file type.
+    ///
+    /// Returns `Ok(Some(DirMetadata))` with the live kernel-observed metadata
+    /// when intact, or `Ok(None)` if a concurrent writer removed, replaced
+    /// (including with a different directory inode), or obstructed the path.
+    pub(crate) fn verify_installed_dir(&self) -> Result<Option<DirMetadata>, ApplyError> {
+        let (root, target_rel, installed) = match &self.rollback {
+            RollbackPlan::RemoveCreated {
+                root,
+                target_rel,
+                installed,
+                ..
+            }
+            | RollbackPlan::RestoreDisplaced {
+                root,
+                target_rel,
+                installed: Some(installed),
+                ..
+            }
+            | RollbackPlan::RestoreMeta {
+                root,
+                target_rel,
+                installed,
+                ..
+            }
+            | RollbackPlan::UndoRename {
+                root,
+                to_rel: target_rel,
+                installed_to: installed,
+                ..
+            } => (root.as_path(), Some(target_rel), installed),
+            RollbackPlan::KeepRootDir { root, installed } => (root.as_path(), None, installed),
+            RollbackPlan::None
+            | RollbackPlan::RestoreDisplaced {
+                installed: None, ..
+            }
+            | RollbackPlan::RestoreRootChildren { .. }
+            | RollbackPlan::RecreateEmptyDir { .. } => return Ok(None),
+        };
+
+        if !installed.is_dir() {
+            return Ok(None);
+        }
+
+        let is_root = target_rel.is_none_or(CanonicalPath::is_root);
+        let meta = if is_root {
+            match fs::symlink_metadata(root) {
+                Ok(meta) => meta,
+                Err(err) if meta::is_absent_err(&err) || is_obstructed_ancestor_io(&err) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(at(root)(err)),
+            }
+        } else {
+            let rel = target_rel.expect("non-root target_rel present");
+            match probe_target_slot(root, rel)? {
+                TargetSlotState::Occupied { meta, .. } => meta,
+                TargetSlotState::Absent { .. } | TargetSlotState::ObstructedAncestor { .. } => {
+                    return Ok(None);
+                }
+            }
+        };
+
+        if !meta.file_type().is_dir() || (meta.dev(), meta.ino()) != installed.dev_ino() {
+            return Ok(None);
+        }
+
+        Ok(Some(DirMetadata::new(
+            mtime_ns_from_md(&meta),
+            meta.mode(),
+        )))
     }
 
     /// Durable [`MutationId`] written into the displaced `.record` (if this
@@ -375,7 +451,12 @@ fn apply_meta_in_place(
                 }
             }
             apply_mode_and_mtime(target, new)?;
-            let after_md = fs::symlink_metadata(target).unwrap_or(md);
+            let after_md = match fs::symlink_metadata(target) {
+                Ok(cur) if cur.file_type().is_dir() && (cur.dev(), cur.ino()) == (md.dev(), md.ino()) => {
+                    cur
+                }
+                _ => md,
+            };
             let installed = TargetIdentity::from_metadata_and_expected(
                 &after_md,
                 Some(ExpectedEntry::Dir {
@@ -493,7 +574,15 @@ fn apply_meta_in_place(
                 return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
             }
             set_symlink_mtime(target, mtime_ns)?;
-            let post = fs::symlink_metadata(target).unwrap_or(md);
+            let post = match fs::symlink_metadata(target) {
+                Ok(cur)
+                    if cur.file_type().is_symlink()
+                        && (cur.dev(), cur.ino()) == (md.dev(), md.ino()) =>
+                {
+                    cur
+                }
+                _ => md,
+            };
             let installed = TargetIdentity::from_metadata_and_expected(
                 &post,
                 Some(ExpectedEntry::Exact(FileMetadata::symlink(
@@ -748,9 +837,10 @@ impl PreparedMutation {
                 let dir_file_meta = meta.into_file_metadata();
                 create_dir_all_with_mode(&target, meta.mode() & 0o7777, defer)?;
                 apply_mode_and_mtime(&target, &dir_file_meta)?;
+                let installed = TargetIdentity::of_dir(&target).map_err(at(&target))?;
                 Ok(TxOutcome::Ready(AppliedMutation {
                     displaced: None,
-                    rollback: RollbackPlan::None,
+                    rollback: RollbackPlan::KeepRootDir { root, installed },
                     check: PostApplyCheck::None,
                 }))
             }
@@ -969,6 +1059,7 @@ fn apply_replace(
             let applied = AppliedMutation {
                 displaced: Some(displaced),
                 rollback: RollbackPlan::RestoreDisplaced {
+                    root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
                     target: target.clone(),
                     installed: Some(installed),
@@ -1038,6 +1129,7 @@ fn apply_replace(
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
                             rollback: RollbackPlan::RestoreDisplaced {
+                                root: root.to_path_buf(),
                                 target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(staged_id),
@@ -1118,6 +1210,7 @@ fn apply_remove(
     let applied = AppliedMutation {
         displaced: Some(displaced),
         rollback: RollbackPlan::RestoreDisplaced {
+            root: root.to_path_buf(),
             target_rel: target_rel.clone(),
             target: target.clone(),
             installed: None,
@@ -1151,13 +1244,26 @@ fn install_over_moved_displaced(
     match fs::rename(staged.path(), &target) {
         Ok(()) => {
             staged.disarm();
-            let applied = AppliedMutation {
-                displaced,
-                rollback: RollbackPlan::RestoreDisplaced {
+            let rollback = if displaced.is_some() {
+                RollbackPlan::RestoreDisplaced {
+                    root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
                     target: target.clone(),
                     installed: Some(staged_id),
-                },
+                }
+            } else {
+                RollbackPlan::RemoveCreated {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
+                    target: target.clone(),
+                    disposition: disposition.clone(),
+                    installed: staged_id,
+                    created_parents: Vec::new(),
+                }
+            };
+            let applied = AppliedMutation {
+                displaced,
+                rollback,
                 check: PostApplyCheck::None,
             };
             finish_applied(&target, dir_meta, defer, applied)
@@ -1189,7 +1295,15 @@ fn apply_force_install_dir(
             Ok(md) if md.file_type().is_dir() => {
                 let orig = FileMetadata::directory(mtime_ns_from_md(&md), md.mode());
                 apply_mode_and_mtime(&target, &dir_file_meta)?;
-                let post_md = fs::symlink_metadata(&target).unwrap_or(md);
+                let post_md = match fs::symlink_metadata(&target) {
+                    Ok(cur)
+                        if cur.file_type().is_dir()
+                            && (cur.dev(), cur.ino()) == (md.dev(), md.ino()) =>
+                    {
+                        cur
+                    }
+                    _ => md,
+                };
                 let installed = TargetIdentity::from_metadata_and_expected(
                     &post_md,
                     Some(ExpectedEntry::Dir {
@@ -1228,6 +1342,7 @@ fn apply_force_install_dir(
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
                             rollback: RollbackPlan::RestoreDisplaced {
+                                root: root.to_path_buf(),
                                 target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(installed),
@@ -1357,6 +1472,7 @@ fn apply_force_install_leaf(
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
                             rollback: RollbackPlan::RestoreDisplaced {
+                                root: root.to_path_buf(),
                                 target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(installed),
@@ -1465,6 +1581,7 @@ fn apply_force_remove(
     let applied = AppliedMutation {
         displaced: Some(displaced),
         rollback: RollbackPlan::RestoreDisplaced {
+            root: root.to_path_buf(),
             target_rel: target_rel.clone(),
             target: target.clone(),
             installed: None,
@@ -2378,5 +2495,197 @@ mod tests {
         assert!(!displaced_ok.exists());
         assert!(!displaced_dir_for(&root).exists());
         assert!(!store.has_committed_mutation(committed_mid).unwrap());
+    }
+
+    #[test]
+    fn verify_installed_dir_detects_intact_updated_missing_replaced_and_obstructed() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Intact Create(Dir) returns Some(DirMetadata), including after
+        //    in-place mtime/mode updates on the exact same directory inode.
+        let created_rel = CanonicalPath::parse("/created").unwrap();
+        let created_host = root.join("created");
+        let TxOutcome::Ready(v_created) = PreparedMutation::execute(
+            &root,
+            &created_rel,
+            Mutation::Create(PreparedEntry::Dir(DirMetadata::new(
+                1_700_000_000_000,
+                0o040755,
+            ))),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let initial_obs = v_created
+            .verify_installed_dir()
+            .unwrap()
+            .expect("newly created dir must verify");
+        assert_eq!(initial_obs.mode() & 0o7777, 0o755);
+
+        fs::set_permissions(&created_host, Permissions::from_mode(0o700)).unwrap();
+        let bumped_mtime_secs = 1_700_000_123i64;
+        filetime::set_file_mtime(
+            &created_host,
+            FileTime::from_unix_time(bumped_mtime_secs, 0),
+        )
+        .unwrap();
+        let updated_obs = v_created
+            .verify_installed_dir()
+            .unwrap()
+            .expect("same dir inode with updated mtime/mode must still verify");
+        assert_eq!(updated_obs.mode() & 0o7777, 0o700);
+        assert_eq!(updated_obs.mtime_ns(), bumped_mtime_secs * 1_000_000_000);
+        v_created
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
+
+        // 2. ForceInstall(Dir) over a file (`RestoreDisplaced`): detects removal,
+        //    replacement by regular file, replacement by symlink, and replacement
+        //    by a different directory inode.
+        let swapped_rel = CanonicalPath::parse("/swapped").unwrap();
+        let swapped_host = root.join("swapped");
+        fs::write(&swapped_host, b"original-file").unwrap();
+        let TxOutcome::Ready(v_swapped) = PreparedMutation::execute(
+            &root,
+            &swapped_rel,
+            Mutation::ForceInstall(PreparedEntry::Dir(DirMetadata::new(0, 0o040755))),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/swapped").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(v_swapped.verify_installed_dir().unwrap().is_some());
+
+        // Removed -> None
+        fs::remove_dir(&swapped_host).unwrap();
+        assert_eq!(v_swapped.verify_installed_dir().unwrap(), None);
+
+        // Replaced by regular file -> None
+        fs::write(&swapped_host, b"replacement-file").unwrap();
+        assert_eq!(v_swapped.verify_installed_dir().unwrap(), None);
+
+        // Replaced by symlink to real dir outside root -> None
+        fs::remove_file(&swapped_host).unwrap();
+        symlink(&outside, &swapped_host).unwrap();
+        assert_eq!(v_swapped.verify_installed_dir().unwrap(), None);
+
+        // Replaced by a different directory inode -> None
+        fs::remove_file(&swapped_host).unwrap();
+        fs::create_dir(&swapped_host).unwrap();
+        assert_eq!(v_swapped.verify_installed_dir().unwrap(), None);
+
+        // Safe rollback preserves the new directory and quarantines displaced original.
+        assert!(matches!(
+            v_swapped.rollback(),
+            Err(RollbackError::TargetChanged { .. })
+        ));
+        assert!(swapped_host.is_dir());
+        assert!(!displaced_dir_for(&root).exists());
+
+        // 3. Ancestor replaced with a symlink pointing outside root (even when
+        //    the symlink target holds the exact same directory inode!) -> None.
+        let nested_rel = CanonicalPath::parse("/parent/child").unwrap();
+        let TxOutcome::Ready(v_nested) = PreparedMutation::execute(
+            &root,
+            &nested_rel,
+            Mutation::Create(PreparedEntry::Dir(DirMetadata::new(0, 0o040755))),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(v_nested.verify_installed_dir().unwrap().is_some());
+        let moved_parent = outside.join("parent_moved");
+        fs::rename(root.join("parent"), &moved_parent).unwrap();
+        symlink(&moved_parent, root.join("parent")).unwrap();
+        assert_eq!(
+            v_nested.verify_installed_dir().unwrap(),
+            None,
+            "symlink ancestor must fail verification even if leaf inode matches"
+        );
+        assert!(matches!(
+            v_nested.rollback(),
+            Err(RollbackError::TargetChanged { .. })
+        ));
+        fs::remove_file(root.join("parent")).unwrap();
+
+        // 4. RestoreMeta on an existing directory and ForceRootDir on `/`.
+        let existing_rel = CanonicalPath::parse("/existing").unwrap();
+        let existing_host = root.join("existing");
+        fs::create_dir(&existing_host).unwrap();
+        let TxOutcome::Ready(v_meta) = PreparedMutation::execute(
+            &root,
+            &existing_rel,
+            Mutation::ForceInstall(PreparedEntry::Dir(DirMetadata::new(0, 0o040755))),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(v_meta.verify_installed_dir().unwrap().is_some());
+        fs::remove_dir(&existing_host).unwrap();
+        fs::write(&existing_host, b"now-file").unwrap();
+        assert_eq!(v_meta.verify_installed_dir().unwrap(), None);
+        assert!(matches!(
+            v_meta.rollback(),
+            Err(RollbackError::TargetChanged { .. })
+        ));
+
+        let TxOutcome::Ready(v_root) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::root(),
+            Mutation::ForceInstall(PreparedEntry::Dir(DirMetadata::new(0, 0o040755))),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert!(v_root.verify_installed_dir().unwrap().is_some());
+        v_root
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
+
+        // 5. Non-directory mutation returns Ok(None).
+        let file_bytes = b"not-a-dir";
+        let file_meta = RegularFileMetadata::new(
+            file_bytes.len() as u64,
+            1_700_000_000_000,
+            0o100644,
+            hash_bytes(file_bytes),
+        );
+        let TxOutcome::Ready(v_file) = PreparedMutation::execute(
+            &root,
+            &CanonicalPath::parse("/plain.txt").unwrap(),
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(file_bytes), file_meta)),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(v_file.verify_installed_dir().unwrap(), None);
+        v_file
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
     }
 }

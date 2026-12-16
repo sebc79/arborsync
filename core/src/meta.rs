@@ -958,16 +958,51 @@ pub(crate) fn refresh_disk_meta(
     expected: &FileMetadata,
 ) -> Result<FileMetadata, io::Error> {
     let md = fs::symlink_metadata(host)?;
+    let ft = md.file_type();
     let disk_mtime_ns = mtime_ns(&md);
-    Ok(match *expected {
-        FileMetadata::Dir { .. } => FileMetadata::directory(disk_mtime_ns, md.mode()),
+    match *expected {
+        FileMetadata::Dir { .. } => {
+            if !ft.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected directory on disk when refreshing metadata",
+                ));
+            }
+            Ok(FileMetadata::directory(disk_mtime_ns, md.mode()))
+        }
         FileMetadata::File {
             size, content_hash, ..
-        } => FileMetadata::file(size, disk_mtime_ns, md.mode(), content_hash),
+        } => {
+            if !ft.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected regular file on disk when refreshing metadata",
+                ));
+            }
+            Ok(FileMetadata::file(
+                size,
+                disk_mtime_ns,
+                md.mode(),
+                content_hash,
+            ))
+        }
         FileMetadata::Symlink {
             size, content_hash, ..
-        } => FileMetadata::symlink(size, disk_mtime_ns, SYMLINK_MODE, content_hash),
-    })
+        } => {
+            if !ft.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected symlink on disk when refreshing metadata",
+                ));
+            }
+            Ok(FileMetadata::symlink(
+                size,
+                disk_mtime_ns,
+                SYMLINK_MODE,
+                content_hash,
+            ))
+        }
+    }
 }
 
 /// Like [`collect_for_rescan`], preserving whether a missing result was

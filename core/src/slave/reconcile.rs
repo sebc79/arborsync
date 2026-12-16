@@ -21,6 +21,16 @@ use super::operations::LockKind;
 use super::outbound::DirtyMode;
 use super::{Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EnsuredDir {
+    /// A real directory was verified on disk and indexed.
+    Ready,
+    /// A concurrent local modification displaced or removed the directory
+    /// before index commitment; the index was NOT mutated, safe rollback
+    /// ran, and the path was scheduled for reconciliation.
+    Diverged,
+}
+
 impl Slave {
     pub fn crawl_pending(&self) -> bool {
         self.crawl.pending()
@@ -268,7 +278,14 @@ impl Slave {
         more: bool,
     ) -> Result<Reply, SlaveError> {
         self.outbound.remove_inbound_pull(&checkout_id, &path);
-        self.maybe_materialize_sealed_dir(&checkout_id, &path)?;
+        if self.maybe_materialize_sealed_dir(&checkout_id, &path)? == EnsuredDir::Diverged {
+            let mut out = self.pump_outbound_to_pending()?;
+            let plan = self.step_crawl(STEP_BUDGET)?;
+            self.pending_hash.extend(plan.hash);
+            out.extend(plan.send);
+            out.extend(self.maybe_emit_convergence_reports()?);
+            return Ok(Reply::Send(out));
+        }
         let ck = self.checkout(&checkout_id)?.id.clone();
         let page_end = entries
             .last()
@@ -315,7 +332,7 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<EnsuredDir, SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let host = confine_host(&local, &relative)?;
         let default_dir = DirMetadata::new(0, 0o040755);
@@ -334,7 +351,8 @@ impl Slave {
                 // Existing real directory on disk: preserve it and its children
                 // untouched, only ensuring its verified DirMetadata is indexed.
                 if let Some(existing_dir) = obs.as_meta().and_then(FileMetadata::as_dir) {
-                    return self.index_ensured_dir(checkout_id, path, existing_dir);
+                    self.index_ensured_dir(checkout_id, path, existing_dir)?;
+                    return Ok(EnsuredDir::Ready);
                 }
                 if matches!(obs, apply::ObservedEntry::NonDirAncestor) {
                     return Err(SlaveError::Io {
@@ -377,6 +395,63 @@ impl Slave {
             }
         };
 
+        if let Some(displaced) = validated.displaced() {
+            if let Err(err) = self.preserve_displaced(
+                checkout_id,
+                path,
+                displaced,
+                Some(EntryKind::Dir),
+                ContentHash::ZERO,
+                SidecarPolicy::AlwaysIfDiffers,
+            ) {
+                if let Err(rb_err) = validated.rollback() {
+                    log::error!(
+                        "slave ensure_local_dir rollback failed after preserve_displaced error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
+            }
+        }
+
+        let dir_meta = match validated.verify_installed_dir() {
+            Ok(Some(dir_meta)) => dir_meta,
+            Ok(None) => {
+                match validated.rollback() {
+                    Ok(()) => {
+                        log::info!(
+                            "slave ensure_local_dir at {} diverged before commit; rolled back cleanly",
+                            path.as_str()
+                        );
+                    }
+                    Err(apply::RollbackError::TargetChanged { .. }) => {
+                        log::info!(
+                            "slave ensure_local_dir at {} diverged before commit; preserved concurrent local change",
+                            path.as_str()
+                        );
+                    }
+                    Err(rb_err @ apply::RollbackError::Io { .. }) => {
+                        log::error!(
+                            "slave ensure_local_dir rollback failed at {}: {rb_err}",
+                            path.as_str()
+                        );
+                        return Err(apply::ApplyError::Rollback(rb_err).into());
+                    }
+                }
+                self.outbound
+                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
+                self.clear_convergence_cache(checkout_id);
+                return Ok(EnsuredDir::Diverged);
+            }
+            Err(err) => {
+                if let Err(rb_err) = validated.rollback() {
+                    log::error!(
+                        "slave ensure_local_dir rollback failed after verify_installed_dir error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err.into());
+            }
+        };
+
         struct EnsuredDirPlan {
             dir_file_meta: FileMetadata,
             need_index: bool,
@@ -385,19 +460,6 @@ impl Slave {
 
         let ck = self.checkout(checkout_id)?.id.clone();
         let pre_commit = (|| -> Result<EnsuredDirPlan, SlaveError> {
-            if let Some(displaced) = validated.displaced() {
-                self.preserve_displaced(
-                    checkout_id,
-                    path,
-                    displaced,
-                    Some(EntryKind::Dir),
-                    ContentHash::ZERO,
-                    SidecarPolicy::AlwaysIfDiffers,
-                )?;
-            }
-            let dir_meta = meta::collect_dir_metadata(&host)
-                .map_err(SlaveError::io(&host))?
-                .unwrap_or(default_dir);
             let dir_file_meta = dir_meta.into_file_metadata();
             let need_index = self.meta(checkout_id, path)?.as_ref() != Some(&dir_file_meta);
             let missing_ancestors = if need_index {
@@ -479,7 +541,7 @@ impl Slave {
             self.invalidate_hash_for_write(checkout_id, path, true);
         }
         committed.reclaim_with_store(&self.store)?;
-        Ok(())
+        Ok(EnsuredDir::Ready)
     }
 
     fn index_ensured_dir(
@@ -820,13 +882,23 @@ impl Slave {
                     self.drop_local(checkout_id, &child_path)?;
                 }
                 if master_dir {
-                    self.ensure_local_dir(checkout_id, &child_path)?;
-                    self.clear_convergence_cache(checkout_id);
+                    match self.ensure_local_dir(checkout_id, &child_path)? {
+                        EnsuredDir::Ready => {
+                            self.clear_convergence_cache(checkout_id);
+                            plan.send.push(dir_list_request(checkout_id, child_path));
+                        }
+                        EnsuredDir::Diverged => {
+                            self.clear_convergence_cache(checkout_id);
+                            // Do NOT request children for a path that diverged from a directory;
+                            // ensure_local_dir already marked it dirty for reconciliation.
+                            plan.append(self.pump_outbound()?);
+                        }
+                    }
                 } else {
                     self.outbound
                         .insert_inbound_pull(checkout_id, child_path.clone());
+                    plan.send.push(dir_list_request(checkout_id, child_path));
                 }
-                plan.send.push(dir_list_request(checkout_id, child_path));
             }
             WalkAction::AnnounceCreate | WalkAction::AnnounceCas => {
                 if master_child.is_none() && last_synced.is_some() && local_file == last_synced {

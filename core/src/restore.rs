@@ -498,11 +498,18 @@ fn commit_manifest(
         if store.get_meta(&ck, &dir)?.is_some() {
             continue;
         }
-        let host = canonical_to_host(central_root, &dir);
-        let found = meta::collect_from_path(&host)
-            .map_err(|err| io_at(&host, err))?
-            .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
-        rows.push((dir, Some(found)));
+        let host = confine_host(central_root, &dir)?;
+        let Some(found) = meta::collect_dir_metadata(&host).map_err(|err| io_at(&host, err))?
+        else {
+            return Err(io_at(
+                &host,
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "restore ancestor directory is missing or not a directory",
+                ),
+            ));
+        };
+        rows.push((dir, Some(found.into_file_metadata())));
     }
     for path in indexed.keys() {
         let reserved = prefix.as_str() == "/" && path.has_reserved_root_name();
@@ -1169,5 +1176,28 @@ mod tests {
         ] {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
         }
+    }
+
+    #[test]
+    fn commit_manifest_rejects_missing_or_non_dir_ancestor_instead_of_fabricating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        fs::create_dir_all(&central).unwrap();
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let ck = CheckoutId::master();
+
+        // Missing ancestor `/a` for prefix `/a/b` must error instead of fabricating Dir(0, 0o40755).
+        let manifest = BTreeMap::new();
+        let missing_err = commit_manifest(&store, &central, &prefix("/a/b"), &manifest)
+            .expect_err("missing ancestor must fail rather than fabricate directory metadata");
+        assert!(matches!(missing_err, RestoreError::Io { .. }));
+        assert_eq!(store.get_meta(&ck, &prefix("/a")).unwrap(), None);
+
+        // Regular file occupying ancestor `/a` must also error rather than fabricate a directory.
+        fs::write(central.join("a"), b"not-a-dir").unwrap();
+        let file_err = commit_manifest(&store, &central, &prefix("/a/b"), &manifest)
+            .expect_err("regular file ancestor must fail rather than fabricate directory metadata");
+        assert!(matches!(file_err, RestoreError::Io { .. }));
+        assert_eq!(store.get_meta(&ck, &prefix("/a")).unwrap(), None);
     }
 }

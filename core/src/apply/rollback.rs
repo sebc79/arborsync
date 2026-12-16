@@ -52,6 +52,10 @@ impl TargetIdentity {
         (self.dev, self.ino)
     }
 
+    pub(super) fn is_dir(&self) -> bool {
+        self.kind == EntryKind::Dir
+    }
+
     pub(super) fn expected_file_meta(&self) -> Option<FileMetadata> {
         match self.expected.as_ref()? {
             ExpectedEntry::Exact(meta) => Some(meta.clone()),
@@ -273,6 +277,13 @@ impl TargetIdentity {
 
 pub(super) enum RollbackPlan {
     None,
+    /// Checkout/central root directory ensured by `ForceRootDir`. Root creation
+    /// is never rolled back, but retaining `(root, installed)` lets
+    /// `ValidatedMutation::verify_installed_dir` verify the live root directory.
+    KeepRootDir {
+        root: PathBuf,
+        installed: TargetIdentity,
+    },
     RemoveCreated {
         root: PathBuf,
         target_rel: CanonicalPath,
@@ -282,6 +293,7 @@ pub(super) enum RollbackPlan {
         created_parents: Vec<PathBuf>,
     },
     RestoreDisplaced {
+        root: PathBuf,
         target_rel: CanonicalPath,
         target: PathBuf,
         /// `Some(id)` when `target` was replaced by a new entry; `None` when
@@ -351,7 +363,7 @@ pub(super) fn execute_rollback(
     mut displaced: Option<DisplacedEntry>,
 ) -> Result<(), RollbackError> {
     match plan {
-        RollbackPlan::None => Ok(()),
+        RollbackPlan::None | RollbackPlan::KeepRootDir { .. } => Ok(()),
         RollbackPlan::RemoveCreated {
             root,
             target_rel,
@@ -368,6 +380,7 @@ pub(super) fn execute_rollback(
             created_parents,
         ),
         RollbackPlan::RestoreDisplaced {
+            root: _,
             target_rel,
             target,
             installed,
