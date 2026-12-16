@@ -74,7 +74,7 @@ impl Master {
             plan.append(self.note_renamed(from, to)?);
         }
         for ((_, path), (recurse_dirs, force_rehash)) in dirty {
-            plan.append(self.note_changed_inner(path, recurse_dirs, force_rehash)?);
+            plan.append(self.note_changed_inner(path, recurse_dirs, force_rehash, false)?);
         }
         plan.hash
             .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
@@ -562,7 +562,14 @@ impl Master {
     }
 
     pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
-        self.note_changed_inner(path, true, true)
+        self.note_changed_inner(path, true, true, false)
+    }
+
+    pub(super) fn note_forced_subtree(
+        &mut self,
+        path: CanonicalPath,
+    ) -> Result<HashPlan, MasterError> {
+        self.note_changed_inner(path, true, true, true)
     }
 
     fn note_changed_inner(
@@ -570,6 +577,7 @@ impl Master {
         path: CanonicalPath,
         recurse_dirs: bool,
         force_rehash: bool,
+        force_subtree: bool,
     ) -> Result<HashPlan, MasterError> {
         if path.has_reserved_root_name() || self.path_under_active_recovery(&path) {
             return Ok(HashPlan::default());
@@ -596,7 +604,7 @@ impl Master {
                 let walk = found.is_dir() && (recurse_dirs || previous.is_none());
                 self.note_present(path.clone(), found)?;
                 if walk {
-                    self.plan_existing_children(&path)
+                    self.plan_existing_children(&path, force_subtree)
                 } else {
                     Ok(HashPlan::default())
                 }
@@ -616,9 +624,16 @@ impl Master {
     pub(super) fn plan_existing_children(
         &mut self,
         dir: &CanonicalPath,
+        force_subtree: bool,
     ) -> Result<HashPlan, MasterError> {
         let mut plan = HashPlan::default();
         let mut staged: Vec<StagedLocal> = Vec::new();
+        let mut walked_dirs: Vec<CanonicalPath> = if force_subtree {
+            vec![dir.clone()]
+        } else {
+            Vec::new()
+        };
+        let mut seen_children: HashSet<CanonicalPath> = HashSet::new();
         let root = self.central_root.clone();
         crate::crawl::walk_children(
             &root,
@@ -630,8 +645,16 @@ impl Master {
             |p, err| MasterError::io(p)(err),
             MasterError::from,
             |child, host_child| {
+                if self.path_under_active_recovery(&child) {
+                    return Ok(false);
+                }
                 let previous = self.meta(&child)?;
-                match meta::inspect_for_hash(&host_child, previous.as_ref())
+                let hash_hint = if force_subtree {
+                    None
+                } else {
+                    previous.as_ref()
+                };
+                match meta::inspect_for_hash(&host_child, hash_hint)
                     .map_err(MasterError::io(&host_child))?
                 {
                     Inspected::Ready(found)
@@ -641,12 +664,21 @@ impl Master {
                                 .active_hash_gen
                                 .contains_key(&HashKey::Central(child.clone())) =>
                     {
+                        if force_subtree {
+                            seen_children.insert(child.clone());
+                        }
                         plan.hash
                             .push(self.enqueue_hash(child, host_child, previous));
                         Ok(false)
                     }
                     Inspected::Ready(found) => {
                         let is_dir = found.is_dir();
+                        if force_subtree {
+                            seen_children.insert(child.clone());
+                            if is_dir {
+                                walked_dirs.push(child.clone());
+                            }
+                        }
                         if previous.as_ref() != Some(&found) {
                             staged.push(StagedLocal {
                                 path: child,
@@ -657,6 +689,9 @@ impl Master {
                         Ok(is_dir)
                     }
                     Inspected::NeedHash(host) => {
+                        if force_subtree {
+                            seen_children.insert(child.clone());
+                        }
                         plan.hash.push(self.enqueue_hash(child, host, previous));
                         Ok(false)
                     }
@@ -664,6 +699,35 @@ impl Master {
                 }
             },
         )?;
+        if force_subtree {
+            let ck = CheckoutId::master();
+            for walked_dir in walked_dirs {
+                for entry in index::list_children(&self.store, &ck, &walked_dir)
+                    .map_err(MasterError::index)?
+                {
+                    let child = crate::path::join_central(&walked_dir, entry.name().as_str())?;
+                    if seen_children.contains(&child)
+                        || child.has_reserved_root_name()
+                        || self.path_under_active_recovery(&child)
+                    {
+                        continue;
+                    }
+                    let host = canonical_to_host(&self.central_root, &child);
+                    if meta::probe_presence(&host).map_err(MasterError::io(&host))?
+                        != PathPresence::Gone
+                    {
+                        continue;
+                    }
+                    if let Some(previous) = self.meta(&child)? {
+                        staged.push(StagedLocal {
+                            path: child,
+                            new: None,
+                            previous: Some(previous),
+                        });
+                    }
+                }
+            }
+        }
         self.commit_staged_local(staged)?;
         Ok(plan)
     }

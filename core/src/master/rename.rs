@@ -454,32 +454,24 @@ impl Master {
     ) -> Result<HashPlan, MasterError> {
         let from_reserved = from.has_reserved_root_name();
         let to_reserved = to.has_reserved_root_name();
-        if from_reserved && to_reserved {
-            return Ok(HashPlan::default());
-        }
-        if from_reserved {
-            return self.note_changed(to);
+        if from_reserved || to_reserved || from == to || from.covers(&to) || to.covers(&from) {
+            let paths = if from == to || to.covers(&from) {
+                [Some(to), None]
+            } else if from.covers(&to) {
+                [Some(from), None]
+            } else {
+                [Some(from), Some(to)]
+            };
+            return self.rediscover_rename_paths(paths.into_iter().flatten());
         }
         let host_from = canonical_to_host(&self.central_root, &from);
         let from_present =
             meta::still_present(&host_from).map_err(MasterError::io(&host_from))?;
-        if to_reserved {
+        let Some(from_previous) = self.meta(&from)? else {
             if from_present {
-                return self.note_changed(from);
+                return self.rediscover_rename_paths([to, from]);
             }
-            self.note_removed(&from)?;
-            return Ok(HashPlan::default());
-        }
-        if from == to || from.covers(&to) || to.covers(&from) {
-            return self.note_changed(to);
-        }
-        let from_previous = self.meta(&from)?;
-        let Some(from_previous) = from_previous else {
-            let mut plan = self.note_changed(to)?;
-            if from_present {
-                plan.append(self.note_changed(from)?);
-            }
-            return Ok(plan);
+            return self.rediscover_rename_paths([to]);
         };
         let host_to = canonical_to_host(&self.central_root, &to);
         let found = match meta::collect_for_rescan_status(&host_to, Some(&from_previous))
@@ -487,11 +479,7 @@ impl Master {
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
-                if from_present {
-                    return self.note_changed(from);
-                }
-                self.note_removed(&from)?;
-                return Ok(HashPlan::default());
+                return self.rediscover_rename_paths([from, to]);
             }
             meta::Collected::Skipped => return Ok(HashPlan::default()),
         };
@@ -503,24 +491,26 @@ impl Master {
             true
         };
         if !same_content || !dir_matches {
-            let mut plan = if from_present {
-                self.note_changed(from)?
-            } else {
-                self.note_removed(&from)?;
-                HashPlan::default()
-            };
-            let walk = found.is_dir();
-            self.note_present(to.clone(), found)?;
-            if walk {
-                plan.append(self.plan_existing_children(&to)?);
-            }
-            return Ok(plan);
+            return self.rediscover_rename_paths([from, to]);
         }
         self.commit_local_rename(&Origin::Local, &from, &to, &from_previous, &found)?;
         if from_present {
-            return self.note_changed(from);
+            return self.rediscover_rename_paths([from]);
         }
         Ok(HashPlan::default())
+    }
+
+    fn rediscover_rename_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = CanonicalPath>,
+    ) -> Result<HashPlan, MasterError> {
+        let mut plan = HashPlan::default();
+        for path in paths {
+            if !path.has_reserved_root_name() {
+                plan.append(self.note_forced_subtree(path)?);
+            }
+        }
+        Ok(plan)
     }
 
     fn dir_index_matches_disk(

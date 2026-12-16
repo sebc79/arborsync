@@ -256,13 +256,7 @@ impl Slave {
         let central = self.checkout(checkout_id)?.central.clone();
         let (from_res, to_res) = (is_reserved(&central, &from), is_reserved(&central, &to));
         if from_res || to_res || from == to || from.covers(&to) || to.covers(&from) {
-            if !to_res {
-                self.outbound
-                    .mark_dirty(checkout_id, to, DirtyMode::CHANGED);
-            } else if !from_res {
-                self.outbound
-                    .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
-            }
+            self.schedule_rename_rediscovery(checkout_id, [from, to]);
             return Ok(Vec::new());
         }
         let from_host = self.host_for(checkout_id, &from)?;
@@ -270,19 +264,16 @@ impl Slave {
         if self.outbound_mode(checkout_id, &from) != OutboundMode::Steady
             || self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
         {
-            self.fallback_rename_dirty(checkout_id, from, to);
+            self.schedule_rename_rediscovery(checkout_id, [from, to]);
             return Ok(Vec::new());
         }
 
         let host = self.host_for(checkout_id, &to)?;
         let Some(from_prev) = self.meta(checkout_id, &from)? else {
-            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                self.outbound
-                    .mark_dirty(checkout_id, to, DirtyMode::CHANGED);
-            }
             if from_present {
-                self.outbound
-                    .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+                self.schedule_rename_rediscovery(checkout_id, [from, to]);
+            } else {
+                self.schedule_rename_rediscovery(checkout_id, [to]);
             }
             return Ok(Vec::new());
         };
@@ -295,8 +286,7 @@ impl Slave {
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
-                self.outbound
-                    .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+                self.schedule_rename_rediscovery(checkout_id, [from, to]);
                 return Ok(Vec::new());
             }
             meta::Collected::Skipped => return Ok(Vec::new()),
@@ -310,7 +300,7 @@ impl Slave {
             || !found.is_dir()
             || (found == from_prev && self.dir_index_matches_disk(checkout_id, &from, &host)?);
         if !same_content || !agreed_matches || !dir_matches {
-            self.fallback_rename_dirty(checkout_id, from, to);
+            self.schedule_rename_rediscovery(checkout_id, [from, to]);
             return Ok(Vec::new());
         }
 
@@ -337,8 +327,7 @@ impl Slave {
             from_dir,
         );
         if from_present {
-            self.outbound
-                .mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);
+            self.schedule_rename_rediscovery(checkout_id, [from.clone()]);
         }
         Ok(vec![ProtocolMessage::Rename {
             transfer_id,
@@ -350,16 +339,20 @@ impl Slave {
         }])
     }
 
-    fn fallback_rename_dirty(
+    fn schedule_rename_rediscovery(
         &mut self,
         checkout_id: &str,
-        from: CanonicalPath,
-        to: CanonicalPath,
+        paths: impl IntoIterator<Item = CanonicalPath>,
     ) {
-        self.outbound
-            .mark_dirty(checkout_id, from, DirtyMode::FORCED_SUBTREE);
-        self.outbound
-            .mark_dirty(checkout_id, to, DirtyMode::FORCED_SUBTREE);
+        let Ok(central) = self.checkout(checkout_id).map(|ck| ck.central.clone()) else {
+            return;
+        };
+        for path in paths {
+            if !is_reserved(&central, &path) {
+                self.outbound
+                    .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+            }
+        }
     }
 
     fn dir_index_matches_disk(

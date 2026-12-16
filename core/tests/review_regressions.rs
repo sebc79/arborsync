@@ -8653,7 +8653,7 @@ fn rename_fallback_dir_rehashes_same_stat_and_detects_vanished_children() {
     let y_mode = y_md.mode() & 0o777;
 
     // Move `a` -> `b` and modify `b/y` so `dispatch_rename` cannot take the atomic
-    // rename fast path and falls back to `fallback_rename_dirty`.
+    // rename fast path and falls back to `schedule_rename_rediscovery`.
     fs::rename(local.join("a"), local.join("b")).unwrap();
     fs::write(local.join("b/y"), b"moved-and-edited").unwrap();
 
@@ -9600,5 +9600,395 @@ fn multi_checkout_queued_rescan_tracks_hash_completion_and_subscribe_ack_clears(
     assert!(
         !a.crawl_pending(),
         "SubscribeAck invalidate_all_hashes must clear awaiting_hash on existing rescans"
+    );
+}
+
+#[test]
+fn rename_from_unindexed_dir_rehashes_same_stat_and_deletes_vanished_children() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    a.seed_remote_dir("src", "/src/a");
+    let old_y = a.seed_remote_file("src", "/src/a/y", b"old");
+    a.seed_remote_file("src", "/src/a/gone", b"gone");
+    a.seed_remote_dir("src", "/src/a/sub");
+    let old_deep = a.seed_remote_file("src", "/src/a/sub/deep", b"old-deep");
+
+    let local = a.local("src").to_path_buf();
+    let y_md = fs::symlink_metadata(local.join("a/y")).unwrap();
+    let y_mtime = filetime::FileTime::from_last_modification_time(&y_md);
+    let y_mode = y_md.mode() & 0o777;
+    let deep_md = fs::symlink_metadata(local.join("a/sub/deep")).unwrap();
+    let deep_mtime = filetime::FileTime::from_last_modification_time(&deep_md);
+    let deep_mode = deep_md.mode() & 0o777;
+
+    // Build unindexed replacement dir `tmp` with same-stat files and without `gone`.
+    fs::create_dir_all(local.join("tmp/sub")).unwrap();
+    fs::write(local.join("tmp/y"), b"new").unwrap();
+    fs::set_permissions(local.join("tmp/y"), fs::Permissions::from_mode(y_mode)).unwrap();
+    filetime::set_file_mtime(local.join("tmp/y"), y_mtime).unwrap();
+    fs::write(local.join("tmp/sub/deep"), b"new-deep").unwrap();
+    fs::set_permissions(
+        local.join("tmp/sub/deep"),
+        fs::Permissions::from_mode(deep_mode),
+    )
+    .unwrap();
+    filetime::set_file_mtime(local.join("tmp/sub/deep"), deep_mtime).unwrap();
+
+    fs::remove_dir_all(local.join("a")).unwrap();
+    fs::rename(local.join("tmp"), local.join("a")).unwrap();
+
+    let mut emitted = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/tmp"),
+                to: p("/src/a"),
+            },
+        )
+        .unwrap();
+    emitted.extend(a.drain_hashes().unwrap());
+
+    assert_eq!(
+        a.meta("src", &p("/src/a/y"))
+            .unwrap()
+            .expect("/src/a/y indexed")
+            .content_hash(),
+        hash_bytes(b"new")
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/a/y")
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old_y))
+        )),
+        "expected FileAnnounce for /src/a/y: {emitted:?}"
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/a/sub/deep"))
+            .unwrap()
+            .expect("/src/a/sub/deep indexed")
+            .content_hash(),
+        hash_bytes(b"new-deep")
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/a/sub/deep")
+                    && new.content_hash() == hash_bytes(b"new-deep")
+                    && *basis == Some(file_node(&old_deep))
+        )),
+        "expected FileAnnounce for /src/a/sub/deep: {emitted:?}"
+    );
+    assert_eq!(a.meta("src", &p("/src/a/gone")).unwrap(), None);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/a/gone")
+        )),
+        "expected Delete for /src/a/gone: {emitted:?}"
+    );
+}
+
+#[test]
+fn rename_from_reserved_dir_rehashes_same_stat_and_deletes_vanished_children() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    a.seed_remote_dir("src", "/src/a");
+    let old_y = a.seed_remote_file("src", "/src/a/y", b"old");
+    a.seed_remote_file("src", "/src/a/gone", b"gone");
+    a.seed_remote_dir("src", "/src/a/sub");
+    let old_deep = a.seed_remote_file("src", "/src/a/sub/deep", b"old-deep");
+
+    let local = a.local("src").to_path_buf();
+    let y_md = fs::symlink_metadata(local.join("a/y")).unwrap();
+    let y_mtime = filetime::FileTime::from_last_modification_time(&y_md);
+    let y_mode = y_md.mode() & 0o777;
+    let deep_md = fs::symlink_metadata(local.join("a/sub/deep")).unwrap();
+    let deep_mtime = filetime::FileTime::from_last_modification_time(&deep_md);
+    let deep_mode = deep_md.mode() & 0o777;
+
+    // Stage replacement inside reserved `.arborsync-tmp/stage`.
+    fs::create_dir_all(local.join(".arborsync-tmp/stage/sub")).unwrap();
+    fs::write(local.join(".arborsync-tmp/stage/y"), b"new").unwrap();
+    fs::set_permissions(
+        local.join(".arborsync-tmp/stage/y"),
+        fs::Permissions::from_mode(y_mode),
+    )
+    .unwrap();
+    filetime::set_file_mtime(local.join(".arborsync-tmp/stage/y"), y_mtime).unwrap();
+    fs::write(local.join(".arborsync-tmp/stage/sub/deep"), b"new-deep").unwrap();
+    fs::set_permissions(
+        local.join(".arborsync-tmp/stage/sub/deep"),
+        fs::Permissions::from_mode(deep_mode),
+    )
+    .unwrap();
+    filetime::set_file_mtime(local.join(".arborsync-tmp/stage/sub/deep"), deep_mtime).unwrap();
+
+    fs::remove_dir_all(local.join("a")).unwrap();
+    fs::rename(local.join(".arborsync-tmp/stage"), local.join("a")).unwrap();
+
+    let mut emitted = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/.arborsync-tmp/stage"),
+                to: p("/src/a"),
+            },
+        )
+        .unwrap();
+    emitted.extend(a.drain_hashes().unwrap());
+
+    assert_eq!(
+        a.meta("src", &p("/src/a/y"))
+            .unwrap()
+            .expect("/src/a/y indexed")
+            .content_hash(),
+        hash_bytes(b"new")
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/a/y")
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old_y))
+        )),
+        "expected FileAnnounce for /src/a/y: {emitted:?}"
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/a/sub/deep"))
+            .unwrap()
+            .expect("/src/a/sub/deep indexed")
+            .content_hash(),
+        hash_bytes(b"new-deep")
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/a/sub/deep")
+                    && new.content_hash() == hash_bytes(b"new-deep")
+                    && *basis == Some(file_node(&old_deep))
+        )),
+        "expected FileAnnounce for /src/a/sub/deep: {emitted:?}"
+    );
+    assert_eq!(a.meta("src", &p("/src/a/gone")).unwrap(), None);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/a/gone")
+        )),
+        "expected Delete for /src/a/gone: {emitted:?}"
+    );
+}
+
+#[test]
+fn rename_unindexed_source_to_vanished_indexed_dest_deletes_dest() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    a.seed_remote_dir("src", "/src/a");
+    a.seed_remote_file("src", "/src/a/y", b"old");
+    a.seed_remote_dir("src", "/src/a/sub");
+    a.seed_remote_file("src", "/src/a/sub/deep", b"old-deep");
+
+    // Simulate unindexed `tmp` renamed onto indexed `a` and then `a` removed
+    // before `LocalEvent::Renamed` is delivered.
+    let local = a.local("src").to_path_buf();
+    fs::remove_dir_all(local.join("a")).unwrap();
+
+    let mut emitted = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/tmp"),
+                to: p("/src/a"),
+            },
+        )
+        .unwrap();
+    emitted.extend(a.drain_hashes().unwrap());
+
+    for gone in ["/src/a", "/src/a/y", "/src/a/sub", "/src/a/sub/deep"] {
+        assert_eq!(
+            a.meta("src", &p(gone)).unwrap(),
+            None,
+            "{gone} must be removed from index"
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p(gone))),
+            "expected Delete for {gone}: {emitted:?}"
+        );
+    }
+}
+
+#[test]
+fn master_rename_from_unindexed_dir_rehashes_same_stat_and_deletes_vanished_children() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let _ = m.poll(ALICE);
+
+    m.seed_dir(ALICE, "src", "/src/a");
+    m.seed_file(ALICE, "src", "/src/a/y", b"old");
+    m.seed_file(ALICE, "src", "/src/a/gone", b"gone");
+    m.seed_dir(ALICE, "src", "/src/a/sub");
+    m.seed_file(ALICE, "src", "/src/a/sub/deep", b"old-deep");
+    m.seed_file(ALICE, "src", "/src/a/sub/gone_deep", b"gone-deep");
+    let _ = m.poll(ALICE);
+
+    let root = s.central_root();
+    let y_md = fs::symlink_metadata(root.join("src/a/y")).unwrap();
+    let y_mtime = filetime::FileTime::from_last_modification_time(&y_md);
+    let y_mode = y_md.mode() & 0o777;
+    let deep_md = fs::symlink_metadata(root.join("src/a/sub/deep")).unwrap();
+    let deep_mtime = filetime::FileTime::from_last_modification_time(&deep_md);
+    let deep_mode = deep_md.mode() & 0o777;
+
+    // Build unindexed replacement dir `tmp` with same-stat files and omitting `gone` + `sub/gone_deep`.
+    fs::create_dir_all(root.join("src/tmp/sub")).unwrap();
+    fs::write(root.join("src/tmp/y"), b"new").unwrap();
+    fs::set_permissions(root.join("src/tmp/y"), fs::Permissions::from_mode(y_mode)).unwrap();
+    filetime::set_file_mtime(root.join("src/tmp/y"), y_mtime).unwrap();
+    fs::write(root.join("src/tmp/sub/deep"), b"new-deep").unwrap();
+    fs::set_permissions(
+        root.join("src/tmp/sub/deep"),
+        fs::Permissions::from_mode(deep_mode),
+    )
+    .unwrap();
+    filetime::set_file_mtime(root.join("src/tmp/sub/deep"), deep_mtime).unwrap();
+
+    fs::remove_dir_all(root.join("src/a")).unwrap();
+    fs::rename(root.join("src/tmp"), root.join("src/a")).unwrap();
+
+    m.note_local(LocalEvent::Renamed {
+        from: p("/src/tmp"),
+        to: p("/src/a"),
+    })
+    .unwrap();
+
+    assert_eq!(
+        m.meta(&p("/src/a/y"))
+            .unwrap()
+            .expect("/src/a/y indexed on master")
+            .content_hash(),
+        hash_bytes(b"new")
+    );
+    assert_eq!(
+        m.meta(&p("/src/a/sub/deep"))
+            .unwrap()
+            .expect("/src/a/sub/deep indexed on master")
+            .content_hash(),
+        hash_bytes(b"new-deep")
+    );
+    assert_eq!(m.meta(&p("/src/a/gone")).unwrap(), None);
+    assert_eq!(m.meta(&p("/src/a/sub/gone_deep")).unwrap(), None);
+
+    let alice_msgs = m.poll(ALICE);
+    assert!(
+        alice_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/a/y") && new.content_hash() == hash_bytes(b"new")
+        )),
+        "Alice must receive updated FileAnnounce for /src/a/y: {alice_msgs:?}"
+    );
+    assert!(
+        alice_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/a/sub/deep") && new.content_hash() == hash_bytes(b"new-deep")
+        )),
+        "Alice must receive updated FileAnnounce for /src/a/sub/deep: {alice_msgs:?}"
+    );
+    assert!(
+        alice_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/a/gone")
+        )),
+        "Alice must receive Delete for /src/a/gone: {alice_msgs:?}"
+    );
+    assert!(
+        alice_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/a/sub/gone_deep")
+        )),
+        "Alice must receive Delete for /src/a/sub/gone_deep: {alice_msgs:?}"
+    );
+
+    // Also verify rename from reserved `/.arborsync-tmp/stage` onto `/src/a`:
+    // same-stat `/src/a/y` rehashes to `fin` and omitted `/src/a/sub` subtree deletes.
+    fs::create_dir_all(root.join(".arborsync-tmp/stage")).unwrap();
+    fs::write(root.join(".arborsync-tmp/stage/y"), b"fin").unwrap();
+    fs::set_permissions(
+        root.join(".arborsync-tmp/stage/y"),
+        fs::Permissions::from_mode(y_mode),
+    )
+    .unwrap();
+    filetime::set_file_mtime(root.join(".arborsync-tmp/stage/y"), y_mtime).unwrap();
+    fs::remove_dir_all(root.join("src/a")).unwrap();
+    fs::rename(root.join(".arborsync-tmp/stage"), root.join("src/a")).unwrap();
+
+    m.note_local(LocalEvent::Renamed {
+        from: p("/.arborsync-tmp/stage"),
+        to: p("/src/a"),
+    })
+    .unwrap();
+
+    assert_eq!(
+        m.meta(&p("/src/a/y"))
+            .unwrap()
+            .expect("/src/a/y indexed after reserved rename")
+            .content_hash(),
+        hash_bytes(b"fin")
+    );
+    assert_eq!(m.meta(&p("/src/a/sub")).unwrap(), None);
+    assert_eq!(m.meta(&p("/src/a/sub/deep")).unwrap(), None);
+
+    let reserved_msgs = m.poll(ALICE);
+    assert!(
+        reserved_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/a/y") && new.content_hash() == hash_bytes(b"fin")
+        )),
+        "Alice must receive FileAnnounce for /src/a/y after reserved rename: {reserved_msgs:?}"
+    );
+    assert!(
+        reserved_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/a/sub")
+        )),
+        "Alice must receive Delete for /src/a/sub after reserved rename: {reserved_msgs:?}"
+    );
+
+    // Also verify unindexed source renamed onto vanished indexed destination deletes dest.
+    fs::remove_dir_all(root.join("src/a")).unwrap();
+    m.note_local(LocalEvent::Renamed {
+        from: p("/src/tmp2"),
+        to: p("/src/a"),
+    })
+    .unwrap();
+    assert_eq!(m.meta(&p("/src/a")).unwrap(), None);
+    assert_eq!(m.meta(&p("/src/a/y")).unwrap(), None);
+    let vanished_msgs = m.poll(ALICE);
+    assert!(
+        vanished_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/a")
+        )),
+        "Alice must receive Delete for /src/a after vanished dest rename: {vanished_msgs:?}"
     );
 }
