@@ -588,6 +588,63 @@ pub fn inspect_for_hash(
     Ok(Inspected::NeedHash(host.to_path_buf()))
 }
 
+/// Lightweight `lstat`-based observation for recovery survey delta tracking.
+/// Regular files carry [`ContentHash::ZERO`] as a stat-only placeholder so
+/// on-actor survey adoption never reads or hashes file bodies; authoritative
+/// content verification still runs off-actor during seal verification.
+pub(crate) fn stat_for_recovery(host: &Path) -> Result<Option<FileMetadata>, io::Error> {
+    for attempt in 0..=1 {
+        let md = match fs::symlink_metadata(host) {
+            Ok(md) => md,
+            Err(err) if is_absent_err(&err) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let mode = md.mode();
+        let file_mtime_ns = mtime_ns(&md);
+        let ft = md.file_type();
+        if ft.is_file() {
+            return Ok(Some(FileMetadata::file(
+                md.len(),
+                file_mtime_ns,
+                mode,
+                ContentHash::ZERO,
+            )));
+        }
+        if ft.is_dir() {
+            return Ok(Some(FileMetadata::directory(file_mtime_ns, mode)));
+        }
+        if ft.is_symlink() {
+            match fs::read_link(host) {
+                Ok(target) => {
+                    let bytes = target.as_os_str().as_bytes();
+                    return Ok(Some(FileMetadata::symlink(
+                        bytes.len() as u64,
+                        file_mtime_ns,
+                        SYMLINK_MODE,
+                        hash_bytes(bytes),
+                    )));
+                }
+                Err(err) if is_absent_err(&err) => return Ok(None),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    log::warn!("skipping {}: permission denied", host.display());
+                    return Ok(None);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) && attempt == 0 => {
+                    continue;
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
 pub(crate) fn refresh_disk_meta(
     host: &Path,
     expected: &FileMetadata,

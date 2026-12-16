@@ -98,6 +98,9 @@ pub struct SealVerifyOutcome {
     pub(super) reported_root: Option<SubtreeRoot>,
     pub(super) verify_gen: u64,
     pub(super) disk_manifest: BTreeMap<CanonicalPath, meta::VerifiedMetadata>,
+    prefix_absent: bool,
+    dir_snapshots: Vec<DirSnapshot>,
+    leaf_snapshots: Vec<LeafSnapshot>,
     pub(super) prefix_unverifiable: bool,
     pub(super) saw_unverifiable: bool,
     pub(super) concurrent_change: bool,
@@ -321,113 +324,17 @@ impl SealVerifyJob {
         }
 
         // Pass 2: post-hash re-check of prefix absence, every visited directory, and every leaf.
-        if !concurrent_change && !prefix_unverifiable {
-            match resolve_prefix_root(&self.central_root, &self.prefix)? {
-                PrefixRootState::Unverifiable => {
-                    concurrent_change = true;
-                }
-                PrefixRootState::Absent => {
-                    if !prefix_absent {
-                        concurrent_change = true;
-                    }
-                }
-                PrefixRootState::Ready(prefix_host) => {
-                    if prefix_absent {
-                        match fs::symlink_metadata(&prefix_host) {
-                            Err(err) if meta::is_absent_err(&err) => {}
-                            Ok(_) | Err(_) => {
-                                concurrent_change = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !concurrent_change && !prefix_unverifiable {
-            for snap in &dir_snapshots {
-                let md = match fs::symlink_metadata(&snap.host) {
-                    Ok(md) if md.file_type().is_dir() => md,
-                    Ok(_) | Err(_) => {
-                        log::warn!(
-                            "recovery seal invalidated: directory {} changed or disappeared in pass 2",
-                            snap.host.display()
-                        );
-                        concurrent_change = true;
-                        break;
-                    }
-                };
-                let cur = apply::StatSnapshot::from_md(EntryKind::Dir, &md);
-                if cur.dev != snap.dev
-                    || cur.ino != snap.ino
-                    || cur.mtime_ns != snap.mtime_ns
-                    || cur.ctime_ns != snap.ctime_ns
-                    || cur.mode != snap.mode
-                {
-                    log::warn!(
-                        "recovery seal invalidated: directory {} stat changed during verification",
-                        snap.host.display()
-                    );
-                    concurrent_change = true;
-                    break;
-                }
-                match read_dir_sorted_entries(&snap.host, snap.at_root) {
-                    Ok(ReadDirResult::Entries(entries)) if entries == snap.entries => {}
-                    _ => {
-                        log::warn!(
-                            "recovery seal invalidated: directory {} entries changed during verification",
-                            snap.host.display()
-                        );
-                        concurrent_change = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !concurrent_change && !prefix_unverifiable {
-            for snap in &leaf_snapshots {
-                let md = match fs::symlink_metadata(&snap.host) {
-                    Ok(md) => md,
-                    Err(_) => {
-                        log::warn!(
-                            "recovery seal invalidated: entry {} disappeared or became unreadable in pass 2",
-                            snap.host.display()
-                        );
-                        concurrent_change = true;
-                        break;
-                    }
-                };
-                let ft = md.file_type();
-                let kind_matches = match snap.kind {
-                    EntryKind::File => ft.is_file(),
-                    EntryKind::Symlink => ft.is_symlink(),
-                    EntryKind::Dir => ft.is_dir(),
-                };
-                if !kind_matches {
-                    log::warn!(
-                        "recovery seal invalidated: entry {} kind changed during verification",
-                        snap.host.display()
-                    );
-                    concurrent_change = true;
-                    break;
-                }
-                let cur = apply::StatSnapshot::from_md(snap.kind, &md);
-                if cur.dev != snap.dev
-                    || cur.ino != snap.ino
-                    || cur.size != snap.size
-                    || cur.mtime_ns != snap.mtime_ns
-                    || cur.ctime_ns != snap.ctime_ns
-                    || cur.mode != snap.mode
-                {
-                    log::warn!(
-                        "recovery seal invalidated: entry {} stat changed during verification",
-                        snap.host.display()
-                    );
-                    concurrent_change = true;
-                    break;
-                }
-            }
+        if !concurrent_change
+            && !prefix_unverifiable
+            && recheck_seal_snapshots(
+                &self.central_root,
+                &self.prefix,
+                prefix_absent,
+                &dir_snapshots,
+                &leaf_snapshots,
+            )
+        {
+            concurrent_change = true;
         }
 
         Ok(SealVerifyOutcome {
@@ -439,11 +346,128 @@ impl SealVerifyJob {
             reported_root: self.reported_root,
             verify_gen: self.verify_gen,
             disk_manifest,
+            prefix_absent,
+            dir_snapshots,
+            leaf_snapshots,
             prefix_unverifiable,
             saw_unverifiable,
             concurrent_change,
         })
     }
+}
+
+/// Metadata/entry re-check barrier for Pass 2 (off-actor) and pre-seal
+/// settlement (on-actor). Returns `true` if any concurrent change or
+/// unverifiable transition is observed on disk without reading or hashing
+/// file bodies.
+fn recheck_seal_snapshots(
+    central_root: &Path,
+    prefix: &CanonicalPath,
+    prefix_absent: bool,
+    dir_snapshots: &[DirSnapshot],
+    leaf_snapshots: &[LeafSnapshot],
+) -> bool {
+    match resolve_prefix_root(central_root, prefix) {
+        Ok(PrefixRootState::Unverifiable) => return true,
+        Ok(PrefixRootState::Absent) => {
+            if !prefix_absent {
+                return true;
+            }
+        }
+        Ok(PrefixRootState::Ready(prefix_host)) => {
+            if prefix_absent {
+                match fs::symlink_metadata(&prefix_host) {
+                    Err(err) if meta::is_absent_err(&err) => {}
+                    Ok(_) | Err(_) => return true,
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                "recovery seal invalidated: failed to resolve prefix {}: {err}",
+                prefix.as_str()
+            );
+            return true;
+        }
+    }
+
+    for snap in dir_snapshots {
+        let md = match fs::symlink_metadata(&snap.host) {
+            Ok(md) if md.file_type().is_dir() => md,
+            Ok(_) | Err(_) => {
+                log::warn!(
+                    "recovery seal invalidated: directory {} changed or disappeared on re-check",
+                    snap.host.display()
+                );
+                return true;
+            }
+        };
+        let cur = apply::StatSnapshot::from_md(EntryKind::Dir, &md);
+        if cur.dev != snap.dev
+            || cur.ino != snap.ino
+            || cur.mtime_ns != snap.mtime_ns
+            || cur.ctime_ns != snap.ctime_ns
+            || cur.mode != snap.mode
+        {
+            log::warn!(
+                "recovery seal invalidated: directory {} stat changed during verification",
+                snap.host.display()
+            );
+            return true;
+        }
+        match read_dir_sorted_entries(&snap.host, snap.at_root) {
+            Ok(ReadDirResult::Entries(entries)) if entries == snap.entries => {}
+            _ => {
+                log::warn!(
+                    "recovery seal invalidated: directory {} entries changed during verification",
+                    snap.host.display()
+                );
+                return true;
+            }
+        }
+    }
+
+    for snap in leaf_snapshots {
+        let md = match fs::symlink_metadata(&snap.host) {
+            Ok(md) => md,
+            Err(_) => {
+                log::warn!(
+                    "recovery seal invalidated: entry {} disappeared or became unreadable on re-check",
+                    snap.host.display()
+                );
+                return true;
+            }
+        };
+        let ft = md.file_type();
+        let kind_matches = match snap.kind {
+            EntryKind::File => ft.is_file(),
+            EntryKind::Symlink => ft.is_symlink(),
+            EntryKind::Dir => ft.is_dir(),
+        };
+        if !kind_matches {
+            log::warn!(
+                "recovery seal invalidated: entry {} kind changed during verification",
+                snap.host.display()
+            );
+            return true;
+        }
+        let cur = apply::StatSnapshot::from_md(snap.kind, &md);
+        if cur.dev != snap.dev
+            || cur.ino != snap.ino
+            || cur.size != snap.size
+            || cur.mtime_ns != snap.mtime_ns
+            || cur.ctime_ns != snap.ctime_ns
+            || cur.mode != snap.mode
+        {
+            log::warn!(
+                "recovery seal invalidated: entry {} stat changed during verification",
+                snap.host.display()
+            );
+            return true;
+        }
+    }
+
+    false
 }
 
 impl SealVerifyOutcome {
@@ -534,6 +558,47 @@ fn read_dir_sorted_entries(dir_host: &Path, at_root: bool) -> Result<ReadDirResu
     Ok(ReadDirResult::Entries(entries))
 }
 
+/// Directory-tolerant metadata equivalence matching seal verification semantics:
+/// directories ignore POSIX mtime drift and compare permission/special mode bits
+/// only, while files and symlinks compare exact kind, size, mtime, mode bits,
+/// and content hash.
+pub(super) fn recovery_meta_equivalent(a: &FileMetadata, b: &FileMetadata) -> bool {
+    match (a, b) {
+        (FileMetadata::Dir { mode: am, .. }, FileMetadata::Dir { mode: bm, .. }) => {
+            (am & 0o7777) == (bm & 0o7777)
+        }
+        (
+            FileMetadata::File {
+                size: asz,
+                mtime_ns: amt,
+                mode: am,
+                content_hash: ah,
+            },
+            FileMetadata::File {
+                size: bsz,
+                mtime_ns: bmt,
+                mode: bm,
+                content_hash: bh,
+            },
+        )
+        | (
+            FileMetadata::Symlink {
+                size: asz,
+                mtime_ns: amt,
+                mode: am,
+                content_hash: ah,
+            },
+            FileMetadata::Symlink {
+                size: bsz,
+                mtime_ns: bmt,
+                mode: bm,
+                content_hash: bh,
+            },
+        ) => asz == bsz && amt == bmt && (am & 0o7777) == (bm & 0o7777) && ah == bh,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RecoveryTracker {
     pub(super) marks: BTreeMap<CanonicalPath, MasterRecoveryMark>,
@@ -541,6 +606,7 @@ pub(super) struct RecoveryTracker {
     session_cleared: HashMap<(SlaveId, CheckoutName), HashMap<CanonicalPath, (EpochId, u64)>>,
     session_quarantined: HashMap<(SlaveId, CheckoutName), HashSet<CanonicalPath>>,
     change_gen: HashMap<CanonicalPath, u64>,
+    last_observed: HashMap<CanonicalPath, HashMap<CanonicalPath, FileMetadata>>,
 }
 
 impl RecoveryTracker {
@@ -603,10 +669,113 @@ impl RecoveryTracker {
             .any(|(prefix, mark)| mark.is_recovering() && prefixes_overlap(prefix, path))
     }
 
-    pub(super) fn any_recovering_covers(&self, path: &CanonicalPath) -> bool {
+    pub(super) fn active_recovering_prefixes(&self) -> Vec<CanonicalPath> {
         self.marks
             .iter()
-            .any(|(prefix, mark)| mark.is_recovering() && prefix.covers(path))
+            .filter(|(_, mark)| mark.is_recovering())
+            .map(|(prefix, _)| prefix.clone())
+            .collect()
+    }
+
+    pub(super) fn seed_observed(
+        &mut self,
+        prefix: &CanonicalPath,
+        entries: HashMap<CanonicalPath, FileMetadata>,
+    ) {
+        self.last_observed.insert(prefix.clone(), entries);
+    }
+
+    pub(super) fn last_observed_for(
+        &self,
+        prefix: &CanonicalPath,
+    ) -> Option<&HashMap<CanonicalPath, FileMetadata>> {
+        self.last_observed.get(prefix)
+    }
+
+    pub(super) fn has_observed_dir(&self, prefix: &CanonicalPath, path: &CanonicalPath) -> bool {
+        self.last_observed
+            .get(prefix)
+            .and_then(|map| map.get(path))
+            .is_some_and(FileMetadata::is_dir)
+    }
+
+    pub(super) fn record_write(
+        &mut self,
+        prefix: &CanonicalPath,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        ancestors: &[(CanonicalPath, FileMetadata)],
+    ) {
+        if !self
+            .marks
+            .get(prefix)
+            .is_some_and(MasterRecoveryMark::is_recovering)
+        {
+            return;
+        }
+        let observed = self.last_observed.entry(prefix.clone()).or_default();
+        for (dir, found) in ancestors {
+            if prefix.covers(dir) {
+                observed.insert(dir.clone(), found.clone());
+            }
+        }
+        if prefix.covers(path) {
+            if !new.is_dir() {
+                observed.retain(|k, _| !path.covers(k));
+            }
+            observed.insert(path.clone(), new.clone());
+        }
+    }
+
+    pub(super) fn record_remove(&mut self, prefix: &CanonicalPath, path: &CanonicalPath) {
+        if let Some(observed) = self.last_observed.get_mut(prefix) {
+            observed.retain(|k, _| !path.covers(k));
+        }
+    }
+
+    /// Compare a survey snapshot `live` under active recovering `prefix`
+    /// against `last_observed[prefix]` using [`recovery_meta_equivalent`].
+    /// Advances `change_gen[prefix]` and updates `last_observed[prefix]` only
+    /// when a genuine delta is observed.
+    pub(super) fn observe_survey(
+        &mut self,
+        prefix: &CanonicalPath,
+        live: &HashMap<CanonicalPath, FileMetadata>,
+        is_full_survey: bool,
+    ) -> bool {
+        if !self
+            .marks
+            .get(prefix)
+            .is_some_and(MasterRecoveryMark::is_recovering)
+        {
+            return false;
+        }
+        let prev = self.last_observed.entry(prefix.clone()).or_default();
+        let mut changed = false;
+        for (path, new_meta) in live {
+            match prev.get(path) {
+                Some(old_meta) if recovery_meta_equivalent(old_meta, new_meta) => {}
+                _ => {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed && is_full_survey && prev.keys().any(|k| !live.contains_key(k)) {
+            changed = true;
+        }
+        if changed {
+            if is_full_survey {
+                *prev = live.clone();
+            } else {
+                for (path, new_meta) in live {
+                    prev.insert(path.clone(), new_meta.clone());
+                }
+            }
+            let entry = self.change_gen.entry(prefix.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+        changed
     }
 
     pub(super) fn change_gen_for(&self, prefix: &CanonicalPath) -> u64 {
@@ -1412,6 +1581,22 @@ impl Master {
             return Ok(Reply::Send(root_ack(false, master_root)));
         }
 
+        // On-actor pre-seal barrier: re-verify Pass-1 directory/leaf metadata
+        // and directory entries immediately before reconciling or committing
+        // `Sealed`, closing any window between `SealVerifyJob::run()` finishing
+        // off-actor and settlement arriving on the actor (including queued
+        // watcher events not yet delivered).
+        if recheck_seal_snapshots(
+            &self.central_root,
+            &outcome.prefix,
+            outcome.prefix_absent,
+            &outcome.dir_snapshots,
+            &outcome.leaf_snapshots,
+        ) {
+            self.note_central_change(&outcome.prefix);
+            return Ok(Reply::Send(root_ack(false, master_root)));
+        }
+
         let verifiable = self.reconcile_seal_manifest(
             &outcome.prefix,
             &outcome.disk_manifest,
@@ -1469,6 +1654,7 @@ impl Master {
             .marks
             .insert(prefix.clone(), MasterRecoveryMark::Sealed(sealed.clone()));
         self.recovery.change_gen.remove(prefix);
+        self.recovery.last_observed.remove(prefix);
 
         let src_slave = SlaveId::new(source_slave);
         let src_ck = CheckoutName::new(source_checkout);
@@ -1617,8 +1803,64 @@ impl Master {
             }
             self.write_indexes(changes)?;
         }
+        self.recovery.seed_observed(
+            prefix,
+            disk_manifest
+                .iter()
+                .map(|(p, v)| (p.clone(), v.as_meta().clone()))
+                .collect(),
+        );
         self.invalidate_hash_prefix(prefix);
         Ok(!saw_unverifiable)
+    }
+
+    pub(super) fn seed_active_recovery_observations(&mut self) -> Result<(), MasterError> {
+        let prefixes = self.recovery.active_recovering_prefixes();
+        for prefix in prefixes {
+            self.seed_observed_from_index(&prefix)?;
+        }
+        Ok(())
+    }
+
+    fn seed_observed_from_index(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
+        let entries: HashMap<CanonicalPath, FileMetadata> = self
+            .store
+            .range_meta(&CheckoutId::master(), prefix)
+            .map_err(MasterError::index)?
+            .into_iter()
+            .collect();
+        self.recovery.seed_observed(prefix, entries);
+        Ok(())
+    }
+
+    pub(super) fn record_recovery_write(
+        &mut self,
+        prefix: &CanonicalPath,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        missing_ancestors: &[(CanonicalPath, FileMetadata)],
+    ) -> Result<(), MasterError> {
+        let mut extra_ancestors: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
+        for anc in path.ancestors() {
+            if prefix.covers(&anc)
+                && !self.recovery.has_observed_dir(prefix, &anc)
+                && !missing_ancestors.iter().any(|(d, _)| d == &anc)
+            {
+                let host = confine_host(&self.central_root, &anc)?;
+                if let Some(found) =
+                    meta::collect_from_path(&host).map_err(MasterError::io(&host))?
+                {
+                    extra_ancestors.push((anc, found));
+                }
+            }
+        }
+        self.recovery
+            .record_write(prefix, path, new, missing_ancestors);
+        if !extra_ancestors.is_empty() {
+            self.recovery
+                .record_write(prefix, path, new, &extra_ancestors);
+        }
+        Ok(())
     }
 
     fn survey_prefix_for_recovery(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
@@ -1678,6 +1920,8 @@ impl Master {
             });
             self.write_indexes(changes)?;
         }
+        self.recovery
+            .seed_observed(prefix, live.into_iter().collect());
         self.invalidate_hash_prefix(prefix);
         self.note_central_change(prefix);
         Ok(())
@@ -1759,6 +2003,7 @@ impl Master {
         let seq = mark.seq();
         self.recovery.marks.insert(req.prefix.clone(), mark);
         self.recovery.change_gen.remove(&req.prefix);
+        self.recovery.last_observed.remove(&req.prefix);
         self.invalidate_hash_prefix(&req.prefix);
 
         let source_peer = self.roster.peer_of(&source_slave_id);
@@ -1781,6 +2026,8 @@ impl Master {
             );
         if source_already_armed {
             self.survey_prefix_for_recovery(&req.prefix)?;
+        } else {
+            self.seed_observed_from_index(&req.prefix)?;
         }
 
         self.broadcast_recovery_entries(&req.prefix, |slave_id| {
@@ -1823,6 +2070,7 @@ impl Master {
         let outcome = apply_abort_to_store(&self.store, prefix, mark, policy)?;
         self.invalidate_hash_prefix(prefix);
         self.recovery.change_gen.remove(prefix);
+        self.recovery.last_observed.remove(prefix);
         match &outcome {
             AbortOutcome::ClearedReplacing => {
                 self.recovery.marks.remove(prefix);
@@ -2173,5 +2421,104 @@ mod tests {
             "expected RootAck(matched=true) after central hash drains, got {reply:?}"
         );
         assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+    }
+
+    #[test]
+    fn recovery_meta_equivalent_tolerates_dir_mtime_only() {
+        let h1 = meta::hash_bytes(b"hello");
+        let h2 = meta::hash_bytes(b"world");
+
+        let d1 = FileMetadata::directory(100, 0o040755);
+        let d2 = FileMetadata::directory(999, 0o040755);
+        let d3 = FileMetadata::directory(100, 0o040700);
+        assert!(recovery_meta_equivalent(&d1, &d2));
+        assert!(!recovery_meta_equivalent(&d1, &d3));
+
+        let f1 = FileMetadata::file(5, 100, 0o100644, h1);
+        let f_same = FileMetadata::file(5, 100, 0o000644, h1);
+        let f_mtime = FileMetadata::file(5, 101, 0o100644, h1);
+        let f_size = FileMetadata::file(6, 100, 0o100644, h1);
+        let f_mode = FileMetadata::file(5, 100, 0o100755, h1);
+        let f_hash = FileMetadata::file(5, 100, 0o100644, h2);
+        assert!(recovery_meta_equivalent(&f1, &f_same));
+        assert!(!recovery_meta_equivalent(&f1, &f_mtime));
+        assert!(!recovery_meta_equivalent(&f1, &f_size));
+        assert!(!recovery_meta_equivalent(&f1, &f_mode));
+        assert!(!recovery_meta_equivalent(&f1, &f_hash));
+
+        let s1 = FileMetadata::symlink(5, 100, meta::SYMLINK_MODE, h1);
+        let s2 = FileMetadata::symlink(5, 100, 0o000777, h1);
+        let s_hash = FileMetadata::symlink(5, 100, meta::SYMLINK_MODE, h2);
+        assert!(recovery_meta_equivalent(&s1, &s2));
+        assert!(!recovery_meta_equivalent(&s1, &s_hash));
+
+        assert!(!recovery_meta_equivalent(&d1, &f1));
+        assert!(!recovery_meta_equivalent(&f1, &s1));
+    }
+
+    #[test]
+    fn reopen_with_active_recovery_seeds_last_observed_across_rescans() {
+        use crate::config::SlaveAcl;
+        use crate::keys::format_hex_key;
+        use crate::test_support::{dir_meta, subscribe};
+
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![SlaveAcl {
+            id: "dev-alice".into(),
+            public_keys: vec![format_hex_key(&ALICE)],
+            allowed_prefixes: vec!["/src".into()],
+        }]);
+
+        let token = "rec-reopen01".to_string();
+        {
+            let store = RedbStorage::open(&s.master_db()).unwrap();
+            let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+            m.handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+                .unwrap();
+            let started = m
+                .start_recovery(StartRecoveryRequest {
+                    prefix: p("/src"),
+                    source_slave: "dev-alice".into(),
+                    source_checkout: "src".into(),
+                    token: Some(token.clone()),
+                    replace: false,
+                })
+                .unwrap();
+            let _ = m
+                .handle(
+                    ALICE,
+                    ProtocolMessage::EpochReport {
+                        checkouts: vec![],
+                        claims: vec![RecoveryClaim {
+                            checkout_id: "src".into(),
+                            prefix: p("/src"),
+                            token: token.clone(),
+                        }],
+                    },
+                )
+                .unwrap();
+            let _ = m
+                .handle(
+                    ALICE,
+                    ProtocolMessage::RecoveryPush {
+                        transfer_id: crate::protocol::TransferId(1),
+                        checkout_id: "src".into(),
+                        epoch_id: started.view.epoch_id,
+                        path: p("/src/sub/newdir"),
+                        new: dir_meta(),
+                    },
+                )
+                .unwrap();
+        }
+
+        // Reopen with the active `Recovering` mark; `last_observed` must be seeded
+        // so subsequent rescans do not bump `change_gen` despite dir mtime drift.
+        let store = RedbStorage::open(&s.master_db()).unwrap();
+        let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+        assert!(m.recovery.last_observed_for(&p("/src")).is_some());
+        let gen_before = m.recovery.change_gen_for(&p("/src"));
+        m.rescan().unwrap();
+        m.rescan().unwrap();
+        assert_eq!(m.recovery.change_gen_for(&p("/src")), gen_before);
     }
 }

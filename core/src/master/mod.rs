@@ -249,6 +249,7 @@ impl Master {
         // Resolve any recovery write intent left by a crash between disk
         // mutation and index commit before surveying the rest of central.
         master.resolve_recovery_intents()?;
+        master.seed_active_recovery_observations()?;
         // A clean directory hash still names files the disk has lost. Surveying
         // on open drops those rows so the next reconcile can copy them back.
         master.rescan()?;
@@ -868,7 +869,7 @@ impl Master {
                     return Ok(MasterStep::Reply(Reply::Send(reject)));
                 }
             }
-            WriteAuthority::Recovery { .. } => {
+            WriteAuthority::Recovery { prefix, .. } => {
                 if current.as_ref() == Some(&new) {
                     if let Ok(host) = confine_host(&self.central_root, &path) {
                         match meta::observe_path(&host).map_err(MasterError::io(&host))? {
@@ -876,6 +877,7 @@ impl Master {
                                 if apply::ExpectedEntry::from_meta(&new).matches(&verified) =>
                             {
                                 self.invalidate_hash_for_write(&path, new.is_dir());
+                                self.record_recovery_write(prefix, &path, verified.as_meta(), &[])?;
                                 return Ok(MasterStep::Reply(Reply::Send(
                                     ProtocolMessage::transfer_accepted(
                                         transfer_id,
@@ -1118,7 +1120,7 @@ impl Master {
                 }
                 Some(current.expect("delete CAS accepted a live path"))
             }
-            WriteAuthority::Recovery { .. } => {
+            WriteAuthority::Recovery { ref prefix, .. } => {
                 if let Some(previous) = current {
                     if previous.is_dir() && !recursive && self.dir_has_children(&path)? {
                         return Ok(MasterStep::Reply(Reply::Send(
@@ -1149,6 +1151,7 @@ impl Master {
                             == meta::PathPresence::Gone
                     {
                         self.invalidate_hash_prefix(&path);
+                        self.recovery.record_remove(prefix, &path);
                         return Ok(MasterStep::Reply(Reply::Send(
                             ProtocolMessage::transfer_accepted(
                                 transfer_id,
@@ -1289,8 +1292,11 @@ impl Master {
             }
         }
         self.note_central_change(path);
-        if let (WriteAuthority::Recovery { prefix, .. }, Some(mark)) = (authority, updated_mark) {
-            self.recovery.marks.insert(prefix.clone(), mark);
+        if let WriteAuthority::Recovery { prefix, .. } = authority {
+            if let Some(mark) = updated_mark {
+                self.recovery.marks.insert(prefix.clone(), mark);
+            }
+            self.record_recovery_write(prefix, path, new, &missing_ancestors)?;
         }
         let payload = Fanout::Announce {
             new: new.clone(),
@@ -1355,8 +1361,11 @@ impl Master {
         self.invalidate_hash_prefix(path);
         self.drop_pending_under(path);
         self.note_central_change(path);
-        if let (WriteAuthority::Recovery { prefix, .. }, Some(mark)) = (authority, updated_mark) {
-            self.recovery.marks.insert(prefix.clone(), mark);
+        if let WriteAuthority::Recovery { prefix, .. } = authority {
+            if let Some(mark) = updated_mark {
+                self.recovery.marks.insert(prefix.clone(), mark);
+            }
+            self.recovery.record_remove(prefix, path);
         }
         if let Some(prev) = previous {
             self.fanout_remove(origin, path, prev, &keys, &descendants);

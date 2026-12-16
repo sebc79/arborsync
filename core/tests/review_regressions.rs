@@ -3672,3 +3672,312 @@ fn master_ignores_mismatched_checkout_and_disallowed_outcomes_on_pending_upload(
     ));
     assert!(!s.central_exists("src/y"));
 }
+
+#[test]
+fn stable_rescans_should_allow_sealing() {
+    use std::os::unix::fs::MetadataExt;
+
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::{MasterStep, Reply as MasterReply};
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.seed_dir(ALICE, "src", "/src/sub");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-rescan01");
+
+    // Creating a child directory via RecoveryPush updates `/src/sub`'s POSIX mtime
+    // on disk while the master index keeps `/src/sub`'s original mtime.
+    m.expect_cas_accept(
+        ALICE,
+        ProtocolMessage::RecoveryPush {
+            transfer_id: TransferId(1),
+            checkout_id: "src".into(),
+            epoch_id,
+            path: p("/src/sub/newdir"),
+            new: dir_meta(),
+        },
+    );
+    let indexed_sub_mtime = m.meta(&p("/src/sub")).unwrap().unwrap().mtime_ns();
+    let disk_sub_md = fs::symlink_metadata(s.central_root().join("src/sub")).unwrap();
+    let disk_sub_mtime = disk_sub_md.mtime() * 1_000_000_000 + disk_sub_md.mtime_nsec();
+    assert_ne!(
+        indexed_sub_mtime, disk_sub_mtime,
+        "precondition: /src/sub mtime on disk must differ from suppressed index"
+    );
+
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    let mut sealed_attempt = None;
+    for attempt in 0..5 {
+        let MasterStep::VerifyRecoverySeal(job) = m
+            .step_session(
+                None,
+                ALICE,
+                ProtocolMessage::RecoveryRootReport {
+                    checkout_id: "src".into(),
+                    epoch_id,
+                    path: p("/src"),
+                    root,
+                    rescan_complete: true,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected MasterStep::VerifyRecoverySeal on attempt {attempt}");
+        };
+
+        // Periodic rescans overlapping off-actor seal verification on a stable tree
+        // (even with POSIX directory mtime drift) must not advance change_gen.
+        m.rescan().unwrap();
+        let outcome = job.run().unwrap();
+        assert!(!outcome.concurrent_change());
+        assert!(!outcome.saw_unverifiable());
+        m.rescan().unwrap();
+
+        let reply = m.finish_verify_recovery_seal(outcome).unwrap();
+        if matches!(
+            reply,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ) {
+            sealed_attempt = Some(attempt);
+            break;
+        }
+    }
+
+    let attempt = sealed_attempt.expect("stable rescans must allow recovery to seal");
+    assert_eq!(attempt, 0, "expected recovery to seal on attempt 0");
+    assert!(attempt < 3);
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Sealed);
+}
+
+#[test]
+fn seal_with_queued_watcher() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::{MasterStep, Reply as MasterReply};
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.seed_file(ALICE, "src", "/src/keep.txt", b"v1");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-qwatch01");
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    let MasterStep::VerifyRecoverySeal(job) = m
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MasterStep::VerifyRecoverySeal");
+    };
+
+    let outcome = job.run().unwrap();
+    assert!(!outcome.concurrent_change());
+    assert!(!outcome.saw_unverifiable());
+
+    // Simulate a late central write occurring after `job.run()` returned and before
+    // `finish_verify_recovery_seal()` settles on-actor, while the OS watcher event
+    // is still queued and has not yet been delivered to the master actor.
+    fs::write(s.central_root().join("src/late"), b"late-unwatched").unwrap();
+
+    let reply = m.finish_verify_recovery_seal(outcome).unwrap();
+    assert!(
+        !matches!(
+            reply,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "must not seal when src/late appeared before settlement: {reply:?}"
+    );
+    assert!(matches!(
+        reply,
+        MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. })
+    ));
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+    assert_eq!(m.meta(&p("/src/late")).unwrap(), None);
+}
+
+#[test]
+fn rescan_detecting_genuine_new_central_file_still_invalidates_seal() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::{MasterStep, Reply as MasterReply};
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.seed_file(ALICE, "src", "/src/keep.txt", b"v1");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-newfil01");
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    let MasterStep::VerifyRecoverySeal(job1) = m
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MasterStep::VerifyRecoverySeal");
+    };
+    let gen1 = job1.verify_gen();
+    let outcome1 = job1.run().unwrap();
+    assert!(!outcome1.concurrent_change());
+
+    // An external file appears under `/src`, discovered only via periodic `rescan()`.
+    fs::write(s.central_root().join("src/intruder.txt"), b"external-write").unwrap();
+    m.rescan().unwrap();
+
+    // Confirm `change_gen` advanced on the first rescan discovering `intruder.txt`.
+    let MasterStep::VerifyRecoverySeal(job2) = m
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MasterStep::VerifyRecoverySeal after rescan");
+    };
+    let gen2 = job2.verify_gen();
+    assert!(
+        gen2 > gen1,
+        "rescan discovering genuine new file must advance change_gen (gen1={gen1}, gen2={gen2})"
+    );
+
+    // A second rescan while `intruder.txt` remains unchanged must NOT keep bumping `change_gen`.
+    m.rescan().unwrap();
+    let MasterStep::VerifyRecoverySeal(job3) = m
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MasterStep::VerifyRecoverySeal after second rescan");
+    };
+    assert_eq!(
+        job3.verify_gen(),
+        gen2,
+        "repeated rescan of unchanged external file must not keep bumping change_gen"
+    );
+
+    // Settling the pre-rescan `outcome1` MUST be rejected and keep recovery in `Syncing`.
+    let reply = m.finish_verify_recovery_seal(outcome1).unwrap();
+    assert!(
+        matches!(
+            reply,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. })
+        ),
+        "expected RootAck(matched=false) after rescan detected intruder.txt, got {reply:?}"
+    );
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+}
+
+#[test]
+fn on_actor_pre_seal_barrier_catches_leaf_edit_between_run_and_finish() {
+    use arborsync_core::SubtreeRoot;
+    use arborsync_core::master::{MasterStep, Reply as MasterReply};
+    use arborsync_core::recovery::RecoveryPhaseView;
+    use arborsync_core::storage::CheckoutId;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.seed_file(ALICE, "src", "/src/doc.txt", b"original-doc");
+
+    let epoch_id = start_armed_src_recovery(&mut m, "/src", "rec-leafbr01");
+    let root = m
+        .storage_handle()
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .map(SubtreeRoot::from);
+
+    let MasterStep::VerifyRecoverySeal(job) = m
+        .step_session(
+            None,
+            ALICE,
+            ProtocolMessage::RecoveryRootReport {
+                checkout_id: "src".into(),
+                epoch_id,
+                path: p("/src"),
+                root,
+                rescan_complete: true,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected MasterStep::VerifyRecoverySeal");
+    };
+
+    let outcome = job.run().unwrap();
+    assert!(!outcome.concurrent_change());
+    assert!(!outcome.saw_unverifiable());
+
+    // Modify `/src/doc.txt` on disk AFTER `job.run()` returns and BEFORE
+    // `finish_verify_recovery_seal()` runs, with no watcher event delivered.
+    fs::write(s.central_root().join("src/doc.txt"), b"edited-after-run").unwrap();
+
+    let reply = m.finish_verify_recovery_seal(outcome).unwrap();
+    assert!(
+        matches!(
+            reply,
+            MasterReply::Send(ProtocolMessage::RootAck { matched: false, .. })
+        ),
+        "on-actor barrier must reject seal after leaf edit between run and finish, got {reply:?}"
+    );
+    assert_eq!(m.recovery_status()[0].phase, RecoveryPhaseView::Syncing);
+    assert_eq!(
+        m.meta(&p("/src/doc.txt")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"original-doc"),
+        "stale snapshot must not overwrite index when on-actor barrier rejects"
+    );
+}
