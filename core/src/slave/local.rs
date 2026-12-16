@@ -112,7 +112,7 @@ impl Slave {
                         }
                         let staged_row = self.stage_announce(&id, path.clone(), found.clone())?;
                         let expected = match &staged_row {
-                            Some(row) if row.dirty => Some(found.clone()),
+                            Some(row) if row.update_index => Some(found.clone()),
                             _ => current,
                         };
                         self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
@@ -260,13 +260,17 @@ impl Slave {
         checkout_id: &str,
         path: CanonicalPath,
         found: FileMetadata,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+    ) -> Result<(Vec<ProtocolMessage>, bool), SlaveError> {
         if self.meta(checkout_id, &path)?.as_ref() == Some(&found) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         match self.stage_announce(checkout_id, path, found)? {
-            Some(row) => self.commit_staged(vec![row]),
-            None => Ok(Vec::new()),
+            Some(row) => {
+                let index_updated = row.update_index;
+                let msgs = self.commit_staged(vec![row])?;
+                Ok((msgs, index_updated))
+            }
+            None => Ok((Vec::new(), false)),
         }
     }
 
@@ -285,10 +289,11 @@ impl Slave {
             self.outbound_mode(checkout_id, &path),
             OutboundMode::RecoveryPush(_)
         );
-        if !is_recovery_push && last_synced == Some(file_node(&found)) {
+        let update_index = self.meta(checkout_id, &path)?.as_ref() != Some(&found);
+        let notify_master = is_recovery_push || last_synced != Some(file_node(&found));
+        if !update_index && !notify_master {
             return Ok(None);
         }
-        let dirty = self.meta(checkout_id, &path)?.as_ref() != Some(&found);
         let ck = self.checkout(checkout_id)?.id.clone();
         Ok(Some(StagedAnnounce {
             checkout_id: checkout_id.into(),
@@ -296,7 +301,8 @@ impl Slave {
             path,
             found,
             last_synced,
-            dirty,
+            update_index,
+            notify_master,
             claim_id: None,
         }))
     }
@@ -313,12 +319,22 @@ impl Slave {
         &mut self,
         staged: Vec<StagedAnnounce>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        self.commit_staged_tracking(staged).map(|(msgs, _)| msgs)
+    }
+
+    /// Commit staged rows, returning `(outbound_messages, released_transient_claim)`
+    /// where `released_transient_claim` is `true` if any row held a `Staged`
+    /// claim that was released without promoting to a steady `Announce` claim.
+    pub(super) fn commit_staged_tracking(
+        &mut self,
+        staged: Vec<StagedAnnounce>,
+    ) -> Result<(Vec<ProtocolMessage>, bool), SlaveError> {
         if staged.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let write_res = (|| -> Result<(), SlaveError> {
             let mut by_ck: HashMap<CheckoutId, Vec<index::LeafChange<'_>>> = HashMap::new();
-            for row in staged.iter().filter(|row| row.dirty) {
+            for row in staged.iter().filter(|row| row.update_index) {
                 self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
                 by_ck.entry(row.ck.clone()).or_default().push(index::LeafChange {
                     path: &row.path,
@@ -328,6 +344,7 @@ impl Slave {
             }
             for (ck, changes) in by_ck {
                 self.write_indexes(&ck, changes)?;
+                self.clear_convergence_cache(ck.as_str());
             }
             Ok(())
         })();
@@ -336,7 +353,15 @@ impl Slave {
             return Err(err);
         }
         let mut out = Vec::new();
+        let mut released_transient = false;
         for row in staged {
+            if !row.notify_master {
+                if let Some(claim_id) = row.claim_id {
+                    self.outbound.release(claim_id);
+                    released_transient = true;
+                }
+                continue;
+            }
             match self.outbound_mode(&row.checkout_id, &row.path) {
                 OutboundMode::Steady => {
                     let transfer_id = self.alloc_transfer_id();
@@ -360,6 +385,7 @@ impl Slave {
                 OutboundMode::RecoveryPush(epoch_id) => {
                     if let Some(claim_id) = row.claim_id {
                         self.outbound.release(claim_id);
+                        released_transient = true;
                     }
                     let transfer_id = self.alloc_transfer_id();
                     self.register_recovery_push(
@@ -380,11 +406,12 @@ impl Slave {
                 OutboundMode::Suppress => {
                     if let Some(claim_id) = row.claim_id {
                         self.outbound.release(claim_id);
+                        released_transient = true;
                     }
                 }
             }
         }
-        Ok(out)
+        Ok((out, released_transient))
     }
 
     pub(super) fn note_removed(

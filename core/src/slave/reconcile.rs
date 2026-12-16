@@ -615,9 +615,9 @@ impl Slave {
                         }
                         continue;
                     }
-                    let msgs =
+                    let (msgs, index_updated) =
                         self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
-                    if !msgs.is_empty() {
+                    if index_updated {
                         if let Some(walk) = self.crawl.front_rescan_mut() {
                             if walk.checkout_id == checkout_id {
                                 if let Some(entry) = walk.found.get_mut(&path) {

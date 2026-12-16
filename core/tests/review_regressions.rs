@@ -8988,3 +8988,208 @@ fn rescan_breaks_cleanly_when_external_hash_job_is_in_flight() {
         "completing in-flight stats + finish_crawl must emit RootReport: {stat_done:?}"
     );
 }
+
+#[test]
+fn reverted_forced_hash_updates_stale_index_before_rescan() {
+    use arborsync_core::merkle::dir_node;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    // 1. Sync `/src/x` at `b"old"` and capture its original stat and synced RootReport.
+    assert_eq!(b"old".len(), b"new".len());
+    let old_meta = a.seed_remote_file("src", P, b"old");
+    let host = a.local("src").join("x");
+    let old_md = fs::symlink_metadata(&host).unwrap();
+    let old_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+    let old_mode = old_md.mode() & 0o777;
+    let old_root = dir_node(&[dir_file("x", &old_meta)]);
+
+    // 2. Edit `/src/x` to `b"new"` preserving size, mode, and mtime `t`, then announce.
+    fs::write(&host, b"new").unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(old_mode)).unwrap();
+    filetime::set_file_mtime(&host, old_mtime).unwrap();
+    let announced = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let (tid, new_meta) = match announced.as_slice() {
+        [ProtocolMessage::FileAnnounce {
+            transfer_id,
+            path,
+            new,
+            basis,
+            ..
+        }] => {
+            assert_eq!(path, &p(P));
+            assert_eq!(new.content_hash(), hash_bytes(b"new"));
+            assert_eq!(*basis, Some(file_node(&old_meta)));
+            (*transfer_id, new.clone())
+        }
+        other => panic!("expected single FileAnnounce for b\"new\", got {other:?}"),
+    };
+    let new_root = dir_node(&[dir_file("x", &new_meta)]);
+    assert_ne!(old_root, new_root);
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"new")
+    );
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(file_node(&old_meta)));
+
+    // 3. Restore `/src/x` back to `b"old"` preserving size, mode, and mtime `t`.
+    fs::write(&host, b"old").unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(old_mode)).unwrap();
+    filetime::set_file_mtime(&host, old_mtime).unwrap();
+
+    // 4. Abort outbound fulfillment of `b"new"`, queuing a forced rehash for `/src/x`.
+    let aborted = a
+        .on_outbound_fulfill_aborted(tid, "src", &p(P), hash_bytes(b"new"))
+        .unwrap();
+    assert!(aborted.is_empty(), "aborted fulfill should only queue forced hash: {aborted:?}");
+
+    // 5. Immediately rescan `/src` without calling `drain_hashes()` first.
+    let rescan_msgs = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+
+    // 6. Local index must be repaired back to `old`, `last_synced` preserved,
+    //    NO redundant `FileAnnounce` emitted, and `RootReport` must match `old_root`.
+    let repaired = a.meta("src", &p(P)).unwrap().expect("/src/x indexed after rescan");
+    assert_eq!(repaired.content_hash(), hash_bytes(b"old"));
+    assert_eq!(repaired, old_meta);
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(file_node(&old_meta)));
+    assert!(
+        !rescan_msgs
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })),
+        "reverted forced hash must not emit redundant FileAnnounce: {rescan_msgs:?}"
+    );
+    assert!(
+        rescan_msgs.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == old_root.as_bytes()
+        )),
+        "rescan must emit RootReport matching old (not stale new): {rescan_msgs:?}"
+    );
+}
+
+#[test]
+fn reverted_dir_mode_updates_stale_index_without_redundant_announce() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    // 1. Sync `/src/d` at `0o755`.
+    let dir_path = "/src/d";
+    let old_dir = a.seed_remote_dir("src", dir_path);
+    assert_eq!(old_dir.mode() & 0o7777, 0o755);
+    let host = a.local("src").join("d");
+
+    // 2. Chmod to `0o700` and announce (unacked: `meta` becomes `0o700`, `last_synced` stays `0o755`).
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    let announced = a
+        .note_local("src", LocalEvent::Metadata(p(dir_path)))
+        .unwrap();
+    let id1 = match announced.as_slice() {
+        [ProtocolMessage::FileAnnounce {
+            transfer_id,
+            path,
+            new,
+            basis,
+            ..
+        }] => {
+            assert_eq!(path, &p(dir_path));
+            assert!(new.is_dir());
+            assert_eq!(new.mode() & 0o7777, 0o700);
+            assert_eq!(*basis, Some(file_node(&old_dir)));
+            *transfer_id
+        }
+        other => panic!("expected FileAnnounce for chmod 0o700, got {other:?}"),
+    };
+    assert_eq!(
+        a.meta("src", &p(dir_path)).unwrap().unwrap().mode() & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        a.last_synced("src", &p(dir_path)).unwrap(),
+        Some(file_node(&old_dir))
+    );
+
+    // 3. Abort/fail the unacked announce, revert mode back to `0o755`, and deliver `LocalEvent::Metadata`.
+    let settled = a.send(transfer_failed(id1, "src", dir_path, TransferFailure::KeepLive));
+    assert!(settled.is_empty());
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    let revert_meta_msgs = a
+        .note_local("src", LocalEvent::Metadata(p(dir_path)))
+        .unwrap();
+    assert!(
+        revert_meta_msgs.is_empty(),
+        "reverting dir mode to last_synced via Metadata must not emit redundant announce: {revert_meta_msgs:?}"
+    );
+    assert_eq!(a.meta("src", &p(dir_path)).unwrap(), Some(old_dir.clone()));
+    assert_eq!(
+        a.last_synced("src", &p(dir_path)).unwrap(),
+        Some(file_node(&old_dir))
+    );
+
+    // 4. Repeat via `LocalEvent::Changed`: chmod `0o700` -> announce -> revert while blocked -> fail -> pump.
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    let announced2 = a
+        .note_local("src", LocalEvent::Changed(p(dir_path)))
+        .unwrap();
+    let id2 = match announced2.as_slice() {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }]
+            if new.mode() & 0o7777 == 0o700 =>
+        {
+            *transfer_id
+        }
+        other => panic!("expected FileAnnounce for second chmod 0o700, got {other:?}"),
+    };
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    let while_blocked = a
+        .note_local("src", LocalEvent::Changed(p(dir_path)))
+        .unwrap();
+    assert!(while_blocked.is_empty());
+    let pumped = a.send(transfer_failed(id2, "src", dir_path, TransferFailure::KeepLive));
+    assert!(
+        pumped.is_empty(),
+        "pumping reverted dir mode after KeepLive must not emit redundant announce: {pumped:?}"
+    );
+    assert_eq!(a.meta("src", &p(dir_path)).unwrap(), Some(old_dir.clone()));
+    assert_eq!(
+        a.last_synced("src", &p(dir_path)).unwrap(),
+        Some(file_node(&old_dir))
+    );
+
+    // 5. Repeat via `rescan("src")` (`absorb_walked` -> `announce_new_to_index`):
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    let announced3 = a
+        .note_local("src", LocalEvent::Metadata(p(dir_path)))
+        .unwrap();
+    let id3 = match announced3.as_slice() {
+        [ProtocolMessage::FileAnnounce { transfer_id, new, .. }]
+            if new.mode() & 0o7777 == 0o700 =>
+        {
+            *transfer_id
+        }
+        other => panic!("expected FileAnnounce for third chmod 0o700, got {other:?}"),
+    };
+    assert!(
+        a.send(transfer_failed(id3, "src", dir_path, TransferFailure::KeepLive))
+            .is_empty()
+    );
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    let rescan_msgs = a.rescan("src").unwrap();
+    assert!(
+        !rescan_msgs
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })),
+        "rescan seeing reverted dir mode must not emit redundant announce: {rescan_msgs:?}"
+    );
+    assert_eq!(a.meta("src", &p(dir_path)).unwrap(), Some(old_dir.clone()));
+    assert_eq!(
+        a.last_synced("src", &p(dir_path)).unwrap(),
+        Some(file_node(&old_dir))
+    );
+}

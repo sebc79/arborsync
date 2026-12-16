@@ -48,7 +48,10 @@ struct StagedAnnounce {
     path: CanonicalPath,
     found: FileMetadata,
     last_synced: Option<FileNode>,
-    dirty: bool,
+    /// Local `redb` `meta` differs from `found` and must be updated.
+    update_index: bool,
+    /// Master must be notified (`FileAnnounce` or `RecoveryPush`).
+    notify_master: bool,
     claim_id: Option<ClaimId>,
 }
 
@@ -3009,6 +3012,184 @@ mod tests {
                 })] if *id == id1
             )
         ));
+        slave.assert_operation_invariants();
+    }
+
+    #[test]
+    fn index_only_revert_releases_staged_claims_and_unblocks_dirty_descendants() {
+        use std::os::unix::fs::symlink;
+
+        use crate::meta::hash_bytes;
+        use crate::test_support::mem_store;
+        use crate::watch::LocalEvent;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let cfg_path = tmp.path().join("slave.toml");
+        let cfg = SlaveConfig {
+            slave_id: "dev-alice".into(),
+            master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
+            slave_key_path: tmp.path().join("slave.key").to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&[0x11u8; 32])],
+            db_path: tmp.path().join("slave.redb").to_string_lossy().into_owned(),
+            control_socket: None,
+            control_socket_mode: None,
+            log_level: "info".into(),
+            max_checkouts_per_slave: 16,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 60,
+            status_interval_seconds: 5,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: src_dir.to_string_lossy().into_owned(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        fs::write(&cfg_path, cfg.to_toml().unwrap()).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap();
+
+        // 1. Seed symlink `/src/s` -> "old-target" and settle it so last_synced == symlink("old-target").
+        let link_host = src_dir.join("s");
+        symlink("old-target", &link_host).unwrap();
+        let created = slave
+            .note_local("src", LocalEvent::Changed(p("/src/s")))
+            .unwrap();
+        let (tid1, old_link) = match created.as_slice() {
+            [ProtocolMessage::FileAnnounce {
+                transfer_id, new, ..
+            }] => (*transfer_id, new.clone()),
+            other => panic!("expected FileAnnounce for symlink, got {other:?}"),
+        };
+        let _ = slave
+            .handle(ProtocolMessage::transfer_accepted(
+                tid1,
+                "src",
+                p("/src/s"),
+                Some(file_node(&old_link)),
+            ))
+            .unwrap();
+        assert!(slave.outbound.is_empty());
+        slave.assert_operation_invariants();
+
+        // 2. Replace symlink with dir `/src/s` containing `/src/s/child`, announce, then fail both.
+        fs::remove_file(&link_host).unwrap();
+        fs::create_dir(&link_host).unwrap();
+        fs::write(link_host.join("child"), b"temp").unwrap();
+        let dir_msgs = slave
+            .note_local("src", LocalEvent::Changed(p("/src/s")))
+            .unwrap();
+        for msg in &dir_msgs {
+            if let ProtocolMessage::FileAnnounce {
+                transfer_id, path, ..
+            } = msg
+            {
+                let _ = slave
+                    .handle(ProtocolMessage::transfer_failed(
+                        *transfer_id,
+                        "src",
+                        path.clone(),
+                        TransferFailure::KeepLive,
+                    ))
+                    .unwrap();
+            }
+        }
+        assert!(slave.outbound.is_empty());
+        assert!(slave.meta("src", &p("/src/s")).unwrap().unwrap().is_dir());
+        assert!(slave.meta("src", &p("/src/s/child")).unwrap().is_some());
+
+        // 3. Revert `/src/s` back to the original symlink (matching mtime via old_link or re-syncing
+        //    last_synced): on unix symlink mtime is creation time, so seed exact last_synced from
+        //    the recreated symlink first, or test with file forced-rehash + symlink replacement!
+        fs::remove_dir_all(&link_host).unwrap();
+        symlink("old-target", &link_host).unwrap();
+        let reverted_link = meta::collect_from_path(&link_host).unwrap().unwrap();
+        // Set `last_synced` to match `reverted_link` (simulating a filesystem/mtime-preserved revert).
+        slave
+            .write_last_synced(
+                "src",
+                &p("/src/s"),
+                Some(file_node(&reverted_link)),
+                Some(reverted_link.content_hash()),
+            )
+            .unwrap();
+
+        // Deliver BOTH `/src/s` and `/src/s/child` in a single batch so `/src/s` acquires a transient
+        // `Staged` Subtree lock that initially blocks `/src/s/child`, then releases on `!notify_master`.
+        let batch_msgs = slave
+            .note_local_batch(
+                "src",
+                [
+                    LocalEvent::Changed(p("/src/s")),
+                    LocalEvent::Changed(p("/src/s/child")),
+                ],
+            )
+            .unwrap();
+        assert!(
+            batch_msgs.is_empty(),
+            "index-only symlink revert + absent child must emit no messages: {batch_msgs:?}"
+        );
+        assert_eq!(slave.meta("src", &p("/src/s")).unwrap(), Some(reverted_link));
+        assert_eq!(slave.meta("src", &p("/src/s/child")).unwrap(), None);
+        assert!(
+            slave.outbound.is_empty(),
+            "no Staged claims may linger after index-only commit"
+        );
+        assert!(
+            slave.outbound.dirty.is_empty(),
+            "dirty descendant blocked only by transient Staged claim must be re-pumped, not stranded"
+        );
+        slave.assert_operation_invariants();
+
+        // 4. Also verify forced-hash index-only revert leaves zero lingering claims.
+        let file_host = src_dir.join("f");
+        fs::write(&file_host, b"old").unwrap();
+        let old_md = fs::symlink_metadata(&file_host).unwrap();
+        let old_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+        let f_created = slave
+            .note_local("src", LocalEvent::Changed(p("/src/f")))
+            .unwrap();
+        let (ftid1, old_file) = match f_created.as_slice() {
+            [ProtocolMessage::FileAnnounce {
+                transfer_id, new, ..
+            }] => (*transfer_id, new.clone()),
+            other => panic!("expected FileAnnounce for file, got {other:?}"),
+        };
+        let _ = slave
+            .handle(ProtocolMessage::transfer_accepted(
+                ftid1,
+                "src",
+                p("/src/f"),
+                Some(file_node(&old_file)),
+            ))
+            .unwrap();
+
+        fs::write(&file_host, b"new").unwrap();
+        filetime::set_file_mtime(&file_host, old_mtime).unwrap();
+        let f_edited = slave
+            .note_local("src", LocalEvent::Changed(p("/src/f")))
+            .unwrap();
+        let ftid2 = match f_edited.as_slice() {
+            [ProtocolMessage::FileAnnounce { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected FileAnnounce for edit, got {other:?}"),
+        };
+        fs::write(&file_host, b"old").unwrap();
+        filetime::set_file_mtime(&file_host, old_mtime).unwrap();
+        assert!(
+            slave
+                .on_outbound_fulfill_aborted(ftid2, "src", &p("/src/f"), hash_bytes(b"new"))
+                .unwrap()
+                .is_empty()
+        );
+        let drained = slave.drain_hashes().unwrap();
+        assert!(drained.is_empty(), "expected no redundant announce: {drained:?}");
+        assert_eq!(slave.meta("src", &p("/src/f")).unwrap(), Some(old_file));
+        assert!(slave.outbound.is_empty());
+        assert!(slave.outbound.dirty.is_empty());
         slave.assert_operation_invariants();
     }
 }

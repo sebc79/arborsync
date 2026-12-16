@@ -191,7 +191,10 @@ impl OperationRegistry {
 pub(super) enum StageMode<'a> {
     /// Batch staging during `drain_dirty_paths`: acquires a `Staged` lock in
     /// `OperationRegistry` so subsequent entries in the same batch see conflicts in O(depth).
-    Locked(&'a mut Vec<StagedAnnounce>),
+    Locked {
+        staged: &'a mut Vec<StagedAnnounce>,
+        released_transient: &'a mut bool,
+    },
     /// Single-entry staging during `dispatch_path`: committed immediately on return.
     Direct(&'a mut Vec<StagedAnnounce>),
 }
@@ -340,9 +343,12 @@ impl Slave {
         inspected: Inspected,
         stage: StageMode<'_>,
     ) -> Result<(HashPlan, bool), SlaveError> {
-        let (staged, lock_staged) = match stage {
-            StageMode::Locked(staged) => (staged, true),
-            StageMode::Direct(staged) => (staged, false),
+        let (staged, lock_staged, released_transient) = match stage {
+            StageMode::Locked {
+                staged,
+                released_transient,
+            } => (staged, true, Some(released_transient)),
+            StageMode::Direct(staged) => (staged, false, None),
         };
         match inspected {
             Inspected::Ready(found) => {
@@ -378,7 +384,12 @@ impl Slave {
             )),
             Inspected::Absent => {
                 let mut send = if !staged.is_empty() {
-                    self.commit_staged(std::mem::take(staged))?
+                    let (msgs, released) =
+                        self.commit_staged_tracking(std::mem::take(staged))?;
+                    if let Some(flag) = released_transient {
+                        *flag |= released;
+                    }
+                    msgs
                 } else {
                     Vec::new()
                 };
@@ -390,60 +401,75 @@ impl Slave {
     }
 
     fn drain_dirty_paths(&mut self, plan: &mut HashPlan) -> Result<(), SlaveError> {
-        let mut blocked_dirty = Vec::new();
-        let mut staged = Vec::new();
-        let res = (|| -> Result<(), SlaveError> {
-            while let Some((checkout_id, path, mode)) = self.outbound.pop_dirty() {
-                if !self.checkouts.contains_key(&checkout_id) {
-                    continue;
+        loop {
+            let mut blocked_dirty = Vec::new();
+            let mut staged = Vec::new();
+            let mut released_transient = false;
+            let res = (|| -> Result<(), SlaveError> {
+                while let Some((checkout_id, path, mode)) = self.outbound.pop_dirty() {
+                    if !self.checkouts.contains_key(&checkout_id) {
+                        continue;
+                    }
+                    if self.is_dirty_blocked(&checkout_id, &path, LockKind::Point) {
+                        blocked_dirty.push((checkout_id, path, mode));
+                        continue;
+                    }
+                    let central = self.checkout(&checkout_id)?.central.clone();
+                    if is_reserved(&central, &path) {
+                        continue;
+                    }
+                    let host = self.host_for(&checkout_id, &path)?;
+                    let previous = self.meta(&checkout_id, &path)?;
+                    let hash_hint = if mode.force_rehash {
+                        None
+                    } else {
+                        previous.as_ref()
+                    };
+                    let inspected =
+                        meta::inspect_for_hash(&host, hash_hint).map_err(SlaveError::io(&host))?;
+                    // Directory announces only need a Point lock so children can pipeline;
+                    // files, symlinks, hashes, and deletes require a Subtree lock.
+                    let needs_subtree = !matches!(&inspected, Inspected::Skipped)
+                        && !matches!(&inspected, Inspected::Ready(m) if m.is_dir());
+                    if needs_subtree
+                        && self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree)
+                    {
+                        blocked_dirty.push((checkout_id, path, mode));
+                        continue;
+                    }
+                    let (step, _) = self.apply_inspected_dirty(
+                        &checkout_id,
+                        path,
+                        mode,
+                        previous,
+                        inspected,
+                        StageMode::Locked {
+                            staged: &mut staged,
+                            released_transient: &mut released_transient,
+                        },
+                    )?;
+                    plan.append(step);
                 }
-                if self.is_dirty_blocked(&checkout_id, &path, LockKind::Point) {
-                    blocked_dirty.push((checkout_id, path, mode));
-                    continue;
+                if !staged.is_empty() {
+                    let (msgs, released) =
+                        self.commit_staged_tracking(std::mem::take(&mut staged))?;
+                    released_transient |= released;
+                    plan.send.extend(msgs);
                 }
-                let central = self.checkout(&checkout_id)?.central.clone();
-                if is_reserved(&central, &path) {
-                    continue;
-                }
-                let host = self.host_for(&checkout_id, &path)?;
-                let previous = self.meta(&checkout_id, &path)?;
-                let hash_hint = if mode.force_rehash {
-                    None
-                } else {
-                    previous.as_ref()
-                };
-                let inspected =
-                    meta::inspect_for_hash(&host, hash_hint).map_err(SlaveError::io(&host))?;
-                // Directory announces only need a Point lock so children can pipeline;
-                // files, symlinks, hashes, and deletes require a Subtree lock.
-                let needs_subtree = !matches!(&inspected, Inspected::Skipped)
-                    && !matches!(&inspected, Inspected::Ready(m) if m.is_dir());
-                if needs_subtree && self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree) {
-                    blocked_dirty.push((checkout_id, path, mode));
-                    continue;
-                }
-                let (step, _) = self.apply_inspected_dirty(
-                    &checkout_id,
-                    path,
-                    mode,
-                    previous,
-                    inspected,
-                    StageMode::Locked(&mut staged),
-                )?;
-                plan.append(step);
-            }
+                Ok(())
+            })();
             if !staged.is_empty() {
-                plan.send.extend(self.commit_staged(std::mem::take(&mut staged))?);
+                self.release_staged(staged);
             }
-            Ok(())
-        })();
-        if !staged.is_empty() {
-            self.release_staged(staged);
+            let had_blocked = !blocked_dirty.is_empty();
+            for (checkout_id, path, mode) in blocked_dirty {
+                self.outbound.mark_dirty(&checkout_id, path, mode);
+            }
+            res?;
+            if !(released_transient && had_blocked) {
+                return Ok(());
+            }
         }
-        for (checkout_id, path, mode) in blocked_dirty {
-            self.outbound.mark_dirty(&checkout_id, path, mode);
-        }
-        res
     }
 
     pub(super) fn mark_existing_children_dirty(
