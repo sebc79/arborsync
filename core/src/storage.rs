@@ -1,5 +1,4 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -138,6 +137,14 @@ const SOURCE_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("sou
 const RECOVERY_INTENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_intents");
 const COMMITTED_MUTATIONS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("committed_mutations");
+/// Transaction-local temporary table storing pending parent directories
+/// needing bottom-up Merkle repair during `migrate_meta_v2_to_v3`, keyed by
+/// `(depth_be_u64, checkout_id, 0x00, canonical_path)`. Opened lazily only
+/// when a dirty directory is queued and deleted via `txn.delete_table`
+/// inside the same write transaction before commit so zero persistent
+/// trace remains and peak migration memory stays strictly O(`MIGRATION_BATCH_SIZE`).
+const MIGRATION_DIRTY_DIRS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("_migration_dirty_dirs_tmp");
 
 const RECOVERY_SEQ_KEY: &[u8] = b"\0next_seq";
 
@@ -249,14 +256,9 @@ impl RedbStorage {
         }
         let result = (|| -> Result<(), RedbStoreError> {
             let txn = self.db.begin_write()?;
+            migrate_meta_v2_to_v3(&txn)?;
             {
                 let mut schema_meta = txn.open_table(SCHEMA_META)?;
-                let mut meta = txn.open_table(META)?;
-                let mut dir_nodes = txn.open_table(DIR_NODES)?;
-                let mut children = txn.open_table(CHILDREN)?;
-                let mut last_synced = txn.open_table(LAST_SYNCED)?;
-
-                migrate_meta_v2_to_v3(&mut meta, &mut dir_nodes, &mut children, &mut last_synced)?;
                 schema_meta.insert(
                     SCHEMA_META_VERSION_KEY,
                     META_SCHEMA_VERSION.to_le_bytes().as_slice(),
@@ -289,12 +291,11 @@ impl RedbStorage {
         ] {
             txn.open_table(table)?;
         }
-        let rows_scanned = {
-            let mut schema_meta = txn.open_table(SCHEMA_META)?;
-            let mut meta = txn.open_table(META)?;
-            let mut dir_nodes = txn.open_table(DIR_NODES)?;
+        let (needs_migration, write_schema_meta) = {
+            let schema_meta = txn.open_table(SCHEMA_META)?;
+            let meta = txn.open_table(META)?;
+            let dir_nodes = txn.open_table(DIR_NODES)?;
             let mut children = txn.open_table(CHILDREN)?;
-            let mut last_synced = txn.open_table(LAST_SYNCED)?;
 
             let stored_version = schema_meta
                 .get(SCHEMA_META_VERSION_KEY)?
@@ -312,40 +313,24 @@ impl RedbStorage {
             }
 
             match stored_version {
-                Some(META_SCHEMA_VERSION) => 0,
-                Some(LEGACY_META_SCHEMA_VERSION) => {
-                    let scanned = migrate_meta_v2_to_v3(
-                        &mut meta,
-                        &mut dir_nodes,
-                        &mut children,
-                        &mut last_synced,
-                    )?;
-                    schema_meta.insert(
-                        SCHEMA_META_VERSION_KEY,
-                        META_SCHEMA_VERSION.to_le_bytes().as_slice(),
-                    )?;
-                    scanned
-                }
-                None => {
-                    let scanned = if meta.is_empty()? {
-                        0
-                    } else {
-                        migrate_meta_v2_to_v3(
-                            &mut meta,
-                            &mut dir_nodes,
-                            &mut children,
-                            &mut last_synced,
-                        )?
-                    };
-                    schema_meta.insert(
-                        SCHEMA_META_VERSION_KEY,
-                        META_SCHEMA_VERSION.to_le_bytes().as_slice(),
-                    )?;
-                    scanned
-                }
+                Some(META_SCHEMA_VERSION) => (false, false),
+                Some(LEGACY_META_SCHEMA_VERSION) => (true, true),
+                None => (!meta.is_empty()?, true),
                 Some(other) => return Err(RedbStoreError::UnsupportedMetaSchema(other)),
             }
         };
+        let rows_scanned = if needs_migration {
+            migrate_meta_v2_to_v3(&txn)?
+        } else {
+            0
+        };
+        if write_schema_meta {
+            let mut schema_meta = txn.open_table(SCHEMA_META)?;
+            schema_meta.insert(
+                SCHEMA_META_VERSION_KEY,
+                META_SCHEMA_VERSION.to_le_bytes().as_slice(),
+            )?;
+        }
         txn.commit()?;
         Ok(rows_scanned)
     }
@@ -1788,172 +1773,218 @@ fn lex_successor(key: &[u8]) -> Vec<u8> {
     next
 }
 
+fn encode_dirty_dir_key(ck: &CheckoutId, dir: &CanonicalPath) -> Vec<u8> {
+    let depth = (dir.depth() as u64).to_be_bytes();
+    let path = dir.as_str();
+    let mut key = Vec::with_capacity(depth.len() + ck.0.len() + 1 + path.len());
+    key.extend_from_slice(&depth);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0);
+    key.extend_from_slice(path.as_bytes());
+    key
+}
+
+fn decode_dirty_dir_key(raw: &[u8]) -> Option<(CheckoutId, CanonicalPath)> {
+    if raw.len() <= 8 {
+        return None;
+    }
+    parse_storage_key(&raw[8..])
+}
+
+fn queue_dirty_dir<'txn>(
+    txn: &'txn redb::WriteTransaction,
+    dirty_dirs: &mut Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    ck: &CheckoutId,
+    dir: &CanonicalPath,
+) -> Result<(), RedbStoreError> {
+    let dirty = match dirty_dirs.as_mut() {
+        Some(table) => table,
+        None => dirty_dirs.insert(txn.open_table(MIGRATION_DIRTY_DIRS)?),
+    };
+    let key = encode_dirty_dir_key(ck, dir);
+    dirty.insert(key.as_slice(), b"".as_slice())?;
+    Ok(())
+}
+
 /// Atomically migrate schema-v2 `META` rows (which could persist non-canonical
 /// POSIX file-type bits) to schema v3 in bounded [`MIGRATION_BATCH_SIZE`]
 /// batches, repairing derived `CHILDREN` and ancestor `DIR_NODES` Merkle hashes
-/// bottom-up and conservatively updating `LAST_SYNCED` only when it matches the
-/// exact pre-upgrade legacy `FileNode`. Returns the total number of `META` rows
-/// inspected.
-fn migrate_meta_v2_to_v3(
-    meta: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
-    dir_nodes: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
-    children: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
-    last_synced: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
-) -> Result<usize, RedbStoreError> {
-    let mut dirty_dirs: HashMap<CheckoutId, BTreeSet<(usize, CanonicalPath)>> = HashMap::new();
-    let mut next_start: Option<Vec<u8>> = None;
-    let mut total_scanned: usize = 0;
-    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+/// bottom-up via the transaction-local [`MIGRATION_DIRTY_DIRS`] temporary table
+/// (deleted before commit) and conservatively updating `LAST_SYNCED` only when
+/// it matches the exact pre-upgrade legacy `FileNode`. Returns the total number
+/// of `META` rows inspected.
+fn migrate_meta_v2_to_v3(txn: &redb::WriteTransaction) -> Result<usize, RedbStoreError> {
+    let (total_scanned, created_dirty_table) = {
+        let mut meta = txn.open_table(META)?;
+        let mut dir_nodes = txn.open_table(DIR_NODES)?;
+        let mut children = txn.open_table(CHILDREN)?;
+        let mut last_synced = txn.open_table(LAST_SYNCED)?;
+        let mut dirty_dirs: Option<redb::Table<'_, &'static [u8], &'static [u8]>> = None;
 
-    loop {
-        batch.clear();
-        let mut inspected: usize = 0;
-        let mut last_seen_key: Option<Vec<u8>> = None;
-        let mut hit_end = false;
+        let mut next_start: Option<Vec<u8>> = None;
+        let mut total_scanned: usize = 0;
+        let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
-        {
-            let mut range = match next_start.as_deref() {
-                Some(start) => meta.range(start..)?,
-                None => meta.iter()?,
-            };
-            while inspected < MIGRATION_BATCH_SIZE {
-                let Some(row) = range.next() else {
-                    hit_end = true;
-                    break;
+        loop {
+            batch.clear();
+            let mut inspected: usize = 0;
+            let mut last_seen_key: Option<Vec<u8>> = None;
+            let mut hit_end = false;
+
+            {
+                let mut range = match next_start.as_deref() {
+                    Some(start) => meta.range(start..)?,
+                    None => meta.iter()?,
                 };
-                let (key, value) = row?;
-                inspected += 1;
-                total_scanned += 1;
-                let raw_key = key.value();
-                let raw_val = value.value();
-                let (version, _) = split_meta_version(raw_val)?;
-                match version {
-                    META_SCHEMA_VERSION => {}
-                    LEGACY_META_SCHEMA_VERSION => {
-                        batch.push((raw_key.to_vec(), raw_val.to_vec()));
+                while inspected < MIGRATION_BATCH_SIZE {
+                    let Some(row) = range.next() else {
+                        hit_end = true;
+                        break;
+                    };
+                    let (key, value) = row?;
+                    inspected += 1;
+                    total_scanned += 1;
+                    let raw_key = key.value();
+                    let raw_val = value.value();
+                    let (version, _) = split_meta_version(raw_val)?;
+                    match version {
+                        META_SCHEMA_VERSION => {}
+                        LEGACY_META_SCHEMA_VERSION => {
+                            batch.push((raw_key.to_vec(), raw_val.to_vec()));
+                        }
+                        other => return Err(RedbStoreError::UnsupportedMetaSchema(other)),
                     }
-                    other => return Err(RedbStoreError::UnsupportedMetaSchema(other)),
-                }
-                if inspected == MIGRATION_BATCH_SIZE {
-                    last_seen_key = Some(raw_key.to_vec());
+                    if inspected == MIGRATION_BATCH_SIZE {
+                        last_seen_key = Some(raw_key.to_vec());
+                    }
                 }
             }
-        }
 
-        for (raw_key, raw_val) in batch.drain(..) {
-            let Some((ck, path)) = parse_storage_key(&raw_key) else {
-                return Err(RedbStoreError::Bincode(
-                    "malformed meta key during schema v2 -> v3 migration".into(),
-                ));
-            };
-            let (canonical_meta, raw_mode) =
-                decode_wire_with_raw_mode(&raw_val[2..]).map_err(RedbStoreError::Bincode)?;
+            for (raw_key, raw_val) in batch.drain(..) {
+                let Some((ck, path)) = parse_storage_key(&raw_key) else {
+                    return Err(RedbStoreError::Bincode(
+                        "malformed meta key during schema v2 -> v3 migration".into(),
+                    ));
+                };
+                let (canonical_meta, raw_mode) =
+                    decode_wire_with_raw_mode(&raw_val[2..]).map_err(RedbStoreError::Bincode)?;
 
-            // Always upgrade the `META` row to schema v3 with canonical POSIX mode.
-            let upgraded_meta = encode_meta(&canonical_meta)?;
-            meta.insert(raw_key.as_slice(), upgraded_meta.as_slice())?;
+                // Always upgrade the `META` row to schema v3 with canonical POSIX mode.
+                let upgraded_meta = encode_meta(&canonical_meta)?;
+                meta.insert(raw_key.as_slice(), upgraded_meta.as_slice())?;
 
-            let mode_changed = raw_mode != canonical_meta.mode();
+                let mode_changed = raw_mode != canonical_meta.mode();
 
-            if matches!(canonical_meta.kind(), EntryKind::File | EntryKind::Symlink) {
-                if let Some(ckey) = child_key_for_path(&ck, &path) {
-                    let canonical_node = file_node(&canonical_meta);
-                    let expected_child =
-                        encode_child_value(canonical_meta.kind(), canonical_node.as_bytes());
+                if matches!(canonical_meta.kind(), EntryKind::File | EntryKind::Symlink) {
+                    if let Some(ckey) = child_key_for_path(&ck, &path) {
+                        let canonical_node = file_node(&canonical_meta);
+                        let expected_child =
+                            encode_child_value(canonical_meta.kind(), canonical_node.as_bytes());
+                        let child_differs = children
+                            .get(ckey.as_slice())?
+                            .is_none_or(|v| v.value() != expected_child.as_slice());
+                        if child_differs {
+                            children.insert(ckey.as_slice(), expected_child.as_slice())?;
+                        }
+                        if child_differs || mode_changed {
+                            if let Some(parent) = path.parent() {
+                                queue_dirty_dir(txn, &mut dirty_dirs, &ck, &parent)?;
+                            }
+                        }
+                    }
+                } else if let Some(ckey) = child_key_for_path(&ck, &path) {
+                    let dir_hash = get_row_from_table(&dir_nodes, &ck, &path, decode_dir_node)?
+                        .unwrap_or_else(empty_dir_node);
+                    let expected_child = encode_child_value(EntryKind::Dir, dir_hash.as_bytes());
                     let child_differs = children
                         .get(ckey.as_slice())?
                         .is_none_or(|v| v.value() != expected_child.as_slice());
                     if child_differs {
                         children.insert(ckey.as_slice(), expected_child.as_slice())?;
-                    }
-                    if child_differs || mode_changed {
                         if let Some(parent) = path.parent() {
-                            dirty_dirs
-                                .entry(ck.clone())
-                                .or_default()
-                                .insert((parent.depth(), parent));
+                            queue_dirty_dir(txn, &mut dirty_dirs, &ck, &parent)?;
                         }
                     }
                 }
-            } else if let Some(ckey) = child_key_for_path(&ck, &path) {
-                let dir_hash = get_row_from_table(dir_nodes, &ck, &path, decode_dir_node)?
-                    .unwrap_or_else(empty_dir_node);
-                let expected_child = encode_child_value(EntryKind::Dir, dir_hash.as_bytes());
-                let child_differs = children
-                    .get(ckey.as_slice())?
-                    .is_none_or(|v| v.value() != expected_child.as_slice());
-                if child_differs {
-                    children.insert(ckey.as_slice(), expected_child.as_slice())?;
-                    if let Some(parent) = path.parent() {
-                        dirty_dirs
-                            .entry(ck.clone())
-                            .or_default()
-                            .insert((parent.depth(), parent));
+
+                if mode_changed {
+                    let legacy_node = file_node_with_raw_mode(&canonical_meta, raw_mode);
+                    let existing_last_synced = last_synced
+                        .get(raw_key.as_slice())?
+                        .map(|v| LastSyncedRow::decode(v.value()))
+                        .transpose()?;
+                    if let Some(stored_row) = existing_last_synced {
+                        let content_matches = stored_row
+                            .content_hash
+                            .is_none_or(|hash| hash == canonical_meta.content_hash());
+                        if stored_row.node == legacy_node && content_matches {
+                            let updated = LastSyncedRow {
+                                node: file_node(&canonical_meta),
+                                content_hash: stored_row.content_hash,
+                            }
+                            .encode();
+                            last_synced.insert(raw_key.as_slice(), updated.as_slice())?;
+                        }
                     }
                 }
             }
 
-            if mode_changed {
-                let legacy_node = file_node_with_raw_mode(&canonical_meta, raw_mode);
-                let existing_last_synced = last_synced
-                    .get(raw_key.as_slice())?
-                    .map(|v| LastSyncedRow::decode(v.value()))
-                    .transpose()?;
-                if let Some(stored_row) = existing_last_synced {
-                    let content_matches = stored_row
-                        .content_hash
-                        .is_none_or(|hash| hash == canonical_meta.content_hash());
-                    if stored_row.node == legacy_node && content_matches {
-                        let updated = LastSyncedRow {
-                            node: file_node(&canonical_meta),
-                            content_hash: stored_row.content_hash,
-                        }
-                        .encode();
-                        last_synced.insert(raw_key.as_slice(), updated.as_slice())?;
-                    }
-                }
+            if hit_end {
+                break;
             }
-        }
-
-        if hit_end {
-            break;
-        }
-        let Some(last_key) = last_seen_key else {
-            break;
-        };
-        next_start = Some(lex_successor(&last_key));
-    }
-
-    for (ck, mut dirty) in dirty_dirs {
-        while let Some((_, dir)) = dirty.pop_last() {
-            let is_live_dir = if dir.is_root() {
-                true
-            } else if let Some(ckey) = child_key_for_path(&ck, &dir) {
-                match children.get(ckey.as_slice())? {
-                    Some(v) => v.value().first() == Some(&u8::from(EntryKind::Dir)),
-                    None => table_dir_has_children(children, &ck, &dir)?,
-                }
-            } else {
-                true
+            let Some(last_key) = last_seen_key else {
+                break;
             };
-            if !is_live_dir {
-                continue;
-            }
-            let new_dn = hash_dir_from_children_table(children, &ck, &dir)?;
-            put_row(dir_nodes, &ck, &dir, new_dn.as_bytes())?;
-            if let Some(ckey) = child_key_for_path(&ck, &dir) {
-                let is_dir_entry = children
-                    .get(ckey.as_slice())?
-                    .is_some_and(|v| v.value().first() == Some(&u8::from(EntryKind::Dir)));
-                if is_dir_entry {
-                    let val = encode_child_value(EntryKind::Dir, new_dn.as_bytes());
-                    children.insert(ckey.as_slice(), val.as_slice())?;
+            next_start = Some(lex_successor(&last_key));
+        }
+
+        let created_dirty_table = dirty_dirs.is_some();
+        if let Some(mut dirty) = dirty_dirs {
+            loop {
+                let Some(raw_key) = dirty.pop_last()?.map(|(k, _)| k.value().to_vec()) else {
+                    break;
+                };
+                let Some((ck, dir)) = decode_dirty_dir_key(&raw_key) else {
+                    return Err(RedbStoreError::Bincode(
+                        "malformed dirty dir key during schema v2 -> v3 migration".into(),
+                    ));
+                };
+                let is_live_dir = if dir.is_root() {
+                    true
+                } else if let Some(ckey) = child_key_for_path(&ck, &dir) {
+                    match children.get(ckey.as_slice())? {
+                        Some(v) => v.value().first() == Some(&u8::from(EntryKind::Dir)),
+                        None => table_dir_has_children(&children, &ck, &dir)?,
+                    }
+                } else {
+                    true
+                };
+                if !is_live_dir {
+                    continue;
+                }
+                let new_dn = hash_dir_from_children_table(&children, &ck, &dir)?;
+                put_row(&mut dir_nodes, &ck, &dir, new_dn.as_bytes())?;
+                if let Some(ckey) = child_key_for_path(&ck, &dir) {
+                    let is_dir_entry = children
+                        .get(ckey.as_slice())?
+                        .is_some_and(|v| v.value().first() == Some(&u8::from(EntryKind::Dir)));
+                    if is_dir_entry {
+                        let val = encode_child_value(EntryKind::Dir, new_dn.as_bytes());
+                        children.insert(ckey.as_slice(), val.as_slice())?;
+                    }
+                }
+                if let Some(parent) = dir.parent() {
+                    let pkey = encode_dirty_dir_key(&ck, &parent);
+                    dirty.insert(pkey.as_slice(), b"".as_slice())?;
                 }
             }
-            if let Some(parent) = dir.parent() {
-                dirty.insert((parent.depth(), parent));
-            }
         }
+
+        (total_scanned, created_dirty_table)
+    };
+
+    if created_dirty_table {
+        txn.delete_table(MIGRATION_DIRTY_DIRS)?;
     }
 
     Ok(total_scanned)
@@ -3536,6 +3567,255 @@ mod prefix_keys {
             storage_key(&ck, &p(&format!("/f{:04}", MIGRATION_BATCH_SIZE - 1))),
             LEGACY_META_SCHEMA_VERSION,
         )));
+
+        // The transaction-local temp table must also be rolled back completely.
+        let tables = list_table_names(&db_path);
+        assert!(
+            !tables.iter().any(|name| name == "_migration_dirty_dirs_tmp"),
+            "temp migration table leaked after rollback: {tables:?}"
+        );
+    }
+
+    fn list_table_names(db_path: &Path) -> Vec<String> {
+        use redb::TableHandle;
+        let db = Database::open(db_path).unwrap();
+        let txn = db.begin_read().unwrap();
+        txn.list_tables()
+            .unwrap()
+            .map(|handle| handle.name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn dirty_dir_key_orders_by_depth_across_checkouts_and_round_trips() {
+        let master = CheckoutId::master();
+        let ck_a = CheckoutId::new("a");
+        let ck_z = CheckoutId::new("zzz");
+
+        let cases = [
+            (&master, p("/")),
+            (&ck_z, p("/")),
+            (&master, p("/a")),
+            (&ck_a, p("/z")),
+            (&ck_z, p("/z")),
+            (&master, p("/a/b")),
+            (&ck_z, p("/a/b")),
+            (&master, p("/a/b/c")),
+            (&ck_a, p("/0/1/2/3")),
+        ];
+
+        let mut encoded = Vec::new();
+        for (ck, dir) in &cases {
+            let raw = encode_dirty_dir_key(ck, dir);
+            let decoded = decode_dirty_dir_key(&raw).expect("round-trip decode");
+            assert_eq!(decoded, ((*ck).clone(), dir.clone()));
+            encoded.push((dir.depth(), (*ck).clone(), dir.clone(), raw));
+        }
+
+        // Deeper paths must sort strictly after shallower paths regardless of
+        // checkout ID or path string.
+        for (d1, _, _, k1) in &encoded {
+            for (d2, _, _, k2) in &encoded {
+                if d1 < d2 {
+                    assert!(k1 < k2, "expected depth {d1} key to sort before depth {d2}");
+                }
+            }
+        }
+
+        // Malformed / too-short keys must decode as `None`.
+        assert_eq!(decode_dirty_dir_key(&[]), None);
+        assert_eq!(decode_dirty_dir_key(&[0u8; 8]), None);
+        assert_eq!(decode_dirty_dir_key(&[0u8; 9]), None);
+        assert_eq!(decode_dirty_dir_key(b"\0\0\0\0\0\0\0\x01no-nul-sep"), None);
+        assert_eq!(decode_dirty_dir_key(b"\0\0\0\0\0\0\0\x01ck\0not/canonical"), None);
+    }
+
+    #[test]
+    fn bounded_batch_migration_uses_temp_table_across_many_dirs_and_leaves_no_temp_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        drop(RedbStorage::open(&db_path).unwrap());
+
+        let checkouts = [CheckoutId::master(), CheckoutId::new("ck1")];
+        const BRANCHES_PER_CHECKOUT: usize = 1250;
+        // Per branch: /dXXXX (dir), /dXXXX/sub (dir), /dXXXX/sub/f (file) = 3 META rows.
+        // Across 2 checkouts: 2,500 files across 5,002 distinct dirs (2,500 /dXXXX/sub +
+        // 2,500 /dXXXX + 2 roots), 7,500 total META rows (> 7 full batches).
+        const TOTAL_ROWS: usize = 2 * BRANCHES_PER_CHECKOUT * 3;
+        const {
+            assert!(2 * BRANCHES_PER_CHECKOUT == 2500);
+            assert!(TOTAL_ROWS > 7 * MIGRATION_BATCH_SIZE);
+        }
+
+        let mut expected_sub_nodes: Vec<Vec<DirNode>> = Vec::with_capacity(checkouts.len());
+        let mut expected_top_nodes: Vec<Vec<DirNode>> = Vec::with_capacity(checkouts.len());
+        let mut expected_roots: Vec<DirNode> = Vec::with_capacity(checkouts.len());
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            // Genuine pre-v3 DB: NO `schema_meta` table on disk!
+            let _ = txn.delete_table(SCHEMA_META).unwrap();
+            {
+                let mut meta_t = txn.open_table(META).unwrap();
+                let mut dir_t = txn.open_table(DIR_NODES).unwrap();
+                let mut child_t = txn.open_table(CHILDREN).unwrap();
+
+                for (ck_idx, ck) in checkouts.iter().enumerate() {
+                    let mut stale_root_children = Vec::with_capacity(BRANCHES_PER_CHECKOUT);
+                    let mut canon_root_children = Vec::with_capacity(BRANCHES_PER_CHECKOUT);
+                    let mut ck_sub_nodes = Vec::with_capacity(BRANCHES_PER_CHECKOUT);
+                    let mut ck_top_nodes = Vec::with_capacity(BRANCHES_PER_CHECKOUT);
+
+                    for i in 0..BRANCHES_PER_CHECKOUT {
+                        let dname = format!("d{i:04}");
+                        let dpath = p(&format!("/{dname}"));
+                        let sub_path = p(&format!("/{dname}/sub"));
+                        let fpath = p(&format!("/{dname}/sub/f"));
+
+                        let dir_v = encode_meta_with_version(
+                            LEGACY_META_SCHEMA_VERSION,
+                            &LegacyWireMeta::Dir {
+                                mtime_ns: (i + 1) as i64,
+                                mode: 0o755,
+                            },
+                        );
+                        meta_t
+                            .insert(storage_key(ck, &dpath).as_slice(), dir_v.as_slice())
+                            .unwrap();
+                        meta_t
+                            .insert(storage_key(ck, &sub_path).as_slice(), dir_v.as_slice())
+                            .unwrap();
+
+                        let mut hash_bytes = [0u8; 32];
+                        hash_bytes[0] = ck_idx as u8;
+                        hash_bytes[1] = (i >> 8) as u8;
+                        hash_bytes[2] = (i & 0xFF) as u8;
+                        hash_bytes[3] = 0xCD;
+                        let content_hash = ContentHash::from_bytes(hash_bytes);
+                        let size = (i + 17) as u64;
+                        let mtime_ns = (ck_idx * 100_000 + i + 1) as i64;
+                        let canon_file = FileMetadata::file(size, mtime_ns, 0o100644, content_hash);
+
+                        let file_v = encode_meta_with_version(
+                            LEGACY_META_SCHEMA_VERSION,
+                            &LegacyWireMeta::File {
+                                size,
+                                mtime_ns,
+                                mode: 0o644,
+                                content_hash,
+                            },
+                        );
+                        meta_t
+                            .insert(storage_key(ck, &fpath).as_slice(), file_v.as_slice())
+                            .unwrap();
+
+                        let legacy_fn = file_node_with_raw_mode(&canon_file, 0o644);
+                        let canon_fn = file_node(&canon_file);
+
+                        let stale_sub_dn = crate::merkle::dir_node(&[dir_child_file("f", legacy_fn)]);
+                        let canon_sub_dn = crate::merkle::dir_node(&[dir_child_file("f", canon_fn)]);
+                        let stale_top_dn =
+                            crate::merkle::dir_node(&[dir_child_dir("sub", stale_sub_dn)]);
+                        let canon_top_dn =
+                            crate::merkle::dir_node(&[dir_child_dir("sub", canon_sub_dn)]);
+
+                        put_row(&mut dir_t, ck, &sub_path, stale_sub_dn.as_bytes()).unwrap();
+                        put_row(&mut dir_t, ck, &dpath, stale_top_dn.as_bytes()).unwrap();
+
+                        let f_ckey = child_key_for_path(ck, &fpath).unwrap();
+                        let f_cval = encode_child_value(EntryKind::File, legacy_fn.as_bytes());
+                        child_t.insert(f_ckey.as_slice(), f_cval.as_slice()).unwrap();
+
+                        let sub_ckey = child_key_for_path(ck, &sub_path).unwrap();
+                        let sub_cval = encode_child_value(EntryKind::Dir, stale_sub_dn.as_bytes());
+                        child_t
+                            .insert(sub_ckey.as_slice(), sub_cval.as_slice())
+                            .unwrap();
+
+                        let d_ckey = child_key_for_path(ck, &dpath).unwrap();
+                        let d_cval = encode_child_value(EntryKind::Dir, stale_top_dn.as_bytes());
+                        child_t.insert(d_ckey.as_slice(), d_cval.as_slice()).unwrap();
+
+                        stale_root_children.push(dir_child_dir(&dname, stale_top_dn));
+                        canon_root_children.push(dir_child_dir(&dname, canon_top_dn));
+                        ck_sub_nodes.push(canon_sub_dn);
+                        ck_top_nodes.push(canon_top_dn);
+                    }
+
+                    let stale_root = crate::merkle::dir_node(&stale_root_children);
+                    let canon_root = crate::merkle::dir_node(&canon_root_children);
+                    assert_ne!(stale_root, canon_root);
+                    put_row(&mut dir_t, ck, &p("/"), stale_root.as_bytes()).unwrap();
+
+                    expected_sub_nodes.push(ck_sub_nodes);
+                    expected_top_nodes.push(ck_top_nodes);
+                    expected_roots.push(canon_root);
+                }
+            }
+            txn.commit().unwrap();
+        }
+
+        // First open migrates all 7,500 rows across 5,002 dirty dirs via the temp table.
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            assert_eq!(store.last_open_migration_rows_scanned(), TOTAL_ROWS);
+
+            let snap = store.begin_read().unwrap();
+            for (ck_idx, ck) in checkouts.iter().enumerate() {
+                for i in 0..BRANCHES_PER_CHECKOUT {
+                    let fpath = p(&format!("/d{i:04}/sub/f"));
+                    let fmeta = snap.get_meta(ck, &fpath).unwrap().unwrap();
+                    assert_eq!(fmeta.mode(), 0o100644);
+                }
+                for sample in [0, 1, 511, 512, 1023, 1024, BRANCHES_PER_CHECKOUT - 1] {
+                    let dpath = p(&format!("/d{sample:04}"));
+                    let sub_path = p(&format!("/d{sample:04}/sub"));
+                    assert_eq!(
+                        snap.get_meta(ck, &dpath).unwrap().unwrap().mode(),
+                        0o040755
+                    );
+                    assert_eq!(
+                        snap.get_meta(ck, &sub_path).unwrap().unwrap().mode(),
+                        0o040755
+                    );
+                    assert_eq!(
+                        snap.get_dir_node(ck, &sub_path).unwrap(),
+                        Some(expected_sub_nodes[ck_idx][sample])
+                    );
+                    assert_eq!(
+                        snap.get_dir_node(ck, &dpath).unwrap(),
+                        Some(expected_top_nodes[ck_idx][sample])
+                    );
+                }
+                assert_eq!(
+                    snap.get_dir_node(ck, &p("/")).unwrap(),
+                    Some(expected_roots[ck_idx])
+                );
+            }
+        }
+
+        // Every raw META row now carries schema v3.
+        let versions = read_raw_meta_versions(&db_path);
+        assert_eq!(versions.len(), TOTAL_ROWS);
+        assert!(versions.iter().all(|(_, ver)| *ver == META_SCHEMA_VERSION));
+
+        // The temporary dirty-dirs table must NOT exist in the committed DB!
+        let tables = list_table_names(&db_path);
+        assert!(
+            !tables.iter().any(|name| name == "_migration_dirty_dirs_tmp"),
+            "temp migration table remained after commit: {tables:?}"
+        );
+
+        // Reopening a second time scans 0 rows in O(1) and preserves both roots.
+        let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.last_open_migration_rows_scanned(), 0);
+        for (ck_idx, ck) in checkouts.iter().enumerate() {
+            assert_eq!(
+                reopened.get_dir_node(ck, &p("/")).unwrap(),
+                Some(expected_roots[ck_idx])
+            );
+        }
     }
 
     #[test]

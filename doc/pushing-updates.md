@@ -37,7 +37,7 @@ Changed `/src/project1/file.txt`:
 
 ## Slave-originated commit
 
-1. Slave watcher or rescan sees a real local change (`FileNode != last_synced`, differing from the indexed `FileMetadata`).
+1. Slave watcher or rescan sees a real local change (`FileNode != last_synced`, differing from the indexed `FileMetadata`). Diverged commit paths (`on_commit_diverged`) and rename fallbacks (`fallback_rename_dirty`) queue `DirtyMode::FORCED_SUBTREE`, propagating forced uncached rehashing and vanished indexed-descendant discovery down affected directory subtrees.
 2. Slave sends `FileAnnounce` with `transfer_id`, `checkout_id` = that checkout, and `basis = last_synced` (`None` if never synced).
 3. Master CAS (`applying-updates.md`). On success: write `central_root`, index, `TransferResult { id, checkout_id, path, outcome: Accepted(Some(new FileNode)) }`, fan-out. On failure: `TransferResult` (`Rejected`); slave sidecars if needed and pulls. Non-CAS terminal errors return `TransferResult` (`Failed(TransferFailure)`).
 4. Origin slave sets `last_synced` from `Accepted` (`None` → clear `last_synced` after a delete). Other slaves set `last_synced` after they apply.
@@ -52,7 +52,7 @@ Missed watchers, offline periods, apply failures:
 
 Master never walks a slave unsolicited. Master never stores a per-slave update queue, “max_queued_updates,” or retry buffer of file contents.
 
-Reconnect = new connection + `Subscribe` + this slow path. `RootReport` on `SubscribeAck` uses the current index and does not wait for the subscribe rescan to finish. New index rows from that walk are announced as they are found. “Resume interrupted transfer” = the next walk notices the path still differs and transfers again. There is no byte-range resume. A leftover directory that exists only on the slave is announced, then the slave sends `DirListRequest` for that path so nested files are announced before the next rescan.
+Reconnect = new connection + `Subscribe` + this slow path. `RootReport` on `SubscribeAck` uses the current index and does not wait for the subscribe rescan to finish. New index rows from that walk are announced as they are found. Synchronous `Slave::rescan()` and `Slave::finish_crawl()` share `drain_crawl_until`, draining pre-existing `pending_hash` jobs before stepping crawls and honoring `Crawl::runnable()` (including `inflight_stat == 0`) so forced rehashes commit and release their `Hashing` claims before `RescanWalk` inspects a path or emits `RootReport`. “Resume interrupted transfer” = the next walk notices the path still differs and transfers again. There is no byte-range resume. A leftover directory that exists only on the slave is announced, then the slave sends `DirListRequest` for that path so nested files are announced before the next rescan.
 
 ## What is not a push trigger
 
