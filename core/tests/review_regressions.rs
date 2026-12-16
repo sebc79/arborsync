@@ -5176,3 +5176,289 @@ fn slave_replays_only_completed_inbound_transfers_never_live_byte_coincidences()
         )
     ));
 }
+
+#[test]
+fn recovery_with_replaced_parent() {
+    let s = SyncSandbox::new();
+    let cfg = two_slave_master_config(&s);
+    let root = s.central_root();
+    {
+        let (_db, mut m) = open_persistent_master(&s, &cfg);
+        m.sub_alice();
+        let basis = m.seed_file(ALICE, "src", P, b"basis");
+        let slot = plant_master_displaced_v2(
+            &root,
+            "disp-restart",
+            arborsync_core::MutationId::random(),
+            "disp-restart.entry",
+            b"concurrent edit",
+            p(P),
+            None,
+            None,
+            Some(basis),
+        );
+        fs::rename(root.join("src/x"), slot).unwrap();
+        fs::rename(root.join("src"), root.join("old")).unwrap();
+        fs::write(root.join("src"), b"new file").unwrap();
+    }
+    let (_db, _m) = open_persistent_master(&s, &cfg);
+    assert_eq!(fs::read(root.join("src")).unwrap(), b"new file");
+    assert!(
+        root.join(".arborsync-tmp/retained/disp-restart.entry")
+            .exists()
+    );
+}
+
+#[test]
+fn master_open_with_obstructed_symlink_and_file_ancestors_quarantines_and_reopens_cleanly() {
+    use std::os::unix::fs::symlink;
+
+    let s = SyncSandbox::new();
+    let cfg = two_slave_master_config(&s);
+    let root = s.central_root();
+    let outside = s.path().join("external_dir");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("sentinel.txt"), b"outside-untouched").unwrap();
+    let dangling_target = s.path().join("dangling_nonexistent");
+
+    {
+        let (_db, mut m) = open_persistent_master(&s, &cfg);
+        m.sub_alice();
+        let basis = m.seed_file(ALICE, "src", P, b"basis");
+
+        // 1. RestoreIfMissing with symlink ancestor pointing outside central root (`/ext/x` and `/ext_deep/sub/x`).
+        symlink(&outside, root.join("ext")).unwrap();
+        plant_master_displaced_v2(
+            &root,
+            "disp-ext",
+            arborsync_core::MutationId::random(),
+            "disp-ext.entry",
+            b"ext-displaced-bytes",
+            p("/ext/x"),
+            None,
+            None,
+            Some(basis.clone()),
+        );
+        symlink(&outside, root.join("ext_deep")).unwrap();
+        plant_master_displaced_v2(
+            &root,
+            "disp-ext-deep",
+            arborsync_core::MutationId::random(),
+            "disp-ext-deep.entry",
+            b"ext-deep-bytes",
+            p("/ext_deep/sub/x"),
+            None,
+            None,
+            Some(basis.clone()),
+        );
+
+        // 2. RestoreIfMissing with dangling symlink ancestor (`/dangling/x`).
+        symlink(&dangling_target, root.join("dangling")).unwrap();
+        plant_master_displaced_v2(
+            &root,
+            "disp-dangling",
+            arborsync_core::MutationId::random(),
+            "disp-dangling.entry",
+            b"dangling-displaced-bytes",
+            p("/dangling/x"),
+            None,
+            None,
+            Some(basis.clone()),
+        );
+
+        // 3. Master RollbackCheck with regular-file ancestor AND external symlink ancestor.
+        fs::write(root.join("rb_file"), b"replacement-file").unwrap();
+        plant_rollback_check_edited_v2(
+            &root,
+            "disp-rb-file",
+            arborsync_core::MutationId::random(),
+            "disp-rb-file.entry",
+            b"staged-file",
+            b"user-edit-rb-file",
+            p("/rb_file/x"),
+            None,
+        );
+        symlink(&outside, root.join("rb_sym")).unwrap();
+        plant_rollback_check_edited_v2(
+            &root,
+            "disp-rb-sym",
+            arborsync_core::MutationId::random(),
+            "disp-rb-sym.entry",
+            b"staged-sym",
+            b"user-edit-rb-sym",
+            p("/rb_sym/x"),
+            None,
+        );
+
+        // 4. RestoreIfMissing with missing (non-obstructed) intermediate parent (`/missing/sub/ok.txt`).
+        plant_master_displaced_v2(
+            &root,
+            "disp-missing-ok",
+            arborsync_core::MutationId::random(),
+            "disp-missing-ok.entry",
+            b"restored-through-missing-parent",
+            p("/missing/sub/ok.txt"),
+            None,
+            None,
+            Some(basis),
+        );
+    }
+
+    // First restart: Master::open MUST succeed cleanly.
+    {
+        let (_db, _m) = open_persistent_master(&s, &cfg);
+        assert_eq!(
+            fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"outside-untouched"
+        );
+        assert!(!outside.join("x").exists());
+        assert!(!outside.join("sub").exists());
+        assert!(!dangling_target.exists());
+        assert!(
+            fs::symlink_metadata(root.join("ext"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(root.join("dangling"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(root.join("rb_file")).unwrap(), b"replacement-file");
+
+        let retained = root.join(".arborsync-tmp/retained");
+        assert!(!root.join(".arborsync-tmp/displaced").exists());
+        assert_eq!(
+            fs::read(retained.join("disp-ext.entry")).unwrap(),
+            b"ext-displaced-bytes"
+        );
+        assert_eq!(
+            fs::read(retained.join("disp-ext-deep.entry")).unwrap(),
+            b"ext-deep-bytes"
+        );
+        assert_eq!(
+            fs::read(retained.join("disp-dangling.entry")).unwrap(),
+            b"dangling-displaced-bytes"
+        );
+        assert_eq!(
+            fs::read(retained.join("disp-rb-file.entry")).unwrap(),
+            b"user-edit-rb-file"
+        );
+        assert_eq!(
+            fs::read(retained.join("disp-rb-sym.entry")).unwrap(),
+            b"user-edit-rb-sym"
+        );
+        assert_eq!(
+            fs::read(root.join("missing/sub/ok.txt")).unwrap(),
+            b"restored-through-missing-parent"
+        );
+    }
+
+    // Second restart after quarantine MUST remain completely clean and idempotent.
+    let (_db, _m) = open_persistent_master(&s, &cfg);
+    assert!(!outside.join("x").exists());
+    assert!(!outside.join("sub").exists());
+    assert_eq!(fs::read(root.join("rb_file")).unwrap(), b"replacement-file");
+    assert_eq!(
+        fs::read(root.join(".arborsync-tmp/retained/disp-ext.entry")).unwrap(),
+        b"ext-displaced-bytes"
+    );
+    assert_eq!(
+        fs::read(root.join("missing/sub/ok.txt")).unwrap(),
+        b"restored-through-missing-parent"
+    );
+}
+
+#[test]
+fn slave_open_with_obstructed_rollback_check_ancestors_rescues_and_reopens_cleanly() {
+    use std::os::unix::fs::symlink;
+
+    use arborsync_core::config::LoadedSlave;
+    use arborsync_core::slave::Slave;
+    use arborsync_core::storage::{MutationId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let local_src = s.path().join("alice-src");
+    fs::create_dir_all(&local_src).unwrap();
+    let outside = s.path().join("slave_outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"external-keep").unwrap();
+    let cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &local_src)]);
+    let db_path = s.slave_db("dev-alice");
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let _slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store).unwrap();
+
+        fs::write(local_src.join("file_anc"), b"slave-new-file").unwrap();
+        symlink(&outside, local_src.join("sym_anc")).unwrap();
+
+        plant_rollback_check_edited_v2(
+            &local_src,
+            "disp-slave-rb-file",
+            MutationId::random(),
+            "disp-slave-rb-file.entry",
+            b"staged-file",
+            b"slave-user-edit-file",
+            p("/file_anc/x"),
+            Some(p("/src/file_anc/x")),
+        );
+        plant_rollback_check_edited_v2(
+            &local_src,
+            "disp-slave-rb-sym",
+            MutationId::random(),
+            "disp-slave-rb-sym.entry",
+            b"staged-sym",
+            b"slave-user-edit-sym",
+            p("/sym_anc/x"),
+            Some(p("/src/sym_anc/x")),
+        );
+    }
+
+    // First Slave::open MUST succeed cleanly and rescue both edits into `.arborsync-conflicts/`.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let _slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store).unwrap();
+    }
+    assert_eq!(
+        fs::read(local_src.join("file_anc")).unwrap(),
+        b"slave-new-file"
+    );
+    assert!(
+        fs::symlink_metadata(local_src.join("sym_anc"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!outside.join("x").exists());
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"external-keep");
+    assert!(!local_src.join(".arborsync-tmp").exists());
+
+    let sc_file = conflict_sidecar_path(
+        &local_src,
+        &p("/src/file_anc/x"),
+        &hash_bytes(b"slave-user-edit-file"),
+    );
+    let sc_sym = conflict_sidecar_path(
+        &local_src,
+        &p("/src/sym_anc/x"),
+        &hash_bytes(b"slave-user-edit-sym"),
+    );
+    assert_eq!(fs::read(&sc_file).unwrap(), b"slave-user-edit-file");
+    assert_eq!(fs::read(&sc_sym).unwrap(), b"slave-user-edit-sym");
+
+    // Second Slave::open MUST remain clean and idempotent.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let _slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store).unwrap();
+    }
+    assert_eq!(
+        fs::read(local_src.join("file_anc")).unwrap(),
+        b"slave-new-file"
+    );
+    assert_eq!(fs::read(&sc_file).unwrap(), b"slave-user-edit-file");
+    assert_eq!(fs::read(&sc_sym).unwrap(), b"slave-user-edit-sym");
+    assert!(!local_src.join(".arborsync-tmp").exists());
+}

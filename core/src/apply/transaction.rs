@@ -343,6 +343,8 @@ fn finish_applied(
 }
 
 fn apply_meta_in_place(
+    root: &Path,
+    target_rel: &CanonicalPath,
     target: &Path,
     new: &FileMetadata,
     expected: Option<&ExpectedEntry>,
@@ -383,6 +385,8 @@ fn apply_meta_in_place(
             Ok(TxOutcome::Ready(AppliedMutation {
                 displaced: None,
                 rollback: RollbackPlan::RestoreMeta {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
                     target: target.to_path_buf(),
                     installed,
                     orig: verified.into_inner(),
@@ -450,6 +454,8 @@ fn apply_meta_in_place(
             Ok(TxOutcome::Ready(AppliedMutation {
                 displaced: None,
                 rollback: RollbackPlan::RestoreMeta {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
                     target: target.to_path_buf(),
                     installed,
                     orig: observed.into_inner(),
@@ -500,6 +506,8 @@ fn apply_meta_in_place(
             Ok(TxOutcome::Ready(AppliedMutation {
                 displaced: None,
                 rollback: RollbackPlan::RestoreMeta {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
                     target: target.to_path_buf(),
                     installed,
                     orig: verified.into_inner(),
@@ -678,7 +686,7 @@ impl PreparedMutation {
                 defer,
             ),
             PreparedAction::MetaInPlace { meta, expected } => {
-                apply_meta_in_place(&target, &meta, expected.as_ref())
+                apply_meta_in_place(&root, &target_rel, &target, &meta, expected.as_ref())
             }
             PreparedAction::Replace {
                 expected,
@@ -959,6 +967,8 @@ fn apply_replace(
                         let applied = AppliedMutation {
                             displaced: None,
                             rollback: RollbackPlan::RecreateEmptyDir {
+                                root: root.to_path_buf(),
+                                target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 orig: pre_verified.into_inner(),
                             },
@@ -1044,6 +1054,8 @@ fn apply_remove(
                 let applied = AppliedMutation {
                     displaced: None,
                     rollback: RollbackPlan::RecreateEmptyDir {
+                        root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
                         target: target.clone(),
                         orig: pre_verified.into_inner(),
                     },
@@ -1158,6 +1170,8 @@ fn apply_force_install_dir(
                 return Ok(TxOutcome::Ready(AppliedMutation {
                     displaced: None,
                     rollback: RollbackPlan::RestoreMeta {
+                        root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
                         target,
                         installed,
                         orig,
@@ -1387,6 +1401,8 @@ fn apply_force_remove(
                     let applied = AppliedMutation {
                         displaced: None,
                         rollback: RollbackPlan::RecreateEmptyDir {
+                            root: root.to_path_buf(),
+                            target_rel: target_rel.clone(),
                             target: target.clone(),
                             orig,
                         },
@@ -1434,6 +1450,7 @@ fn apply_force_remove(
 #[must_use]
 pub(crate) struct PreparedRename {
     root: PathBuf,
+    from_rel: CanonicalPath,
     from_host: PathBuf,
     to_rel: CanonicalPath,
     to_host: PathBuf,
@@ -1600,6 +1617,7 @@ impl PreparedRename {
 
         Ok(RenameOutcome::Ready(Self {
             root: root.to_path_buf(),
+            from_rel: from.clone(),
             from_host,
             to_rel: to.clone(),
             to_host,
@@ -1614,6 +1632,7 @@ impl PreparedRename {
     pub(crate) fn apply(self) -> Result<RenameOutcome<AppliedRename>, ApplyError> {
         let Self {
             root,
+            from_rel,
             from_host,
             to_rel,
             to_host,
@@ -1690,6 +1709,9 @@ impl PreparedRename {
         let inner = AppliedMutation {
             displaced,
             rollback: RollbackPlan::UndoRename {
+                root,
+                from_rel,
+                to_rel,
                 from: from_host.clone(),
                 to: to_host.clone(),
                 installed_to,

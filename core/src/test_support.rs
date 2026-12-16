@@ -1277,3 +1277,56 @@ pub fn plant_slave_displaced_v2(
     .unwrap();
     entry_path
 }
+
+/// Write a real v2 `RollbackCheck` displaced entry (holding an in-place user edit
+/// on the same inode as `staged_meta`) and durable `.record` into
+/// `{root}/.arborsync-tmp/displaced/` for crash-recovery tests.
+#[allow(clippy::too_many_arguments)]
+pub fn plant_rollback_check_edited_v2(
+    root: &Path,
+    record_stem: &str,
+    mutation_id: crate::MutationId,
+    entry_name: &str,
+    staged_bytes: &[u8],
+    edited_bytes: &[u8],
+    target_rel: CanonicalPath,
+    canonical_path: Option<CanonicalPath>,
+) -> PathBuf {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let displaced = root.join(RESERVED_TMP).join("displaced");
+    fs::create_dir_all(&displaced).unwrap();
+    let entry_path = displaced.join(entry_name);
+    fs::write(&entry_path, staged_bytes).unwrap();
+    let md = fs::symlink_metadata(&entry_path).unwrap();
+    let staged_meta = crate::meta::observe_path(&entry_path)
+        .unwrap()
+        .into_present()
+        .unwrap()
+        .into_inner();
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&entry_path)
+            .unwrap();
+        f.write_all(edited_bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    crate::apply::write_test_displaced_record_v2(
+        root,
+        record_stem,
+        mutation_id,
+        entry_name,
+        target_rel,
+        None,
+        Some((md.dev(), md.ino())),
+        Some(staged_meta),
+        None,
+        crate::apply::DisplacedDisposition::RollbackCheck { canonical_path },
+    )
+    .unwrap();
+    entry_path
+}

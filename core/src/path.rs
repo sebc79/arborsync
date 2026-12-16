@@ -46,6 +46,10 @@ impl CanonicalPath {
         Self("/".into())
     }
 
+    pub fn is_root(&self) -> bool {
+        self.0 == "/"
+    }
+
     /// Parse external input. Rejects a path that normalizes to something
     /// spelled differently, so `//src` is an error rather than a silent
     /// rewrite to `/src`.

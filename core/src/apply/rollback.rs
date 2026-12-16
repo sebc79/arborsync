@@ -18,6 +18,7 @@ use super::filesystem::{
     observe_path_once_stable, open_dir_nofollow, read_dir_names_fd,
     rename_noreplace_with_dir_widen, restore_entry_meta, sync_parent, widen_parent,
 };
+use super::recovery::{TargetSlotState, probe_target_slot};
 use super::{ExpectedEntry, RollbackError, apply_err_into_io};
 
 /// Captured inode + content/metadata identity of a live entry installed or
@@ -291,15 +292,22 @@ pub(super) enum RollbackPlan {
         root: PathBuf,
     },
     RecreateEmptyDir {
+        root: PathBuf,
+        target_rel: CanonicalPath,
         target: PathBuf,
         orig: FileMetadata,
     },
     RestoreMeta {
+        root: PathBuf,
+        target_rel: CanonicalPath,
         target: PathBuf,
         installed: TargetIdentity,
         orig: FileMetadata,
     },
     UndoRename {
+        root: PathBuf,
+        from_rel: CanonicalPath,
+        to_rel: CanonicalPath,
         from: PathBuf,
         to: PathBuf,
         installed_to: TargetIdentity,
@@ -375,7 +383,27 @@ pub(super) fn execute_rollback(
             };
             rollback_restore_root_children(root, d)
         }
-        RollbackPlan::RecreateEmptyDir { target, orig } => {
+        RollbackPlan::RecreateEmptyDir {
+            root,
+            target_rel,
+            target,
+            orig,
+        } => {
+            match probe_target_slot(&root, &target_rel) {
+                Ok(TargetSlotState::Absent {
+                    missing_ancestors: false,
+                    ..
+                }) => {}
+                Ok(
+                    TargetSlotState::ObstructedAncestor { .. }
+                    | TargetSlotState::Occupied { .. }
+                    | TargetSlotState::Absent {
+                        missing_ancestors: true,
+                        ..
+                    },
+                ) => return Err(rollback_target_changed(target, None)),
+                Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
+            }
             let _widen = widen_parent(&target).ok().flatten();
             match fs::create_dir(&target) {
                 Ok(()) => {
@@ -387,10 +415,22 @@ pub(super) fn execute_rollback(
             }
         }
         RollbackPlan::RestoreMeta {
+            root,
+            target_rel,
             target,
             installed,
             orig,
         } => {
+            if !target_rel.is_root() {
+                match probe_target_slot(&root, &target_rel) {
+                    Ok(TargetSlotState::Occupied { .. }) => {}
+                    Ok(
+                        TargetSlotState::Absent { .. }
+                        | TargetSlotState::ObstructedAncestor { .. },
+                    ) => return Err(rollback_target_changed(target, None)),
+                    Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
+                }
+            }
             match installed.matches_path_verified(&target, None, false) {
                 Ok(true) => {}
                 Ok(false) => return Err(rollback_target_changed(target, None)),
@@ -400,12 +440,25 @@ pub(super) fn execute_rollback(
                 .map_err(|err| rollback_io(target, apply_err_into_io(err), None))
         }
         RollbackPlan::UndoRename {
+            root,
+            from_rel,
+            to_rel,
             from,
             to,
             installed_to,
             orig_from,
             created_parents,
-        } => rollback_undo_rename(from, to, installed_to, orig_from, created_parents, displaced),
+        } => rollback_undo_rename(
+            root,
+            from_rel,
+            to_rel,
+            from,
+            to,
+            installed_to,
+            orig_from,
+            created_parents,
+            displaced,
+        ),
     }
 }
 
@@ -417,26 +470,29 @@ fn rollback_remove_created(
     installed: TargetIdentity,
     created_parents: Vec<PathBuf>,
 ) -> Result<(), RollbackError> {
+    let md = match probe_target_slot(&root, &target_rel) {
+        Ok(TargetSlotState::Absent { .. }) => {
+            cleanup_empty_parents(&created_parents);
+            return Ok(());
+        }
+        Ok(TargetSlotState::ObstructedAncestor { .. }) => {
+            return Err(rollback_target_changed(target, None));
+        }
+        Ok(TargetSlotState::Occupied { meta, .. }) => meta,
+        Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
+    };
+
     if installed.kind == EntryKind::Dir {
-        match fs::symlink_metadata(&target) {
-            Err(err) if meta::is_absent_err(&err) => {
-                cleanup_empty_parents(&created_parents);
-                return Ok(());
-            }
-            Err(err) => return Err(rollback_io(target, err, None)),
-            Ok(md) => {
-                if !installed.matches_inode(&md) {
-                    return Err(rollback_target_changed(target, None));
-                }
-                if let Some(expected) = &installed.expected {
-                    let verified = VerifiedMetadata::from_disk(FileMetadata::directory(
-                        mtime_ns_from_md(&md),
-                        md.mode(),
-                    ));
-                    if !expected.matches(&verified) {
-                        return Err(rollback_target_changed(target, None));
-                    }
-                }
+        if !installed.matches_inode(&md) {
+            return Err(rollback_target_changed(target, None));
+        }
+        if let Some(expected) = &installed.expected {
+            let verified = VerifiedMetadata::from_disk(FileMetadata::directory(
+                mtime_ns_from_md(&md),
+                md.mode(),
+            ));
+            if !expected.matches(&verified) {
+                return Err(rollback_target_changed(target, None));
             }
         }
         let _widen = widen_parent(&target).ok().flatten();
@@ -453,17 +509,8 @@ fn rollback_remove_created(
     }
 
     // Fast pre-check so we do not flicker an already-replaced inode.
-    match fs::symlink_metadata(&target) {
-        Err(err) if meta::is_absent_err(&err) => {
-            cleanup_empty_parents(&created_parents);
-            return Ok(());
-        }
-        Err(err) => return Err(rollback_io(target, err, None)),
-        Ok(md) => {
-            if !installed.matches_inode(&md) {
-                return Err(rollback_target_changed(target, None));
-            }
-        }
+    if !installed.matches_inode(&md) {
+        return Err(rollback_target_changed(target, None));
     }
 
     // Isolate-first, validate-second in Bucket B (`displaced/`) with a durable
@@ -532,25 +579,37 @@ fn rollback_restore_displaced(
     installed: Option<TargetIdentity>,
     mut d: DisplacedEntry,
 ) -> Result<(), RollbackError> {
+    let slot = match probe_target_slot(d.root(), &target_rel) {
+        Ok(slot) => slot,
+        Err(err) => {
+            let kept =
+                d.quarantine_or_retain(&format!("failed to probe target before rollback: {err}"));
+            return Err(rollback_io(target, apply_err_into_io(err), Some(kept)));
+        }
+    };
+    if let TargetSlotState::ObstructedAncestor { ancestor, detail } = slot {
+        let kept = d.quarantine_or_retain(&format!(
+            "obstructed ancestor {} before rollback ({detail})",
+            ancestor.display()
+        ));
+        return Err(rollback_target_changed(target, Some(kept)));
+    }
     let _widen = widen_parent(&target).ok().flatten();
     let Some(expected_id) = installed else {
         return d.restore_noreplace_or_quarantine(&target);
     };
     // Fast pre-check so we do not flicker an already-replaced inode.
-    match fs::symlink_metadata(&target) {
-        Ok(md) if expected_id.matches_inode(&md) => {}
-        Ok(_) => {
+    match slot {
+        TargetSlotState::Occupied { meta: md, .. } if expected_id.matches_inode(&md) => {}
+        TargetSlotState::Occupied { .. } => {
             let kept = d.quarantine_or_retain("target inode changed before rollback");
             return Err(rollback_target_changed(target, Some(kept)));
         }
-        Err(err) if meta::is_absent_err(&err) => {
+        TargetSlotState::Absent { .. } => {
             let kept = d.quarantine_or_retain("target vanished before rollback");
             return Err(rollback_target_changed(target, Some(kept)));
         }
-        Err(err) => {
-            let kept = d.quarantine_or_retain(&format!("failed to stat target before rollback: {err}"));
-            return Err(rollback_io(target, err, Some(kept)));
-        }
+        TargetSlotState::ObstructedAncestor { .. } => unreachable!(),
     }
 
     // Ensure `d` lives in Bucket B (`displaced/`) with a durable `.record`
@@ -590,6 +649,15 @@ fn rollback_restore_displaced(
                     // External writer modified `target` in place (or raced) — swap right back
                     // so the live modification stays at `target`, then durably quarantine the
                     // displaced original into Bucket C so BOTH versions survive and never resurrect!
+                    if !matches!(
+                        probe_target_slot(d.root(), &target_rel),
+                        Ok(TargetSlotState::Occupied { .. })
+                    ) {
+                        let kept = d.quarantine_or_retain(
+                            "ancestor obstructed or target vanished before swap-back",
+                        );
+                        return Err(rollback_target_changed(target, Some(kept)));
+                    }
                     match exchange_with_dir_widen(d.entry_path(), &target) {
                         Ok((true, _)) => {
                             if let Some(orig_mode) = swapped_orig_mode {
@@ -623,14 +691,19 @@ fn rollback_restore_displaced(
                     }
                 }
                 Err(err) => {
-                    if let Ok((true, _)) = exchange_with_dir_widen(d.entry_path(), &target) {
-                        if let Some(orig_mode) = swapped_orig_mode {
-                            let _ = fs::set_permissions(
-                                &target,
-                                Permissions::from_mode(orig_mode & 0o7777),
-                            );
+                    if matches!(
+                        probe_target_slot(d.root(), &target_rel),
+                        Ok(TargetSlotState::Occupied { .. })
+                    ) {
+                        if let Ok((true, _)) = exchange_with_dir_widen(d.entry_path(), &target) {
+                            if let Some(orig_mode) = swapped_orig_mode {
+                                let _ = fs::set_permissions(
+                                    &target,
+                                    Permissions::from_mode(orig_mode & 0o7777),
+                                );
+                            }
+                            let _ = sync_parent(&target, None);
                         }
-                        let _ = sync_parent(&target, None);
                     }
                     let kept =
                         d.quarantine_or_retain(&format!("rollback verification error: {err}"));
@@ -766,7 +839,11 @@ fn rollback_restore_root_children(root: PathBuf, d: DisplacedEntry) -> Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rollback_undo_rename(
+    root: PathBuf,
+    from_rel: CanonicalPath,
+    to_rel: CanonicalPath,
     from: PathBuf,
     to: PathBuf,
     installed_to: TargetIdentity,
@@ -777,6 +854,40 @@ fn rollback_undo_rename(
     let quarantine_if_any = |d: &mut Option<DisplacedEntry>, reason: &str| {
         d.take().map(|entry| entry.quarantine_or_retain(reason))
     };
+    match probe_target_slot(&root, &to_rel) {
+        Ok(TargetSlotState::Occupied { .. }) => {}
+        Ok(TargetSlotState::Absent { .. } | TargetSlotState::ObstructedAncestor { .. }) => {
+            let kept = quarantine_if_any(
+                &mut displaced,
+                "rename destination vanished or ancestor obstructed before rollback",
+            );
+            return Err(rollback_target_changed(to, kept));
+        }
+        Err(err) => {
+            let kept = quarantine_if_any(
+                &mut displaced,
+                &format!("failed to probe rename destination during rollback: {err}"),
+            );
+            return Err(rollback_io(to, apply_err_into_io(err), kept));
+        }
+    }
+    match probe_target_slot(&root, &from_rel) {
+        Ok(TargetSlotState::Absent { .. }) => {}
+        Ok(TargetSlotState::Occupied { .. } | TargetSlotState::ObstructedAncestor { .. }) => {
+            let kept = quarantine_if_any(
+                &mut displaced,
+                "rename source occupied or ancestor obstructed before rollback",
+            );
+            return Err(rollback_target_changed(from, kept));
+        }
+        Err(err) => {
+            let kept = quarantine_if_any(
+                &mut displaced,
+                &format!("failed to probe rename source during rollback: {err}"),
+            );
+            return Err(rollback_io(from, apply_err_into_io(err), kept));
+        }
+    }
     match installed_to.matches_path_verified(&to, None, false) {
         Ok(true) => {}
         Ok(false) => {
@@ -1123,5 +1234,177 @@ mod tests {
         );
         assert_eq!(fs::read(&to_host).unwrap(), b"rename-in-place-edit");
         assert!(!root.join("r_from.txt").exists());
+    }
+
+    #[test]
+    fn live_rollback_refuses_to_follow_symlink_ancestor_outside_root() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+
+        // 1. Conditional Replace rollback: move `root/src` outside root (preserving inode!)
+        //    and replace `root/src` with a symlink pointing outside root.
+        let p_rep = CanonicalPath::parse("/src/rep.txt").unwrap();
+        let v1 = b"rep-orig-v1";
+        let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let TxOutcome::Ready(seed) = PreparedMutation::execute(
+            &root,
+            &p_rep,
+            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1.clone())),
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        seed.commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
+
+        let v2 = b"rep-new-v2";
+        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
+        let TxOutcome::Ready(validated_rep) = PreparedMutation::execute(
+            &root,
+            &p_rep,
+            Mutation::Replace {
+                expected: ExpectedEntry::from_meta(&m1),
+                new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+
+        let outside_rep = base.path().join("outside_rep");
+        fs::rename(root.join("src"), &outside_rep).unwrap();
+        symlink(&outside_rep, root.join("src")).unwrap();
+
+        let rb_err = validated_rep
+            .rollback()
+            .expect_err("rollback must refuse to follow symlink ancestor");
+        let retained_dir = retained_dir_for(&root);
+        let kept_rep = match rb_err {
+            RollbackError::TargetChanged {
+                retained_displaced: Some(kept),
+                ..
+            } => kept,
+            other => panic!("expected TargetChanged with retained displaced, got {other:?}"),
+        };
+        assert_eq!(kept_rep.parent(), Some(retained_dir.as_path()));
+        assert_eq!(fs::read(&kept_rep).unwrap(), v1);
+        assert_eq!(
+            fs::read(outside_rep.join("rep.txt")).unwrap(),
+            v2,
+            "external target pointed to by symlink must remain completely untouched"
+        );
+        assert!(
+            fs::symlink_metadata(root.join("src"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!displaced_dir_for(&root).exists());
+
+        // 2. Conditional Create rollback: move `root/created_dir` outside root (preserving inode!)
+        //    and replace `root/created_dir` with a symlink pointing outside root.
+        let p_create = CanonicalPath::parse("/created_dir/c.txt").unwrap();
+        let c_bytes = b"created-bytes";
+        let c_meta = FileMetadata::file(
+            c_bytes.len() as u64,
+            1_700_000_002_000,
+            0o100644,
+            hash_bytes(c_bytes),
+        );
+        let TxOutcome::Ready(validated_create) = PreparedMutation::execute(
+            &root,
+            &p_create,
+            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(c_bytes), c_meta)),
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let outside_create = base.path().join("outside_create");
+        fs::rename(root.join("created_dir"), &outside_create).unwrap();
+        symlink(&outside_create, root.join("created_dir")).unwrap();
+
+        let create_err = validated_create
+            .rollback()
+            .expect_err("create rollback must refuse to delete through symlink ancestor");
+        assert!(matches!(create_err, RollbackError::TargetChanged { .. }));
+        assert_eq!(
+            fs::read(outside_create.join("c.txt")).unwrap(),
+            c_bytes,
+            "file outside root must NOT be deleted through symlink ancestor"
+        );
+
+        // 3. Conditional Remove rollback: replace `root/rm_dir` with symlink to outside dir.
+        let p_rm = CanonicalPath::parse("/rm_dir/gone.txt").unwrap();
+        let rm_bytes = b"removed-bytes";
+        let rm_meta = FileMetadata::file(
+            rm_bytes.len() as u64,
+            1_700_000_003_000,
+            0o100644,
+            hash_bytes(rm_bytes),
+        );
+        let TxOutcome::Ready(seed_rm) = PreparedMutation::execute(
+            &root,
+            &p_rm,
+            Mutation::Create(PreparedEntry::File(
+                LiveSource::Bytes(rm_bytes),
+                rm_meta.clone(),
+            )),
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        seed_rm
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
+
+        let TxOutcome::Ready(validated_rm) = PreparedMutation::execute(
+            &root,
+            &p_rm,
+            Mutation::Remove {
+                expected: ExpectedEntry::from_meta(&rm_meta),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let outside_rm = base.path().join("outside_rm");
+        fs::create_dir_all(&outside_rm).unwrap();
+        fs::remove_dir(root.join("rm_dir")).unwrap();
+        symlink(&outside_rm, root.join("rm_dir")).unwrap();
+
+        let rm_err = validated_rm
+            .rollback()
+            .expect_err("remove rollback must refuse to restore through symlink ancestor");
+        let kept_rm = match rm_err {
+            RollbackError::TargetChanged {
+                retained_displaced: Some(kept),
+                ..
+            } => kept,
+            other => panic!("expected TargetChanged with retained displaced, got {other:?}"),
+        };
+        assert_eq!(kept_rm.parent(), Some(retained_dir.as_path()));
+        assert_eq!(fs::read(&kept_rm).unwrap(), rm_bytes);
+        assert!(
+            !outside_rm.join("gone.txt").exists(),
+            "displaced file must NOT be restored outside root through symlink ancestor"
+        );
     }
 }

@@ -18,12 +18,15 @@ use super::filesystem::{
     open_new_nofollow, read_dir_names_fd, remove_path_tree, rename_noreplace_with_dir_widen,
     rename_with_dir_widen, sync_dir, sync_parent, tmp_path, unique_tmp_name, widen_parent,
 };
-use super::recovery::{RootRole, quarantine_displaced_entry};
+use super::recovery::{
+    RootRole, TargetSlotState, is_obstructed_ancestor_io, probe_target_slot,
+    quarantine_displaced_entry,
+};
 use super::rollback::{
     RollbackPlan, TargetIdentity, execute_rollback, rollback_io, rollback_target_changed,
 };
 use super::staging::{StagedEntry, TempFile};
-use super::{ApplyError, ExpectedEntry, RollbackError, at};
+use super::{ApplyError, ExpectedEntry, RollbackError, apply_err_into_io, at};
 
 /// Subdirectory inside `{root}/.arborsync-tmp/` (Bucket B) holding active
 /// pending crash-recoverable displaced entries alongside their durable `.record`
@@ -372,13 +375,45 @@ impl DisplacedEntry {
     }
 
     /// Restore this displaced entry back to an absent `target` via atomic
-    /// `rename_noreplace`. On `EEXIST` or I/O error, durably quarantines the
-    /// displaced entry into Bucket C (falling back to retaining it on disk if
-    /// quarantine fails) and returns a descriptive [`RollbackError`].
+    /// `rename_noreplace`. On `EEXIST`, obstructed ancestor, or I/O error,
+    /// durably quarantines the displaced entry into Bucket C (falling back to
+    /// retaining it on disk if quarantine fails) and returns a descriptive
+    /// [`RollbackError`].
     pub(super) fn restore_noreplace_or_quarantine(
         mut self,
         target: &Path,
     ) -> Result<(), RollbackError> {
+        let rel_opt = self
+            .record
+            .as_ref()
+            .map(|r| r.target_rel.clone())
+            .or_else(|| crate::path::host_to_canonical(&self.root, target).ok());
+        if let Some(rel) = rel_opt {
+            match probe_target_slot(&self.root, &rel) {
+                Ok(TargetSlotState::ObstructedAncestor { ancestor, detail }) => {
+                    let kept = self.quarantine_or_retain(&format!(
+                        "obstructed ancestor {} during restore ({detail})",
+                        ancestor.display()
+                    ));
+                    return Err(rollback_target_changed(target.to_path_buf(), Some(kept)));
+                }
+                Ok(TargetSlotState::Occupied { .. }) => {
+                    let kept = self.quarantine_or_retain("target already exists during restore");
+                    return Err(rollback_target_changed(target.to_path_buf(), Some(kept)));
+                }
+                Ok(TargetSlotState::Absent { .. }) => {}
+                Err(err) => {
+                    let kept = self.quarantine_or_retain(&format!(
+                        "failed to probe target before restore: {err}"
+                    ));
+                    return Err(rollback_io(
+                        target.to_path_buf(),
+                        apply_err_into_io(err),
+                        Some(kept),
+                    ));
+                }
+            }
+        }
         let is_dir = self.is_dir();
         match rename_noreplace_with_dir_widen(&self.entry_path, target, is_dir) {
             Ok(widened_orig) => {
@@ -389,8 +424,13 @@ impl DisplacedEntry {
                 self.mark_restored();
                 Ok(())
             }
-            Err(err) if is_exists_err(&err) => {
-                let kept = self.quarantine_or_retain("target already exists during restore");
+            Err(err) if is_exists_err(&err) || is_obstructed_ancestor_io(&err) => {
+                let reason = if is_obstructed_ancestor_io(&err) {
+                    format!("obstructed ancestor during restore ({err})")
+                } else {
+                    "target already exists during restore".to_string()
+                };
+                let kept = self.quarantine_or_retain(&reason);
                 Err(rollback_target_changed(target.to_path_buf(), Some(kept)))
             }
             Err(err) => {

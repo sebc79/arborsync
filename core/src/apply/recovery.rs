@@ -16,15 +16,15 @@ use super::displacement::{
     decode_displaced_record, retained_dir_for,
 };
 use super::filesystem::{
-    create_dir_all_with_mode, dir_is_empty, exchange_with_dir_widen, is_exists_err,
-    is_not_empty_err, kind_from_metadata, open_dir_nofollow, open_new_nofollow, read_dir_names_fd,
-    remove_path_tree, rename_noreplace_with_dir_widen, rename_with_dir_widen, sync_dir,
-    sync_parent, unique_tmp_name, widen_parent,
+    cleanup_empty_parents, dir_is_empty, exchange_with_dir_widen, is_exists_err, is_not_empty_err,
+    kind_from_metadata, open_dir_nofollow, open_new_nofollow, read_dir_names_fd, remove_path_tree,
+    rename_noreplace_with_dir_widen, rename_with_dir_widen, sync_dir, sync_parent, unique_tmp_name,
+    widen_parent,
 };
 use super::rollback::TargetIdentity;
 use super::sidecar::rescue_displaced_to_conflicts;
 use super::staging::TempFile;
-use super::{ApplyError, ExpectedEntry, apply_err_into_io, at, host_in_root};
+use super::{ApplyError, ExpectedEntry, apply_err_into_io, at};
 
 /// Operational role of a root directory during startup recovery (`prepare_root`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,381 @@ pub(crate) enum RootRole {
 enum RecordRecoveryOutcome {
     Resolved,
     Retained,
+}
+
+#[derive(Debug)]
+pub(super) enum TargetSlotState {
+    /// All existing ancestors are real directories; `target` itself does not exist
+    /// (one or more intermediate ancestor directories may also be absent).
+    Absent {
+        target: PathBuf,
+        missing_ancestors: bool,
+    },
+    /// All ancestors are real directories and `target` currently exists (`lstat` metadata).
+    Occupied { target: PathBuf, meta: fs::Metadata },
+    /// An ancestor along `target_rel` is a non-directory (e.g. regular file) or
+    /// a symlink (whether pointing inside root, outside root, or dangling), or
+    /// `target_rel` cannot safely map to a child slot under `root`.
+    ObstructedAncestor {
+        ancestor: PathBuf,
+        detail: &'static str,
+    },
+}
+
+pub(super) fn is_obstructed_ancestor_io(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotADirectory
+        || matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+}
+
+fn target_rel_components(target_rel: &CanonicalPath) -> Vec<&str> {
+    target_rel
+        .as_str()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Inspect `target_rel` under `root` component-by-component using `lstat`
+/// (`symlink_metadata`), NEVER following any symlink ancestor.
+pub(super) fn probe_target_slot(
+    root: &Path,
+    target_rel: &CanonicalPath,
+) -> Result<TargetSlotState, ApplyError> {
+    if target_rel.is_root() {
+        return Ok(TargetSlotState::ObstructedAncestor {
+            ancestor: root.to_path_buf(),
+            detail: "target is root",
+        });
+    }
+    let components = target_rel_components(target_rel);
+    if components.is_empty() {
+        return Ok(TargetSlotState::ObstructedAncestor {
+            ancestor: root.to_path_buf(),
+            detail: "target is root",
+        });
+    }
+
+    let mut cur = root.to_path_buf();
+    let last_idx = components.len() - 1;
+    for (idx, comp) in components[..last_idx].iter().enumerate() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_dir() => {}
+            Ok(md) if md.file_type().is_symlink() => {
+                return Ok(TargetSlotState::ObstructedAncestor {
+                    ancestor: cur,
+                    detail: "ancestor is a symlink",
+                });
+            }
+            Ok(_) => {
+                return Ok(TargetSlotState::ObstructedAncestor {
+                    ancestor: cur,
+                    detail: "ancestor is not a directory",
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut target = cur;
+                for rest in &components[idx + 1..] {
+                    target.push(rest);
+                }
+                return Ok(TargetSlotState::Absent {
+                    target,
+                    missing_ancestors: true,
+                });
+            }
+            Err(err) if is_obstructed_ancestor_io(&err) => {
+                return Ok(TargetSlotState::ObstructedAncestor {
+                    ancestor: cur,
+                    detail: "ancestor path obstructed",
+                });
+            }
+            Err(err) => return Err(at(&cur)(err)),
+        }
+    }
+
+    let target = cur.join(components[last_idx]);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => Ok(TargetSlotState::Occupied { target, meta }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(TargetSlotState::Absent {
+            target,
+            missing_ancestors: false,
+        }),
+        Err(err) if is_obstructed_ancestor_io(&err) => Ok(TargetSlotState::ObstructedAncestor {
+            ancestor: target,
+            detail: "target path obstructed by non-directory or symlink ancestor",
+        }),
+        Err(err) => Err(at(&target)(err)),
+    }
+}
+
+enum EnsureAncestorsOutcome {
+    Ready(Vec<PathBuf>),
+    Obstructed {
+        ancestor: PathBuf,
+        detail: &'static str,
+    },
+}
+
+/// Ensure every strict ancestor of `target_rel` under `root` exists as a real
+/// directory by walking top-down from `root` without ever following symlinks.
+fn ensure_ancestors_in_root(
+    root: &Path,
+    target_rel: &CanonicalPath,
+) -> Result<EnsureAncestorsOutcome, ApplyError> {
+    let components = target_rel_components(target_rel);
+    if components.len() <= 1 {
+        return Ok(EnsureAncestorsOutcome::Ready(Vec::new()));
+    }
+
+    let mut cur = root.to_path_buf();
+    let mut created_dirs = Vec::new();
+    for comp in &components[..components.len() - 1] {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_dir() => continue,
+            Ok(md) if md.file_type().is_symlink() => {
+                cleanup_empty_parents(&created_dirs);
+                return Ok(EnsureAncestorsOutcome::Obstructed {
+                    ancestor: cur,
+                    detail: "ancestor is a symlink",
+                });
+            }
+            Ok(_) => {
+                cleanup_empty_parents(&created_dirs);
+                return Ok(EnsureAncestorsOutcome::Obstructed {
+                    ancestor: cur,
+                    detail: "ancestor is not a directory",
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if is_obstructed_ancestor_io(&err) => {
+                cleanup_empty_parents(&created_dirs);
+                return Ok(EnsureAncestorsOutcome::Obstructed {
+                    ancestor: cur,
+                    detail: "ancestor path obstructed",
+                });
+            }
+            Err(err) => {
+                cleanup_empty_parents(&created_dirs);
+                return Err(at(&cur)(err));
+            }
+        }
+
+        let _widen = match widen_parent(&cur) {
+            Ok(guard) => guard,
+            Err(ApplyError::EscapesRoot) => {
+                cleanup_empty_parents(&created_dirs);
+                return Ok(EnsureAncestorsOutcome::Obstructed {
+                    ancestor: cur.parent().unwrap_or(root).to_path_buf(),
+                    detail: "parent directory became a symlink or non-directory",
+                });
+            }
+            Err(ApplyError::Io { ref source, .. }) if is_obstructed_ancestor_io(source) => {
+                cleanup_empty_parents(&created_dirs);
+                return Ok(EnsureAncestorsOutcome::Obstructed {
+                    ancestor: cur.parent().unwrap_or(root).to_path_buf(),
+                    detail: "parent path obstructed while widening",
+                });
+            }
+            Err(err) => {
+                cleanup_empty_parents(&created_dirs);
+                return Err(err);
+            }
+        };
+
+        match fs::create_dir(&cur) {
+            Ok(()) => {
+                if let Err(err) = fs::set_permissions(&cur, Permissions::from_mode(0o755)) {
+                    let _ = fs::remove_dir(&cur);
+                    cleanup_empty_parents(&created_dirs);
+                    return Err(at(&cur)(err));
+                }
+                if let Err(err) = sync_parent(&cur, None) {
+                    let _ = fs::remove_dir(&cur);
+                    cleanup_empty_parents(&created_dirs);
+                    return Err(err);
+                }
+                created_dirs.push(cur.clone());
+            }
+            Err(err) if is_exists_err(&err) => match fs::symlink_metadata(&cur) {
+                Ok(md) if md.file_type().is_dir() => {}
+                Ok(md) if md.file_type().is_symlink() => {
+                    cleanup_empty_parents(&created_dirs);
+                    return Ok(EnsureAncestorsOutcome::Obstructed {
+                        ancestor: cur,
+                        detail: "ancestor became a symlink",
+                    });
+                }
+                Ok(_) => {
+                    cleanup_empty_parents(&created_dirs);
+                    return Ok(EnsureAncestorsOutcome::Obstructed {
+                        ancestor: cur,
+                        detail: "ancestor became a non-directory",
+                    });
+                }
+                Err(md_err) if is_obstructed_ancestor_io(&md_err) => {
+                    cleanup_empty_parents(&created_dirs);
+                    return Ok(EnsureAncestorsOutcome::Obstructed {
+                        ancestor: cur,
+                        detail: "ancestor path obstructed",
+                    });
+                }
+                Err(md_err) => {
+                    cleanup_empty_parents(&created_dirs);
+                    return Err(at(&cur)(md_err));
+                }
+            },
+            Err(err) if is_obstructed_ancestor_io(&err) => {
+                cleanup_empty_parents(&created_dirs);
+                return Ok(EnsureAncestorsOutcome::Obstructed {
+                    ancestor: cur,
+                    detail: "ancestor path obstructed while creating directory",
+                });
+            }
+            Err(err) => {
+                cleanup_empty_parents(&created_dirs);
+                return Err(at(&cur)(err));
+            }
+        }
+    }
+
+    Ok(EnsureAncestorsOutcome::Ready(created_dirs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_into_absent_target(
+    root: &Path,
+    displaced_dir: &Path,
+    record_path: &Path,
+    record: &DecodedDisplacedRecord,
+    entry_path: &Path,
+    is_dir: bool,
+    target: &Path,
+    missing_ancestors: bool,
+    role: RootRole,
+    conflict_reason: &str,
+) -> Result<RecordRecoveryOutcome, ApplyError> {
+    let created_dirs = if missing_ancestors {
+        match ensure_ancestors_in_root(root, &record.target_rel)? {
+            EnsureAncestorsOutcome::Ready(dirs) => dirs,
+            EnsureAncestorsOutcome::Obstructed { ancestor, detail } => {
+                let reason = format!(
+                    "could not restore displaced entry due to obstructed ancestor {} ({detail})",
+                    ancestor.display()
+                );
+                quarantine_displaced_entry(
+                    root,
+                    displaced_dir,
+                    Some(record_path),
+                    entry_path,
+                    &record.entry_name,
+                    &record.target_rel,
+                    record.mutation_id,
+                    &record.disposition,
+                    role,
+                    &reason,
+                )?;
+                return Ok(RecordRecoveryOutcome::Resolved);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let _widen = match widen_parent(target) {
+        Ok(guard) => guard,
+        Err(ApplyError::EscapesRoot) => {
+            cleanup_empty_parents(&created_dirs);
+            let reason = format!(
+                "parent directory obstructed while restoring {}",
+                record.target_rel.as_str()
+            );
+            quarantine_displaced_entry(
+                root,
+                displaced_dir,
+                Some(record_path),
+                entry_path,
+                &record.entry_name,
+                &record.target_rel,
+                record.mutation_id,
+                &record.disposition,
+                role,
+                &reason,
+            )?;
+            return Ok(RecordRecoveryOutcome::Resolved);
+        }
+        Err(ApplyError::Io { ref source, .. }) if is_obstructed_ancestor_io(source) => {
+            cleanup_empty_parents(&created_dirs);
+            let reason = format!(
+                "ancestor obstructed while widening parent for {} ({source})",
+                record.target_rel.as_str()
+            );
+            quarantine_displaced_entry(
+                root,
+                displaced_dir,
+                Some(record_path),
+                entry_path,
+                &record.entry_name,
+                &record.target_rel,
+                record.mutation_id,
+                &record.disposition,
+                role,
+                &reason,
+            )?;
+            return Ok(RecordRecoveryOutcome::Resolved);
+        }
+        Err(err) => {
+            cleanup_empty_parents(&created_dirs);
+            return Err(err);
+        }
+    };
+
+    match rename_noreplace_with_dir_widen(entry_path, target, is_dir) {
+        Ok(widened_orig) => {
+            if let Some(orig_mode) = record.orig_dir_mode.or(widened_orig) {
+                let _ = fs::set_permissions(target, Permissions::from_mode(orig_mode & 0o7777));
+            }
+            sync_parent(target, None)?;
+            fs::remove_file(record_path).map_err(at(record_path))?;
+            sync_dir(displaced_dir, None)?;
+            Ok(RecordRecoveryOutcome::Resolved)
+        }
+        Err(err)
+            if is_exists_err(&err)
+                || err.kind() == io::ErrorKind::Unsupported
+                || is_obstructed_ancestor_io(&err) =>
+        {
+            drop(_widen);
+            cleanup_empty_parents(&created_dirs);
+            let reason = if is_obstructed_ancestor_io(&err) {
+                format!(
+                    "ancestor obstructed while restoring {} ({err})",
+                    record.target_rel.as_str()
+                )
+            } else {
+                conflict_reason.to_string()
+            };
+            quarantine_displaced_entry(
+                root,
+                displaced_dir,
+                Some(record_path),
+                entry_path,
+                &record.entry_name,
+                &record.target_rel,
+                record.mutation_id,
+                &record.disposition,
+                role,
+                &reason,
+            )?;
+            Ok(RecordRecoveryOutcome::Resolved)
+        }
+        Err(err) => {
+            drop(_widen);
+            cleanup_empty_parents(&created_dirs);
+            Err(at(target)(err))
+        }
+    }
 }
 
 fn staged_matches_isolated(
@@ -322,50 +697,24 @@ fn recover_displaced_record(
         // Step 4: RollbackCheck isolation record whose isolated target did NOT
         // match `staged_meta` (meaning a concurrent user edit was present!).
         DisplacedDisposition::RollbackCheck { .. } => {
-            let target = host_in_root(root, &record.target_rel)?;
             let is_dir = md.file_type().is_dir();
-            match fs::symlink_metadata(&target) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if let Some(parent) = target.parent() {
-                        if !parent.as_os_str().is_empty() && !parent.exists() {
-                            create_dir_all_with_mode(parent, 0o755, None)?;
-                        }
-                    }
-                    let _widen = widen_parent(&target)?;
-                    match rename_noreplace_with_dir_widen(&entry_path, &target, is_dir) {
-                        Ok(widened_orig) => {
-                            if let Some(orig_mode) = record.orig_dir_mode.or(widened_orig) {
-                                let _ = fs::set_permissions(
-                                    &target,
-                                    Permissions::from_mode(orig_mode & 0o7777),
-                                );
-                            }
-                            sync_parent(&target, None)?;
-                            fs::remove_file(record_path).map_err(at(record_path))?;
-                            sync_dir(displaced_dir, None)?;
-                            Ok(RecordRecoveryOutcome::Resolved)
-                        }
-                        Err(err)
-                            if is_exists_err(&err) || err.kind() == io::ErrorKind::Unsupported =>
-                        {
-                            quarantine_displaced_entry(
-                                root,
-                                displaced_dir,
-                                Some(record_path),
-                                &entry_path,
-                                &record.entry_name,
-                                &record.target_rel,
-                                record.mutation_id,
-                                &record.disposition,
-                                role,
-                                "rollback-isolated modified entry could not restore because target appeared",
-                            )?;
-                            Ok(RecordRecoveryOutcome::Resolved)
-                        }
-                        Err(err) => Err(at(&target)(err)),
-                    }
-                }
-                Ok(_) => {
+            match probe_target_slot(root, &record.target_rel)? {
+                TargetSlotState::Absent {
+                    target,
+                    missing_ancestors,
+                } => restore_into_absent_target(
+                    root,
+                    displaced_dir,
+                    record_path,
+                    &record,
+                    &entry_path,
+                    is_dir,
+                    &target,
+                    missing_ancestors,
+                    role,
+                    "rollback-isolated modified entry could not restore because target appeared",
+                ),
+                TargetSlotState::Occupied { .. } => {
                     quarantine_displaced_entry(
                         root,
                         displaced_dir,
@@ -380,7 +729,25 @@ fn recover_displaced_record(
                     )?;
                     Ok(RecordRecoveryOutcome::Resolved)
                 }
-                Err(err) => Err(at(&target)(err)),
+                TargetSlotState::ObstructedAncestor { ancestor, detail } => {
+                    let reason = format!(
+                        "rollback-isolated modified entry could not restore because ancestor {} is obstructed ({detail})",
+                        ancestor.display()
+                    );
+                    quarantine_displaced_entry(
+                        root,
+                        displaced_dir,
+                        Some(record_path),
+                        &entry_path,
+                        &record.entry_name,
+                        &record.target_rel,
+                        record.mutation_id,
+                        &record.disposition,
+                        role,
+                        &reason,
+                    )?;
+                    Ok(RecordRecoveryOutcome::Resolved)
+                }
             }
         }
         // Step 5: Slave uncommitted displacement -> rescue to `.arborsync-conflicts/`
@@ -422,9 +789,11 @@ fn recover_displaced_record(
                 )?;
                 return Ok(RecordRecoveryOutcome::Resolved);
             }
-            let target = host_in_root(root, &record.target_rel)?;
-            match fs::symlink_metadata(&target) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match probe_target_slot(root, &record.target_rel)? {
+                TargetSlotState::Absent {
+                    target,
+                    missing_ancestors,
+                } => {
                     // Case 6a: `target` is absent on disk.
                     if record.mutation_id.is_none() {
                         if record.staged_ino.is_none() {
@@ -458,47 +827,43 @@ fn recover_displaced_record(
                             return Ok(RecordRecoveryOutcome::Resolved);
                         }
                     }
-                    if let Some(parent) = target.parent() {
-                        if !parent.as_os_str().is_empty() && !parent.exists() {
-                            create_dir_all_with_mode(parent, 0o755, None)?;
-                        }
-                    }
-                    let _widen = widen_parent(&target)?;
                     let is_dir = md.file_type().is_dir();
-                    match rename_noreplace_with_dir_widen(&entry_path, &target, is_dir) {
-                        Ok(widened_orig) => {
-                            if let Some(orig_mode) = record.orig_dir_mode.or(widened_orig) {
-                                let _ = fs::set_permissions(
-                                    &target,
-                                    Permissions::from_mode(orig_mode & 0o7777),
-                                );
-                            }
-                            sync_parent(&target, None)?;
-                            fs::remove_file(record_path).map_err(at(record_path))?;
-                            sync_dir(displaced_dir, None)?;
-                            Ok(RecordRecoveryOutcome::Resolved)
-                        }
-                        Err(err)
-                            if is_exists_err(&err) || err.kind() == io::ErrorKind::Unsupported =>
-                        {
-                            quarantine_displaced_entry(
-                                root,
-                                displaced_dir,
-                                Some(record_path),
-                                &entry_path,
-                                &record.entry_name,
-                                &record.target_rel,
-                                record.mutation_id,
-                                &record.disposition,
-                                role,
-                                "target appeared while restoring displaced entry",
-                            )?;
-                            Ok(RecordRecoveryOutcome::Resolved)
-                        }
-                        Err(err) => Err(at(&target)(err)),
-                    }
+                    restore_into_absent_target(
+                        root,
+                        displaced_dir,
+                        record_path,
+                        &record,
+                        &entry_path,
+                        is_dir,
+                        &target,
+                        missing_ancestors,
+                        role,
+                        "target appeared while restoring displaced entry",
+                    )
                 }
-                Ok(target_md) => {
+                TargetSlotState::ObstructedAncestor { ancestor, detail } => {
+                    let reason = format!(
+                        "cannot restore displaced entry because ancestor {} is obstructed ({detail})",
+                        ancestor.display()
+                    );
+                    quarantine_displaced_entry(
+                        root,
+                        displaced_dir,
+                        Some(record_path),
+                        &entry_path,
+                        &record.entry_name,
+                        &record.target_rel,
+                        record.mutation_id,
+                        &record.disposition,
+                        role,
+                        &reason,
+                    )?;
+                    Ok(RecordRecoveryOutcome::Resolved)
+                }
+                TargetSlotState::Occupied {
+                    target,
+                    meta: target_md,
+                } => {
                     // Case 6b: `target` exists on disk.
                     // Inspect `target` BEFORE swapping: only swap `.entry` back into
                     // `target` if `target` is proven to hold our exact unmodified
@@ -538,7 +903,42 @@ fn recover_displaced_record(
 
                     let staged_ino = record.staged_ino.expect("verified above");
                     let staged_meta = record.staged_meta.as_ref().expect("verified above");
-                    let _widen = widen_parent(&target)?;
+                    let _widen = match widen_parent(&target) {
+                        Ok(guard) => guard,
+                        Err(ApplyError::EscapesRoot) => {
+                            quarantine_displaced_entry(
+                                root,
+                                displaced_dir,
+                                Some(record_path),
+                                &entry_path,
+                                &record.entry_name,
+                                &record.target_rel,
+                                record.mutation_id,
+                                &record.disposition,
+                                role,
+                                "parent directory obstructed before recovery swap",
+                            )?;
+                            return Ok(RecordRecoveryOutcome::Resolved);
+                        }
+                        Err(ApplyError::Io { ref source, .. })
+                            if is_obstructed_ancestor_io(source) =>
+                        {
+                            quarantine_displaced_entry(
+                                root,
+                                displaced_dir,
+                                Some(record_path),
+                                &entry_path,
+                                &record.entry_name,
+                                &record.target_rel,
+                                record.mutation_id,
+                                &record.disposition,
+                                role,
+                                "ancestor obstructed before recovery swap",
+                            )?;
+                            return Ok(RecordRecoveryOutcome::Resolved);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     match exchange_with_dir_widen(&entry_path, &target) {
                         Ok((true, swapped_orig_mode)) => {
                             if let Some(orig_mode) = record.orig_dir_mode {
@@ -598,7 +998,6 @@ fn recover_displaced_record(
                         }
                     }
                 }
-                Err(err) => Err(at(&target)(err)),
             }
         }
         DisplacedDisposition::DisposableTrash => {
@@ -1434,5 +1833,528 @@ mod tests {
         assert!(!root.join("src/deleted.txt").exists());
         assert_eq!(fs::read(&ret_present).unwrap(), b"quarantined-present-bytes");
         assert_eq!(fs::read(&ret_absent).unwrap(), b"quarantined-absent-bytes");
+    }
+
+    #[test]
+    fn probe_target_slot_classifies_absent_occupied_and_obstructed_ancestors() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x"), b"external-secret").unwrap();
+
+        // Root itself is never a valid displaced child slot.
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::root()).unwrap(),
+            TargetSlotState::ObstructedAncestor {
+                detail: "target is root",
+                ..
+            }
+        ));
+
+        // Direct absent leaf and missing intermediate ancestor.
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::parse("/top.txt").unwrap()).unwrap(),
+            TargetSlotState::Absent {
+                ref target,
+                missing_ancestors: false,
+            } if target == &root.join("top.txt")
+        ));
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::parse("/missing/sub/x").unwrap()).unwrap(),
+            TargetSlotState::Absent {
+                ref target,
+                missing_ancestors: true,
+            } if target == &root.join("missing/sub/x")
+        ));
+
+        // Real directory + occupied leaf (regular file and symlink leaf).
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/file.txt"), b"present").unwrap();
+        symlink(&outside, root.join("dir/link_leaf")).unwrap();
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::parse("/dir/file.txt").unwrap()).unwrap(),
+            TargetSlotState::Occupied { ref target, ref meta }
+                if target == &root.join("dir/file.txt") && meta.file_type().is_file()
+        ));
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::parse("/dir/link_leaf").unwrap()).unwrap(),
+            TargetSlotState::Occupied { ref target, ref meta }
+                if target == &root.join("dir/link_leaf") && meta.file_type().is_symlink()
+        ));
+
+        // Regular file ancestor.
+        fs::write(root.join("file_anc"), b"not-a-dir").unwrap();
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::parse("/file_anc/x").unwrap()).unwrap(),
+            TargetSlotState::ObstructedAncestor {
+                ref ancestor,
+                detail: "ancestor is not a directory",
+            } if ancestor == &root.join("file_anc")
+        ));
+
+        // Symlink ancestor pointing outside root (must NOT follow into `outside/x`).
+        symlink(&outside, root.join("sym_ext")).unwrap();
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::parse("/sym_ext/x").unwrap()).unwrap(),
+            TargetSlotState::ObstructedAncestor {
+                ref ancestor,
+                detail: "ancestor is a symlink",
+            } if ancestor == &root.join("sym_ext")
+        ));
+
+        // Dangling symlink ancestor.
+        symlink(base.path().join("nonexistent"), root.join("sym_dangling")).unwrap();
+        assert!(matches!(
+            probe_target_slot(&root, &CanonicalPath::parse("/sym_dangling/sub/x").unwrap()).unwrap(),
+            TargetSlotState::ObstructedAncestor {
+                ref ancestor,
+                detail: "ancestor is a symlink",
+            } if ancestor == &root.join("sym_dangling")
+        ));
+    }
+
+    #[test]
+    fn master_restore_if_missing_with_symlink_and_dangling_ancestors_quarantines_safely() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+        let outside = base.path().join("outside_target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("sentinel.txt"), b"must-not-be-touched").unwrap();
+
+        let ext_link = root.join("ext");
+        symlink(&outside, &ext_link).unwrap();
+        let ext_deep_link = root.join("ext_deep");
+        symlink(&outside, &ext_deep_link).unwrap();
+        let dangling_target = base.path().join("does-not-exist");
+        let dangling_link = root.join("dangling");
+        symlink(&dangling_target, &dangling_link).unwrap();
+
+        let displaced = displaced_dir_for(&root);
+        fs::create_dir_all(&displaced).unwrap();
+
+        // 1. Shallow child under symlink pointing outside root (`/ext/x`).
+        fs::write(displaced.join("disp-ext.entry"), b"displaced-ext").unwrap();
+        write_test_displaced_record_v2(
+            &root,
+            "disp-ext",
+            MutationId::random(),
+            "disp-ext.entry",
+            CanonicalPath::parse("/ext/x").unwrap(),
+            None,
+            None,
+            None,
+            None,
+            DisplacedDisposition::RestoreIfMissing,
+        )
+        .unwrap();
+
+        // 2. Deep child under symlink pointing outside root (`/ext_deep/newsub/x`).
+        fs::write(displaced.join("disp-ext-deep.entry"), b"displaced-ext-deep").unwrap();
+        write_test_displaced_record_v2(
+            &root,
+            "disp-ext-deep",
+            MutationId::random(),
+            "disp-ext-deep.entry",
+            CanonicalPath::parse("/ext_deep/newsub/x").unwrap(),
+            None,
+            None,
+            None,
+            None,
+            DisplacedDisposition::RestoreIfMissing,
+        )
+        .unwrap();
+
+        // 3. Child under dangling symlink (`/dangling/x`).
+        fs::write(displaced.join("disp-dangling.entry"), b"displaced-dangling").unwrap();
+        write_test_displaced_record_v2(
+            &root,
+            "disp-dangling",
+            MutationId::random(),
+            "disp-dangling.entry",
+            CanonicalPath::parse("/dangling/x").unwrap(),
+            None,
+            None,
+            None,
+            None,
+            DisplacedDisposition::RestoreIfMissing,
+        )
+        .unwrap();
+
+        prepare_root(&root, RootRole::Master).unwrap();
+
+        // External directory MUST be completely untouched (no file or subdir created outside root!).
+        assert_eq!(
+            fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"must-not-be-touched"
+        );
+        assert!(!outside.join("x").exists());
+        assert!(!outside.join("newsub").exists());
+        assert!(!dangling_target.exists());
+
+        // Symlinks themselves MUST be preserved untouched.
+        assert!(fs::symlink_metadata(&ext_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&ext_link).unwrap(), outside);
+        assert!(
+            fs::symlink_metadata(&ext_deep_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&ext_deep_link).unwrap(), outside);
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&dangling_link).unwrap(), dangling_target);
+
+        // All displaced entries MUST be quarantined in `retained/` with `.info` metadata,
+        // and `displaced/` MUST be cleanly removed.
+        assert!(!displaced_dir_for(&root).exists());
+        let retained = retained_dir_for(&root);
+        assert_eq!(
+            fs::read(retained.join("disp-ext.entry")).unwrap(),
+            b"displaced-ext"
+        );
+        assert!(retained.join("disp-ext.info").exists());
+        assert_eq!(
+            fs::read(retained.join("disp-ext-deep.entry")).unwrap(),
+            b"displaced-ext-deep"
+        );
+        assert!(retained.join("disp-ext-deep.info").exists());
+        assert_eq!(
+            fs::read(retained.join("disp-dangling.entry")).unwrap(),
+            b"displaced-dangling"
+        );
+        assert!(retained.join("disp-dangling.info").exists());
+
+        // Second restart MUST succeed cleanly and remain idempotent.
+        prepare_root(&root, RootRole::Master).unwrap();
+        assert!(!displaced_dir_for(&root).exists());
+        assert!(!outside.join("x").exists());
+        assert!(!outside.join("newsub").exists());
+        assert_eq!(
+            fs::read(retained.join("disp-ext.entry")).unwrap(),
+            b"displaced-ext"
+        );
+        assert_eq!(
+            fs::read(retained.join("disp-dangling.entry")).unwrap(),
+            b"displaced-dangling"
+        );
+    }
+
+    #[test]
+    fn master_and_slave_rollback_check_with_obstructed_ancestors_quarantines_user_edits() {
+        use std::fs::OpenOptions;
+
+        let plant_edited_rollback_check = |root: &Path,
+                                           stem: &str,
+                                           target_rel: &str,
+                                           staged_bytes: &[u8],
+                                           edited_bytes: &[u8],
+                                           canonical_path: Option<&str>| {
+            let displaced = displaced_dir_for(root);
+            fs::create_dir_all(&displaced).unwrap();
+            let entry_name = format!("{stem}.entry");
+            let entry_path = displaced.join(&entry_name);
+            fs::write(&entry_path, staged_bytes).unwrap();
+            let md = fs::symlink_metadata(&entry_path).unwrap();
+            let staged_meta = meta::observe_path(&entry_path)
+                .unwrap()
+                .into_present()
+                .unwrap()
+                .into_inner();
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&entry_path)
+                    .unwrap();
+                f.write_all(edited_bytes).unwrap();
+                f.sync_all().unwrap();
+            }
+            write_test_displaced_record_v2(
+                root,
+                stem,
+                MutationId::random(),
+                &entry_name,
+                CanonicalPath::parse(target_rel).unwrap(),
+                None,
+                Some((md.dev(), md.ino())),
+                Some(staged_meta),
+                None,
+                DisplacedDisposition::RollbackCheck {
+                    canonical_path: canonical_path.map(|c| CanonicalPath::parse(c).unwrap()),
+                },
+            )
+            .unwrap();
+        };
+
+        // 1. Master RollbackCheck with non-directory ancestor AND symlink ancestor.
+        let base_m = tempfile::tempdir().unwrap();
+        let root_m = prepare_root(&base_m.path().join("central"), RootRole::Master).unwrap();
+        let outside_m = base_m.path().join("outside_m");
+        fs::create_dir_all(&outside_m).unwrap();
+        fs::write(root_m.join("file_anc"), b"master-file-ancestor").unwrap();
+        symlink(&outside_m, root_m.join("sym_anc")).unwrap();
+
+        plant_edited_rollback_check(
+            &root_m,
+            "disp-rb-m-file",
+            "/file_anc/x",
+            b"staged-m-file",
+            b"user-edit-m-file",
+            None,
+        );
+        plant_edited_rollback_check(
+            &root_m,
+            "disp-rb-m-sym",
+            "/sym_anc/x",
+            b"staged-m-sym",
+            b"user-edit-m-sym",
+            None,
+        );
+
+        prepare_root(&root_m, RootRole::Master).unwrap();
+        assert_eq!(
+            fs::read(root_m.join("file_anc")).unwrap(),
+            b"master-file-ancestor"
+        );
+        assert!(
+            fs::symlink_metadata(root_m.join("sym_anc"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!outside_m.join("x").exists());
+        assert!(!displaced_dir_for(&root_m).exists());
+        let retained_m = retained_dir_for(&root_m);
+        assert_eq!(
+            fs::read(retained_m.join("disp-rb-m-file.entry")).unwrap(),
+            b"user-edit-m-file"
+        );
+        assert_eq!(
+            fs::read(retained_m.join("disp-rb-m-sym.entry")).unwrap(),
+            b"user-edit-m-sym"
+        );
+        // Second Master restart succeeds cleanly.
+        prepare_root(&root_m, RootRole::Master).unwrap();
+        assert_eq!(
+            fs::read(retained_m.join("disp-rb-m-file.entry")).unwrap(),
+            b"user-edit-m-file"
+        );
+        assert_eq!(
+            fs::read(retained_m.join("disp-rb-m-sym.entry")).unwrap(),
+            b"user-edit-m-sym"
+        );
+
+        // 2. Slave RollbackCheck with non-directory ancestor AND symlink ancestor.
+        let base_s = tempfile::tempdir().unwrap();
+        let root_s = prepare_slave_root(&base_s.path().join("checkout")).unwrap();
+        let outside_s = base_s.path().join("outside_s");
+        fs::create_dir_all(&outside_s).unwrap();
+        fs::write(root_s.join("file_anc"), b"slave-file-ancestor").unwrap();
+        symlink(&outside_s, root_s.join("sym_anc")).unwrap();
+
+        plant_edited_rollback_check(
+            &root_s,
+            "disp-rb-s-file",
+            "/file_anc/x",
+            b"staged-s-file",
+            b"user-edit-s-file",
+            Some("/src/file_anc/x"),
+        );
+        plant_edited_rollback_check(
+            &root_s,
+            "disp-rb-s-sym",
+            "/sym_anc/x",
+            b"staged-s-sym",
+            b"user-edit-s-sym",
+            Some("/src/sym_anc/x"),
+        );
+
+        prepare_slave_root(&root_s).unwrap();
+        assert_eq!(
+            fs::read(root_s.join("file_anc")).unwrap(),
+            b"slave-file-ancestor"
+        );
+        assert!(
+            fs::symlink_metadata(root_s.join("sym_anc"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!outside_s.join("x").exists());
+        assert!(!root_s.join(RESERVED_TMP).exists());
+        let sc_file = conflict_sidecar_path(
+            &root_s,
+            &CanonicalPath::parse("/src/file_anc/x").unwrap(),
+            &hash_bytes(b"user-edit-s-file"),
+        );
+        let sc_sym = conflict_sidecar_path(
+            &root_s,
+            &CanonicalPath::parse("/src/sym_anc/x").unwrap(),
+            &hash_bytes(b"user-edit-s-sym"),
+        );
+        assert_eq!(fs::read(&sc_file).unwrap(), b"user-edit-s-file");
+        assert_eq!(fs::read(&sc_sym).unwrap(), b"user-edit-s-sym");
+
+        // Second Slave restart succeeds cleanly.
+        prepare_slave_root(&root_s).unwrap();
+        assert_eq!(
+            fs::read(root_s.join("file_anc")).unwrap(),
+            b"slave-file-ancestor"
+        );
+        assert_eq!(fs::read(&sc_file).unwrap(), b"user-edit-s-file");
+        assert_eq!(fs::read(&sc_sym).unwrap(), b"user-edit-s-sym");
+        assert!(!root_s.join(RESERVED_TMP).exists());
+    }
+
+    #[test]
+    fn missing_intermediate_parents_recreate_cleanly_for_restore_and_rollback_check() {
+        use std::fs::OpenOptions;
+
+        // 1. Master RestoreIfMissing under a read-only existing parent (`ro_top`) + missing `/sub/deep`.
+        let base_m = tempfile::tempdir().unwrap();
+        let root_m = prepare_root(&base_m.path().join("central"), RootRole::Master).unwrap();
+        let ro_top = root_m.join("ro_top");
+        fs::create_dir_all(&ro_top).unwrap();
+        fs::set_permissions(&ro_top, Permissions::from_mode(0o555)).unwrap();
+
+        let displaced_m = displaced_dir_for(&root_m);
+        fs::create_dir_all(&displaced_m).unwrap();
+        fs::write(displaced_m.join("disp-deep.entry"), b"restored-deep-bytes").unwrap();
+        write_test_displaced_record_v2(
+            &root_m,
+            "disp-deep",
+            MutationId::random(),
+            "disp-deep.entry",
+            CanonicalPath::parse("/ro_top/sub/deep/x.txt").unwrap(),
+            None,
+            None,
+            None,
+            None,
+            DisplacedDisposition::RestoreIfMissing,
+        )
+        .unwrap();
+
+        // Also plant a Master RollbackCheck record with all intermediate parents missing (`/rb/a/b/y.txt`).
+        let rb_entry_m = displaced_m.join("disp-rb-deep.entry");
+        fs::write(&rb_entry_m, b"staged-rb-deep").unwrap();
+        let rb_md_m = fs::symlink_metadata(&rb_entry_m).unwrap();
+        let rb_meta_m = meta::observe_path(&rb_entry_m)
+            .unwrap()
+            .into_present()
+            .unwrap()
+            .into_inner();
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&rb_entry_m)
+                .unwrap();
+            f.write_all(b"edited-rb-deep").unwrap();
+            f.sync_all().unwrap();
+        }
+        write_test_displaced_record_v2(
+            &root_m,
+            "disp-rb-deep",
+            MutationId::random(),
+            "disp-rb-deep.entry",
+            CanonicalPath::parse("/rb/a/b/y.txt").unwrap(),
+            None,
+            Some((rb_md_m.dev(), rb_md_m.ino())),
+            Some(rb_meta_m),
+            None,
+            DisplacedDisposition::RollbackCheck {
+                canonical_path: None,
+            },
+        )
+        .unwrap();
+
+        prepare_root(&root_m, RootRole::Master).unwrap();
+        assert_eq!(
+            fs::read(root_m.join("ro_top/sub/deep/x.txt")).unwrap(),
+            b"restored-deep-bytes"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&ro_top).unwrap().mode() & 0o777,
+            0o555,
+            "existing read-only ancestor mode must be restored"
+        );
+        assert_eq!(
+            fs::symlink_metadata(root_m.join("ro_top/sub")).unwrap().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read(root_m.join("rb/a/b/y.txt")).unwrap(),
+            b"edited-rb-deep"
+        );
+        assert!(!root_m.join(RESERVED_TMP).exists());
+
+        // Second restart is clean and idempotent.
+        prepare_root(&root_m, RootRole::Master).unwrap();
+        assert_eq!(
+            fs::read(root_m.join("ro_top/sub/deep/x.txt")).unwrap(),
+            b"restored-deep-bytes"
+        );
+        assert_eq!(
+            fs::read(root_m.join("rb/a/b/y.txt")).unwrap(),
+            b"edited-rb-deep"
+        );
+        assert!(!root_m.join(RESERVED_TMP).exists());
+        fs::set_permissions(&ro_top, Permissions::from_mode(0o755)).unwrap();
+
+        // 2. Slave RollbackCheck with missing intermediate directories (`/sub/deep/z.txt`).
+        let base_s = tempfile::tempdir().unwrap();
+        let root_s = prepare_slave_root(&base_s.path().join("checkout")).unwrap();
+        let displaced_s = displaced_dir_for(&root_s);
+        fs::create_dir_all(&displaced_s).unwrap();
+        let rb_entry_s = displaced_s.join("disp-rb-s-deep.entry");
+        fs::write(&rb_entry_s, b"staged-s-deep").unwrap();
+        let rb_md_s = fs::symlink_metadata(&rb_entry_s).unwrap();
+        let rb_meta_s = meta::observe_path(&rb_entry_s)
+            .unwrap()
+            .into_present()
+            .unwrap()
+            .into_inner();
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&rb_entry_s)
+                .unwrap();
+            f.write_all(b"edited-s-deep").unwrap();
+            f.sync_all().unwrap();
+        }
+        write_test_displaced_record_v2(
+            &root_s,
+            "disp-rb-s-deep",
+            MutationId::random(),
+            "disp-rb-s-deep.entry",
+            CanonicalPath::parse("/sub/deep/z.txt").unwrap(),
+            None,
+            Some((rb_md_s.dev(), rb_md_s.ino())),
+            Some(rb_meta_s),
+            None,
+            DisplacedDisposition::RollbackCheck {
+                canonical_path: Some(CanonicalPath::parse("/src/sub/deep/z.txt").unwrap()),
+            },
+        )
+        .unwrap();
+
+        prepare_slave_root(&root_s).unwrap();
+        assert_eq!(
+            fs::read(root_s.join("sub/deep/z.txt")).unwrap(),
+            b"edited-s-deep"
+        );
+        assert!(!root_s.join(RESERVED_TMP).exists());
+        prepare_slave_root(&root_s).unwrap();
+        assert_eq!(
+            fs::read(root_s.join("sub/deep/z.txt")).unwrap(),
+            b"edited-s-deep"
+        );
     }
 }
