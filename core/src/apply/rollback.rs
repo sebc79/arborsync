@@ -945,7 +945,11 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        seed.commit().reclaim().unwrap();
+        seed.commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
 
         let v2 = b"installed-v2";
         let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
@@ -1076,7 +1080,12 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        seed_r.commit().reclaim().unwrap();
+        seed_r
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
 
         let RenameOutcome::Ready(validated_rename) = PreparedRename::execute_conditional(
             &root,

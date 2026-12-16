@@ -1002,7 +1002,13 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        let trash = committed_rm.commit().into_trash_path().unwrap().unwrap();
+        let trash = committed_rm
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .into_trash_path()
+            .unwrap()
+            .unwrap();
         assert!(trash.exists());
         assert!(!host2.exists());
 

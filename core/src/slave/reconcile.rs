@@ -321,20 +321,88 @@ impl Slave {
         let found = meta::collect_from_path(&host)
             .map_err(SlaveError::io(&host))?
             .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
-        if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
+        let validated = match apply::PreparedMutation::execute(
             &local,
             &relative,
             apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(found.clone())),
             apply::DisplacedDisposition::DisposableTrash,
             None,
         )? {
-            validated.commit().reclaim()?;
-        }
+            apply::TxOutcome::Ready(validated) => validated,
+            apply::TxOutcome::Diverged(_) => {
+                unreachable!("ForceInstall(Dir) never diverges")
+            }
+        };
         let ck = self.checkout(checkout_id)?.id.clone();
-        if self.meta(checkout_id, path)?.is_none() {
-            self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
-            self.write_index(&ck, path, Some(&found), index::LastSynced::Keep)?;
+        let pre_commit = (|| -> Result<(bool, Vec<(CanonicalPath, FileMetadata)>), SlaveError> {
+            let need_index = self.meta(checkout_id, path)?.is_none();
+            let missing = if need_index {
+                self.collect_missing_ancestors(checkout_id, path)?
+            } else {
+                Vec::new()
+            };
+            Ok((need_index, missing))
+        })();
+        let (need_index, missing_ancestors) = match pre_commit {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Err(rb_err) = validated.rollback() {
+                    log::error!(
+                        "slave ensure_local_dir rollback failed after pre-commit error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
+            }
+        };
+        let (committed, ()) = match validated.commit_with(|mutation_id| {
+            if !need_index {
+                debug_assert!(mutation_id.is_none());
+                return Ok(());
+            }
+            let mut changes: Vec<index::LeafChange<'_>> =
+                Vec::with_capacity(missing_ancestors.len() + 1);
+            for (dir, meta) in &missing_ancestors {
+                changes.push(index::LeafChange {
+                    path: dir,
+                    meta: Some(meta),
+                    last_synced: index::LastSynced::Keep,
+                });
+            }
+            changes.push(index::LeafChange {
+                path,
+                meta: Some(&found),
+                last_synced: index::LastSynced::Keep,
+            });
+            index::commit_leaves_with_hook(
+                &self.store,
+                &ck,
+                changes.iter().copied(),
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(SlaveError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!(
+                        "slave ensure_local_dir rollback failed after index error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
+            }
+        };
+        if need_index {
+            for (dir, meta) in &missing_ancestors {
+                self.invalidate_hash_for_write(checkout_id, dir, meta.is_dir());
+            }
+            self.invalidate_hash_for_write(checkout_id, path, found.is_dir());
         }
+        committed.reclaim_with_store(&self.store)?;
         Ok(())
     }
 

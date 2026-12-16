@@ -29,7 +29,7 @@ use crate::protocol::{
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
-use crate::storage::{CheckoutId, MutationId, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
@@ -532,34 +532,6 @@ impl Slave {
         Ok(())
     }
 
-    fn write_index_with_mutation(
-        &mut self,
-        ck: &CheckoutId,
-        path: &CanonicalPath,
-        leaf: Option<&FileMetadata>,
-        last_synced: index::LastSynced,
-        mutation_id: Option<MutationId>,
-    ) -> Result<(), SlaveError> {
-        let change = index::LeafChange {
-            path,
-            meta: leaf,
-            last_synced,
-        };
-        index::commit_leaves_with_hook(&self.store, ck, [change], |batch| {
-            if let Some(id) = mutation_id {
-                batch.put_committed_mutation(id)?;
-            }
-            Ok(())
-        })
-        .map_err(SlaveError::index)?;
-        let checkout_id = ck.as_str();
-        match leaf {
-            Some(meta) => self.invalidate_hash_for_write(checkout_id, path, meta.is_dir()),
-            None => self.invalidate_hash_prefix(checkout_id, path),
-        }
-        Ok(())
-    }
-
     fn rename_index(
         &mut self,
         ck: &CheckoutId,
@@ -568,24 +540,16 @@ impl Slave {
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
     ) -> Result<(), SlaveError> {
-        self.rename_index_with_mutation(ck, from, to, to_new, last_synced, None)
-    }
-
-    fn rename_index_with_mutation(
-        &mut self,
-        ck: &CheckoutId,
-        from: &CanonicalPath,
-        to: &CanonicalPath,
-        to_new: &FileMetadata,
-        last_synced: index::LastSynced,
-        mutation_id: Option<MutationId>,
-    ) -> Result<(), SlaveError> {
-        index::rename_subtree_with_hook(&self.store, ck, from, to, to_new, last_synced, |batch| {
-            if let Some(id) = mutation_id {
-                batch.put_committed_mutation(id)?;
-            }
-            Ok(())
-        })
+        index::rename_subtree_with_hook(
+            &self.store,
+            ck,
+            from,
+            to,
+            to_new,
+            &[],
+            last_synced,
+            |_| Ok(()),
+        )
         .map_err(SlaveError::index)?;
         let checkout_id = ck.as_str();
         self.invalidate_hash_prefix(checkout_id, from);
@@ -963,6 +927,8 @@ impl Slave {
             apply::TxOutcome::Ready(validated) => validated,
             apply::TxOutcome::Diverged(_) => unreachable!("recursive ForceRemove never diverges"),
         };
+        let ck = self.checkout(&checkout_id)?.id.clone();
+        let had_displaced = validated.displaced().is_some();
         if let Some(displaced) = validated.displaced() {
             if !policy.suppress_sidecar {
                 let preserve_res = (|| -> Result<(), SlaveError> {
@@ -999,32 +965,56 @@ impl Slave {
                 })();
                 if let Err(err) = preserve_res {
                     if let Err(rb_err) = validated.rollback() {
-                        log::error!("slave delete rollback failed after sidecar error ({err}): {rb_err}");
+                        log::error!(
+                            "slave delete rollback failed after sidecar error ({err}): {rb_err}"
+                        );
                     }
                     return Err(err);
                 }
             }
-            let ck = self.checkout(&checkout_id)?.id.clone();
-            if let Err(err) = self.write_index_with_mutation(
-                &ck,
-                &path,
-                None,
-                index::LastSynced::AdoptLeaf,
-                validated.mutation_id(),
-            ) {
-                if let Err(rb_err) = validated.rollback() {
-                    log::error!("slave delete rollback failed after index error ({err}): {rb_err}");
+        }
+        let (committed, ()) = match validated.commit_with(|mutation_id| {
+            if had_displaced || indexed.is_some() {
+                index::commit_leaves_with_hook(
+                    &self.store,
+                    &ck,
+                    [index::LeafChange {
+                        path: &path,
+                        meta: None,
+                        last_synced: index::LastSynced::AdoptLeaf,
+                    }],
+                    |batch| {
+                        if let Some(id) = mutation_id {
+                            batch.put_committed_mutation(id)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(SlaveError::index)
+            } else {
+                self.store
+                    .write_batch(|batch| {
+                        batch.del_last_synced(&ck, &path)?;
+                        if let Some(id) = mutation_id {
+                            batch.put_committed_mutation(id)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(SlaveError::index)
+            }
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!(
+                        "slave delete rollback failed after index error ({err}): {rb_err}"
+                    );
                 }
                 return Err(err);
             }
-        } else if indexed.is_some() {
-            let ck = self.checkout(&checkout_id)?.id.clone();
-            self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf)?;
-        } else {
-            self.write_last_synced(&checkout_id, &path, None, None)?;
-            self.invalidate_hash_prefix(&checkout_id, &path);
-        }
-        validated.commit().reclaim_with_store(&self.store)?;
+        };
+        self.invalidate_hash_prefix(&checkout_id, &path);
+        committed.reclaim_with_store(&self.store)?;
         self.clear_convergence_cache(&checkout_id);
         Ok(Reply::Send(self.pump_and_report()?))
     }
@@ -1507,40 +1497,74 @@ impl Slave {
                 unreachable!("ForceInstall with prepared content never diverges")
             }
         };
-        if let Some(displaced) = validated.displaced() {
-            if let Err(err) = self.preserve_displaced(
-                checkout_id,
-                path,
-                displaced,
-                Some(new.kind()),
-                new.content_hash(),
-                sidecar_policy,
-            ) {
+        let ck = self.checkout(checkout_id)?.id.clone();
+        let pre_commit = (|| -> Result<Vec<(CanonicalPath, FileMetadata)>, SlaveError> {
+            if let Some(displaced) = validated.displaced() {
+                self.preserve_displaced(
+                    checkout_id,
+                    path,
+                    displaced,
+                    Some(new.kind()),
+                    new.content_hash(),
+                    sidecar_policy,
+                )?;
+            }
+            self.collect_missing_ancestors(checkout_id, path)
+        })();
+        let missing_ancestors = match pre_commit {
+            Ok(missing) => missing,
+            Err(err) => {
                 if let Err(rb_err) = validated.rollback() {
-                    log::error!("slave install rollback failed after sidecar error ({err}): {rb_err}");
+                    log::error!(
+                        "slave install rollback failed after pre-commit error ({err}): {rb_err}"
+                    );
                 }
                 return Err(err);
             }
-        }
-        let ck = self.checkout(checkout_id)?.id.clone();
-        let db_res = self
-            .index_ancestors(checkout_id, path, index::LastSynced::AdoptLeaf)
-            .and_then(|()| {
-                self.write_index_with_mutation(
-                    &ck,
-                    path,
-                    Some(new),
-                    index::LastSynced::AdoptLeaf,
-                    validated.mutation_id(),
-                )
+        };
+        let mut changes: Vec<index::LeafChange<'_>> =
+            Vec::with_capacity(missing_ancestors.len() + 1);
+        for (dir, found) in &missing_ancestors {
+            changes.push(index::LeafChange {
+                path: dir,
+                meta: Some(found),
+                last_synced: index::LastSynced::AdoptLeaf,
             });
-        if let Err(err) = db_res {
-            if let Err(rb_err) = validated.rollback() {
-                log::error!("slave install rollback failed after index error ({err}): {rb_err}");
-            }
-            return Err(err);
         }
-        validated.commit().reclaim_with_store(&self.store)?;
+        changes.push(index::LeafChange {
+            path,
+            meta: Some(new),
+            last_synced: index::LastSynced::AdoptLeaf,
+        });
+        let (committed, ()) = match validated.commit_with(|mutation_id| {
+            index::commit_leaves_with_hook(
+                &self.store,
+                &ck,
+                changes.iter().copied(),
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(SlaveError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!(
+                        "slave install rollback failed after index error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
+            }
+        };
+        for (dir, found) in &missing_ancestors {
+            self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
+        }
+        self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
+        committed.reclaim_with_store(&self.store)?;
         Ok(())
     }
 
@@ -1603,13 +1627,36 @@ impl Slave {
             apply::TxOutcome::Diverged(_) => return Ok(false),
         };
         let ck = self.checkout(checkout_id)?.id.clone();
-        if let Err(err) = self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf) {
-            if let Err(rb_err) = validated.rollback() {
-                log::error!("slave apply_meta rollback failed after index error ({err}): {rb_err}");
+        let (committed, ()) = match validated.commit_with(|mutation_id| {
+            index::commit_leaves_with_hook(
+                &self.store,
+                &ck,
+                [index::LeafChange {
+                    path,
+                    meta: Some(new),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                }],
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(SlaveError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!(
+                        "slave apply_meta rollback failed after index error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        validated.commit().reclaim_with_store(&self.store)?;
+        };
+        self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
+        committed.reclaim_with_store(&self.store)?;
         Ok(true)
     }
 
@@ -1693,19 +1740,36 @@ impl Slave {
             }
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        if let Err(err) = self.write_index_with_mutation(
-            &ck,
-            path,
-            None,
-            index::LastSynced::AdoptLeaf,
-            validated.mutation_id(),
-        ) {
-            if let Err(rb_err) = validated.rollback() {
-                log::error!("slave remove rollback failed after index error ({err}): {rb_err}");
+        let (committed, ()) = match validated.commit_with(|mutation_id| {
+            index::commit_leaves_with_hook(
+                &self.store,
+                &ck,
+                [index::LeafChange {
+                    path,
+                    meta: None,
+                    last_synced: index::LastSynced::AdoptLeaf,
+                }],
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(SlaveError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!(
+                        "slave remove rollback failed after index error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-        validated.commit().reclaim_with_store(&self.store)?;
+        };
+        self.invalidate_hash_prefix(checkout_id, path);
+        committed.reclaim_with_store(&self.store)?;
         Ok(())
     }
 
@@ -1822,6 +1886,37 @@ impl Slave {
                 None => batch.del_last_synced(&ck, path),
             })
             .map_err(SlaveError::index)
+    }
+
+    pub(super) fn collect_missing_ancestors(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, SlaveError> {
+        let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
+        ancestors.reverse();
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let mut missing: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
+        for dir in ancestors {
+            if !central.covers(&dir) {
+                continue;
+            }
+            if self
+                .store
+                .get_meta(&ck, &dir)
+                .map_err(SlaveError::index)?
+                .is_some()
+            {
+                continue;
+            }
+            let relative = strip_central(&central, &dir)?;
+            let host = confine_host(&local, &relative)?;
+            let Some(found) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
+                continue;
+            };
+            missing.push((dir, found));
+        }
+        Ok(missing)
     }
 
     fn index_ancestors(

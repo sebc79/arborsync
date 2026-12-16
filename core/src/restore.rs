@@ -333,6 +333,17 @@ fn widen_readonly_dirs(
     Ok(guard)
 }
 
+fn commit_disposable_reclaim(validated: apply::ValidatedMutation) -> Result<(), RestoreError> {
+    let (committed, ()) = validated
+        .commit_with(|mid| {
+            debug_assert!(mid.is_none(), "restore uses DisposableTrash");
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|(never, _)| match never {});
+    committed.reclaim()?;
+    Ok(())
+}
+
 fn apply_disk(
     central_root: &Path,
     source: &Path,
@@ -357,7 +368,7 @@ fn apply_disk(
             apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
         )? {
-            validated.commit().reclaim()?;
+            commit_disposable_reclaim(validated)?;
         }
     }
 
@@ -393,7 +404,7 @@ fn apply_disk(
             apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
         )? {
-            validated.commit().reclaim()?;
+            commit_disposable_reclaim(validated)?;
         }
         let host = confine_host(central_root, path)?;
         let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
@@ -423,7 +434,7 @@ fn install(
                 apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
             )? {
-                validated.commit().reclaim()?;
+                commit_disposable_reclaim(validated)?;
             }
         }
         FileMetadata::File { .. } => {
@@ -437,7 +448,7 @@ fn install(
                 apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
             )? {
-                validated.commit().reclaim()?;
+                commit_disposable_reclaim(validated)?;
             }
         }
         FileMetadata::Symlink { .. } => {
@@ -452,7 +463,7 @@ fn install(
                 apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
             )? {
-                validated.commit().reclaim()?;
+                commit_disposable_reclaim(validated)?;
             }
         }
     }

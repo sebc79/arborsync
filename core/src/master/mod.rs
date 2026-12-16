@@ -31,7 +31,7 @@ use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
-use crate::storage::{CheckoutId, MutationId, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
@@ -876,8 +876,15 @@ impl Master {
                             meta::Observation::Present(verified)
                                 if apply::ExpectedEntry::from_meta(&new).matches(&verified) =>
                             {
+                                let recovery_ancestors =
+                                    self.collect_recovery_ancestors(prefix, &path, &[])?;
                                 self.invalidate_hash_for_write(&path, new.is_dir());
-                                self.record_recovery_write(prefix, &path, verified.as_meta(), &[])?;
+                                self.record_recovery_write(
+                                    prefix,
+                                    &path,
+                                    verified.as_meta(),
+                                    &recovery_ancestors,
+                                );
                                 return Ok(MasterStep::Reply(Reply::Send(
                                     ProtocolMessage::transfer_accepted(
                                         transfer_id,
@@ -987,20 +994,15 @@ impl Master {
             };
             if let Some(validated) = applied {
                 let committed_node = file_node(&new);
-                if let Err(err) = self.commit_applied_write(
+                let committed = self.commit_applied_write(
+                    validated,
                     &origin,
                     &path,
                     &new,
                     current.as_ref(),
                     &authority,
-                    validated.mutation_id(),
-                ) {
-                    if let Err(rb_err) = validated.rollback() {
-                        log::error!("master write rollback failed after {err}: {rb_err}");
-                    }
-                    return Err(err);
-                }
-                validated.commit().reclaim_with_store(&self.store)?;
+                )?;
+                committed.reclaim_with_store(&self.store)?;
                 return Ok(MasterStep::Reply(Reply::Send(
                     ProtocolMessage::transfer_accepted(
                         transfer_id,
@@ -1210,19 +1212,14 @@ impl Master {
                 })));
             }
         };
-        if let Err(err) = self.commit_applied_remove(
+        let committed = self.commit_applied_remove(
+            validated,
             &origin,
             &path,
             previous.as_ref(),
             &authority,
-            validated.mutation_id(),
-        ) {
-            if let Err(rb_err) = validated.rollback() {
-                log::error!("master delete rollback failed after {err}: {rb_err}");
-            }
-            return Err(err);
-        }
-        let trash = validated.commit().into_trash_path_with_store(&self.store)?;
+        )?;
+        let trash = committed.into_trash_path_with_store(&self.store)?;
         let accept = ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None);
         Ok(match trash {
             Some(trash) => MasterStep::ReclaimTrash {
@@ -1244,14 +1241,33 @@ impl Master {
 
     pub(super) fn commit_applied_write(
         &mut self,
+        validated: apply::ValidatedMutation,
         origin: &Origin,
         path: &CanonicalPath,
         new: &FileMetadata,
         previous: Option<&FileMetadata>,
         authority: &WriteAuthority,
-        mutation_id: Option<MutationId>,
-    ) -> Result<(), MasterError> {
-        let missing_ancestors = self.collect_missing_ancestors(path)?;
+    ) -> Result<apply::CommittedMutation, MasterError> {
+        let pre_commit = (|| -> Result<_, MasterError> {
+            let missing_ancestors = self.collect_missing_ancestors(path)?;
+            let extra_recovery_ancestors = match authority {
+                WriteAuthority::Recovery { prefix, .. } => {
+                    self.collect_recovery_ancestors(prefix, path, &missing_ancestors)?
+                }
+                WriteAuthority::SteadyCas { .. } => Vec::new(),
+            };
+            Ok((missing_ancestors, extra_recovery_ancestors))
+        })();
+        let (missing_ancestors, extra_recovery_ancestors) = match pre_commit {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Err(rb_err) = validated.rollback() {
+                    log::error!("master write rollback failed after {err}: {rb_err}");
+                }
+                return Err(err);
+            }
+        };
+
         let mut changes: Vec<index::LeafChange<'_>> =
             Vec::with_capacity(missing_ancestors.len() + 1);
         for (dir, found) in &missing_ancestors {
@@ -1267,23 +1283,33 @@ impl Master {
             last_synced: index::LastSynced::AdoptLeaf,
         });
 
-        let updated_mark = index::commit_leaves_with_hook(
-            &self.store,
-            &CheckoutId::master(),
-            changes.iter().copied(),
-            |batch| {
-                if let Some(id) = mutation_id {
-                    batch.put_committed_mutation(id)?;
-                }
-                match authority {
-                    WriteAuthority::Recovery { epoch_id, prefix } => {
-                        batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+        let (committed, updated_mark) = match validated.commit_with(|mutation_id| {
+            index::commit_leaves_with_hook(
+                &self.store,
+                &CheckoutId::master(),
+                changes.iter().copied(),
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
                     }
-                    WriteAuthority::SteadyCas { .. } => Ok(None),
+                    match authority {
+                        WriteAuthority::Recovery { epoch_id, prefix } => {
+                            batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+                        }
+                        WriteAuthority::SteadyCas { .. } => Ok(None),
+                    }
+                },
+            )
+            .map_err(MasterError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!("master write rollback failed after {err}: {rb_err}");
                 }
-            },
-        )
-        .map_err(MasterError::index)?;
+                return Err(err);
+            }
+        };
 
         for change in &changes {
             match change.meta {
@@ -1296,25 +1322,26 @@ impl Master {
             if let Some(mark) = updated_mark {
                 self.recovery.marks.insert(prefix.clone(), mark);
             }
-            self.record_recovery_write(prefix, path, new, &missing_ancestors)?;
+            self.record_recovery_write(prefix, path, new, &missing_ancestors);
+            if !extra_recovery_ancestors.is_empty() {
+                self.record_recovery_write(prefix, path, new, &extra_recovery_ancestors);
+            }
         }
         let payload = Fanout::Announce {
             new: new.clone(),
             basis: previous.map(file_node),
         };
         self.fanout(origin, path, &payload);
-        Ok(())
+        Ok(committed)
     }
 
-    fn commit_applied_remove(
-        &mut self,
+    fn prepare_remove_fanout(
+        &self,
         origin: &Origin,
         path: &CanonicalPath,
         previous: Option<&FileMetadata>,
-        authority: &WriteAuthority,
-        mutation_id: Option<MutationId>,
-    ) -> Result<(), MasterError> {
-        let (keys, descendants) = match previous {
+    ) -> Result<PreparedRemoveFanout, MasterError> {
+        match previous {
             Some(prev) => {
                 let keys = self.delete_interest_keys(path, prev.is_dir());
                 let need_descendants =
@@ -1331,33 +1358,24 @@ impl Master {
                 } else {
                     Vec::new()
                 };
-                (keys, descendants)
+                Ok(PreparedRemoveFanout { keys, descendants })
             }
-            None => (Vec::new(), Vec::new()),
-        };
+            None => Ok(PreparedRemoveFanout {
+                keys: Vec::new(),
+                descendants: Vec::new(),
+            }),
+        }
+    }
 
-        let updated_mark = index::commit_leaves_with_hook(
-            &self.store,
-            &CheckoutId::master(),
-            [index::LeafChange {
-                path,
-                meta: None,
-                last_synced: index::LastSynced::AdoptLeaf,
-            }],
-            |batch| {
-                if let Some(id) = mutation_id {
-                    batch.put_committed_mutation(id)?;
-                }
-                match authority {
-                    WriteAuthority::Recovery { epoch_id, prefix } => {
-                        batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
-                    }
-                    WriteAuthority::SteadyCas { .. } => Ok(None),
-                }
-            },
-        )
-        .map_err(MasterError::index)?;
-
+    fn finish_remove_commit(
+        &mut self,
+        origin: &Origin,
+        path: &CanonicalPath,
+        previous: Option<&FileMetadata>,
+        authority: &WriteAuthority,
+        updated_mark: Option<crate::recovery::MasterRecoveryMark>,
+        fanout: &PreparedRemoveFanout,
+    ) {
         self.invalidate_hash_prefix(path);
         self.drop_pending_under(path);
         self.note_central_change(path);
@@ -1368,9 +1386,62 @@ impl Master {
             self.recovery.record_remove(prefix, path);
         }
         if let Some(prev) = previous {
-            self.fanout_remove(origin, path, prev, &keys, &descendants);
+            self.fanout_remove(origin, path, prev, &fanout.keys, &fanout.descendants);
         }
-        Ok(())
+    }
+
+    fn commit_applied_remove(
+        &mut self,
+        validated: apply::ValidatedMutation,
+        origin: &Origin,
+        path: &CanonicalPath,
+        previous: Option<&FileMetadata>,
+        authority: &WriteAuthority,
+    ) -> Result<apply::CommittedMutation, MasterError> {
+        let fanout = match self.prepare_remove_fanout(origin, path, previous) {
+            Ok(fanout) => fanout,
+            Err(err) => {
+                if let Err(rb_err) = validated.rollback() {
+                    log::error!("master delete rollback failed after {err}: {rb_err}");
+                }
+                return Err(err);
+            }
+        };
+
+        let (committed, updated_mark) = match validated.commit_with(|mutation_id| {
+            index::commit_leaves_with_hook(
+                &self.store,
+                &CheckoutId::master(),
+                [index::LeafChange {
+                    path,
+                    meta: None,
+                    last_synced: index::LastSynced::AdoptLeaf,
+                }],
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
+                    }
+                    match authority {
+                        WriteAuthority::Recovery { epoch_id, prefix } => {
+                            batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+                        }
+                        WriteAuthority::SteadyCas { .. } => Ok(None),
+                    }
+                },
+            )
+            .map_err(MasterError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!("master delete rollback failed after {err}: {rb_err}");
+                }
+                return Err(err);
+            }
+        };
+
+        self.finish_remove_commit(origin, path, previous, authority, updated_mark, &fanout);
+        Ok(committed)
     }
 
     fn delete_interest_keys(&self, path: &CanonicalPath, is_dir: bool) -> Vec<InterestKey> {
@@ -1615,34 +1686,6 @@ impl Master {
         Ok(())
     }
 
-    fn rename_index_with_mutation(
-        &mut self,
-        from: &CanonicalPath,
-        to: &CanonicalPath,
-        to_new: &FileMetadata,
-        last_synced: index::LastSynced,
-        mutation_id: Option<MutationId>,
-    ) -> Result<(), MasterError> {
-        index::rename_subtree_with_hook(
-            &self.store,
-            &CheckoutId::master(),
-            from,
-            to,
-            to_new,
-            last_synced,
-            |batch| {
-                if let Some(id) = mutation_id {
-                    batch.put_committed_mutation(id)?;
-                }
-                Ok(())
-            },
-        )
-        .map_err(MasterError::index)?;
-        self.invalidate_hash_prefix(from);
-        self.invalidate_hash_prefix(to);
-        Ok(())
-    }
-
     fn fanout(&mut self, origin: &Origin, path: &CanonicalPath, payload: &Fanout) {
         for key in self.roster.interested(path) {
             if origin.committed(&key) {
@@ -1672,13 +1715,28 @@ impl Master {
                 self.fanout(origin, path, &payload);
                 Ok(())
             }
-            (None, Some(previous)) => self.commit_applied_remove(
-                origin,
-                path,
-                Some(previous),
-                &WriteAuthority::SteadyCas { basis: None },
-                None,
-            ),
+            (None, Some(previous)) => {
+                let fanout = self.prepare_remove_fanout(origin, path, Some(previous))?;
+                index::commit_leaves(
+                    &self.store,
+                    &CheckoutId::master(),
+                    [index::LeafChange {
+                        path,
+                        meta: None,
+                        last_synced: index::LastSynced::AdoptLeaf,
+                    }],
+                )
+                .map_err(MasterError::index)?;
+                self.finish_remove_commit(
+                    origin,
+                    path,
+                    Some(previous),
+                    &WriteAuthority::SteadyCas { basis: None },
+                    None,
+                    &fanout,
+                );
+                Ok(())
+            }
             (None, None) => {
                 self.drop_pending_under(path);
                 self.note_central_change(path);
@@ -1738,6 +1796,11 @@ impl Master {
         Ok(())
     }
 
+}
+
+struct PreparedRemoveFanout {
+    keys: Vec<InterestKey>,
+    descendants: Vec<(CanonicalPath, FileMetadata)>,
 }
 
 pub fn reclaim_trash(trash: &Path) -> Result<(), MasterError> {

@@ -10,10 +10,17 @@ use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
-use crate::storage::{CheckoutId, MutationId};
+use crate::storage::CheckoutId;
 
 use super::roster::{InterestKey, Origin};
 use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
+
+struct PreparedRenameCommit {
+    missing_ancestors: Vec<(CanonicalPath, FileMetadata)>,
+    keys: HashSet<InterestKey>,
+    from_entries: Vec<(CanonicalPath, FileMetadata)>,
+    to_entries: Vec<(CanonicalPath, FileMetadata)>,
+}
 
 impl Master {
     #[allow(clippy::too_many_arguments)]
@@ -159,20 +166,15 @@ impl Master {
             slave: session.slave,
             checkout,
         };
-        if let Err(err) = self.commit_rename(
+        let committed = self.commit_applied_rename(
+            validated,
             &origin,
             &from,
             &to,
             &from_previous,
             &to_new,
-            validated.mutation_id(),
-        ) {
-            if let Err(rb_err) = validated.rollback() {
-                log::error!("master rename rollback failed after {err}: {rb_err}");
-            }
-            return Err(err);
-        }
-        validated.commit().reclaim_with_store(&self.store)?;
+        )?;
+        committed.reclaim_with_store(&self.store)?;
         Ok(Reply::Send(ProtocolMessage::transfer_accepted(
             transfer_id,
             checkout_id,
@@ -181,17 +183,15 @@ impl Master {
         )))
     }
 
-    pub(super) fn commit_rename(
-        &mut self,
+    fn prepare_rename_commit(
+        &self,
         origin: &Origin,
         from: &CanonicalPath,
         to: &CanonicalPath,
         from_previous: &FileMetadata,
         to_new: &FileMetadata,
-        mutation_id: Option<MutationId>,
-    ) -> Result<(), MasterError> {
-        self.drop_pending_under(from);
-        self.drop_pending_under(to);
+    ) -> Result<PreparedRenameCommit, MasterError> {
+        let missing_ancestors = self.collect_missing_ancestors(to)?;
 
         let mut keys: HashSet<InterestKey> = self.roster.interested(from).into_iter().collect();
         keys.extend(self.roster.interested(to));
@@ -209,28 +209,6 @@ impl Master {
                         route_rename_fanout(central, from, to) == RenameFanoutRoute::DeleteFrom
                     })
             });
-        let from_entries = if need_from_tree {
-            let mut entries = self
-                .store
-                .range_meta(&CheckoutId::master(), from)
-                .map_err(MasterError::index)?;
-            entries.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
-            entries
-        } else {
-            Vec::new()
-        };
-
-        self.index_ancestors(to)?;
-        self.rename_index_with_mutation(
-            from,
-            to,
-            to_new,
-            index::LastSynced::AdoptLeaf,
-            mutation_id,
-        )?;
-        self.note_central_change(from);
-        self.note_central_change(to);
-
         let need_to_tree = to_new.is_dir()
             && keys.iter().any(|key| {
                 !origin.committed(key)
@@ -238,16 +216,70 @@ impl Master {
                         route_rename_fanout(central, from, to) == RenameFanoutRoute::AnnounceTo
                     })
             });
+
+        let raw_from_entries = if need_from_tree || need_to_tree {
+            self.store
+                .range_meta(&CheckoutId::master(), from)
+                .map_err(MasterError::index)?
+        } else {
+            Vec::new()
+        };
+
         let to_entries = if need_to_tree {
-            let mut entries = self
-                .store
-                .range_meta(&CheckoutId::master(), to)
-                .map_err(MasterError::index)?;
+            let mut entries = Vec::with_capacity(raw_from_entries.len().max(1));
+            entries.push((to.clone(), to_new.clone()));
+            for (old_path, meta) in &raw_from_entries {
+                if old_path != from {
+                    entries.push((index::remap_prefix(from, to, old_path), meta.clone()));
+                }
+            }
             entries.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
             entries
         } else {
             Vec::new()
         };
+
+        let from_entries = if need_from_tree {
+            let mut entries = raw_from_entries;
+            entries.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
+            entries
+        } else {
+            Vec::new()
+        };
+
+        Ok(PreparedRenameCommit {
+            missing_ancestors,
+            keys,
+            from_entries,
+            to_entries,
+        })
+    }
+
+    fn finish_rename_commit(
+        &mut self,
+        origin: &Origin,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        from_previous: &FileMetadata,
+        to_new: &FileMetadata,
+        prepared: PreparedRenameCommit,
+    ) {
+        let PreparedRenameCommit {
+            missing_ancestors,
+            keys,
+            from_entries,
+            to_entries,
+        } = prepared;
+
+        for (dir, found) in &missing_ancestors {
+            self.invalidate_hash_for_write(dir, found.is_dir());
+        }
+        self.invalidate_hash_prefix(from);
+        self.invalidate_hash_prefix(to);
+        self.drop_pending_under(from);
+        self.drop_pending_under(to);
+        self.note_central_change(from);
+        self.note_central_change(to);
 
         for key in keys {
             if origin.committed(&key) {
@@ -334,6 +366,79 @@ impl Master {
                 RenameFanoutRoute::Skip => {}
             }
         }
+    }
+
+    fn commit_applied_rename(
+        &mut self,
+        validated: apply::ValidatedMutation,
+        origin: &Origin,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        from_previous: &FileMetadata,
+        to_new: &FileMetadata,
+    ) -> Result<apply::CommittedMutation, MasterError> {
+        let prepared = match self.prepare_rename_commit(origin, from, to, from_previous, to_new) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                if let Err(rb_err) = validated.rollback() {
+                    log::error!("master rename rollback failed after {err}: {rb_err}");
+                }
+                return Err(err);
+            }
+        };
+
+        let (committed, ()) = match validated.commit_with(|mutation_id| {
+            index::rename_subtree_with_hook(
+                &self.store,
+                &CheckoutId::master(),
+                from,
+                to,
+                to_new,
+                &prepared.missing_ancestors,
+                index::LastSynced::AdoptLeaf,
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(MasterError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!("master rename rollback failed after {err}: {rb_err}");
+                }
+                return Err(err);
+            }
+        };
+
+        self.finish_rename_commit(origin, from, to, from_previous, to_new, prepared);
+        Ok(committed)
+    }
+
+    fn commit_local_rename(
+        &mut self,
+        origin: &Origin,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        from_previous: &FileMetadata,
+        to_new: &FileMetadata,
+    ) -> Result<(), MasterError> {
+        let prepared = self.prepare_rename_commit(origin, from, to, from_previous, to_new)?;
+        index::rename_subtree_with_hook(
+            &self.store,
+            &CheckoutId::master(),
+            from,
+            to,
+            to_new,
+            &prepared.missing_ancestors,
+            index::LastSynced::AdoptLeaf,
+            |_| Ok(()),
+        )
+        .map_err(MasterError::index)?;
+        self.finish_rename_commit(origin, from, to, from_previous, to_new, prepared);
         Ok(())
     }
 
@@ -406,7 +511,7 @@ impl Master {
             }
             return Ok(plan);
         }
-        self.commit_rename(&Origin::Local, &from, &to, &from_previous, &found, None)?;
+        self.commit_local_rename(&Origin::Local, &from, &to, &from_previous, &found)?;
         if from_present {
             return self.note_changed(from);
         }

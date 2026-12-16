@@ -610,7 +610,11 @@ mod tests {
         else {
             unreachable!();
         };
-        validated.commit().reclaim()
+        validated
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
     }
 
     #[test]

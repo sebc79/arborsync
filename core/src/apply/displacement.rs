@@ -958,7 +958,11 @@ mod tests {
             DisplacedDisposition::RestoreIfMissing,
             None,
         )? {
-            TxOutcome::Ready(validated) => validated.commit().into_trash_path(),
+            TxOutcome::Ready(validated) => validated
+                .commit_with(|_| Ok::<_, ()>(()))
+                .unwrap()
+                .0
+                .into_trash_path(),
             TxOutcome::Diverged(_) => unreachable!(),
         }
     }

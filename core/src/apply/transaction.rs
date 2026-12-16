@@ -107,17 +107,19 @@ pub(crate) struct AppliedMutation {
 
 /// Stage 3 of a filesystem mutation: post-apply validation succeeded. Exposes
 /// [`Self::displaced`] for conflict preservation before committing the index,
-/// [`Self::rollback`] on sidecar/index failure, and [`Self::commit`] once all
-/// durable steps have succeeded.
+/// [`Self::rollback`] for pre-commit failures, and [`Self::commit_with`] to
+/// cross the database commit boundary atomically so rollback becomes
+/// unrepresentable the instant the database transaction succeeds.
 #[must_use]
 pub(crate) struct ValidatedMutation {
     displaced: Option<DisplacedEntry>,
     rollback: RollbackPlan,
 }
 
-/// Stage 4 of a filesystem mutation: produced ONLY by [`ValidatedMutation::commit`]
-/// after validation, conflict preservation, and redb commitment all succeeded.
-/// Only this stage authorizes reclaiming or detaching the displaced entry.
+/// Stage 4 of a filesystem mutation: produced ONLY by
+/// [`ValidatedMutation::commit_with`] after validation, conflict preservation,
+/// and redb commitment all succeeded. Only this stage authorizes reclaiming or
+/// detaching the displaced entry; rollback does not exist on this type.
 #[must_use]
 pub(crate) struct CommittedMutation {
     displaced: Option<DisplacedEntry>,
@@ -180,26 +182,47 @@ impl ValidatedMutation {
     }
 
     /// Durable [`MutationId`] written into the displaced `.record` (if this
-    /// mutation created a recoverable displacement). Must be persisted inside
-    /// the SAME `redb` write transaction that commits the index update.
-    pub(crate) fn mutation_id(&self) -> Option<MutationId> {
+    /// mutation created a recoverable displacement). Private so callers can
+    /// only receive it inside [`Self::commit_with`].
+    fn mutation_id(&self) -> Option<MutationId> {
         self.displaced.as_ref().and_then(DisplacedEntry::mutation_id)
     }
 
     /// Roll back the filesystem mutation after verifying that no external
     /// writer replaced `target` in the meantime. Never deletes `displaced` on
     /// rollback failure.
+    ///
+    /// Callable ONLY before [`Self::commit_with`] (e.g. if pre-commit conflict
+    /// sidecaring or ancestor collection fails before the database transaction
+    /// is ever attempted).
     pub(crate) fn rollback(mut self) -> Result<(), RollbackError> {
         let plan = std::mem::replace(&mut self.rollback, RollbackPlan::None);
         execute_rollback(plan, self.displaced.take())
     }
 
-    /// Finalize the transaction once conflict preservation and the redb index
-    /// commit have succeeded, authorizing reclamation of any displaced entry.
-    pub(crate) fn commit(mut self) -> CommittedMutation {
+    fn into_committed(mut self) -> CommittedMutation {
         self.rollback = RollbackPlan::None;
         CommittedMutation {
             displaced: self.displaced.take(),
+        }
+    }
+
+    /// Commit the database transaction while owning rollback authority.
+    ///
+    /// Consumes `self` so rollback becomes unrepresentable the instant
+    /// `db_commit` returns `Ok(value)`. Rollback runs internally ONLY when
+    /// `db_commit` returns `Err(err)`.
+    pub(crate) fn commit_with<T, E>(
+        self,
+        db_commit: impl FnOnce(Option<MutationId>) -> Result<T, E>,
+    ) -> Result<(CommittedMutation, T), (E, Result<(), RollbackError>)> {
+        let mid = self.mutation_id();
+        match db_commit(mid) {
+            Ok(value) => Ok((self.into_committed(), value)),
+            Err(err) => {
+                let rollback = self.rollback();
+                Err((err, rollback))
+            }
         }
     }
 }
@@ -1901,7 +1924,12 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        created.commit().reclaim().unwrap();
+        created
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
 
         // Silently edit file bytes to "xyz" while preserving size and mtime.
         let host = root.join("f.txt");
@@ -1972,7 +2000,12 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        created_d.commit().reclaim().unwrap();
+        created_d
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
         fs::write(root.join("d/child"), b"local").unwrap();
 
         let res = PreparedMutation::execute(
@@ -2022,7 +2055,11 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        ca.commit().reclaim().unwrap();
+        ca.commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
         let TxOutcome::Ready(cb) = PreparedMutation::execute(
             &root,
             &CanonicalPath::parse("/b").unwrap(),
@@ -2033,7 +2070,11 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        cb.commit().reclaim().unwrap();
+        cb.commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
         let ren = PreparedRename::execute_conditional(
             &root,
             &CanonicalPath::parse("/a").unwrap(),
@@ -2062,7 +2103,11 @@ mod tests {
             panic!("expected Ready");
         };
         assert!(rm.displaced().is_some());
-        rm.commit().reclaim().unwrap();
+        rm.commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
+            .unwrap();
         assert!(!root.join("b").exists());
     }
 
@@ -2103,7 +2148,7 @@ mod tests {
         };
         let displaced_path = validated.displaced().unwrap().entry_path().to_path_buf();
         assert!(displaced_path.exists());
-        let committed = validated.commit();
+        let (committed, ()) = validated.commit_with(|_| Ok::<_, ()>(())).unwrap();
         committed.reclaim().unwrap();
         assert!(!displaced_path.exists());
         assert!(!displaced_dir_for(&root).exists());
@@ -2162,5 +2207,100 @@ mod tests {
         app_ren.rollback().unwrap();
         assert_eq!(fs::read(&live_f).unwrap(), b"streamed-content");
         assert!(!root.join("streamed_moved.txt").exists());
+    }
+
+    #[test]
+    fn commit_with_rolls_back_on_db_error_and_commits_on_db_ok() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
+        let store = RedbStorage::in_memory().unwrap();
+
+        let path = CanonicalPath::parse("/doc.txt").unwrap();
+        let host = root.join("doc.txt");
+        let v1 = b"version-one";
+        let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let TxOutcome::Ready(seed) = PreparedMutation::execute(
+            &root,
+            &path,
+            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1)),
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        seed.commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim_with_store(&store)
+            .unwrap();
+        let live_v1 = meta::observe_path(&host).unwrap().into_present().unwrap();
+
+        // 1. When `db_commit` returns `Err`, `commit_with` automatically rolls back
+        //    the filesystem mutation and restores `v1` without leaving displaced files.
+        let v2 = b"version-two";
+        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_001_000, 0o100644, hash_bytes(v2));
+        let TxOutcome::Ready(validated_err) = PreparedMutation::execute(
+            &root,
+            &path,
+            Mutation::Replace {
+                expected: ExpectedEntry::from_meta(live_v1.as_meta()),
+                new: PreparedEntry::File(LiveSource::Bytes(v2), m2.clone()),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(fs::read(&host).unwrap(), v2);
+        let displaced_err = validated_err.displaced().unwrap().entry_path().to_path_buf();
+        assert!(displaced_err.exists());
+
+        let Err((db_err, rb_res)) = validated_err.commit_with(|mid| {
+            assert!(mid.is_some(), "recoverable Replace must carry a MutationId");
+            Err::<(), _>("simulated redb commit failure")
+        }) else {
+            panic!("failed db_commit must return Err");
+        };
+        assert_eq!(db_err, "simulated redb commit failure");
+        assert!(rb_res.is_ok(), "automatic rollback must succeed: {rb_res:?}");
+        assert_eq!(fs::read(&host).unwrap(), v1);
+        assert!(!displaced_err.exists());
+        assert!(!displaced_dir_for(&root).exists());
+
+        // 2. When `db_commit` returns `Ok`, `commit_with` consumes `ValidatedMutation`
+        //    into `CommittedMutation` (which has no rollback path) and authorizes
+        //    reclamation plus pruning of `MutationId` from `COMMITTED_MUTATIONS`.
+        let live_v1_after_rb = meta::observe_path(&host).unwrap().into_present().unwrap();
+        let TxOutcome::Ready(validated_ok) = PreparedMutation::execute(
+            &root,
+            &path,
+            Mutation::Replace {
+                expected: ExpectedEntry::from_meta(live_v1_after_rb.as_meta()),
+                new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let displaced_ok = validated_ok.displaced().unwrap().entry_path().to_path_buf();
+        assert!(displaced_ok.exists());
+
+        let (committed, committed_mid) = validated_ok
+            .commit_with(|mid| {
+                let id = mid.expect("recoverable Replace must carry a MutationId");
+                store.write_batch(|batch| batch.put_committed_mutation(id))?;
+                Ok::<_, crate::storage::RedbStoreError>(id)
+            })
+            .expect("db_commit Ok must yield CommittedMutation");
+        assert!(store.has_committed_mutation(committed_mid).unwrap());
+        committed.reclaim_with_store(&store).unwrap();
+        assert_eq!(fs::read(&host).unwrap(), v2);
+        assert!(!displaced_ok.exists());
+        assert!(!displaced_dir_for(&root).exists());
+        assert!(!store.has_committed_mutation(committed_mid).unwrap());
     }
 }

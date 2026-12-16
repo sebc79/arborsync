@@ -1833,19 +1833,28 @@ impl Master {
         Ok(())
     }
 
-    pub(super) fn record_recovery_write(
-        &mut self,
+    /// Pre-commit: collect any ancestor directories under `prefix` that are not
+    /// yet tracked in `last_observed[prefix]` and not already present in
+    /// `missing_ancestors`. Runs BEFORE `ValidatedMutation::commit_with` so
+    /// post-commit bookkeeping performs zero filesystem or database I/O.
+    pub(super) fn collect_recovery_ancestors(
+        &self,
         prefix: &CanonicalPath,
         path: &CanonicalPath,
-        new: &FileMetadata,
         missing_ancestors: &[(CanonicalPath, FileMetadata)],
-    ) -> Result<(), MasterError> {
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, MasterError> {
         let mut extra_ancestors: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
         for anc in path.ancestors() {
             if prefix.covers(&anc)
                 && !self.recovery.has_observed_dir(prefix, &anc)
                 && !missing_ancestors.iter().any(|(d, _)| d == &anc)
             {
+                if let Some(indexed) = self.meta(&anc)? {
+                    if indexed.is_dir() {
+                        extra_ancestors.push((anc, indexed));
+                        continue;
+                    }
+                }
                 let host = confine_host(&self.central_root, &anc)?;
                 if let Some(found) =
                     meta::collect_from_path(&host).map_err(MasterError::io(&host))?
@@ -1854,13 +1863,19 @@ impl Master {
                 }
             }
         }
-        self.recovery
-            .record_write(prefix, path, new, missing_ancestors);
-        if !extra_ancestors.is_empty() {
-            self.recovery
-                .record_write(prefix, path, new, &extra_ancestors);
-        }
-        Ok(())
+        Ok(extra_ancestors)
+    }
+
+    /// Post-commit (strictly infallible): update in-memory `last_observed` for
+    /// a committed recovery write using pre-collected ancestor metadata.
+    pub(super) fn record_recovery_write(
+        &mut self,
+        prefix: &CanonicalPath,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        ancestors: &[(CanonicalPath, FileMetadata)],
+    ) {
+        self.recovery.record_write(prefix, path, new, ancestors);
     }
 
     fn survey_prefix_for_recovery(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
@@ -2520,5 +2535,183 @@ mod tests {
         m.rescan().unwrap();
         m.rescan().unwrap();
         assert_eq!(m.recovery.change_gen_for(&p("/src")), gen_before);
+    }
+
+    #[test]
+    fn recovery_commit_does_not_rollback_after_db_commit_even_when_ancestor_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::config::SlaveAcl;
+        use crate::keys::format_hex_key;
+        use crate::protocol::{TransferOutcome, TransferResult};
+        use crate::test_support::{BACKUP, file_meta, subscribe, whole_header_id};
+
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![
+            SlaveAcl {
+                id: "dev-alice".into(),
+                public_keys: vec![format_hex_key(&ALICE)],
+                allowed_prefixes: vec!["/src".into()],
+            },
+            SlaveAcl {
+                id: "backup-1".into(),
+                public_keys: vec![format_hex_key(&BACKUP)],
+                allowed_prefixes: vec!["/".into()],
+            },
+        ]);
+
+        // Seed `/src/ro` (read-only 0o555) and `/src/locked` (execute-only 0o111)
+        // on central so both are indexed BEFORE recovery starts.
+        let ro_host = s.central_root().join("src/ro");
+        let locked_host = s.central_root().join("src/locked");
+        std::fs::create_dir_all(&ro_host).unwrap();
+        std::fs::create_dir_all(&locked_host).unwrap();
+        std::fs::set_permissions(&ro_host, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&locked_host, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        let store = RedbStorage::open(&s.master_db()).unwrap();
+        let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+        assert!(m.meta(&p("/src/ro")).unwrap().is_some());
+        assert!(m.meta(&p("/src/locked")).unwrap().is_some());
+
+        m.handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .unwrap();
+        m.handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+            .unwrap();
+        let _ = m.poll(BACKUP);
+
+        let token = "rec-ro000001".to_string();
+        let started = m
+            .start_recovery(StartRecoveryRequest {
+                prefix: p("/src"),
+                source_slave: "dev-alice".into(),
+                source_checkout: "src".into(),
+                token: Some(token.clone()),
+                replace: false,
+            })
+            .unwrap();
+        let _ = m
+            .handle(
+                ALICE,
+                ProtocolMessage::EpochReport {
+                    checkouts: vec![],
+                    claims: vec![RecoveryClaim {
+                        checkout_id: "src".into(),
+                        prefix: p("/src"),
+                        token,
+                    }],
+                },
+            )
+            .unwrap();
+        let _ = m.poll(BACKUP);
+
+        // Clear `last_observed["/src"]` so `/src/ro` and `/src/locked` are
+        // indexed in redb but absent from `last_observed`, exercising
+        // pre-commit `collect_recovery_ancestors` and infallible post-commit
+        // `record_recovery_write`.
+        m.recovery.last_observed.remove(&p("/src"));
+        assert!(m.recovery.last_observed_for(&p("/src")).is_none());
+
+        for (i, (rel_path, body)) in [
+            ("/src/ro/child.txt", &b"under-readonly"[..]),
+            ("/src/locked/child.txt", &b"under-exec-only"[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tid = crate::protocol::TransferId((i as u64) + 1);
+            let meta = file_meta(body);
+            let reply = m
+                .handle(
+                    ALICE,
+                    ProtocolMessage::RecoveryPush {
+                        transfer_id: tid,
+                        checkout_id: "src".into(),
+                        epoch_id: started.view.epoch_id,
+                        path: p(rel_path),
+                        new: meta.clone(),
+                    },
+                )
+                .unwrap();
+            let pull_id = match reply {
+                crate::master::Reply::Send(ProtocolMessage::SignatureRequest {
+                    transfer_id, ..
+                }) => transfer_id,
+                other => panic!("expected SignatureRequest for {rel_path}, got {other:?}"),
+            };
+            let done = m
+                .apply_bulk(ALICE, whole_header_id(pull_id, "src", rel_path, body), body)
+                .unwrap();
+            assert!(
+                matches!(
+                    done,
+                    crate::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                        outcome: TransferOutcome::Accepted(Some(_)),
+                        ..
+                    }))
+                ),
+                "expected Accepted for {rel_path}, got {done:?}"
+            );
+            assert_eq!(m.meta(&p(rel_path)).unwrap(), Some(meta));
+            assert_eq!(
+                std::fs::read(canonical_to_host(&s.central_root(), &p(rel_path))).unwrap(),
+                body
+            );
+        }
+
+        // Verify redb recovery mark, `last_observed`, and fanout all updated cleanly.
+        let mark = m
+            .store
+            .recovery_marks()
+            .unwrap()
+            .into_iter()
+            .find(|(pfx, _)| pfx == &p("/src"))
+            .map(|(_, mark)| mark)
+            .expect("recovery mark present");
+        assert!(matches!(
+            mark,
+            MasterRecoveryMark::Recovering {
+                writes_applied: 2,
+                ..
+            }
+        ));
+        let observed = m
+            .recovery
+            .last_observed_for(&p("/src"))
+            .expect("last_observed populated");
+        assert!(observed.contains_key(&p("/src/ro")));
+        assert!(observed.contains_key(&p("/src/ro/child.txt")));
+        assert!(observed.contains_key(&p("/src/locked")));
+        assert!(observed.contains_key(&p("/src/locked/child.txt")));
+
+        let fanout = m.poll(BACKUP);
+        assert!(fanout.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/ro/child.txt")
+        )));
+        assert!(fanout.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/locked/child.txt")
+        )));
+
+        // Directly verify `record_recovery_write` is strictly infallible (`-> ()`)
+        // and performs zero filesystem I/O even when an ancestor does not exist on disk.
+        let ghost_anc = p("/src/deleted_on_disk");
+        let ghost_child = p("/src/deleted_on_disk/leaf.txt");
+        let ghost_dir_meta = FileMetadata::directory(1_700_000_000_000, 0o040000);
+        let ghost_file_meta = file_meta(b"ghost");
+        let (): () = m.record_recovery_write(
+            &p("/src"),
+            &ghost_child,
+            &ghost_file_meta,
+            &[(ghost_anc.clone(), ghost_dir_meta.clone())],
+        );
+        let observed_after = m.recovery.last_observed_for(&p("/src")).unwrap();
+        assert_eq!(observed_after.get(&ghost_anc), Some(&ghost_dir_meta));
+        assert_eq!(observed_after.get(&ghost_child), Some(&ghost_file_meta));
+
+        // Restore permissions before TempDir cleanup.
+        std::fs::set_permissions(&ro_host, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked_host, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

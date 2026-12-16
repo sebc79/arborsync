@@ -173,41 +173,65 @@ impl Slave {
                 return Ok(false);
             }
         };
-        if let Some(displaced_to) = validated.displaced() {
-            if let Err(err) = self.preserve_displaced(
-                checkout_id,
-                to,
-                displaced_to,
-                Some(to_new.kind()),
-                to_new.content_hash(),
-                SidecarPolicy::AlwaysIfDiffers,
-            ) {
+        let ck = self.checkout(checkout_id)?.id.clone();
+        let pre_commit = (|| -> Result<Vec<(CanonicalPath, FileMetadata)>, SlaveError> {
+            if let Some(displaced_to) = validated.displaced() {
+                self.preserve_displaced(
+                    checkout_id,
+                    to,
+                    displaced_to,
+                    Some(to_new.kind()),
+                    to_new.content_hash(),
+                    SidecarPolicy::AlwaysIfDiffers,
+                )?;
+            }
+            self.collect_missing_ancestors(checkout_id, to)
+        })();
+        let missing_ancestors = match pre_commit {
+            Ok(missing) => missing,
+            Err(err) => {
                 if let Err(rb_err) = validated.rollback() {
-                    log::error!("slave rename rollback failed after sidecar error ({err}): {rb_err}");
+                    log::error!(
+                        "slave rename rollback failed after pre-commit error ({err}): {rb_err}"
+                    );
                 }
                 return Err(err);
             }
-        }
-        let ck = self.checkout(checkout_id)?.id.clone();
-        let db_res = self
-            .index_ancestors(checkout_id, to, index::LastSynced::AdoptLeaf)
-            .and_then(|()| {
-                self.rename_index_with_mutation(
-                    &ck,
-                    from,
-                    to,
-                    to_new,
-                    index::LastSynced::AdoptLeaf,
-                    validated.mutation_id(),
-                )
-            });
-        if let Err(err) = db_res {
-            if let Err(rb_err) = validated.rollback() {
-                log::error!("slave rename rollback failed after index error ({err}): {rb_err}");
+        };
+        let (committed, ()) = match validated.commit_with(|mutation_id| {
+            index::rename_subtree_with_hook(
+                &self.store,
+                &ck,
+                from,
+                to,
+                to_new,
+                &missing_ancestors,
+                index::LastSynced::AdoptLeaf,
+                |batch| {
+                    if let Some(id) = mutation_id {
+                        batch.put_committed_mutation(id)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(SlaveError::index)
+        }) {
+            Ok(pair) => pair,
+            Err((err, rb_res)) => {
+                if let Err(rb_err) = rb_res {
+                    log::error!(
+                        "slave rename rollback failed after index error ({err}): {rb_err}"
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
+        };
+        for (dir, found) in &missing_ancestors {
+            self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
         }
-        validated.commit().reclaim_with_store(&self.store)?;
+        self.invalidate_hash_prefix(checkout_id, from);
+        self.invalidate_hash_prefix(checkout_id, to);
+        committed.reclaim_with_store(&self.store)?;
         Ok(true)
     }
 

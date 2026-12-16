@@ -4367,3 +4367,236 @@ fn operation_settlement_enforces_full_outcome_and_expected_node_matrix() {
         );
     }
 }
+
+#[test]
+fn recovery_commit_does_not_rollback_after_db_commit_even_when_ancestor_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use arborsync_core::master::{Master, StartRecoveryRequest};
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::recovery::RecoveryClaim;
+    use arborsync_core::{LoadedMaster, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let ro_host = s.central_root().join("src/ro");
+    fs::create_dir_all(&ro_host).unwrap();
+    fs::set_permissions(&ro_host, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let cfg_path = s.write_master_config(vec![
+        arborsync_core::config::SlaveAcl {
+            id: "dev-alice".into(),
+            public_keys: vec![arborsync_core::keys::format_hex_key(&ALICE)],
+            allowed_prefixes: vec!["/src".into()],
+        },
+        arborsync_core::config::SlaveAcl {
+            id: "backup-1".into(),
+            public_keys: vec![arborsync_core::keys::format_hex_key(&BACKUP)],
+            allowed_prefixes: vec!["/".into()],
+        },
+    ]);
+    let store = RedbStorage::open(&s.master_db()).unwrap();
+    let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+    m.handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+        .unwrap();
+    m.handle(BACKUP, subscribe("backup-1", &[("bak", "/")]))
+        .unwrap();
+    let _ = m.poll(BACKUP);
+
+    let token = "rec-rotest01".to_string();
+    let started = m
+        .start_recovery(StartRecoveryRequest {
+            prefix: p("/src"),
+            source_slave: "dev-alice".into(),
+            source_checkout: "src".into(),
+            token: Some(token.clone()),
+            replace: false,
+        })
+        .unwrap();
+    m.handle(
+        ALICE,
+        ProtocolMessage::EpochReport {
+            checkouts: vec![],
+            claims: vec![RecoveryClaim {
+                checkout_id: "src".into(),
+                prefix: p("/src"),
+                token,
+            }],
+        },
+    )
+    .unwrap();
+    let _ = m.poll(BACKUP);
+
+    let body = b"nested-under-readonly-dir";
+    let child_path = "/src/ro/child.txt";
+    let child_meta = file_meta(body);
+    let sig_reply = m
+        .handle(
+            ALICE,
+            ProtocolMessage::RecoveryPush {
+                transfer_id: TransferId(1),
+                checkout_id: "src".into(),
+                epoch_id: started.view.epoch_id,
+                path: p(child_path),
+                new: child_meta.clone(),
+            },
+        )
+        .unwrap();
+    let pull_id = match sig_reply {
+        arborsync_core::master::Reply::Send(ProtocolMessage::SignatureRequest {
+            transfer_id, ..
+        }) => transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let done = m
+        .apply_bulk(
+            ALICE,
+            whole_header_id(pull_id, "src", child_path, body),
+            body,
+        )
+        .unwrap();
+    assert!(matches!(
+        done,
+        arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(_)),
+            ..
+        }))
+    ));
+    assert_eq!(m.meta(&p(child_path)).unwrap(), Some(child_meta));
+    assert_eq!(fs::read(ro_host.join("child.txt")).unwrap(), body);
+    assert_eq!(
+        fs::symlink_metadata(&ro_host).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+
+    let fanout = m.poll(BACKUP);
+    assert!(
+        fanout.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p(child_path)
+        )),
+        "expected backup fanout for {child_path}, got {fanout:?}"
+    );
+
+    fs::set_permissions(&ro_host, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn cross_checkout_dir_rename_announce_to_fans_out_remapped_descendants_with_updated_root_meta() {
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    m.sub_backup(&[("bak", "/"), ("out", "/outside")]);
+
+    let root = s.central_root();
+    s.tree(&root).file("outside/tree/sub/a.txt", b"alpha");
+    s.tree(&root).file("outside/tree/sub/b.txt", b"beta");
+    m.rescan().unwrap();
+    let _ = m.poll(ALICE);
+    let _ = m.poll(BACKUP);
+
+    let from_dir = m.meta(&p("/outside/tree")).unwrap().unwrap();
+    let updated_to_dir = arborsync_core::meta::FileMetadata::directory(
+        from_dir.mtime_ns() + 5_000_000_000,
+        0o040750,
+    );
+    let reply = m
+        .handle(
+            BACKUP,
+            ProtocolMessage::Rename {
+                transfer_id: arborsync_core::protocol::TransferId(42),
+                checkout_id: "bak".into(),
+                from: p("/outside/tree"),
+                to: p("/src/new_parent/tree"),
+                from_basis: file_node(&from_dir),
+                to_new: updated_to_dir.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        reply,
+        arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if node == file_node(&updated_to_dir)
+    ));
+
+    // Missing ancestor `/src/new_parent` and remapped subtree must all be committed atomically.
+    assert!(m.meta(&p("/src/new_parent")).unwrap().is_some());
+    assert_eq!(
+        m.meta(&p("/src/new_parent/tree")).unwrap(),
+        Some(updated_to_dir.clone())
+    );
+    assert_eq!(m.meta(&p("/outside/tree")).unwrap(), None);
+    assert_eq!(
+        m.meta(&p("/src/new_parent/tree/sub/a.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash(),
+        hash_bytes(b"alpha")
+    );
+    assert_eq!(
+        m.meta(&p("/src/new_parent/tree/sub/b.txt"))
+            .unwrap()
+            .unwrap()
+            .content_hash(),
+        hash_bytes(b"beta")
+    );
+
+    // ALICE (`/src`) receives AnnounceTo fanout with exact remapped descendants
+    // (shallowest-first) and the updated `to_new` metadata on `/src/new_parent/tree`.
+    let alice_msgs = m.poll(ALICE);
+    let announced: Vec<_> = alice_msgs
+        .into_iter()
+        .map(|msg| match msg {
+            ProtocolMessage::FileAnnounce {
+                checkout_id,
+                path,
+                new,
+                basis,
+                ..
+            } => {
+                assert_eq!(checkout_id, "src");
+                assert_eq!(basis, None);
+                (path, new)
+            }
+            other => panic!("expected FileAnnounce for ALICE, got {other:?}"),
+        })
+        .collect();
+    let announced_paths: Vec<_> = announced.iter().map(|(path, _)| path.clone()).collect();
+    assert_eq!(
+        announced_paths,
+        vec![
+            p("/src/new_parent/tree"),
+            p("/src/new_parent/tree/sub"),
+            p("/src/new_parent/tree/sub/a.txt"),
+            p("/src/new_parent/tree/sub/b.txt"),
+        ]
+    );
+    assert_eq!(announced[0].1, updated_to_dir);
+    assert_eq!(announced[2].1.content_hash(), hash_bytes(b"alpha"));
+    assert_eq!(announced[3].1.content_hash(), hash_bytes(b"beta"));
+
+    // BACKUP's secondary `/outside` checkout receives DeleteFrom fanout (deepest-first).
+    let backup_msgs = m.poll(BACKUP);
+    let deleted_paths: Vec<_> = backup_msgs
+        .into_iter()
+        .map(|msg| match msg {
+            ProtocolMessage::Delete {
+                checkout_id, path, ..
+            } => {
+                assert_eq!(checkout_id, "out");
+                path
+            }
+            other => panic!("expected Delete for BACKUP out checkout, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        deleted_paths,
+        vec![
+            p("/outside/tree/sub/a.txt"),
+            p("/outside/tree/sub/b.txt"),
+            p("/outside/tree/sub"),
+            p("/outside/tree"),
+        ]
+    );
+}

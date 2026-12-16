@@ -44,7 +44,10 @@ pub(crate) use sidecar::write_sidecar_hashed;
 pub use staging::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkStage, VerifiedContent};
 pub(crate) use staging::MAX_INLINE_SYMLINK;
 
-pub(crate) use transaction::{PreparedMutation, PreparedRename, RenameOutcome, TxOutcome};
+pub(crate) use transaction::{
+    CommittedMutation, PreparedMutation, PreparedRename, RenameOutcome, TxOutcome,
+    ValidatedMutation,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RollbackError {
@@ -302,7 +305,11 @@ pub(super) mod test_helpers {
         else {
             unreachable!();
         };
-        validated.commit().reclaim()
+        validated
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
     }
 
     pub(super) fn replace_live(
@@ -330,6 +337,10 @@ pub(super) mod test_helpers {
         else {
             unreachable!();
         };
-        validated.commit().reclaim()
+        validated
+            .commit_with(|_| Ok::<_, ()>(()))
+            .unwrap()
+            .0
+            .reclaim()
     }
 }
