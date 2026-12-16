@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::hash::ContentHash;
 use crate::meta::{self, DirMetadata, EntryKind, RegularFileMetadata, SymlinkMetadata, hash_bytes};
@@ -74,11 +75,69 @@ impl BulkJobId {
     pub(crate) const fn is_assigned(self) -> bool {
         self.0 != 0
     }
+
+    pub(crate) const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Monotonic generation identifying a specific pending transfer entry inside
+/// `BulkApplyTracker`, separating reused `TransferId`s across disconnects,
+/// reconnects, or superseded announcements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PendingGen(u64);
+
+impl PendingGen {
+    pub(crate) const NONE: Self = Self(0);
+
+    pub(crate) const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// RAII registration guard owned by an [`ApplyBulkJob`] and transferred into
+/// its [`ApplyBulkOutcome`]. Dropping the job or outcome (on early `?` error,
+/// cancellation, or panic) immediately releases its `Arc<()>` liveness token
+/// so `BulkApplyTracker` never leaks an active-job registration.
+#[derive(Debug)]
+pub(crate) struct ActiveJobGuard {
+    id: BulkJobId,
+    entry_gen: PendingGen,
+    _live: Arc<()>,
+}
+
+impl ActiveJobGuard {
+    pub(crate) fn new(id: BulkJobId, entry_gen: PendingGen, live: Arc<()>) -> Self {
+        debug_assert!(id.is_assigned(), "BulkJobId must be non-zero");
+        debug_assert!(!entry_gen.is_none(), "PendingGen must be non-zero");
+        Self {
+            id,
+            entry_gen,
+            _live: live,
+        }
+    }
+
+    pub(crate) fn id(&self) -> BulkJobId {
+        self.id
+    }
+
+    pub(crate) fn entry_gen(&self) -> PendingGen {
+        self.entry_gen
+    }
 }
 
 pub struct ApplyBulkJob<K> {
     key: K,
-    job_id: BulkJobId,
+    registration: Option<ActiveJobGuard>,
     transfer_id: TransferId,
     checkout_id: String,
     path: CanonicalPath,
@@ -90,10 +149,10 @@ pub struct ApplyBulkJob<K> {
     want_hash: ContentHash,
 }
 
-pub enum ApplyBulkOutcome<K> {
+pub(crate) enum ApplyBulkOutcomeKind<K> {
     Ready {
         key: K,
-        job_id: BulkJobId,
+        registration: Option<ActiveJobGuard>,
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
@@ -102,7 +161,7 @@ pub enum ApplyBulkOutcome<K> {
     },
     Failed {
         key: K,
-        job_id: BulkJobId,
+        registration: Option<ActiveJobGuard>,
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
@@ -110,10 +169,146 @@ pub enum ApplyBulkOutcome<K> {
     },
 }
 
+pub struct ApplyBulkOutcome<K> {
+    pub(crate) kind: ApplyBulkOutcomeKind<K>,
+}
+
 impl<K> ApplyBulkOutcome<K> {
     pub fn job_id(&self) -> BulkJobId {
-        match self {
-            Self::Ready { job_id, .. } | Self::Failed { job_id, .. } => *job_id,
+        self.registration()
+            .map_or(BulkJobId::UNASSIGNED, ActiveJobGuard::id)
+    }
+
+    pub(crate) fn entry_gen(&self) -> PendingGen {
+        self.registration()
+            .map_or(PendingGen::NONE, ActiveJobGuard::entry_gen)
+    }
+
+    fn registration(&self) -> Option<&ActiveJobGuard> {
+        match &self.kind {
+            ApplyBulkOutcomeKind::Ready { registration, .. }
+            | ApplyBulkOutcomeKind::Failed { registration, .. } => registration.as_ref(),
+        }
+    }
+
+    pub(crate) fn key(&self) -> &K {
+        match &self.kind {
+            ApplyBulkOutcomeKind::Ready { key, .. }
+            | ApplyBulkOutcomeKind::Failed { key, .. } => key,
+        }
+    }
+
+    pub(crate) fn transfer_id(&self) -> TransferId {
+        match &self.kind {
+            ApplyBulkOutcomeKind::Ready { transfer_id, .. }
+            | ApplyBulkOutcomeKind::Failed { transfer_id, .. } => *transfer_id,
+        }
+    }
+
+    pub(crate) fn checkout_id(&self) -> &str {
+        match &self.kind {
+            ApplyBulkOutcomeKind::Ready { checkout_id, .. }
+            | ApplyBulkOutcomeKind::Failed { checkout_id, .. } => checkout_id,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &CanonicalPath {
+        match &self.kind {
+            ApplyBulkOutcomeKind::Ready { path, .. }
+            | ApplyBulkOutcomeKind::Failed { path, .. } => path,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        K,
+        Option<ActiveJobGuard>,
+        TransferId,
+        String,
+        CanonicalPath,
+        ContentHash,
+        Option<VerifiedContent>,
+    ) {
+        match self.kind {
+            ApplyBulkOutcomeKind::Ready {
+                key,
+                registration,
+                transfer_id,
+                checkout_id,
+                path,
+                verified,
+                want_hash,
+            } => (
+                key,
+                registration,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+                Some(verified),
+            ),
+            ApplyBulkOutcomeKind::Failed {
+                key,
+                registration,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            } => (
+                key,
+                registration,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+                None,
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ready(
+        key: K,
+        registration: Option<ActiveJobGuard>,
+        transfer_id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        verified: VerifiedContent,
+        want_hash: ContentHash,
+    ) -> Self {
+        Self {
+            kind: ApplyBulkOutcomeKind::Ready {
+                key,
+                registration,
+                transfer_id,
+                checkout_id,
+                path,
+                verified,
+                want_hash,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed(
+        key: K,
+        registration: Option<ActiveJobGuard>,
+        transfer_id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        want_hash: ContentHash,
+    ) -> Self {
+        Self {
+            kind: ApplyBulkOutcomeKind::Failed {
+                key,
+                registration,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            },
         }
     }
 }
@@ -138,7 +333,7 @@ impl<K> ApplyBulkJob<K> {
         };
         Ok(Self {
             key,
-            job_id: BulkJobId::UNASSIGNED,
+            registration: None,
             transfer_id: header.transfer_id,
             checkout_id: header.checkout_id.clone(),
             path: header.path.clone(),
@@ -150,14 +345,24 @@ impl<K> ApplyBulkJob<K> {
         })
     }
 
-    pub(crate) fn with_job_id(mut self, job_id: BulkJobId) -> Self {
-        debug_assert!(job_id.is_assigned(), "BulkJobId must be non-zero");
-        self.job_id = job_id;
+    pub(crate) fn with_registration(mut self, guard: ActiveJobGuard) -> Self {
+        debug_assert!(guard.id().is_assigned(), "BulkJobId must be non-zero");
+        debug_assert!(!guard.entry_gen().is_none(), "PendingGen must be non-zero");
+        self.registration = Some(guard);
         self
     }
 
     pub fn job_id(&self) -> BulkJobId {
-        self.job_id
+        self.registration
+            .as_ref()
+            .map_or(BulkJobId::UNASSIGNED, ActiveJobGuard::id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn entry_gen(&self) -> PendingGen {
+        self.registration
+            .as_ref()
+            .map_or(PendingGen::NONE, ActiveJobGuard::entry_gen)
     }
 
     pub fn is_delta(&self) -> bool {
@@ -228,25 +433,26 @@ impl<K> ApplyBulkJob<K> {
 
     fn outcome_from(self, staged: Result<VerifiedContent, ApplyError>) -> ApplyBulkOutcome<K> {
         let want_hash = self.want_hash;
-        match staged {
-            Ok(verified) => ApplyBulkOutcome::Ready {
+        let kind = match staged {
+            Ok(verified) => ApplyBulkOutcomeKind::Ready {
                 key: self.key,
-                job_id: self.job_id,
+                registration: self.registration,
                 transfer_id: self.transfer_id,
                 checkout_id: self.checkout_id,
                 path: self.path,
                 verified,
                 want_hash,
             },
-            Err(_) => ApplyBulkOutcome::Failed {
+            Err(_) => ApplyBulkOutcomeKind::Failed {
                 key: self.key,
-                job_id: self.job_id,
+                registration: self.registration,
                 transfer_id: self.transfer_id,
                 checkout_id: self.checkout_id,
                 path: self.path,
                 want_hash,
             },
-        }
+        };
+        ApplyBulkOutcome { kind }
     }
 }
 
@@ -758,8 +964,8 @@ mod tests {
             false,
         )
         .unwrap();
-        match job.run_slice(target).unwrap() {
-            ApplyBulkOutcome::Ready { verified, .. } => {
+        match job.run_slice(target).unwrap().kind {
+            ApplyBulkOutcomeKind::Ready { verified, .. } => {
                 assert!(matches!(verified.backing, VerifiedBacking::Bytes(_)));
                 assert!(!root.join(RESERVED_TMP).exists());
                 install_verified(
@@ -771,7 +977,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            ApplyBulkOutcome::Failed { .. } => panic!("expected Ready"),
+            ApplyBulkOutcomeKind::Failed { .. } => panic!("expected Ready"),
         }
         assert_eq!(
             fs::read_link(root.join("link")).unwrap().as_os_str().as_bytes(),

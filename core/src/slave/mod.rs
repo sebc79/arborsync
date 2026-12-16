@@ -2811,4 +2811,155 @@ mod tests {
         assert_eq!(fs::read(src_dir.join("item.txt")).unwrap(), body2);
         slave.assert_operation_invariants();
     }
+
+    #[test]
+    fn slave_reused_transfer_id_generation_isolation_and_raii_io_error_release() {
+        use std::io::Write;
+
+        use crate::meta::hash_bytes;
+        use crate::path::RESERVED_TMP;
+        use crate::protocol::{BulkEncoding, BulkHeader};
+        use crate::test_support::mem_store;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let cfg_path = tmp.path().join("slave.toml");
+        let cfg = SlaveConfig {
+            slave_id: "dev-alice".into(),
+            master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
+            slave_key_path: tmp.path().join("slave.key").to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&[0x11u8; 32])],
+            db_path: tmp.path().join("slave.redb").to_string_lossy().into_owned(),
+            control_socket: None,
+            control_socket_mode: None,
+            log_level: "info".into(),
+            max_checkouts_per_slave: 16,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 60,
+            status_interval_seconds: 5,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: src_dir.to_string_lossy().into_owned(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        fs::write(&cfg_path, cfg.to_toml().unwrap()).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap();
+
+        let body = b"slave-reused-tid-body";
+        let meta =
+            FileMetadata::file(body.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(body));
+        let announce_msg = || ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId::NONE,
+            checkout_id: "src".into(),
+            path: p("/src/reused.txt"),
+            new: meta.clone(),
+            basis: None,
+        };
+
+        // Session 1: allocate TransferId(1), prepare three failed outcomes under gen=1.
+        let Reply::Send(msgs1) = slave.handle(announce_msg()).unwrap() else {
+            panic!("expected Reply::Send");
+        };
+        let [ProtocolMessage::SignatureRequest { transfer_id: id1, .. }] = msgs1.as_slice() else {
+            panic!("expected SignatureRequest");
+        };
+        let id1 = *id1;
+        let hdr = BulkHeader {
+            transfer_id: id1,
+            checkout_id: "src".into(),
+            path: p("/src/reused.txt"),
+            want_hash: meta.content_hash(),
+            encoding: BulkEncoding::Whole,
+            size: body.len() as u64,
+        };
+        let make_bad = |s: &mut Slave| {
+            let ApplyBulkPlan::Reconstruct(job) = s.prepare_apply_bulk(hdr.clone()).unwrap() else {
+                panic!("expected Reconstruct");
+            };
+            let mut st = job.open_stage().unwrap();
+            st.write_all(b"corrupt").unwrap();
+            job.complete_whole(st)
+        };
+        let old_fail_1 = make_bad(&mut slave);
+        let old_fail_2 = make_bad(&mut slave);
+        let old_fail_after_commit = make_bad(&mut slave);
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 3);
+
+        // Disconnect and simulate TransferId(1) wrap/reuse in Session 2 (exact same TransferId,
+        // checkout, path, and want_hash, but fresh PendingGen!).
+        slave.reset_session_state();
+        slave.next_transfer_id = id1.0;
+        let Reply::Send(msgs2) = slave.handle(announce_msg()).unwrap() else {
+            panic!("expected Reply::Send");
+        };
+        let [ProtocolMessage::SignatureRequest { transfer_id: id2, .. }] = msgs2.as_slice() else {
+            panic!("expected SignatureRequest");
+        };
+        assert_eq!(*id2, id1);
+
+        // Stale gen=1 failures MUST return Failed(UnknownTransfer) and MUST NOT touch gen=2.
+        for stale in [old_fail_1, old_fail_2] {
+            assert!(matches!(
+                slave.finish_apply_bulk(stale).unwrap(),
+                Reply::Send(ref v) if matches!(
+                    v.as_slice(),
+                    [ProtocolMessage::TransferResult(TransferResult {
+                        id,
+                        outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                        ..
+                    })] if *id == id1
+                )
+            ));
+            assert!(slave.outbound.contains_transfer(id1));
+            slave.assert_operation_invariants();
+        }
+
+        // Dropping a prepared job without cancel_apply_job immediately drops active count to 0.
+        let ApplyBulkPlan::Reconstruct(dropped_job) = slave.prepare_apply_bulk(hdr.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 1);
+        drop(dropped_job);
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 0);
+
+        // Staging I/O error inside Slave::apply_bulk also releases active job count to 0.
+        let tmp_blocker = src_dir.join(RESERVED_TMP);
+        if tmp_blocker.is_dir() {
+            fs::remove_dir_all(&tmp_blocker).unwrap();
+        }
+        fs::write(&tmp_blocker, b"blocker").unwrap();
+        assert!(slave.apply_bulk(hdr.clone(), body).is_err());
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 0);
+        slave.assert_operation_invariants();
+        fs::remove_file(&tmp_blocker).unwrap();
+
+        // Session 2 commits cleanly under gen=2.
+        assert!(matches!(
+            slave.apply_bulk(hdr, body).unwrap(),
+            Reply::Send(ref v) if v.is_empty()
+        ));
+        assert_eq!(fs::read(src_dir.join("reused.txt")).unwrap(), body);
+
+        // Stale gen=1 failure delivered AFTER gen=2 commits MUST return Failed(UnknownTransfer),
+        // never replaying gen=2's silent Applied ack!
+        assert!(matches!(
+            slave.finish_apply_bulk(old_fail_after_commit).unwrap(),
+            Reply::Send(ref v) if matches!(
+                v.as_slice(),
+                [ProtocolMessage::TransferResult(TransferResult {
+                    id,
+                    outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                    ..
+                })] if *id == id1
+            )
+        ));
+        slave.assert_operation_invariants();
+    }
 }

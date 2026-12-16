@@ -449,7 +449,7 @@ mod tests {
         CONTROL_SHRINK_CAP, ControlBuffer, TransportError, copy_bulk_body_async_from,
         read_bulk_header_from, receive_bulk_outcome_from, write_bulk_stream_into,
     };
-    use crate::apply::{ApplyBulkJob, ApplyBulkOutcome};
+    use crate::apply::{ApplyBulkJob, ApplyBulkOutcomeKind};
     use crate::meta::hash_bytes;
     use crate::path::CanonicalPath;
     use crate::protocol::{
@@ -598,11 +598,12 @@ mod tests {
         match receive_bulk_outcome_from(&mut frame_cursor, read_hdr.size, valid_job)
             .await
             .unwrap()
+            .kind
         {
-            ApplyBulkOutcome::Ready { verified, .. } => {
+            ApplyBulkOutcomeKind::Ready { verified, .. } => {
                 assert_eq!(verified.read_bytes().unwrap(), next);
             }
-            ApplyBulkOutcome::Failed { .. } => panic!("expected Ready delta outcome"),
+            ApplyBulkOutcomeKind::Failed { .. } => panic!("expected Ready delta outcome"),
         }
 
         // Whole-file async receive stream-hashes incrementally without post-fsync re-read.
@@ -629,12 +630,13 @@ mod tests {
         match receive_bulk_outcome_from(&mut whole_cursor, whole_read_hdr.size, whole_job)
             .await
             .unwrap()
+            .kind
         {
-            ApplyBulkOutcome::Ready { verified, .. } => {
+            ApplyBulkOutcomeKind::Ready { verified, .. } => {
                 assert_eq!(verified.len(), body.len() as u64);
                 assert_eq!(verified.read_bytes().unwrap(), body);
             }
-            ApplyBulkOutcome::Failed { .. } => panic!("expected Ready whole outcome"),
+            ApplyBulkOutcomeKind::Failed { .. } => panic!("expected Ready whole outcome"),
         }
     }
 

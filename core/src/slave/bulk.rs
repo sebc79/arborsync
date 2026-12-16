@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::apply;
+use crate::apply::{self, PendingGen};
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
@@ -17,10 +17,18 @@ use super::{
 impl Slave {
     pub fn apply_bulk(&mut self, header: BulkHeader, body: &[u8]) -> Result<Reply, SlaveError> {
         self.begin_apply_bulk(body.len() as u64);
+        let transfer_id = header.transfer_id;
         let reply = match self.prepare_apply_bulk(header)? {
             ApplyBulkPlan::Done(reply) => reply,
             ApplyBulkPlan::Reconstruct(job) => {
-                let outcome = job.run_slice(body)?;
+                let job_id = job.job_id();
+                let outcome = match job.run_slice(body) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.cancel_apply_job(transfer_id, job_id);
+                        return Err(err.into());
+                    }
+                };
                 self.finish_apply_bulk(outcome)?
             }
         };
@@ -82,11 +90,11 @@ impl Slave {
         let stage_root = self.checkout(&header.checkout_id)?.local.clone();
         let kind_changed = previous.as_ref().is_some_and(|prev| prev.kind() != new_kind);
         let job = ApplyBulkJob::prepare(key, &header, new_kind, stage_root, &host, kind_changed)?;
-        let job_id = self
+        let guard = self
             .outbound
             .begin_inbound_job(key)
             .expect("pending inbound entry verified above");
-        Ok(ApplyBulkPlan::Reconstruct(job.with_job_id(job_id)))
+        Ok(ApplyBulkPlan::Reconstruct(job.with_registration(guard)))
     }
 
     pub fn cancel_apply_job(&mut self, id: TransferId, job_id: BulkJobId) {
@@ -96,6 +104,7 @@ impl Slave {
     pub fn finish_apply_bulk(&mut self, outcome: ApplyBulkOutcome) -> Result<Reply, SlaveError> {
         match self.outbound.finish_inbound_bulk(outcome) {
             InboundBulkFinish::Commit {
+                entry_gen,
                 transfer_id,
                 checkout_id,
                 path,
@@ -106,6 +115,7 @@ impl Slave {
                 self.outbound.remove_inbound_pull(&checkout_id, &path);
                 self.finish_verified(
                     transfer_id,
+                    entry_gen,
                     &checkout_id,
                     path,
                     new,
@@ -114,12 +124,14 @@ impl Slave {
                 )
             }
             InboundBulkFinish::NotPending {
+                entry_gen,
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
-            } => Ok(self.replay_completed_or_unknown(
+            } => Ok(self.replay_completed_or_unknown_for_gen(
                 transfer_id,
+                entry_gen,
                 &checkout_id,
                 &path,
                 want_hash,
@@ -155,10 +167,47 @@ impl Slave {
         if !self.checkouts.contains_key(checkout_id) {
             return Reply::Send(Vec::new());
         }
-        match self
-            .outbound
-            .lookup_completed_inbound(transfer_id, checkout_id, path, want_hash)
-        {
+        Self::completed_inbound_reply(
+            transfer_id,
+            checkout_id,
+            path,
+            self.outbound
+                .lookup_completed_inbound(transfer_id, checkout_id, path, want_hash),
+        )
+    }
+
+    fn replay_completed_or_unknown_for_gen(
+        &self,
+        transfer_id: TransferId,
+        entry_gen: PendingGen,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        want_hash: ContentHash,
+    ) -> Reply {
+        if !self.checkouts.contains_key(checkout_id) {
+            return Reply::Send(Vec::new());
+        }
+        Self::completed_inbound_reply(
+            transfer_id,
+            checkout_id,
+            path,
+            self.outbound.lookup_completed_inbound_for_gen(
+                transfer_id,
+                entry_gen,
+                checkout_id,
+                path,
+                want_hash,
+            ),
+        )
+    }
+
+    fn completed_inbound_reply(
+        transfer_id: TransferId,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        recorded: Option<&SlaveCompletedInbound>,
+    ) -> Reply {
+        match recorded {
             Some(SlaveCompletedInbound::Applied) => Reply::Send(Vec::new()),
             Some(SlaveCompletedInbound::Failed(failure)) => Reply::Send(vec![
                 ProtocolMessage::transfer_failed(
@@ -177,9 +226,11 @@ impl Slave {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_verified(
         &mut self,
         transfer_id: TransferId,
+        entry_gen: PendingGen,
         checkout_id: &str,
         path: CanonicalPath,
         new: FileMetadata,
@@ -199,6 +250,7 @@ impl Slave {
         )?;
         self.outbound.record_completed_inbound(
             transfer_id,
+            entry_gen,
             checkout_id.to_string(),
             path.clone(),
             want_hash,

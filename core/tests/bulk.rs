@@ -708,15 +708,17 @@ fn master_fulfill_metrics_are_recorded_and_reask_is_protocol_driven() {
     let later = Instant::now() + Duration::from_secs(60);
     assert_eq!(master.reask_idle(ALICE, later).len(), 1);
 
-    assert!(matches!(
-        master
-            .prepare_apply_bulk(ALICE, whole_header_id(tid, "src", "/src/reask.txt", body))
-            .unwrap(),
-        ApplyBulkPlan::Reconstruct(_)
-    ));
+    let ApplyBulkPlan::Reconstruct(job) = master
+        .prepare_apply_bulk(ALICE, whole_header_id(tid, "src", "/src/reask.txt", body))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct");
+    };
+    let job_id = job.job_id();
     let even_later = later + Duration::from_secs(60);
     assert!(master.reask_idle(ALICE, even_later).is_empty());
 
-    master.cancel_apply_bulk(&(ALICE, tid));
+    drop(job);
+    master.cancel_apply_job(&(ALICE, tid), job_id);
     assert_eq!(master.reask_idle(ALICE, even_later).len(), 1);
 }

@@ -2314,4 +2314,59 @@ mod tests {
         }
         assert_eq!(master.pending.total_active_jobs(), 0);
     }
+
+    #[test]
+    fn master_raii_drop_and_sync_io_error_release_active_jobs_and_prune_dead_entries() {
+        use crate::path::RESERVED_TMP;
+        use crate::test_support::{ALICE, announce, file_meta, subscribe, whole_header_id};
+
+        let sandbox = SyncSandbox::new();
+        let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
+            id: "dev-alice".into(),
+            public_keys: vec![format_hex_key(&ALICE)],
+            allowed_prefixes: vec!["/src".into()],
+        }]);
+        let mut master =
+            Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store()).unwrap();
+        master
+            .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .unwrap();
+
+        let body = b"master-raii-and-io-err";
+        let Reply::Send(ProtocolMessage::SignatureRequest {
+            transfer_id: id, ..
+        }) = master
+            .handle(ALICE, announce("src", "/src/r.txt", file_meta(body), None))
+            .unwrap()
+        else {
+            panic!("expected SignatureRequest");
+        };
+        let hdr = whole_header_id(id, "src", "/src/r.txt", body);
+
+        // 1. Dropping ApplyBulkJob without cancel_apply_job immediately releases liveness.
+        let ApplyBulkPlan::Reconstruct(job) = master.prepare_apply_bulk(ALICE, hdr.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        assert_eq!(master.pending.active_job_count(&(ALICE, id)), 1);
+        drop(job);
+        assert_eq!(master.pending.active_job_count(&(ALICE, id)), 0);
+        assert!(!master.pending.has_active_jobs(&(ALICE, id)));
+        let future = Instant::now() + Duration::from_secs(60);
+        assert_eq!(master.plan_reask_idle(ALICE, future).len(), 1);
+        master.assert_pending_invariants();
+
+        // 2. Master::apply_bulk staging I/O error releases active job immediately.
+        let tmp = sandbox.central_root().join(RESERVED_TMP);
+        if tmp.is_dir() {
+            fs::remove_dir_all(&tmp).unwrap();
+        }
+        fs::write(&tmp, b"blocker").unwrap();
+        assert!(master.apply_bulk(ALICE, hdr, body).is_err());
+        assert_eq!(master.pending.active_job_count(&(ALICE, id)), 0);
+        assert_eq!(master.pending.total_active_jobs(), 0);
+        assert!(!master.pending.has_active_jobs(&(ALICE, id)));
+        master.assert_pending_invariants();
+        fs::remove_file(&tmp).unwrap();
+    }
 }

@@ -2596,24 +2596,30 @@ fn master_large_independent_pending_batch_scales_linearly() {
     assert_eq!(alice_pending, 1);
     assert_eq!(backup_pending, 2);
 
-    assert!(matches!(
-        m.prepare_apply_bulk(
+    let ApplyBulkPlan::Reconstruct(job_b1) = m
+        .prepare_apply_bulk(
             BACKUP,
             whole_header_id(id_b1, "bak", "/src/overlap.txt", b"backup-bak"),
         )
-        .unwrap(),
-        ApplyBulkPlan::Reconstruct(_)
-    ));
-    m.cancel_apply_bulk(&(BACKUP, id_b1));
-    assert!(matches!(
-        m.prepare_apply_bulk(
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for job_b1");
+    };
+    let job_b1_id = job_b1.job_id();
+    drop(job_b1);
+    m.cancel_apply_job(&(BACKUP, id_b1), job_b1_id);
+    let ApplyBulkPlan::Reconstruct(job_b2) = m
+        .prepare_apply_bulk(
             BACKUP,
             whole_header_id(id_b2, "bak_src", "/src/overlap.txt", b"backup-src"),
         )
-        .unwrap(),
-        ApplyBulkPlan::Reconstruct(_)
-    ));
-    m.cancel_apply_bulk(&(BACKUP, id_b2));
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for job_b2");
+    };
+    let job_b2_id = job_b2.job_id();
+    drop(job_b2);
+    m.cancel_apply_job(&(BACKUP, id_b2), job_b2_id);
 
     // Replacing BACKUP's "bak" slot leaves BACKUP's "bak_src" slot untouched.
     let (id_b1_v2, _, _) = m.expect_sig_req(
@@ -2634,15 +2640,18 @@ fn master_large_independent_pending_batch_scales_linearly() {
             ..
         })) if id == id_b1
     ));
-    assert!(matches!(
-        m.prepare_apply_bulk(
+    let ApplyBulkPlan::Reconstruct(job_b2_again) = m
+        .prepare_apply_bulk(
             BACKUP,
             whole_header_id(id_b2, "bak_src", "/src/overlap.txt", b"backup-src"),
         )
-        .unwrap(),
-        ApplyBulkPlan::Reconstruct(_)
-    ));
-    m.cancel_apply_bulk(&(BACKUP, id_b2));
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for job_b2_again");
+    };
+    let job_b2_again_id = job_b2_again.job_id();
+    drop(job_b2_again);
+    m.cancel_apply_job(&(BACKUP, id_b2), job_b2_again_id);
 
     // ALICE's replacement id_a2 commits cleanly.
     assert!(matches!(
@@ -6622,15 +6631,101 @@ fn active_after_duplicate_cancel() {
     let ApplyBulkPlan::Reconstruct(second) = m.prepare_apply_bulk(ALICE, h).unwrap() else {
         panic!()
     };
+    let first_id = first.job_id();
+    let second_id = second.job_id();
     let future = Instant::now() + Duration::from_secs(60);
     assert!(m.reask_idle(ALICE, future).is_empty());
     drop(first);
-    m.cancel_apply_bulk(&(ALICE, id));
+    m.cancel_apply_job(&(ALICE, id), first_id);
     let reasked = m.reask_idle(ALICE, future);
-    drop(second);
     assert!(reasked.is_empty());
-    m.cancel_apply_bulk(&(ALICE, id));
+    drop(second);
+    m.cancel_apply_job(&(ALICE, id), second_id);
     assert_eq!(m.reask_idle(ALICE, future).len(), 1);
+}
+
+#[test]
+fn drop_first_then_second_retries_releases_active_jobs() {
+    use arborsync_core::master::{ApplyBulkPlan, Reply as MasterReply};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    // 1. Automatic RAII release: drop(first) WITHOUT any manual cancel_apply_job,
+    //    then second finishes with Retry -> active_jobs is empty so reask_idle emits 1 request.
+    let body1 = b"raii-drop-then-retry";
+    let (id1, _, _) = m.expect_sig_req(ALICE, announce("src", "/src/r1", file_meta(body1), None));
+    let h1 = whole_header_id(id1, "src", "/src/r1", body1);
+    let ApplyBulkPlan::Reconstruct(first1) = m.prepare_apply_bulk(ALICE, h1.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct for first1");
+    };
+    let ApplyBulkPlan::Reconstruct(second1) = m.prepare_apply_bulk(ALICE, h1).unwrap() else {
+        panic!("expected Reconstruct for second1");
+    };
+    let future = Instant::now() + Duration::from_secs(60);
+    assert!(m.reask_idle(ALICE, future).is_empty());
+
+    drop(first1);
+    // second1 is still alive -> reask_idle remains suppressed.
+    assert!(m.reask_idle(ALICE, future).is_empty());
+
+    let mut st1 = second1.open_stage().unwrap();
+    st1.write_all(b"corrupt-1").unwrap();
+    let fail1 = second1.complete_whole(st1);
+    assert!(matches!(
+        m.finish_apply_bulk(ALICE, fail1).unwrap(),
+        MasterReply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) if transfer_id == id1
+    ));
+    let later = Instant::now() + Duration::from_secs(120);
+    assert_eq!(
+        m.reask_idle(ALICE, later).len(),
+        1,
+        "RAII drop(first1) + Retry on second1 must leave zero active jobs"
+    );
+
+    // 2. Explicit cancel_apply_job(first_id) followed by second failing with Retry
+    //    also leaves zero active jobs and emits 1 SignatureRequest on reask_idle.
+    let body2 = b"explicit-cancel-then-retry";
+    let (id2, _, _) = m.expect_sig_req(ALICE, announce("src", "/src/r2", file_meta(body2), None));
+    let h2 = whole_header_id(id2, "src", "/src/r2", body2);
+    let ApplyBulkPlan::Reconstruct(first2) = m.prepare_apply_bulk(ALICE, h2.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct for first2");
+    };
+    let ApplyBulkPlan::Reconstruct(second2) = m.prepare_apply_bulk(ALICE, h2).unwrap() else {
+        panic!("expected Reconstruct for second2");
+    };
+    let first2_id = first2.job_id();
+    m.cancel_apply_job(&(ALICE, id2), first2_id);
+    drop(first2);
+    // Clear id1 first so reask_idle only observes id2.
+    assert!(matches!(
+        m.apply_bulk(ALICE, whole_header_id(id1, "src", "/src/r1", body1), body1)
+            .unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
+    ));
+    assert!(m.reask_idle(ALICE, later).is_empty());
+
+    let mut st2 = second2.open_stage().unwrap();
+    st2.write_all(b"corrupt-2").unwrap();
+    let fail2 = second2.complete_whole(st2);
+    assert!(matches!(
+        m.finish_apply_bulk(ALICE, fail2).unwrap(),
+        MasterReply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) if transfer_id == id2
+    ));
+    let even_later = Instant::now() + Duration::from_secs(180);
+    assert_eq!(
+        m.reask_idle(ALICE, even_later).len(),
+        1,
+        "explicit cancel_apply_job(first2_id) + Retry on second2 must leave zero active jobs"
+    );
 }
 
 #[test]
@@ -7140,4 +7235,288 @@ fn legacy_mode_index_after_upgrade() {
         store.get_dir_node(&CheckoutId::master(), &p("/")).unwrap(),
         Some(expected_root)
     );
+}
+
+#[test]
+fn old_failures_do_not_cancel_reused_transfer() {
+    use arborsync_core::master::{ApplyBulkPlan, Reply as MasterReply};
+    use arborsync_core::protocol::TransferId;
+    use std::io::Write;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let body = b"reused-transfer-payload";
+    let meta = file_meta(body);
+    let reused_id = TransferId(1);
+    let make_announce = || ProtocolMessage::FileAnnounce {
+        transfer_id: reused_id,
+        checkout_id: "src".into(),
+        path: p(P),
+        new: meta.clone(),
+        basis: None,
+    };
+
+    // Session 1: prepare three failed outcomes and one ready outcome under gen=1.
+    let (id1, _, _) = m.expect_sig_req(ALICE, make_announce());
+    assert_eq!(id1, reused_id);
+    let hdr = whole_header_id(reused_id, "src", P, body);
+    let bad_outcome = |m: &mut TestMaster| {
+        let ApplyBulkPlan::Reconstruct(job) = m.prepare_apply_bulk(ALICE, hdr.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        let mut st = job.open_stage().unwrap();
+        st.write_all(b"corrupt").unwrap();
+        job.complete_whole(st)
+    };
+    let old_fail_1 = bad_outcome(&mut m);
+    let old_fail_2 = bad_outcome(&mut m);
+    let old_fail_after_commit = bad_outcome(&mut m);
+    let ApplyBulkPlan::Reconstruct(old_ready_job) =
+        m.prepare_apply_bulk(ALICE, hdr.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct for old_ready_job");
+    };
+    let mut ok_stage = old_ready_job.open_stage().unwrap();
+    ok_stage.write_all(body).unwrap();
+    let old_ready = old_ready_job.complete_whole(ok_stage);
+
+    // Disconnect and reconnect Alice reusing the exact same TransferId(1), checkout, path, and hash.
+    m.disconnect(ALICE);
+    m.sub_alice();
+    let (id2, _, _) = m.expect_sig_req(ALICE, make_announce());
+    assert_eq!(id2, reused_id);
+
+    // Delivering BOTH stale gen=1 failures (and stale gen=1 Ready) MUST return
+    // Failed(UnknownTransfer) and MUST NOT consume retry budget or cancel gen=2!
+    for stale in [old_fail_1, old_fail_2, old_ready] {
+        assert!(matches!(
+            m.finish_apply_bulk(ALICE, stale).unwrap(),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            })) if id == reused_id
+        ));
+    }
+    assert_eq!(m.meta(&p(P)).unwrap(), None);
+
+    // Prepare a real gen=2 duplicate job alongside the committing transfer.
+    let ApplyBulkPlan::Reconstruct(gen2_dup_job) =
+        m.prepare_apply_bulk(ALICE, hdr.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct for gen2_dup_job");
+    };
+    let mut dup_stage = gen2_dup_job.open_stage().unwrap();
+    dup_stage.write_all(b"corrupt-dup").unwrap();
+    let gen2_dup_fail = gen2_dup_job.complete_whole(dup_stage);
+
+    // Session 2's live transfer still commits cleanly.
+    assert!(matches!(
+        m.apply_bulk(ALICE, hdr.clone(), body).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if id == reused_id && node == file_node(&meta)
+    ));
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body);
+
+    // Stale gen=1 outcome delivered AFTER gen=2 commits MUST return Failed(UnknownTransfer),
+    // never replaying gen=2's Accepted!
+    assert!(matches!(
+        m.finish_apply_bulk(ALICE, old_fail_after_commit).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            ..
+        })) if id == reused_id
+    ));
+
+    // By contrast, a genuine gen=2 duplicate outcome replays gen=2's exact Accepted!
+    assert!(matches!(
+        m.finish_apply_bulk(ALICE, gen2_dup_fail).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id,
+            outcome: TransferOutcome::Accepted(Some(node)),
+            ..
+        })) if id == reused_id && node == file_node(&meta)
+    ));
+}
+
+#[test]
+fn sync_io_error_releases_job() {
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::path::RESERVED_TMP;
+    use std::time::{Duration, Instant};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let body = b"sync-io-error-body";
+    let (id, _, _) = m.expect_sig_req(ALICE, announce("src", P, file_meta(body), None));
+    let hdr = whole_header_id(id, "src", P, body);
+
+    // Replace `.arborsync-tmp` with a regular file so `prepare_apply_bulk` succeeds
+    // (for Whole encoding) and registers the job, while `job.run_slice` fails with I/O error.
+    let tmp_path = s.central_root().join(RESERVED_TMP);
+    if tmp_path.is_dir() {
+        fs::remove_dir_all(&tmp_path).unwrap();
+    }
+    fs::write(&tmp_path, b"blocker").unwrap();
+
+    assert!(
+        m.apply_bulk(ALICE, hdr.clone(), body).is_err(),
+        "staging I/O error must propagate from Master::apply_bulk"
+    );
+
+    // Active job registration MUST be released immediately so reask_idle emits 1 request.
+    let future = Instant::now() + Duration::from_secs(60);
+    assert_eq!(
+        m.reask_idle(ALICE, future).len(),
+        1,
+        "reask_idle must not stay wedged after Master::apply_bulk I/O error"
+    );
+
+    // Restoring `.arborsync-tmp` allows the retry to commit cleanly.
+    fs::remove_file(&tmp_path).unwrap();
+    assert!(matches!(
+        m.apply_bulk(ALICE, hdr, body).unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
+    ));
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body);
+}
+
+#[test]
+fn slave_sync_io_error_releases_job() {
+    use arborsync_core::path::RESERVED_TMP;
+    use arborsync_core::slave::Reply as SlaveReply;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let body = b"slave-sync-io-error-body";
+    let sig_req = a.send(announce("src", P, file_meta(body), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id, .. }] = sig_req.as_slice() else {
+        panic!("expected SignatureRequest on slave, got {sig_req:?}");
+    };
+    let id = *id;
+    let hdr = whole_header_id(id, "src", P, body);
+
+    let tmp_path = a.local("src").join(RESERVED_TMP);
+    if tmp_path.is_dir() {
+        fs::remove_dir_all(&tmp_path).unwrap();
+    }
+    fs::write(&tmp_path, b"blocker").unwrap();
+
+    assert!(
+        a.apply_bulk(hdr.clone(), body).is_err(),
+        "staging I/O error must propagate from Slave::apply_bulk"
+    );
+
+    // Restoring `.arborsync-tmp` lets the transfer complete cleanly without leaked jobs or broken state.
+    fs::remove_file(&tmp_path).unwrap();
+    assert!(matches!(
+        a.apply_bulk(hdr, body).unwrap(),
+        SlaveReply::Send(msgs) if msgs.is_empty()
+    ));
+    assert_eq!(fs::read(a.local("src").join("x")).unwrap(), body);
+}
+
+#[test]
+fn slave_old_failures_do_not_cancel_reused_inbound_transfer() {
+    use arborsync_core::slave::{ApplyBulkPlan as SlaveApplyPlan, Reply as SlaveReply};
+    use std::io::Write;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let body = b"slave-stale-failure-isolation";
+    let meta = file_meta(body);
+
+    // 1. Cancelled jobs on the SAME active inbound TransferId MUST NOT consume its retry
+    //    budget or cancel it when their late Failed outcomes arrive.
+    let sig1 = a.send(announce("src", P, meta.clone(), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id1, .. }] = sig1.as_slice() else {
+        panic!("expected SignatureRequest for id1, got {sig1:?}");
+    };
+    let id1 = *id1;
+    let hdr1 = whole_header_id(id1, "src", P, body);
+
+    let make_bad = |a: &mut TestSlave, hdr: &arborsync_core::protocol::BulkHeader| {
+        let SlaveApplyPlan::Reconstruct(job) = a.prepare_apply_bulk(hdr.clone()).unwrap() else {
+            panic!("expected Reconstruct");
+        };
+        let job_id = job.job_id();
+        let mut st = job.open_stage().unwrap();
+        st.write_all(b"corrupt").unwrap();
+        (job_id, job.complete_whole(st))
+    };
+    let (j1, cancelled_fail_1) = make_bad(&mut a, &hdr1);
+    let (j2, cancelled_fail_2) = make_bad(&mut a, &hdr1);
+    a.cancel_apply_job(id1, j1);
+    a.cancel_apply_job(id1, j2);
+
+    for stale in [cancelled_fail_1, cancelled_fail_2] {
+        assert!(matches!(
+            a.finish_apply_bulk(stale).unwrap(),
+            SlaveReply::Send(ref msgs) if matches!(
+                msgs.as_slice(),
+                [ProtocolMessage::TransferResult(TransferResult {
+                    id,
+                    outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                    ..
+                })] if *id == id1
+            )
+        ));
+    }
+
+    // 2. Disconnect/reconnect (`reset_session_state`) + re-announce: stale outcomes prepared
+    //    before disconnect MUST return Failed(UnknownTransfer) both before and after the new
+    //    session's inbound transfer commits.
+    let (_, pre_disconnect_fail_1) = make_bad(&mut a, &hdr1);
+    let (_, pre_disconnect_fail_2) = make_bad(&mut a, &hdr1);
+
+    a.reset_session_state();
+    let sig2 = a.send(announce("src", P, meta, None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id2, .. }] = sig2.as_slice() else {
+        panic!("expected SignatureRequest for id2, got {sig2:?}");
+    };
+    let id2 = *id2;
+    let hdr2 = whole_header_id(id2, "src", P, body);
+
+    assert!(matches!(
+        a.finish_apply_bulk(pre_disconnect_fail_1).unwrap(),
+        SlaveReply::Send(ref msgs) if matches!(
+            msgs.as_slice(),
+            [ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            })] if *id == id1
+        )
+    ));
+
+    // Session 2's inbound transfer commits cleanly.
+    assert!(matches!(
+        a.apply_bulk(hdr2, body).unwrap(),
+        SlaveReply::Send(msgs) if msgs.is_empty()
+    ));
+    assert_eq!(fs::read(a.local("src").join("x")).unwrap(), body);
+
+    // Late stale failure from session 1 delivered AFTER session 2 commits MUST still return
+    // Failed(UnknownTransfer), never silently acking!
+    assert!(matches!(
+        a.finish_apply_bulk(pre_disconnect_fail_2).unwrap(),
+        SlaveReply::Send(ref msgs) if matches!(
+            msgs.as_slice(),
+            [ProtocolMessage::TransferResult(TransferResult {
+                id,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                ..
+            })] if *id == id1
+        )
+    ));
 }

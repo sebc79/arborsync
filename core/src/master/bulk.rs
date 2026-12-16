@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::apply;
+use crate::apply::{self, PendingGen};
 use crate::bulk_tracker::{FinishDecision, PendingEntry};
 use crate::hash::ContentHash;
 use crate::merkle::file_node;
@@ -22,10 +22,18 @@ impl Master {
         body: &[u8],
     ) -> Result<Reply, MasterError> {
         self.begin_apply_bulk(peer, body.len() as u64);
+        let transfer_id = header.transfer_id;
         let reply = match self.prepare_apply_bulk(peer, header)? {
             ApplyBulkPlan::Done(reply) => reply,
             ApplyBulkPlan::Reconstruct(job) => {
-                let outcome = job.run_slice(body)?;
+                let job_id = job.job_id();
+                let outcome = match job.run_slice(body) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.cancel_apply_job(&(peer, transfer_id), job_id);
+                        return Err(err.into());
+                    }
+                };
                 self.finish_apply_bulk(peer, outcome)?
             }
         };
@@ -129,14 +137,23 @@ impl Master {
         if let Err(failure) =
             self.recheck_authority_failure(&session.slave, &checkout, &header.path, &authority)
         {
-            self.pending.remove(&key);
+            let removed = self
+                .pending
+                .remove(&key)
+                .expect("pending entry verified above");
             let result = TransferResult {
                 id: reply_id,
                 checkout_id: header.checkout_id,
                 path: header.path,
                 outcome: TransferOutcome::Failed(failure),
             };
-            self.record_completed_transfer(peer, header.transfer_id, header.want_hash, &result);
+            self.record_completed_transfer(
+                peer,
+                header.transfer_id,
+                removed.entry_gen,
+                header.want_hash,
+                &result,
+            );
             return Ok(ApplyBulkPlan::Done(Reply::Send(
                 ProtocolMessage::TransferResult(result),
             )));
@@ -150,15 +167,11 @@ impl Master {
             &host,
             kind_changed,
         )?;
-        let job_id = self
+        let guard = self
             .pending
             .begin_job(&key)
             .expect("pending entry verified above");
-        Ok(ApplyBulkPlan::Reconstruct(job.with_job_id(job_id)))
-    }
-
-    pub fn cancel_apply_bulk(&mut self, key: &PendingKey) {
-        self.pending.cancel_one_job(key);
+        Ok(ApplyBulkPlan::Reconstruct(job.with_registration(guard)))
     }
 
     pub fn cancel_apply_job(&mut self, key: &PendingKey, job_id: BulkJobId) {
@@ -170,24 +183,10 @@ impl Master {
         peer: [u8; 32],
         outcome: ApplyBulkOutcome,
     ) -> Result<Reply, MasterError> {
-        let (key, transfer_id, checkout_id, path, want_hash) = match &outcome {
-            ApplyBulkOutcome::Ready {
-                key,
-                transfer_id,
-                checkout_id,
-                path,
-                want_hash,
-                ..
-            }
-            | ApplyBulkOutcome::Failed {
-                key,
-                transfer_id,
-                checkout_id,
-                path,
-                want_hash,
-                ..
-            } => (*key, *transfer_id, checkout_id.clone(), path.clone(), *want_hash),
-        };
+        let key = *outcome.key();
+        let transfer_id = outcome.transfer_id();
+        let checkout_id = outcome.checkout_id().to_owned();
+        let path = outcome.path().clone();
         let key_peer = key.0;
         let (session, checkout) =
             match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
@@ -209,19 +208,10 @@ impl Master {
                 TransferFailure::UnknownTransfer,
             )));
         }
-        let matched_reply_id = self
-            .pending
-            .get(&key)
-            .filter(|entry| {
-                entry.transfer_id == transfer_id
-                    && entry.checkout_id == checkout_id
-                    && entry.path == path
-                    && entry.new.content_hash() == want_hash
-            })
-            .map(|entry| entry.extra.reply_id);
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
                 let reply_id = entry.extra.reply_id;
+                let entry_gen = entry.entry_gen;
                 let entry_hash = entry.new.content_hash();
                 if let Err(failure) = self.recheck_authority_failure(
                     &session.slave,
@@ -235,7 +225,13 @@ impl Master {
                         path: entry.path,
                         outcome: TransferOutcome::Failed(failure),
                     };
-                    self.record_completed_transfer(peer, entry.transfer_id, entry_hash, &result);
+                    self.record_completed_transfer(
+                        peer,
+                        entry.transfer_id,
+                        entry_gen,
+                        entry_hash,
+                        &result,
+                    );
                     return Ok(Reply::Send(ProtocolMessage::TransferResult(result)));
                 }
                 let live = self.meta(&entry.path)?;
@@ -251,6 +247,7 @@ impl Master {
                         self.record_completed_transfer(
                             peer,
                             entry.transfer_id,
+                            entry_gen,
                             entry_hash,
                             &result,
                         );
@@ -298,6 +295,7 @@ impl Master {
                         self.record_completed_transfer(
                             peer,
                             entry.transfer_id,
+                            entry_gen,
                             entry_hash,
                             &result,
                         );
@@ -322,6 +320,7 @@ impl Master {
                         self.record_completed_transfer(
                             peer,
                             entry.transfer_id,
+                            entry_gen,
                             entry_hash,
                             &result,
                         );
@@ -352,6 +351,7 @@ impl Master {
                         self.record_completed_transfer(
                             peer,
                             entry.transfer_id,
+                            entry_gen,
                             entry_hash,
                             &result,
                         );
@@ -360,34 +360,35 @@ impl Master {
                 }
             }
             FinishDecision::NotPending {
+                entry_gen,
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
                 ..
-            } => Ok(self.replay_completed_or_unknown(
+            } => Ok(self.replay_completed_or_unknown_for_gen(
                 peer,
                 transfer_id,
+                entry_gen,
                 &checkout_id,
                 &path,
                 want_hash,
             )),
             FinishDecision::Retry(msg) => Ok(Reply::Send(msg)),
-            FinishDecision::Failed {
-                id,
-                checkout_id,
-                path,
-                failure,
-            } => {
-                let reply_id = matched_reply_id
-                    .expect("FinishDecision::Failed only occurs for a matched pending entry");
+            FinishDecision::Failed { entry, failure } => {
                 let result = TransferResult {
-                    id: reply_id,
-                    checkout_id,
-                    path,
+                    id: entry.extra.reply_id,
+                    checkout_id: entry.checkout_id,
+                    path: entry.path,
                     outcome: TransferOutcome::Failed(failure),
                 };
-                self.record_completed_transfer(peer, id, want_hash, &result);
+                self.record_completed_transfer(
+                    peer,
+                    entry.transfer_id,
+                    entry.entry_gen,
+                    entry.new.content_hash(),
+                    &result,
+                );
                 Ok(Reply::Send(ProtocolMessage::TransferResult(result)))
             }
         }
@@ -397,12 +398,14 @@ impl Master {
         &mut self,
         peer: [u8; 32],
         transfer_id: TransferId,
+        entry_gen: PendingGen,
         want_hash: ContentHash,
         result: &TransferResult,
     ) {
         if !transfer_id.is_none() {
             self.completed_transfers.record(
                 (peer, transfer_id),
+                entry_gen,
                 result.checkout_id.clone(),
                 result.path.clone(),
                 want_hash,
@@ -411,19 +414,23 @@ impl Master {
         }
     }
 
-    fn replay_completed_or_unknown(
+    fn replay_completed_or_unknown_for_gen(
         &self,
         peer: [u8; 32],
         transfer_id: TransferId,
+        entry_gen: PendingGen,
         checkout_id: &str,
         path: &CanonicalPath,
         want_hash: ContentHash,
     ) -> Reply {
         if !transfer_id.is_none() {
-            if let Some(recorded) =
-                self.completed_transfers
-                    .lookup(&(peer, transfer_id), checkout_id, path, want_hash)
-            {
+            if let Some(recorded) = self.completed_transfers.lookup_for_gen(
+                &(peer, transfer_id),
+                entry_gen,
+                checkout_id,
+                path,
+                want_hash,
+            ) {
                 return Reply::Send(ProtocolMessage::TransferResult(recorded.clone()));
             }
         }
@@ -492,19 +499,23 @@ impl Master {
         let Some(slave) = self.roster.slave_of(&peer).cloned() else {
             return Vec::new();
         };
+        if self.pending.len_for_scope(&peer) == 0 {
+            return Vec::new();
+        }
         let gap = self.reask_interval();
-        let due: Vec<PendingKey> = self
-            .pending
-            .keys_for_scope(&peer)
-            .filter(|&key| {
-                !self.pending.has_active_jobs(key)
-                    && self
-                        .pending
-                        .get(key)
-                        .is_some_and(|row| now.saturating_duration_since(row.asked_at) >= gap)
-            })
-            .copied()
-            .collect();
+        let peer_keys: Vec<PendingKey> = self.pending.keys_for_scope(&peer).copied().collect();
+        let mut due = Vec::new();
+        for key in peer_keys {
+            self.pending.prune_dead_jobs(&key);
+            if !self.pending.has_active_jobs(&key)
+                && self
+                    .pending
+                    .get(&key)
+                    .is_some_and(|row| now.saturating_duration_since(row.asked_at) >= gap)
+            {
+                due.push(key);
+            }
+        }
         let mut jobs = Vec::with_capacity(due.len());
         for key in due {
             let Some(row) = self.pending.touch_asked_at(&key, now) else {

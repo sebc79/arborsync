@@ -44,7 +44,9 @@ pub(crate) use sidecar::write_sidecar_hashed;
 pub use staging::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, BulkStage, VerifiedContent,
 };
-pub(crate) use staging::MAX_INLINE_SYMLINK;
+pub(crate) use staging::{ActiveJobGuard, MAX_INLINE_SYMLINK, PendingGen};
+#[cfg(test)]
+pub(crate) use staging::ApplyBulkOutcomeKind;
 
 pub(crate) use transaction::{
     CommitOutcome, CommittedMutation, InstalledObservation, PreparedMutation, PreparedRename,

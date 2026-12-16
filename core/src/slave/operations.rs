@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
-use crate::apply;
+use crate::apply::{self, ActiveJobGuard, PendingGen};
 use crate::bulk_tracker::{BulkApplyTracker, CompletedTransferCache, FinishDecision};
 use crate::hash::{ContentHash, FileNode};
 use crate::meta::{EntryKind, FileMetadata};
@@ -470,6 +470,7 @@ pub(super) enum SlaveCompletedInbound {
 
 pub(super) enum InboundBulkFinish {
     Commit {
+        entry_gen: PendingGen,
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
@@ -478,6 +479,7 @@ pub(super) enum InboundBulkFinish {
         verified: apply::VerifiedContent,
     },
     NotPending {
+        entry_gen: PendingGen,
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
@@ -1114,7 +1116,7 @@ impl OperationRegistry {
             .map(|entry| entry.new.kind())
     }
 
-    pub(super) fn begin_inbound_job(&mut self, transfer_id: TransferId) -> Option<apply::BulkJobId> {
+    pub(super) fn begin_inbound_job(&mut self, transfer_id: TransferId) -> Option<ActiveJobGuard> {
         self.pending_bulk.begin_job(&transfer_id)
     }
 
@@ -1134,14 +1136,21 @@ impl OperationRegistry {
     pub(super) fn record_completed_inbound(
         &mut self,
         transfer_id: TransferId,
+        entry_gen: PendingGen,
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
         outcome: SlaveCompletedInbound,
     ) {
         if !transfer_id.is_none() {
-            self.completed_inbound
-                .record(transfer_id, checkout_id, path, want_hash, outcome);
+            self.completed_inbound.record(
+                transfer_id,
+                entry_gen,
+                checkout_id,
+                path,
+                want_hash,
+                outcome,
+            );
         }
     }
 
@@ -1159,11 +1168,22 @@ impl OperationRegistry {
             .lookup(&transfer_id, checkout_id, path, want_hash)
     }
 
+    pub(super) fn lookup_completed_inbound_for_gen(
+        &self,
+        transfer_id: TransferId,
+        entry_gen: PendingGen,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        want_hash: ContentHash,
+    ) -> Option<&SlaveCompletedInbound> {
+        if transfer_id.is_none() {
+            return None;
+        }
+        self.completed_inbound
+            .lookup_for_gen(&transfer_id, entry_gen, checkout_id, path, want_hash)
+    }
+
     pub(super) fn finish_inbound_bulk(&mut self, outcome: ApplyBulkOutcome) -> InboundBulkFinish {
-        let want_hash = match &outcome {
-            ApplyBulkOutcome::Ready { want_hash, .. }
-            | ApplyBulkOutcome::Failed { want_hash, .. } => *want_hash,
-        };
         match self.pending_bulk.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
                 let released = self
@@ -1173,6 +1193,7 @@ impl OperationRegistry {
                     unreachable!("pending_bulk claim must be InboundTransfer");
                 };
                 InboundBulkFinish::Commit {
+                    entry_gen: entry.entry_gen,
                     transfer_id: entry.transfer_id,
                     checkout_id: entry.checkout_id,
                     path: entry.path,
@@ -1182,41 +1203,45 @@ impl OperationRegistry {
                 }
             }
             FinishDecision::NotPending {
+                entry_gen,
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
                 ..
             } => InboundBulkFinish::NotPending {
+                entry_gen,
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
             },
             FinishDecision::Retry(msg) => InboundBulkFinish::Retry(msg),
-            FinishDecision::Failed {
-                id,
-                checkout_id,
-                path,
-                failure,
-            } => {
-                debug_assert!(self.pending_bulk.get(&id).is_none());
-                let released = self.cancel_inbound_transfer_if_matches(id, &checkout_id, &path);
-                assert!(
-                    released,
-                    "FinishDecision::Failed entry missing authoritative InboundTransfer claim"
+            FinishDecision::Failed { entry, failure } => {
+                debug_assert!(self.pending_bulk.get(&entry.transfer_id).is_none());
+                let released = self.release(entry.extra).expect(
+                    "FinishDecision::Failed entry missing authoritative InboundTransfer claim",
                 );
+                debug_assert!(matches!(
+                    released.op,
+                    ClaimOp::InboundTransfer {
+                        transfer_id,
+                        ref path,
+                        ..
+                    } if transfer_id == entry.transfer_id && path == &entry.path
+                ));
                 self.record_completed_inbound(
-                    id,
-                    checkout_id.clone(),
-                    path.clone(),
-                    want_hash,
+                    entry.transfer_id,
+                    entry.entry_gen,
+                    entry.checkout_id.clone(),
+                    entry.path.clone(),
+                    entry.new.content_hash(),
                     SlaveCompletedInbound::Failed(failure.clone()),
                 );
                 InboundBulkFinish::Failed {
-                    id,
-                    checkout_id,
-                    path,
+                    id: entry.transfer_id,
+                    checkout_id: entry.checkout_id,
+                    path: entry.path,
                     failure,
                 }
             }
