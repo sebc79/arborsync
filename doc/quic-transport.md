@@ -55,7 +55,7 @@ Bulk header uses the same `u32be length || bincode(BulkHeader)` framing (rejecti
 
 `decode_control` reads `version` first, then `ProtocolMessage`, requiring exact consumption of the length-prefixed payload (`FrameError::TrailingBytes` on extra bytes). Any version other than `2` is `FrameError::UnsupportedVersion`.
 
-Wire frames (`Envelope` and `BulkHeader`) use `bincode::config::standard()`. On-disk `meta` rows carry an explicit `u16le META_SCHEMA_VERSION` prefix (`META_SCHEMA_VERSION = 2` for the `FileMetadata` enum; see `indexing.md`) so wire changes and storage schema stay decoupled.
+Wire frames (`Envelope` and `BulkHeader`) use `bincode::config::standard()`. On-disk `meta` rows carry an explicit `u16le META_SCHEMA_VERSION` prefix (`META_SCHEMA_VERSION = 3` for canonical POSIX modes + consistent derived Merkle rows, with atomic v2 -> v3 migration on `RedbStorage::open`; see `indexing.md`) so wire changes and storage schema stay decoupled.
 
 ## Message catalog
 

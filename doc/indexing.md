@@ -66,7 +66,7 @@ key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
 
 `0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 10 `redb` tables in `core/src/storage.rs`:
 
-1. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 2`, encoding the `FileMetadata` enum `File | Dir | Symlink`).
+1. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 3`, canonical POSIX file-type bits in `FileMetadata` with matching derived `children`/`dir_nodes` hashes; schema v2 rows are migrated atomically on `RedbStorage::open` and still decoded read-only by `RedbStorage::open_existing`).
 2. `dir_nodes` — `(ck, path)` → 32 raw bytes (`DirNode`).
 3. `children` — `(ck, parent_path, child_name)` → 33 raw bytes (`u8 EntryKind || 32-byte FileNode/DirNode`). Maintained atomically by `put_meta`, `del_meta`, `del_meta_prefix`, `put_dir_node`, and `del_dir_node` inside the same write batch. On open, if `children` is empty while `meta` is non-empty, `RedbStorage::open` backfills `children` once in one transaction.
 4. `last_synced` — `(ck, path)` → 32 raw bytes (`FileNode`) or 64 bytes (`FileNode || content_hash`) when the agreed content hash is known. Both widths decode; incoming `Delete` uses the stored content hash to skip meta-only sidecars.
@@ -112,7 +112,7 @@ Directory child lists for reconcile (`list_children_page`, `list_children_range`
 
 ## Crash safety
 
-redb WAL + atomic commit. `RedbStorage::open` creates any missing tables and backfills `children` once if needed. Because `meta`, `children`, and `dir_nodes` always commit together inside one ACID transaction, hot-path directory repair is unnecessary: `Master::open` surveys `central_root` on startup to align disk and index, `Slave::open` rescans any checkout lacking a `/` `dir_nodes` row, and offline `arborsync recompute` (`index::recompute_all`) exists for manual maintenance if an operator ever wants a full bottom-up verification/rebuild.
+redb WAL + atomic commit. `RedbStorage::open` creates any missing tables, backfills `children` once if needed, and atomically migrates any legacy schema-v2 `meta` rows to schema v3 (canonicalizing POSIX file-type bits, repairing derived `children` and ancestor `dir_nodes` bottom-up, and conservatively updating `last_synced` only when it matches the exact pre-upgrade legacy `FileNode`). Because `meta`, `children`, and `dir_nodes` always commit together inside one ACID transaction, hot-path directory repair is unnecessary: `Master::open` surveys `central_root` on startup to align disk and index, `Slave::open` rescans any checkout lacking a `/` `dir_nodes` row, and offline `arborsync recompute` (`index::recompute_all`) exists for manual maintenance if an operator ever wants a full bottom-up verification/rebuild.
 
 There is no “graceful degradation to read-only with automatic reconnect” — this is a local file, not a server. Open errors are fatal to startup (log and exit). Runtime commit errors are logged; the daemon stays up and retries on the next event.
 

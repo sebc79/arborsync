@@ -86,12 +86,19 @@ impl<'de> Deserialize<'de> for DirChild {
 
 /// `FileNode = BLAKE3(u8 kind || content_hash || u64be size || i64be mtime_ns || u32be mode)`.
 pub fn file_node(meta: &FileMetadata) -> FileNode {
+    file_node_with_raw_mode(meta, meta.mode())
+}
+
+/// Compute a [`FileNode`] using an explicit raw `mode` instead of `meta.mode()`.
+/// Used during schema v2 -> v3 migration to reproduce historical `FileNode`
+/// hashes derived from non-canonical POSIX modes.
+pub(crate) fn file_node_with_raw_mode(meta: &FileMetadata, raw_mode: u32) -> FileNode {
     let mut buf = [0u8; 53];
     buf[0] = u8::from(meta.kind());
     buf[1..33].copy_from_slice(meta.content_hash().as_bytes());
     buf[33..41].copy_from_slice(&meta.size().to_be_bytes());
     buf[41..49].copy_from_slice(&meta.mtime_ns().to_be_bytes());
-    buf[49..53].copy_from_slice(&meta.mode().to_be_bytes());
+    buf[49..53].copy_from_slice(&raw_mode.to_be_bytes());
     FileNode::from_bytes(*blake3::hash(&buf).as_bytes())
 }
 
@@ -138,4 +145,27 @@ pub(crate) fn hash_dir_entry_bytes(
 /// Empty directory hash is `BLAKE3("")`.
 pub fn empty_dir_node() -> DirNode {
     DirNode::from_bytes(*blake3::hash(&[]).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::ContentHash;
+    use crate::meta::SYMLINK_MODE;
+
+    #[test]
+    fn file_node_with_raw_mode_matches_canonical_and_distinguishes_legacy_modes() {
+        let hash = ContentHash::from_bytes([0x5A; 32]);
+        let file = FileMetadata::file(12, 345, 0o100644, hash);
+        let dir = FileMetadata::directory(345, 0o040755);
+        let link = FileMetadata::symlink(6, 345, SYMLINK_MODE, hash);
+
+        assert_eq!(file_node_with_raw_mode(&file, file.mode()), file_node(&file));
+        assert_eq!(file_node_with_raw_mode(&dir, dir.mode()), file_node(&dir));
+        assert_eq!(file_node_with_raw_mode(&link, link.mode()), file_node(&link));
+
+        assert_ne!(file_node_with_raw_mode(&file, 0o644), file_node(&file));
+        assert_ne!(file_node_with_raw_mode(&dir, 0o755), file_node(&dir));
+        assert_ne!(file_node_with_raw_mode(&link, 0o120755), file_node(&link));
+    }
 }

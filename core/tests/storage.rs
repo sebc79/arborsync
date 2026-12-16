@@ -351,7 +351,7 @@ fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
             .unwrap();
     }
 
-    for unsupported in [1u16, 3u16] {
+    for unsupported in [0u16, 1u16, 4u16, 99u16] {
         let db = Database::open(&path).unwrap();
         let txn = db.begin_write().unwrap();
         {
@@ -368,10 +368,19 @@ fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
         txn.commit().unwrap();
         drop(db);
 
-        let store = RedbStorage::open(&path).unwrap();
-        let err = store.get_meta(&ck, &p("/src/foo.rs")).unwrap_err();
+        let open_err = match RedbStorage::open(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("expected open to refuse schema version {unsupported}"),
+        };
         assert_eq!(
-            err.to_string(),
+            open_err.to_string(),
+            format!("unsupported meta schema version {unsupported}")
+        );
+
+        let ro_store = RedbStorage::open_existing(&path).unwrap();
+        let read_err = ro_store.get_meta(&ck, &p("/src/foo.rs")).unwrap_err();
+        assert_eq!(
+            read_err.to_string(),
             format!("unsupported meta schema version {unsupported}")
         );
     }

@@ -6976,3 +6976,168 @@ fn rename_during_sidecar_divergence() {
     let indexed_after = a.meta("src", &p("/src/to")).unwrap().expect("new file indexed");
     assert_eq!(indexed_after.content_hash(), hash_bytes(b"new user file"));
 }
+
+#[test]
+fn legacy_mode_index_after_upgrade() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use arborsync_core::hash::{ContentHash, FileNode};
+    use arborsync_core::merkle::{DirChild, dir_node};
+    use arborsync_core::meta::EntryKind;
+    use arborsync_core::path::EntryName;
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+    use redb::{Database, TableDefinition};
+    use serde::Serialize;
+
+    const META_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+    const DIR_NODES_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dir_nodes");
+    const CHILDREN_T: TableDefinition<&[u8], &[u8]> = TableDefinition::new("children");
+
+    #[derive(Serialize)]
+    #[serde(rename = "FileMetadata")]
+    enum LegacyWireMeta {
+        File {
+            size: u64,
+            mtime_ns: i64,
+            mode: u32,
+            content_hash: ContentHash,
+        },
+        Dir {
+            mtime_ns: i64,
+            mode: u32,
+        },
+    }
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    let host_x = s.central_root().join("src/x");
+    fs::create_dir_all(host_x.parent().unwrap()).unwrap();
+    fs::write(&host_x, b"legacy-mode-payload").unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Seed an indexed database on disk, capture live metadata, then close it.
+    let (src_meta, x_meta) = {
+        let (_store, m) = open_persistent_master(&s, &cfg_path);
+        (
+            m.meta(&p("/src")).unwrap().unwrap(),
+            m.meta(&p(P)).unwrap().unwrap(),
+        )
+    };
+    assert_eq!(x_meta.mode(), 0o100644);
+
+    // Compute the exact legacy FileNode and stale Merkle hashes produced by a
+    // pre-canonicalization schema-v2 database storing mode `0o644` (missing S_IFREG).
+    let mut legacy_buf = [0u8; 53];
+    legacy_buf[0] = u8::from(EntryKind::File);
+    legacy_buf[1..33].copy_from_slice(x_meta.content_hash().as_bytes());
+    legacy_buf[33..41].copy_from_slice(&x_meta.size().to_be_bytes());
+    legacy_buf[41..49].copy_from_slice(&x_meta.mtime_ns().to_be_bytes());
+    legacy_buf[49..53].copy_from_slice(&0o644u32.to_be_bytes());
+    let legacy_x_node = FileNode::from_bytes(*blake3::hash(&legacy_buf).as_bytes());
+    assert_ne!(legacy_x_node, file_node(&x_meta));
+
+    let stale_src = dir_node(&[DirChild::File {
+        name: EntryName::parse("x").unwrap(),
+        node: legacy_x_node,
+    }]);
+    let stale_root = dir_node(&[dir_child_dir("src", stale_src)]);
+
+    // Downgrade the persisted redb rows to schema v2 with non-canonical mode 0o644
+    // and matching stale `children` + `dir_nodes`.
+    {
+        let db = Database::open(s.master_db()).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut meta_t = txn.open_table(META_T).unwrap();
+            let mut dir_t = txn.open_table(DIR_NODES_T).unwrap();
+            let mut child_t = txn.open_table(CHILDREN_T).unwrap();
+
+            let mut src_val = 2u16.to_le_bytes().to_vec();
+            src_val.extend(
+                bincode::serde::encode_to_vec(
+                    &LegacyWireMeta::Dir {
+                        mtime_ns: src_meta.mtime_ns(),
+                        mode: 0o040755,
+                    },
+                    bincode::config::standard(),
+                )
+                .unwrap(),
+            );
+            meta_t.insert(b"\0/src".as_slice(), src_val.as_slice()).unwrap();
+
+            let mut x_val = 2u16.to_le_bytes().to_vec();
+            x_val.extend(
+                bincode::serde::encode_to_vec(
+                    &LegacyWireMeta::File {
+                        size: x_meta.size(),
+                        mtime_ns: x_meta.mtime_ns(),
+                        mode: 0o644,
+                        content_hash: x_meta.content_hash(),
+                    },
+                    bincode::config::standard(),
+                )
+                .unwrap(),
+            );
+            meta_t.insert(b"\0/src/x".as_slice(), x_val.as_slice()).unwrap();
+
+            let mut x_child = [0u8; 33];
+            x_child[0] = u8::from(EntryKind::File);
+            x_child[1..33].copy_from_slice(legacy_x_node.as_bytes());
+            child_t
+                .insert(b"\0/src\0x".as_slice(), x_child.as_slice())
+                .unwrap();
+
+            let mut src_child = [0u8; 33];
+            src_child[0] = u8::from(EntryKind::Dir);
+            src_child[1..33].copy_from_slice(stale_src.as_bytes());
+            child_t
+                .insert(b"\0/\0src".as_slice(), src_child.as_slice())
+                .unwrap();
+
+            dir_t
+                .insert(b"\0/src".as_slice(), stale_src.as_bytes().as_slice())
+                .unwrap();
+            dir_t
+                .insert(b"\0/".as_slice(), stale_root.as_bytes().as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // Read-only `open_existing` still reads canonicalized metadata without mutating.
+    {
+        let ro = RedbStorage::open_existing(&s.master_db()).unwrap();
+        assert_eq!(
+            ro.get_meta(&CheckoutId::master(), &p(P)).unwrap().unwrap().mode(),
+            0o100644
+        );
+        assert_eq!(
+            ro.get_dir_node(&CheckoutId::master(), &p("/src")).unwrap(),
+            Some(stale_src)
+        );
+        assert_eq!(
+            ro.get_dir_node(&CheckoutId::master(), &p("/")).unwrap(),
+            Some(stale_root)
+        );
+    }
+
+    // Reopening via `RedbStorage::open` + `Master::open` migrates v2 -> v3 atomically,
+    // repairing `children` and ancestor `dir_nodes` even though `rescan()` sees indexed == disk.
+    let (store, mut m) = open_persistent_master(&s, &cfg_path);
+    m.rescan().unwrap();
+
+    let now = m.meta(&p(P)).unwrap().unwrap();
+    assert_eq!(now.mode(), 0o100644);
+    let expected_parent = dir_node(&[dir_file("x", &now)]);
+    let stored = store
+        .get_dir_node(&CheckoutId::master(), &p("/src"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, expected_parent);
+
+    let expected_root = dir_node(&[dir_child_dir("src", expected_parent)]);
+    assert_eq!(
+        store.get_dir_node(&CheckoutId::master(), &p("/")).unwrap(),
+        Some(expected_root)
+    );
+}

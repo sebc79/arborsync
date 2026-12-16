@@ -315,7 +315,7 @@ pub enum FileMetadata {
     Symlink(SymlinkMetadata),
 }
 
-/// Wire and redb schema v2 layout for [`FileMetadata`]. Variant order, names,
+/// Wire and redb schema v2/v3 layout for [`FileMetadata`]. Variant order, names,
 /// and field order are part of the protocol (`spec.md` §11) and storage
 /// formats and MUST NOT change.
 #[derive(Serialize, Deserialize)]
@@ -337,6 +337,41 @@ enum WireFileMetadata {
         mode: u32,
         content_hash: ContentHash,
     },
+}
+
+impl WireFileMetadata {
+    fn into_canonical_and_raw_mode(self) -> (FileMetadata, u32) {
+        match self {
+            Self::File {
+                size,
+                mtime_ns,
+                mode,
+                content_hash,
+            } => (FileMetadata::file(size, mtime_ns, mode, content_hash), mode),
+            Self::Dir { mtime_ns, mode } => (FileMetadata::directory(mtime_ns, mode), mode),
+            Self::Symlink {
+                size,
+                mtime_ns,
+                mode,
+                content_hash,
+            } => (
+                FileMetadata::symlink(size, mtime_ns, mode, content_hash),
+                mode,
+            ),
+        }
+    }
+}
+
+/// Decode bincode-encoded [`FileMetadata`] wire bytes into both the canonical
+/// [`FileMetadata`] (with normalized POSIX file-type bits) and the raw `mode`
+/// value persisted in the wire payload. Used during schema v2 -> v3 storage
+/// migration to detect historical non-canonical modes and reproduce legacy
+/// [`FileNode`](crate::hash::FileNode) hashes.
+pub(crate) fn decode_wire_with_raw_mode(body: &[u8]) -> Result<(FileMetadata, u32), String> {
+    let (wire, _): (WireFileMetadata, usize) =
+        bincode::serde::decode_from_slice(body, bincode::config::standard())
+            .map_err(|e| e.to_string())?;
+    Ok(wire.into_canonical_and_raw_mode())
 }
 
 impl Serialize for FileMetadata {
@@ -365,21 +400,9 @@ impl Serialize for FileMetadata {
 
 impl<'de> Deserialize<'de> for FileMetadata {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match WireFileMetadata::deserialize(deserializer)? {
-            WireFileMetadata::File {
-                size,
-                mtime_ns,
-                mode,
-                content_hash,
-            } => Ok(Self::file(size, mtime_ns, mode, content_hash)),
-            WireFileMetadata::Dir { mtime_ns, mode } => Ok(Self::directory(mtime_ns, mode)),
-            WireFileMetadata::Symlink {
-                size,
-                mtime_ns,
-                mode,
-                content_hash,
-            } => Ok(Self::symlink(size, mtime_ns, mode, content_hash)),
-        }
+        Ok(WireFileMetadata::deserialize(deserializer)?
+            .into_canonical_and_raw_mode()
+            .0)
     }
 }
 
@@ -1363,6 +1386,16 @@ mod tests {
             assert_eq!(used, raw_bin.len());
             assert_eq!(&decoded_bin, expected);
             assert_eq!(decoded_bin.mode(), *expected_mode);
+
+            let (canon_with_raw, raw_mode) = decode_wire_with_raw_mode(&raw_bin).unwrap();
+            assert_eq!(&canon_with_raw, expected);
+            assert_ne!(raw_mode, *expected_mode);
+            let expected_raw_mode = match *raw {
+                WireFileMetadata::File { mode, .. }
+                | WireFileMetadata::Dir { mode, .. }
+                | WireFileMetadata::Symlink { mode, .. } => mode,
+            };
+            assert_eq!(raw_mode, expected_raw_mode);
 
             let raw_toml = toml::to_string(raw).unwrap();
             let decoded_toml: FileMetadata = toml::from_str(&raw_toml).unwrap();
