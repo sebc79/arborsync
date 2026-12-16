@@ -489,7 +489,6 @@ pub(super) enum InboundBulkFinish {
         checkout_id: String,
         path: CanonicalPath,
         failure: TransferFailure,
-        released: bool,
     },
 }
 
@@ -1184,26 +1183,24 @@ impl OperationRegistry {
                 path,
                 failure,
             } => {
-                let released = if self.pending_bulk.get(&id).is_none() {
-                    self.cancel_inbound_transfer_if_matches(id, &checkout_id, &path)
-                } else {
-                    false
-                };
-                if released {
-                    self.record_completed_inbound(
-                        id,
-                        checkout_id.clone(),
-                        path.clone(),
-                        want_hash,
-                        SlaveCompletedInbound::Failed(failure.clone()),
-                    );
-                }
+                debug_assert!(self.pending_bulk.get(&id).is_none());
+                let released = self.cancel_inbound_transfer_if_matches(id, &checkout_id, &path);
+                assert!(
+                    released,
+                    "FinishDecision::Failed entry missing authoritative InboundTransfer claim"
+                );
+                self.record_completed_inbound(
+                    id,
+                    checkout_id.clone(),
+                    path.clone(),
+                    want_hash,
+                    SlaveCompletedInbound::Failed(failure.clone()),
+                );
                 InboundBulkFinish::Failed {
                     id,
                     checkout_id,
                     path,
                     failure,
-                    released,
                 }
             }
         }

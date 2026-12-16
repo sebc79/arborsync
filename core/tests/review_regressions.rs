@@ -5883,3 +5883,339 @@ fn reconcile_existing_unindexed_local_dir_preserved_without_conflict() {
     assert!(idx.is_dir(), "index must record a dir, got {idx:?}");
     assert_eq!(idx.mode() & 0o7777, 0o750);
 }
+
+#[test]
+fn master_duplicate() {
+    use std::io::Write;
+    use arborsync_core::master::Reply;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let body = b"right";
+    let (id, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: arborsync_core::protocol::TransferId(11),
+            checkout_id: "src".into(),
+            path: p(P),
+            new: file_meta(body),
+            basis: None,
+        },
+    );
+    let h = whole_header_id(id, "src", P, body);
+    let arborsync_core::master::ApplyBulkPlan::Reconstruct(job) =
+        m.prepare_apply_bulk(ALICE, h.clone()).unwrap()
+    else {
+        panic!()
+    };
+    let mut st = job.open_stage().unwrap();
+    st.write_all(b"wrong").unwrap();
+    let failure = job.complete_whole(st);
+    let ok = m.apply_bulk(ALICE, h, body).unwrap();
+    let late = m.finish_apply_bulk(ALICE, failure).unwrap();
+    assert!(matches!(
+        ok,
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        late,
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn slave_duplicate() {
+    use std::io::Write;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let body = b"right";
+    let msg = a.send(announce("src", P, file_meta(body), None));
+    let [
+        ProtocolMessage::SignatureRequest {
+            transfer_id: id, ..
+        },
+    ] = msg.as_slice()
+    else {
+        panic!()
+    };
+    let h = whole_header_id(*id, "src", P, body);
+    let arborsync_core::slave::ApplyBulkPlan::Reconstruct(job) =
+        a.prepare_apply_bulk(h.clone()).unwrap()
+    else {
+        panic!()
+    };
+    let mut st = job.open_stage().unwrap();
+    st.write_all(b"wrong").unwrap();
+    let failure = job.complete_whole(st);
+    let ok = a.apply_bulk(h, body).unwrap();
+    assert!(matches!(ok, arborsync_core::slave::Reply::Send(ref v) if v.is_empty()));
+    let late = a.finish_apply_bulk(failure).unwrap();
+    assert!(matches!(late, arborsync_core::slave::Reply::Send(ref v) if v.is_empty()));
+}
+
+#[test]
+fn concurrent_failed_duplicate_after_invalidated_transfer_returns_unknown_transfer() {
+    use std::io::Write;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::slave::Reply as SlaveReply;
+
+    // 1. Master: an invalidated/never-committed transfer whose failed reconstruction
+    //    finishes late MUST return Failed(UnknownTransfer), even if central disk now
+    //    holds identical bytes from a separate transfer.
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_both();
+    let body = b"right-bytes";
+    let meta1 = file_meta_at(body, MTIME, 0o100644);
+    let (id1, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId(31),
+            checkout_id: "src".into(),
+            path: p(P),
+            new: meta1,
+            basis: None,
+        },
+    );
+    let h1 = whole_header_id(id1, "src", P, body);
+    let arborsync_core::master::ApplyBulkPlan::Reconstruct(mjob) =
+        m.prepare_apply_bulk(ALICE, h1).unwrap()
+    else {
+        panic!("expected Reconstruct on master");
+    };
+    let mut mst = mjob.open_stage().unwrap();
+    mst.write_all(b"corrupt").unwrap();
+    let m_late_failure = mjob.complete_whole(mst);
+
+    // Invalidate id1 without committing it: Alice cancels with MissingHash,
+    // and Backup commits the exact same bytes to central disk.
+    m.handle(
+        ALICE,
+        ProtocolMessage::transfer_failed(id1, "src", p(P), TransferFailure::MissingHash),
+    )
+    .unwrap();
+    m.seed_file(BACKUP, "bak", P, body);
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), body);
+
+    let m_late = m.finish_apply_bulk(ALICE, m_late_failure).unwrap();
+    assert!(
+        matches!(
+            m_late,
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                id,
+                ref checkout_id,
+                ref path,
+                outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+            })) if id == id1 && checkout_id == "src" && path == &p(P)
+        ),
+        "invalidated master transfer must return UnknownTransfer, got {m_late:?}"
+    );
+
+    // 2. Slave: an invalidated/never-committed inbound transfer whose failed
+    //    reconstruction finishes late MUST return Failed(UnknownTransfer), even
+    //    if local disk holds identical bytes from a superseding transfer.
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let msg = a.send(announce("src", P, file_meta_at(body, MTIME, 0o100644), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: sid1, .. }] = msg.as_slice() else {
+        panic!("expected SignatureRequest on slave, got {msg:?}");
+    };
+    let arborsync_core::slave::ApplyBulkPlan::Reconstruct(sjob) = a
+        .prepare_apply_bulk(whole_header_id(*sid1, "src", P, body))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct on slave");
+    };
+    let mut sst = sjob.open_stage().unwrap();
+    sst.write_all(b"corrupt").unwrap();
+    let s_late_failure = sjob.complete_whole(sst);
+
+    // Supersede sid1 with a fresh announce + commit of the exact same bytes under sid2.
+    let msg2 = a.send(announce("src", P, file_meta_at(body, MTIME + 10, 0o100644), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: sid2, .. }] = msg2.as_slice() else {
+        panic!("expected second SignatureRequest on slave, got {msg2:?}");
+    };
+    assert_ne!(*sid1, *sid2);
+    assert!(matches!(
+        a.apply_bulk(whole_header_id(*sid2, "src", P, body), body)
+            .unwrap(),
+        SlaveReply::Send(ref v) if v.is_empty()
+    ));
+    assert_eq!(fs::read(a.local("src").join("x")).unwrap(), body);
+
+    let s_late = a.finish_apply_bulk(s_late_failure).unwrap();
+    assert!(
+        matches!(
+            s_late,
+            SlaveReply::Send(ref v) if matches!(
+                v.as_slice(),
+                [ProtocolMessage::TransferResult(TransferResult {
+                    id,
+                    checkout_id,
+                    path,
+                    outcome: TransferOutcome::Failed(TransferFailure::UnknownTransfer),
+                })] if id == sid1 && checkout_id == "src" && path == &p(P)
+            )
+        ),
+        "invalidated slave transfer must return UnknownTransfer, got {s_late:?}"
+    );
+}
+
+#[test]
+fn concurrent_duplicate_after_terminal_keep_live_replays_keep_live() {
+    use std::io::Write;
+    use arborsync_core::master::Reply as MasterReply;
+    use arborsync_core::protocol::TransferId;
+    use arborsync_core::slave::Reply as SlaveReply;
+
+    // 1. Master: concurrent duplicate jobs (both Failed and Ready) arriving after
+    //    terminal KeepLive MUST replay Failed(KeepLive), never UnknownTransfer or Accepted.
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let body = b"keep-live-payload";
+    let (id, _, _) = m.expect_sig_req(
+        ALICE,
+        ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId(41),
+            checkout_id: "src".into(),
+            path: p(P),
+            new: file_meta(body),
+            basis: None,
+        },
+    );
+    let h = whole_header_id(id, "src", P, body);
+
+    let arborsync_core::master::ApplyBulkPlan::Reconstruct(m_job_fail) =
+        m.prepare_apply_bulk(ALICE, h.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct");
+    };
+    let arborsync_core::master::ApplyBulkPlan::Reconstruct(m_job_ready) =
+        m.prepare_apply_bulk(ALICE, h.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct");
+    };
+    let mut mst = m_job_fail.open_stage().unwrap();
+    mst.write_all(b"corrupt-late").unwrap();
+    let m_late_fail = m_job_fail.complete_whole(mst);
+    let mut mst_ok = m_job_ready.open_stage().unwrap();
+    mst_ok.write_all(body).unwrap();
+    let m_late_ready = m_job_ready.complete_whole(mst_ok);
+
+    // First bad bulk -> Retry; second bad bulk -> terminal Failed(KeepLive).
+    assert!(matches!(
+        m.apply_bulk(ALICE, h.clone(), b"bad-1").unwrap(),
+        MasterReply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. })
+            if transfer_id == id
+    ));
+    assert!(matches!(
+        m.apply_bulk(ALICE, h.clone(), b"bad-2").unwrap(),
+        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+            id: rid,
+            checkout_id,
+            path,
+            outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+        })) if rid == id && checkout_id == "src" && path == p(P)
+    ));
+
+    // Late Failed, late Ready, and fresh duplicate bulk all replay Failed(KeepLive).
+    for reply in [
+        m.finish_apply_bulk(ALICE, m_late_fail).unwrap(),
+        m.finish_apply_bulk(ALICE, m_late_ready).unwrap(),
+        m.apply_bulk(ALICE, h, body).unwrap(),
+    ] {
+        assert!(
+            matches!(
+                reply,
+                MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                    id: rid,
+                    ref checkout_id,
+                    ref path,
+                    outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+                })) if rid == id && checkout_id == "src" && path == &p(P)
+            ),
+            "expected replayed Failed(KeepLive) on master, got {reply:?}"
+        );
+    }
+    assert!(!s.central_root().join("src/x").exists());
+
+    // 2. Slave: concurrent duplicate jobs (both Failed and Ready) arriving after
+    //    terminal KeepLive MUST replay Failed(KeepLive), never UnknownTransfer or empty ack.
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let msg = a.send(announce("src", P, file_meta(body), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: sid, .. }] = msg.as_slice() else {
+        panic!("expected SignatureRequest on slave, got {msg:?}");
+    };
+    let sh = whole_header_id(*sid, "src", P, body);
+
+    let arborsync_core::slave::ApplyBulkPlan::Reconstruct(s_job_fail) =
+        a.prepare_apply_bulk(sh.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct");
+    };
+    let arborsync_core::slave::ApplyBulkPlan::Reconstruct(s_job_ready) =
+        a.prepare_apply_bulk(sh.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct");
+    };
+    let mut sst = s_job_fail.open_stage().unwrap();
+    sst.write_all(b"corrupt-late").unwrap();
+    let s_late_fail = s_job_fail.complete_whole(sst);
+    let mut sst_ok = s_job_ready.open_stage().unwrap();
+    sst_ok.write_all(body).unwrap();
+    let s_late_ready = s_job_ready.complete_whole(sst_ok);
+
+    // First bad bulk -> Retry; second bad bulk -> terminal Failed(KeepLive).
+    assert!(matches!(
+        a.apply_bulk(sh.clone(), b"bad-1").unwrap(),
+        SlaveReply::Send(ref v) if matches!(
+            v.as_slice(),
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] if transfer_id == sid
+        )
+    ));
+    assert!(matches!(
+        a.apply_bulk(sh.clone(), b"bad-2").unwrap(),
+        SlaveReply::Send(ref v) if matches!(
+            v.as_slice(),
+            [ProtocolMessage::TransferResult(TransferResult {
+                id: rid,
+                checkout_id,
+                path,
+                outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+            })] if rid == sid && checkout_id == "src" && path == &p(P)
+        )
+    ));
+
+    // Late Failed, late Ready, and fresh duplicate bulk all replay Failed(KeepLive).
+    for reply in [
+        a.finish_apply_bulk(s_late_fail).unwrap(),
+        a.finish_apply_bulk(s_late_ready).unwrap(),
+        a.apply_bulk(sh, body).unwrap(),
+    ] {
+        assert!(
+            matches!(
+                reply,
+                SlaveReply::Send(ref v) if matches!(
+                    v.as_slice(),
+                    [ProtocolMessage::TransferResult(TransferResult {
+                        id: rid,
+                        checkout_id,
+                        path,
+                        outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+                    })] if rid == sid && checkout_id == "src" && path == &p(P)
+                )
+            ),
+            "expected replayed Failed(KeepLive) on slave, got {reply:?}"
+        );
+    }
+    assert!(!a.local("src").join("x").exists());
+}

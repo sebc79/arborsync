@@ -2470,4 +2470,169 @@ mod tests {
         slave.assert_operation_invariants();
         assert_eq!(slave.outbound.transfer_count(), 0);
     }
+
+    #[test]
+    fn slave_overlapping_inbound_bulk_jobs_preserve_invariants_across_commit_and_keep_live() {
+        use std::io::Write;
+        use crate::meta::hash_bytes;
+        use crate::protocol::{BulkEncoding, BulkHeader, TransferFailure, TransferOutcome, TransferResult};
+        use crate::test_support::mem_store;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let cfg_path = tmp.path().join("slave.toml");
+        let cfg = SlaveConfig {
+            slave_id: "unit-slave".into(),
+            master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
+            slave_key_path: tmp.path().join("slave.key").to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&[0x11; 32])],
+            db_path: tmp.path().join("cache.redb").to_string_lossy().into_owned(),
+            log_level: "debug".into(),
+            max_checkouts_per_slave: 100,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 60,
+            status_interval_seconds: 0,
+            control_socket: None,
+            control_socket_mode: None,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: src_dir.to_string_lossy().into_owned(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        fs::write(&cfg_path, cfg.to_toml().unwrap()).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap();
+        slave.assert_operation_invariants();
+
+        // 1. Overlapping jobs: job 1 commits, late job 2 fails -> silent empty ack, invariants hold.
+        let body1 = b"slave-overlap-ok";
+        let meta1 = FileMetadata::file(body1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(body1));
+        let Reply::Send(msgs1) = slave
+            .handle(ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
+                checkout_id: "src".into(),
+                path: p("/src/a.txt"),
+                new: meta1.clone(),
+                basis: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected Reply::Send");
+        };
+        let [ProtocolMessage::SignatureRequest { transfer_id: id1, .. }] = msgs1.as_slice() else {
+            panic!("expected SignatureRequest");
+        };
+        let hdr1 = BulkHeader {
+            transfer_id: *id1,
+            checkout_id: "src".into(),
+            path: p("/src/a.txt"),
+            want_hash: meta1.content_hash(),
+            encoding: BulkEncoding::Whole,
+            size: body1.len() as u64,
+        };
+        let ApplyBulkPlan::Reconstruct(job1_bad) = slave.prepare_apply_bulk(hdr1.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        let mut st1 = job1_bad.open_stage().unwrap();
+        st1.write_all(b"wrong").unwrap();
+        let late_fail1 = job1_bad.complete_whole(st1);
+        slave.assert_operation_invariants();
+
+        assert!(matches!(
+            slave.apply_bulk(hdr1, body1).unwrap(),
+            Reply::Send(ref v) if v.is_empty()
+        ));
+        slave.assert_operation_invariants();
+        assert!(!slave.outbound.contains_transfer(*id1));
+
+        assert!(matches!(
+            slave.finish_apply_bulk(late_fail1).unwrap(),
+            Reply::Send(ref v) if v.is_empty()
+        ));
+        slave.assert_operation_invariants();
+
+        // 2. Overlapping jobs reaching terminal KeepLive -> late Failed and Ready replay KeepLive.
+        let body2 = b"slave-overlap-keeplive";
+        let meta2 = FileMetadata::file(body2.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(body2));
+        let Reply::Send(msgs2) = slave
+            .handle(ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
+                checkout_id: "src".into(),
+                path: p("/src/b.txt"),
+                new: meta2.clone(),
+                basis: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected Reply::Send");
+        };
+        let [ProtocolMessage::SignatureRequest { transfer_id: id2, .. }] = msgs2.as_slice() else {
+            panic!("expected SignatureRequest");
+        };
+        let hdr2 = BulkHeader {
+            transfer_id: *id2,
+            checkout_id: "src".into(),
+            path: p("/src/b.txt"),
+            want_hash: meta2.content_hash(),
+            encoding: BulkEncoding::Whole,
+            size: body2.len() as u64,
+        };
+        let ApplyBulkPlan::Reconstruct(j_late_fail) =
+            slave.prepare_apply_bulk(hdr2.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        let ApplyBulkPlan::Reconstruct(j_late_ready) =
+            slave.prepare_apply_bulk(hdr2.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        let mut st2 = j_late_fail.open_stage().unwrap();
+        st2.write_all(b"wrong-late").unwrap();
+        let out_late_fail = j_late_fail.complete_whole(st2);
+        let out_late_ready = j_late_ready.run_slice(body2).unwrap();
+
+        // First bad bulk -> Retry.
+        assert!(matches!(
+            slave.apply_bulk(hdr2.clone(), b"bad1").unwrap(),
+            Reply::Send(ref v) if matches!(v.as_slice(), [ProtocolMessage::SignatureRequest { transfer_id, .. }] if transfer_id == id2)
+        ));
+        slave.assert_operation_invariants();
+
+        // Second bad bulk -> KeepLive terminal failure, releases claim & records completed failure.
+        assert!(matches!(
+            slave.apply_bulk(hdr2, b"bad2").unwrap(),
+            Reply::Send(ref v) if matches!(
+                v.as_slice(),
+                [ProtocolMessage::TransferResult(TransferResult {
+                    id,
+                    outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+                    ..
+                })] if id == id2
+            )
+        ));
+        slave.assert_operation_invariants();
+        assert!(!slave.outbound.contains_transfer(*id2));
+
+        for late in [out_late_fail, out_late_ready] {
+            assert!(matches!(
+                slave.finish_apply_bulk(late).unwrap(),
+                Reply::Send(ref v) if matches!(
+                    v.as_slice(),
+                    [ProtocolMessage::TransferResult(TransferResult {
+                        id,
+                        outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+                        ..
+                    })] if id == id2
+                )
+            ));
+            slave.assert_operation_invariants();
+        }
+    }
 }

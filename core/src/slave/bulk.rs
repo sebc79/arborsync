@@ -122,21 +122,16 @@ impl Slave {
                 checkout_id,
                 path,
                 failure,
-                released,
             } => {
-                if released {
-                    self.outbound.remove_inbound_pull(&checkout_id, &path);
-                }
+                self.outbound.remove_inbound_pull(&checkout_id, &path);
                 let mut out = vec![ProtocolMessage::transfer_failed(
                     id,
                     checkout_id,
                     path,
                     failure,
                 )];
-                if released {
-                    out.extend(self.pump_outbound_to_pending()?);
-                    out.extend(self.maybe_emit_convergence_reports()?);
-                }
+                out.extend(self.pump_outbound_to_pending()?);
+                out.extend(self.maybe_emit_convergence_reports()?);
                 Ok(Reply::Send(out))
             }
         }

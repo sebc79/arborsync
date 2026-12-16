@@ -2117,4 +2117,166 @@ mod tests {
         assert!(!master.active_bulks.contains_key(&(ALICE, id2)));
         master.assert_pending_invariants();
     }
+
+    #[test]
+    fn master_overlapping_bulk_jobs_preserve_active_bulks_invariants_and_replay_terminal_outcome() {
+        use std::io::Write;
+        use crate::protocol::{TransferOutcome, TransferResult};
+        use crate::test_support::{ALICE, announce, file_meta, subscribe, whole_header_id};
+
+        let sandbox = SyncSandbox::new();
+        let cfg_path = sandbox.write_master_config(vec![SlaveAcl {
+            id: "dev-alice".into(),
+            public_keys: vec![format_hex_key(&ALICE)],
+            allowed_prefixes: vec!["/src".into()],
+        }]);
+        let mut master =
+            Master::open(LoadedMaster::load(&cfg_path).unwrap(), mem_store()).unwrap();
+        master
+            .handle(ALICE, subscribe("dev-alice", &[("src", "/src")]))
+            .unwrap();
+
+        let extract_id = |reply: Reply| match reply {
+            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) => transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+
+        // 1. Overlapping jobs: job 1 finishes Retry, job 3 starts, job 2 commits, job 3 fails late.
+        let body1 = b"overlap-commit";
+        let id1 = extract_id(
+            master
+                .handle(ALICE, announce("src", "/src/a.txt", file_meta(body1), None))
+                .unwrap(),
+        );
+        let hdr1 = whole_header_id(id1, "src", "/src/a.txt", body1);
+        let ApplyBulkPlan::Reconstruct(job1) =
+            master.prepare_apply_bulk(ALICE, hdr1.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct for job1");
+        };
+        let ApplyBulkPlan::Reconstruct(job2) =
+            master.prepare_apply_bulk(ALICE, hdr1.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct for job2");
+        };
+        assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+        master.assert_pending_invariants();
+
+        // Job 1 fails first -> Retry; clears active_bulks while keeping pending entry (retried=true).
+        let mut st1 = job1.open_stage().unwrap();
+        st1.write_all(b"corrupt-1").unwrap();
+        let fail1 = job1.complete_whole(st1);
+        assert!(matches!(
+            master.finish_apply_bulk(ALICE, fail1).unwrap(),
+            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) if transfer_id == id1
+        ));
+        assert!(master.pending.get(&(ALICE, id1)).is_some_and(|e| e.retried));
+        assert!(!master.active_bulks.contains_key(&(ALICE, id1)));
+        master.assert_pending_invariants();
+
+        // Job 3 starts for the retry -> re-inserts active_bulks.
+        let ApplyBulkPlan::Reconstruct(job3) =
+            master.prepare_apply_bulk(ALICE, hdr1.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct for job3");
+        };
+        assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+        master.assert_pending_invariants();
+
+        // Job 2 finishes with Ready -> commits, clears BOTH pending and active_bulks!
+        let ok2 = job2.run_slice(body1).unwrap();
+        assert!(matches!(
+            master.finish_apply_bulk(ALICE, ok2).unwrap(),
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Accepted(Some(_)),
+                ..
+            }))
+        ));
+        assert!(master.pending.get(&(ALICE, id1)).is_none());
+        assert!(!master.active_bulks.contains_key(&(ALICE, id1)));
+        master.assert_pending_invariants();
+
+        // Late job 3 fails -> replays Accepted (not UnknownTransfer), invariants remain intact.
+        let mut st3 = job3.open_stage().unwrap();
+        st3.write_all(b"corrupt-3").unwrap();
+        let fail3 = job3.complete_whole(st3);
+        assert!(matches!(
+            master.finish_apply_bulk(ALICE, fail3).unwrap(),
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Accepted(Some(_)),
+                ..
+            }))
+        ));
+        assert!(master.active_bulks.is_empty());
+        master.assert_pending_invariants();
+
+        // 2. Overlapping jobs reaching terminal KeepLive -> late Ready and Failed both replay KeepLive.
+        let body2 = b"overlap-keeplive";
+        let id2 = extract_id(
+            master
+                .handle(ALICE, announce("src", "/src/b.txt", file_meta(body2), None))
+                .unwrap(),
+        );
+        let hdr2 = whole_header_id(id2, "src", "/src/b.txt", body2);
+        let ApplyBulkPlan::Reconstruct(kjob_fail1) =
+            master.prepare_apply_bulk(ALICE, hdr2.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        let ApplyBulkPlan::Reconstruct(kjob_fail2) =
+            master.prepare_apply_bulk(ALICE, hdr2.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        let ApplyBulkPlan::Reconstruct(kjob_late_fail) =
+            master.prepare_apply_bulk(ALICE, hdr2.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        let ApplyBulkPlan::Reconstruct(kjob_late_ready) =
+            master.prepare_apply_bulk(ALICE, hdr2).unwrap()
+        else {
+            panic!("expected Reconstruct");
+        };
+        master.assert_pending_invariants();
+
+        let bad_outcome = |job: ApplyBulkJob| {
+            let mut st = job.open_stage().unwrap();
+            st.write_all(b"wrong").unwrap();
+            job.complete_whole(st)
+        };
+        let out_f1 = bad_outcome(kjob_fail1);
+        let out_f2 = bad_outcome(kjob_fail2);
+        let out_late_fail = bad_outcome(kjob_late_fail);
+        let out_late_ready = kjob_late_ready.run_slice(body2).unwrap();
+
+        assert!(matches!(
+            master.finish_apply_bulk(ALICE, out_f1).unwrap(),
+            Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) if transfer_id == id2
+        ));
+        master.assert_pending_invariants();
+
+        assert!(matches!(
+            master.finish_apply_bulk(ALICE, out_f2).unwrap(),
+            Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+                ..
+            }))
+        ));
+        assert!(master.pending.get(&(ALICE, id2)).is_none());
+        assert!(!master.active_bulks.contains_key(&(ALICE, id2)));
+        master.assert_pending_invariants();
+
+        for late in [out_late_fail, out_late_ready] {
+            assert!(matches!(
+                master.finish_apply_bulk(ALICE, late).unwrap(),
+                Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+                    outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+                    ..
+                }))
+            ));
+            master.assert_pending_invariants();
+        }
+        assert!(master.active_bulks.is_empty());
+    }
 }

@@ -338,15 +338,15 @@ impl Master {
                 path,
                 failure,
             } => {
+                let reply_id = matched_reply_id
+                    .expect("FinishDecision::Failed only occurs for a matched pending entry");
                 let result = TransferResult {
-                    id: matched_reply_id.unwrap_or(id),
+                    id: reply_id,
                     checkout_id,
                     path,
                     outcome: TransferOutcome::Failed(failure),
                 };
-                if matched_reply_id.is_some() {
-                    self.record_completed_transfer(peer, id, want_hash, &result);
-                }
+                self.record_completed_transfer(peer, id, want_hash, &result);
                 Ok(Reply::Send(ProtocolMessage::TransferResult(result)))
             }
         }

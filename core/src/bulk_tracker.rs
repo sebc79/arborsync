@@ -32,9 +32,10 @@ pub(crate) enum FinishDecision<K, M> {
         entry: PendingEntry<M>,
         verified: VerifiedContent,
     },
-    /// No matching pending entry (absent or mismatched transfer/checkout/path/hash).
-    /// Caller may replay a cached terminal outcome for this exact transfer
-    /// identity, or otherwise reply with `UnknownTransfer`.
+    /// No matching pending entry (absent or mismatched transfer/checkout/path/hash)
+    /// for either `ApplyBulkOutcome::Ready` or `ApplyBulkOutcome::Failed`.
+    /// Caller consults its `CompletedTransferCache` for this exact transfer
+    /// identity, and otherwise replies with `UnknownTransfer`.
     NotPending {
         #[allow(dead_code)]
         key: K,
@@ -45,7 +46,8 @@ pub(crate) enum FinishDecision<K, M> {
     },
     /// Reconstruction or hash check failed on first try; ask once for whole file.
     Retry(ProtocolMessage),
-    /// Terminal failure (`SizeMismatch`, `KeepLive`, or `UnknownTransfer`).
+    /// Terminal failure for a matched pending entry (`SizeMismatch` or `KeepLive`,
+    /// never `UnknownTransfer`). The entry has been removed from the tracker.
     Failed {
         id: TransferId,
         checkout_id: String,
@@ -227,7 +229,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     }
 
     pub(crate) fn finish(&mut self, outcome: ApplyBulkOutcome<K>) -> FinishDecision<K, M> {
-        match outcome {
+        let (key, transfer_id, checkout_id, path, want_hash, verified) = match outcome {
             ApplyBulkOutcome::Ready {
                 key,
                 transfer_id,
@@ -235,74 +237,50 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                 path,
                 verified,
                 want_hash,
-            } => {
-                let Some(pending) = self.waiting.get(&key) else {
-                    return FinishDecision::NotPending {
-                        key,
-                        transfer_id,
-                        checkout_id,
-                        path,
-                        want_hash,
-                    };
-                };
-                if pending.transfer_id != transfer_id
-                    || pending.checkout_id != checkout_id
-                    || pending.path != path
-                    || want_hash != pending.new.content_hash()
-                {
-                    return FinishDecision::NotPending {
-                        key,
-                        transfer_id,
-                        checkout_id,
-                        path,
-                        want_hash,
-                    };
-                }
-                if verified.len() != pending.new.size() {
-                    let id = pending.transfer_id;
-                    let checkout_id = pending.checkout_id.clone();
-                    let path = pending.path.clone();
-                    let want = pending.new.size();
-                    let got = verified.len();
-                    self.remove(&key);
-                    return FinishDecision::Failed {
-                        id,
-                        checkout_id,
-                        path,
-                        failure: TransferFailure::SizeMismatch { got, want },
-                    };
-                }
-                let entry = self.remove(&key).expect("pending");
-                FinishDecision::Commit { entry, verified }
-            }
+            } => (key, transfer_id, checkout_id, path, want_hash, Some(verified)),
             ApplyBulkOutcome::Failed {
                 key,
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
-            } => {
-                let Some(pending) = self.waiting.get_mut(&key) else {
+            } => (key, transfer_id, checkout_id, path, want_hash, None),
+        };
+
+        let matches_pending = self.waiting.get(&key).is_some_and(|pending| {
+            pending.transfer_id == transfer_id
+                && pending.checkout_id == checkout_id
+                && pending.path == path
+                && want_hash == pending.new.content_hash()
+        });
+        if !matches_pending {
+            return FinishDecision::NotPending {
+                key,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            };
+        }
+
+        match verified {
+            Some(verified) => {
+                let entry = self.remove(&key).expect("pending");
+                let want = entry.new.size();
+                let got = verified.len();
+                if got != want {
                     return FinishDecision::Failed {
-                        id: transfer_id,
-                        checkout_id,
-                        path,
-                        failure: TransferFailure::UnknownTransfer,
-                    };
-                };
-                if pending.transfer_id != transfer_id
-                    || pending.checkout_id != checkout_id
-                    || pending.path != path
-                    || want_hash != pending.new.content_hash()
-                {
-                    return FinishDecision::Failed {
-                        id: transfer_id,
-                        checkout_id,
-                        path,
-                        failure: TransferFailure::UnknownTransfer,
+                        id: entry.transfer_id,
+                        checkout_id: entry.checkout_id,
+                        path: entry.path,
+                        failure: TransferFailure::SizeMismatch { got, want },
                     };
                 }
-                if pending.retried {
+                FinishDecision::Commit { entry, verified }
+            }
+            None => {
+                let retried = self.waiting.get(&key).expect("pending").retried;
+                if retried {
                     let entry = self.remove(&key).expect("pending");
                     return FinishDecision::Failed {
                         id: entry.transfer_id,
@@ -311,6 +289,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                         failure: TransferFailure::KeepLive,
                     };
                 }
+                let pending = self.waiting.get_mut(&key).expect("pending");
                 pending.retried = true;
                 pending.asked_at = Instant::now();
                 FinishDecision::Retry(ProtocolMessage::SignatureRequest {
@@ -1116,7 +1095,7 @@ mod tests {
         }
         assert_eq!(tracker.len(), 1);
 
-        // Stale failure for hash1 must not consume retry budget for hash2.
+        // Stale failure for hash1 must resolve as NotPending and not consume retry budget for hash2.
         match tracker.finish(ApplyBulkOutcome::Failed {
             key: id,
             transfer_id: id,
@@ -1124,11 +1103,20 @@ mod tests {
             path: p("/src/a.txt"),
             want_hash: hash1,
         }) {
-            FinishDecision::Failed {
-                failure: TransferFailure::UnknownTransfer,
-                ..
-            } => {}
-            _ => panic!("expected UnknownTransfer"),
+            FinishDecision::NotPending {
+                key,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            } => {
+                assert_eq!(key, id);
+                assert_eq!(transfer_id, id);
+                assert_eq!(checkout_id, "src");
+                assert_eq!(path, p("/src/a.txt"));
+                assert_eq!(want_hash, hash1);
+            }
+            _ => panic!("expected NotPending"),
         }
         assert!(!tracker.get(&id).unwrap().retried);
 
@@ -1184,6 +1172,148 @@ mod tests {
             _ => panic!("expected KeepLive"),
         }
         assert_eq!(tracker.len(), 0);
+        tracker.assert_index_invariants();
+    }
+
+    #[test]
+    fn tracker_unmatched_ready_and_failed_both_return_not_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"live-body";
+        let hash = hash_bytes(body);
+        let other_body = b"other-body";
+        let other_hash = hash_bytes(other_body);
+        let id = TransferId(10);
+        let other_id = TransferId(11);
+
+        let mut tracker: BulkApplyTracker<TransferId, ()> = BulkApplyTracker::new();
+        tracker.track(
+            id,
+            id,
+            "src".into(),
+            p("/src/a.txt"),
+            meta_for(body),
+            (),
+            Instant::now(),
+        );
+        tracker.assert_index_invariants();
+
+        let make_verified = |payload: &[u8], expected: ContentHash| {
+            let mut stage = BulkStage::create(dir.path()).unwrap();
+            stage.write_all(payload).unwrap();
+            stage.finish(expected).unwrap()
+        };
+
+        // Test every unmatched case: missing key, wrong transfer_id, wrong checkout_id,
+        // wrong path, and wrong want_hash — for BOTH Ready and Failed outcomes.
+        let cases: [_; 5] = [
+            (other_id, other_id, "src", "/src/a.txt", body.as_slice(), hash),
+            (id, other_id, "src", "/src/a.txt", body.as_slice(), hash),
+            (id, id, "bak", "/src/a.txt", body.as_slice(), hash),
+            (id, id, "src", "/src/other.txt", body.as_slice(), hash),
+            (id, id, "src", "/src/a.txt", other_body.as_slice(), other_hash),
+        ];
+
+        for (key, tid, ck, path_str, payload, wh) in cases {
+            let verified = make_verified(payload, wh);
+            match tracker.finish(ApplyBulkOutcome::Ready {
+                key,
+                transfer_id: tid,
+                checkout_id: ck.into(),
+                path: p(path_str),
+                verified,
+                want_hash: wh,
+            }) {
+                FinishDecision::NotPending {
+                    key: got_key,
+                    transfer_id: got_tid,
+                    checkout_id: got_ck,
+                    path: got_path,
+                    want_hash: got_hash,
+                } => {
+                    assert_eq!(got_key, key);
+                    assert_eq!(got_tid, tid);
+                    assert_eq!(got_ck, ck);
+                    assert_eq!(got_path, p(path_str));
+                    assert_eq!(got_hash, wh);
+                }
+                _ => panic!("expected NotPending for unmatched Ready"),
+            }
+
+            match tracker.finish(ApplyBulkOutcome::Failed {
+                key,
+                transfer_id: tid,
+                checkout_id: ck.into(),
+                path: p(path_str),
+                want_hash: wh,
+            }) {
+                FinishDecision::NotPending {
+                    key: got_key,
+                    transfer_id: got_tid,
+                    checkout_id: got_ck,
+                    path: got_path,
+                    want_hash: got_hash,
+                } => {
+                    assert_eq!(got_key, key);
+                    assert_eq!(got_tid, tid);
+                    assert_eq!(got_ck, ck);
+                    assert_eq!(got_path, p(path_str));
+                    assert_eq!(got_hash, wh);
+                }
+                _ => panic!("expected NotPending for unmatched Failed"),
+            }
+
+            // Live pending entry must remain completely undisturbed.
+            assert_eq!(tracker.len(), 1);
+            assert!(!tracker.get(&id).unwrap().retried);
+            tracker.assert_index_invariants();
+        }
+
+        // After the pending entry is removed, both Ready and Failed for its exact
+        // identity also return NotPending (allowing CompletedTransferCache replay).
+        assert!(tracker.remove(&id).is_some());
+        assert_eq!(tracker.len(), 0);
+        let verified = make_verified(body, hash);
+        assert!(matches!(
+            tracker.finish(ApplyBulkOutcome::Ready {
+                key: id,
+                transfer_id: id,
+                checkout_id: "src".into(),
+                path: p("/src/a.txt"),
+                verified,
+                want_hash: hash,
+            }),
+            FinishDecision::NotPending {
+                key,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            } if key == id
+                && transfer_id == id
+                && checkout_id == "src"
+                && path == p("/src/a.txt")
+                && want_hash == hash
+        ));
+        assert!(matches!(
+            tracker.finish(ApplyBulkOutcome::Failed {
+                key: id,
+                transfer_id: id,
+                checkout_id: "src".into(),
+                path: p("/src/a.txt"),
+                want_hash: hash,
+            }),
+            FinishDecision::NotPending {
+                key,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            } if key == id
+                && transfer_id == id
+                && checkout_id == "src"
+                && path == p("/src/a.txt")
+                && want_hash == hash
+        ));
         tracker.assert_index_invariants();
     }
 
