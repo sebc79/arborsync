@@ -10,7 +10,7 @@ use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, MutationId};
 
 use super::roster::{InterestKey, Origin};
 use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
@@ -159,13 +159,20 @@ impl Master {
             slave: session.slave,
             checkout,
         };
-        if let Err(err) = self.commit_rename(&origin, &from, &to, &from_previous, &to_new) {
+        if let Err(err) = self.commit_rename(
+            &origin,
+            &from,
+            &to,
+            &from_previous,
+            &to_new,
+            validated.mutation_id(),
+        ) {
             if let Err(rb_err) = validated.rollback() {
                 log::error!("master rename rollback failed after {err}: {rb_err}");
             }
             return Err(err);
         }
-        validated.commit().reclaim()?;
+        validated.commit().reclaim_with_store(&self.store)?;
         Ok(Reply::Send(ProtocolMessage::transfer_accepted(
             transfer_id,
             checkout_id,
@@ -181,6 +188,7 @@ impl Master {
         to: &CanonicalPath,
         from_previous: &FileMetadata,
         to_new: &FileMetadata,
+        mutation_id: Option<MutationId>,
     ) -> Result<(), MasterError> {
         self.drop_pending_under(from);
         self.drop_pending_under(to);
@@ -213,7 +221,13 @@ impl Master {
         };
 
         self.index_ancestors(to)?;
-        self.rename_index(from, to, to_new, index::LastSynced::AdoptLeaf)?;
+        self.rename_index_with_mutation(
+            from,
+            to,
+            to_new,
+            index::LastSynced::AdoptLeaf,
+            mutation_id,
+        )?;
 
         let need_to_tree = to_new.is_dir()
             && keys.iter().any(|key| {
@@ -390,7 +404,7 @@ impl Master {
             }
             return Ok(plan);
         }
-        self.commit_rename(&Origin::Local, &from, &to, &from_previous, &found)?;
+        self.commit_rename(&Origin::Local, &from, &to, &from_previous, &found, None)?;
         if from_present {
             return self.note_changed(from);
         }

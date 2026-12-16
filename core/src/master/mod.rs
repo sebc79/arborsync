@@ -31,7 +31,7 @@ use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
-use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, MutationId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
@@ -206,7 +206,11 @@ pub struct Master {
 
 impl Master {
     pub fn open(cfg: LoadedMaster, store: RedbStorage) -> Result<Self, MasterError> {
-        let central_root = apply::prepare_root(cfg.central_root(), apply::RootRole::Master)?;
+        let central_root = apply::prepare_root_with_store(
+            cfg.central_root(),
+            apply::RootRole::Master,
+            &store,
+        )?;
         let recovery = recovery::RecoveryTracker::load(&store)?;
 
         let mut master = Self {
@@ -974,13 +978,14 @@ impl Master {
                     &new,
                     current.as_ref(),
                     &authority,
+                    validated.mutation_id(),
                 ) {
                     if let Err(rb_err) = validated.rollback() {
                         log::error!("master write rollback failed after {err}: {rb_err}");
                     }
                     return Err(err);
                 }
-                validated.commit().reclaim()?;
+                validated.commit().reclaim_with_store(&self.store)?;
                 return Ok(MasterStep::Reply(Reply::Send(
                     ProtocolMessage::transfer_accepted(
                         transfer_id,
@@ -1189,13 +1194,19 @@ impl Master {
                 })));
             }
         };
-        if let Err(err) = self.commit_applied_remove(&origin, &path, previous.as_ref(), &authority) {
+        if let Err(err) = self.commit_applied_remove(
+            &origin,
+            &path,
+            previous.as_ref(),
+            &authority,
+            validated.mutation_id(),
+        ) {
             if let Err(rb_err) = validated.rollback() {
                 log::error!("master delete rollback failed after {err}: {rb_err}");
             }
             return Err(err);
         }
-        let trash = validated.commit().into_trash_path()?;
+        let trash = validated.commit().into_trash_path_with_store(&self.store)?;
         let accept = ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None);
         Ok(match trash {
             Some(trash) => MasterStep::ReclaimTrash {
@@ -1222,6 +1233,7 @@ impl Master {
         new: &FileMetadata,
         previous: Option<&FileMetadata>,
         authority: &WriteAuthority,
+        mutation_id: Option<MutationId>,
     ) -> Result<(), MasterError> {
         let missing_ancestors = self.collect_missing_ancestors(path)?;
         let mut changes: Vec<index::LeafChange<'_>> =
@@ -1243,11 +1255,16 @@ impl Master {
             &self.store,
             &CheckoutId::master(),
             changes.iter().copied(),
-            |batch| match authority {
-                WriteAuthority::Recovery { epoch_id, prefix } => {
-                    batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+            |batch| {
+                if let Some(id) = mutation_id {
+                    batch.put_committed_mutation(id)?;
                 }
-                WriteAuthority::SteadyCas { .. } => Ok(None),
+                match authority {
+                    WriteAuthority::Recovery { epoch_id, prefix } => {
+                        batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+                    }
+                    WriteAuthority::SteadyCas { .. } => Ok(None),
+                }
             },
         )
         .map_err(MasterError::index)?;
@@ -1275,6 +1292,7 @@ impl Master {
         path: &CanonicalPath,
         previous: Option<&FileMetadata>,
         authority: &WriteAuthority,
+        mutation_id: Option<MutationId>,
     ) -> Result<(), MasterError> {
         let (keys, descendants) = match previous {
             Some(prev) => {
@@ -1306,11 +1324,16 @@ impl Master {
                 meta: None,
                 last_synced: index::LastSynced::AdoptLeaf,
             }],
-            |batch| match authority {
-                WriteAuthority::Recovery { epoch_id, prefix } => {
-                    batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+            |batch| {
+                if let Some(id) = mutation_id {
+                    batch.put_committed_mutation(id)?;
                 }
-                WriteAuthority::SteadyCas { .. } => Ok(None),
+                match authority {
+                    WriteAuthority::Recovery { epoch_id, prefix } => {
+                        batch.bump_recovery_writes_and_clear_intent(prefix, *epoch_id)
+                    }
+                    WriteAuthority::SteadyCas { .. } => Ok(None),
+                }
             },
         )
         .map_err(MasterError::index)?;
@@ -1568,20 +1591,27 @@ impl Master {
         Ok(())
     }
 
-    fn rename_index(
+    fn rename_index_with_mutation(
         &mut self,
         from: &CanonicalPath,
         to: &CanonicalPath,
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
+        mutation_id: Option<MutationId>,
     ) -> Result<(), MasterError> {
-        index::rename_subtree(
+        index::rename_subtree_with_hook(
             &self.store,
             &CheckoutId::master(),
             from,
             to,
             to_new,
             last_synced,
+            |batch| {
+                if let Some(id) = mutation_id {
+                    batch.put_committed_mutation(id)?;
+                }
+                Ok(())
+            },
         )
         .map_err(MasterError::index)?;
         self.invalidate_hash_prefix(from);
@@ -1622,6 +1652,7 @@ impl Master {
                 path,
                 Some(previous),
                 &WriteAuthority::SteadyCas { basis: None },
+                None,
             ),
             (None, None) => {
                 self.drop_pending_under(path);

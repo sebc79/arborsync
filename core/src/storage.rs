@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 
 use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
@@ -62,6 +64,31 @@ impl CheckoutId {
     }
 }
 
+/// Random 128-bit identifier linking a durable filesystem displacement record
+/// to the `redb` write transaction that commits its index outcome.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MutationId(pub [u8; 16]);
+
+impl MutationId {
+    pub const ZERO: Self = Self([0; 16]);
+
+    pub fn random() -> Self {
+        let mut out = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut out)
+            .expect("system CSPRNG failed");
+        Self(out)
+    }
+
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const DIR_NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dir_nodes");
 const CHILDREN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("children");
@@ -71,6 +98,8 @@ const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_
 const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
 const SOURCE_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("source_recovery");
 const RECOVERY_INTENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_intents");
+const COMMITTED_MUTATIONS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("committed_mutations");
 
 const RECOVERY_SEQ_KEY: &[u8] = b"\0next_seq";
 
@@ -155,6 +184,7 @@ impl RedbStorage {
             APPLIED_RECOVERY,
             SOURCE_RECOVERY,
             RECOVERY_INTENTS,
+            COMMITTED_MUTATIONS,
         ] {
             txn.open_table(table)?;
         }
@@ -659,6 +689,43 @@ impl RedbStorage {
         Ok(())
     }
 
+    pub fn has_committed_mutation(&self, id: MutationId) -> Result<bool, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(COMMITTED_MUTATIONS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(table.get(id.as_bytes().as_slice())?.is_some())
+    }
+
+    pub fn delete_committed_mutation(&self, id: MutationId) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(COMMITTED_MUTATIONS)?
+            .remove(id.as_bytes().as_slice())?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn list_committed_mutations(&self) -> Result<Vec<MutationId>, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(COMMITTED_MUTATIONS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut out = Vec::new();
+        for row in table.iter()? {
+            let (key, _) = row?;
+            let raw: [u8; 16] = key.value().try_into().map_err(|_| {
+                RedbStoreError::Bincode("committed mutation id is not 16 bytes".into())
+            })?;
+            out.push(MutationId::from_bytes(raw));
+        }
+        out.sort();
+        Ok(out)
+    }
+
     /// True if this checkout has ever synced or applied any epoch overlapping
     /// `prefix` (distinguishes an existing offline slave from a brand-new
     /// checkout with unverified local files under `prefix`).
@@ -856,6 +923,7 @@ pub struct RedbWriteBatch<'txn> {
     last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_epochs: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_intents: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    committed_mutations: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
 }
 
 impl<'txn> RedbWriteBatch<'txn> {
@@ -868,6 +936,7 @@ impl<'txn> RedbWriteBatch<'txn> {
             last_synced: None,
             recovery_epochs: None,
             recovery_intents: None,
+            committed_mutations: None,
         }
     }
 
@@ -929,6 +998,18 @@ impl<'txn> RedbWriteBatch<'txn> {
             .recovery_intents
             .as_mut()
             .expect("recovery_intents table opened"))
+    }
+
+    fn committed_mutations_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.committed_mutations.is_none() {
+            self.committed_mutations = Some(self.txn.open_table(COMMITTED_MUTATIONS)?);
+        }
+        Ok(self
+            .committed_mutations
+            .as_mut()
+            .expect("committed_mutations table opened"))
     }
 
     pub fn get_meta(
@@ -1149,6 +1230,18 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_meta(ck, path)?;
         self.del_dir_node(ck, path)?;
         self.del_last_synced(ck, path)
+    }
+
+    pub fn put_committed_mutation(&mut self, id: MutationId) -> Result<(), RedbStoreError> {
+        self.committed_mutations_table()?
+            .insert(id.as_bytes().as_slice(), &[][..])?;
+        Ok(())
+    }
+
+    pub fn delete_committed_mutation(&mut self, id: MutationId) -> Result<(), RedbStoreError> {
+        self.committed_mutations_table()?
+            .remove(id.as_bytes().as_slice())?;
+        Ok(())
     }
 
     pub fn delete_recovery_intent(
@@ -1997,5 +2090,49 @@ mod prefix_keys {
             })
         ));
         assert_eq!(store.recovery_intent(&src).unwrap(), None);
+    }
+
+    #[test]
+    fn committed_mutations_crud_and_atomic_batch_rollback() {
+        let (_dir, store) = open_tmp();
+        let ck = CheckoutId::master();
+        let m1 = MutationId::random();
+        let m2 = MutationId::random();
+        assert_ne!(m1, m2);
+        assert!(!store.has_committed_mutation(m1).unwrap());
+        assert!(store.list_committed_mutations().unwrap().is_empty());
+
+        // Failed batch rolls back committed mutation alongside meta write.
+        let res: Result<(), RedbStoreError> = store.write_batch(|batch| {
+            batch.put_meta(&ck, &p("/src/x"), &meta(1))?;
+            batch.put_committed_mutation(m1)?;
+            Err(RedbStoreError::BadHash)
+        });
+        assert!(res.is_err());
+        assert_eq!(store.get_meta(&ck, &p("/src/x")).unwrap(), None);
+        assert!(!store.has_committed_mutation(m1).unwrap());
+
+        // Successful batch persists both atomically.
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &p("/src/x"), &meta(1))?;
+                batch.put_committed_mutation(m1)?;
+                batch.put_committed_mutation(m2)
+            })
+            .unwrap();
+        assert!(store.has_committed_mutation(m1).unwrap());
+        assert!(store.has_committed_mutation(m2).unwrap());
+        let mut expected = vec![m1, m2];
+        expected.sort();
+        assert_eq!(store.list_committed_mutations().unwrap(), expected);
+
+        store.delete_committed_mutation(m1).unwrap();
+        assert!(!store.has_committed_mutation(m1).unwrap());
+        assert_eq!(store.list_committed_mutations().unwrap(), vec![m2]);
+
+        store
+            .write_batch(|batch| batch.delete_committed_mutation(m2))
+            .unwrap();
+        assert!(store.list_committed_mutations().unwrap().is_empty());
     }
 }

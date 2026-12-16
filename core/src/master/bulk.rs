@@ -278,13 +278,14 @@ impl Master {
                     &entry.new,
                     live.as_ref(),
                     &entry.extra.authority,
+                    validated.mutation_id(),
                 ) {
                     if let Err(rb_err) = validated.rollback() {
                         log::error!("master bulk write rollback failed after {err}: {rb_err}");
                     }
                     return Err(err);
                 }
-                validated.commit().reclaim()?;
+                validated.commit().reclaim_with_store(&self.store)?;
                 Ok(Reply::Send(ProtocolMessage::transfer_accepted(
                     reply_id,
                     entry.checkout_id,

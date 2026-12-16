@@ -2663,3 +2663,358 @@ fn master_large_independent_pending_batch_scales_linearly() {
         b"alice-v2"
     );
 }
+
+fn find_bytes_under(dir: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut hits = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if md.file_type().is_dir() {
+                stack.push(path);
+            } else if md.file_type().is_file() && fs::read(&path).ok().as_deref() == Some(needle) {
+                hits.push(path);
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn crash_after_delete_commit_before_detach() {
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        let meta = m.seed_file(ALICE, "src", P, b"v1");
+        m.expect_cas_accept(ALICE, delete_msg("src", P, file_node(&meta)));
+    }
+    // Simulate a crash between redb delete commit and `.record` detach using the
+    // exact legacy v1 DisplacedRecord format.
+    let displaced = s.central_root().join(".arborsync-tmp/displaced");
+    fs::create_dir_all(&displaced).unwrap();
+    fs::write(displaced.join("disp-test.entry"), b"v1").unwrap();
+    let rec = bincode::serde::encode_to_vec(
+        (1u8, "disp-test.entry", p(P), None::<u32>, None::<(u64, u64)>, 1u32),
+        bincode::config::standard(),
+    )
+    .unwrap();
+    fs::write(displaced.join("disp-test.record"), rec).unwrap();
+
+    let (_store, m) = open_persistent_master(&s, &cfg_path);
+    assert!(
+        !s.central_root().join("src/x").exists(),
+        "committed deletion must NOT be resurrected on restart"
+    );
+    assert_eq!(m.meta(&p(P)).unwrap(), None);
+    assert!(!s.central_root().join(".arborsync-tmp").exists());
+}
+
+#[test]
+fn crash_post_swap_pre_validation() {
+    use std::os::unix::fs::MetadataExt;
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        m.seed_file(ALICE, "src", P, b"v1");
+    }
+    let live = s.central_root().join("src/x");
+    fs::write(&live, b"incoming").unwrap();
+    let md = fs::symlink_metadata(&live).unwrap();
+    let displaced = s.central_root().join(".arborsync-tmp/displaced");
+    fs::create_dir_all(&displaced).unwrap();
+    fs::write(displaced.join("disp-swap.entry"), b"concurrent edit").unwrap();
+    let rec = bincode::serde::encode_to_vec(
+        (
+            1u8,
+            "disp-swap.entry",
+            p(P),
+            None::<u32>,
+            Some((md.dev(), md.ino())),
+            1u32,
+        ),
+        bincode::config::standard(),
+    )
+    .unwrap();
+    fs::write(displaced.join("disp-swap.record"), rec).unwrap();
+
+    let (_store, _m) = open_persistent_master(&s, &cfg_path);
+    let hits = find_bytes_under(&s.central_root(), b"concurrent edit");
+    assert!(
+        !hits.is_empty(),
+        "post-swap pre-validation crash recovery must NEVER discard unvalidated central edit"
+    );
+}
+
+#[test]
+fn v2_committed_delete_crash_reclaims_without_resurrection_and_prunes_mutation_id() {
+    use arborsync_core::MutationId;
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    let mid = MutationId::random();
+    {
+        let (store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        let meta = m.seed_file(ALICE, "src", P, b"v1");
+        m.expect_cas_accept(ALICE, delete_msg("src", P, file_node(&meta)));
+        assert!(
+            store.list_committed_mutations().unwrap().is_empty(),
+            "COMMITTED_MUTATIONS should be empty at rest after normal delete"
+        );
+        // Simulate crash right after redb committed index removal + `mid`, before `.record` removal.
+        store
+            .write_batch(|batch| batch.put_committed_mutation(mid))
+            .unwrap();
+        plant_master_displaced_v2(
+            &s.central_root(),
+            "disp-del-committed",
+            mid,
+            "disp-del-committed.entry",
+            b"v1",
+            p(P),
+            None,
+            None,
+            Some(meta),
+        );
+    }
+
+    let (store, m) = open_persistent_master(&s, &cfg_path);
+    assert!(
+        !s.central_root().join("src/x").exists(),
+        "v2 committed deletion must not be resurrected"
+    );
+    assert_eq!(m.meta(&p(P)).unwrap(), None);
+    assert!(!s.central_root().join(".arborsync-tmp").exists());
+    assert!(
+        store.list_committed_mutations().unwrap().is_empty(),
+        "committed mutation id must be pruned once reclaimed"
+    );
+}
+
+#[test]
+fn v2_uncommitted_delete_crash_restores_file_cleanly() {
+    use arborsync_core::MutationId;
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        let meta = m.seed_file(ALICE, "src", P, b"keep-me");
+        // Simulate crash after moving `src/x` to displaced/ and BEFORE redb commits.
+        fs::remove_file(s.central_root().join("src/x")).unwrap();
+        plant_master_displaced_v2(
+            &s.central_root(),
+            "disp-del-uncommitted",
+            MutationId::random(),
+            "disp-del-uncommitted.entry",
+            b"keep-me",
+            p(P),
+            None,
+            None,
+            Some(meta),
+        );
+    }
+
+    let (store, m) = open_persistent_master(&s, &cfg_path);
+    assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), b"keep-me");
+    assert_eq!(
+        m.meta(&p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"keep-me")
+    );
+    assert!(!s.central_root().join(".arborsync-tmp").exists());
+    assert!(store.list_committed_mutations().unwrap().is_empty());
+}
+
+#[test]
+fn v2_post_swap_pre_validation_crash_restores_concurrent_edit_to_target() {
+    use std::os::unix::fs::MetadataExt;
+
+    use arborsync_core::MutationId;
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        let v1_meta = m.seed_file(ALICE, "src", P, b"v1");
+        let live = s.central_root().join("src/x");
+        fs::write(&live, b"incoming").unwrap();
+        let md = fs::symlink_metadata(&live).unwrap();
+        let incoming_meta = arborsync_core::meta::observe_path(&live)
+            .unwrap()
+            .into_present()
+            .unwrap()
+            .into_inner();
+        plant_master_displaced_v2(
+            &s.central_root(),
+            "disp-swap-uncommitted",
+            MutationId::random(),
+            "disp-swap-uncommitted.entry",
+            b"concurrent edit",
+            p(P),
+            Some((md.dev(), md.ino())),
+            Some(incoming_meta),
+            Some(v1_meta),
+        );
+    }
+
+    let (store, m) = open_persistent_master(&s, &cfg_path);
+    assert_eq!(
+        fs::read(s.central_root().join("src/x")).unwrap(),
+        b"concurrent edit"
+    );
+    assert_eq!(
+        m.meta(&p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"concurrent edit")
+    );
+    assert!(!s.central_root().join(".arborsync-tmp").exists());
+    assert!(store.list_committed_mutations().unwrap().is_empty());
+}
+
+#[test]
+fn v2_post_swap_crash_with_post_crash_target_edit_retains_both_versions() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    use arborsync_core::MutationId;
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    let displaced_entry = {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        let v1_meta = m.seed_file(ALICE, "src", P, b"v1");
+        let live = s.central_root().join("src/x");
+        fs::write(&live, b"incoming").unwrap();
+        let md_before = fs::symlink_metadata(&live).unwrap();
+        let incoming_meta = arborsync_core::meta::observe_path(&live)
+            .unwrap()
+            .into_present()
+            .unwrap()
+            .into_inner();
+        let entry_path = plant_master_displaced_v2(
+            &s.central_root(),
+            "disp-swap-modified",
+            MutationId::random(),
+            "disp-swap-modified.entry",
+            b"concurrent edit",
+            p(P),
+            Some((md_before.dev(), md_before.ino())),
+            Some(incoming_meta),
+            Some(v1_meta),
+        );
+        // External writer modifies `src/x` IN PLACE after the crash (keeping the exact `(dev, ino)`!).
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&live)
+                .unwrap();
+            f.write_all(b"post-crash-edit").unwrap();
+            f.sync_all().unwrap();
+        }
+        let md_after = fs::symlink_metadata(&live).unwrap();
+        assert_eq!(
+            (md_before.dev(), md_before.ino()),
+            (md_after.dev(), md_after.ino())
+        );
+        entry_path
+    };
+
+    let (_store, m) = open_persistent_master(&s, &cfg_path);
+    assert_eq!(
+        fs::read(s.central_root().join("src/x")).unwrap(),
+        b"post-crash-edit"
+    );
+    assert_eq!(
+        m.meta(&p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"post-crash-edit")
+    );
+    assert!(
+        displaced_entry.exists(),
+        "displaced concurrent edit must remain preserved when target was modified after crash"
+    );
+    assert_eq!(fs::read(&displaced_entry).unwrap(), b"concurrent edit");
+}
+
+#[test]
+fn v2_slave_committed_and_uncommitted_crash_recovery() {
+    use arborsync_core::{LoadedSlave, MutationId, RedbStorage, slave::Slave};
+
+    let s = SyncSandbox::new();
+    let local_src = s.path().join("alice-src");
+    fs::create_dir_all(&local_src).unwrap();
+    let cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &local_src)]);
+    let db_path = s.slave_db("dev-alice");
+
+    let committed_mid = MutationId::random();
+    let uncommitted_mid = MutationId::random();
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone()).unwrap();
+        let v0 = file_meta(b"v0-clean");
+        let _ = slave.handle(announce("src", P, v0.clone(), None)).unwrap();
+        // Verify normal commit leaves COMMITTED_MUTATIONS empty at rest.
+        assert!(store.list_committed_mutations().unwrap().is_empty());
+
+        // 1. Committed fast-forward displacement: conflict decision already ran before redb commit,
+        //    so startup MUST reclaim without writing a spurious conflict sidecar and prune `committed_mid`.
+        store
+            .write_batch(|batch| batch.put_committed_mutation(committed_mid))
+            .unwrap();
+        plant_slave_displaced_v2(
+            &local_src,
+            "disp-slave-committed",
+            committed_mid,
+            "disp-slave-committed.entry",
+            b"already-clean-fast-forward",
+            p("/x"),
+            p(P),
+        );
+
+        // 2. Uncommitted displacement: crash before redb commit -> MUST rescue to `.arborsync-conflicts/`.
+        plant_slave_displaced_v2(
+            &local_src,
+            "disp-slave-uncommitted",
+            uncommitted_mid,
+            "disp-slave-uncommitted.entry",
+            b"unsynced-local-bytes",
+            p("/y"),
+            p("/src/y"),
+        );
+    }
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    let _slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone()).unwrap();
+    assert!(!local_src.join(".arborsync-tmp").exists());
+    assert!(
+        store.list_committed_mutations().unwrap().is_empty(),
+        "slave committed mutation id must be pruned after startup reclaim"
+    );
+
+    let spurious_sidecar =
+        conflict_sidecar_path(&local_src, &p(P), &hash_bytes(b"already-clean-fast-forward"));
+    assert!(
+        !spurious_sidecar.exists(),
+        "committed slave mutation must NOT create a spurious conflict sidecar"
+    );
+
+    let rescued_sidecar = conflict_sidecar_path(
+        &local_src,
+        &p("/src/y"),
+        &hash_bytes(b"unsynced-local-bytes"),
+    );
+    assert_eq!(fs::read(&rescued_sidecar).unwrap(), b"unsynced-local-bytes");
+}

@@ -1210,3 +1210,70 @@ impl TestPair {
         conflict_sidecar_path(&self.local, &p(path), &hash_bytes(bytes)).exists()
     }
 }
+
+/// Write a real v2 Master (`RestoreIfMissing`) displaced entry and durable
+/// `.record` into `{root}/.arborsync-tmp/displaced/` for crash-recovery tests.
+#[allow(clippy::too_many_arguments)]
+pub fn plant_master_displaced_v2(
+    root: &Path,
+    record_stem: &str,
+    mutation_id: crate::MutationId,
+    entry_name: &str,
+    entry_bytes: &[u8],
+    target_rel: CanonicalPath,
+    staged_ino: Option<(u64, u64)>,
+    staged_meta: Option<FileMetadata>,
+    expected_previous: Option<FileMetadata>,
+) -> PathBuf {
+    let displaced = root.join(RESERVED_TMP).join("displaced");
+    fs::create_dir_all(&displaced).unwrap();
+    let entry_path = displaced.join(entry_name);
+    fs::write(&entry_path, entry_bytes).unwrap();
+    crate::apply::write_test_displaced_record_v2(
+        root,
+        record_stem,
+        mutation_id,
+        entry_name,
+        target_rel,
+        None,
+        staged_ino,
+        staged_meta,
+        expected_previous
+            .as_ref()
+            .map(crate::apply::ExpectedEntry::from_meta),
+        crate::apply::DisplacedDisposition::RestoreIfMissing,
+    )
+    .unwrap();
+    entry_path
+}
+
+/// Write a real v2 Slave (`PreserveAsConflict`) displaced entry and durable
+/// `.record` into `{root}/.arborsync-tmp/displaced/` for crash-recovery tests.
+pub fn plant_slave_displaced_v2(
+    root: &Path,
+    record_stem: &str,
+    mutation_id: crate::MutationId,
+    entry_name: &str,
+    entry_bytes: &[u8],
+    target_rel: CanonicalPath,
+    canonical_path: CanonicalPath,
+) -> PathBuf {
+    let displaced = root.join(RESERVED_TMP).join("displaced");
+    fs::create_dir_all(&displaced).unwrap();
+    let entry_path = displaced.join(entry_name);
+    fs::write(&entry_path, entry_bytes).unwrap();
+    crate::apply::write_test_displaced_record_v2(
+        root,
+        record_stem,
+        mutation_id,
+        entry_name,
+        target_rel,
+        None,
+        None,
+        None,
+        None,
+        crate::apply::DisplacedDisposition::PreserveAsConflict { canonical_path },
+    )
+    .unwrap();
+    entry_path
+}

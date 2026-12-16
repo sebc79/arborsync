@@ -45,7 +45,7 @@ pub use path::{
     is_reserved_root_entry, local_to_canonical, strip_central,
 };
 pub use storage::{
-    CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
+    CheckoutId, LastSyncedRow, MutationId, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
 };
 pub use tune::{FulfillAdmission, FulfillCap, Tune, WorkerCount, WorkerCountSpec};
 pub use watch::LocalEvent;

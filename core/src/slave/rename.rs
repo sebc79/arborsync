@@ -191,7 +191,14 @@ impl Slave {
         let db_res = self
             .index_ancestors(checkout_id, to, index::LastSynced::AdoptLeaf)
             .and_then(|()| {
-                self.rename_index(&ck, from, to, to_new, index::LastSynced::AdoptLeaf)
+                self.rename_index_with_mutation(
+                    &ck,
+                    from,
+                    to,
+                    to_new,
+                    index::LastSynced::AdoptLeaf,
+                    validated.mutation_id(),
+                )
             });
         if let Err(err) = db_res {
             if let Err(rb_err) = validated.rollback() {
@@ -199,7 +206,7 @@ impl Slave {
             }
             return Err(err);
         }
-        validated.commit().reclaim()?;
+        validated.commit().reclaim_with_store(&self.store)?;
         Ok(true)
     }
 

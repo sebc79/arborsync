@@ -104,6 +104,7 @@ fn remap_prefix(
 /// Atomically remap `from` (and any indexed descendants when `to_new` is a
 /// directory) to `to` in a single write transaction, moving descendant
 /// `last_synced` rows and updating all affected `DIR_NODES` and ancestors.
+#[cfg(test)]
 pub fn rename_subtree(
     store: &RedbStorage,
     ck: &CheckoutId,
@@ -112,6 +113,22 @@ pub fn rename_subtree(
     to_new: &FileMetadata,
     last_synced: LastSynced,
 ) -> Result<(), RedbStoreError> {
+    rename_subtree_with_hook(store, ck, from, to, to_new, last_synced, |_| Ok(()))
+}
+
+/// Like [`rename_subtree`], additionally running `hook` inside the SAME `redb`
+/// write transaction so auxiliary bookkeeping (such as recording a committed
+/// [`MutationId`](crate::storage::MutationId)) commits or rolls back atomically
+/// with the rename.
+pub fn rename_subtree_with_hook<T>(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    from: &CanonicalPath,
+    to: &CanonicalPath,
+    to_new: &FileMetadata,
+    last_synced: LastSynced,
+    hook: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
+) -> Result<T, RedbStoreError> {
     store.write_batch(|batch| {
         let purge_to = to != from
             && (batch.get_meta(ck, to)?.is_some()
@@ -173,7 +190,7 @@ pub fn rename_subtree(
         for (_, new_path, row) in &descendant_last_synced {
             batch.put_last_synced(ck, new_path, row.node, row.content_hash)?;
         }
-        Ok(())
+        hook(batch)
     })
 }
 
@@ -999,5 +1016,44 @@ mod tests {
             })
         ));
         assert_eq!(store.recovery_intent(&src).unwrap(), None);
+    }
+
+    #[test]
+    fn rename_subtree_with_hook_commits_and_rolls_back_mutation_id_atomically() {
+        use crate::storage::MutationId;
+
+        let store = mem_store();
+        let ck = CheckoutId::new("src");
+        let from = p("/src/a");
+        let to = p("/src/b");
+        let m = file(3);
+        commit_leaf(&store, &ck, &p("/src"), Some(&dir_meta()), LastSynced::AdoptLeaf).unwrap();
+        commit_leaf(&store, &ck, &from, Some(&m), LastSynced::AdoptLeaf).unwrap();
+
+        let bad_mid = MutationId::random();
+        let err = rename_subtree_with_hook(&store, &ck, &from, &to, &m, LastSynced::AdoptLeaf, |b| {
+            b.put_committed_mutation(bad_mid)?;
+            Err::<(), _>(RedbStoreError::BadHash)
+        })
+        .unwrap_err();
+        assert!(matches!(err, RedbStoreError::BadHash));
+        assert_eq!(store.get_meta(&ck, &from).unwrap(), Some(m.clone()));
+        assert_eq!(store.get_meta(&ck, &to).unwrap(), None);
+        assert!(!store.has_committed_mutation(bad_mid).unwrap());
+
+        let good_mid = MutationId::random();
+        rename_subtree_with_hook(&store, &ck, &from, &to, &m, LastSynced::AdoptLeaf, |b| {
+            b.put_committed_mutation(good_mid)
+        })
+        .unwrap();
+        assert_eq!(store.get_meta(&ck, &from).unwrap(), None);
+        assert_eq!(store.get_meta(&ck, &to).unwrap(), Some(m));
+        assert!(store.has_committed_mutation(good_mid).unwrap());
+        assert!(committed_dirs_match(&store, &ck, &[p("/"), p("/src")]).unwrap());
+
+        // Exercise rename_subtree convenience wrapper as well.
+        rename_subtree(&store, &ck, &to, &from, &file(3), LastSynced::AdoptLeaf).unwrap();
+        assert_eq!(store.get_meta(&ck, &from).unwrap(), Some(file(3)));
+        assert_eq!(store.get_meta(&ck, &to).unwrap(), None);
     }
 }

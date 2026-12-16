@@ -29,7 +29,7 @@ use crate::protocol::{
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
-use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, MutationId, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
@@ -290,7 +290,7 @@ impl Slave {
     pub fn open(cfg: LoadedSlave, store: RedbStorage) -> Result<Self, SlaveError> {
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
-            let local = apply::prepare_slave_root(loaded.local())?;
+            let local = apply::prepare_slave_root_with_store(loaded.local(), &store)?;
             let source_recovery = store
                 .source_recovery(loaded.id())
                 .map_err(SlaveError::index)?;
@@ -824,6 +824,34 @@ impl Slave {
         Ok(())
     }
 
+    fn write_index_with_mutation(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        leaf: Option<&FileMetadata>,
+        last_synced: index::LastSynced,
+        mutation_id: Option<MutationId>,
+    ) -> Result<(), SlaveError> {
+        let change = index::LeafChange {
+            path,
+            meta: leaf,
+            last_synced,
+        };
+        index::commit_leaves_with_hook(&self.store, ck, [change], |batch| {
+            if let Some(id) = mutation_id {
+                batch.put_committed_mutation(id)?;
+            }
+            Ok(())
+        })
+        .map_err(SlaveError::index)?;
+        let checkout_id = ck.as_str();
+        match leaf {
+            Some(meta) => self.invalidate_hash_for_write(checkout_id, path, meta.is_dir()),
+            None => self.invalidate_hash_prefix(checkout_id, path),
+        }
+        Ok(())
+    }
+
     fn rename_index(
         &mut self,
         ck: &CheckoutId,
@@ -832,8 +860,25 @@ impl Slave {
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
     ) -> Result<(), SlaveError> {
-        index::rename_subtree(&self.store, ck, from, to, to_new, last_synced)
-            .map_err(SlaveError::index)?;
+        self.rename_index_with_mutation(ck, from, to, to_new, last_synced, None)
+    }
+
+    fn rename_index_with_mutation(
+        &mut self,
+        ck: &CheckoutId,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+        to_new: &FileMetadata,
+        last_synced: index::LastSynced,
+        mutation_id: Option<MutationId>,
+    ) -> Result<(), SlaveError> {
+        index::rename_subtree_with_hook(&self.store, ck, from, to, to_new, last_synced, |batch| {
+            if let Some(id) = mutation_id {
+                batch.put_committed_mutation(id)?;
+            }
+            Ok(())
+        })
+        .map_err(SlaveError::index)?;
         let checkout_id = ck.as_str();
         self.invalidate_hash_prefix(checkout_id, from);
         self.invalidate_hash_prefix(checkout_id, to);
@@ -896,7 +941,11 @@ impl Slave {
         }
         reject_resolved_locals(&next_locals)?;
         for (_, checkout) in &added {
-            apply::recover_and_wipe_tmp(&checkout.local, apply::RootRole::Slave)?;
+            apply::recover_and_wipe_tmp_with_store(
+                &checkout.local,
+                apply::RootRole::Slave,
+                &self.store,
+            )?;
         }
 
         for id in &plan.removed {
@@ -1250,7 +1299,13 @@ impl Slave {
                 }
             }
             let ck = self.checkout(&checkout_id)?.id.clone();
-            if let Err(err) = self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf) {
+            if let Err(err) = self.write_index_with_mutation(
+                &ck,
+                &path,
+                None,
+                index::LastSynced::AdoptLeaf,
+                validated.mutation_id(),
+            ) {
                 if let Err(rb_err) = validated.rollback() {
                     log::error!("slave delete rollback failed after index error ({err}): {rb_err}");
                 }
@@ -1263,7 +1318,7 @@ impl Slave {
             self.write_last_synced(&checkout_id, &path, None, None)?;
             self.invalidate_hash_prefix(&checkout_id, &path);
         }
-        validated.commit().reclaim()?;
+        validated.commit().reclaim_with_store(&self.store)?;
         self.clear_convergence_cache(&checkout_id);
         Ok(Reply::Send(self.pump_and_report()?))
     }
@@ -1775,14 +1830,22 @@ impl Slave {
         let ck = self.checkout(checkout_id)?.id.clone();
         let db_res = self
             .index_ancestors(checkout_id, path, index::LastSynced::AdoptLeaf)
-            .and_then(|()| self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf));
+            .and_then(|()| {
+                self.write_index_with_mutation(
+                    &ck,
+                    path,
+                    Some(new),
+                    index::LastSynced::AdoptLeaf,
+                    validated.mutation_id(),
+                )
+            });
         if let Err(err) = db_res {
             if let Err(rb_err) = validated.rollback() {
                 log::error!("slave install rollback failed after index error ({err}): {rb_err}");
             }
             return Err(err);
         }
-        validated.commit().reclaim()?;
+        validated.commit().reclaim_with_store(&self.store)?;
         Ok(())
     }
 
@@ -1851,7 +1914,7 @@ impl Slave {
             }
             return Err(err);
         }
-        validated.commit().reclaim()?;
+        validated.commit().reclaim_with_store(&self.store)?;
         Ok(true)
     }
 
@@ -1935,13 +1998,19 @@ impl Slave {
             }
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        if let Err(err) = self.write_index(&ck, path, None, index::LastSynced::AdoptLeaf) {
+        if let Err(err) = self.write_index_with_mutation(
+            &ck,
+            path,
+            None,
+            index::LastSynced::AdoptLeaf,
+            validated.mutation_id(),
+        ) {
             if let Err(rb_err) = validated.rollback() {
                 log::error!("slave remove rollback failed after index error ({err}): {rb_err}");
             }
             return Err(err);
         }
-        validated.commit().reclaim()?;
+        validated.commit().reclaim_with_store(&self.store)?;
         Ok(())
     }
 
