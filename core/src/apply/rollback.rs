@@ -7,16 +7,18 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::meta::{self, EntryKind, FileMetadata, VerifiedMetadata};
+use crate::path::CanonicalPath;
 
-use super::displacement::{DisplacedEntry, displaced_dir_for};
+use super::displacement::{
+    DisplacedDisposition, DisplacedEntry, move_to_displaced_with_record,
+};
 use super::filesystem::{
     StableObservation, WidenParentGuard, apply_mode_and_mtime, cleanup_empty_parents, dir_is_empty,
     exchange_with_dir_widen, is_exists_err, is_not_empty_err, kind_from_metadata, mtime_ns_from_md,
-    observe_path_once_stable, open_dir_nofollow, read_dir_names_fd, remove_path_tree,
-    rename_noreplace_with_dir_widen, rename_with_dir_widen, restore_entry_meta, sync_dir, tmp_path,
-    unique_tmp_name, widen_parent,
+    observe_path_once_stable, open_dir_nofollow, read_dir_names_fd,
+    rename_noreplace_with_dir_widen, restore_entry_meta, sync_parent, widen_parent,
 };
-use super::{ApplyError, ExpectedEntry, RollbackError, apply_err_into_io};
+use super::{ExpectedEntry, RollbackError, apply_err_into_io};
 
 /// Captured inode + content/metadata identity of a live entry installed or
 /// modified by a mutation. Verified during rollback (after isolating the entry
@@ -47,6 +49,14 @@ impl TargetIdentity {
 
     pub(super) fn dev_ino(&self) -> (u64, u64) {
         (self.dev, self.ino)
+    }
+
+    pub(super) fn expected_file_meta(&self) -> Option<FileMetadata> {
+        match self.expected.as_ref()? {
+            ExpectedEntry::Exact(meta) => Some(meta.clone()),
+            ExpectedEntry::Dir { mode } => Some(FileMetadata::directory(0, *mode)),
+            ExpectedEntry::ExactNode(_) => None,
+        }
     }
 
     pub(super) fn from_metadata_and_expected(
@@ -264,11 +274,14 @@ pub(super) enum RollbackPlan {
     None,
     RemoveCreated {
         root: PathBuf,
+        target_rel: CanonicalPath,
         target: PathBuf,
+        disposition: DisplacedDisposition,
         installed: TargetIdentity,
         created_parents: Vec<PathBuf>,
     },
     RestoreDisplaced {
+        target_rel: CanonicalPath,
         target: PathBuf,
         /// `Some(id)` when `target` was replaced by a new entry; `None` when
         /// `target` was removed (so `target` must still be absent).
@@ -325,18 +338,6 @@ pub(super) fn rollback_target_changed(
     }
 }
 
-fn retain_isolated_in_displaced(root: &Path, isolated: &Path) -> PathBuf {
-    let dir = displaced_dir_for(root);
-    if fs::create_dir_all(&dir).is_ok() {
-        let kept = dir.join(format!("{}.entry", unique_tmp_name("rb-retained-")));
-        if rename_with_dir_widen(isolated, &kept).is_ok() {
-            let _ = sync_dir(&dir, None);
-            return kept;
-        }
-    }
-    isolated.to_path_buf()
-}
-
 pub(super) fn execute_rollback(
     plan: RollbackPlan,
     mut displaced: Option<DisplacedEntry>,
@@ -345,15 +346,28 @@ pub(super) fn execute_rollback(
         RollbackPlan::None => Ok(()),
         RollbackPlan::RemoveCreated {
             root,
+            target_rel,
             target,
+            disposition,
             installed,
             created_parents,
-        } => rollback_remove_created(root, target, installed, created_parents),
-        RollbackPlan::RestoreDisplaced { target, installed } => {
+        } => rollback_remove_created(
+            root,
+            target_rel,
+            target,
+            disposition,
+            installed,
+            created_parents,
+        ),
+        RollbackPlan::RestoreDisplaced {
+            target_rel,
+            target,
+            installed,
+        } => {
             let Some(d) = displaced.take() else {
                 return Ok(());
             };
-            rollback_restore_displaced(target, installed, d)
+            rollback_restore_displaced(target_rel, target, installed, d)
         }
         RollbackPlan::RestoreRootChildren { root } => {
             let Some(d) = displaced.take() else {
@@ -397,7 +411,9 @@ pub(super) fn execute_rollback(
 
 fn rollback_remove_created(
     root: PathBuf,
+    target_rel: CanonicalPath,
     target: PathBuf,
+    disposition: DisplacedDisposition,
     installed: TargetIdentity,
     created_parents: Vec<PathBuf>,
 ) -> Result<(), RollbackError> {
@@ -450,50 +466,60 @@ fn rollback_remove_created(
         }
     }
 
-    // Isolate-first, validate-second: move `target` out of the live namespace
-    // before verifying its inode, metadata, and BLAKE3 content hash so a
-    // concurrent in-place write or replacement can never be discarded.
-    let _widen = widen_parent(&target).ok().flatten();
-    let isolated = match tmp_path(&root, "rb-check-") {
-        Ok(p) => p,
-        Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
-    };
-    match rename_with_dir_widen(&target, &isolated) {
-        Ok(_) => {}
-        Err(ApplyError::Io { source, .. }) if meta::is_absent_err(&source) => {
+    // Isolate-first, validate-second in Bucket B (`displaced/`) with a durable
+    // `RollbackCheck` `.record` BEFORE moving `target` out of the live tree.
+    // A crash at any point preserves any concurrent in-place user edit instead
+    // of letting startup wipe disposable staging.
+    let rb_disposition = disposition.rollback_check();
+    let expected_meta = installed.expected_file_meta();
+    let isolated = match move_to_displaced_with_record(
+        &target,
+        &root,
+        &target_rel,
+        &rb_disposition,
+        None,
+        Some(installed.dev_ino()),
+        expected_meta.as_ref(),
+    ) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => {
             cleanup_empty_parents(&created_parents);
             return Ok(());
         }
         Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
-    }
+    };
 
-    match installed.matches_path_verified(&isolated, None, false) {
+    match installed.matches_path_verified(isolated.entry_path(), isolated.orig_dir_mode(), false) {
         Ok(true) => {
-            let _ = remove_path_tree(&isolated, false, true);
+            if let Err(err) = isolated.commit_reclaim() {
+                log::warn!(
+                    "rollback removed {} but failed to clean isolated staging: {err}",
+                    target.display()
+                );
+            }
             cleanup_empty_parents(&created_parents);
             Ok(())
         }
-        Ok(false) => {
-            let isolated_is_dir =
-                fs::symlink_metadata(&isolated).is_ok_and(|md| md.file_type().is_dir());
-            match rename_noreplace_with_dir_widen(&isolated, &target, isolated_is_dir) {
-                Ok(_) => Err(rollback_target_changed(target, None)),
-                Err(err) if is_exists_err(&err) => {
-                    let kept = retain_isolated_in_displaced(&root, &isolated);
-                    Err(rollback_target_changed(target, Some(kept)))
-                }
-                Err(err) => {
-                    let kept = retain_isolated_in_displaced(&root, &isolated);
-                    Err(rollback_io(target, err, Some(kept)))
-                }
-            }
-        }
+        Ok(false) => match isolated.restore_noreplace_or_quarantine(&target) {
+            Ok(()) => Err(rollback_target_changed(target, None)),
+            Err(RollbackError::TargetChanged {
+                retained_displaced, ..
+            }) => Err(rollback_target_changed(target, retained_displaced)),
+            Err(RollbackError::Io {
+                source,
+                retained_displaced,
+                ..
+            }) => Err(rollback_io(target, source, retained_displaced)),
+        },
         Err(err) => {
-            let isolated_is_dir =
-                fs::symlink_metadata(&isolated).is_ok_and(|md| md.file_type().is_dir());
-            let kept = match rename_noreplace_with_dir_widen(&isolated, &target, isolated_is_dir) {
-                Ok(_) => None,
-                Err(_) => Some(retain_isolated_in_displaced(&root, &isolated)),
+            let kept = match isolated.restore_noreplace_or_quarantine(&target) {
+                Ok(()) => None,
+                Err(RollbackError::TargetChanged {
+                    retained_displaced, ..
+                })
+                | Err(RollbackError::Io {
+                    retained_displaced, ..
+                }) => retained_displaced,
             };
             Err(rollback_io(target, err, kept))
         }
@@ -501,28 +527,39 @@ fn rollback_remove_created(
 }
 
 fn rollback_restore_displaced(
+    target_rel: CanonicalPath,
     target: PathBuf,
     installed: Option<TargetIdentity>,
     mut d: DisplacedEntry,
 ) -> Result<(), RollbackError> {
     let _widen = widen_parent(&target).ok().flatten();
     let Some(expected_id) = installed else {
-        return d.restore_noreplace_or_retain(&target);
+        return d.restore_noreplace_or_quarantine(&target);
     };
     // Fast pre-check so we do not flicker an already-replaced inode.
     match fs::symlink_metadata(&target) {
         Ok(md) if expected_id.matches_inode(&md) => {}
         Ok(_) => {
-            let retained = d.retain_on_disk();
-            return Err(rollback_target_changed(target, Some(retained)));
+            let kept = d.quarantine_or_retain("target inode changed before rollback");
+            return Err(rollback_target_changed(target, Some(kept)));
         }
         Err(err) if meta::is_absent_err(&err) => {
-            let retained = d.retain_on_disk();
-            return Err(rollback_target_changed(target, Some(retained)));
+            let kept = d.quarantine_or_retain("target vanished before rollback");
+            return Err(rollback_target_changed(target, Some(kept)));
         }
         Err(err) => {
+            let kept = d.quarantine_or_retain(&format!("failed to stat target before rollback: {err}"));
+            return Err(rollback_io(target, err, Some(kept)));
+        }
+    }
+
+    // Ensure `d` lives in Bucket B (`displaced/`) with a durable `.record`
+    // BEFORE swapping `target` into `d.entry_path()` so even a `DisposableTrash`
+    // rollback cannot expose a concurrent in-place user edit to wipeable Bucket A!
+    if !d.has_record() {
+        if let Err(err) = d.promote_to_displaced_for_rollback(&target_rel, &expected_id) {
             let retained = d.retain_on_disk();
-            return Err(rollback_io(target, err, Some(retained)));
+            return Err(rollback_io(target, apply_err_into_io(err), Some(retained)));
         }
     }
 
@@ -539,6 +576,7 @@ fn rollback_restore_displaced(
                             Permissions::from_mode(orig_mode & 0o7777),
                         );
                     }
+                    let _ = sync_parent(&target, None);
                     // `d.entry_path()` now holds our verified, unmodified replacement; reclaim it.
                     if let Err(err) = d.commit_reclaim() {
                         log::warn!(
@@ -550,7 +588,8 @@ fn rollback_restore_displaced(
                 }
                 Ok(false) => {
                     // External writer modified `target` in place (or raced) — swap right back
-                    // so BOTH the live modification and the displaced original are preserved!
+                    // so the live modification stays at `target`, then durably quarantine the
+                    // displaced original into Bucket C so BOTH versions survive and never resurrect!
                     match exchange_with_dir_widen(d.entry_path(), &target) {
                         Ok((true, _)) => {
                             if let Some(orig_mode) = swapped_orig_mode {
@@ -559,19 +598,26 @@ fn rollback_restore_displaced(
                                     Permissions::from_mode(orig_mode & 0o7777),
                                 );
                             }
-                            let retained = d.retain_on_disk();
-                            Err(rollback_target_changed(target, Some(retained)))
+                            let _ = sync_parent(&target, None);
+                            let kept = d.quarantine_or_retain(
+                                "concurrent in-place edit detected during rollback",
+                            );
+                            Err(rollback_target_changed(target, Some(kept)))
                         }
                         Ok((false, _)) => {
-                            let retained = d.retain_on_disk();
-                            Err(rollback_target_changed(target, Some(retained)))
+                            let kept = d.quarantine_or_retain(
+                                "swap-back unavailable after detecting concurrent in-place edit",
+                            );
+                            Err(rollback_target_changed(target, Some(kept)))
                         }
                         Err(swap_err) => {
-                            let retained = d.retain_on_disk();
+                            let kept = d.quarantine_or_retain(&format!(
+                                "swap-back failed after detecting concurrent in-place edit: {swap_err}"
+                            ));
                             Err(rollback_io(
                                 target,
                                 apply_err_into_io(swap_err),
-                                Some(retained),
+                                Some(kept),
                             ))
                         }
                     }
@@ -584,137 +630,137 @@ fn rollback_restore_displaced(
                                 Permissions::from_mode(orig_mode & 0o7777),
                             );
                         }
+                        let _ = sync_parent(&target, None);
                     }
-                    let retained = d.retain_on_disk();
-                    Err(rollback_io(target, err, Some(retained)))
+                    let kept =
+                        d.quarantine_or_retain(&format!("rollback verification error: {err}"));
+                    Err(rollback_io(target, err, Some(kept)))
                 }
             }
         }
         Ok((false, _)) => {
-            // Non-exchange fallback: isolate `target` in a temp path first,
-            // validate it, and only restore `d` + discard `parked` when verified.
-            let parked = match tmp_path(d.root(), "rollback-check-") {
-                Ok(p) => p,
+            // Non-exchange fallback: isolate `target` in Bucket B (`displaced/`)
+            // with a durable `RollbackCheck` `.record` first, validate it, and only
+            // restore `d` + discard `parked` when verified.
+            let rb_disposition = d.disposition().rollback_check();
+            let expected_meta = expected_id.expected_file_meta();
+            let parked = match move_to_displaced_with_record(
+                &target,
+                d.root(),
+                &target_rel,
+                &rb_disposition,
+                None,
+                Some(expected_id.dev_ino()),
+                expected_meta.as_ref(),
+            ) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    let kept = d.quarantine_or_retain(
+                        "target vanished before fallback rollback isolation",
+                    );
+                    return Err(rollback_target_changed(target, Some(kept)));
+                }
                 Err(err) => {
-                    let retained = d.retain_on_disk();
-                    return Err(rollback_io(target, apply_err_into_io(err), Some(retained)));
+                    let kept = d.quarantine_or_retain(&format!(
+                        "failed to isolate target during fallback rollback: {err}"
+                    ));
+                    return Err(rollback_io(target, apply_err_into_io(err), Some(kept)));
                 }
             };
-            let parked_orig_mode = match rename_with_dir_widen(&target, &parked) {
-                Ok(orig) => orig,
-                Err(err) => {
-                    let retained = d.retain_on_disk();
-                    return Err(rollback_io(target, apply_err_into_io(err), Some(retained)));
-                }
-            };
-            match expected_id.matches_path_verified(&parked, parked_orig_mode, true) {
-                Ok(true) => match d.restore_noreplace_or_retain(&target) {
+            match expected_id.matches_path_verified(
+                parked.entry_path(),
+                parked.orig_dir_mode(),
+                true,
+            ) {
+                Ok(true) => match d.restore_noreplace_or_quarantine(&target) {
                     Ok(()) => {
-                        let _ = remove_path_tree(&parked, false, true);
+                        let _ = parked.commit_reclaim();
                         Ok(())
                     }
                     Err(rb_err) => {
-                        let parked_is_dir =
-                            fs::symlink_metadata(&parked).is_ok_and(|md| md.file_type().is_dir());
-                        if rename_noreplace_with_dir_widen(&parked, &target, parked_is_dir).is_ok()
-                        {
-                            if let Some(orig) = parked_orig_mode {
-                                let _ = fs::set_permissions(
-                                    &target,
-                                    Permissions::from_mode(orig & 0o7777),
-                                );
-                            }
+                        if matches!(rb_err, RollbackError::TargetChanged { .. }) {
+                            // `parked` was already proven to be our unmodified staged replacement.
+                            let _ = parked.commit_reclaim();
                         } else {
-                            let _ = retain_isolated_in_displaced(d.root(), &parked);
+                            let _ = parked.restore_noreplace_or_quarantine(&target);
                         }
                         Err(rb_err)
                     }
                 },
                 Ok(false) => {
-                    let parked_is_dir =
-                        fs::symlink_metadata(&parked).is_ok_and(|md| md.file_type().is_dir());
-                    if rename_noreplace_with_dir_widen(&parked, &target, parked_is_dir).is_ok() {
-                        if let Some(orig) = parked_orig_mode {
-                            let _ = fs::set_permissions(
-                                &target,
-                                Permissions::from_mode(orig & 0o7777),
-                            );
-                        }
-                    } else {
-                        let _ = retain_isolated_in_displaced(d.root(), &parked);
-                    }
-                    let retained = d.retain_on_disk();
-                    Err(rollback_target_changed(target, Some(retained)))
+                    let _ = parked.restore_noreplace_or_quarantine(&target);
+                    let kept = d.quarantine_or_retain(
+                        "concurrent in-place edit detected during fallback rollback",
+                    );
+                    Err(rollback_target_changed(target, Some(kept)))
                 }
                 Err(err) => {
-                    let parked_is_dir =
-                        fs::symlink_metadata(&parked).is_ok_and(|md| md.file_type().is_dir());
-                    if rename_noreplace_with_dir_widen(&parked, &target, parked_is_dir).is_ok() {
-                        if let Some(orig) = parked_orig_mode {
-                            let _ = fs::set_permissions(
-                                &target,
-                                Permissions::from_mode(orig & 0o7777),
-                            );
-                        }
-                    } else {
-                        let _ = retain_isolated_in_displaced(d.root(), &parked);
-                    }
-                    let retained = d.retain_on_disk();
-                    Err(rollback_io(target, err, Some(retained)))
+                    let _ = parked.restore_noreplace_or_quarantine(&target);
+                    let kept = d.quarantine_or_retain(&format!(
+                        "verification failed during fallback rollback: {err}"
+                    ));
+                    Err(rollback_io(target, err, Some(kept)))
                 }
             }
         }
         Err(err) => {
-            let retained = d.retain_on_disk();
-            Err(rollback_io(target, apply_err_into_io(err), Some(retained)))
+            let kept =
+                d.quarantine_or_retain(&format!("atomic swap failed during rollback: {err}"));
+            Err(rollback_io(target, apply_err_into_io(err), Some(kept)))
         }
     }
 }
 
-fn rollback_restore_root_children(root: PathBuf, mut d: DisplacedEntry) -> Result<(), RollbackError> {
+fn rollback_restore_root_children(root: PathBuf, d: DisplacedEntry) -> Result<(), RollbackError> {
     let _widen = WidenParentGuard::widen_if_needed(&root).ok().flatten();
     let dir_fd = match open_dir_nofollow(d.entry_path()) {
         Ok(fd) => fd,
         Err(err) => {
-            let retained = d.retain_on_disk();
+            let entry_path = d.entry_path().to_path_buf();
+            let kept = d.quarantine_or_retain(&format!(
+                "failed to open displaced root children dir: {err}"
+            ));
             return Err(rollback_io(
-                d.entry_path().to_path_buf(),
+                entry_path,
                 apply_err_into_io(err),
-                Some(retained),
+                Some(kept),
             ));
         }
     };
     let names = match read_dir_names_fd(dir_fd.as_raw_fd(), d.entry_path()) {
         Ok(names) => names,
         Err(err) => {
-            let retained = d.retain_on_disk();
+            let entry_path = d.entry_path().to_path_buf();
+            let kept = d.quarantine_or_retain(&format!(
+                "failed to read displaced root children dir: {err}"
+            ));
             return Err(rollback_io(
-                d.entry_path().to_path_buf(),
+                entry_path,
                 apply_err_into_io(err),
-                Some(retained),
+                Some(kept),
             ));
         }
     };
     drop(dir_fd);
-    let mut first_err: Option<RollbackError> = None;
+    let mut first_failure: Option<(PathBuf, io::Error)> = None;
     for c_name in names {
         let name = OsStr::from_bytes(c_name.as_bytes());
         let src = d.entry_path().join(name);
         let dst = root.join(name);
         let is_dir = fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_dir());
         if let Err(err) = rename_noreplace_with_dir_widen(&src, &dst, is_dir) {
-            if first_err.is_none() {
-                let retained = d.retain_on_disk();
-                first_err = Some(if is_exists_err(&err) {
-                    rollback_target_changed(dst, Some(retained))
-                } else {
-                    rollback_io(dst, err, Some(retained))
-                });
+            if first_failure.is_none() {
+                first_failure = Some((dst, err));
             }
         }
     }
-    if let Some(err) = first_err {
-        return Err(err);
+    if let Some((dst, err)) = first_failure {
+        let kept = d.quarantine_or_retain("one or more displaced root children could not restore");
+        return if is_exists_err(&err) {
+            Err(rollback_target_changed(dst, Some(kept)))
+        } else {
+            Err(rollback_io(dst, err, Some(kept)))
+        };
     }
     let _ = d.commit_reclaim();
     Ok(())
@@ -728,17 +774,22 @@ fn rollback_undo_rename(
     created_parents: Vec<PathBuf>,
     mut displaced: Option<DisplacedEntry>,
 ) -> Result<(), RollbackError> {
-    let retain_if_any =
-        |d: &mut Option<DisplacedEntry>| d.as_mut().map(DisplacedEntry::retain_on_disk);
+    let quarantine_if_any = |d: &mut Option<DisplacedEntry>, reason: &str| {
+        d.take().map(|entry| entry.quarantine_or_retain(reason))
+    };
     match installed_to.matches_path_verified(&to, None, false) {
         Ok(true) => {}
         Ok(false) => {
-            let retained = retain_if_any(&mut displaced);
-            return Err(rollback_target_changed(to, retained));
+            let kept =
+                quarantine_if_any(&mut displaced, "rename destination changed before rollback");
+            return Err(rollback_target_changed(to, kept));
         }
         Err(err) => {
-            let retained = retain_if_any(&mut displaced);
-            return Err(rollback_io(to, err, retained));
+            let kept = quarantine_if_any(
+                &mut displaced,
+                &format!("failed to verify rename destination during rollback: {err}"),
+            );
+            return Err(rollback_io(to, err, kept));
         }
     }
     let _widen_to = widen_parent(&to).ok().flatten();
@@ -747,11 +798,14 @@ fn rollback_undo_rename(
     let moved_orig_mode = match rename_noreplace_with_dir_widen(&to, &from, is_dir) {
         Ok(orig) => orig,
         Err(err) => {
-            let retained = retain_if_any(&mut displaced);
+            let kept = quarantine_if_any(
+                &mut displaced,
+                &format!("failed to restore renamed entry back to source: {err}"),
+            );
             return if is_exists_err(&err) {
-                Err(rollback_target_changed(from, retained))
+                Err(rollback_target_changed(from, kept))
             } else {
-                Err(rollback_io(from, err, retained))
+                Err(rollback_io(from, err, kept))
             };
         }
     };
@@ -762,13 +816,19 @@ fn rollback_undo_rename(
             Ok(true) => {}
             Ok(false) => {
                 let _ = rename_noreplace_with_dir_widen(&from, &to, false);
-                let retained = retain_if_any(&mut displaced);
-                return Err(rollback_target_changed(to, retained));
+                let kept = quarantine_if_any(
+                    &mut displaced,
+                    "concurrent in-place edit detected during rename rollback",
+                );
+                return Err(rollback_target_changed(to, kept));
             }
             Err(err) => {
                 let _ = rename_noreplace_with_dir_widen(&from, &to, false);
-                let retained = retain_if_any(&mut displaced);
-                return Err(rollback_io(from, err, retained));
+                let kept = quarantine_if_any(
+                    &mut displaced,
+                    &format!("re-verification failed during rename rollback: {err}"),
+                );
+                return Err(rollback_io(from, err, kept));
             }
         }
     }
@@ -777,8 +837,8 @@ fn rollback_undo_rename(
     } else if let Some(orig_mode) = moved_orig_mode {
         let _ = fs::set_permissions(&from, Permissions::from_mode(orig_mode & 0o7777));
     }
-    if let Some(mut d) = displaced.take() {
-        d.restore_noreplace_or_retain(&to)?;
+    if let Some(d) = displaced.take() {
+        d.restore_noreplace_or_quarantine(&to)?;
     }
     cleanup_empty_parents(&created_parents);
     Ok(())
@@ -792,6 +852,7 @@ mod tests {
     use filetime::FileTime;
 
     use super::*;
+    use crate::apply::displacement::{displaced_dir_for, retained_dir_for};
     use crate::apply::{
         DisplacedDisposition, LiveSource, Mutation, PreparedEntry, PreparedMutation,
         PreparedRename, RenameOutcome, RootRole, TxOutcome, prepare_root, prepare_slave_root,
@@ -830,7 +891,13 @@ mod tests {
         fs::write(&ext_tmp, b"concurrent-v3").unwrap();
         fs::rename(&ext_tmp, &host).unwrap();
 
-        // Rollback MUST detect the inode change, refuse to clobber `v3`, and keep `v1` retained!
+        // Rollback MUST detect the inode change, refuse to clobber `v3`, and quarantine `v1`
+        // directly into Slave Bucket C (`.arborsync-conflicts/`) while cleaning `displaced/`!
+        let sc_v1 = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/doc.txt").unwrap(),
+            &hash_bytes(v1),
+        );
         let rb_err = validated
             .rollback()
             .expect_err("rollback must fail when target inode changed");
@@ -840,22 +907,18 @@ mod tests {
                 RollbackError::TargetChanged {
                     ref target,
                     retained_displaced: Some(ref kept),
-                } if target == &host && kept == &displaced_path
+                } if target == &host && kept == &sc_v1
             ),
             "unexpected rollback error: {rb_err:?}"
         );
         assert_eq!(fs::read(&host).unwrap(), b"concurrent-v3");
-        assert!(displaced_path.exists());
-        assert_eq!(fs::read(&displaced_path).unwrap(), v1);
+        assert!(!displaced_path.exists());
+        assert!(!displaced_dir_for(&root).exists());
+        assert_eq!(fs::read(&sc_v1).unwrap(), v1);
 
-        // Startup recovery rescues `v1` into `.arborsync-conflicts/` while keeping `v3` live!
+        // Startup recovery remains idempotent and leaves `.arborsync-tmp/` clean!
         prepare_slave_root(&root).unwrap();
         assert_eq!(fs::read(&host).unwrap(), b"concurrent-v3");
-        let sc_v1 = conflict_sidecar_path(
-            &root,
-            &CanonicalPath::parse("/src/doc.txt").unwrap(),
-            &hash_bytes(v1),
-        );
         assert_eq!(fs::read(&sc_v1).unwrap(), v1);
         assert!(!root.join(RESERVED_TMP).exists());
     }
@@ -925,19 +988,25 @@ mod tests {
         let rb_err = validated_replace
             .rollback()
             .expect_err("rollback must detect in-place modification on same inode");
-        assert!(
-            matches!(
-                rb_err,
-                RollbackError::TargetChanged {
-                    ref target,
-                    retained_displaced: Some(ref kept),
-                } if target == &f_host && kept == &displaced_path
-            ),
-            "unexpected rollback error: {rb_err:?}"
-        );
+        let retained_dir = retained_dir_for(&root);
+        let retained_path = match rb_err {
+            RollbackError::TargetChanged {
+                ref target,
+                retained_displaced: Some(ref kept),
+            } if target == &f_host && kept.parent() == Some(retained_dir.as_path()) => kept.clone(),
+            other => panic!("unexpected rollback error: {other:?}"),
+        };
         assert_eq!(fs::read(&f_host).unwrap(), in_place);
-        assert!(displaced_path.exists());
-        assert_eq!(fs::read(&displaced_path).unwrap(), v1);
+        assert!(!displaced_path.exists());
+        assert!(!displaced_dir_for(&root).exists());
+        assert_eq!(fs::read(&retained_path).unwrap(), v1);
+
+        // A later deletion of `doc.txt` followed by startup recovery MUST NOT resurrect `v1`,
+        // while `v1` remains safely preserved inside `.arborsync-tmp/retained/`.
+        fs::remove_file(&f_host).unwrap();
+        prepare_root(&root, RootRole::Master).unwrap();
+        assert!(!f_host.exists());
+        assert_eq!(fs::read(&retained_path).unwrap(), v1);
 
         // 2. Conditional Create: external writer overwrites newly created file IN PLACE
         //    (same `(dev, ino)`, even matching size & mtime!). Rollback MUST preserve it!

@@ -2943,10 +2943,224 @@ fn v2_post_swap_crash_with_post_crash_target_edit_retains_both_versions() {
         hash_bytes(b"post-crash-edit")
     );
     assert!(
-        displaced_entry.exists(),
-        "displaced concurrent edit must remain preserved when target was modified after crash"
+        !displaced_entry.exists() && !s.central_root().join(".arborsync-tmp/displaced").exists(),
+        "resolved displaced record must be moved out of Bucket B (displaced/) into Bucket C (retained/)"
     );
-    assert_eq!(fs::read(&displaced_entry).unwrap(), b"concurrent edit");
+    let retained_entry = s
+        .central_root()
+        .join(".arborsync-tmp/retained/disp-swap-modified.entry");
+    assert!(
+        retained_entry.exists(),
+        "displaced concurrent edit must be durably quarantined in retained/ when target was modified after crash"
+    );
+    assert_eq!(fs::read(&retained_entry).unwrap(), b"concurrent edit");
+}
+
+#[test]
+fn second_crash_during_restore_preserves_edit() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    use arborsync_core::MutationId;
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        let v1_meta = m.seed_file(ALICE, "src", P, b"v1");
+
+        // Simulate a second crash right after startup recovery's restore swap moved
+        // the previously-live (post-crash edited!) `staged_ino` back into `displaced/`
+        // and put `b"concurrent edit"` at `src/x`:
+        // - `displaced/disp-second-crash.entry` has `(dev, ino) == staged_ino`
+        //   BUT contains `b"another edit"` != `staged_meta` (`b"incoming"`).
+        // - `src/x` holds `b"concurrent edit"`.
+        let displaced = s.central_root().join(".arborsync-tmp/displaced");
+        fs::create_dir_all(&displaced).unwrap();
+        let entry_path = displaced.join("disp-second-crash.entry");
+        fs::write(&entry_path, b"incoming").unwrap();
+        let md_before = fs::symlink_metadata(&entry_path).unwrap();
+        let incoming_meta = arborsync_core::meta::observe_path(&entry_path)
+            .unwrap()
+            .into_present()
+            .unwrap()
+            .into_inner();
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&entry_path)
+                .unwrap();
+            f.write_all(b"another edit").unwrap();
+            f.sync_all().unwrap();
+        }
+        let md_after = fs::symlink_metadata(&entry_path).unwrap();
+        assert_eq!(
+            (md_before.dev(), md_before.ino()),
+            (md_after.dev(), md_after.ino())
+        );
+
+        let live = s.central_root().join("src/x");
+        fs::write(&live, b"concurrent edit").unwrap();
+        plant_master_displaced_v2(
+            &s.central_root(),
+            "disp-second-crash",
+            MutationId::random(),
+            "disp-second-crash.entry",
+            b"another edit",
+            p(P),
+            Some((md_before.dev(), md_before.ino())),
+            Some(incoming_meta),
+            Some(v1_meta),
+        );
+        // Verify plant_master_displaced_v2 kept the exact same inode.
+        let md_planted = fs::symlink_metadata(&entry_path).unwrap();
+        assert_eq!(
+            (md_before.dev(), md_before.ino()),
+            (md_planted.dev(), md_planted.ino())
+        );
+    }
+
+    // Recovery MUST NOT delete `b"another edit"` based on `(dev, ino) == staged_ino` alone:
+    // content verification fails (`b"another edit"` != `b"incoming"`), so `src/x` stays
+    // `b"concurrent edit"` and `b"another edit"` is quarantined into `.arborsync-tmp/retained/`.
+    {
+        let (_store, m) = open_persistent_master(&s, &cfg_path);
+        assert_eq!(
+            fs::read(s.central_root().join("src/x")).unwrap(),
+            b"concurrent edit"
+        );
+        assert_eq!(
+            m.meta(&p(P)).unwrap().unwrap().content_hash(),
+            hash_bytes(b"concurrent edit")
+        );
+        assert!(
+            !s.central_root().join(".arborsync-tmp/displaced").exists(),
+            "displaced/ must be clean after quarantine"
+        );
+        let retained_hits = find_bytes_under(
+            &s.central_root().join(".arborsync-tmp/retained"),
+            b"another edit",
+        );
+        assert!(
+            !retained_hits.is_empty(),
+            "second crash during restore MUST preserve `b\"another edit\"` in retained/"
+        );
+    }
+
+    // A subsequent restart keeps BOTH versions intact.
+    let (_store, m) = open_persistent_master(&s, &cfg_path);
+    assert_eq!(
+        fs::read(s.central_root().join("src/x")).unwrap(),
+        b"concurrent edit"
+    );
+    assert_eq!(
+        m.meta(&p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"concurrent edit")
+    );
+    let retained_hits = find_bytes_under(
+        &s.central_root().join(".arborsync-tmp/retained"),
+        b"another edit",
+    );
+    assert!(!retained_hits.is_empty());
+}
+
+#[test]
+fn retained_conflict_does_not_resurrect_subsequent_delete() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    use arborsync_core::MutationId;
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        m.sub_alice();
+        let v1_meta = m.seed_file(ALICE, "src", P, b"v1");
+
+        let live = s.central_root().join("src/x");
+        fs::write(&live, b"incoming").unwrap();
+        let md_before = fs::symlink_metadata(&live).unwrap();
+        let incoming_meta = arborsync_core::meta::observe_path(&live)
+            .unwrap()
+            .into_present()
+            .unwrap()
+            .into_inner();
+        plant_master_displaced_v2(
+            &s.central_root(),
+            "disp-retain-no-resurrect",
+            MutationId::random(),
+            "disp-retain-no-resurrect.entry",
+            b"concurrent edit",
+            p(P),
+            Some((md_before.dev(), md_before.ino())),
+            Some(incoming_meta),
+            Some(v1_meta),
+        );
+        // External writer edits `src/x` in place after crash (`b"another edit"` != `b"incoming"`).
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&live)
+                .unwrap();
+            f.write_all(b"another edit").unwrap();
+            f.sync_all().unwrap();
+        }
+        let md_after = fs::symlink_metadata(&live).unwrap();
+        assert_eq!(
+            (md_before.dev(), md_before.ino()),
+            (md_after.dev(), md_after.ino())
+        );
+    }
+
+    // Restart #1: `b"concurrent edit"` is quarantined into `.arborsync-tmp/retained/`,
+    // `displaced/` becomes clean, and Alice subsequently performs a valid CAS delete of `/src/x`.
+    {
+        let (_store, mut m) = open_persistent_master(&s, &cfg_path);
+        assert_eq!(
+            fs::read(s.central_root().join("src/x")).unwrap(),
+            b"another edit"
+        );
+        assert!(
+            !s.central_root().join(".arborsync-tmp/displaced").exists(),
+            "displaced/ must be cleared once conflict is quarantined into retained/"
+        );
+        assert!(
+            !find_bytes_under(
+                &s.central_root().join(".arborsync-tmp/retained"),
+                b"concurrent edit",
+            )
+            .is_empty(),
+            "displaced conflict must be quarantined in retained/"
+        );
+
+        m.sub_alice();
+        let cur_meta = m.meta(&p(P)).unwrap().expect("/src/x should be indexed");
+        assert_eq!(cur_meta.content_hash(), hash_bytes(b"another edit"));
+        m.expect_cas_accept(ALICE, delete_msg("src", P, file_node(&cur_meta)));
+        assert!(!s.central_root().join("src/x").exists());
+        assert_eq!(m.meta(&p(P)).unwrap(), None);
+    }
+
+    // Restart #2: `/src/x` MUST stay deleted (NEVER resurrected from the retained conflict),
+    // while `b"concurrent edit"` remains safely preserved in `.arborsync-tmp/retained/`.
+    let (_store, m) = open_persistent_master(&s, &cfg_path);
+    assert!(
+        !s.central_root().join("src/x").exists(),
+        "retained conflict MUST NEVER resurrect a subsequently deleted file"
+    );
+    assert_eq!(m.meta(&p(P)).unwrap(), None);
+    let retained_hits = find_bytes_under(
+        &s.central_root().join(".arborsync-tmp/retained"),
+        b"concurrent edit",
+    );
+    assert!(
+        !retained_hits.is_empty(),
+        "quarantined conflict in retained/ must remain preserved across restarts"
+    );
 }
 
 #[test]

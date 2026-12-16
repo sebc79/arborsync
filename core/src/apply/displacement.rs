@@ -16,22 +16,31 @@ use super::filesystem::{
     StableObservation, WidenParentGuard, exchange_with_dir_widen, is_exists_err,
     make_dir_owner_rwx, observe_path_once_stable, observe_path_stable, open_dir_nofollow,
     open_new_nofollow, read_dir_names_fd, remove_path_tree, rename_noreplace_with_dir_widen,
-    rename_with_dir_widen, sync_dir, tmp_path, unique_tmp_name, widen_parent,
+    rename_with_dir_widen, sync_dir, sync_parent, tmp_path, unique_tmp_name, widen_parent,
 };
+use super::recovery::{RootRole, quarantine_displaced_entry};
 use super::rollback::{
     RollbackPlan, TargetIdentity, execute_rollback, rollback_io, rollback_target_changed,
 };
 use super::staging::{StagedEntry, TempFile};
 use super::{ApplyError, ExpectedEntry, RollbackError, at};
 
-/// Subdirectory inside `{root}/.arborsync-tmp/` holding crash-recoverable
-/// displaced entries alongside their durable `.record` metadata files.
+/// Subdirectory inside `{root}/.arborsync-tmp/` (Bucket B) holding active
+/// pending crash-recoverable displaced entries alongside their durable `.record`
+/// metadata files.
 pub(super) const DISPLACED_SUBDIR: &str = "displaced";
+/// Subdirectory inside `{root}/.arborsync-tmp/` (Bucket C on Master) holding
+/// quarantined conflict entries that are NEVER wiped by startup and NEVER
+/// auto-restored into the live tree.
+pub(super) const RETAINED_SUBDIR: &str = "retained";
 const DISPLACED_RECORD_VERSION_V1: u8 = 1;
 const DISPLACED_RECORD_VERSION: u8 = 2;
 
 /// Crash-recovery disposition recorded durably alongside a displaced entry in
 /// `{root}/.arborsync-tmp/displaced/` *before* the live entry is displaced.
+///
+/// NOTE: Enum variant order is part of the on-disk bincode wire format for v1
+/// and v2 `.record` files. New variants MUST ONLY be appended at the end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum DisplacedDisposition {
     /// Slave steady-state mutation (sidecars enabled): on crash recovery,
@@ -44,11 +53,45 @@ pub(crate) enum DisplacedDisposition {
     /// `restore.rs`, etc.): lives in disposable `.arborsync-tmp/` with no
     /// durable `.record`, and may be cleaned up on `Drop` unless rollback failed.
     DisposableTrash,
+    /// Rollback isolation check: isolated target entry moved into Bucket B
+    /// (`displaced/`) while rollback verifies whether it still matches our
+    /// installed `staged_meta` or holds a concurrent user modification.
+    RollbackCheck {
+        canonical_path: Option<CanonicalPath>,
+    },
 }
 
 impl DisplacedDisposition {
-    fn is_recoverable(&self) -> bool {
+    pub(super) fn is_recoverable(&self) -> bool {
         !matches!(self, Self::DisposableTrash)
+    }
+
+    pub(super) fn rollback_check(&self) -> Self {
+        match self {
+            Self::PreserveAsConflict { canonical_path } => Self::RollbackCheck {
+                canonical_path: Some(canonical_path.clone()),
+            },
+            Self::RollbackCheck { canonical_path } => Self::RollbackCheck {
+                canonical_path: canonical_path.clone(),
+            },
+            Self::RestoreIfMissing | Self::DisposableTrash => Self::RollbackCheck {
+                canonical_path: None,
+            },
+        }
+    }
+
+    pub(super) fn infer_role(&self) -> RootRole {
+        match self {
+            Self::PreserveAsConflict { .. }
+            | Self::RollbackCheck {
+                canonical_path: Some(_),
+            } => RootRole::Slave,
+            Self::RestoreIfMissing
+            | Self::DisposableTrash
+            | Self::RollbackCheck {
+                canonical_path: None,
+            } => RootRole::Master,
+        }
     }
 }
 
@@ -196,6 +239,14 @@ impl DisplacedEntry {
         self.orig_dir_mode
     }
 
+    pub(super) fn disposition(&self) -> &DisplacedDisposition {
+        &self.disposition
+    }
+
+    pub(super) fn has_record(&self) -> bool {
+        self.record_path.is_some()
+    }
+
     pub(crate) fn mutation_id(&self) -> Option<MutationId> {
         self.record.as_ref().map(|r| r.mutation_id)
     }
@@ -204,29 +255,147 @@ impl DisplacedEntry {
         fs::symlink_metadata(&self.entry_path).is_ok_and(|md| md.file_type().is_dir())
     }
 
-    /// Restore this displaced entry back to an absent `target` via atomic
-    /// `rename_noreplace`. On `EEXIST` or I/O error, retains the displaced entry
-    /// on disk and returns a descriptive [`RollbackError`].
-    pub(super) fn restore_noreplace_or_retain(
+    /// Promote a Bucket A (`DisposableTrash`) entry into Bucket B (`displaced/`)
+    /// with a durable `RollbackCheck` `.record` *before* swapping a live target
+    /// into its slot during rollback. This ensures a crash mid-swap never leaves
+    /// an in-place user edit inside wipeable Bucket A staging.
+    pub(super) fn promote_to_displaced_for_rollback(
         &mut self,
+        target_rel: &CanonicalPath,
+        expected_id: &TargetIdentity,
+    ) -> Result<(), ApplyError> {
+        if self.record_path.is_some() {
+            return Ok(());
+        }
+        let dir = displaced_dir_for(&self.root);
+        fs::create_dir_all(&dir).map_err(at(&dir))?;
+        let id = unique_tmp_name("disp-rb-");
+        let entry_name = format!("{id}.entry");
+        let dst = dir.join(&entry_name);
+        let rec_path = dir.join(format!("{id}.record"));
+        let rb_disposition = self.disposition.rollback_check();
+        let record = DisplacedRecord {
+            version: DISPLACED_RECORD_VERSION,
+            mutation_id: MutationId::random(),
+            entry_name,
+            target_rel: target_rel.clone(),
+            orig_dir_mode: self.orig_dir_mode,
+            staged_ino: Some(expected_id.dev_ino()),
+            staged_meta: expected_id.expected_file_meta(),
+            expected_previous: None,
+            disposition: rb_disposition.clone(),
+        };
+        write_displaced_record(&dir, &rec_path, &record)?;
+        match rename_with_dir_widen(&self.entry_path, &dst) {
+            Ok(widened_orig) => {
+                if self.orig_dir_mode.is_none() {
+                    if let Some(orig) = widened_orig {
+                        self.orig_dir_mode = Some(orig);
+                    }
+                }
+                self.entry_path = dst;
+                self.record_path = Some(rec_path);
+                self.record = Some(Box::new(record));
+                self.disposition = rb_disposition;
+                if let Some(mode) = self.orig_dir_mode {
+                    self.update_record_orig_dir_mode(mode);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&rec_path);
+                let _ = fs::remove_dir(&dir);
+                Err(err)
+            }
+        }
+    }
+
+    /// Move this displaced entry durably into Bucket C (`.arborsync-conflicts/`
+    /// on Slave, `.arborsync-tmp/retained/` on Master) and delete its pending
+    /// `.record` from Bucket B (`displaced/`).
+    ///
+    /// If quarantining fails with an I/O error, retains the entry intact on disk
+    /// (never discarding user data) and returns its existing path.
+    pub(super) fn quarantine_or_retain(mut self, reason: &str) -> PathBuf {
+        let role = self.disposition.infer_role();
+        let entry_name = self
+            .record
+            .as_ref()
+            .map(|r| r.entry_name.clone())
+            .or_else(|| {
+                self.entry_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| format!("{}.entry", unique_tmp_name("retained-")));
+        let target_rel = self
+            .record
+            .as_ref()
+            .map(|r| r.target_rel.clone())
+            .unwrap_or_else(CanonicalPath::root);
+        let mutation_id = self.record.as_ref().map(|r| r.mutation_id);
+        let displaced_dir = self
+            .record_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| displaced_dir_for(&self.root));
+
+        match quarantine_displaced_entry(
+            &self.root,
+            &displaced_dir,
+            self.record_path.as_deref(),
+            &self.entry_path,
+            &entry_name,
+            &target_rel,
+            mutation_id,
+            &self.disposition,
+            role,
+            reason,
+        ) {
+            Ok(quarantined_path) => {
+                let _ = fs::remove_dir(&displaced_dir);
+                let _ = fs::remove_dir(self.root.join(RESERVED_TMP));
+                self.retained = false;
+                self.record_path = None;
+                self.entry_path.clear();
+                quarantined_path
+            }
+            Err(err) => {
+                log::error!(
+                    "failed to quarantine displaced entry {} ({reason}): {err}; retaining in place",
+                    self.entry_path.display()
+                );
+                self.retain_on_disk()
+            }
+        }
+    }
+
+    /// Restore this displaced entry back to an absent `target` via atomic
+    /// `rename_noreplace`. On `EEXIST` or I/O error, durably quarantines the
+    /// displaced entry into Bucket C (falling back to retaining it on disk if
+    /// quarantine fails) and returns a descriptive [`RollbackError`].
+    pub(super) fn restore_noreplace_or_quarantine(
+        mut self,
         target: &Path,
     ) -> Result<(), RollbackError> {
         let is_dir = self.is_dir();
         match rename_noreplace_with_dir_widen(&self.entry_path, target, is_dir) {
-            Ok(_) => {
-                if let Some(orig_mode) = self.orig_dir_mode {
+            Ok(widened_orig) => {
+                if let Some(orig_mode) = self.orig_dir_mode.or(widened_orig) {
                     let _ = fs::set_permissions(target, Permissions::from_mode(orig_mode & 0o7777));
                 }
+                let _ = sync_parent(target, None);
                 self.mark_restored();
                 Ok(())
             }
             Err(err) if is_exists_err(&err) => {
-                let retained = self.retain_on_disk();
-                Err(rollback_target_changed(target.to_path_buf(), Some(retained)))
+                let kept = self.quarantine_or_retain("target already exists during restore");
+                Err(rollback_target_changed(target.to_path_buf(), Some(kept)))
             }
             Err(err) => {
-                let retained = self.retain_on_disk();
-                Err(rollback_io(target.to_path_buf(), err, Some(retained)))
+                let kept = self.quarantine_or_retain(&format!("restore failed: {err}"));
+                Err(rollback_io(target.to_path_buf(), err, Some(kept)))
             }
         }
     }
@@ -317,11 +486,12 @@ impl DisplacedEntry {
             .record_path
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        if let Err(err) = self.clear_record_file(false) {
+        if let Err(err) = self.clear_record_file(true) {
             log::warn!("failed to remove restored displaced record: {err}");
         }
         if let Some(dir) = displaced_dir {
             let _ = fs::remove_dir(dir);
+            let _ = fs::remove_dir(self.root.join(RESERVED_TMP));
         }
         self.retained = false;
         self.entry_path.clear();
@@ -348,6 +518,7 @@ impl DisplacedEntry {
         self.clear_record_file(has_record)?;
         if let Some(dir) = displaced_dir {
             let _ = fs::remove_dir(dir);
+            let _ = fs::remove_dir(self.root.join(RESERVED_TMP));
         }
         Ok(())
     }
@@ -399,6 +570,10 @@ impl Drop for DisplacedEntry {
 
 pub(super) fn displaced_dir_for(root: &Path) -> PathBuf {
     root.join(RESERVED_TMP).join(DISPLACED_SUBDIR)
+}
+
+pub(super) fn retained_dir_for(root: &Path) -> PathBuf {
+    root.join(RESERVED_TMP).join(RETAINED_SUBDIR)
 }
 
 fn write_displaced_record(

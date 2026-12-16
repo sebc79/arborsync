@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use crate::hash::ContentHash;
 use crate::meta::{self, EntryKind};
-use crate::path::{CanonicalPath, conflict_sidecar_path, conflict_sidecar_path_raw};
+use crate::path::{
+    CanonicalPath, RESERVED_CONFLICTS, conflict_sidecar_path, conflict_sidecar_path_raw,
+};
 
 use super::filesystem::{
     create_dir_all_with_mode, open_new_nofollow, open_nofollow_nonblock, sync_parent,
@@ -80,23 +82,23 @@ pub(super) fn rescue_displaced_to_conflicts(
     root: &Path,
     canonical_path: &CanonicalPath,
     entry_path: &Path,
-) -> Result<(), ApplyError> {
+) -> Result<PathBuf, ApplyError> {
     let md = fs::symlink_metadata(entry_path).map_err(at(entry_path))?;
     let ft = md.file_type();
     if ft.is_symlink() {
-        write_sidecar_hashed(entry_path, EntryKind::Symlink, |hash| {
+        let (sidecar, _) = write_sidecar_hashed(entry_path, EntryKind::Symlink, |hash| {
             conflict_sidecar_path(root, canonical_path, hash)
         })?;
-        return Ok(());
+        return Ok(sidecar);
     }
     if ft.is_file() {
-        write_sidecar_hashed(entry_path, EntryKind::File, |hash| {
+        let (sidecar, _) = write_sidecar_hashed(entry_path, EntryKind::File, |hash| {
             conflict_sidecar_path(root, canonical_path, hash)
         })?;
-        return Ok(());
+        return Ok(sidecar);
     }
     if ft.is_dir() {
-        return walk_raw_dir_tree(
+        walk_raw_dir_tree(
             entry_path,
             canonical_path,
             false,
@@ -135,13 +137,14 @@ pub(super) fn rescue_displaced_to_conflicts(
                 }
                 Ok(false)
             },
-        );
+        )?;
+        return Ok(root.join(RESERVED_CONFLICTS));
     }
     log::warn!(
         "skipping special displaced entry {} during conflict rescue",
         entry_path.display()
     );
-    Ok(())
+    Ok(root.join(RESERVED_CONFLICTS))
 }
 
 #[cfg(test)]

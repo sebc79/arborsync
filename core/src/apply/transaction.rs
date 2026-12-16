@@ -642,10 +642,18 @@ impl PreparedMutation {
             action,
         } = self;
         match action {
-            PreparedAction::CreateDir { meta } => apply_create_dir(&root, target, meta, defer),
-            PreparedAction::CreateLeaf { staged, staged_id } => {
-                apply_create_leaf(&root, target, staged, staged_id, defer)
+            PreparedAction::CreateDir { meta } => {
+                apply_create_dir(&root, &target_rel, target, meta, &disposition, defer)
             }
+            PreparedAction::CreateLeaf { staged, staged_id } => apply_create_leaf(
+                &root,
+                &target_rel,
+                target,
+                staged,
+                staged_id,
+                &disposition,
+                defer,
+            ),
             PreparedAction::MetaInPlace { meta, expected } => {
                 apply_meta_in_place(&target, &meta, expected.as_ref())
             }
@@ -768,8 +776,10 @@ fn ensure_mutation_parents(
 
 fn apply_create_dir(
     root: &Path,
+    target_rel: &CanonicalPath,
     target: PathBuf,
     meta: FileMetadata,
+    disposition: &DisplacedDisposition,
     mut defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
     let created_parents = match ensure_mutation_parents(&target, defer.as_deref_mut(), false)? {
@@ -790,7 +800,9 @@ fn apply_create_dir(
                 displaced: None,
                 rollback: RollbackPlan::RemoveCreated {
                     root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
                     target: target.clone(),
+                    disposition: disposition.clone(),
                     installed,
                     created_parents,
                 },
@@ -815,9 +827,11 @@ fn apply_create_dir(
 
 fn apply_create_leaf(
     root: &Path,
+    target_rel: &CanonicalPath,
     target: PathBuf,
     mut staged: StagedEntry,
     staged_id: TargetIdentity,
+    disposition: &DisplacedDisposition,
     mut defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
     let created_parents = match ensure_mutation_parents(&target, defer.as_deref_mut(), false)? {
@@ -838,7 +852,9 @@ fn apply_create_leaf(
                 displaced: None,
                 rollback: RollbackPlan::RemoveCreated {
                     root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
                     target: target.clone(),
+                    disposition: disposition.clone(),
                     installed: staged_id,
                     created_parents,
                 },
@@ -893,6 +909,7 @@ fn apply_replace(
             let applied = AppliedMutation {
                 displaced: Some(displaced),
                 rollback: RollbackPlan::RestoreDisplaced {
+                    target_rel: target_rel.clone(),
                     target: target.clone(),
                     installed: Some(installed),
                 },
@@ -941,7 +958,7 @@ fn apply_replace(
                 let (_, actual_staged_meta) =
                     TargetIdentity::for_staged(staged.path(), &new_meta)
                         .map_err(at(staged.path()))?;
-                let Some(mut displaced) = move_to_displaced_with_record(
+                let Some(displaced) = move_to_displaced_with_record(
                     &target,
                     root,
                     target_rel,
@@ -959,6 +976,7 @@ fn apply_replace(
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
                             rollback: RollbackPlan::RestoreDisplaced {
+                                target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(staged_id),
                             },
@@ -967,11 +985,13 @@ fn apply_replace(
                         finish_applied(&target, dir_meta, defer, applied)
                     }
                     Err(err) if is_exists_err(&err) => {
-                        displaced.retain_on_disk();
+                        let _ = displaced.quarantine_or_retain(
+                            "target appeared before fallback replace installed staged entry",
+                        );
                         Ok(TxOutcome::Diverged(observe_for_divergence(&target)?))
                     }
                     Err(err) => {
-                        let _ = displaced.restore_noreplace_or_retain(&target);
+                        let _ = displaced.restore_noreplace_or_quarantine(&target);
                         Err(at(&target)(err))
                     }
                 }
@@ -1034,6 +1054,7 @@ fn apply_remove(
     let applied = AppliedMutation {
         displaced: Some(displaced),
         rollback: RollbackPlan::RestoreDisplaced {
+            target_rel: target_rel.clone(),
             target: target.clone(),
             installed: None,
         },
@@ -1069,6 +1090,7 @@ fn install_over_moved_displaced(
             let applied = AppliedMutation {
                 displaced,
                 rollback: RollbackPlan::RestoreDisplaced {
+                    target_rel: target_rel.clone(),
                     target: target.clone(),
                     installed: Some(staged_id),
                 },
@@ -1077,8 +1099,8 @@ fn install_over_moved_displaced(
             finish_applied(&target, dir_meta, defer, applied)
         }
         Err(err) => {
-            if let Some(mut d) = displaced {
-                let _ = d.restore_noreplace_or_retain(&target);
+            if let Some(d) = displaced {
+                let _ = d.restore_noreplace_or_quarantine(&target);
             }
             Err(at(&target)(err))
         }
@@ -1139,6 +1161,7 @@ fn apply_force_install_dir(
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
                             rollback: RollbackPlan::RestoreDisplaced {
+                                target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(installed),
                             },
@@ -1181,7 +1204,9 @@ fn apply_force_install_dir(
                             displaced: None,
                             rollback: RollbackPlan::RemoveCreated {
                                 root: root.to_path_buf(),
+                                target_rel: target_rel.clone(),
                                 target: target.clone(),
+                                disposition: disposition.clone(),
                                 installed,
                                 created_parents,
                             },
@@ -1238,7 +1263,9 @@ fn apply_force_install_leaf(
                     displaced: None,
                     rollback: RollbackPlan::RemoveCreated {
                         root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
                         target: target.clone(),
+                        disposition: disposition.clone(),
                         installed: staged_id,
                         created_parents,
                     },
@@ -1263,6 +1290,7 @@ fn apply_force_install_leaf(
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
                             rollback: RollbackPlan::RestoreDisplaced {
+                                target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(installed),
                             },
@@ -1368,6 +1396,7 @@ fn apply_force_remove(
     let applied = AppliedMutation {
         displaced: Some(displaced),
         rollback: RollbackPlan::RestoreDisplaced {
+            target_rel: target_rel.clone(),
             target: target.clone(),
             installed: None,
         },
@@ -1617,8 +1646,8 @@ impl PreparedRename {
         let widened_dir_mode = match moved {
             Ok(widened) => widened,
             Err(err) => {
-                if let Some(mut d) = displaced {
-                    let _ = d.restore_noreplace_or_retain(&to_host);
+                if let Some(d) = displaced {
+                    let _ = d.restore_noreplace_or_quarantine(&to_host);
                 }
                 cleanup_empty_parents(&created_parents);
                 if !overwrite_to && is_exists_err(&err) {
