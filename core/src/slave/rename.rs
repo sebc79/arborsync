@@ -13,7 +13,8 @@ use super::operations::DirCasBasis;
 use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
 use super::{
-    RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, decide_rename, is_reserved,
+    RemoveOutcome, RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep,
+    append_step_messages, decide_rename, is_reserved,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,8 +142,15 @@ impl Slave {
                 } else {
                     SidecarPolicy::IfChangedFrom(last_synced_from_content)
                 };
-                self.remove_path_with_policy(&checkout_id, &from, from_policy)?;
-                self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)
+                let from_removed =
+                    self.remove_path_with_policy(&checkout_id, &from, from_policy)?;
+                let step =
+                    self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)?;
+                if from_removed == RemoveOutcome::Diverged {
+                    let pumped = self.pump_outbound_to_pending()?;
+                    return Ok(append_step_messages(step, pumped));
+                }
+                Ok(step)
             }
         }
     }
@@ -225,11 +233,7 @@ impl Slave {
                 (committed, missing_ancestors)
             }
             Ok(apply::CommitOutcome::Diverged) => {
-                self.outbound
-                    .mark_dirty(checkout_id, from.clone(), DirtyMode::RECONCILE);
-                self.outbound
-                    .mark_dirty(checkout_id, to.clone(), DirtyMode::RECONCILE);
-                self.clear_convergence_cache(checkout_id);
+                self.on_commit_diverged(checkout_id, &[from, to]);
                 return Ok(ApplyRenameOutcome::CommitDiverged);
             }
             Err(err) => return Err(err.into_error_logged("slave rename")),

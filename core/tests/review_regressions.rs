@@ -7520,3 +7520,660 @@ fn slave_old_failures_do_not_cancel_reused_inbound_transfer() {
         )
     ));
 }
+
+#[test]
+fn chmod_during_sidecar() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let h = host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::set_permissions(&h, fs::Permissions::from_mode(0o700)).unwrap();
+    });
+    let reply = a.send(announce("src", P, dir_meta(), None));
+    t.join().unwrap();
+
+    let md = fs::symlink_metadata(&host).unwrap();
+    assert!(md.file_type().is_dir(), "installed directory must remain on disk");
+    assert_eq!(
+        md.mode() & 0o777,
+        0o700,
+        "concurrent 0o700 chmod must survive on disk"
+    );
+
+    let index = a.meta("src", &p(P)).unwrap();
+    assert!(
+        index.as_ref().is_none_or(|m| (m.mode() & 0o777) != 0o755),
+        "index must not hold stale 0o755 mode: {index:?} (reply={reply:?})"
+    );
+    assert_eq!(
+        index.as_ref().map(|m| m.mode() & 0o777),
+        Some(0o700),
+        "reconciled index should reflect live 0o700 mode: {index:?}"
+    );
+    assert!(
+        a.last_synced("src", &p(P)).unwrap().is_none(),
+        "diverged dir must not commit last_synced"
+    );
+    assert!(
+        reply.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis: None, .. }
+                if path == &p(P) && new.is_dir() && (new.mode() & 0o777) == 0o700
+        )),
+        "expected FileAnnounce for 0o700 dir: {reply:?}"
+    );
+    assert!(
+        !a.local("src").join(".arborsync-tmp/displaced").exists(),
+        ".arborsync-tmp/displaced must be clean"
+    );
+
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        conflict_entries.len(),
+        1,
+        "expected 1 conflict sidecar: {conflict_entries:?}"
+    );
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+}
+
+#[test]
+fn same_stat_during_sidecar() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let incoming = b"incoming-master-file";
+    let user_bytes = vec![65u8; incoming.len()];
+    assert_ne!(user_bytes.as_slice(), incoming);
+
+    let sig_req = a.send(announce("src", P, file_meta(incoming), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id, .. }] = sig_req.as_slice() else {
+        panic!("expected SignatureRequest for incoming file, got {sig_req:?}");
+    };
+    let id = *id;
+
+    let h = host.clone();
+    let r = root.clone();
+    let u = user_bytes.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let orig_md = fs::symlink_metadata(&h).unwrap();
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&orig_md);
+        fs::write(&h, &u).unwrap();
+        filetime::set_file_mtime(&h, orig_mtime).unwrap();
+    });
+    let _reply = a
+        .apply_bulk(whole_header_id(id, "src", P, incoming), incoming)
+        .unwrap();
+    t.join().unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), user_bytes);
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        None,
+        "index must not commit incoming hash after same-stat in-place overwrite"
+    );
+    assert!(
+        a.last_synced("src", &p(P)).unwrap().is_none(),
+        "last_synced must stay None after same-stat divergence"
+    );
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        conflict_entries.len(),
+        1,
+        "expected 1 conflict sidecar: {conflict_entries:?}"
+    );
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        announced.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis: None, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(&user_bytes)
+        )),
+        "drain_hashes must announce user's new bytes: {announced:?}"
+    );
+    let indexed = a.meta("src", &p(P)).unwrap().expect("user bytes indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(&user_bytes));
+    assert_ne!(indexed.content_hash(), hash_bytes(incoming));
+
+    // A subsequent rescan must NOT retain incoming's hash either.
+    let _ = a.rescan("src").unwrap();
+    let rescanned = a.meta("src", &p(P)).unwrap().expect("rescanned meta");
+    assert_eq!(rescanned.content_hash(), hash_bytes(&user_bytes));
+    assert_ne!(rescanned.content_hash(), hash_bytes(incoming));
+    assert!(a.last_synced("src", &p(P)).unwrap().is_none());
+}
+
+#[test]
+fn recreate_during_delete() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let h = host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::write(&h, b"recreated during delete").unwrap();
+    });
+    let mut emitted = a.send(delete_msg("src", P, file_node(&old)));
+    t.join().unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), b"recreated during delete");
+    assert_eq!(a.meta("src", &p(P)).unwrap(), None);
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), None);
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        conflict_entries.len(),
+        1,
+        "expected 1 conflict sidecar: {conflict_entries:?}"
+    );
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+
+    emitted.extend(a.drain_hashes().unwrap());
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis: None, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"recreated during delete")
+        )),
+        "expected FileAnnounce for recreated /src/x: {emitted:?}"
+    );
+    let indexed = a.meta("src", &p(P)).unwrap().expect("recreated file indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"recreated during delete"));
+}
+
+#[test]
+fn diverged_back_to_old_stat() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old_bytes = b"old user file";
+    let new_bytes = b"new user file";
+    assert_eq!(old_bytes.len(), new_bytes.len());
+
+    let old = a.seed_remote_file("src", P, old_bytes);
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    let old_md = fs::symlink_metadata(&host).unwrap();
+    let old_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+    let old_mode = old_md.mode() & 0o777;
+
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let incoming = b"incoming-remote-version";
+    let sig_req = a.send(announce(
+        "src",
+        P,
+        file_meta(incoming),
+        Some(file_node(&old)),
+    ));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id, .. }] = sig_req.as_slice() else {
+        panic!("expected SignatureRequest, got {sig_req:?}");
+    };
+    let id = *id;
+
+    let h = host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_file(&h).unwrap();
+        fs::write(&h, new_bytes).unwrap();
+        fs::set_permissions(&h, fs::Permissions::from_mode(old_mode)).unwrap();
+        filetime::set_file_mtime(&h, old_mtime).unwrap();
+    });
+    let _reply = a
+        .apply_bulk(whole_header_id(id, "src", P, incoming), incoming)
+        .unwrap();
+    t.join().unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), new_bytes);
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        Some(old.clone()),
+        "diverged apply must leave prior indexed row untouched until forced rehash runs"
+    );
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(file_node(&old)));
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    let expected_new = file_meta(new_bytes);
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        announced.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P) && new == &expected_new && *basis == Some(file_node(&old))
+        )),
+        "drain_hashes must force-rehash even when stat matches old row: {announced:?}"
+    );
+    assert_eq!(a.meta("src", &p(P)).unwrap(), Some(expected_new));
+}
+
+#[test]
+fn recreate_same_bytes_during_delete_of_synced_file() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    let old_md = fs::symlink_metadata(&host).unwrap();
+    let old_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+    let old_mode = old_md.mode() & 0o777;
+
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let h = host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::write(&h, b"old").unwrap();
+        fs::set_permissions(&h, fs::Permissions::from_mode(old_mode)).unwrap();
+        filetime::set_file_mtime(&h, old_mtime).unwrap();
+    });
+    let mut emitted = a.send(delete_msg("src", P, file_node(&old)));
+    t.join().unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), b"old");
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        None,
+        "on_delete divergence must clear stale indexed row"
+    );
+    assert_eq!(
+        a.last_synced("src", &p(P)).unwrap(),
+        None,
+        "on_delete divergence must clear stale last_synced row"
+    );
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        conflict_entries.len(),
+        1,
+        "expected 1 conflict sidecar: {conflict_entries:?}"
+    );
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+
+    emitted.extend(a.drain_hashes().unwrap());
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis: None, .. }
+                if path == &p(P) && new == &old
+        )),
+        "recreated file with identical bytes & mtime must still announce with basis=None: {emitted:?}"
+    );
+    assert_eq!(a.meta("src", &p(P)).unwrap(), Some(old));
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), None);
+}
+
+#[test]
+fn rename_source_recreated_and_dest_chmod_during_sidecar() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use arborsync_core::protocol::TransferId;
+
+    // Part A: incoming FileRename (from -> to) displaces a 16MB file at `to`;
+    // during sidecar copy, concurrent thread recreates `from` (even with the
+    // exact same size, mode, and mtime as original `from`).
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let orig_bytes = b"orig-from-123";
+        let recreated_bytes = b"new--from-999";
+        assert_eq!(orig_bytes.len(), recreated_bytes.len());
+
+        let from_meta = a.seed_remote_file("src", "/src/from", orig_bytes);
+        let root = a.local("src").to_path_buf();
+        let from_host = root.join("from");
+        let to_host = root.join("to");
+        let orig_md = fs::symlink_metadata(&from_host).unwrap();
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&orig_md);
+        let orig_mode = orig_md.mode() & 0o777;
+
+        fs::File::create(&to_host)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+
+        let from_h = from_host.clone();
+        let r = root.clone();
+        let t = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !r.join(".arborsync-conflicts/src").exists() {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            fs::write(&from_h, recreated_bytes).unwrap();
+            fs::set_permissions(&from_h, fs::Permissions::from_mode(orig_mode)).unwrap();
+            filetime::set_file_mtime(&from_h, orig_mtime).unwrap();
+        });
+        let mut emitted = a.send(ProtocolMessage::Rename {
+            transfer_id: TransferId::NONE,
+            checkout_id: "src".into(),
+            from: p("/src/from"),
+            to: p("/src/to"),
+            from_basis: file_node(&from_meta),
+            to_new: from_meta.clone(),
+        });
+        t.join().unwrap();
+
+        assert_eq!(
+            fs::read(&from_host).unwrap(),
+            recreated_bytes,
+            "recreated source file must not be clobbered"
+        );
+        assert_eq!(
+            fs::read(&to_host).unwrap(),
+            orig_bytes,
+            "moved destination file must not be clobbered"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/from")).unwrap(),
+            Some(from_meta.clone()),
+            "index must not commit diverged rename on from"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/to")).unwrap(),
+            None,
+            "index must not commit diverged rename on to"
+        );
+        assert_eq!(a.last_synced("src", &p("/src/to")).unwrap(), None);
+        assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+        let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+        let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            conflict_entries.len(),
+            1,
+            "expected 1 conflict sidecar for Part A: {conflict_entries:?}"
+        );
+        assert_eq!(
+            fs::metadata(&conflict_entries[0]).unwrap().len(),
+            16 * 1024 * 1024
+        );
+
+        emitted.extend(a.drain_hashes().unwrap());
+        let expected_from = file_meta(recreated_bytes);
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p("/src/from")
+                        && new == &expected_from
+                        && *basis == Some(file_node(&from_meta))
+            )),
+            "forced rehash must announce recreated /src/from even with matching stat: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis: None, .. }
+                    if path == &p("/src/to") && new.content_hash() == hash_bytes(orig_bytes)
+            )),
+            "forced rehash must announce /src/to: {emitted:?}"
+        );
+        assert_eq!(a.meta("src", &p("/src/from")).unwrap(), Some(expected_from));
+        assert_eq!(
+            a.meta("src", &p("/src/to"))
+                .unwrap()
+                .expect("/src/to indexed")
+                .content_hash(),
+            hash_bytes(orig_bytes)
+        );
+    }
+
+    // Part B: incoming FileRename of a directory (from_dir -> to_dir) displaces
+    // a 16MB file at `to_dir`; during sidecar copy, concurrent thread chmods
+    // `to_dir` to 0o700.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let from_dir_meta = a.seed_remote_dir("src", "/src/from_dir");
+        let root = a.local("src").to_path_buf();
+        let from_dir_host = root.join("from_dir");
+        let to_dir_host = root.join("to_dir");
+
+        fs::File::create(&to_dir_host)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+
+        let to_dir_h = to_dir_host.clone();
+        let r = root.clone();
+        let t = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !r.join(".arborsync-conflicts/src").exists() {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            fs::set_permissions(&to_dir_h, fs::Permissions::from_mode(0o700)).unwrap();
+        });
+        let reply = a.send(ProtocolMessage::Rename {
+            transfer_id: TransferId::NONE,
+            checkout_id: "src".into(),
+            from: p("/src/from_dir"),
+            to: p("/src/to_dir"),
+            from_basis: file_node(&from_dir_meta),
+            to_new: from_dir_meta.clone(),
+        });
+        t.join().unwrap();
+
+        assert!(!from_dir_host.exists());
+        let md = fs::symlink_metadata(&to_dir_host).unwrap();
+        assert!(md.file_type().is_dir(), "to_dir must remain a directory");
+        assert_eq!(
+            md.mode() & 0o777,
+            0o700,
+            "concurrent 0o700 chmod on renamed dir must survive"
+        );
+
+        let to_indexed = a.meta("src", &p("/src/to_dir")).unwrap();
+        assert!(
+            to_indexed
+                .as_ref()
+                .is_none_or(|m| (m.mode() & 0o777) != 0o755),
+            "index must not commit stale 0o755 mode for renamed dir: {to_indexed:?}"
+        );
+        assert_eq!(
+            to_indexed.as_ref().map(|m| m.mode() & 0o777),
+            Some(0o700),
+            "reconciled index should reflect live 0o700 mode: {to_indexed:?}"
+        );
+        assert_eq!(a.last_synced("src", &p("/src/to_dir")).unwrap(), None);
+        assert!(
+            reply.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis: None, .. }
+                    if path == &p("/src/to_dir") && new.is_dir() && (new.mode() & 0o777) == 0o700
+            )),
+            "expected FileAnnounce for 0o700 /src/to_dir: {reply:?}"
+        );
+        assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+        let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+        let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            conflict_entries.len(),
+            1,
+            "expected 1 conflict sidecar for Part B: {conflict_entries:?}"
+        );
+        assert_eq!(
+            fs::metadata(&conflict_entries[0]).unwrap().len(),
+            16 * 1024 * 1024
+        );
+    }
+}
+
+#[test]
+fn recreate_during_walk_drop_local() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use arborsync_core::hash::SubtreeRoot;
+    use arborsync_core::merkle::empty_dir_node;
+    use arborsync_core::recovery::{EpochId, RecoveryEntry, WireRecoveryKind};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let _ = a.send(subscribe_ack_empty("src", "/src"));
+    let _ = a.finish_crawl().unwrap();
+    let old = a.seed_remote_file("src", P, b"old");
+
+    let empty_root = SubtreeRoot::from_bytes(*empty_dir_node().as_bytes());
+    let epoch_id = EpochId::from_bytes([0x42; 16]);
+    let _ = a.send(ProtocolMessage::RecoveryState {
+        entries: vec![RecoveryEntry {
+            prefix: p("/src"),
+            epoch_id,
+            seq: 1,
+            kind: WireRecoveryKind::Sealed {
+                sealed_root: Some(empty_root),
+            },
+        }],
+    });
+
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    let old_md = fs::symlink_metadata(&host).unwrap();
+    let old_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+    let old_mode = old_md.mode() & 0o777;
+
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let h = host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::write(&h, b"old").unwrap();
+        fs::set_permissions(&h, fs::Permissions::from_mode(old_mode)).unwrap();
+        filetime::set_file_mtime(&h, old_mtime).unwrap();
+    });
+    // Under sealed recovery (`TreeAuthority::Restore`), an empty master DirListResponse
+    // for `/src` triggers `WalkAction::DropLocal` on `/src/x`.
+    let reply = a.send(dir_list_resp("src", "/src", None, vec![], false));
+    t.join().unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), b"old");
+    assert_eq!(a.meta("src", &p(P)).unwrap(), None);
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), None);
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+    // Must NOT falsely report convergence to `empty_root` while the recreated
+    // file is pending forced rehash!
+    assert!(
+        !reply.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RecoveryRootReport { root: Some(r), .. } if *r == empty_root
+        )),
+        "must not falsely report empty convergence while recreated file awaits hash: {reply:?}"
+    );
+
+    // `WalkAction::DropLocal` must have pumped outbound immediately so `drain_hashes`
+    // re-indexes the recreated file and emits a non-empty RecoveryRootReport.
+    let drained = a.drain_hashes().unwrap();
+    assert_eq!(a.meta("src", &p(P)).unwrap(), Some(old));
+    assert!(
+        drained.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RecoveryRootReport { path, root: Some(r), .. }
+                if path == &p("/src") && *r != empty_root
+        )),
+        "drain_hashes after WalkAction::DropLocal divergence must report real non-empty root: {drained:?}"
+    );
+}

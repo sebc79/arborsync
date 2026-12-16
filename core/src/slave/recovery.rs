@@ -18,7 +18,7 @@ use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
 use super::reconcile::EnsuredDir;
-use super::{Checkout, Reply, Slave, SlaveError};
+use super::{Checkout, RemoveOutcome, Reply, Slave, SlaveError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutboundMode {
@@ -1035,7 +1035,9 @@ impl Slave {
             e.prefix == *path && matches!(e.kind, WireRecoveryKind::Sealed { sealed_root: None })
         });
         if sealed_absent && *path != central && self.meta(checkout_id, path)?.is_some() {
-            self.drop_local(checkout_id, path)?;
+            if self.drop_local(checkout_id, path)? == RemoveOutcome::Diverged {
+                return Ok(Some(self.pump_and_report()?));
+            }
             self.clear_convergence_cache(checkout_id);
             return Ok(Some(self.maybe_emit_convergence_reports()?));
         }
@@ -1067,8 +1069,10 @@ impl Slave {
         match self.meta(checkout_id, path)? {
             Some(ref m) if m.is_dir() => Ok(EnsuredDir::Ready),
             other => {
-                if other.is_some() {
-                    self.drop_local(checkout_id, path)?;
+                if other.is_some()
+                    && self.drop_local(checkout_id, path)? == RemoveOutcome::Diverged
+                {
+                    return Ok(EnsuredDir::Diverged);
                 }
                 let ensured = self.ensure_local_dir(checkout_id, path)?;
                 self.clear_convergence_cache(checkout_id);

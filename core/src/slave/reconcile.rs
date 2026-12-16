@@ -19,7 +19,7 @@ use crate::storage::CheckoutId;
 
 use super::operations::LockKind;
 use super::outbound::DirtyMode;
-use super::{Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
+use super::{RemoveOutcome, Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EnsuredDir {
@@ -27,7 +27,7 @@ pub(super) enum EnsuredDir {
     Ready,
     /// A concurrent local modification displaced or removed the directory
     /// before index commitment; the index was NOT mutated, safe rollback
-    /// ran, and the path was scheduled for reconciliation.
+    /// ran, and the path was scheduled for forced re-observation.
     Diverged,
 }
 
@@ -461,9 +461,7 @@ impl Slave {
                 (committed, indexed_ancestors)
             }
             Ok(apply::CommitOutcome::Diverged) => {
-                self.outbound
-                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
-                self.clear_convergence_cache(checkout_id);
+                self.on_commit_diverged(checkout_id, &[path]);
                 return Ok(EnsuredDir::Diverged);
             }
             Err(err) => return Err(err.into_error_logged("slave ensure_local_dir")),
@@ -812,8 +810,12 @@ impl Slave {
                 }
                 let master_dir = matches!(master_child, Some(DirChild::Directory { .. }));
                 let slave_dir = matches!(slave_child, Some(DirChild::Directory { .. }));
-                if slave_child.is_some() && master_dir != slave_dir {
-                    self.drop_local(checkout_id, &child_path)?;
+                if slave_child.is_some()
+                    && master_dir != slave_dir
+                    && self.drop_local(checkout_id, &child_path)? == RemoveOutcome::Diverged
+                {
+                    plan.append(self.pump_outbound()?);
+                    return Ok(plan);
                 }
                 if master_dir {
                     match self.ensure_local_dir(checkout_id, &child_path)? {
@@ -822,9 +824,9 @@ impl Slave {
                             plan.send.push(dir_list_request(checkout_id, child_path));
                         }
                         EnsuredDir::Diverged => {
-                            self.clear_convergence_cache(checkout_id);
                             // Do NOT request children for a path that diverged from a directory;
-                            // ensure_local_dir already marked it dirty for reconciliation.
+                            // ensure_local_dir already marked it dirty for forced re-observation
+                            // and cleared the convergence cache.
                             plan.append(self.pump_outbound()?);
                         }
                     }
@@ -855,7 +857,9 @@ impl Slave {
                 }
             }
             WalkAction::DropLocal => {
-                self.drop_local(checkout_id, &child_path)?;
+                if self.drop_local(checkout_id, &child_path)? == RemoveOutcome::Diverged {
+                    plan.append(self.pump_outbound()?);
+                }
                 self.clear_convergence_cache(checkout_id);
             }
             WalkAction::AuthoritativePush => {

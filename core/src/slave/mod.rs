@@ -178,7 +178,17 @@ pub(super) enum InstallOutcome {
     Applied,
     /// Installed entry diverged concurrently before redb commit; index and
     /// `last_synced` were NOT updated, safe rollback preserved the concurrent
-    /// local change, and `path` was marked dirty for reconciliation.
+    /// local change, and `path` was marked dirty for forced re-observation.
+    Diverged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RemoveOutcome {
+    /// Entry verified absent on disk and cleared in redb.
+    Removed,
+    /// A concurrent local creation occupied `path` before redb commit; stale
+    /// index and `last_synced` rows were cleared, safe rollback preserved the
+    /// recreated entry, and `path` was marked dirty for forced re-observation.
     Diverged,
 }
 
@@ -189,7 +199,7 @@ enum ApplyMetaOutcome {
     /// with conflict preservation.
     FallbackToApplyNew,
     /// Installed entry diverged before DB commit; index was NOT updated, safe
-    /// rollback ran, and `path` was marked dirty for reconciliation.
+    /// rollback ran, and `path` was marked dirty for forced re-observation.
     CommitDiverged,
 }
 
@@ -385,6 +395,20 @@ impl Slave {
         self.active_hash_gen.clear();
         self.hashing.clear();
         self.pending_hash.clear();
+    }
+
+    /// Unified handler for [`apply::CommitOutcome::Diverged`] on any slave
+    /// checkout mutation: invalidates any in-flight hash jobs under each
+    /// affected path, forces an uncached observation (`DirtyMode::CHANGED` ->
+    /// `force_rehash = true`), and clears the checkout's convergence cache so
+    /// the next pump / root report immediately reconciles actual disk state.
+    pub(super) fn on_commit_diverged(&mut self, checkout_id: &str, paths: &[&CanonicalPath]) {
+        for path in paths {
+            self.invalidate_hash_prefix(checkout_id, path);
+            self.outbound
+                .mark_dirty(checkout_id, (*path).clone(), DirtyMode::CHANGED);
+        }
+        self.clear_convergence_cache(checkout_id);
     }
 
     pub fn pin_check(&self, peer: [u8; 32]) -> Result<(), Reply> {
@@ -1040,10 +1064,7 @@ impl Slave {
                     }],
                 )
                 .map_err(SlaveError::index)?;
-                self.invalidate_hash_prefix(&checkout_id, &path);
-                self.outbound
-                    .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
-                self.clear_convergence_cache(&checkout_id);
+                self.on_commit_diverged(&checkout_id, &[&path]);
                 return Ok(Reply::Send(self.pump_and_report()?));
             }
             Err(err) => return Err(err.into_error_logged("slave delete")),
@@ -1292,7 +1313,7 @@ impl Slave {
                     }
                     Err(_) => {
                         if target_path != *to {
-                            self.remove_path_with_policy(
+                            let _ = self.remove_path_with_policy(
                                 &checkout_id,
                                 to,
                                 SidecarPolicy::AlwaysIfDiffers,
@@ -1359,7 +1380,7 @@ impl Slave {
             .clear_dirty_for_path(&checkout_id, &target_path, keep_strict_descendants);
         let step = match current {
             None => {
-                self.remove_path_with_policy(
+                let _ = self.remove_path_with_policy(
                     &checkout_id,
                     &target_path,
                     SidecarPolicy::AlwaysIfDiffers,
@@ -1374,20 +1395,7 @@ impl Slave {
             )?,
         };
         let pumped = self.pump_outbound_to_pending()?;
-        if pumped.is_empty() {
-            return Ok(step);
-        }
-        Ok(match step {
-            SlaveStep::Reply(Reply::Send(mut msgs)) => {
-                msgs.extend(pumped);
-                SlaveStep::Reply(Reply::Send(msgs))
-            }
-            SlaveStep::Signature { job, mut also_send } => {
-                also_send.extend(pumped);
-                SlaveStep::Signature { job, also_send }
-            }
-            other => other,
-        })
+        Ok(append_step_messages(step, pumped))
     }
 
     fn settle_outbound_failure(
@@ -1589,9 +1597,7 @@ impl Slave {
                 (committed, missing_ancestors)
             }
             Ok(apply::CommitOutcome::Diverged) => {
-                self.outbound
-                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
-                self.clear_convergence_cache(checkout_id);
+                self.on_commit_diverged(checkout_id, &[path]);
                 return Ok(InstallOutcome::Diverged);
             }
             Err(err) => return Err(err.into_error_logged("slave install")),
@@ -1683,9 +1689,7 @@ impl Slave {
         }) {
             Ok(apply::CommitOutcome::Committed(committed, ())) => committed,
             Ok(apply::CommitOutcome::Diverged) => {
-                self.outbound
-                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
-                self.clear_convergence_cache(checkout_id);
+                self.on_commit_diverged(checkout_id, &[path]);
                 return Ok(ApplyMetaOutcome::CommitDiverged);
             }
             Err(err) => return Err(err.into_error_logged("slave apply_meta")),
@@ -1699,7 +1703,7 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<RemoveOutcome, SlaveError> {
         let agreed = self.last_synced_content(checkout_id, path)?;
         self.remove_path_with_policy(checkout_id, path, SidecarPolicy::IfChangedFrom(agreed))
     }
@@ -1737,7 +1741,7 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
         policy: SidecarPolicy,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<RemoveOutcome, SlaveError> {
         self.outbound.clear_inbound_under(checkout_id, path);
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let disposition = if self.suppress_sidecar(checkout_id, path) {
@@ -1806,17 +1810,14 @@ impl Slave {
                     }],
                 )
                 .map_err(SlaveError::index)?;
-                self.invalidate_hash_prefix(checkout_id, path);
-                self.outbound
-                    .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
-                self.clear_convergence_cache(checkout_id);
-                return Ok(());
+                self.on_commit_diverged(checkout_id, &[path]);
+                return Ok(RemoveOutcome::Diverged);
             }
             Err(err) => return Err(err.into_error_logged("slave remove")),
         };
         self.invalidate_hash_prefix(checkout_id, path);
         committed.reclaim_with_store(&self.store)?;
-        Ok(())
+        Ok(RemoveOutcome::Removed)
     }
 
     pub(super) fn preserve_displaced(
@@ -2096,6 +2097,23 @@ fn reject_resolved_locals(locals: &HashMap<String, PathBuf>) -> Result<(), Slave
 
 fn is_reserved(central: &CanonicalPath, path: &CanonicalPath) -> bool {
     strip_central(central, path).is_ok_and(|relative| relative.has_reserved_root_name())
+}
+
+pub(super) fn append_step_messages(step: SlaveStep, extra: Vec<ProtocolMessage>) -> SlaveStep {
+    if extra.is_empty() {
+        return step;
+    }
+    match step {
+        SlaveStep::Reply(Reply::Send(mut msgs)) => {
+            msgs.extend(extra);
+            SlaveStep::Reply(Reply::Send(msgs))
+        }
+        SlaveStep::Signature { job, mut also_send } => {
+            also_send.extend(extra);
+            SlaveStep::Signature { job, also_send }
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
