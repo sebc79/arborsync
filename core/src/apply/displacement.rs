@@ -401,7 +401,18 @@ impl DisplacedEntry {
                     let kept = self.quarantine_or_retain("target already exists during restore");
                     return Err(rollback_target_changed(target.to_path_buf(), Some(kept)));
                 }
-                Ok(TargetSlotState::Absent { .. }) => {}
+                Ok(TargetSlotState::Absent {
+                    missing_ancestors: true,
+                    ..
+                }) => {
+                    let kept =
+                        self.quarantine_or_retain("target parent directory missing during restore");
+                    return Err(rollback_target_changed(target.to_path_buf(), Some(kept)));
+                }
+                Ok(TargetSlotState::Absent {
+                    missing_ancestors: false,
+                    ..
+                }) => {}
                 Err(err) => {
                     let kept = self.quarantine_or_retain(&format!(
                         "failed to probe target before restore: {err}"

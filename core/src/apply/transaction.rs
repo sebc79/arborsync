@@ -13,10 +13,11 @@ use super::displacement::{
 };
 use super::filesystem::{
     DirSyncBatch, StableObservation, apply_mode_and_mtime, cleanup_empty_parents,
-    create_dir_all_with_mode, dir_is_empty, ensure_parents_for_mutation, file_time,
-    hash_open_file_counted, is_exists_err, is_not_dir_err, is_not_empty_err, mtime_ns_from_md,
-    observe_path_once_stable, rename_noreplace, rename_noreplace_with_dir_widen,
-    restore_entry_meta, set_symlink_mtime, sync_dir, sync_parent, widen_parent,
+    create_dir_all_with_mode, dir_is_empty, dir_is_empty_ignoring_reserved,
+    ensure_parents_for_mutation, file_time, hash_open_file_counted, is_exists_err, is_not_dir_err,
+    is_not_empty_err, mtime_ns_from_md, observe_path_once_stable, rename_noreplace,
+    rename_noreplace_with_dir_widen, restore_entry_meta, set_symlink_mtime, sync_dir, sync_parent,
+    widen_parent,
 };
 use super::recovery::{TargetSlotState, is_obstructed_ancestor_io, probe_target_slot};
 use super::rollback::{RollbackPlan, TargetIdentity, execute_rollback};
@@ -39,17 +40,19 @@ pub(crate) enum RenameOutcome<T> {
     DivergedTo(ObservedEntry),
 }
 
-/// Verified live disk observation of the entry installed by a mutation,
-/// captured via `lstat`-only [`probe_target_slot`] immediately before the
-/// database transaction begins.
+/// Verified live disk observation of a mutation's commit postcondition,
+/// captured via [`ValidatedMutation::verify_postcondition`] immediately before
+/// the database transaction begins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InstalledObservation {
-    /// Mutations that removed a path (no installed entry to verify).
+    /// Verified absent non-root path or empty root (ignoring reserved entries).
     Removed,
-    /// Verified live directory still matching the installed `(dev, ino)`.
+    /// Verified live directory still matching the installed `(dev, ino)`,
+    /// kind, and permission bits.
     Dir(DirMetadata),
     /// Verified live regular file or symlink still matching the installed
-    /// `(dev, ino)`, kind, and `lstat` attributes.
+    /// `(dev, ino)`, kind, `lstat` attributes, and change-indicator / content
+    /// verification.
     Leaf,
 }
 
@@ -169,14 +172,94 @@ enum PostApplyCheck {
     DisplacedExpected { expected: ExpectedEntry },
 }
 
+/// Explicit postcondition that MUST still hold on live disk immediately before
+/// a [`ValidatedMutation`] crosses the database commit boundary, decoupled
+/// from [`RollbackPlan`].
+pub(super) enum CommitPostcondition {
+    /// Regular file or symlink installed/modified at non-root `target_rel`.
+    LeafInstalled {
+        root: PathBuf,
+        target_rel: CanonicalPath,
+        installed: TargetIdentity,
+    },
+    /// Directory installed/modified at `target_rel` (may be root `"/"`).
+    DirInstalled {
+        root: PathBuf,
+        target_rel: CanonicalPath,
+        installed: TargetIdentity,
+    },
+    /// Non-root `target_rel` must remain absent (unoccupied, unobstructed).
+    Absent {
+        root: PathBuf,
+        target_rel: CanonicalPath,
+    },
+    /// Checkout/central root must remain a directory with no non-reserved children.
+    RootEmpty { root: PathBuf },
+    /// Both rename endpoints must hold: `from_rel` remains absent AND `to_rel`
+    /// still holds `installed_to` (verifying leaf ctime/content or dir mode).
+    Renamed {
+        root: PathBuf,
+        from_rel: CanonicalPath,
+        to_rel: CanonicalPath,
+        installed_to: TargetIdentity,
+    },
+}
+
+impl CommitPostcondition {
+    fn installed(root: PathBuf, target_rel: CanonicalPath, installed: TargetIdentity) -> Self {
+        if installed.is_dir() {
+            Self::DirInstalled {
+                root,
+                target_rel,
+                installed,
+            }
+        } else {
+            Self::LeafInstalled {
+                root,
+                target_rel,
+                installed,
+            }
+        }
+    }
+
+    fn refresh_after_install(&mut self, target: &Path) {
+        match self {
+            Self::LeafInstalled { installed, .. }
+            | Self::DirInstalled { installed, .. }
+            | Self::Renamed {
+                installed_to: installed,
+                ..
+            } => installed.refresh_after_install(target),
+            Self::Absent { .. } | Self::RootEmpty { .. } => {}
+        }
+    }
+
+    fn refresh_after_meta_update(
+        &mut self,
+        target: &Path,
+        new_meta: &FileMetadata,
+    ) -> io::Result<()> {
+        match self {
+            Self::LeafInstalled { installed, .. }
+            | Self::DirInstalled { installed, .. }
+            | Self::Renamed {
+                installed_to: installed,
+                ..
+            } => installed.refresh_after_meta_update(target, new_meta),
+            Self::Absent { .. } | Self::RootEmpty { .. } => Ok(()),
+        }
+    }
+}
+
 /// Stage 2 of a single-path filesystem mutation: the disk change has been
 /// applied, capturing the installed [`TargetIdentity`], any durably retained
-/// [`DisplacedEntry`], and rollback plan. Must transition via [`Self::validate`]
-/// or [`Self::rollback`].
+/// [`DisplacedEntry`], explicit [`CommitPostcondition`], and rollback plan.
+/// Must transition via [`Self::validate`] or [`Self::rollback`].
 #[must_use]
 pub(crate) struct AppliedMutation {
     displaced: Option<DisplacedEntry>,
     rollback: RollbackPlan,
+    postcondition: CommitPostcondition,
     check: PostApplyCheck,
 }
 
@@ -189,6 +272,7 @@ pub(crate) struct AppliedMutation {
 pub(crate) struct ValidatedMutation {
     displaced: Option<DisplacedEntry>,
     rollback: RollbackPlan,
+    postcondition: CommitPostcondition,
 }
 
 /// Stage 4 of a filesystem mutation: produced ONLY by
@@ -256,86 +340,125 @@ impl ValidatedMutation {
         self.displaced.as_ref()
     }
 
-    /// Verify via `lstat`-only [`probe_target_slot`] (never following symlink
-    /// ancestors) that the entry installed or modified by this mutation still
-    /// occupies its target path with the captured `(dev, ino)`, `EntryKind`,
-    /// and (for leaves) `lstat` attributes.
+    /// Verify the explicit [`CommitPostcondition`] of this mutation against
+    /// live disk without following symlink ancestors:
+    /// - `LeafInstalled`: `target_rel` is occupied and passes
+    ///   [`TargetIdentity::verify_live_for_commit`] (`lstat` + `ctime`/`nlink`
+    ///   change indicators + coarse-window / changed-indicator content check).
+    /// - `DirInstalled`: `target_rel` (or root) is occupied and matches
+    ///   `(dev, ino)`, directory kind, and permission bits (`mode & 0o7777`),
+    ///   allowing directory `mtime_ns` updates from concurrent children.
+    /// - `Absent`: non-root `target_rel` remains absent and unobstructed.
+    /// - `RootEmpty`: root remains a directory with no non-reserved children.
+    /// - `Renamed`: `from_rel` remains absent AND `to_rel` still satisfies
+    ///   [`TargetIdentity::verify_live_for_commit`].
     ///
-    /// Returns:
-    /// - `Ok(Some(InstalledObservation::Removed))` for removal mutations.
-    /// - `Ok(Some(InstalledObservation::Dir(meta)))` for directory mutations
-    ///   with live kernel-observed metadata when intact.
-    /// - `Ok(Some(InstalledObservation::Leaf))` for regular-file or symlink
-    ///   mutations when intact.
-    /// - `Ok(None)` if a concurrent writer removed, replaced, modified, or
-    ///   obstructed the installed entry before commitment.
-    pub(crate) fn verify_installed(&self) -> Result<Option<InstalledObservation>, ApplyError> {
-        let (root, target_rel, installed) = match &self.rollback {
-            RollbackPlan::RemoveCreated {
+    /// Returns `Ok(None)` if a concurrent writer violated the postcondition.
+    pub(crate) fn verify_postcondition(&self) -> Result<Option<InstalledObservation>, ApplyError> {
+        match &self.postcondition {
+            CommitPostcondition::LeafInstalled {
                 root,
                 target_rel,
                 installed,
-                ..
+            } => {
+                let (target, meta) = match probe_target_slot(root, target_rel)? {
+                    TargetSlotState::Occupied { target, meta } => (target, meta),
+                    TargetSlotState::Absent { .. }
+                    | TargetSlotState::ObstructedAncestor { .. } => return Ok(None),
+                };
+                if installed
+                    .verify_live_for_commit(&target, &meta)
+                    .map_err(at(&target))?
+                {
+                    Ok(Some(InstalledObservation::Leaf))
+                } else {
+                    Ok(None)
+                }
             }
-            | RollbackPlan::RestoreDisplaced {
-                root,
-                target_rel,
-                installed: Some(installed),
-                ..
-            }
-            | RollbackPlan::RestoreMeta {
+            CommitPostcondition::DirInstalled {
                 root,
                 target_rel,
                 installed,
-                ..
+            } => {
+                let meta = if target_rel.is_root() {
+                    match fs::symlink_metadata(root) {
+                        Ok(meta) => meta,
+                        Err(err)
+                            if meta::is_absent_err(&err) || is_obstructed_ancestor_io(&err) =>
+                        {
+                            return Ok(None);
+                        }
+                        Err(err) => return Err(at(root)(err)),
+                    }
+                } else {
+                    match probe_target_slot(root, target_rel)? {
+                        TargetSlotState::Occupied { meta, .. } => meta,
+                        TargetSlotState::Absent { .. }
+                        | TargetSlotState::ObstructedAncestor { .. } => return Ok(None),
+                    }
+                };
+                if installed.matches_live_stat(&meta) {
+                    Ok(Some(InstalledObservation::Dir(DirMetadata::new(
+                        mtime_ns_from_md(&meta),
+                        meta.mode(),
+                    ))))
+                } else {
+                    Ok(None)
+                }
             }
-            | RollbackPlan::UndoRename {
+            CommitPostcondition::Absent { root, target_rel } => {
+                match probe_target_slot(root, target_rel)? {
+                    TargetSlotState::Absent { .. } => Ok(Some(InstalledObservation::Removed)),
+                    TargetSlotState::Occupied { .. }
+                    | TargetSlotState::ObstructedAncestor { .. } => Ok(None),
+                }
+            }
+            CommitPostcondition::RootEmpty { root } => {
+                match fs::symlink_metadata(root) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(_) => return Ok(None),
+                    Err(err) if meta::is_absent_err(&err) || is_obstructed_ancestor_io(&err) => {
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(at(root)(err)),
+                }
+                if dir_is_empty_ignoring_reserved(root)? {
+                    Ok(Some(InstalledObservation::Removed))
+                } else {
+                    Ok(None)
+                }
+            }
+            CommitPostcondition::Renamed {
                 root,
-                to_rel: target_rel,
-                installed_to: installed,
-                ..
-            } => (root.as_path(), Some(target_rel), installed),
-            RollbackPlan::KeepRootDir { root, installed } => (root.as_path(), None, installed),
-            RollbackPlan::None
-            | RollbackPlan::RestoreDisplaced {
-                installed: None, ..
-            }
-            | RollbackPlan::RestoreRootChildren { .. }
-            | RollbackPlan::RecreateEmptyDir { .. } => {
-                return Ok(Some(InstalledObservation::Removed));
-            }
-        };
-
-        let is_root = target_rel.is_none_or(CanonicalPath::is_root);
-        let meta = if is_root {
-            match fs::symlink_metadata(root) {
-                Ok(meta) => meta,
-                Err(err) if meta::is_absent_err(&err) || is_obstructed_ancestor_io(&err) => {
+                from_rel,
+                to_rel,
+                installed_to,
+            } => {
+                match probe_target_slot(root, from_rel)? {
+                    TargetSlotState::Absent { .. } => {}
+                    TargetSlotState::Occupied { .. }
+                    | TargetSlotState::ObstructedAncestor { .. } => return Ok(None),
+                }
+                let (target, meta) = match probe_target_slot(root, to_rel)? {
+                    TargetSlotState::Occupied { target, meta } => (target, meta),
+                    TargetSlotState::Absent { .. }
+                    | TargetSlotState::ObstructedAncestor { .. } => return Ok(None),
+                };
+                if !installed_to
+                    .verify_live_for_commit(&target, &meta)
+                    .map_err(at(&target))?
+                {
                     return Ok(None);
                 }
-                Err(err) => return Err(at(root)(err)),
-            }
-        } else {
-            let rel = target_rel.expect("non-root target_rel present");
-            match probe_target_slot(root, rel)? {
-                TargetSlotState::Occupied { meta, .. } => meta,
-                TargetSlotState::Absent { .. } | TargetSlotState::ObstructedAncestor { .. } => {
-                    return Ok(None);
+                if installed_to.is_dir() {
+                    Ok(Some(InstalledObservation::Dir(DirMetadata::new(
+                        mtime_ns_from_md(&meta),
+                        meta.mode(),
+                    ))))
+                } else {
+                    Ok(Some(InstalledObservation::Leaf))
                 }
             }
-        };
-
-        if !installed.matches_live_stat(&meta) {
-            return Ok(None);
-        }
-
-        if installed.is_dir() {
-            Ok(Some(InstalledObservation::Dir(DirMetadata::new(
-                mtime_ns_from_md(&meta),
-                meta.mode(),
-            ))))
-        } else {
-            Ok(Some(InstalledObservation::Leaf))
         }
     }
 
@@ -372,7 +495,7 @@ impl ValidatedMutation {
     /// `db_commit` returns `Ok(value)`.
     ///
     /// Execution order:
-    /// 1. Run `lstat`-only [`Self::verify_installed`] via `probe_target_slot`.
+    /// 1. Run [`Self::verify_postcondition`] against live disk.
     ///    - On verification error: roll back automatically and return
     ///      [`CommitError::Verify`].
     ///    - On concurrent divergence (`Ok(None)`): do **not** call `db_commit`;
@@ -389,7 +512,7 @@ impl ValidatedMutation {
         self,
         db_commit: impl FnOnce(Option<MutationId>, InstalledObservation) -> Result<T, E>,
     ) -> Result<CommitOutcome<T>, CommitError<E>> {
-        let obs = match self.verify_installed() {
+        let obs = match self.verify_postcondition() {
             Ok(Some(obs)) => obs,
             Ok(None) => {
                 match self.rollback() {
@@ -428,14 +551,64 @@ impl ValidatedMutation {
 }
 
 impl AppliedMutation {
-    fn refresh_installed_dir_mode(&mut self, target: &Path) {
+    fn refresh_installed_identity(&mut self, target: &Path) {
+        self.postcondition.refresh_after_install(target);
         match &mut self.rollback {
             RollbackPlan::RemoveCreated { installed, .. }
             | RollbackPlan::RestoreDisplaced {
                 installed: Some(installed),
                 ..
-            } => installed.refresh_dir_mode(target),
-            _ => {}
+            }
+            | RollbackPlan::RestoreMeta { installed, .. }
+            | RollbackPlan::RecreateEmptyDir {
+                installed: Some((installed, _)),
+                ..
+            }
+            | RollbackPlan::UndoRename {
+                installed_to: installed,
+                ..
+            } => installed.refresh_after_install(target),
+            RollbackPlan::None
+            | RollbackPlan::RestoreDisplaced {
+                installed: None, ..
+            }
+            | RollbackPlan::RestoreRootChildren { .. }
+            | RollbackPlan::RecreateEmptyDir {
+                installed: None, ..
+            } => {}
+        }
+    }
+
+    fn refresh_installed_after_meta_update(
+        &mut self,
+        target: &Path,
+        new_meta: &FileMetadata,
+    ) -> io::Result<()> {
+        self.postcondition
+            .refresh_after_meta_update(target, new_meta)?;
+        match &mut self.rollback {
+            RollbackPlan::RemoveCreated { installed, .. }
+            | RollbackPlan::RestoreDisplaced {
+                installed: Some(installed),
+                ..
+            }
+            | RollbackPlan::RestoreMeta { installed, .. }
+            | RollbackPlan::RecreateEmptyDir {
+                installed: Some((installed, _)),
+                ..
+            }
+            | RollbackPlan::UndoRename {
+                installed_to: installed,
+                ..
+            } => installed.refresh_after_meta_update(target, new_meta),
+            RollbackPlan::None
+            | RollbackPlan::RestoreDisplaced {
+                installed: None, ..
+            }
+            | RollbackPlan::RestoreRootChildren { .. }
+            | RollbackPlan::RecreateEmptyDir {
+                installed: None, ..
+            } => Ok(()),
         }
     }
 
@@ -451,14 +624,16 @@ impl AppliedMutation {
         let check = std::mem::replace(&mut self.check, PostApplyCheck::None);
         match check {
             PostApplyCheck::None => Ok(TxOutcome::Ready(ValidatedMutation {
-                displaced: self.displaced.take(),
-                rollback: std::mem::replace(&mut self.rollback, RollbackPlan::None),
+                displaced: self.displaced,
+                rollback: self.rollback,
+                postcondition: self.postcondition,
             })),
             PostApplyCheck::DisplacedExpected { expected } => {
                 let Some(displaced) = self.displaced.as_ref() else {
                     return Ok(TxOutcome::Ready(ValidatedMutation {
                         displaced: None,
-                        rollback: std::mem::replace(&mut self.rollback, RollbackPlan::None),
+                        rollback: self.rollback,
+                        postcondition: self.postcondition,
                     }));
                 };
                 let obs = match displaced.observe_for_validation() {
@@ -505,8 +680,9 @@ impl AppliedMutation {
                     return Ok(TxOutcome::Diverged(observed_on_diverge));
                 }
                 Ok(TxOutcome::Ready(ValidatedMutation {
-                    displaced: self.displaced.take(),
-                    rollback: std::mem::replace(&mut self.rollback, RollbackPlan::None),
+                    displaced: self.displaced,
+                    rollback: self.rollback,
+                    postcondition: self.postcondition,
                 }))
             }
         }
@@ -532,8 +708,8 @@ fn finish_applied(
             }
             return Err(err);
         }
-        applied.refresh_installed_dir_mode(target);
     }
+    applied.refresh_installed_identity(target);
     if let Err(err) = sync_parent(target, defer) {
         if let Err(rb_err) = applied.rollback() {
             log::error!("rollback failed after sync_parent error ({err}): {rb_err}");
@@ -588,8 +764,13 @@ fn apply_meta_in_place(
                 }),
             )
             .map_err(at(target))?;
-            Ok(TxOutcome::Ready(AppliedMutation {
+            let mut applied = AppliedMutation {
                 displaced: None,
+                postcondition: CommitPostcondition::DirInstalled {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
+                    installed: installed.clone(),
+                },
                 rollback: RollbackPlan::RestoreMeta {
                     root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
@@ -598,7 +779,9 @@ fn apply_meta_in_place(
                     orig: verified.into_inner(),
                 },
                 check: PostApplyCheck::None,
-            }))
+            };
+            applied.refresh_installed_identity(target);
+            Ok(TxOutcome::Ready(applied))
         }
         FileMetadata::File(file_meta) => {
             let (mut file, before) = match meta::open_regular_nofollow(target) {
@@ -645,15 +828,20 @@ fn apply_meta_in_place(
             let installed = TargetIdentity::from_metadata_and_expected(
                 &post,
                 Some(ExpectedEntry::Exact(FileMetadata::file(
-                    post.len(),
+                    before.len(),
                     mtime_ns_from_md(&post),
                     post.mode(),
                     actual_hash,
                 ))),
             )
             .map_err(at(target))?;
-            Ok(TxOutcome::Ready(AppliedMutation {
+            let mut applied = AppliedMutation {
                 displaced: None,
+                postcondition: CommitPostcondition::LeafInstalled {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
+                    installed: installed.clone(),
+                },
                 rollback: RollbackPlan::RestoreMeta {
                     root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
@@ -662,7 +850,9 @@ fn apply_meta_in_place(
                     orig: observed.into_inner(),
                 },
                 check: PostApplyCheck::None,
-            }))
+            };
+            applied.refresh_installed_identity(target);
+            Ok(TxOutcome::Ready(applied))
         }
         FileMetadata::Symlink(sym) => {
             let md = match fs::symlink_metadata(target) {
@@ -706,8 +896,13 @@ fn apply_meta_in_place(
                 )),
             )
             .map_err(at(target))?;
-            Ok(TxOutcome::Ready(AppliedMutation {
+            let mut applied = AppliedMutation {
                 displaced: None,
+                postcondition: CommitPostcondition::LeafInstalled {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
+                    installed: installed.clone(),
+                },
                 rollback: RollbackPlan::RestoreMeta {
                     root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
@@ -716,7 +911,9 @@ fn apply_meta_in_place(
                     orig: verified.into_inner(),
                 },
                 check: PostApplyCheck::None,
-            }))
+            };
+            applied.refresh_installed_identity(target);
+            Ok(TxOutcome::Ready(applied))
         }
     }
 }
@@ -951,11 +1148,18 @@ impl PreparedMutation {
                 create_dir_all_with_mode(&target, meta.mode() & 0o7777, defer)?;
                 apply_mode_and_mtime(&target, &dir_file_meta)?;
                 let installed = TargetIdentity::of_dir(&target).map_err(at(&target))?;
-                Ok(TxOutcome::Ready(AppliedMutation {
+                let mut applied = AppliedMutation {
                     displaced: None,
-                    rollback: RollbackPlan::KeepRootDir { root, installed },
+                    rollback: RollbackPlan::None,
+                    postcondition: CommitPostcondition::DirInstalled {
+                        root,
+                        target_rel: CanonicalPath::root(),
+                        installed,
+                    },
                     check: PostApplyCheck::None,
-                }))
+                };
+                applied.refresh_installed_identity(&target);
+                Ok(TxOutcome::Ready(applied))
             }
             PreparedAction::ForceInstallDir { meta } => {
                 apply_force_install_dir(&root, &target_rel, target, meta, &disposition, defer)
@@ -982,6 +1186,7 @@ impl PreparedMutation {
                     } else {
                         RollbackPlan::None
                     },
+                    postcondition: CommitPostcondition::RootEmpty { root: root.clone() },
                     displaced,
                     check: PostApplyCheck::None,
                 };
@@ -1061,6 +1266,11 @@ fn apply_create_dir(
             let installed = TargetIdentity::of_dir(&target).map_err(at(&target))?;
             let applied = AppliedMutation {
                 displaced: None,
+                postcondition: CommitPostcondition::DirInstalled {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
+                    installed: installed.clone(),
+                },
                 rollback: RollbackPlan::RemoveCreated {
                     root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
@@ -1113,6 +1323,11 @@ fn apply_create_leaf(
             staged.disarm();
             let applied = AppliedMutation {
                 displaced: None,
+                postcondition: CommitPostcondition::LeafInstalled {
+                    root: root.to_path_buf(),
+                    target_rel: target_rel.clone(),
+                    installed: staged_id.clone(),
+                },
                 rollback: RollbackPlan::RemoveCreated {
                     root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
@@ -1171,8 +1386,12 @@ fn apply_replace(
         } => {
             let applied = AppliedMutation {
                 displaced: Some(displaced),
+                postcondition: CommitPostcondition::installed(
+                    root.to_path_buf(),
+                    target_rel.clone(),
+                    installed.clone(),
+                ),
                 rollback: RollbackPlan::RestoreDisplaced {
-                    root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
                     target: target.clone(),
                     installed: Some(installed),
@@ -1199,11 +1418,17 @@ fn apply_replace(
                         staged.disarm();
                         let applied = AppliedMutation {
                             displaced: None,
+                            postcondition: CommitPostcondition::installed(
+                                root.to_path_buf(),
+                                target_rel.clone(),
+                                staged_id.clone(),
+                            ),
                             rollback: RollbackPlan::RecreateEmptyDir {
                                 root: root.to_path_buf(),
                                 target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 orig: pre_verified.into_inner(),
+                                installed: Some((staged_id, disposition.clone())),
                             },
                             check: PostApplyCheck::None,
                         };
@@ -1241,8 +1466,12 @@ fn apply_replace(
                         staged.disarm();
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
+                            postcondition: CommitPostcondition::installed(
+                                root.to_path_buf(),
+                                target_rel.clone(),
+                                staged_id.clone(),
+                            ),
                             rollback: RollbackPlan::RestoreDisplaced {
-                                root: root.to_path_buf(),
                                 target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(staged_id),
@@ -1287,11 +1516,16 @@ fn apply_remove(
             Ok(()) => {
                 let applied = AppliedMutation {
                     displaced: None,
+                    postcondition: CommitPostcondition::Absent {
+                        root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
+                    },
                     rollback: RollbackPlan::RecreateEmptyDir {
                         root: root.to_path_buf(),
                         target_rel: target_rel.clone(),
                         target: target.clone(),
                         orig: pre_verified.into_inner(),
+                        installed: None,
                     },
                     check: PostApplyCheck::None,
                 };
@@ -1322,8 +1556,11 @@ fn apply_remove(
     };
     let applied = AppliedMutation {
         displaced: Some(displaced),
-        rollback: RollbackPlan::RestoreDisplaced {
+        postcondition: CommitPostcondition::Absent {
             root: root.to_path_buf(),
+            target_rel: target_rel.clone(),
+        },
+        rollback: RollbackPlan::RestoreDisplaced {
             target_rel: target_rel.clone(),
             target: target.clone(),
             installed: None,
@@ -1357,9 +1594,13 @@ fn install_over_moved_displaced(
     match fs::rename(staged.path(), &target) {
         Ok(()) => {
             staged.disarm();
+            let postcondition = CommitPostcondition::installed(
+                root.to_path_buf(),
+                target_rel.clone(),
+                staged_id.clone(),
+            );
             let rollback = if displaced.is_some() {
                 RollbackPlan::RestoreDisplaced {
-                    root: root.to_path_buf(),
                     target_rel: target_rel.clone(),
                     target: target.clone(),
                     installed: Some(staged_id),
@@ -1377,6 +1618,7 @@ fn install_over_moved_displaced(
             let applied = AppliedMutation {
                 displaced,
                 rollback,
+                postcondition,
                 check: PostApplyCheck::None,
             };
             finish_applied(&target, dir_meta, defer, applied)
@@ -1424,17 +1666,24 @@ fn apply_force_install_dir(
                     }),
                 )
                 .map_err(at(&target))?;
-                return Ok(TxOutcome::Ready(AppliedMutation {
+                let mut applied = AppliedMutation {
                     displaced: None,
+                    postcondition: CommitPostcondition::DirInstalled {
+                        root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
+                        installed: installed.clone(),
+                    },
                     rollback: RollbackPlan::RestoreMeta {
                         root: root.to_path_buf(),
                         target_rel: target_rel.clone(),
-                        target,
+                        target: target.clone(),
                         installed,
                         orig,
                     },
                     check: PostApplyCheck::None,
-                }));
+                };
+                applied.refresh_installed_identity(&target);
+                return Ok(TxOutcome::Ready(applied));
             }
             Ok(_) => {
                 let staged = stage_prepared(root, StageableEntry::Dir(meta))?;
@@ -1454,8 +1703,12 @@ fn apply_force_install_dir(
                     } => {
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
-                            rollback: RollbackPlan::RestoreDisplaced {
+                            postcondition: CommitPostcondition::DirInstalled {
                                 root: root.to_path_buf(),
+                                target_rel: target_rel.clone(),
+                                installed: installed.clone(),
+                            },
+                            rollback: RollbackPlan::RestoreDisplaced {
                                 target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(installed),
@@ -1497,6 +1750,11 @@ fn apply_force_install_dir(
                         let installed = TargetIdentity::of_dir(&target).map_err(at(&target))?;
                         let applied = AppliedMutation {
                             displaced: None,
+                            postcondition: CommitPostcondition::DirInstalled {
+                                root: root.to_path_buf(),
+                                target_rel: target_rel.clone(),
+                                installed: installed.clone(),
+                            },
                             rollback: RollbackPlan::RemoveCreated {
                                 root: root.to_path_buf(),
                                 target_rel: target_rel.clone(),
@@ -1556,6 +1814,11 @@ fn apply_force_install_leaf(
                 staged.disarm();
                 let applied = AppliedMutation {
                     displaced: None,
+                    postcondition: CommitPostcondition::LeafInstalled {
+                        root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
+                        installed: staged_id.clone(),
+                    },
                     rollback: RollbackPlan::RemoveCreated {
                         root: root.to_path_buf(),
                         target_rel: target_rel.clone(),
@@ -1584,8 +1847,12 @@ fn apply_force_install_leaf(
                     } => {
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
-                            rollback: RollbackPlan::RestoreDisplaced {
+                            postcondition: CommitPostcondition::LeafInstalled {
                                 root: root.to_path_buf(),
+                                target_rel: target_rel.clone(),
+                                installed: installed.clone(),
+                            },
+                            rollback: RollbackPlan::RestoreDisplaced {
                                 target_rel: target_rel.clone(),
                                 target: target.clone(),
                                 installed: Some(installed),
@@ -1646,6 +1913,10 @@ fn apply_force_remove(
             Err(err) if meta::is_absent_err(&err) => {
                 return Ok(TxOutcome::Ready(AppliedMutation {
                     displaced: None,
+                    postcondition: CommitPostcondition::Absent {
+                        root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
+                    },
                     rollback: RollbackPlan::None,
                     check: PostApplyCheck::None,
                 }));
@@ -1659,11 +1930,16 @@ fn apply_force_remove(
                 Ok(()) => {
                     let applied = AppliedMutation {
                         displaced: None,
+                        postcondition: CommitPostcondition::Absent {
+                            root: root.to_path_buf(),
+                            target_rel: target_rel.clone(),
+                        },
                         rollback: RollbackPlan::RecreateEmptyDir {
                             root: root.to_path_buf(),
                             target_rel: target_rel.clone(),
                             target: target.clone(),
                             orig,
+                            installed: None,
                         },
                         check: PostApplyCheck::None,
                     };
@@ -1674,6 +1950,10 @@ fn apply_force_remove(
                 )),
                 Err(err) if meta::is_absent_err(&err) => Ok(TxOutcome::Ready(AppliedMutation {
                     displaced: None,
+                    postcondition: CommitPostcondition::Absent {
+                        root: root.to_path_buf(),
+                        target_rel: target_rel.clone(),
+                    },
                     rollback: RollbackPlan::None,
                     check: PostApplyCheck::None,
                 })),
@@ -1687,14 +1967,21 @@ fn apply_force_remove(
     else {
         return Ok(TxOutcome::Ready(AppliedMutation {
             displaced: None,
+            postcondition: CommitPostcondition::Absent {
+                root: root.to_path_buf(),
+                target_rel: target_rel.clone(),
+            },
             rollback: RollbackPlan::None,
             check: PostApplyCheck::None,
         }));
     };
     let applied = AppliedMutation {
         displaced: Some(displaced),
-        rollback: RollbackPlan::RestoreDisplaced {
+        postcondition: CommitPostcondition::Absent {
             root: root.to_path_buf(),
+            target_rel: target_rel.clone(),
+        },
+        rollback: RollbackPlan::RestoreDisplaced {
             target_rel: target_rel.clone(),
             target: target.clone(),
             installed: None,
@@ -1782,9 +2069,9 @@ impl AppliedRename {
             }
             return Err(err);
         }
-        if let RollbackPlan::UndoRename { installed_to, .. } = &mut self.inner.rollback {
-            let _ = installed_to.refresh_after_meta_update(&self.to_host, &self.to_new);
-        }
+        let _ = self
+            .inner
+            .refresh_installed_after_meta_update(&self.to_host, &self.to_new);
         if let Err(err) = sync_parent(&self.to_host, None) {
             if let Err(rb_err) = self.rollback() {
                 log::error!("rollback failed after rename sync_parent(to) error ({err}): {rb_err}");
@@ -1804,6 +2091,7 @@ impl AppliedRename {
         Ok(RenameOutcome::Ready(ValidatedMutation {
             displaced: self.inner.displaced,
             rollback: self.inner.rollback,
+            postcondition: self.inner.postcondition,
         }))
     }
 }
@@ -1966,8 +2254,14 @@ impl PreparedRename {
         };
 
         let installed_to = TargetIdentity::of_path_verified(&to_host).map_err(at(&to_host))?;
-        let inner = AppliedMutation {
+        let mut inner = AppliedMutation {
             displaced,
+            postcondition: CommitPostcondition::Renamed {
+                root: root.clone(),
+                from_rel: from_rel.clone(),
+                to_rel: to_rel.clone(),
+                installed_to: installed_to.clone(),
+            },
             rollback: RollbackPlan::UndoRename {
                 root,
                 from_rel,
@@ -1980,6 +2274,7 @@ impl PreparedRename {
             },
             check: PostApplyCheck::None,
         };
+        inner.refresh_installed_identity(&to_host);
         Ok(RenameOutcome::Ready(AppliedRename {
             inner,
             to_host,
@@ -2638,7 +2933,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_installed_and_commit_with_detect_divergence_across_all_mutation_kinds() {
+    fn verify_postcondition_and_commit_with_detect_divergence_across_all_mutation_kinds() {
         use crate::apply::SymlinkSource;
         use crate::meta::SymlinkMetadata;
         use std::io::Write;
@@ -2649,7 +2944,8 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
 
         // 1. Intact Create(Dir) returns Some(InstalledObservation::Dir), including
-        //    after in-place mtime/mode updates on the exact same directory inode.
+        //    after child creation updates the directory's mtime_ns while keeping
+        //    its installed permission bits (0o755).
         let created_rel = CanonicalPath::parse("/created").unwrap();
         let created_host = root.join("created");
         let TxOutcome::Ready(v_created) = PreparedMutation::execute(
@@ -2665,13 +2961,13 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        let Some(InstalledObservation::Dir(initial_obs)) = v_created.verify_installed().unwrap()
+        let Some(InstalledObservation::Dir(initial_obs)) = v_created.verify_postcondition().unwrap()
         else {
             panic!("newly created dir must verify as Dir");
         };
         assert_eq!(initial_obs.mode() & 0o7777, 0o755);
 
-        fs::set_permissions(&created_host, Permissions::from_mode(0o700)).unwrap();
+        fs::write(created_host.join("child.txt"), b"child").unwrap();
         let bumped_mtime_secs = 1_700_000_123i64;
         filetime::set_file_mtime(
             &created_host,
@@ -2685,7 +2981,7 @@ mod tests {
         let InstalledObservation::Dir(updated_obs) = obs_in_commit else {
             panic!("expected Dir observation inside commit_with");
         };
-        assert_eq!(updated_obs.mode() & 0o7777, 0o700);
+        assert_eq!(updated_obs.mode() & 0o7777, 0o755);
         assert_eq!(updated_obs.mtime_ns(), bumped_mtime_secs * 1_000_000_000);
         committed_dir.reclaim().unwrap();
 
@@ -2709,23 +3005,23 @@ mod tests {
             panic!("expected Ready");
         };
         assert!(matches!(
-            v_swapped.verify_installed().unwrap(),
+            v_swapped.verify_postcondition().unwrap(),
             Some(InstalledObservation::Dir(_))
         ));
 
         fs::remove_dir(&swapped_host).unwrap();
-        assert_eq!(v_swapped.verify_installed().unwrap(), None);
+        assert_eq!(v_swapped.verify_postcondition().unwrap(), None);
 
         fs::write(&swapped_host, b"replacement-file").unwrap();
-        assert_eq!(v_swapped.verify_installed().unwrap(), None);
+        assert_eq!(v_swapped.verify_postcondition().unwrap(), None);
 
         fs::remove_file(&swapped_host).unwrap();
         symlink(&outside, &swapped_host).unwrap();
-        assert_eq!(v_swapped.verify_installed().unwrap(), None);
+        assert_eq!(v_swapped.verify_postcondition().unwrap(), None);
 
         fs::remove_file(&swapped_host).unwrap();
         fs::create_dir(&swapped_host).unwrap();
-        assert_eq!(v_swapped.verify_installed().unwrap(), None);
+        assert_eq!(v_swapped.verify_postcondition().unwrap(), None);
 
         let mut db_called = false;
         let outcome = v_swapped
@@ -2753,7 +3049,7 @@ mod tests {
             panic!("expected Ready");
         };
         assert!(matches!(
-            v_nested.verify_installed().unwrap(),
+            v_nested.verify_postcondition().unwrap(),
             Some(InstalledObservation::Dir(_))
         ));
         let moved_parent = outside.join("parent_moved");
@@ -2841,7 +3137,7 @@ mod tests {
             panic!("expected Ready");
         };
         assert_eq!(
-            v_file_inplace.verify_installed().unwrap(),
+            v_file_inplace.verify_postcondition().unwrap(),
             Some(InstalledObservation::Leaf)
         );
         // Overwrite IN PLACE on the exact same inode.
@@ -2915,7 +3211,7 @@ mod tests {
             panic!("expected Ready");
         };
         assert_eq!(
-            v_sym.verify_installed().unwrap(),
+            v_sym.verify_postcondition().unwrap(),
             Some(InstalledObservation::Leaf)
         );
         fs::remove_file(&sym_host).unwrap();
@@ -2962,7 +3258,7 @@ mod tests {
             panic!("expected Ready");
         };
         assert_eq!(
-            v_ren.verify_installed().unwrap(),
+            v_ren.verify_postcondition().unwrap(),
             Some(InstalledObservation::Leaf)
         );
         fs::remove_file(&ren_to_host).unwrap();
@@ -3001,5 +3297,643 @@ mod tests {
             .unwrap_committed();
         assert_eq!(del_obs, InstalledObservation::Removed);
         committed_del.reclaim().unwrap();
+    }
+
+    fn overwrite_in_place_same_stat(path: &Path, new_bytes: &[u8]) {
+        use std::io::Write;
+
+        let before = fs::symlink_metadata(path).unwrap();
+        assert_eq!(
+            before.len(),
+            new_bytes.len() as u64,
+            "same-stat overwrite requires identical byte length"
+        );
+        let orig_mtime = FileTime::from_last_modification_time(&before);
+        let orig_mode = before.mode() & 0o7777;
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(new_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        fs::set_permissions(path, Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(path, orig_mtime).unwrap();
+        let after = fs::symlink_metadata(path).unwrap();
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        assert_eq!(before.len(), after.len());
+        assert_eq!(mtime_ns_from_md(&before), mtime_ns_from_md(&after));
+        assert_eq!(before.mode() & 0o7777, after.mode() & 0o7777);
+    }
+
+    #[test]
+    fn commit_postcondition_leaf_detects_same_stat_in_place_overwrite_immediate_and_after_delay() {
+        use std::time::Duration;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+
+        // 1. Immediate (same coarse tick) in-place overwrite preserving size, mtime, mode.
+        let p_imm = CanonicalPath::parse("/imm.txt").unwrap();
+        let host_imm = root.join("imm.txt");
+        let prev_imm = b"displaced-imm";
+        fs::write(&host_imm, prev_imm).unwrap();
+        let v_in = b"same-len-aaa";
+        let m_in = RegularFileMetadata::new(
+            v_in.len() as u64,
+            1_700_000_000_000,
+            0o100644,
+            hash_bytes(v_in),
+        );
+        let TxOutcome::Ready(validated_imm) = PreparedMutation::execute(
+            &root,
+            &p_imm,
+            Mutation::ForceInstall(PreparedEntry::File(FileSource::Bytes(v_in), m_in)),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/imm.txt").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let user_imm = b"same-len-zzz";
+        overwrite_in_place_same_stat(&host_imm, user_imm);
+
+        let mut db_called = false;
+        let out = validated_imm
+            .commit_with(|_, _| {
+                db_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out, CommitOutcome::Diverged));
+        assert!(!db_called);
+        assert_eq!(fs::read(&host_imm).unwrap(), user_imm);
+        assert!(!displaced_dir_for(&root).exists());
+        let sc_imm = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/imm.txt").unwrap(),
+            &hash_bytes(prev_imm),
+        );
+        assert_eq!(fs::read(&sc_imm).unwrap(), prev_imm);
+
+        // 2. Delayed (outside the 20ms coarse window) in-place overwrite preserving
+        //    size, mtime, and mode -> caught via `ctime` change indicator.
+        let p_del = CanonicalPath::parse("/delayed.txt").unwrap();
+        let host_del = root.join("delayed.txt");
+        let prev_del = b"displaced-del";
+        fs::write(&host_del, prev_del).unwrap();
+        let TxOutcome::Ready(validated_del) = PreparedMutation::execute(
+            &root,
+            &p_del,
+            Mutation::ForceInstall(PreparedEntry::File(FileSource::Bytes(v_in), m_in)),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/delayed.txt").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        let user_del = b"same-len-yyy";
+        overwrite_in_place_same_stat(&host_del, user_del);
+
+        let mut del_db_called = false;
+        let del_out = validated_del
+            .commit_with(|_, _| {
+                del_db_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(del_out, CommitOutcome::Diverged));
+        assert!(!del_db_called);
+        assert_eq!(fs::read(&host_del).unwrap(), user_del);
+        assert!(!displaced_dir_for(&root).exists());
+        let sc_del = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/delayed.txt").unwrap(),
+            &hash_bytes(prev_del),
+        );
+        assert_eq!(fs::read(&sc_del).unwrap(), prev_del);
+
+        // 3. Unmodified file outside the 20ms window commits cleanly via O(1) fast path.
+        let p_ok = CanonicalPath::parse("/intact.txt").unwrap();
+        let TxOutcome::Ready(validated_ok) = PreparedMutation::execute(
+            &root,
+            &p_ok,
+            Mutation::Create(PreparedEntry::File(FileSource::Bytes(v_in), m_in)),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        let (committed_ok, obs_ok) = validated_ok
+            .commit_with(|_, obs| Ok::<_, ()>(obs))
+            .unwrap()
+            .unwrap_committed();
+        assert_eq!(obs_ok, InstalledObservation::Leaf);
+        committed_ok.reclaim().unwrap();
+    }
+
+    #[test]
+    fn commit_postcondition_dir_detects_chmod_and_allows_child_mtime_bump() {
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+
+        // 1. Concurrent `chmod 0o700` on an installed `0o755` dir (replacing a file)
+        //    MUST diverge without invoking db_commit, keep the `0o700` dir live, and
+        //    quarantine the displaced file into conflicts.
+        let p_dir = CanonicalPath::parse("/d_chmod").unwrap();
+        let host_dir = root.join("d_chmod");
+        let displaced_bytes = b"orig-file-before-dir";
+        fs::write(&host_dir, displaced_bytes).unwrap();
+        let TxOutcome::Ready(v_dir) = PreparedMutation::execute(
+            &root,
+            &p_dir,
+            Mutation::ForceInstall(PreparedEntry::Dir(DirMetadata::new(
+                1_700_000_000_000,
+                0o040755,
+            ))),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/d_chmod").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(fs::symlink_metadata(&host_dir).unwrap().mode() & 0o777, 0o755);
+        fs::set_permissions(&host_dir, Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(v_dir.verify_postcondition().unwrap(), None);
+
+        let mut db_called = false;
+        let out = v_dir
+            .commit_with(|_, _| {
+                db_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out, CommitOutcome::Diverged));
+        assert!(!db_called);
+        assert!(host_dir.is_dir());
+        assert_eq!(fs::symlink_metadata(&host_dir).unwrap().mode() & 0o777, 0o700);
+        assert!(!displaced_dir_for(&root).exists());
+        let sc = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/d_chmod").unwrap(),
+            &hash_bytes(displaced_bytes),
+        );
+        assert_eq!(fs::read(&sc).unwrap(), displaced_bytes);
+
+        // 2. Creating a child inside an installed `0o755` dir updates dir `mtime_ns`
+        //    only (permission bits remain `0o755`) and STILL commits cleanly.
+        let p_child_dir = CanonicalPath::parse("/d_child_ok").unwrap();
+        let host_child_dir = root.join("d_child_ok");
+        let TxOutcome::Ready(v_child_dir) = PreparedMutation::execute(
+            &root,
+            &p_child_dir,
+            Mutation::Create(PreparedEntry::Dir(DirMetadata::new(
+                1_700_000_000_000,
+                0o040755,
+            ))),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::write(host_child_dir.join("new_child.txt"), b"hello").unwrap();
+        let live_mtime = mtime_ns_from_md(&fs::symlink_metadata(&host_child_dir).unwrap());
+        let (committed, obs) = v_child_dir
+            .commit_with(|_, obs| Ok::<_, ()>(obs))
+            .unwrap()
+            .unwrap_committed();
+        assert_eq!(
+            obs,
+            InstalledObservation::Dir(DirMetadata::new(live_mtime, 0o040755))
+        );
+        committed.reclaim().unwrap();
+
+        // 3. ForceRootDir (`0o755`) detects concurrent `chmod 0o700` on root itself.
+        let root_dir = prepare_slave_root(&base.path().join("root_chmod_test")).unwrap();
+        let TxOutcome::Ready(v_root) = PreparedMutation::execute(
+            &root_dir,
+            &CanonicalPath::root(),
+            Mutation::ForceInstall(PreparedEntry::Dir(DirMetadata::new(
+                1_700_000_000_000,
+                0o040755,
+            ))),
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::set_permissions(&root_dir, Permissions::from_mode(0o700)).unwrap();
+        let mut root_db_called = false;
+        let root_out = v_root
+            .commit_with(|_, _| {
+                root_db_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(root_out, CommitOutcome::Diverged));
+        assert!(!root_db_called);
+        assert_eq!(fs::symlink_metadata(&root_dir).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn commit_postcondition_absent_detects_recreation_and_obstructed_ancestor() {
+        use crate::apply::displacement::retained_dir_for;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_root(&base.path().join("central"), RootRole::Master).unwrap();
+
+        // 1. Conditional Remove on regular file, then concurrent file recreation ->
+        //    Diverged without calling db_commit; recreated file preserved, displaced quarantined.
+        let p_file = CanonicalPath::parse("/gone_file.txt").unwrap();
+        let host_file = root.join("gone_file.txt");
+        let orig_bytes = b"original-deleted";
+        fs::write(&host_file, orig_bytes).unwrap();
+        let orig_obs = meta::observe_path(&host_file)
+            .unwrap()
+            .into_present()
+            .unwrap();
+        let TxOutcome::Ready(v_rm_file) = PreparedMutation::execute(
+            &root,
+            &p_file,
+            Mutation::Remove {
+                expected: ExpectedEntry::from_meta(orig_obs.as_meta()),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            v_rm_file.verify_postcondition().unwrap(),
+            Some(InstalledObservation::Removed)
+        );
+        fs::write(&host_file, b"recreated-by-user").unwrap();
+        assert_eq!(v_rm_file.verify_postcondition().unwrap(), None);
+
+        let mut db_called = false;
+        let out = v_rm_file
+            .commit_with(|_, _| {
+                db_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out, CommitOutcome::Diverged));
+        assert!(!db_called);
+        assert_eq!(fs::read(&host_file).unwrap(), b"recreated-by-user");
+        assert!(!displaced_dir_for(&root).exists());
+        let retained_entries: Vec<_> = fs::read_dir(retained_dir_for(&root))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("entry"))
+            .collect();
+        assert_eq!(retained_entries.len(), 1);
+        assert_eq!(fs::read(&retained_entries[0]).unwrap(), orig_bytes);
+
+        // 2. Conditional Remove on empty directory (`RecreateEmptyDir`), then concurrent
+        //    file creation at the same path -> Diverged without db_commit, new file preserved.
+        let p_dir = CanonicalPath::parse("/gone_dir").unwrap();
+        let host_dir = root.join("gone_dir");
+        fs::create_dir(&host_dir).unwrap();
+        let dir_obs = meta::observe_path(&host_dir).unwrap().into_present().unwrap();
+        let TxOutcome::Ready(v_rm_dir) = PreparedMutation::execute(
+            &root,
+            &p_dir,
+            Mutation::Remove {
+                expected: ExpectedEntry::from_meta(dir_obs.as_meta()),
+            },
+            DisplacedDisposition::RestoreIfMissing,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::write(&host_dir, b"file-replacing-removed-dir").unwrap();
+        let mut dir_db_called = false;
+        let dir_out = v_rm_dir
+            .commit_with(|_, _| {
+                dir_db_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(dir_out, CommitOutcome::Diverged));
+        assert!(!dir_db_called);
+        assert_eq!(fs::read(&host_dir).unwrap(), b"file-replacing-removed-dir");
+
+        // 3. ForceRemove on nested file, then ancestor directory replaced by regular file
+        //    (ObstructedAncestor) -> Diverged without db_commit, obstructing file preserved.
+        let slave_root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+        let p_nested = CanonicalPath::parse("/sub/item.txt").unwrap();
+        let sub_dir = slave_root.join("sub");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::write(sub_dir.join("item.txt"), b"nested-orig").unwrap();
+        let TxOutcome::Ready(v_nested_rm) = PreparedMutation::execute(
+            &slave_root,
+            &p_nested,
+            Mutation::ForceRemove { recursive: true },
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/sub/item.txt").unwrap(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::remove_dir(&sub_dir).unwrap();
+        fs::write(&sub_dir, b"obstructing-file").unwrap();
+        let mut nested_db_called = false;
+        let nested_out = v_nested_rm
+            .commit_with(|_, _| {
+                nested_db_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(nested_out, CommitOutcome::Diverged));
+        assert!(!nested_db_called);
+        assert_eq!(fs::read(&sub_dir).unwrap(), b"obstructing-file");
+        assert!(!displaced_dir_for(&slave_root).exists());
+        let sc_nested = conflict_sidecar_path(
+            &slave_root,
+            &CanonicalPath::parse("/src/sub/item.txt").unwrap(),
+            &hash_bytes(b"nested-orig"),
+        );
+        assert_eq!(fs::read(&sc_nested).unwrap(), b"nested-orig");
+    }
+
+    #[test]
+    fn commit_postcondition_root_empty_detects_concurrent_child_creation() {
+        let base = tempfile::tempdir().unwrap();
+
+        // 1. ForceRemoveRoot with displaced children, followed by concurrent child with
+        //    conflicting name -> Diverged without db_commit; new file preserved, displaced quarantined.
+        let root1 = prepare_slave_root(&base.path().join("root1")).unwrap();
+        fs::write(root1.join("a.txt"), b"old-a").unwrap();
+        let TxOutcome::Ready(v_rm1) = PreparedMutation::execute(
+            &root1,
+            &CanonicalPath::root(),
+            Mutation::ForceRemove { recursive: true },
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::root(),
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            v_rm1.verify_postcondition().unwrap(),
+            Some(InstalledObservation::Removed)
+        );
+        fs::write(root1.join("a.txt"), b"concurrent-new-a").unwrap();
+        assert_eq!(v_rm1.verify_postcondition().unwrap(), None);
+
+        let mut db1_called = false;
+        let out1 = v_rm1
+            .commit_with(|_, _| {
+                db1_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out1, CommitOutcome::Diverged));
+        assert!(!db1_called);
+        assert_eq!(fs::read(root1.join("a.txt")).unwrap(), b"concurrent-new-a");
+        assert!(!displaced_dir_for(&root1).exists());
+
+        // 2. ForceRemoveRoot with displaced child `old.txt`, followed by concurrent child
+        //    `brand_new.txt` (non-conflicting name) -> Diverged, restores `old.txt` AND keeps `brand_new.txt`.
+        let root2 = prepare_slave_root(&base.path().join("root2")).unwrap();
+        fs::write(root2.join("old.txt"), b"old-data").unwrap();
+        let TxOutcome::Ready(v_rm2) = PreparedMutation::execute(
+            &root2,
+            &CanonicalPath::root(),
+            Mutation::ForceRemove { recursive: true },
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::write(root2.join("brand_new.txt"), b"new-data").unwrap();
+        let mut db2_called = false;
+        let out2 = v_rm2
+            .commit_with(|_, _| {
+                db2_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out2, CommitOutcome::Diverged));
+        assert!(!db2_called);
+        assert_eq!(fs::read(root2.join("old.txt")).unwrap(), b"old-data");
+        assert_eq!(fs::read(root2.join("brand_new.txt")).unwrap(), b"new-data");
+
+        // 3. ForceRemoveRoot on an already-empty root (`RollbackPlan::None`), then concurrent
+        //    child created -> Diverged without db_commit, new child preserved.
+        let root3 = prepare_slave_root(&base.path().join("root3")).unwrap();
+        let TxOutcome::Ready(v_rm3) = PreparedMutation::execute(
+            &root3,
+            &CanonicalPath::root(),
+            Mutation::ForceRemove { recursive: true },
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::write(root3.join("appeared.txt"), b"appeared").unwrap();
+        let mut db3_called = false;
+        let out3 = v_rm3
+            .commit_with(|_, _| {
+                db3_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out3, CommitOutcome::Diverged));
+        assert!(!db3_called);
+        assert_eq!(fs::read(root3.join("appeared.txt")).unwrap(), b"appeared");
+
+        // 4. ForceRemoveRoot with ONLY reserved directories (`.arborsync-tmp` / `.arborsync-conflicts`)
+        //    present commits cleanly as `InstalledObservation::Removed`.
+        let root4 = prepare_slave_root(&base.path().join("root4")).unwrap();
+        fs::create_dir_all(root4.join(crate::path::RESERVED_CONFLICTS)).unwrap();
+        fs::write(root4.join("gone.txt"), b"gone").unwrap();
+        let TxOutcome::Ready(v_rm4) = PreparedMutation::execute(
+            &root4,
+            &CanonicalPath::root(),
+            Mutation::ForceRemove { recursive: true },
+            DisplacedDisposition::DisposableTrash,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        let (committed4, obs4) = v_rm4
+            .commit_with(|_, obs| Ok::<_, ()>(obs))
+            .unwrap()
+            .unwrap_committed();
+        assert_eq!(obs4, InstalledObservation::Removed);
+        committed4.reclaim().unwrap();
+    }
+
+    #[test]
+    fn commit_postcondition_renamed_verifies_both_from_absent_and_to_intact() {
+        use std::time::Duration;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = prepare_slave_root(&base.path().join("checkout")).unwrap();
+
+        // 1. Concurrent file recreation at `from_rel` -> Diverged without db_commit,
+        //    leaves BOTH recreated `from` and renamed `to` intact, quarantines displaced!
+        let from1 = CanonicalPath::parse("/r1_from.txt").unwrap();
+        let to1 = CanonicalPath::parse("/r1_to.txt").unwrap();
+        fs::write(root.join("r1_from.txt"), b"moved-payload").unwrap();
+        fs::write(root.join("r1_to.txt"), b"old-at-to").unwrap();
+        let obs1 = meta::observe_path(&root.join("r1_from.txt"))
+            .unwrap()
+            .into_present()
+            .unwrap();
+        let RenameOutcome::Ready(v_ren1) = PreparedRename::execute_force(
+            &root,
+            &from1,
+            &to1,
+            Some(&ExpectedEntry::from_meta(obs1.as_meta())),
+            obs1.as_meta(),
+            DisplacedDisposition::PreserveAsConflict {
+                canonical_path: CanonicalPath::parse("/src/r1_to.txt").unwrap(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::write(root.join("r1_from.txt"), b"recreated-at-from").unwrap();
+        assert_eq!(v_ren1.verify_postcondition().unwrap(), None);
+
+        let mut db1_called = false;
+        let out1 = v_ren1
+            .commit_with(|_, _| {
+                db1_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out1, CommitOutcome::Diverged));
+        assert!(!db1_called);
+        assert_eq!(fs::read(root.join("r1_from.txt")).unwrap(), b"recreated-at-from");
+        assert_eq!(fs::read(root.join("r1_to.txt")).unwrap(), b"moved-payload");
+        assert!(!displaced_dir_for(&root).exists());
+        let sc1 = conflict_sidecar_path(
+            &root,
+            &CanonicalPath::parse("/src/r1_to.txt").unwrap(),
+            &hash_bytes(b"old-at-to"),
+        );
+        assert_eq!(fs::read(&sc1).unwrap(), b"old-at-to");
+
+        // 2. Concurrent `chmod 0o700` on renamed `0o755` dir at `to_rel` -> Diverged
+        //    without db_commit, leaves `0o700` dir intact at `to_rel`.
+        let from2 = CanonicalPath::parse("/d_from").unwrap();
+        let to2 = CanonicalPath::parse("/d_to").unwrap();
+        fs::create_dir(root.join("d_from")).unwrap();
+        fs::set_permissions(root.join("d_from"), Permissions::from_mode(0o755)).unwrap();
+        let d_meta = FileMetadata::directory(1_700_000_000_000, 0o040755);
+        let RenameOutcome::Ready(v_ren2) = PreparedRename::execute_conditional(
+            &root,
+            &from2,
+            &to2,
+            ExpectedEntry::from_meta(&d_meta),
+            &d_meta,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::set_permissions(root.join("d_to"), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(v_ren2.verify_postcondition().unwrap(), None);
+
+        let mut db2_called = false;
+        let out2 = v_ren2
+            .commit_with(|_, _| {
+                db2_called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(matches!(out2, CommitOutcome::Diverged));
+        assert!(!db2_called);
+        assert!(!root.join("d_from").exists());
+        assert_eq!(
+            fs::symlink_metadata(root.join("d_to")).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        // 3. Adding a child inside renamed `0o755` dir at `to_rel` (mtime only) commits cleanly.
+        let from3 = CanonicalPath::parse("/d3_from").unwrap();
+        let to3 = CanonicalPath::parse("/d3_to").unwrap();
+        fs::create_dir(root.join("d3_from")).unwrap();
+        fs::set_permissions(root.join("d3_from"), Permissions::from_mode(0o755)).unwrap();
+        let RenameOutcome::Ready(v_ren3) = PreparedRename::execute_conditional(
+            &root,
+            &from3,
+            &to3,
+            ExpectedEntry::from_meta(&d_meta),
+            &d_meta,
+        )
+        .unwrap() else {
+            panic!("expected Ready");
+        };
+        fs::write(root.join("d3_to/child.txt"), b"kid").unwrap();
+        let (committed3, obs3) = v_ren3
+            .commit_with(|_, obs| Ok::<_, ()>(obs))
+            .unwrap()
+            .unwrap_committed();
+        assert!(matches!(obs3, InstalledObservation::Dir(d) if d.mode() & 0o7777 == 0o755));
+        committed3.reclaim().unwrap();
+
+        // 4. Same-stat in-place overwrite of renamed file at `to_rel` (both immediate
+        //    and after delay) -> Diverged without db_commit, leaves modified `to` intact.
+        for (idx, delay_ms) in [(0u8, 0u64), (1u8, 30u64)] {
+            let from_f = CanonicalPath::parse(&format!("/rf_{idx}_from.txt")).unwrap();
+            let to_f = CanonicalPath::parse(&format!("/rf_{idx}_to.txt")).unwrap();
+            let from_host = root.join(format!("rf_{idx}_from.txt"));
+            let to_host = root.join(format!("rf_{idx}_to.txt"));
+            fs::write(&from_host, b"ren-same-111").unwrap();
+            let obs_f = meta::observe_path(&from_host)
+                .unwrap()
+                .into_present()
+                .unwrap();
+            let RenameOutcome::Ready(v_ren_f) = PreparedRename::execute_conditional(
+                &root,
+                &from_f,
+                &to_f,
+                ExpectedEntry::from_meta(obs_f.as_meta()),
+                obs_f.as_meta(),
+            )
+            .unwrap() else {
+                panic!("expected Ready");
+            };
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            overwrite_in_place_same_stat(&to_host, b"ren-same-999");
+            let mut db_f_called = false;
+            let out_f = v_ren_f
+                .commit_with(|_, _| {
+                    db_f_called = true;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert!(matches!(out_f, CommitOutcome::Diverged));
+            assert!(!db_f_called);
+            assert!(!from_host.exists());
+            assert_eq!(fs::read(&to_host).unwrap(), b"ren-same-999");
+        }
     }
 }

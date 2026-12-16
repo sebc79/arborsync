@@ -1030,7 +1030,21 @@ impl Slave {
         }) {
             Ok(apply::CommitOutcome::Committed(committed, ())) => committed,
             Ok(apply::CommitOutcome::Diverged) => {
-                unreachable!("removal mutations never diverge on verify_installed")
+                index::commit_leaves(
+                    &self.store,
+                    &ck,
+                    [index::LeafChange {
+                        path: &path,
+                        meta: None,
+                        last_synced: index::LastSynced::AdoptLeaf,
+                    }],
+                )
+                .map_err(SlaveError::index)?;
+                self.invalidate_hash_prefix(&checkout_id, &path);
+                self.outbound
+                    .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                self.clear_convergence_cache(&checkout_id);
+                return Ok(Reply::Send(self.pump_and_report()?));
             }
             Err(err) => return Err(err.into_error_logged("slave delete")),
         };
@@ -1782,7 +1796,21 @@ impl Slave {
         }) {
             Ok(apply::CommitOutcome::Committed(committed, ())) => committed,
             Ok(apply::CommitOutcome::Diverged) => {
-                unreachable!("removal mutations never diverge on verify_installed")
+                index::commit_leaves(
+                    &self.store,
+                    &ck,
+                    [index::LeafChange {
+                        path,
+                        meta: None,
+                        last_synced: index::LastSynced::AdoptLeaf,
+                    }],
+                )
+                .map_err(SlaveError::index)?;
+                self.invalidate_hash_prefix(checkout_id, path);
+                self.outbound
+                    .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
+                self.clear_convergence_cache(checkout_id);
+                return Ok(());
             }
             Err(err) => return Err(err.into_error_logged("slave remove")),
         };

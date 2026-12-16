@@ -1243,13 +1243,38 @@ impl Master {
                 })));
             }
         };
-        let committed = self.commit_applied_remove(
+        let committed = match self.commit_applied_remove(
             validated,
             &origin,
             &path,
             previous.as_ref(),
             &authority,
-        )?;
+        )? {
+            Some(committed) => committed,
+            None => {
+                self.clear_recovery_intent_if_clean(&authority, wrote_intent)?;
+                return Ok(MasterStep::Reply(Reply::Send(match &authority {
+                    WriteAuthority::SteadyCas { .. } => {
+                        let observed = self.observe_central_for_reject(&path)?;
+                        ProtocolMessage::transfer_rejected(
+                            transfer_id,
+                            checkout_id,
+                            path,
+                            observed,
+                        )
+                    }
+                    WriteAuthority::Recovery { .. } => ProtocolMessage::transfer_failed(
+                        transfer_id,
+                        checkout_id,
+                        path,
+                        TransferFailure::Other {
+                            code: "concurrent_change".into(),
+                            message: "central target changed concurrently before commit".into(),
+                        },
+                    ),
+                })));
+            }
+        };
         let trash = committed.into_trash_path_with_store(&self.store)?;
         let accept = ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None);
         Ok(match trash {
@@ -1426,7 +1451,7 @@ impl Master {
         path: &CanonicalPath,
         previous: Option<&FileMetadata>,
         authority: &WriteAuthority,
-    ) -> Result<apply::CommittedMutation, MasterError> {
+    ) -> Result<Option<apply::CommittedMutation>, MasterError> {
         let fanout = match self.prepare_remove_fanout(origin, path, previous) {
             Ok(fanout) => fanout,
             Err(err) => {
@@ -1465,13 +1490,14 @@ impl Master {
                 (committed, updated_mark)
             }
             Ok(apply::CommitOutcome::Diverged) => {
-                unreachable!("removal mutations never diverge on verify_installed")
+                self.note_central_change(path);
+                return Ok(None);
             }
             Err(err) => return Err(err.into_error_logged("master delete")),
         };
 
         self.finish_remove_commit(origin, path, previous, authority, updated_mark, &fanout);
-        Ok(committed)
+        Ok(Some(committed))
     }
 
     fn delete_interest_keys(&self, path: &CanonicalPath, is_dir: bool) -> Vec<InterestKey> {

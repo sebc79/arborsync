@@ -618,6 +618,28 @@ pub(super) fn dir_is_empty(dir: &Path) -> Result<bool, ApplyError> {
     Ok(names?.is_empty())
 }
 
+/// Returns `Ok(true)` iff `dir` is an existing real directory (not a symlink or
+/// non-directory) containing no children outside `RESERVED_TMP` and
+/// `RESERVED_CONFLICTS`.
+pub(super) fn dir_is_empty_ignoring_reserved(dir: &Path) -> Result<bool, ApplyError> {
+    let opened = match open_dir_or_widen(|| open_dir_nofollow(dir), || make_dir_owner_rwx(dir)) {
+        Ok(Some(pair)) => pair,
+        Ok(None) | Err(ApplyError::EscapesRoot) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let (dir_fd, orig_mode) = opened;
+    let names = read_dir_names_fd(dir_fd.as_raw_fd(), dir);
+    if let Some(mode) = orig_mode {
+        let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) };
+    }
+    let has_non_reserved = names?.into_iter().any(|c_name| {
+        !OsStr::from_bytes(c_name.as_bytes())
+            .to_str()
+            .is_some_and(is_reserved_root_entry)
+    });
+    Ok(!has_non_reserved)
+}
+
 pub(super) fn ensure_parents_for_mutation(
     dir: &Path,
     mut defer: Option<&mut DirSyncBatch>,
