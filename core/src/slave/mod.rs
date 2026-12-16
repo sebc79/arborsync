@@ -320,6 +320,32 @@ impl Slave {
                 "recovery op {tid:?} epoch {epoch_id:?} diverged from checkout {checkout_id} active epoch {active:?}"
             );
         }
+        for walk in self.crawl.rescans() {
+            for path in &walk.awaiting_hash {
+                assert!(
+                    self.outbound.has_hashing(&walk.checkout_id, path),
+                    "rescan walk for {} awaits hash for {} without active Hashing claim",
+                    walk.checkout_id,
+                    path.as_str()
+                );
+            }
+            for path in self.outbound.active_hashing_paths(&walk.checkout_id) {
+                if walk.central.covers(&path) {
+                    assert!(
+                        walk.awaiting_hash.contains(&path),
+                        "active Hashing claim for {} {} missing from rescan awaiting_hash",
+                        walk.checkout_id,
+                        path.as_str()
+                    );
+                    assert!(
+                        !walk.found.contains_key(&path),
+                        "active Hashing claim for {} {} still present in rescan found",
+                        walk.checkout_id,
+                        path.as_str()
+                    );
+                }
+            }
+        }
     }
 
     pub(super) fn alloc_hash_gen(&mut self) -> u64 {
@@ -398,6 +424,7 @@ impl Slave {
         self.active_hash_gen.clear();
         self.hashing.clear();
         self.pending_hash.clear();
+        self.crawl.clear_all_awaiting_hashes();
     }
 
     /// Unified handler for [`apply::CommitOutcome::Diverged`] on any slave

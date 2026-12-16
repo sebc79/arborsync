@@ -70,13 +70,16 @@ impl Slave {
                     continue;
                 };
                 self.outbound.release_hashing(&id, &path);
+                self.crawl.clear_awaiting_hash(&id, &path);
                 if !self.checkouts.contains_key(&id) {
+                    self.finish_rescan_hash(&id, &path, None);
                     continue;
                 }
                 let key = (id.clone(), path.clone());
                 match &done.outcome {
                     HashOutcome::File(found) => {
                         if let Some(already) = staged_paths.get(&key) {
+                            self.finish_rescan_hash(&id, &path, None);
                             if already != found {
                                 self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
                             }
@@ -185,6 +188,7 @@ impl Slave {
 
     pub(super) fn enqueue_hash(&mut self, mut need: HashNeed) -> HashPlan {
         if let HashKey::Checkout { ref id, ref path } = need.key {
+            self.crawl.defer_to_hash(id, path);
             if !self.outbound.record_hashing(id, path.clone()) {
                 return HashPlan::default();
             }
@@ -207,16 +211,15 @@ impl Slave {
         path: &CanonicalPath,
         entry: Option<(FileMetadata, Option<FileMetadata>)>,
     ) {
-        let Some(walk) = self.crawl.front_rescan_mut() else {
+        let Some(walk) = self.crawl.rescan_for_mut(checkout_id) else {
             return;
         };
-        if walk.checkout_id != checkout_id {
-            return;
-        }
         walk.awaiting_hash.remove(path);
         if let Some((meta, expected)) = entry {
-            walk.found
-                .insert(path.clone(), RescanEntry { meta, expected });
+            if walk.central.covers(path) {
+                walk.found
+                    .insert(path.clone(), RescanEntry { meta, expected });
+            }
         }
     }
 

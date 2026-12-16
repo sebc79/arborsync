@@ -830,6 +830,13 @@ impl OperationRegistry {
             .is_some_and(|ck| ck.hashing_to_claim.contains_key(path))
     }
 
+    pub(super) fn active_hashing_paths(&self, checkout_id: &str) -> Vec<CanonicalPath> {
+        self.checkouts
+            .get(checkout_id)
+            .map(|ck| ck.hashing_to_claim.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub(super) fn release_hashing(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {
         let Some(claim_id) = self
             .checkouts

@@ -161,6 +161,32 @@ impl Crawl {
         }
     }
 
+    pub(crate) fn clear_all_awaiting_hashes(&mut self) {
+        for walk in &mut self.rescans {
+            walk.awaiting_hash.clear();
+        }
+    }
+
+    pub(crate) fn rescan_for_mut(&mut self, checkout_id: &str) -> Option<&mut RescanWalk> {
+        self.rescans
+            .iter_mut()
+            .find(|walk| walk.checkout_id == checkout_id)
+    }
+
+    pub(crate) fn defer_to_hash(&mut self, checkout_id: &str, path: &CanonicalPath) {
+        if let Some(walk) = self.rescan_for_mut(checkout_id) {
+            if walk.central.covers(path) {
+                walk.found.remove(path);
+                walk.awaiting_hash.insert(path.clone());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rescans(&self) -> impl Iterator<Item = &RescanWalk> {
+        self.rescans.iter()
+    }
+
     pub(crate) fn push_page(&mut self, page: DirListPage) {
         self.pages.push_back(page);
     }

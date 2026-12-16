@@ -539,6 +539,9 @@ impl Slave {
             root,
             previous,
         )?);
+        for path in self.outbound.active_hashing_paths(checkout_id) {
+            self.crawl.defer_to_hash(checkout_id, &path);
+        }
         Ok(())
     }
 
@@ -593,36 +596,34 @@ impl Slave {
         for row in newly {
             match row {
                 Walked::Ready(path, found, previous) => {
+                    if self.outbound.has_hashing(checkout_id, &path) {
+                        self.crawl.defer_to_hash(checkout_id, &path);
+                        continue;
+                    }
                     if self
                         .outbound
                         .has_subtree_rename_or_delete(checkout_id, &path)
                     {
                         self.outbound
                             .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
-                        if let Some(walk) = self.crawl.front_rescan_mut() {
-                            if walk.checkout_id == checkout_id {
-                                walk.found.remove(&path);
-                            }
+                        if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                            walk.found.remove(&path);
                         }
                         continue;
                     }
                     let current = self.meta(checkout_id, &path)?;
                     if current != previous {
-                        if let Some(walk) = self.crawl.front_rescan_mut() {
-                            if walk.checkout_id == checkout_id {
-                                walk.found.remove(&path);
-                            }
+                        if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                            walk.found.remove(&path);
                         }
                         continue;
                     }
                     let (msgs, index_updated) =
                         self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
                     if index_updated {
-                        if let Some(walk) = self.crawl.front_rescan_mut() {
-                            if walk.checkout_id == checkout_id {
-                                if let Some(entry) = walk.found.get_mut(&path) {
-                                    entry.expected = Some(found);
-                                }
+                        if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                            if let Some(entry) = walk.found.get_mut(&path) {
+                                entry.expected = Some(found);
                             }
                         }
                     }
@@ -630,16 +631,17 @@ impl Slave {
                 }
                 Walked::Needs(need) => {
                     if let HashKey::Checkout { id, path } = &need.key {
+                        if self.outbound.has_hashing(id, path) {
+                            self.crawl.defer_to_hash(id, path);
+                            continue;
+                        }
                         if self.outbound.has_subtree_rename_or_delete(id, path)
-                            || (self.outbound.is_blocked(id, path, LockKind::Subtree)
-                                && !self.outbound.has_hashing(id, path))
+                            || self.outbound.is_blocked(id, path, LockKind::Subtree)
                         {
                             self.outbound
                                 .mark_dirty(id, path.clone(), DirtyMode::RECONCILE);
-                            if let Some(walk) = self.crawl.front_rescan_mut() {
-                                if walk.checkout_id == checkout_id {
-                                    walk.awaiting_hash.remove(path);
-                                }
+                            if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                                walk.awaiting_hash.remove(path);
                             }
                             continue;
                         }

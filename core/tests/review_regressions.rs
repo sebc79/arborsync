@@ -9193,3 +9193,412 @@ fn reverted_dir_mode_updates_stale_index_without_redundant_announce() {
         Some(file_node(&old_dir))
     );
 }
+
+fn setup_same_stat_diverged_dir_replace(
+    a: &mut TestSlave,
+    old_bytes: &[u8],
+    new_bytes: &[u8],
+) -> arborsync_core::meta::FileMetadata {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    assert_eq!(old_bytes.len(), new_bytes.len());
+    let old = a.seed_remote_file("src", P, old_bytes);
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    let old_md = fs::symlink_metadata(&host).unwrap();
+    let old_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+    let old_mode = old_md.mode() & 0o777;
+
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let h = host.clone();
+    let r = root.clone();
+    let new_vec = new_bytes.to_vec();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_dir(&h).unwrap();
+        fs::write(&h, &new_vec).unwrap();
+        fs::set_permissions(&h, fs::Permissions::from_mode(old_mode)).unwrap();
+        filetime::set_file_mtime(&h, old_mtime).unwrap();
+    });
+    let _reply = a.send(announce("src", P, dir_meta(), Some(file_node(&old))));
+    t.join().unwrap();
+
+    assert_eq!(fs::read(&host).unwrap(), new_bytes);
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        Some(old.clone()),
+        "diverged dir replace must leave prior indexed row untouched until forced rehash runs"
+    );
+    old
+}
+
+#[test]
+fn external_forced_hash_prevents_premature_root_report() {
+    use arborsync_core::hashing::HashNeed;
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old_bytes = b"old user file";
+    let new_bytes = b"new user file";
+    let old = setup_same_stat_diverged_dir_replace(&mut a, old_bytes, new_bytes);
+    let old_root = dir_node(&[dir_file("x", &old)]);
+
+    // Transfer pending forced-hash job to an external worker.
+    let jobs = a.take_hash_jobs();
+    assert_eq!(jobs.len(), 1);
+
+    // Rescanning while the external worker holds the forced-hash claim must NOT
+    // trust the same-stat cached old row or emit a premature RootReport.
+    let partial = a.rescan("src").unwrap();
+    assert!(
+        a.crawl_pending(),
+        "rescan must stay pending while external forced hash is in flight"
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "rescan must not emit premature RootReport while forced hash is in flight: {partial:?}"
+    );
+
+    // Complete the external hash job and finish the crawl.
+    let dones: Vec<_> = jobs.into_iter().map(HashNeed::run).collect();
+    let mut combined = a.commit_hashed_batch(dones).unwrap();
+    let finished = a.finish_crawl().unwrap();
+    combined.extend(finished);
+
+    assert!(!a.crawl_pending());
+    let indexed = a
+        .meta("src", &p(P))
+        .unwrap()
+        .expect("/src/x indexed after forced hash");
+    assert_eq!(indexed.content_hash(), hash_bytes(new_bytes));
+
+    let new_root = dir_node(&[dir_file("x", &indexed)]);
+    assert_ne!(old_root, new_root);
+    let reports: Vec<_> = combined
+        .iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::RootReport {
+                checkout_id,
+                path,
+                root,
+            } if checkout_id == "src" && path == &p("/src") => Some(*root),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !reports.is_empty(),
+        "expected RootReport after forced hash and finish_crawl: {combined:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|root| root.as_bytes() == new_root.as_bytes()),
+        "RootReport must carry new user file root (not stale old root): {reports:?}"
+    );
+}
+
+#[test]
+fn mid_rescan_forced_hash_evicts_cached_entry_and_defers_root_report() {
+    use arborsync_core::hashing::HashNeed;
+    use arborsync_core::merkle::dir_node;
+    use arborsync_core::slave::RescanStat;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old_a = a.seed_remote_file("src", "/src/a", b"old-a");
+    let old_b = a.seed_remote_file("src", "/src/b", b"old-b");
+    let old_c = a.seed_remote_file("src", "/src/c", b"old-c");
+    let old_root = dir_node(&[
+        dir_file("a", &old_a),
+        dir_file("b", &old_b),
+        dir_file("c", &old_c),
+    ]);
+
+    let host_a = a.local("src").join("a");
+    let md_a = fs::symlink_metadata(&host_a).unwrap();
+    let mtime_a = filetime::FileTime::from_last_modification_time(&md_a);
+    let mode_a = md_a.mode() & 0o777;
+
+    // Start rescan and apply ONLY `/src/a`'s stat so `/src/a` is cached in `walk.found`
+    // while `/src/b` and `/src/c` remain in flight.
+    a.request_rescan("src").unwrap();
+    let mut stats = a.take_rescan_stats().unwrap();
+    assert_eq!(stats.len(), 3);
+    let idx_a = stats
+        .iter()
+        .position(|st| st.host() == host_a)
+        .expect("rescan stat batch must contain /src/a");
+    let stat_a = stats.remove(idx_a);
+    let first = a.apply_rescan_stats(vec![stat_a.inspect()]).unwrap();
+    assert!(first.is_empty());
+    assert!(a.crawl_pending());
+
+    // Overwrite `/src/a` with same-length bytes preserving mode and mtime, then
+    // plan the local event and hold its forced hash job externally.
+    fs::write(&host_a, b"new-a").unwrap();
+    fs::set_permissions(&host_a, fs::Permissions::from_mode(mode_a)).unwrap();
+    filetime::set_file_mtime(&host_a, mtime_a).unwrap();
+    let plan = a.plan_local("src", LocalEvent::Changed(p("/src/a"))).unwrap();
+    assert!(plan.send.is_empty());
+    let jobs = plan.hash;
+    assert_eq!(jobs.len(), 1);
+
+    // Finish the remaining stat batch and crawl: `/src/a` must have been evicted
+    // from `walk.found` and moved to `awaiting_hash`, preventing a premature RootReport.
+    let rest: Vec<_> = stats.into_iter().map(RescanStat::inspect).collect();
+    let mut partial = a.apply_rescan_stats(rest).unwrap();
+    partial.extend(a.finish_crawl().unwrap());
+    assert!(
+        a.crawl_pending(),
+        "mid-rescan forced hash must keep rescan pending until external hash completes"
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "mid-rescan forced hash must prevent premature RootReport: {partial:?}"
+    );
+
+    // Deliver the external hash completion and finish the crawl.
+    let dones: Vec<_> = jobs.into_iter().map(HashNeed::run).collect();
+    let mut combined = a.commit_hashed_batch(dones).unwrap();
+    combined.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let new_a = a
+        .meta("src", &p("/src/a"))
+        .unwrap()
+        .expect("/src/a indexed");
+    assert_eq!(new_a.content_hash(), hash_bytes(b"new-a"));
+    let updated_root = dir_node(&[
+        dir_file("a", &new_a),
+        dir_file("b", &old_b),
+        dir_file("c", &old_c),
+    ]);
+    assert_ne!(old_root, updated_root);
+    assert!(
+        combined.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == updated_root.as_bytes()
+        )),
+        "expected updated RootReport after external forced hash: {combined:?}"
+    );
+}
+
+#[test]
+fn async_stat_rescan_defers_to_external_forced_hash() {
+    use arborsync_core::hashing::HashNeed;
+    use arborsync_core::merkle::dir_node;
+    use arborsync_core::slave::RescanStat;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old_bytes = b"old user file";
+    let new_bytes = b"new user file";
+    let old = setup_same_stat_diverged_dir_replace(&mut a, old_bytes, new_bytes);
+    let old_root = dir_node(&[dir_file("x", &old)]);
+
+    let jobs = a.take_hash_jobs();
+    assert_eq!(jobs.len(), 1);
+
+    // Drive the async daemon rescan stat loop while the external forced hash is held.
+    a.request_rescan("src").unwrap();
+    let mut partial = Vec::new();
+    loop {
+        let stats = a.take_rescan_stats().unwrap();
+        if stats.is_empty() {
+            break;
+        }
+        let stated = stats.into_iter().map(RescanStat::inspect).collect();
+        partial.extend(a.apply_rescan_stats(stated).unwrap());
+    }
+    partial.extend(a.crawl_step().unwrap());
+
+    assert!(
+        a.crawl_pending(),
+        "async stat rescan must remain pending while external forced hash is active"
+    );
+    assert!(!a.rescan_wants_stat());
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "async stat rescan must not emit premature RootReport: {partial:?}"
+    );
+
+    // Complete external hash and finish crawl.
+    let dones: Vec<_> = jobs.into_iter().map(HashNeed::run).collect();
+    let mut combined = a.commit_hashed_batch(dones).unwrap();
+    combined.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(new_bytes));
+    let new_root = dir_node(&[dir_file("x", &indexed)]);
+    assert_ne!(old_root, new_root);
+    assert!(
+        combined.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == new_root.as_bytes()
+        )),
+        "expected RootReport with updated root after external hash: {combined:?}"
+    );
+}
+
+#[test]
+fn external_forced_hash_on_vanished_file_holds_rescan_until_done() {
+    use arborsync_core::hashing::{HashNeed, HashOutcome};
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let _old = a.seed_remote_file("src", P, b"old");
+
+    // Take a forced hash externally for `/src/x`, then unlink `/src/x` from disk
+    // before starting the rescan so stat never sees `/src/x`.
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let jobs = plan.hash;
+    assert_eq!(jobs.len(), 1);
+    fs::remove_file(a.local("src").join("x")).unwrap();
+
+    let partial = a.rescan("src").unwrap();
+    assert!(
+        a.crawl_pending(),
+        "start_rescan must seed awaiting_hash so vanished file still holds rescan"
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "rescan must not emit RootReport while vanished file hash is in flight: {partial:?}"
+    );
+
+    let dones: Vec<_> = jobs.into_iter().map(HashNeed::run).collect();
+    assert!(
+        matches!(dones.as_slice(), [d] if matches!(d.outcome, HashOutcome::Absent)),
+        "expected HashOutcome::Absent for unlinked file, got {dones:?}"
+    );
+    let mut combined = a.commit_hashed_batch(dones).unwrap();
+    combined.extend(a.finish_crawl().unwrap());
+
+    assert!(!a.crawl_pending());
+    assert_eq!(a.meta("src", &p(P)).unwrap(), None);
+    assert!(
+        combined
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p(P))),
+        "expected Delete after absent hash completes: {combined:?}"
+    );
+    let empty_root = dir_node(&[]);
+    assert!(
+        combined.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == empty_root.as_bytes()
+        )),
+        "expected empty RootReport after vanished file hash completes: {combined:?}"
+    );
+}
+
+#[test]
+fn multi_checkout_queued_rescan_tracks_hash_completion_and_subscribe_ack_clears() {
+    use arborsync_core::hashing::HashNeed;
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = backup_slave(&s, MemoryContent::new());
+    a.seed_remote_file("src", "/src/x", b"old-x");
+    a.seed_remote_file("bak", "/y", b"old-y");
+
+    fs::write(a.local("src").join("x"), b"new-x").unwrap();
+    fs::write(a.local("bak").join("y"), b"new-y").unwrap();
+    let src_jobs = a
+        .plan_local("src", LocalEvent::Changed(p("/src/x")))
+        .unwrap()
+        .hash;
+    let bak_jobs = a
+        .plan_local("bak", LocalEvent::Changed(p("/y")))
+        .unwrap()
+        .hash;
+    assert_eq!(src_jobs.len(), 1);
+    assert_eq!(bak_jobs.len(), 1);
+
+    // Queue rescans for both checkouts: "src" is front, "bak" is queued behind it.
+    a.request_rescan("src").unwrap();
+    a.request_rescan("bak").unwrap();
+    let partial = a.finish_crawl().unwrap();
+    assert!(a.crawl_pending());
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "no RootReport while front checkout hash is still in flight: {partial:?}"
+    );
+
+    // Complete non-front checkout "bak"'s hash while "src" is still at the front.
+    let bak_dones: Vec<_> = bak_jobs.into_iter().map(HashNeed::run).collect();
+    let mut combined = a.commit_hashed_batch(bak_dones).unwrap();
+    assert!(a.crawl_pending());
+
+    // Now complete "src"'s hash and finish both rescans: "bak" must NOT stay wedged.
+    let src_dones: Vec<_> = src_jobs.into_iter().map(HashNeed::run).collect();
+    combined.extend(a.commit_hashed_batch(src_dones).unwrap());
+    combined.extend(a.finish_crawl().unwrap());
+    assert!(
+        !a.crawl_pending(),
+        "non-front queued rescan must observe hash completion via rescan_for_mut"
+    );
+
+    let new_x = a.meta("src", &p("/src/x")).unwrap().expect("/src/x indexed");
+    let new_y = a.meta("bak", &p("/y")).unwrap().expect("/y indexed");
+    assert_eq!(new_x.content_hash(), hash_bytes(b"new-x"));
+    assert_eq!(new_y.content_hash(), hash_bytes(b"new-y"));
+    let src_root = dir_node(&[dir_file("x", &new_x)]);
+    let bak_root = dir_node(&[dir_file("y", &new_y)]);
+    assert!(combined.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::RootReport { checkout_id, path, root }
+            if checkout_id == "src" && path == &p("/src") && root.as_bytes() == src_root.as_bytes()
+    )));
+    assert!(combined.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::RootReport { checkout_id, path, root }
+            if checkout_id == "bak" && path == &p("/") && root.as_bytes() == bak_root.as_bytes()
+    )));
+
+    // Verify `SubscribeAck` (`outbound.clear_all` + `invalidate_all_hashes`) clears
+    // `awaiting_hash` on an already-queued rescan so it cannot wedge.
+    fs::write(a.local("src").join("z"), b"held-z").unwrap();
+    let held = a
+        .plan_local("src", LocalEvent::Changed(p("/src/z")))
+        .unwrap()
+        .hash;
+    assert_eq!(held.len(), 1);
+    a.request_rescan("src").unwrap();
+    let _ = a.send(ProtocolMessage::SubscribeAck { checkouts: vec![] });
+    let _ = a.finish_crawl().unwrap();
+    assert!(
+        !a.crawl_pending(),
+        "SubscribeAck invalidate_all_hashes must clear awaiting_hash on existing rescans"
+    );
+}
