@@ -12,7 +12,7 @@ use arborsync_core::master::{Master, MasterError, Reply as MasterReply};
 use arborsync_core::protocol::{BulkHeader, ProtocolMessage, TransferId};
 use arborsync_core::slave::{Reply as SlaveReply, Slave, SlaveError};
 use arborsync_core::transfer::{
-    ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, PreparedFulfill, SignatureJob,
+    ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, FulfillJob, PreparedFulfill, SignatureJob,
 };
 use arborsync_core::transport::{
     self, Connection, RecvStream, copy_bulk_body_async, read_bulk_header,
@@ -194,7 +194,7 @@ pub trait BulkApplyActor: Send + 'static {
         ctx: Self::Ctx,
         header: BulkHeader,
     ) -> Result<ApplyBulkPlan<Self::Key, Self::Reply>, Self::Error>;
-    fn cancel_on_error(&mut self, _ctx: Self::Ctx, _header: &BulkHeader) {}
+    fn cancel_on_error(&mut self, ctx: Self::Ctx, header: &BulkHeader, job_id: BulkJobId);
     fn finish_and_end(
         &mut self,
         ctx: Self::Ctx,
@@ -217,8 +217,8 @@ impl BulkApplyActor for Master {
         self.begin_apply_bulk(peer, header.size);
         self.prepare_apply_bulk(peer, header)
     }
-    fn cancel_on_error(&mut self, peer: [u8; 32], header: &BulkHeader) {
-        self.cancel_apply_bulk(&(peer, header.transfer_id));
+    fn cancel_on_error(&mut self, peer: [u8; 32], header: &BulkHeader, job_id: BulkJobId) {
+        self.cancel_apply_job(&(peer, header.transfer_id), job_id);
     }
     fn finish_and_end(
         &mut self,
@@ -248,6 +248,9 @@ impl BulkApplyActor for Slave {
         self.begin_apply_bulk(header.size);
         self.prepare_apply_bulk(header)
     }
+    fn cancel_on_error(&mut self, (): (), header: &BulkHeader, job_id: BulkJobId) {
+        self.cancel_apply_job(header.transfer_id, job_id);
+    }
     fn finish_and_end(
         &mut self,
         (): (),
@@ -276,10 +279,11 @@ pub async fn receive_bulk_stream<S: BulkApplyActor>(
             Ok(actor.call(move |st| { st.end_done(ctx, &reply); reply }).await)
         }
         ApplyBulkPlan::Reconstruct(job) => {
+            let job_id = job.job_id();
             let outcome = match transport::receive_bulk_outcome(&mut recv, header.size, job).await {
                 Ok(outcome) => outcome,
                 Err(err) => {
-                    actor.send(move |st| st.cancel_on_error(ctx, &header));
+                    actor.send(move |st| st.cancel_on_error(ctx, &header, job_id));
                     return Err(err.into());
                 }
             };

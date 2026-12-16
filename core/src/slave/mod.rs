@@ -37,7 +37,7 @@ use operations::{ClaimId, DirCasBasis, OperationRegistry, SettledOperation};
 use outbound::DirtyMode;
 use recovery::SourceState;
 
-pub use crate::apply::{ApplyError, RollbackError};
+pub use crate::apply::{ApplyError, BulkJobId, RollbackError};
 pub use crate::crawl::{RescanStat, RescanStated};
 pub use crate::transfer::FulfillJob;
 pub use recovery::offline_recovery_status;
@@ -2634,5 +2634,163 @@ mod tests {
             ));
             slave.assert_operation_invariants();
         }
+    }
+
+    #[test]
+    fn slave_cancel_apply_job_decrements_only_own_registration_across_overlapping_inbound_jobs() {
+        use std::io::Write;
+
+        use crate::meta::hash_bytes;
+        use crate::protocol::{BulkEncoding, BulkHeader};
+        use crate::test_support::mem_store;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let cfg_path = tmp.path().join("slave.toml");
+        let cfg = SlaveConfig {
+            slave_id: "dev-alice".into(),
+            master_addr: "127.0.0.1:8443".into(),
+            transport: TransportKind::Quic,
+            slave_key_path: tmp.path().join("slave.key").to_string_lossy().into_owned(),
+            master_public_keys: vec![format_hex_key(&[0x11u8; 32])],
+            db_path: tmp.path().join("slave.redb").to_string_lossy().into_owned(),
+            control_socket: None,
+            control_socket_mode: None,
+            log_level: "info".into(),
+            max_checkouts_per_slave: 16,
+            watcher_debounce_ms: 200,
+            rescan_interval_seconds: 60,
+            status_interval_seconds: 5,
+            checkouts: vec![CheckoutConfig {
+                id: "src".into(),
+                central: "/src".into(),
+                local: src_dir.to_string_lossy().into_owned(),
+            }],
+            tune: TuneSpec::default(),
+        };
+        fs::write(&cfg_path, cfg.to_toml().unwrap()).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), mem_store()).unwrap();
+        slave.assert_operation_invariants();
+
+        let body1 = b"slave-cancel-v1";
+        let meta1 =
+            FileMetadata::file(body1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(body1));
+        let Reply::Send(msgs1) = slave
+            .handle(ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
+                checkout_id: "src".into(),
+                path: p("/src/item.txt"),
+                new: meta1.clone(),
+                basis: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected Reply::Send");
+        };
+        let [ProtocolMessage::SignatureRequest { transfer_id: id1, .. }] = msgs1.as_slice() else {
+            panic!("expected SignatureRequest");
+        };
+        let id1 = *id1;
+        let hdr1 = BulkHeader {
+            transfer_id: id1,
+            checkout_id: "src".into(),
+            path: p("/src/item.txt"),
+            want_hash: meta1.content_hash(),
+            encoding: BulkEncoding::Whole,
+            size: body1.len() as u64,
+        };
+
+        // Prepare two overlapping inbound jobs on id1.
+        let ApplyBulkPlan::Reconstruct(job1) = slave.prepare_apply_bulk(hdr1.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct for job1");
+        };
+        let ApplyBulkPlan::Reconstruct(job2) = slave.prepare_apply_bulk(hdr1.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct for job2");
+        };
+        let j1 = job1.job_id();
+        let j2 = job2.job_id();
+        assert_ne!(j1, j2);
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 2);
+        slave.assert_operation_invariants();
+
+        // Cancelling job1 twice decrements only once (2 -> 1); job2 remains registered.
+        drop(job1);
+        slave.cancel_apply_job(id1, j1);
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 1);
+        slave.cancel_apply_job(id1, j1);
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 1);
+        slave.assert_operation_invariants();
+
+        // Start a third job, then fail job2 with Retry -> only job2 is removed (2 -> 1).
+        let ApplyBulkPlan::Reconstruct(job3) = slave.prepare_apply_bulk(hdr1.clone()).unwrap()
+        else {
+            panic!("expected Reconstruct for job3");
+        };
+        let j3 = job3.job_id();
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 2);
+        let mut st2 = job2.open_stage().unwrap();
+        st2.write_all(b"corrupt").unwrap();
+        let fail2 = job2.complete_whole(st2);
+        assert!(matches!(
+            slave.finish_apply_bulk(fail2).unwrap(),
+            Reply::Send(ref v) if matches!(v.as_slice(), [ProtocolMessage::SignatureRequest { transfer_id, .. }] if *transfer_id == id1)
+        ));
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 1);
+        slave.assert_operation_invariants();
+
+        // Supersede the same slot with a newer announce; stale cancel of j3 must not touch the new entry.
+        let body2 = b"slave-cancel-v2";
+        let meta2 =
+            FileMetadata::file(body2.len() as u64, 1_700_000_000_001, 0o100644, hash_bytes(body2));
+        let Reply::Send(msgs2) = slave
+            .handle(ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId::NONE,
+                checkout_id: "src".into(),
+                path: p("/src/item.txt"),
+                new: meta2.clone(),
+                basis: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected Reply::Send");
+        };
+        let [ProtocolMessage::SignatureRequest { transfer_id: id2, .. }] = msgs2.as_slice() else {
+            panic!("expected SignatureRequest");
+        };
+        let id2 = *id2;
+        assert_ne!(id1, id2);
+        let hdr2 = BulkHeader {
+            transfer_id: id2,
+            checkout_id: "src".into(),
+            path: p("/src/item.txt"),
+            want_hash: meta2.content_hash(),
+            encoding: BulkEncoding::Whole,
+            size: body2.len() as u64,
+        };
+        let ApplyBulkPlan::Reconstruct(new_job) = slave.prepare_apply_bulk(hdr2).unwrap() else {
+            panic!("expected Reconstruct for new_job");
+        };
+        assert_eq!(slave.outbound.inbound_active_job_count(id1), 0);
+        assert_eq!(slave.outbound.inbound_active_job_count(id2), 1);
+        drop(job3);
+        slave.cancel_apply_job(id1, j3);
+        slave.cancel_apply_job(id2, j3);
+        assert_eq!(slave.outbound.inbound_active_job_count(id2), 1);
+        slave.assert_operation_invariants();
+
+        // Committing new_job installs v2 and clears active job count cleanly.
+        let outcome = new_job.run_slice(body2).unwrap();
+        assert!(matches!(
+            slave.finish_apply_bulk(outcome).unwrap(),
+            Reply::Send(ref v) if v.is_empty()
+        ));
+        assert_eq!(slave.outbound.inbound_active_job_count(id2), 0);
+        assert_eq!(fs::read(src_dir.join("item.txt")).unwrap(), body2);
+        slave.assert_operation_invariants();
     }
 }

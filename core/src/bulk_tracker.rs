@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::time::Instant;
 
-use crate::apply::{ApplyBulkOutcome, VerifiedContent};
+use crate::apply::{ApplyBulkOutcome, BulkJobId, VerifiedContent};
 use crate::hash::ContentHash;
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
@@ -23,6 +23,11 @@ pub(crate) struct PendingEntry<M> {
     /// When the last `SignatureRequest` for this row went out. The origin-bytes
     /// wait keeps its original stamp; this clock only gates a re-ask.
     pub asked_at: Instant,
+    /// Active off-actor reconstruction jobs currently in flight for this
+    /// pending entry. Each job gets a unique non-zero [`BulkJobId`] from
+    /// [`BulkApplyTracker::begin_job`], and the entry stays marked active as
+    /// long as at least one concurrent job remains in flight.
+    active_jobs: Vec<BulkJobId>,
 }
 
 pub(crate) enum FinishDecision<K, M> {
@@ -95,6 +100,10 @@ pub(crate) struct BulkApplyTracker<K: PendingKeyScope, M> {
     /// in strict 1-to-1 consistency with `waiting`; empty sets are pruned.
     /// Enables `O(log P + K log P)` prefix pruning in [`Self::remove_by_prefix`].
     by_path: BTreeMap<CanonicalPath, HashSet<K>>,
+    /// Monotonically increasing allocator for non-zero [`BulkJobId`]s across
+    /// the lifetime of this tracker, preventing stale job cancellations from
+    /// colliding with superseded entries.
+    next_job_id: u64,
 }
 
 fn unindex_slot_and_scope<K: PendingKeyScope + Eq + Hash>(
@@ -153,6 +162,7 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
             by_slot: HashMap::new(),
             by_scope: HashMap::new(),
             by_path: BTreeMap::new(),
+            next_job_id: 1,
         }
     }
 
@@ -211,8 +221,56 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                 extra,
                 retried: false,
                 asked_at: now,
+                active_jobs: Vec::new(),
             },
         );
+    }
+
+    pub(crate) fn begin_job(&mut self, key: &K) -> Option<BulkJobId> {
+        let entry = self.waiting.get_mut(key)?;
+        let job_id = BulkJobId::new(self.next_job_id);
+        self.next_job_id = self.next_job_id.checked_add(1).expect("BulkJobId overflow");
+        entry.active_jobs.push(job_id);
+        Some(job_id)
+    }
+
+    pub(crate) fn cancel_job(&mut self, key: &K, job_id: BulkJobId) -> bool {
+        let Some(entry) = self.waiting.get_mut(key) else {
+            return false;
+        };
+        let Some(pos) = entry.active_jobs.iter().position(|&id| id == job_id) else {
+            return false;
+        };
+        entry.active_jobs.swap_remove(pos);
+        true
+    }
+
+    pub(crate) fn cancel_one_job(&mut self, key: &K) -> bool {
+        self.waiting
+            .get_mut(key)
+            .and_then(|entry| entry.active_jobs.pop())
+            .is_some()
+    }
+
+    pub(crate) fn has_active_jobs(&self, key: &K) -> bool {
+        self.waiting
+            .get(key)
+            .is_some_and(|entry| !entry.active_jobs.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_job_count(&self, key: &K) -> usize {
+        self.waiting
+            .get(key)
+            .map_or(0, |entry| entry.active_jobs.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_active_jobs(&self) -> usize {
+        self.waiting
+            .values()
+            .map(|entry| entry.active_jobs.len())
+            .sum()
     }
 
     pub(crate) fn matching_pending(
@@ -229,22 +287,32 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
     }
 
     pub(crate) fn finish(&mut self, outcome: ApplyBulkOutcome<K>) -> FinishDecision<K, M> {
-        let (key, transfer_id, checkout_id, path, want_hash, verified) = match outcome {
+        let (key, job_id, transfer_id, checkout_id, path, want_hash, verified) = match outcome {
             ApplyBulkOutcome::Ready {
                 key,
+                job_id,
                 transfer_id,
                 checkout_id,
                 path,
                 verified,
                 want_hash,
-            } => (key, transfer_id, checkout_id, path, want_hash, Some(verified)),
-            ApplyBulkOutcome::Failed {
+            } => (
                 key,
+                job_id,
                 transfer_id,
                 checkout_id,
                 path,
                 want_hash,
-            } => (key, transfer_id, checkout_id, path, want_hash, None),
+                Some(verified),
+            ),
+            ApplyBulkOutcome::Failed {
+                key,
+                job_id,
+                transfer_id,
+                checkout_id,
+                path,
+                want_hash,
+            } => (key, job_id, transfer_id, checkout_id, path, want_hash, None),
         };
 
         let matches_pending = self.waiting.get(&key).is_some_and(|pending| {
@@ -290,6 +358,9 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
                     };
                 }
                 let pending = self.waiting.get_mut(&key).expect("pending");
+                if let Some(pos) = pending.active_jobs.iter().position(|&id| id == job_id) {
+                    pending.active_jobs.swap_remove(pos);
+                }
                 pending.retried = true;
                 pending.asked_at = Instant::now();
                 FinishDecision::Retry(ProtocolMessage::SignatureRequest {
@@ -644,7 +715,23 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         K: std::fmt::Debug,
         K::Scope: std::fmt::Debug,
     {
+        let mut seen_jobs: HashSet<BulkJobId> = HashSet::new();
         for (key, entry) in &self.waiting {
+            for &job_id in &entry.active_jobs {
+                assert!(
+                    job_id.is_assigned(),
+                    "waiting key {key:?} holds unassigned BulkJobId(0)"
+                );
+                assert!(
+                    job_id.raw() < self.next_job_id,
+                    "waiting key {key:?} holds out-of-range {job_id:?} >= next_job_id {}",
+                    self.next_job_id
+                );
+                assert!(
+                    seen_jobs.insert(job_id),
+                    "duplicate active BulkJobId {job_id:?} in BulkApplyTracker"
+                );
+            }
             let scope = key.scope();
             let slot_keys = self
                 .by_slot
@@ -990,8 +1077,13 @@ mod tests {
         let verified = stage.finish(hash).unwrap();
         assert_eq!(verified.len(), body.len() as u64);
 
+        let job_id = tracker.begin_job(&id).unwrap();
+        assert!(tracker.has_active_jobs(&id));
+        assert_eq!(tracker.active_job_count(&id), 1);
+
         match tracker.finish(ApplyBulkOutcome::Ready {
             key: id,
+            job_id,
             transfer_id: id,
             checkout_id: "src".into(),
             path: p("/src/a.txt"),
@@ -1031,9 +1123,11 @@ mod tests {
         let mut stage = BulkStage::create(dir.path()).unwrap();
         stage.write_all(body).unwrap();
         let verified = stage.finish(hash).unwrap();
+        let job_id = tracker.begin_job(&id).unwrap();
 
         match tracker.finish(ApplyBulkOutcome::Ready {
             key: id,
+            job_id,
             transfer_id: id,
             checkout_id: "src".into(),
             path: p("/src/a.txt"),
@@ -1082,6 +1176,7 @@ mod tests {
 
         match tracker.finish(ApplyBulkOutcome::Ready {
             key: id,
+            job_id: BulkJobId::UNASSIGNED,
             transfer_id: id,
             checkout_id: "src".into(),
             path: p("/src/a.txt"),
@@ -1098,6 +1193,7 @@ mod tests {
         // Stale failure for hash1 must resolve as NotPending and not consume retry budget for hash2.
         match tracker.finish(ApplyBulkOutcome::Failed {
             key: id,
+            job_id: BulkJobId::UNASSIGNED,
             transfer_id: id,
             checkout_id: "src".into(),
             path: p("/src/a.txt"),
@@ -1137,7 +1233,8 @@ mod tests {
             &dir.path().join("a.txt"),
             false,
         )
-        .unwrap();
+        .unwrap()
+        .with_job_id(tracker.begin_job(&id).unwrap());
         let outcome = job.run_slice(b"bad").unwrap();
         match tracker.finish(outcome) {
             FinishDecision::Retry(ProtocolMessage::SignatureRequest {
@@ -1153,10 +1250,13 @@ mod tests {
             _ => panic!("expected Retry"),
         }
         assert!(tracker.get(&id).unwrap().retried);
+        assert!(!tracker.has_active_jobs(&id));
         tracker.assert_index_invariants();
 
+        let retry_job = tracker.begin_job(&id).unwrap();
         match tracker.finish(ApplyBulkOutcome::Failed {
             key: id,
+            job_id: retry_job,
             transfer_id: id,
             checkout_id: "src".into(),
             path: p("/src/a.txt"),
@@ -1217,6 +1317,7 @@ mod tests {
             let verified = make_verified(payload, wh);
             match tracker.finish(ApplyBulkOutcome::Ready {
                 key,
+                job_id: BulkJobId::UNASSIGNED,
                 transfer_id: tid,
                 checkout_id: ck.into(),
                 path: p(path_str),
@@ -1241,6 +1342,7 @@ mod tests {
 
             match tracker.finish(ApplyBulkOutcome::Failed {
                 key,
+                job_id: BulkJobId::UNASSIGNED,
                 transfer_id: tid,
                 checkout_id: ck.into(),
                 path: p(path_str),
@@ -1276,6 +1378,7 @@ mod tests {
         assert!(matches!(
             tracker.finish(ApplyBulkOutcome::Ready {
                 key: id,
+                job_id: BulkJobId::UNASSIGNED,
                 transfer_id: id,
                 checkout_id: "src".into(),
                 path: p("/src/a.txt"),
@@ -1297,6 +1400,7 @@ mod tests {
         assert!(matches!(
             tracker.finish(ApplyBulkOutcome::Failed {
                 key: id,
+                job_id: BulkJobId::UNASSIGNED,
                 transfer_id: id,
                 checkout_id: "src".into(),
                 path: p("/src/a.txt"),
@@ -1453,9 +1557,11 @@ mod tests {
         let mut stage = BulkStage::create(dir.path()).unwrap();
         stage.write_all(b"b1").unwrap();
         let verified_b1 = stage.finish(hash_bytes(b"b1")).unwrap();
+        let b1_job = tracker.begin_job(&k_b1).unwrap();
         assert!(matches!(
             tracker.finish(ApplyBulkOutcome::Ready {
                 key: k_b1,
+                job_id: b1_job,
                 transfer_id: k_b1.1,
                 checkout_id: "src".into(),
                 path: p("/src/shared.txt"),
@@ -1963,5 +2069,131 @@ mod tests {
             ratio < 32.0,
             "expected near-linear O(N log N) scaling (8x input -> ~10x, well below 64x quadratic): n=500 {t_small:?}, n=4000 {t_large:?}, ratio={ratio:.2}x"
         );
+    }
+
+    #[test]
+    fn tracker_per_job_active_accounting_is_idempotent_and_isolated_across_overlap_retry_and_replace()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let peer = [0xA1; 32];
+        let key = (peer, TransferId(1));
+        let body_v1 = b"version-one";
+        let hash_v1 = hash_bytes(body_v1);
+        let body_v2 = b"version-two-replacement";
+        let hash_v2 = hash_bytes(body_v2);
+
+        let mut tracker: BulkApplyTracker<([u8; 32], TransferId), u32> = BulkApplyTracker::new();
+        assert_eq!(tracker.begin_job(&key), None);
+        assert!(!tracker.has_active_jobs(&key));
+        assert!(!tracker.cancel_job(&key, BulkJobId::UNASSIGNED));
+        assert!(!tracker.cancel_one_job(&key));
+
+        tracker.track(
+            key,
+            TransferId(1),
+            "src".into(),
+            p("/src/x.txt"),
+            meta_for(body_v1),
+            1,
+            now,
+        );
+        assert!(!tracker.has_active_jobs(&key));
+        assert_eq!(tracker.active_job_count(&key), 0);
+
+        // 1. Overlapping jobs get distinct non-zero BulkJobIds; cancel_job is idempotent.
+        let j1 = tracker.begin_job(&key).unwrap();
+        let j2 = tracker.begin_job(&key).unwrap();
+        let j3 = tracker.begin_job(&key).unwrap();
+        assert!(j1.is_assigned() && j2.is_assigned() && j3.is_assigned());
+        assert_ne!(j1, j2);
+        assert_ne!(j2, j3);
+        assert_ne!(j1, j3);
+        assert!(tracker.has_active_jobs(&key));
+        assert_eq!(tracker.active_job_count(&key), 3);
+        tracker.assert_index_invariants();
+
+        // Cancelling j1 twice removes only j1 once; j2 and j3 remain active.
+        assert!(tracker.cancel_job(&key, j1));
+        assert_eq!(tracker.active_job_count(&key), 2);
+        assert!(!tracker.cancel_job(&key, j1));
+        assert_eq!(tracker.active_job_count(&key), 2);
+        assert!(tracker.has_active_jobs(&key));
+        tracker.assert_index_invariants();
+
+        // 2. Unmatched outcome (wrong want_hash) returns NotPending without touching active_jobs.
+        assert!(matches!(
+            tracker.finish(ApplyBulkOutcome::Failed {
+                key,
+                job_id: j2,
+                transfer_id: TransferId(1),
+                checkout_id: "src".into(),
+                path: p("/src/x.txt"),
+                want_hash: hash_v2,
+            }),
+            FinishDecision::NotPending { .. }
+        ));
+        assert_eq!(tracker.active_job_count(&key), 2);
+        tracker.assert_index_invariants();
+
+        // 3. Job 2 fails with Retry -> removes ONLY j2, leaving j3 registered.
+        assert!(matches!(
+            tracker.finish(ApplyBulkOutcome::Failed {
+                key,
+                job_id: j2,
+                transfer_id: TransferId(1),
+                checkout_id: "src".into(),
+                path: p("/src/x.txt"),
+                want_hash: hash_v1,
+            }),
+            FinishDecision::Retry(_)
+        ));
+        assert!(tracker.get(&key).unwrap().retried);
+        assert!(tracker.has_active_jobs(&key));
+        assert_eq!(tracker.active_job_count(&key), 1);
+        assert!(!tracker.cancel_job(&key, j2));
+        tracker.assert_index_invariants();
+
+        // 4. Replacing the exact same key resets active_jobs; stale cancel_job(j3) never affects new entry.
+        tracker.track(
+            key,
+            TransferId(1),
+            "src".into(),
+            p("/src/x.txt"),
+            meta_for(body_v2),
+            2,
+            now,
+        );
+        assert!(!tracker.has_active_jobs(&key));
+        let j_new = tracker.begin_job(&key).unwrap();
+        assert_ne!(j_new, j3);
+        assert_eq!(tracker.active_job_count(&key), 1);
+        assert!(!tracker.cancel_job(&key, j3));
+        assert!(tracker.has_active_jobs(&key));
+        assert_eq!(tracker.active_job_count(&key), 1);
+        tracker.assert_index_invariants();
+
+        // 5. Commit atomically removes pending entry and all concurrent active jobs.
+        let j_new2 = tracker.begin_job(&key).unwrap();
+        assert_eq!(tracker.active_job_count(&key), 2);
+        let mut stage = BulkStage::create(dir.path()).unwrap();
+        stage.write_all(body_v2).unwrap();
+        let verified = stage.finish(hash_v2).unwrap();
+        assert!(matches!(
+            tracker.finish(ApplyBulkOutcome::Ready {
+                key,
+                job_id: j_new,
+                transfer_id: TransferId(1),
+                checkout_id: "src".into(),
+                path: p("/src/x.txt"),
+                verified,
+                want_hash: hash_v2,
+            }),
+            FinishDecision::Commit { .. }
+        ));
+        assert_eq!(tracker.len(), 0);
+        assert_eq!(tracker.total_active_jobs(), 0);
+        assert!(!tracker.cancel_job(&key, j_new2));
+        tracker.assert_index_invariants();
     }
 }

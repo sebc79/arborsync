@@ -41,7 +41,9 @@ pub(crate) use recovery::{
 
 pub(crate) use sidecar::write_sidecar_hashed;
 
-pub use staging::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkStage, VerifiedContent};
+pub use staging::{
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, BulkStage, VerifiedContent,
+};
 pub(crate) use staging::MAX_INLINE_SYMLINK;
 
 pub(crate) use transaction::{

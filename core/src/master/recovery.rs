@@ -1789,13 +1789,6 @@ impl Master {
         {
             return true;
         }
-        if self
-            .active_bulks
-            .values()
-            .any(|path| prefixes_overlap(prefix, path))
-        {
-            return true;
-        }
         self.active_hash_gen.keys().any(|key| match key {
             HashKey::Central(path) => prefixes_overlap(prefix, path),
             HashKey::Checkout { .. } => false,

@@ -10,8 +10,8 @@ use crate::protocol::{
 
 use super::operations::{InboundBulkFinish, SlaveCompletedInbound};
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Reply, SidecarPolicy, Slave,
-    SlaveError, SlaveStep,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, FulfillJob, Reply, SidecarPolicy,
+    Slave, SlaveError, SlaveStep,
 };
 
 impl Slave {
@@ -82,7 +82,15 @@ impl Slave {
         let stage_root = self.checkout(&header.checkout_id)?.local.clone();
         let kind_changed = previous.as_ref().is_some_and(|prev| prev.kind() != new_kind);
         let job = ApplyBulkJob::prepare(key, &header, new_kind, stage_root, &host, kind_changed)?;
-        Ok(ApplyBulkPlan::Reconstruct(job))
+        let job_id = self
+            .outbound
+            .begin_inbound_job(key)
+            .expect("pending inbound entry verified above");
+        Ok(ApplyBulkPlan::Reconstruct(job.with_job_id(job_id)))
+    }
+
+    pub fn cancel_apply_job(&mut self, id: TransferId, job_id: BulkJobId) {
+        self.outbound.cancel_inbound_job(id, job_id);
     }
 
     pub fn finish_apply_bulk(&mut self, outcome: ApplyBulkOutcome) -> Result<Reply, SlaveError> {

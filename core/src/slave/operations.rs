@@ -1114,6 +1114,23 @@ impl OperationRegistry {
             .map(|entry| entry.new.kind())
     }
 
+    pub(super) fn begin_inbound_job(&mut self, transfer_id: TransferId) -> Option<apply::BulkJobId> {
+        self.pending_bulk.begin_job(&transfer_id)
+    }
+
+    pub(super) fn cancel_inbound_job(
+        &mut self,
+        transfer_id: TransferId,
+        job_id: apply::BulkJobId,
+    ) -> bool {
+        self.pending_bulk.cancel_job(&transfer_id, job_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn inbound_active_job_count(&self, transfer_id: TransferId) -> usize {
+        self.pending_bulk.active_job_count(&transfer_id)
+    }
+
     pub(super) fn record_completed_inbound(
         &mut self,
         transfer_id: TransferId,

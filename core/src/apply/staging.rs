@@ -54,8 +54,31 @@ impl Drop for TempFile {
     }
 }
 
+/// Opaque per-job identifier tracking a single in-flight bulk reconstruction
+/// stream inside [`crate::bulk_tracker::BulkApplyTracker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BulkJobId(u64);
+
+impl BulkJobId {
+    pub(crate) const UNASSIGNED: Self = Self(0);
+
+    pub(crate) const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn is_assigned(self) -> bool {
+        self.0 != 0
+    }
+}
+
 pub struct ApplyBulkJob<K> {
     key: K,
+    job_id: BulkJobId,
     transfer_id: TransferId,
     checkout_id: String,
     path: CanonicalPath,
@@ -70,6 +93,7 @@ pub struct ApplyBulkJob<K> {
 pub enum ApplyBulkOutcome<K> {
     Ready {
         key: K,
+        job_id: BulkJobId,
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
@@ -78,11 +102,20 @@ pub enum ApplyBulkOutcome<K> {
     },
     Failed {
         key: K,
+        job_id: BulkJobId,
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         want_hash: ContentHash,
     },
+}
+
+impl<K> ApplyBulkOutcome<K> {
+    pub fn job_id(&self) -> BulkJobId {
+        match self {
+            Self::Ready { job_id, .. } | Self::Failed { job_id, .. } => *job_id,
+        }
+    }
 }
 
 impl<K> ApplyBulkJob<K> {
@@ -105,6 +138,7 @@ impl<K> ApplyBulkJob<K> {
         };
         Ok(Self {
             key,
+            job_id: BulkJobId::UNASSIGNED,
             transfer_id: header.transfer_id,
             checkout_id: header.checkout_id.clone(),
             path: header.path.clone(),
@@ -114,6 +148,16 @@ impl<K> ApplyBulkJob<K> {
             basis_tmp,
             want_hash: header.want_hash,
         })
+    }
+
+    pub(crate) fn with_job_id(mut self, job_id: BulkJobId) -> Self {
+        debug_assert!(job_id.is_assigned(), "BulkJobId must be non-zero");
+        self.job_id = job_id;
+        self
+    }
+
+    pub fn job_id(&self) -> BulkJobId {
+        self.job_id
     }
 
     pub fn is_delta(&self) -> bool {
@@ -187,6 +231,7 @@ impl<K> ApplyBulkJob<K> {
         match staged {
             Ok(verified) => ApplyBulkOutcome::Ready {
                 key: self.key,
+                job_id: self.job_id,
                 transfer_id: self.transfer_id,
                 checkout_id: self.checkout_id,
                 path: self.path,
@@ -195,6 +240,7 @@ impl<K> ApplyBulkJob<K> {
             },
             Err(_) => ApplyBulkOutcome::Failed {
                 key: self.key,
+                job_id: self.job_id,
                 transfer_id: self.transfer_id,
                 checkout_id: self.checkout_id,
                 path: self.path,

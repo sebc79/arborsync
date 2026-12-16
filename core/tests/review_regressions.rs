@@ -6605,3 +6605,167 @@ fn raw_non_canonical_wire_announcements_normalize_all_entry_kinds_across_rescan(
     assert_eq!(file_node(&link_before), file_node(&link_after));
     assert_eq!(link_after.mode(), 0o120777);
 }
+
+#[test]
+fn active_after_duplicate_cancel() {
+    use arborsync_core::master::ApplyBulkPlan;
+    use std::time::{Duration, Instant};
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let body = b"data";
+    let (id, _, _) = m.expect_sig_req(ALICE, announce("src", P, file_meta(body), None));
+    let h = whole_header_id(id, "src", P, body);
+    let ApplyBulkPlan::Reconstruct(first) = m.prepare_apply_bulk(ALICE, h.clone()).unwrap() else {
+        panic!()
+    };
+    let ApplyBulkPlan::Reconstruct(second) = m.prepare_apply_bulk(ALICE, h).unwrap() else {
+        panic!()
+    };
+    let future = Instant::now() + Duration::from_secs(60);
+    assert!(m.reask_idle(ALICE, future).is_empty());
+    drop(first);
+    m.cancel_apply_bulk(&(ALICE, id));
+    let reasked = m.reask_idle(ALICE, future);
+    drop(second);
+    assert!(reasked.is_empty());
+    m.cancel_apply_bulk(&(ALICE, id));
+    assert_eq!(m.reask_idle(ALICE, future).len(), 1);
+}
+
+#[test]
+fn cancel_apply_job_idempotency_supersede_isolation_and_retry_overlap() {
+    use arborsync_core::master::{ApplyBulkPlan, Reply as MasterReply};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let future = Instant::now() + Duration::from_secs(60);
+
+    // 1. cancel_apply_job idempotency: cancelling first.job_id() twice leaves second active.
+    let body1 = b"idempotent-cancel";
+    let (id1, _, _) = m.expect_sig_req(ALICE, announce("src", P, file_meta(body1), None));
+    let h1 = whole_header_id(id1, "src", P, body1);
+    let ApplyBulkPlan::Reconstruct(first) = m.prepare_apply_bulk(ALICE, h1.clone()).unwrap() else {
+        panic!("expected Reconstruct for first");
+    };
+    let ApplyBulkPlan::Reconstruct(second) = m.prepare_apply_bulk(ALICE, h1.clone()).unwrap() else {
+        panic!("expected Reconstruct for second");
+    };
+    let first_id = first.job_id();
+    let second_id = second.job_id();
+    assert_ne!(first_id, second_id);
+    assert!(m.reask_idle(ALICE, future).is_empty());
+
+    drop(first);
+    m.cancel_apply_job(&(ALICE, id1), first_id);
+    m.cancel_apply_job(&(ALICE, id1), first_id);
+    assert!(
+        m.reask_idle(ALICE, future).is_empty(),
+        "duplicate cancel of first_id must leave second active"
+    );
+
+    drop(second);
+    m.cancel_apply_job(&(ALICE, id1), second_id);
+    assert_eq!(m.reask_idle(ALICE, future).len(), 1);
+
+    // 2. Overlapping Job 1 finishing with Retry while Job 2 is still running keeps reask_idle suppressed,
+    //    and cancelling Job 2 afterward re-enables reask_idle.
+    let ApplyBulkPlan::Reconstruct(retry_job1) = m.prepare_apply_bulk(ALICE, h1.clone()).unwrap()
+    else {
+        panic!("expected Reconstruct for retry_job1");
+    };
+    let ApplyBulkPlan::Reconstruct(retry_job2) = m.prepare_apply_bulk(ALICE, h1).unwrap() else {
+        panic!("expected Reconstruct for retry_job2");
+    };
+    let retry_job2_id = retry_job2.job_id();
+    let mut bad_stage = retry_job1.open_stage().unwrap();
+    bad_stage.write_all(b"corrupt").unwrap();
+    let bad_outcome = retry_job1.complete_whole(bad_stage);
+    assert!(matches!(
+        m.finish_apply_bulk(ALICE, bad_outcome).unwrap(),
+        MasterReply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) if transfer_id == id1
+    ));
+    let later = Instant::now() + Duration::from_secs(120);
+    assert!(
+        m.reask_idle(ALICE, later).is_empty(),
+        "Retry on job1 must keep reask_idle suppressed while job2 is still active"
+    );
+    drop(retry_job2);
+    m.cancel_apply_job(&(ALICE, id1), retry_job2_id);
+    assert_eq!(m.reask_idle(ALICE, later).len(), 1);
+
+    // 3. Stale cancel_apply_job after pending entry superseding never decrements the newer entry's count.
+    let ApplyBulkPlan::Reconstruct(stale_job) = m
+        .prepare_apply_bulk(ALICE, whole_header_id(id1, "src", P, body1))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for stale_job");
+    };
+    let stale_id = stale_job.job_id();
+    let body2 = b"newer-superseding-version";
+    let (id2, _, _) = m.expect_sig_req(ALICE, announce("src", P, file_meta(body2), None));
+    assert_ne!(id1, id2);
+    let ApplyBulkPlan::Reconstruct(fresh_job) = m
+        .prepare_apply_bulk(ALICE, whole_header_id(id2, "src", P, body2))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for fresh_job");
+    };
+    let fresh_id = fresh_job.job_id();
+    assert_ne!(stale_id, fresh_id);
+
+    drop(stale_job);
+    m.cancel_apply_job(&(ALICE, id1), stale_id);
+    m.cancel_apply_job(&(ALICE, id2), stale_id);
+    assert!(
+        m.reask_idle(ALICE, later).is_empty(),
+        "stale cancel after supersede must not decrement newer entry's active count"
+    );
+    drop(fresh_job);
+    m.cancel_apply_job(&(ALICE, id2), fresh_id);
+    assert_eq!(m.reask_idle(ALICE, later).len(), 1);
+}
+
+#[test]
+fn slave_cancel_apply_job_keeps_overlapping_job_commit_intact() {
+    use arborsync_core::slave::{ApplyBulkPlan as SlaveApplyPlan, Reply as SlaveReply};
+    use std::io::Write;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let body = b"slave-overlap-body";
+    let msg = a.send(announce("src", P, file_meta(body), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id, .. }] = msg.as_slice() else {
+        panic!("expected SignatureRequest on slave, got {msg:?}");
+    };
+    let id = *id;
+    let h = whole_header_id(id, "src", P, body);
+
+    let SlaveApplyPlan::Reconstruct(first) = a.prepare_apply_bulk(h.clone()).unwrap() else {
+        panic!("expected Reconstruct for first");
+    };
+    let SlaveApplyPlan::Reconstruct(second) = a.prepare_apply_bulk(h).unwrap() else {
+        panic!("expected Reconstruct for second");
+    };
+    let first_id = first.job_id();
+    let second_id = second.job_id();
+    assert_ne!(first_id, second_id);
+
+    // Abort first stream and double-cancel its job_id; second job still commits cleanly.
+    drop(first);
+    a.cancel_apply_job(id, first_id);
+    a.cancel_apply_job(id, first_id);
+
+    let mut stage = second.open_stage().unwrap();
+    stage.write_all(body).unwrap();
+    let outcome = second.complete_whole(stage);
+    assert_eq!(outcome.job_id(), second_id);
+    assert!(matches!(
+        a.finish_apply_bulk(outcome).unwrap(),
+        SlaveReply::Send(ref v) if v.is_empty()
+    ));
+    assert_eq!(std::fs::read(a.local("src").join("x")).unwrap(), body);
+}

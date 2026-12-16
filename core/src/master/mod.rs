@@ -37,7 +37,7 @@ use crate::tune::Tune;
 
 use roster::{InterestKey, NotSubscribed, Roster, Session};
 
-pub use crate::apply::{ApplyError, BulkStage, RollbackError, VerifiedContent};
+pub use crate::apply::{ApplyError, BulkJobId, BulkStage, RollbackError, VerifiedContent};
 pub use crate::transfer::FulfillJob;
 pub use local::{CentralWalk, recompute_index, survey_central};
 pub use recovery::{
@@ -197,7 +197,6 @@ pub struct Master {
     roster: Roster,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
     completed_transfers: CompletedTransferCache<PendingKey, TransferResult>,
-    active_bulks: HashMap<PendingKey, CanonicalPath>,
     next_transfer_id: u64,
     fulfilling: HashMap<u64, [u8; 32]>,
     next_fulfill_id: u64,
@@ -225,7 +224,6 @@ impl Master {
             roster: Roster::default(),
             pending: BulkApplyTracker::new(),
             completed_transfers: CompletedTransferCache::new(),
-            active_bulks: HashMap::new(),
             next_transfer_id: 1,
             fulfilling: HashMap::new(),
             next_fulfill_id: 0,
@@ -464,13 +462,12 @@ impl Master {
             ProtocolMessage::TransferResult(result) => {
                 if !result.id.is_none() {
                     let key = (peer, result.id);
-                    if self
-                        .pending
-                        .settle_matching(&key, &result.checkout_id, &result.path, &result.outcome)
-                        .is_some()
-                    {
-                        self.active_bulks.remove(&key);
-                    }
+                    self.pending.settle_matching(
+                        &key,
+                        &result.checkout_id,
+                        &result.path,
+                        &result.outcome,
+                    );
                 }
                 Ok(MasterStep::Reply(Reply::Quiet))
             }
@@ -1922,12 +1919,13 @@ mod tests {
         );
         master.assert_pending_invariants();
 
-        // Put ALICE's id_a1 into active_bulks, then supersede it on the same slot.
+        // Put ALICE's id_a1 into active job tracking, then supersede it on the same slot.
         let plan = master
             .prepare_apply_bulk(ALICE, whole_header_id(id_a1, "src", "/src/x.txt", b"a-v1"))
             .unwrap();
         assert!(matches!(plan, ApplyBulkPlan::Reconstruct(_)));
-        assert!(master.active_bulks.contains_key(&(ALICE, id_a1)));
+        assert!(master.pending.has_active_jobs(&(ALICE, id_a1)));
+        assert_eq!(master.pending.active_job_count(&(ALICE, id_a1)), 1);
         master.assert_pending_invariants();
 
         let id_a2 = extract_id(
@@ -1937,7 +1935,7 @@ mod tests {
         );
         assert_ne!(id_a1, id_a2);
         assert!(master.pending.get(&(ALICE, id_a1)).is_none());
-        assert!(!master.active_bulks.contains_key(&(ALICE, id_a1)));
+        assert!(!master.pending.has_active_jobs(&(ALICE, id_a1)));
         assert!(master.pending.get(&(ALICE, id_a2)).is_some());
         assert!(master.pending.get(&(BACKUP, id_b1)).is_some());
         assert!(master.pending.get(&(BACKUP, id_b2)).is_some());
@@ -1965,7 +1963,7 @@ mod tests {
         // drop_pending_under clears ALICE's remaining entry.
         master.drop_pending_under(&p("/src"));
         assert_eq!(master.pending.len(), 0);
-        assert!(master.active_bulks.is_empty());
+        assert_eq!(master.pending.total_active_jobs(), 0);
         master.assert_pending_invariants();
     }
 
@@ -2015,10 +2013,11 @@ mod tests {
             panic!("expected Reconstruct");
         };
         assert!(master.pending.get(&(ALICE, id1)).is_some());
-        assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+        assert!(master.pending.has_active_jobs(&(ALICE, id1)));
+        assert_eq!(master.pending.active_job_count(&(ALICE, id1)), 1);
         master.assert_pending_invariants();
 
-        // Wrong path, wrong checkout, wrong peer, Accepted, Rejected all leave pending + active_bulks untouched.
+        // Wrong path, wrong checkout, wrong peer, Accepted, Rejected all leave pending + active jobs untouched.
         for (sender, result) in [
             (
                 ALICE,
@@ -2071,7 +2070,8 @@ mod tests {
                 .unwrap();
             assert!(matches!(reply, Reply::Quiet));
             assert!(master.pending.get(&(ALICE, id1)).is_some());
-            assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+            assert!(master.pending.has_active_jobs(&(ALICE, id1)));
+            assert_eq!(master.pending.active_job_count(&(ALICE, id1)), 1);
             master.assert_pending_invariants();
         }
 
@@ -2086,10 +2086,10 @@ mod tests {
             }))
         ));
         assert!(master.pending.get(&(ALICE, id1)).is_none());
-        assert!(!master.active_bulks.contains_key(&(ALICE, id1)));
+        assert!(!master.pending.has_active_jobs(&(ALICE, id1)));
         master.assert_pending_invariants();
 
-        // Matching Failed(MissingHash) settles BOTH pending and active_bulks cleanly.
+        // Matching Failed(MissingHash) settles pending entry and active jobs cleanly.
         let id2 = extract_id(
             master
                 .handle(ALICE, announce("src", "/src/y", file_meta(b"payload-2"), None))
@@ -2099,7 +2099,7 @@ mod tests {
             .prepare_apply_bulk(ALICE, whole_header_id(id2, "src", "/src/y", b"payload-2"))
             .unwrap();
         assert!(matches!(plan2, ApplyBulkPlan::Reconstruct(_)));
-        assert!(master.active_bulks.contains_key(&(ALICE, id2)));
+        assert!(master.pending.has_active_jobs(&(ALICE, id2)));
 
         let settled = master
             .handle(
@@ -2114,7 +2114,7 @@ mod tests {
             .unwrap();
         assert!(matches!(settled, Reply::Quiet));
         assert!(master.pending.get(&(ALICE, id2)).is_none());
-        assert!(!master.active_bulks.contains_key(&(ALICE, id2)));
+        assert!(!master.pending.has_active_jobs(&(ALICE, id2)));
         master.assert_pending_invariants();
     }
 
@@ -2159,10 +2159,12 @@ mod tests {
         else {
             panic!("expected Reconstruct for job2");
         };
-        assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+        assert!(master.pending.has_active_jobs(&(ALICE, id1)));
+        assert_eq!(master.pending.active_job_count(&(ALICE, id1)), 2);
         master.assert_pending_invariants();
 
-        // Job 1 fails first -> Retry; clears active_bulks while keeping pending entry (retried=true).
+        // Job 1 fails first -> Retry; removes ONLY job 1 from active_jobs while
+        // keeping job 2 registered (count 2 -> 1), so plan_reask_idle stays empty.
         let mut st1 = job1.open_stage().unwrap();
         st1.write_all(b"corrupt-1").unwrap();
         let fail1 = job1.complete_whole(st1);
@@ -2171,19 +2173,23 @@ mod tests {
             Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) if transfer_id == id1
         ));
         assert!(master.pending.get(&(ALICE, id1)).is_some_and(|e| e.retried));
-        assert!(!master.active_bulks.contains_key(&(ALICE, id1)));
+        assert!(master.pending.has_active_jobs(&(ALICE, id1)));
+        assert_eq!(master.pending.active_job_count(&(ALICE, id1)), 1);
+        let future = Instant::now() + Duration::from_secs(60);
+        assert!(master.plan_reask_idle(ALICE, future).is_empty());
         master.assert_pending_invariants();
 
-        // Job 3 starts for the retry -> re-inserts active_bulks.
+        // Job 3 starts for the retry -> active_job_count rises to 2 (job 2 + job 3).
         let ApplyBulkPlan::Reconstruct(job3) =
             master.prepare_apply_bulk(ALICE, hdr1.clone()).unwrap()
         else {
             panic!("expected Reconstruct for job3");
         };
-        assert!(master.active_bulks.contains_key(&(ALICE, id1)));
+        assert!(master.pending.has_active_jobs(&(ALICE, id1)));
+        assert_eq!(master.pending.active_job_count(&(ALICE, id1)), 2);
         master.assert_pending_invariants();
 
-        // Job 2 finishes with Ready -> commits, clears BOTH pending and active_bulks!
+        // Job 2 finishes with Ready -> commits, clearing pending entry and all active jobs!
         let ok2 = job2.run_slice(body1).unwrap();
         assert!(matches!(
             master.finish_apply_bulk(ALICE, ok2).unwrap(),
@@ -2193,7 +2199,8 @@ mod tests {
             }))
         ));
         assert!(master.pending.get(&(ALICE, id1)).is_none());
-        assert!(!master.active_bulks.contains_key(&(ALICE, id1)));
+        assert!(!master.pending.has_active_jobs(&(ALICE, id1)));
+        assert_eq!(master.pending.total_active_jobs(), 0);
         master.assert_pending_invariants();
 
         // Late job 3 fails -> replays Accepted (not UnknownTransfer), invariants remain intact.
@@ -2207,7 +2214,7 @@ mod tests {
                 ..
             }))
         ));
-        assert!(master.active_bulks.is_empty());
+        assert_eq!(master.pending.total_active_jobs(), 0);
         master.assert_pending_invariants();
 
         // 2. Overlapping jobs reaching terminal KeepLive -> late Ready and Failed both replay KeepLive.
@@ -2238,6 +2245,7 @@ mod tests {
         else {
             panic!("expected Reconstruct");
         };
+        assert_eq!(master.pending.active_job_count(&(ALICE, id2)), 4);
         master.assert_pending_invariants();
 
         let bad_outcome = |job: ApplyBulkJob| {
@@ -2254,6 +2262,7 @@ mod tests {
             master.finish_apply_bulk(ALICE, out_f1).unwrap(),
             Reply::Send(ProtocolMessage::SignatureRequest { transfer_id, .. }) if transfer_id == id2
         ));
+        assert_eq!(master.pending.active_job_count(&(ALICE, id2)), 3);
         master.assert_pending_invariants();
 
         assert!(matches!(
@@ -2264,7 +2273,7 @@ mod tests {
             }))
         ));
         assert!(master.pending.get(&(ALICE, id2)).is_none());
-        assert!(!master.active_bulks.contains_key(&(ALICE, id2)));
+        assert!(!master.pending.has_active_jobs(&(ALICE, id2)));
         master.assert_pending_invariants();
 
         for late in [out_late_fail, out_late_ready] {
@@ -2277,6 +2286,6 @@ mod tests {
             ));
             master.assert_pending_invariants();
         }
-        assert!(master.active_bulks.is_empty());
+        assert_eq!(master.pending.total_active_jobs(), 0);
     }
 }

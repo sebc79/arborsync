@@ -5,30 +5,17 @@ Normative source: `spec.md` §6.
 ## Structure
 
 ```rust
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileMetadata {
-    File {
-        size: u64,
-        mtime_ns: i64,          // Unix nanoseconds (negative allowed)
-        mode: u32,              // st_mode, including type bits
-        content_hash: ContentHash,
-    },
-    Dir {
-        mtime_ns: i64,
-        mode: u32,
-    },
-    Symlink {
-        size: u64,              // target byte length
-        mtime_ns: i64,
-        mode: u32,              // canonical SYMLINK_MODE (0o120777)
-        content_hash: ContentHash, // BLAKE3 of target bytes
-    },
+    File(RegularFileMetadata), // size, mtime_ns (i64, negative allowed), mode (S_IFREG | perms), content_hash
+    Dir(DirMetadata),          // mtime_ns, mode (S_IFDIR | perms)
+    Symlink(SymlinkMetadata),  // size (target bytes), mtime_ns, mode (SYMLINK_MODE 0o120777), content_hash
 }
 
 pub enum EntryKind { File = 1, Dir = 2, Symlink = 3 }
 ```
 
-`FileMetadata` is an enum so directories carry no `size` or `content_hash` at the type level (making invalid directory rows unrepresentable at compile time). Kind-typed wrappers (`DirMetadata`, `RegularFileMetadata`, `SymlinkMetadata`) further enforce POSIX file-type bits on construction and pair with kind-specific `FileSource`/`SymlinkSource` inside `PreparedEntry` so apply mutations cannot mix entry kinds or sources. When computing a directory's `FileNode`, `size()` returns `0` and `content_hash()` returns `ContentHash::ZERO`. The directory’s identity in the Merkle tree is `DirNode`, stored separately in `dir_nodes`. Do not put `DirNode` into `content_hash`.
+`FileMetadata` wraps `RegularFileMetadata`, `DirMetadata`, and `SymlinkMetadata` directly as canonical payloads whose private fields enforce normalized POSIX file-type bits (`S_IFREG`, `S_IFDIR`, `SYMLINK_MODE = 0o120777`) across all constructors, mutators, and wire/storage deserialization boundaries (while preserving the wire and `redb` schema v2 layout). Directories carry no `size` or `content_hash` at the type level (making invalid directory rows unrepresentable at compile time), and kind-specific payloads pair directly with `FileSource`/`SymlinkSource` inside `PreparedEntry` so apply mutations cannot mix entry kinds or sources. When computing a directory's `FileNode`, `size()` returns `0` and `content_hash()` returns `ContentHash::ZERO`. The directory’s identity in the Merkle tree is `DirNode`, stored separately in `dir_nodes`. Do not put `DirNode` into `content_hash`.
 
 ## Paths
 

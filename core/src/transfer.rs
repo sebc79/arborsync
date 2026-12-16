@@ -14,7 +14,7 @@ use crate::protocol::{
     TransferOutcome, TransferResult, encode_control,
 };
 
-pub use crate::apply::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan};
+pub use crate::apply::{ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId};
 
 pub const MIN_DELTA_BASIS: u64 = 4096;
 

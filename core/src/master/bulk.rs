@@ -10,7 +10,7 @@ use crate::protocol::{
 };
 
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, FulfillJob, Master, MasterError,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, FulfillJob, Master, MasterError,
     MasterPendingMeta, MasterStep, PendingKey, Reply, SignatureJob, WriteAuthority,
 };
 
@@ -130,7 +130,6 @@ impl Master {
             self.recheck_authority_failure(&session.slave, &checkout, &header.path, &authority)
         {
             self.pending.remove(&key);
-            self.active_bulks.remove(&key);
             let result = TransferResult {
                 id: reply_id,
                 checkout_id: header.checkout_id,
@@ -151,12 +150,19 @@ impl Master {
             &host,
             kind_changed,
         )?;
-        self.active_bulks.insert(key, header.path);
-        Ok(ApplyBulkPlan::Reconstruct(job))
+        let job_id = self
+            .pending
+            .begin_job(&key)
+            .expect("pending entry verified above");
+        Ok(ApplyBulkPlan::Reconstruct(job.with_job_id(job_id)))
     }
 
     pub fn cancel_apply_bulk(&mut self, key: &PendingKey) {
-        self.active_bulks.remove(key);
+        self.pending.cancel_one_job(key);
+    }
+
+    pub fn cancel_apply_job(&mut self, key: &PendingKey, job_id: BulkJobId) {
+        self.pending.cancel_job(key, job_id);
     }
 
     pub fn finish_apply_bulk(
@@ -179,6 +185,7 @@ impl Master {
                 checkout_id,
                 path,
                 want_hash,
+                ..
             } => (*key, *transfer_id, checkout_id.clone(), path.clone(), *want_hash),
         };
         let key_peer = key.0;
@@ -212,9 +219,6 @@ impl Master {
                     && entry.new.content_hash() == want_hash
             })
             .map(|entry| entry.extra.reply_id);
-        if matched_reply_id.is_some() {
-            self.active_bulks.remove(&key);
-        }
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
                 let reply_id = entry.extra.reply_id;
@@ -398,9 +402,7 @@ impl Master {
         &mut self,
         keep: impl FnMut(&PendingKey, &PendingEntry<MasterPendingMeta>) -> bool,
     ) {
-        for key in self.pending.retain(keep) {
-            self.active_bulks.remove(&key);
-        }
+        self.pending.retain(keep);
     }
 
     /// Drop in-flight applies for `peer` without touching the roster.
@@ -408,16 +410,12 @@ impl Master {
     /// A replaced session must not call [`Self::disconnect`]: the new task may
     /// already own this peer. The old bulk is dead either way.
     pub fn drop_pending(&mut self, peer: [u8; 32]) {
-        for key in self.pending.remove_by_scope(&peer) {
-            self.active_bulks.remove(&key);
-        }
+        self.pending.remove_by_scope(&peer);
         self.completed_transfers.clear_scope(&peer);
     }
 
     pub(super) fn drop_pending_checkout(&mut self, peer: [u8; 32], checkout: &str) {
-        for (key, _) in self.pending.remove_by_checkout(&peer, checkout) {
-            self.active_bulks.remove(&key);
-        }
+        self.pending.remove_by_checkout(&peer, checkout);
         self.completed_transfers.clear_checkout(&peer, checkout);
     }
 
@@ -427,9 +425,7 @@ impl Master {
         checkout: &str,
         path: &CanonicalPath,
     ) {
-        for key in self.pending.remove_by_slot(&peer, checkout, path) {
-            self.active_bulks.remove(&key);
-        }
+        self.pending.remove_by_slot(&peer, checkout, path);
     }
 
     pub(super) fn drop_pending_peer_checkout_under(
@@ -438,34 +434,18 @@ impl Master {
         checkout: &str,
         prefix: &CanonicalPath,
     ) {
-        for (key, _) in self
-            .pending
-            .remove_by_checkout_under(&peer, checkout, prefix)
-        {
-            self.active_bulks.remove(&key);
-        }
+        self.pending
+            .remove_by_checkout_under(&peer, checkout, prefix);
     }
 
     pub(super) fn drop_pending_under(&mut self, prefix: &CanonicalPath) {
-        for key in self.pending.remove_by_prefix(prefix) {
-            self.active_bulks.remove(&key);
-        }
+        self.pending.remove_by_prefix(prefix);
     }
 
     #[cfg(test)]
     pub(crate) fn assert_pending_invariants(&self) {
         self.pending.assert_index_invariants();
         self.completed_transfers.assert_invariants();
-        for (key, path) in &self.active_bulks {
-            let entry = self
-                .pending
-                .get(key)
-                .unwrap_or_else(|| panic!("active_bulks key {key:?} missing from pending"));
-            assert_eq!(
-                &entry.path, path,
-                "active_bulks path diverged from pending for {key:?}"
-            );
-        }
     }
 
     /// Plan off-lock `SignatureRequest` re-asks for pending origin-bytes rows
@@ -480,10 +460,11 @@ impl Master {
             .pending
             .keys_for_scope(&peer)
             .filter(|&key| {
-                self.pending.get(key).is_some_and(|row| {
-                    !self.active_bulks.contains_key(key)
-                        && now.saturating_duration_since(row.asked_at) >= gap
-                })
+                !self.pending.has_active_jobs(key)
+                    && self
+                        .pending
+                        .get(key)
+                        .is_some_and(|row| now.saturating_duration_since(row.asked_at) >= gap)
             })
             .copied()
             .collect();
