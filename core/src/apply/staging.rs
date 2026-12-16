@@ -636,8 +636,9 @@ mod tests {
             unreachable!();
         };
         validated
-            .commit_with(|_| Ok::<_, ()>(()))
+            .commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .reclaim()
     }

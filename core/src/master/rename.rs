@@ -166,21 +166,33 @@ impl Master {
             slave: session.slave,
             checkout,
         };
-        let committed = self.commit_applied_rename(
+        match self.commit_applied_rename(
             validated,
             &origin,
             &from,
             &to,
             &from_previous,
             &to_new,
-        )?;
-        committed.reclaim_with_store(&self.store)?;
-        Ok(Reply::Send(ProtocolMessage::transfer_accepted(
-            transfer_id,
-            checkout_id,
-            to,
-            Some(file_node(&to_new)),
-        )))
+        )? {
+            Some(committed) => {
+                committed.reclaim_with_store(&self.store)?;
+                Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+                    transfer_id,
+                    checkout_id,
+                    to,
+                    Some(file_node(&to_new)),
+                )))
+            }
+            None => {
+                let observed = self.observe_central_for_reject(&to)?;
+                Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                    transfer_id,
+                    checkout_id,
+                    to,
+                    observed,
+                )))
+            }
+        }
     }
 
     fn prepare_rename_commit(
@@ -376,18 +388,10 @@ impl Master {
         to: &CanonicalPath,
         from_previous: &FileMetadata,
         to_new: &FileMetadata,
-    ) -> Result<apply::CommittedMutation, MasterError> {
-        let prepared = match self.prepare_rename_commit(origin, from, to, from_previous, to_new) {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                if let Err(rb_err) = validated.rollback() {
-                    log::error!("master rename rollback failed after {err}: {rb_err}");
-                }
-                return Err(err);
-            }
-        };
-
-        let (committed, ()) = match validated.commit_with(|mutation_id| {
+    ) -> Result<Option<apply::CommittedMutation>, MasterError> {
+        let (committed, prepared) = match validated.commit_with(|mutation_id, _obs| {
+            let prepared =
+                self.prepare_rename_commit(origin, from, to, from_previous, to_new)?;
             index::rename_subtree_with_hook(
                 &self.store,
                 &CheckoutId::master(),
@@ -403,19 +407,20 @@ impl Master {
                     Ok(())
                 },
             )
-            .map_err(MasterError::index)
+            .map_err(MasterError::index)?;
+            Ok(prepared)
         }) {
-            Ok(pair) => pair,
-            Err((err, rb_res)) => {
-                if let Err(rb_err) = rb_res {
-                    log::error!("master rename rollback failed after {err}: {rb_err}");
-                }
-                return Err(err);
+            Ok(apply::CommitOutcome::Committed(committed, prepared)) => (committed, prepared),
+            Ok(apply::CommitOutcome::Diverged) => {
+                self.note_central_change(from);
+                self.note_central_change(to);
+                return Ok(None);
             }
+            Err(err) => return Err(err.into_error_logged("master rename")),
         };
 
         self.finish_rename_commit(origin, from, to, from_previous, to_new, prepared);
-        Ok(committed)
+        Ok(Some(committed))
     }
 
     fn commit_local_rename(

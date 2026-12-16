@@ -6769,3 +6769,210 @@ fn slave_cancel_apply_job_keeps_overlapping_job_commit_intact() {
     ));
     assert_eq!(std::fs::read(a.local("src").join("x")).unwrap(), body);
 }
+
+#[test]
+fn direct_announce_during_sidecar() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    let h = host.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !root.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_dir(&h).unwrap();
+        fs::write(&h, b"new user file").unwrap();
+    });
+    let reply = a.send(announce("src", P, dir_meta(), None));
+    t.join().unwrap();
+    let index = a.meta("src", &p(P)).unwrap();
+    assert!(
+        !index.as_ref().is_some_and(|m| m.is_dir()),
+        "index must not record dir: {index:?} (reply={reply:?})"
+    );
+    assert_eq!(fs::read(&host).unwrap(), b"new user file");
+    assert!(a.last_synced("src", &p(P)).unwrap().is_none());
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    // Conflict sidecar for the displaced 16MB file must exist.
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        conflict_entries.len(),
+        1,
+        "expected 1 conflict sidecar: {conflict_entries:?}"
+    );
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+
+    // Reconciliation scheduled by divergence must hash and announce the new user file.
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        announced.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && !new.is_dir() && new.content_hash() == hash_bytes(b"new user file")
+        )),
+        "draining hashes after divergence must announce the new user file: {announced:?}"
+    );
+    let indexed_after = a.meta("src", &p(P)).unwrap().expect("new file indexed");
+    assert!(!indexed_after.is_dir());
+    assert_eq!(indexed_after.content_hash(), hash_bytes(b"new user file"));
+}
+
+#[test]
+fn bulk_install_during_sidecar_divergence() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src").to_path_buf();
+    let host = root.join("x");
+    fs::File::create(&host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let incoming = b"incoming-master-file";
+    let sig_req = a.send(announce("src", P, file_meta(incoming), None));
+    let [ProtocolMessage::SignatureRequest { transfer_id: id, .. }] = sig_req.as_slice() else {
+        panic!("expected SignatureRequest for incoming file, got {sig_req:?}");
+    };
+    let id = *id;
+
+    let h = host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_file(&h).unwrap();
+        fs::write(&h, b"new user file").unwrap();
+    });
+    let reply = a
+        .apply_bulk(whole_header_id(id, "src", P, incoming), incoming)
+        .unwrap();
+    t.join().unwrap();
+
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        None,
+        "index must not commit stale announced file (reply={reply:?})"
+    );
+    assert!(a.last_synced("src", &p(P)).unwrap().is_none());
+    assert_eq!(fs::read(&host).unwrap(), b"new user file");
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        conflict_entries.len(),
+        1,
+        "expected 1 conflict sidecar: {conflict_entries:?}"
+    );
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        announced.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && !new.is_dir() && new.content_hash() == hash_bytes(b"new user file")
+        )),
+        "draining hashes after bulk install divergence must announce new user file: {announced:?}"
+    );
+    let indexed_after = a.meta("src", &p(P)).unwrap().expect("new file indexed");
+    assert_eq!(indexed_after.content_hash(), hash_bytes(b"new user file"));
+}
+
+#[test]
+fn rename_during_sidecar_divergence() {
+    use arborsync_core::protocol::TransferId;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let from_meta = a.seed_remote_file("src", "/src/from", b"moved-payload");
+    let root = a.local("src").to_path_buf();
+    let to_host = root.join("to");
+    fs::File::create(&to_host)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+
+    let to_h = to_host.clone();
+    let r = root.clone();
+    let t = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !r.join(".arborsync-conflicts/src").exists() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::remove_file(&to_h).unwrap();
+        fs::write(&to_h, b"new user file").unwrap();
+    });
+    let reply = a.send(ProtocolMessage::Rename {
+        transfer_id: TransferId::NONE,
+        checkout_id: "src".into(),
+        from: p("/src/from"),
+        to: p("/src/to"),
+        from_basis: file_node(&from_meta),
+        to_new: from_meta.clone(),
+    });
+    t.join().unwrap();
+
+    assert_eq!(
+        a.meta("src", &p("/src/to")).unwrap(),
+        None,
+        "index must not commit stale renamed target (reply={reply:?})"
+    );
+    assert!(a.last_synced("src", &p("/src/to")).unwrap().is_none());
+    assert_eq!(fs::read(&to_host).unwrap(), b"new user file");
+    assert!(!a.local("src").join(".arborsync-tmp/displaced").exists());
+
+    let conflicts_dir = a.local("src").join(".arborsync-conflicts/src");
+    let conflict_entries: Vec<_> = fs::read_dir(&conflicts_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        conflict_entries.len(),
+        1,
+        "expected 1 conflict sidecar: {conflict_entries:?}"
+    );
+    assert_eq!(
+        fs::metadata(&conflict_entries[0]).unwrap().len(),
+        16 * 1024 * 1024
+    );
+
+    let announced = a.drain_hashes().unwrap();
+    assert!(
+        announced.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/to")
+                    && !new.is_dir()
+                    && new.content_hash() == hash_bytes(b"new user file")
+        )),
+        "draining hashes after rename divergence must announce new user file: {announced:?}"
+    );
+    let indexed_after = a.meta("src", &p("/src/to")).unwrap().expect("new file indexed");
+    assert_eq!(indexed_after.content_hash(), hash_bytes(b"new user file"));
+}

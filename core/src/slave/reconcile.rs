@@ -413,90 +413,22 @@ impl Slave {
             }
         }
 
-        let dir_meta = match validated.verify_installed_dir() {
-            Ok(Some(dir_meta)) => dir_meta,
-            Ok(None) => {
-                match validated.rollback() {
-                    Ok(()) => {
-                        log::info!(
-                            "slave ensure_local_dir at {} diverged before commit; rolled back cleanly",
-                            path.as_str()
-                        );
-                    }
-                    Err(apply::RollbackError::TargetChanged { .. }) => {
-                        log::info!(
-                            "slave ensure_local_dir at {} diverged before commit; preserved concurrent local change",
-                            path.as_str()
-                        );
-                    }
-                    Err(rb_err @ apply::RollbackError::Io { .. }) => {
-                        log::error!(
-                            "slave ensure_local_dir rollback failed at {}: {rb_err}",
-                            path.as_str()
-                        );
-                        return Err(apply::ApplyError::Rollback(rb_err).into());
-                    }
-                }
-                self.outbound
-                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
-                self.clear_convergence_cache(checkout_id);
-                return Ok(EnsuredDir::Diverged);
-            }
-            Err(err) => {
-                if let Err(rb_err) = validated.rollback() {
-                    log::error!(
-                        "slave ensure_local_dir rollback failed after verify_installed_dir error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err.into());
-            }
-        };
-
-        struct EnsuredDirPlan {
-            dir_file_meta: FileMetadata,
-            need_index: bool,
-            missing_ancestors: Vec<(CanonicalPath, FileMetadata)>,
-        }
-
         let ck = self.checkout(checkout_id)?.id.clone();
-        let pre_commit = (|| -> Result<EnsuredDirPlan, SlaveError> {
+        let (committed, indexed_ancestors) = match validated.commit_with(|mutation_id, obs| {
+            let apply::InstalledObservation::Dir(dir_meta) = obs else {
+                unreachable!("ensure_local_dir installs a directory");
+            };
             let dir_file_meta = dir_meta.into_file_metadata();
             let need_index = self.meta(checkout_id, path)?.as_ref() != Some(&dir_file_meta);
-            let missing_ancestors = if need_index {
-                self.collect_missing_ancestors(checkout_id, path)?
-            } else {
-                Vec::new()
-            };
-            Ok(EnsuredDirPlan {
-                dir_file_meta,
-                need_index,
-                missing_ancestors,
-            })
-        })();
-        let EnsuredDirPlan {
-            dir_file_meta,
-            need_index,
-            missing_ancestors,
-        } = match pre_commit {
-            Ok(plan) => plan,
-            Err(err) => {
-                if let Err(rb_err) = validated.rollback() {
-                    log::error!(
-                        "slave ensure_local_dir rollback failed after pre-commit error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err);
-            }
-        };
-        let (committed, ()) = match validated.commit_with(|mutation_id| {
             if !need_index {
                 if let Some(id) = mutation_id {
                     self.store
                         .write_batch(|batch| batch.put_committed_mutation(id))
                         .map_err(SlaveError::index)?;
                 }
-                return Ok(());
+                return Ok(None);
             }
+            let missing_ancestors = self.collect_missing_ancestors(checkout_id, path)?;
             let mut changes: Vec<index::LeafChange<'_>> =
                 Vec::with_capacity(missing_ancestors.len() + 1);
             for (dir, meta) in &missing_ancestors {
@@ -522,19 +454,21 @@ impl Slave {
                     Ok(())
                 },
             )
-            .map_err(SlaveError::index)
+            .map_err(SlaveError::index)?;
+            Ok(Some(missing_ancestors))
         }) {
-            Ok(pair) => pair,
-            Err((err, rb_res)) => {
-                if let Err(rb_err) = rb_res {
-                    log::error!(
-                        "slave ensure_local_dir rollback failed after index error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err);
+            Ok(apply::CommitOutcome::Committed(committed, indexed_ancestors)) => {
+                (committed, indexed_ancestors)
             }
+            Ok(apply::CommitOutcome::Diverged) => {
+                self.outbound
+                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
+                self.clear_convergence_cache(checkout_id);
+                return Ok(EnsuredDir::Diverged);
+            }
+            Err(err) => return Err(err.into_error_logged("slave ensure_local_dir")),
         };
-        if need_index {
+        if let Some(missing_ancestors) = indexed_ancestors {
             for (dir, meta) in &missing_ancestors {
                 self.invalidate_hash_for_write(checkout_id, dir, meta.is_dir());
             }

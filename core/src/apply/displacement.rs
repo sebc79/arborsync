@@ -998,8 +998,9 @@ mod tests {
             None,
         )? {
             TxOutcome::Ready(validated) => validated
-                .commit_with(|_| Ok::<_, ()>(()))
+                .commit_with(|_, _| Ok::<_, ()>(()))
                 .unwrap()
+                .unwrap_committed()
                 .0
                 .into_trash_path(),
             TxOutcome::Diverged(_) => unreachable!(),

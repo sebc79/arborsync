@@ -10,8 +10,8 @@ use crate::protocol::{
 
 use super::operations::{InboundBulkFinish, SlaveCompletedInbound};
 use super::{
-    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, FulfillJob, Reply, SidecarPolicy,
-    Slave, SlaveError, SlaveStep,
+    ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, FulfillJob, InstallOutcome, Reply,
+    SidecarPolicy, Slave, SlaveError, SlaveStep,
 };
 
 impl Slave {
@@ -190,7 +190,7 @@ impl Slave {
             return Ok(Reply::Send(self.pump_and_report()?));
         }
         let want_hash = new.content_hash();
-        self.install_to_checkout(
+        let outcome = self.install_to_checkout(
             checkout_id,
             &path,
             &new,
@@ -204,8 +204,10 @@ impl Slave {
             want_hash,
             SlaveCompletedInbound::Applied,
         );
-        self.outbound
-            .clear_dirty_for_path(checkout_id, &path, new.is_dir());
+        if outcome == InstallOutcome::Applied {
+            self.outbound
+                .clear_dirty_for_path(checkout_id, &path, new.is_dir());
+        }
         self.clear_convergence_cache(checkout_id);
         Ok(Reply::Send(self.pump_and_report()?))
     }

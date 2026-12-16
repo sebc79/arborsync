@@ -172,6 +172,27 @@ pub(super) enum SidecarPolicy {
     AlwaysIfDiffers,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstallOutcome {
+    /// Installed entry verified live on disk and committed to redb.
+    Applied,
+    /// Installed entry diverged concurrently before redb commit; index and
+    /// `last_synced` were NOT updated, safe rollback preserved the concurrent
+    /// local change, and `path` was marked dirty for reconciliation.
+    Diverged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyMetaOutcome {
+    Applied,
+    /// Disk diverged before metadata update; fall back to full replacement
+    /// with conflict preservation.
+    FallbackToApplyNew,
+    /// Installed entry diverged before DB commit; index was NOT updated, safe
+    /// rollback ran, and `path` was marked dirty for reconciliation.
+    CommitDiverged,
+}
+
 /// Queues the slave binary owns and the core cannot see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkState {
@@ -865,13 +886,16 @@ impl Slave {
                 self.outbound.drop_inbound_at_path(&checkout_id, &path);
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
-                if self.apply_meta(&checkout_id, &path, &new)? {
-                    self.clear_convergence_cache(&checkout_id);
-                    Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
-                } else {
-                    // Local entry changed concurrently before metadata could be updated;
-                    // fall back to full verified replacement with conflict preservation.
-                    self.apply_new(&checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
+                match self.apply_meta(&checkout_id, &path, &new)? {
+                    ApplyMetaOutcome::Applied | ApplyMetaOutcome::CommitDiverged => {
+                        self.clear_convergence_cache(&checkout_id);
+                        Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
+                    }
+                    ApplyMetaOutcome::FallbackToApplyNew => {
+                        // Local entry changed concurrently before metadata could be updated;
+                        // fall back to full verified replacement with conflict preservation.
+                        self.apply_new(&checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
+                    }
                 }
             }
             ReplicaAction::SidecarThenApply => {
@@ -973,7 +997,8 @@ impl Slave {
                 }
             }
         }
-        let (committed, ()) = match validated.commit_with(|mutation_id| {
+        let committed = match validated.commit_with(|mutation_id, obs| {
+            debug_assert_eq!(obs, apply::InstalledObservation::Removed);
             if had_displaced || indexed.is_some() {
                 index::commit_leaves_with_hook(
                     &self.store,
@@ -1003,15 +1028,11 @@ impl Slave {
                     .map_err(SlaveError::index)
             }
         }) {
-            Ok(pair) => pair,
-            Err((err, rb_res)) => {
-                if let Err(rb_err) = rb_res {
-                    log::error!(
-                        "slave delete rollback failed after index error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err);
+            Ok(apply::CommitOutcome::Committed(committed, ())) => committed,
+            Ok(apply::CommitOutcome::Diverged) => {
+                unreachable!("removal mutations never diverge on verify_installed")
             }
+            Err(err) => return Err(err.into_error_logged("slave delete")),
         };
         self.invalidate_hash_prefix(&checkout_id, &path);
         committed.reclaim_with_store(&self.store)?;
@@ -1457,7 +1478,7 @@ impl Slave {
         sidecar_policy: SidecarPolicy,
     ) -> Result<Reply, SlaveError> {
         self.outbound.drop_inbound_at_path(checkout_id, &path);
-        self.install_to_checkout(
+        let _outcome = self.install_to_checkout(
             checkout_id,
             &path,
             &new,
@@ -1475,7 +1496,7 @@ impl Slave {
         new: &FileMetadata,
         source: apply::LiveSource<'_>,
         sidecar_policy: SidecarPolicy,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<InstallOutcome, SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let disposition = if self.suppress_sidecar(checkout_id, path) {
             apply::DisplacedDisposition::DisposableTrash
@@ -1498,22 +1519,15 @@ impl Slave {
             }
         };
         let ck = self.checkout(checkout_id)?.id.clone();
-        let pre_commit = (|| -> Result<Vec<(CanonicalPath, FileMetadata)>, SlaveError> {
-            if let Some(displaced) = validated.displaced() {
-                self.preserve_displaced(
-                    checkout_id,
-                    path,
-                    displaced,
-                    Some(new.kind()),
-                    new.content_hash(),
-                    sidecar_policy,
-                )?;
-            }
-            self.collect_missing_ancestors(checkout_id, path)
-        })();
-        let missing_ancestors = match pre_commit {
-            Ok(missing) => missing,
-            Err(err) => {
+        if let Some(displaced) = validated.displaced() {
+            if let Err(err) = self.preserve_displaced(
+                checkout_id,
+                path,
+                displaced,
+                Some(new.kind()),
+                new.content_hash(),
+                sidecar_policy,
+            ) {
                 if let Err(rb_err) = validated.rollback() {
                     log::error!(
                         "slave install rollback failed after pre-commit error ({err}): {rb_err}"
@@ -1521,22 +1535,28 @@ impl Slave {
                 }
                 return Err(err);
             }
-        };
-        let mut changes: Vec<index::LeafChange<'_>> =
-            Vec::with_capacity(missing_ancestors.len() + 1);
-        for (dir, found) in &missing_ancestors {
+        }
+        let (committed, missing_ancestors) = match validated.commit_with(|mutation_id, obs| {
+            debug_assert!(if new.is_dir() {
+                matches!(obs, apply::InstalledObservation::Dir(_))
+            } else {
+                matches!(obs, apply::InstalledObservation::Leaf)
+            });
+            let missing_ancestors = self.collect_missing_ancestors(checkout_id, path)?;
+            let mut changes: Vec<index::LeafChange<'_>> =
+                Vec::with_capacity(missing_ancestors.len() + 1);
+            for (dir, found) in &missing_ancestors {
+                changes.push(index::LeafChange {
+                    path: dir,
+                    meta: Some(found),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                });
+            }
             changes.push(index::LeafChange {
-                path: dir,
-                meta: Some(found),
+                path,
+                meta: Some(new),
                 last_synced: index::LastSynced::AdoptLeaf,
             });
-        }
-        changes.push(index::LeafChange {
-            path,
-            meta: Some(new),
-            last_synced: index::LastSynced::AdoptLeaf,
-        });
-        let (committed, ()) = match validated.commit_with(|mutation_id| {
             index::commit_leaves_with_hook(
                 &self.store,
                 &ck,
@@ -1548,24 +1568,26 @@ impl Slave {
                     Ok(())
                 },
             )
-            .map_err(SlaveError::index)
+            .map_err(SlaveError::index)?;
+            Ok(missing_ancestors)
         }) {
-            Ok(pair) => pair,
-            Err((err, rb_res)) => {
-                if let Err(rb_err) = rb_res {
-                    log::error!(
-                        "slave install rollback failed after index error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err);
+            Ok(apply::CommitOutcome::Committed(committed, missing_ancestors)) => {
+                (committed, missing_ancestors)
             }
+            Ok(apply::CommitOutcome::Diverged) => {
+                self.outbound
+                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
+                self.clear_convergence_cache(checkout_id);
+                return Ok(InstallOutcome::Diverged);
+            }
+            Err(err) => return Err(err.into_error_logged("slave install")),
         };
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
         }
         self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
         committed.reclaim_with_store(&self.store)?;
-        Ok(())
+        Ok(InstallOutcome::Applied)
     }
 
     pub fn note_outbound(&mut self, msg: &ProtocolMessage) {
@@ -1608,13 +1630,13 @@ impl Slave {
     }
 
     /// Apply metadata in place only if the pinned disk entry still matches the
-    /// expected content hash. Returns `Ok(false)` when disk diverged concurrently.
+    /// expected content hash.
     fn apply_meta(
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
         new: &FileMetadata,
-    ) -> Result<bool, SlaveError> {
+    ) -> Result<ApplyMetaOutcome, SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let validated = match apply::PreparedMutation::execute(
             &local,
@@ -1624,10 +1646,10 @@ impl Slave {
             None,
         )? {
             apply::TxOutcome::Ready(validated) => validated,
-            apply::TxOutcome::Diverged(_) => return Ok(false),
+            apply::TxOutcome::Diverged(_) => return Ok(ApplyMetaOutcome::FallbackToApplyNew),
         };
         let ck = self.checkout(checkout_id)?.id.clone();
-        let (committed, ()) = match validated.commit_with(|mutation_id| {
+        let committed = match validated.commit_with(|mutation_id, _obs| {
             index::commit_leaves_with_hook(
                 &self.store,
                 &ck,
@@ -1645,19 +1667,18 @@ impl Slave {
             )
             .map_err(SlaveError::index)
         }) {
-            Ok(pair) => pair,
-            Err((err, rb_res)) => {
-                if let Err(rb_err) = rb_res {
-                    log::error!(
-                        "slave apply_meta rollback failed after index error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err);
+            Ok(apply::CommitOutcome::Committed(committed, ())) => committed,
+            Ok(apply::CommitOutcome::Diverged) => {
+                self.outbound
+                    .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
+                self.clear_convergence_cache(checkout_id);
+                return Ok(ApplyMetaOutcome::CommitDiverged);
             }
+            Err(err) => return Err(err.into_error_logged("slave apply_meta")),
         };
         self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
         committed.reclaim_with_store(&self.store)?;
-        Ok(true)
+        Ok(ApplyMetaOutcome::Applied)
     }
 
     pub(super) fn drop_local(
@@ -1740,7 +1761,8 @@ impl Slave {
             }
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        let (committed, ()) = match validated.commit_with(|mutation_id| {
+        let committed = match validated.commit_with(|mutation_id, obs| {
+            debug_assert_eq!(obs, apply::InstalledObservation::Removed);
             index::commit_leaves_with_hook(
                 &self.store,
                 &ck,
@@ -1758,15 +1780,11 @@ impl Slave {
             )
             .map_err(SlaveError::index)
         }) {
-            Ok(pair) => pair,
-            Err((err, rb_res)) => {
-                if let Err(rb_err) = rb_res {
-                    log::error!(
-                        "slave remove rollback failed after index error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err);
+            Ok(apply::CommitOutcome::Committed(committed, ())) => committed,
+            Ok(apply::CommitOutcome::Diverged) => {
+                unreachable!("removal mutations never diverge on verify_installed")
             }
+            Err(err) => return Err(err.into_error_logged("slave remove")),
         };
         self.invalidate_hash_prefix(checkout_id, path);
         committed.reclaim_with_store(&self.store)?;

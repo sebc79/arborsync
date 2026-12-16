@@ -1403,8 +1403,9 @@ mod tests {
             panic!("expected Ready");
         };
         let trash = committed_rm
-            .commit_with(|_| Ok::<_, ()>(()))
+            .commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .into_trash_path()
             .unwrap()

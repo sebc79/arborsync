@@ -304,23 +304,60 @@ impl Master {
                         return Ok(Reply::Send(ProtocolMessage::TransferResult(result)));
                     }
                 };
-                let committed = self.commit_applied_write(
+                match self.commit_applied_write(
                     validated,
                     &entry.extra.origin,
                     &entry.path,
                     &entry.new,
                     live.as_ref(),
                     &entry.extra.authority,
-                )?;
-                let result = TransferResult {
-                    id: reply_id,
-                    checkout_id: entry.checkout_id,
-                    path: entry.path,
-                    outcome: TransferOutcome::Accepted(Some(file_node(&entry.new))),
-                };
-                self.record_completed_transfer(peer, entry.transfer_id, entry_hash, &result);
-                committed.reclaim_with_store(&self.store)?;
-                Ok(Reply::Send(ProtocolMessage::TransferResult(result)))
+                )? {
+                    Some(committed) => {
+                        let result = TransferResult {
+                            id: reply_id,
+                            checkout_id: entry.checkout_id,
+                            path: entry.path,
+                            outcome: TransferOutcome::Accepted(Some(file_node(&entry.new))),
+                        };
+                        self.record_completed_transfer(
+                            peer,
+                            entry.transfer_id,
+                            entry_hash,
+                            &result,
+                        );
+                        committed.reclaim_with_store(&self.store)?;
+                        Ok(Reply::Send(ProtocolMessage::TransferResult(result)))
+                    }
+                    None => {
+                        self.clear_recovery_intent_if_clean(&entry.extra.authority, wrote_intent)?;
+                        let outcome = match &entry.extra.authority {
+                            WriteAuthority::SteadyCas { .. } => {
+                                let observed = self.observe_central_for_reject(&entry.path)?;
+                                TransferOutcome::Rejected(observed)
+                            }
+                            WriteAuthority::Recovery { .. } => {
+                                TransferOutcome::Failed(TransferFailure::Other {
+                                    code: "concurrent_change".into(),
+                                    message: "central target changed concurrently before commit"
+                                        .into(),
+                                })
+                            }
+                        };
+                        let result = TransferResult {
+                            id: reply_id,
+                            checkout_id: entry.checkout_id,
+                            path: entry.path,
+                            outcome,
+                        };
+                        self.record_completed_transfer(
+                            peer,
+                            entry.transfer_id,
+                            entry_hash,
+                            &result,
+                        );
+                        Ok(Reply::Send(ProtocolMessage::TransferResult(result)))
+                    }
+                }
             }
             FinishDecision::NotPending {
                 transfer_id,

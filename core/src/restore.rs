@@ -333,15 +333,25 @@ fn widen_readonly_dirs(
     Ok(guard)
 }
 
-fn commit_disposable_reclaim(validated: apply::ValidatedMutation) -> Result<(), RestoreError> {
-    let (committed, ()) = validated
-        .commit_with(|mid| {
-            debug_assert!(mid.is_none(), "restore uses DisposableTrash");
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .unwrap_or_else(|(never, _)| match never {});
-    committed.reclaim()?;
-    Ok(())
+fn commit_disposable_reclaim(
+    validated: apply::ValidatedMutation,
+    central_root: &Path,
+    path: &CanonicalPath,
+) -> Result<(), RestoreError> {
+    match validated.commit_with(|mid, _obs| {
+        debug_assert!(mid.is_none(), "restore uses DisposableTrash");
+        Ok::<_, RestoreError>(())
+    }) {
+        Ok(apply::CommitOutcome::Committed(committed, ())) => {
+            committed.reclaim()?;
+            Ok(())
+        }
+        Ok(apply::CommitOutcome::Diverged) => Err(io_at(
+            &canonical_to_host(central_root, path),
+            io::Error::other("restore target changed concurrently before commit"),
+        )),
+        Err(err) => Err(err.into_error_logged("restore")),
+    }
 }
 
 fn apply_disk(
@@ -368,7 +378,7 @@ fn apply_disk(
             apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
         )? {
-            commit_disposable_reclaim(validated)?;
+            commit_disposable_reclaim(validated, central_root, path)?;
         }
     }
 
@@ -404,7 +414,7 @@ fn apply_disk(
             apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
         )? {
-            commit_disposable_reclaim(validated)?;
+            commit_disposable_reclaim(validated, central_root, path)?;
         }
         let host = confine_host(central_root, path)?;
         let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
@@ -434,7 +444,7 @@ fn install(
                 apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
             )? {
-                commit_disposable_reclaim(validated)?;
+                commit_disposable_reclaim(validated, central_root, path)?;
             }
         }
         FileMetadata::File(file_meta) => {
@@ -448,7 +458,7 @@ fn install(
                 apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
             )? {
-                commit_disposable_reclaim(validated)?;
+                commit_disposable_reclaim(validated, central_root, path)?;
             }
         }
         FileMetadata::Symlink(sym_meta) => {
@@ -463,7 +473,7 @@ fn install(
                 apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
             )? {
-                commit_disposable_reclaim(validated)?;
+                commit_disposable_reclaim(validated, central_root, path)?;
             }
         }
     }

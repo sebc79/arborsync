@@ -47,8 +47,8 @@ pub use staging::{
 pub(crate) use staging::MAX_INLINE_SYMLINK;
 
 pub(crate) use transaction::{
-    CommittedMutation, PreparedMutation, PreparedRename, RenameOutcome, TxOutcome,
-    ValidatedMutation,
+    CommitOutcome, CommittedMutation, InstalledObservation, PreparedMutation, PreparedRename,
+    RenameOutcome, TxOutcome, ValidatedMutation,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -297,8 +297,9 @@ pub(super) mod test_helpers {
             unreachable!();
         };
         validated
-            .commit_with(|_| Ok::<_, ()>(()))
+            .commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .reclaim()
     }
@@ -329,8 +330,9 @@ pub(super) mod test_helpers {
             unreachable!();
         };
         validated
-            .commit_with(|_| Ok::<_, ()>(()))
+            .commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .reclaim()
     }

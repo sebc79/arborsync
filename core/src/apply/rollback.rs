@@ -56,6 +56,29 @@ impl TargetIdentity {
         self.kind == EntryKind::Dir
     }
 
+    /// Fast `lstat`-only check used by `ValidatedMutation::verify_installed`
+    /// and rollback pre-checks: verifies `(dev, ino)` and `EntryKind` for all
+    /// entry kinds, and for regular files / symlinks also verifies `lstat`
+    /// attributes (`size`, `mtime_ns`, and `mode` for regular files) against
+    /// the captured installed identity so concurrent in-place overwrites or
+    /// permission changes on the same inode are detected immediately.
+    pub(super) fn matches_live_stat(&self, md: &fs::Metadata) -> bool {
+        if !self.matches_inode(md) {
+            return false;
+        }
+        match (self.kind, &self.expected) {
+            (EntryKind::File, Some(ExpectedEntry::Exact(FileMetadata::File(exp)))) => {
+                md.len() == exp.size()
+                    && mtime_ns_from_md(md) == exp.mtime_ns()
+                    && (md.mode() & 0o7777) == (exp.mode() & 0o7777)
+            }
+            (EntryKind::Symlink, Some(ExpectedEntry::Exact(FileMetadata::Symlink(exp)))) => {
+                md.len() == exp.size() && mtime_ns_from_md(md) == exp.mtime_ns()
+            }
+            _ => true,
+        }
+    }
+
     pub(super) fn expected_file_meta(&self) -> Option<FileMetadata> {
         match self.expected.as_ref()? {
             ExpectedEntry::Exact(meta) => Some(meta.clone()),
@@ -259,7 +282,7 @@ pub(super) enum RollbackPlan {
     None,
     /// Checkout/central root directory ensured by `ForceRootDir`. Root creation
     /// is never rolled back, but retaining `(root, installed)` lets
-    /// `ValidatedMutation::verify_installed_dir` verify the live root directory.
+    /// `ValidatedMutation::verify_installed` verify the live root directory.
     KeepRootDir {
         root: PathBuf,
         installed: TargetIdentity,
@@ -501,8 +524,8 @@ fn rollback_remove_created(
         return Ok(());
     }
 
-    // Fast pre-check so we do not flicker an already-replaced inode.
-    if !installed.matches_inode(&md) {
+    // Fast pre-check so we do not flicker an already-replaced or visibly modified inode.
+    if !installed.matches_live_stat(&md) {
         return Err(rollback_target_changed(target, None));
     }
 
@@ -591,11 +614,11 @@ fn rollback_restore_displaced(
     let Some(expected_id) = installed else {
         return d.restore_noreplace_or_quarantine(&target);
     };
-    // Fast pre-check so we do not flicker an already-replaced inode.
+    // Fast pre-check so we do not flicker an already-replaced or visibly modified inode.
     match slot {
-        TargetSlotState::Occupied { meta: md, .. } if expected_id.matches_inode(&md) => {}
+        TargetSlotState::Occupied { meta: md, .. } if expected_id.matches_live_stat(&md) => {}
         TargetSlotState::Occupied { .. } => {
-            let kept = d.quarantine_or_retain("target inode changed before rollback");
+            let kept = d.quarantine_or_retain("target changed before rollback");
             return Err(rollback_target_changed(target, Some(kept)));
         }
         TargetSlotState::Absent { .. } => {
@@ -1060,8 +1083,9 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        seed.commit_with(|_| Ok::<_, ()>(()))
+        seed.commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .reclaim()
             .unwrap();
@@ -1202,8 +1226,9 @@ mod tests {
             panic!("expected Ready");
         };
         seed_r
-            .commit_with(|_| Ok::<_, ()>(()))
+            .commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .reclaim()
             .unwrap();
@@ -1274,8 +1299,9 @@ mod tests {
         .unwrap() else {
             panic!("expected Ready");
         };
-        seed.commit_with(|_| Ok::<_, ()>(()))
+        seed.commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .reclaim()
             .unwrap();
@@ -1386,8 +1412,9 @@ mod tests {
             panic!("expected Ready");
         };
         seed_rm
-            .commit_with(|_| Ok::<_, ()>(()))
+            .commit_with(|_, _| Ok::<_, ()>(()))
             .unwrap()
+            .unwrap_committed()
             .0
             .reclaim()
             .unwrap();

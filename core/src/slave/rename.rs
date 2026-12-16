@@ -16,6 +16,13 @@ use super::{
     RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, decide_rename, is_reserved,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyRenameOutcome {
+    Applied,
+    Fallback,
+    CommitDiverged,
+}
+
 impl Slave {
     pub(super) fn on_rename(
         &mut self,
@@ -115,15 +122,18 @@ impl Slave {
             action @ (RenameAction::SidecarThenApply | RenameAction::Apply) => {
                 if can_move_local {
                     let expected_from = from_live.map(apply::ExpectedEntry::from_meta);
-                    if self.apply_rename(
+                    match self.apply_rename(
                         &checkout_id,
                         &from,
                         &to,
                         expected_from.as_ref(),
                         &to_new,
                     )? {
-                        self.clear_convergence_cache(&checkout_id);
-                        return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                        ApplyRenameOutcome::Applied | ApplyRenameOutcome::CommitDiverged => {
+                            self.clear_convergence_cache(&checkout_id);
+                            return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                        }
+                        ApplyRenameOutcome::Fallback => {}
                     }
                 }
                 let from_policy = if action == RenameAction::SidecarThenApply {
@@ -144,7 +154,7 @@ impl Slave {
         to: &CanonicalPath,
         expected_from: Option<&apply::ExpectedEntry>,
         to_new: &FileMetadata,
-    ) -> Result<bool, SlaveError> {
+    ) -> Result<ApplyRenameOutcome, SlaveError> {
         let (local, from_rel, to_rel) = {
             let checkout = self.checkout(checkout_id)?;
             (
@@ -170,26 +180,19 @@ impl Slave {
         )? {
             apply::RenameOutcome::Ready(validated) => validated,
             apply::RenameOutcome::DivergedFrom(_) | apply::RenameOutcome::DivergedTo(_) => {
-                return Ok(false);
+                return Ok(ApplyRenameOutcome::Fallback);
             }
         };
         let ck = self.checkout(checkout_id)?.id.clone();
-        let pre_commit = (|| -> Result<Vec<(CanonicalPath, FileMetadata)>, SlaveError> {
-            if let Some(displaced_to) = validated.displaced() {
-                self.preserve_displaced(
-                    checkout_id,
-                    to,
-                    displaced_to,
-                    Some(to_new.kind()),
-                    to_new.content_hash(),
-                    SidecarPolicy::AlwaysIfDiffers,
-                )?;
-            }
-            self.collect_missing_ancestors(checkout_id, to)
-        })();
-        let missing_ancestors = match pre_commit {
-            Ok(missing) => missing,
-            Err(err) => {
+        if let Some(displaced_to) = validated.displaced() {
+            if let Err(err) = self.preserve_displaced(
+                checkout_id,
+                to,
+                displaced_to,
+                Some(to_new.kind()),
+                to_new.content_hash(),
+                SidecarPolicy::AlwaysIfDiffers,
+            ) {
                 if let Err(rb_err) = validated.rollback() {
                     log::error!(
                         "slave rename rollback failed after pre-commit error ({err}): {rb_err}"
@@ -197,8 +200,9 @@ impl Slave {
                 }
                 return Err(err);
             }
-        };
-        let (committed, ()) = match validated.commit_with(|mutation_id| {
+        }
+        let (committed, missing_ancestors) = match validated.commit_with(|mutation_id, _obs| {
+            let missing_ancestors = self.collect_missing_ancestors(checkout_id, to)?;
             index::rename_subtree_with_hook(
                 &self.store,
                 &ck,
@@ -214,17 +218,21 @@ impl Slave {
                     Ok(())
                 },
             )
-            .map_err(SlaveError::index)
+            .map_err(SlaveError::index)?;
+            Ok(missing_ancestors)
         }) {
-            Ok(pair) => pair,
-            Err((err, rb_res)) => {
-                if let Err(rb_err) = rb_res {
-                    log::error!(
-                        "slave rename rollback failed after index error ({err}): {rb_err}"
-                    );
-                }
-                return Err(err);
+            Ok(apply::CommitOutcome::Committed(committed, missing_ancestors)) => {
+                (committed, missing_ancestors)
             }
+            Ok(apply::CommitOutcome::Diverged) => {
+                self.outbound
+                    .mark_dirty(checkout_id, from.clone(), DirtyMode::RECONCILE);
+                self.outbound
+                    .mark_dirty(checkout_id, to.clone(), DirtyMode::RECONCILE);
+                self.clear_convergence_cache(checkout_id);
+                return Ok(ApplyRenameOutcome::CommitDiverged);
+            }
+            Err(err) => return Err(err.into_error_logged("slave rename")),
         };
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
@@ -232,7 +240,7 @@ impl Slave {
         self.invalidate_hash_prefix(checkout_id, from);
         self.invalidate_hash_prefix(checkout_id, to);
         committed.reclaim_with_store(&self.store)?;
-        Ok(true)
+        Ok(ApplyRenameOutcome::Applied)
     }
 
     pub(super) fn dispatch_rename(
