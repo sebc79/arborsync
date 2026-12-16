@@ -15,28 +15,47 @@ pub(super) struct DirtyMode {
     pub(super) recurse_dirs: bool,
     pub(super) skip_unchanged: bool,
     pub(super) force_rehash: bool,
+    /// When true, recursive directory observation propagates forced uncached
+    /// rehashing AND vanished indexed descendant discovery down the entire subtree.
+    pub(super) force_subtree: bool,
 }
 
 impl DirtyMode {
-    const fn new(recurse_dirs: bool, skip_unchanged: bool, force_rehash: bool) -> Self {
+    const fn new(
+        recurse_dirs: bool,
+        skip_unchanged: bool,
+        force_rehash: bool,
+        force_subtree: bool,
+    ) -> Self {
         Self {
             recurse_dirs,
             skip_unchanged,
             force_rehash,
+            force_subtree,
         }
     }
 
-    pub(super) const CHANGED: Self = Self::new(true, false, true);
-    pub(super) const RECONCILE: Self = Self::new(true, false, false);
-    pub(super) const METADATA: Self = Self::new(false, true, false);
-    pub(super) const CHILD_SCAN: Self = Self::new(true, true, false);
-    pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false);
+    pub(super) const CHANGED: Self = Self::new(true, false, true, false);
+    pub(super) const FORCED_SUBTREE: Self = Self::new(true, false, true, true);
+    pub(super) const RECONCILE: Self = Self::new(true, false, false, false);
+    pub(super) const METADATA: Self = Self::new(false, true, false, false);
+    pub(super) const CHILD_SCAN: Self = Self::new(true, true, false, false);
+    pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false, false);
 
     pub(super) fn merge(self, other: Self) -> Self {
         Self {
             recurse_dirs: self.recurse_dirs || other.recurse_dirs,
             skip_unchanged: self.skip_unchanged && other.skip_unchanged,
             force_rehash: self.force_rehash || other.force_rehash,
+            force_subtree: self.force_subtree || other.force_subtree,
+        }
+    }
+
+    pub(super) const fn child_mode(self) -> Self {
+        if self.force_subtree {
+            Self::FORCED_SUBTREE
+        } else {
+            Self::CHILD_SCAN
         }
     }
 }
@@ -341,7 +360,7 @@ impl Slave {
                     }
                 }
                 if recurse {
-                    self.mark_existing_children_dirty(checkout_id, &path)?;
+                    self.mark_existing_children_dirty(checkout_id, &path, mode.child_mode())?;
                 }
                 Ok((HashPlan::default(), recurse))
             }
@@ -431,11 +450,9 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         dir: &CanonicalPath,
+        child_mode: DirtyMode,
     ) -> Result<(), SlaveError> {
-        let (local, central) = {
-            let checkout = self.checkout(checkout_id)?;
-            (checkout.local.clone(), checkout.central.clone())
-        };
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
         crate::crawl::walk_children(
             &local,
             &central,
@@ -446,11 +463,21 @@ impl Slave {
             |p, err| SlaveError::io(p)(err),
             SlaveError::from,
             |child, _| {
-                self.outbound
-                    .mark_dirty(checkout_id, child, DirtyMode::CHILD_SCAN);
+                self.outbound.mark_dirty(checkout_id, child, child_mode);
                 Ok(false)
             },
-        )
+        )?;
+        if child_mode.force_subtree {
+            for entry in
+                crate::index::list_children(&self.store, &ck, dir).map_err(SlaveError::index)?
+            {
+                let child = crate::path::join_central(dir, entry.name().as_str())?;
+                if !is_reserved(&central, &child) {
+                    self.outbound.mark_dirty(checkout_id, child, child_mode);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -485,6 +512,7 @@ mod tests {
     fn dirty_mode_merge_is_commutative_associative_and_idempotent() {
         let modes = [
             DirtyMode::CHANGED,
+            DirtyMode::FORCED_SUBTREE,
             DirtyMode::RECONCILE,
             DirtyMode::METADATA,
             DirtyMode::CHILD_SCAN,
@@ -492,6 +520,7 @@ mod tests {
         ];
         for &a in &modes {
             assert_eq!(a.merge(a), a);
+            assert_eq!(a.merge(DirtyMode::FORCED_SUBTREE), DirtyMode::FORCED_SUBTREE);
             for &b in &modes {
                 assert_eq!(a.merge(b), b.merge(a));
                 for &c in &modes {
@@ -501,11 +530,27 @@ mod tests {
         }
         const {
             assert!(DirtyMode::CHANGED.force_rehash);
+            assert!(!DirtyMode::CHANGED.force_subtree);
+            assert!(DirtyMode::FORCED_SUBTREE.force_rehash);
+            assert!(DirtyMode::FORCED_SUBTREE.force_subtree);
             assert!(!DirtyMode::RECONCILE.force_rehash);
+            assert!(!DirtyMode::RECONCILE.force_subtree);
             assert!(!DirtyMode::METADATA.force_rehash);
+            assert!(!DirtyMode::METADATA.force_subtree);
             assert!(!DirtyMode::CHILD_SCAN.force_rehash);
+            assert!(!DirtyMode::CHILD_SCAN.force_subtree);
             assert!(!DirtyMode::SINGLE_ENTRY.force_rehash);
+            assert!(!DirtyMode::SINGLE_ENTRY.force_subtree);
         }
+        assert_eq!(
+            DirtyMode::FORCED_SUBTREE.child_mode(),
+            DirtyMode::FORCED_SUBTREE
+        );
+        assert_eq!(DirtyMode::CHANGED.child_mode(), DirtyMode::CHILD_SCAN);
+        assert_eq!(DirtyMode::RECONCILE.child_mode(), DirtyMode::CHILD_SCAN);
+        assert_eq!(DirtyMode::METADATA.child_mode(), DirtyMode::CHILD_SCAN);
+        assert_eq!(DirtyMode::CHILD_SCAN.child_mode(), DirtyMode::CHILD_SCAN);
+        assert_eq!(DirtyMode::SINGLE_ENTRY.child_mode(), DirtyMode::CHILD_SCAN);
         assert_eq!(
             DirtyMode::METADATA.merge(DirtyMode::CHANGED),
             DirtyMode::CHANGED

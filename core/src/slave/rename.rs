@@ -357,9 +357,9 @@ impl Slave {
         to: CanonicalPath,
     ) {
         self.outbound
-            .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+            .mark_dirty(checkout_id, from, DirtyMode::FORCED_SUBTREE);
         self.outbound
-            .mark_dirty(checkout_id, to, DirtyMode::CHANGED);
+            .mark_dirty(checkout_id, to, DirtyMode::FORCED_SUBTREE);
     }
 
     fn dir_index_matches_disk(

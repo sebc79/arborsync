@@ -492,7 +492,6 @@ fn rows_to_dir_children(
     Ok(entries)
 }
 
-#[cfg(test)]
 pub(crate) fn list_children(
     store: &RedbStorage,
     ck: &CheckoutId,

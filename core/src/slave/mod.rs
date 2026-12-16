@@ -399,14 +399,17 @@ impl Slave {
 
     /// Unified handler for [`apply::CommitOutcome::Diverged`] on any slave
     /// checkout mutation: invalidates any in-flight hash jobs under each
-    /// affected path, forces an uncached observation (`DirtyMode::CHANGED` ->
-    /// `force_rehash = true`), and clears the checkout's convergence cache so
-    /// the next pump / root report immediately reconciles actual disk state.
+    /// affected path, forces an uncached subtree reconciliation
+    /// (`DirtyMode::FORCED_SUBTREE` -> `force_rehash = true`,
+    /// `force_subtree = true`, propagating uncached rehashing and vanished
+    /// indexed descendant discovery across the entire subtree), and clears the
+    /// checkout's convergence cache so the next pump / root report immediately
+    /// reconciles actual disk state.
     pub(super) fn on_commit_diverged(&mut self, checkout_id: &str, paths: &[&CanonicalPath]) {
         for path in paths {
             self.invalidate_hash_prefix(checkout_id, path);
             self.outbound
-                .mark_dirty(checkout_id, (*path).clone(), DirtyMode::CHANGED);
+                .mark_dirty(checkout_id, (*path).clone(), DirtyMode::FORCED_SUBTREE);
         }
         self.clear_convergence_cache(checkout_id);
     }
