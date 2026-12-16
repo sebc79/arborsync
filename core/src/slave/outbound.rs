@@ -457,6 +457,7 @@ impl Slave {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::FileNode;
     use crate::meta::EntryKind;
     use crate::protocol::{BulkEncoding, BulkHeader, TransferFailure, TransferOutcome};
     use crate::recovery::{EpochId, prefixes_overlap};
@@ -597,7 +598,17 @@ mod tests {
     fn dir_announce_point_lock_pipelines_children_but_blocks_duplicate_and_subtree_ops() {
         let mut state = OperationRegistry::new();
         let id = TransferId(1);
-        state.register_announce(None, id, "src", p("/src/d"), EntryKind::Dir, ContentHash::ZERO);
+        let expected = FileNode::from_bytes([0x11; 32]);
+        let wrong = FileNode::from_bytes([0x99; 32]);
+        state.register_announce(
+            None,
+            id,
+            "src",
+            p("/src/d"),
+            EntryKind::Dir,
+            ContentHash::ZERO,
+            expected,
+        );
 
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Subtree));
@@ -605,19 +616,27 @@ mod tests {
         assert!(!state.is_blocked("src", &p("/src/d/a.txt"), LockKind::Point));
         assert!(!state.is_blocked("src", &p("/src/d/a.txt"), LockKind::Subtree));
 
-        // Mismatched checkout/path must not settle or unlock.
+        // Mismatched checkout/path or mismatched/None accepted node must not settle or unlock.
         assert_eq!(
-            state.settle_transfer(id, "other", &p("/src/d"), &TransferOutcome::Accepted(None)),
+            state.settle_transfer(id, "other", &p("/src/d"), &TransferOutcome::Accepted(Some(expected))),
             None
         );
         assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/other"), &TransferOutcome::Accepted(None)),
+            state.settle_transfer(id, "src", &p("/src/other"), &TransferOutcome::Accepted(Some(expected))),
+            None
+        );
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
+            None
+        );
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(wrong))),
             None
         );
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
 
         assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
+            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(expected))),
             Some(SettledOperation::Announce {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
@@ -631,7 +650,9 @@ mod tests {
     fn rename_claim_resolves_on_single_transfer_result() {
         let mut state = OperationRegistry::new();
         let id = TransferId(7);
-        state.record_rename(id, "src", p("/src/a"), p("/src/b"), None);
+        let expected = FileNode::from_bytes([0x22; 32]);
+        let wrong = FileNode::from_bytes([0x88; 32]);
+        state.record_rename(id, "src", p("/src/a"), p("/src/b"), expected, None);
         assert_eq!(state.rename_count(), 1);
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
@@ -641,18 +662,30 @@ mod tests {
                 TransferId(99),
                 "src",
                 &p("/src/b"),
-                &TransferOutcome::Accepted(None),
+                &TransferOutcome::Accepted(Some(expected)),
             ),
             None
         );
         assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/c"), &TransferOutcome::Accepted(None)),
+            state.settle_transfer(id, "src", &p("/src/c"), &TransferOutcome::Accepted(Some(expected))),
+            None
+        );
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/a"), &TransferOutcome::Accepted(Some(expected))),
+            None
+        );
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(None)),
+            None
+        );
+        assert_eq!(
+            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(Some(wrong))),
             None
         );
         assert_eq!(state.rename_count(), 1);
 
         assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(None)),
+            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(Some(expected))),
             Some(SettledOperation::Rename {
                 checkout_id: "src".into(),
                 from: p("/src/a"),
@@ -729,7 +762,15 @@ mod tests {
         let h1 = crate::meta::hash_bytes(b"v1");
         let h2 = crate::meta::hash_bytes(b"v2");
         let id = TransferId(5);
-        state.register_announce(None, id, "src", p("/src/f.txt"), EntryKind::File, h1);
+        state.register_announce(
+            None,
+            id,
+            "src",
+            p("/src/f.txt"),
+            EntryKind::File,
+            h1,
+            FileNode::from_bytes([0x33; 32]),
+        );
 
         assert_eq!(
             state.abort_outbound_fulfill(TransferId(6), "src", &p("/src/f.txt"), h1),
@@ -890,6 +931,7 @@ mod tests {
         reg.assert_invariants();
 
         // Promote Staged dir_pt -> Announce and verify transfer resolution.
+        let dir_node = FileNode::from_bytes([0x10; 32]);
         reg.register_announce(
             Some(dir_pt),
             TransferId(10),
@@ -897,6 +939,7 @@ mod tests {
             p("/src"),
             EntryKind::Dir,
             ContentHash::ZERO,
+            dir_node,
         );
         reg.assert_invariants();
         assert_eq!(
@@ -904,7 +947,7 @@ mod tests {
                 TransferId(10),
                 "src",
                 &p("/src"),
-                &TransferOutcome::Accepted(None),
+                &TransferOutcome::Accepted(Some(dir_node)),
             ),
             Some(SettledOperation::Announce {
                 checkout_id: "src".into(),
@@ -927,6 +970,7 @@ mod tests {
                 },
             )
             .expect("blocker");
+        let ren_node = FileNode::from_bytes([0x20; 32]);
         assert_eq!(
             reg.acquire_op(
                 "src",
@@ -934,6 +978,7 @@ mod tests {
                     transfer_id: TransferId(20),
                     from: p("/src/old"),
                     to: p("/src/dst"),
+                    expected_to_node: ren_node,
                     from_dir: None,
                 },
             ),
@@ -951,6 +996,7 @@ mod tests {
                     transfer_id: TransferId(20),
                     from: p("/src/old"),
                     to: p("/src/dst"),
+                    expected_to_node: ren_node,
                     from_dir: None,
                 },
             )
@@ -1064,6 +1110,7 @@ mod tests {
             p("/src/f.txt"),
             EntryKind::File,
             ContentHash::ZERO,
+            FileNode::from_bytes([0x40; 32]),
         );
         let meta_f = FileMetadata::file(4, 1_700_000_000_000, 0o100644, meta::hash_bytes(b"body"));
         let in_xfer = reg.track_inbound_transfer(
@@ -1081,8 +1128,9 @@ mod tests {
         assert!(reg.has_inbound_for_checkout("src"));
 
         let ep = EpochId::from_bytes([0x55; 16]);
-        let _rec1 = reg.record_recovery(TransferId(42), "src", ep, p("/src/r1.txt"));
-        let _rec2 = reg.record_recovery(TransferId(43), "src", ep, p("/src/r2.txt"));
+        let rec1_node = FileNode::from_bytes([0x42; 32]);
+        let _rec1 = reg.record_recovery_push(TransferId(42), "src", ep, p("/src/r1.txt"), rec1_node);
+        let _rec2 = reg.record_recovery_delete(TransferId(43), "src", ep, p("/src/r2.txt"));
         assert!(reg.has_pending_recovery("src"));
         assert_eq!(reg.pending_recovery_count("src"), 2);
         // Recovery ops carry no path locks and do not block unrelated paths.
@@ -1158,9 +1206,9 @@ mod tests {
                 TransferId(42),
                 "src",
                 &p("/src/r1.txt"),
-                &TransferOutcome::Accepted(None),
+                &TransferOutcome::Accepted(Some(rec1_node)),
             ),
-            Some(SettledOperation::Recovery {
+            Some(SettledOperation::RecoveryPush {
                 checkout_id: "src".into(),
                 epoch_id: ep,
                 path: p("/src/r1.txt"),
@@ -1285,6 +1333,7 @@ mod tests {
             assert_eq!(staged.len(), n);
 
             let mut transfer_ids = Vec::with_capacity(n);
+            let node = FileNode::from_bytes([0x77; 32]);
             for (idx, (claim_id, ck, path)) in staged.into_iter().enumerate() {
                 let tid = TransferId((idx + 1) as u64);
                 state.register_announce(
@@ -1294,6 +1343,7 @@ mod tests {
                     path.clone(),
                     EntryKind::File,
                     ContentHash::ZERO,
+                    node,
                 );
                 transfer_ids.push((tid, path));
             }
@@ -1306,7 +1356,7 @@ mod tests {
 
             for (tid, path) in transfer_ids {
                 assert!(matches!(
-                    state.settle_transfer(tid, "src", &path, &TransferOutcome::Accepted(None)),
+                    state.settle_transfer(tid, "src", &path, &TransferOutcome::Accepted(Some(node))),
                     Some(SettledOperation::Announce { .. })
                 ));
             }

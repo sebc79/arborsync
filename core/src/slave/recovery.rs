@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::config::LoadedSlave;
 use crate::crawl::STEP_BUDGET;
+use crate::hash::FileNode;
 use crate::index;
 use crate::merkle::file_node;
 use crate::path::{CanonicalPath, canonical_to_host, is_reserved_root_entry, strip_central};
@@ -553,7 +554,25 @@ impl Slave {
         }
     }
 
-    pub(super) fn register_recovery_op(
+    pub(super) fn register_recovery_push(
+        &mut self,
+        id: TransferId,
+        checkout_id: &str,
+        epoch_id: EpochId,
+        path: CanonicalPath,
+        expected_node: FileNode,
+    ) {
+        if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
+            if let Some((_, active)) = checkout.source_state.active_epoch() {
+                debug_assert_eq!(active.id, epoch_id);
+                checkout.last_reported_convergence.clear();
+                self.outbound
+                    .record_recovery_push(id, checkout_id, epoch_id, path, expected_node);
+            }
+        }
+    }
+
+    pub(super) fn register_recovery_delete(
         &mut self,
         id: TransferId,
         checkout_id: &str,
@@ -564,7 +583,8 @@ impl Slave {
             if let Some((_, active)) = checkout.source_state.active_epoch() {
                 debug_assert_eq!(active.id, epoch_id);
                 checkout.last_reported_convergence.clear();
-                self.outbound.record_recovery(id, checkout_id, epoch_id, path);
+                self.outbound
+                    .record_recovery_delete(id, checkout_id, epoch_id, path);
             }
         }
     }
@@ -965,7 +985,7 @@ impl Slave {
             match self.meta(checkout_id, path)? {
                 None if policy.can_emit_recovery_delete => {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(transfer_id, checkout_id, epoch_id, path.clone());
+                    self.register_recovery_delete(transfer_id, checkout_id, epoch_id, path.clone());
                     out.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.to_string(),
@@ -978,7 +998,13 @@ impl Slave {
                     let is_dir = meta.is_dir();
                     if !is_dir || path.as_str() != "/" {
                         let transfer_id = self.alloc_transfer_id();
-                        self.register_recovery_op(transfer_id, checkout_id, epoch_id, path.clone());
+                        self.register_recovery_push(
+                            transfer_id,
+                            checkout_id,
+                            epoch_id,
+                            path.clone(),
+                            file_node(&meta),
+                        );
                         out.push(ProtocolMessage::RecoveryPush {
                             transfer_id,
                             checkout_id: checkout_id.to_string(),
@@ -1164,13 +1190,16 @@ mod tests {
         state.clear_runtime();
         assert_eq!(state, SourceState::Armed(sr.clone()));
 
+        let n1 = FileNode::from_bytes([0x11; 32]);
+        let n2 = FileNode::from_bytes([0x22; 32]);
+
         // Armed -> Scanning with pending ops tracked in the unified registry.
         assert!(state.activate_epoch(ep1));
         assert!(!state.is_publishing());
         assert_eq!(state.active_epoch().map(|(_, ep)| ep), Some(ep1));
         assert_eq!(state.source().and_then(|s| s.active_epoch_id), Some(ep1.id));
-        ops.record_recovery(t1, "ck", ep1.id, p("/src/a.txt"));
-        ops.record_recovery(t2, "ck", ep1.id, p("/src/b.txt"));
+        ops.record_recovery_push(t1, "ck", ep1.id, p("/src/a.txt"), n1);
+        ops.record_recovery_delete(t2, "ck", ep1.id, p("/src/b.txt"));
         assert!(ops.has_pending_recovery("ck"));
         assert_eq!(ops.pending_recovery_count("ck"), 2);
 
@@ -1180,15 +1209,25 @@ mod tests {
         assert_eq!(ops.pending_recovery_count("ck"), 2);
 
         assert_eq!(
-            ops.settle_transfer(t1, "ck", &p("/src/a.txt"), &TransferOutcome::Accepted(None)),
-            Some(SettledOperation::Recovery {
+            ops.settle_transfer(
+                t1,
+                "ck",
+                &p("/src/a.txt"),
+                &TransferOutcome::Accepted(Some(n1))
+            ),
+            Some(SettledOperation::RecoveryPush {
                 checkout_id: "ck".into(),
                 epoch_id: ep1.id,
                 path: p("/src/a.txt"),
             })
         );
         assert_eq!(
-            ops.settle_transfer(t1, "ck", &p("/src/a.txt"), &TransferOutcome::Accepted(None)),
+            ops.settle_transfer(
+                t1,
+                "ck",
+                &p("/src/a.txt"),
+                &TransferOutcome::Accepted(Some(n1))
+            ),
             None
         );
         assert_eq!(ops.pending_recovery_count("ck"), 1);
@@ -1207,19 +1246,34 @@ mod tests {
         assert_eq!(ops.pending_recovery_count("ck"), 1);
 
         // Pending ops can start and finish while Publishing.
-        ops.record_recovery(t3, "ck", ep1.id, p("/src/c.txt"));
+        ops.record_recovery_push(t3, "ck", ep1.id, p("/src/c.txt"), n2);
         assert_eq!(ops.pending_recovery_count("ck"), 2);
-        assert!(ops
-            .settle_transfer(t2, "ck", &p("/src/b.txt"), &TransferOutcome::Accepted(None))
-            .is_some());
-        assert!(ops
-            .settle_transfer(t3, "ck", &p("/src/c.txt"), &TransferOutcome::Accepted(None))
-            .is_some());
+        assert_eq!(
+            ops.settle_transfer(t2, "ck", &p("/src/b.txt"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::RecoveryDelete {
+                checkout_id: "ck".into(),
+                epoch_id: ep1.id,
+                path: p("/src/b.txt"),
+            })
+        );
+        assert_eq!(
+            ops.settle_transfer(
+                t3,
+                "ck",
+                &p("/src/c.txt"),
+                &TransferOutcome::Accepted(Some(n2))
+            ),
+            Some(SettledOperation::RecoveryPush {
+                checkout_id: "ck".into(),
+                epoch_id: ep1.id,
+                path: p("/src/c.txt"),
+            })
+        );
         assert!(!ops.has_pending_recovery("ck"));
         assert_eq!(ops.pending_recovery_count("ck"), 0);
 
         // clear_runtime demotes Publishing -> Armed and clears registry recovery ops.
-        ops.record_recovery(t1, "ck", ep1.id, p("/src/a.txt"));
+        ops.record_recovery_push(t1, "ck", ep1.id, p("/src/a.txt"), n1);
         state.clear_runtime();
         ops.clear_recovery("ck");
         assert!(matches!(state, SourceState::Armed(_)));
@@ -1231,7 +1285,7 @@ mod tests {
 
         // clear_runtime demotes Scanning -> Armed dropping pending ops.
         assert!(state.activate_epoch(ep1));
-        ops.record_recovery(t2, "ck", ep1.id, p("/src/b.txt"));
+        ops.record_recovery_delete(t2, "ck", ep1.id, p("/src/b.txt"));
         assert_eq!(ops.pending_recovery_count("ck"), 1);
         state.clear_runtime();
         ops.clear_recovery("ck");
@@ -1257,11 +1311,12 @@ mod tests {
         let ep2 = epoch(0x22, 3);
         let mut state = SourceState::from_option(Some(source_recovery("/src")));
         let mut ops = OperationRegistry::new();
+        let n1 = FileNode::from_bytes([0x11; 32]);
 
         // Scanning(ep1) with pending -> Scanning(ep1_seq2) resets pending.
         assert!(state.activate_epoch(ep1));
-        ops.record_recovery(TransferId(10), "ck", ep1.id, p("/src/a"));
-        ops.record_recovery(TransferId(11), "ck", ep1.id, p("/src/b"));
+        ops.record_recovery_push(TransferId(10), "ck", ep1.id, p("/src/a"), n1);
+        ops.record_recovery_delete(TransferId(11), "ck", ep1.id, p("/src/b"));
         assert_eq!(ops.pending_recovery_count("ck"), 2);
 
         assert!(state.activate_epoch(ep1_seq2));
@@ -1271,7 +1326,7 @@ mod tests {
         assert_eq!(ops.pending_recovery_count("ck"), 0);
 
         // Publishing(ep1_seq2) with pending -> Scanning(ep2) demotes and clears pending.
-        ops.record_recovery(TransferId(12), "ck", ep1_seq2.id, p("/src/c"));
+        ops.record_recovery_push(TransferId(12), "ck", ep1_seq2.id, p("/src/c"), n1);
         assert!(state.mark_rescan_ready());
         assert!(state.is_publishing());
         assert_eq!(ops.pending_recovery_count("ck"), 1);

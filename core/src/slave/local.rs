@@ -347,6 +347,7 @@ impl Slave {
                         row.path.clone(),
                         row.found.kind(),
                         row.found.content_hash(),
+                        file_node(&row.found),
                     );
                     out.push(ProtocolMessage::FileAnnounce {
                         transfer_id,
@@ -361,11 +362,12 @@ impl Slave {
                         self.outbound.release(claim_id);
                     }
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(
+                    self.register_recovery_push(
                         transfer_id,
                         &row.checkout_id,
                         epoch_id,
                         row.path.clone(),
+                        file_node(&row.found),
                     );
                     out.push(ProtocolMessage::RecoveryPush {
                         transfer_id,
@@ -417,7 +419,12 @@ impl Slave {
                 self.write_index(&ck, path, None, index::LastSynced::Keep)?;
                 if policy.can_emit_recovery_delete {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(transfer_id, checkout_id, epoch_id, path.clone());
+                    self.register_recovery_delete(
+                        transfer_id,
+                        checkout_id,
+                        epoch_id,
+                        path.clone(),
+                    );
                     return Ok(vec![ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.into(),

@@ -251,6 +251,7 @@ pub(super) enum ClaimOp {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
+        expected_node: FileNode,
     },
     Delete {
         root: CanonicalPath,
@@ -260,9 +261,16 @@ pub(super) enum ClaimOp {
         transfer_id: TransferId,
         from: CanonicalPath,
         to: CanonicalPath,
+        expected_to_node: FileNode,
         from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
-    Recovery {
+    RecoveryPush {
+        transfer_id: TransferId,
+        epoch_id: EpochId,
+        path: CanonicalPath,
+        expected_node: FileNode,
+    },
+    RecoveryDelete {
         transfer_id: TransferId,
         epoch_id: EpochId,
         path: CanonicalPath,
@@ -279,7 +287,10 @@ pub(super) enum ClaimOp {
 
 impl ClaimOp {
     fn has_locks(&self) -> bool {
-        !matches!(self, Self::Recovery { .. })
+        !matches!(
+            self,
+            Self::RecoveryPush { .. } | Self::RecoveryDelete { .. }
+        )
     }
 
     fn for_each_lock(&self, mut f: impl FnMut(&CanonicalPath, LockKind)) {
@@ -295,7 +306,91 @@ impl ClaimOp {
                 f(from, LockKind::Subtree);
                 f(to, LockKind::Subtree);
             }
-            Self::Recovery { .. } => {}
+            Self::RecoveryPush { .. } | Self::RecoveryDelete { .. } => {}
+        }
+    }
+
+    fn accepts_result(
+        &self,
+        id: TransferId,
+        path: &CanonicalPath,
+        outcome: &TransferOutcome,
+    ) -> bool {
+        match self {
+            Self::Announce {
+                transfer_id,
+                path: op_path,
+                expected_node,
+                ..
+            } => {
+                *transfer_id == id
+                    && path == op_path
+                    && match outcome {
+                        TransferOutcome::Accepted(node) => *node == Some(*expected_node),
+                        TransferOutcome::Rejected(_) | TransferOutcome::Failed(_) => true,
+                    }
+            }
+            Self::Delete { remaining, .. } => {
+                remaining.get(&id).is_some_and(|(p, _)| p == path)
+                    && match outcome {
+                        TransferOutcome::Accepted(node) => node.is_none(),
+                        TransferOutcome::Rejected(_) | TransferOutcome::Failed(_) => true,
+                    }
+            }
+            Self::Rename {
+                transfer_id,
+                from,
+                to,
+                expected_to_node,
+                ..
+            } => {
+                *transfer_id == id
+                    && match outcome {
+                        TransferOutcome::Accepted(node) => {
+                            path == to && *node == Some(*expected_to_node)
+                        }
+                        TransferOutcome::Rejected(_) | TransferOutcome::Failed(_) => {
+                            path == from || path == to
+                        }
+                    }
+            }
+            Self::RecoveryPush {
+                transfer_id,
+                path: op_path,
+                expected_node,
+                ..
+            } => {
+                *transfer_id == id
+                    && path == op_path
+                    && match outcome {
+                        TransferOutcome::Accepted(node) => *node == Some(*expected_node),
+                        TransferOutcome::Rejected(_) => false,
+                        TransferOutcome::Failed(_) => true,
+                    }
+            }
+            Self::RecoveryDelete {
+                transfer_id,
+                path: op_path,
+                ..
+            } => {
+                *transfer_id == id
+                    && path == op_path
+                    && match outcome {
+                        TransferOutcome::Accepted(node) => node.is_none(),
+                        TransferOutcome::Rejected(_) => false,
+                        TransferOutcome::Failed(_) => true,
+                    }
+            }
+            Self::InboundTransfer {
+                transfer_id,
+                path: op_path,
+                ..
+            } => {
+                *transfer_id == id
+                    && path == op_path
+                    && matches!(outcome, TransferOutcome::Failed(_))
+            }
+            Self::Hashing { .. } | Self::Staged { .. } | Self::InboundPull { .. } => false,
         }
     }
 
@@ -353,7 +448,13 @@ pub(super) enum SettledOperation {
         to: CanonicalPath,
         from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
-    Recovery {
+    RecoveryPush {
+        checkout_id: String,
+        #[allow(dead_code)]
+        epoch_id: EpochId,
+        path: CanonicalPath,
+    },
+    RecoveryDelete {
         checkout_id: String,
         #[allow(dead_code)]
         epoch_id: EpochId,
@@ -468,7 +569,8 @@ impl OperationRegistry {
                 op,
                 ClaimOp::InboundTransfer { .. }
                     | ClaimOp::InboundPull { .. }
-                    | ClaimOp::Recovery { .. }
+                    | ClaimOp::RecoveryPush { .. }
+                    | ClaimOp::RecoveryDelete { .. }
             ),
             "use dedicated registration method for inbound/recovery operations"
         );
@@ -525,9 +627,11 @@ impl OperationRegistry {
                     debug_assert!(prev.is_none(), "duplicate pull claim for {path:?}");
                     self.pull_count += 1;
                 }
-                ClaimOp::Recovery { .. } => unreachable!(),
+                ClaimOp::RecoveryPush { .. } | ClaimOp::RecoveryDelete { .. } => unreachable!(),
             }
-        } else if let ClaimOp::Recovery { transfer_id, .. } = &op {
+        } else if let ClaimOp::RecoveryPush { transfer_id, .. }
+        | ClaimOp::RecoveryDelete { transfer_id, .. } = &op
+        {
             self.index_transfer(*transfer_id, claim_id);
             self.recovery_by_checkout
                 .entry(checkout_id.to_string())
@@ -612,13 +716,17 @@ impl OperationRegistry {
                             .checked_sub(1)
                             .expect("pull_count underflow");
                     }
-                    ClaimOp::Recovery { .. } => unreachable!(),
+                    ClaimOp::RecoveryPush { .. } | ClaimOp::RecoveryDelete { .. } => {
+                        unreachable!()
+                    }
                 }
                 if ck.is_empty() {
                     self.checkouts.remove(&record.checkout_id);
                 }
             }
-        } else if let ClaimOp::Recovery { transfer_id, .. } = &record.op {
+        } else if let ClaimOp::RecoveryPush { transfer_id, .. }
+        | ClaimOp::RecoveryDelete { transfer_id, .. } = &record.op
+        {
             if self.transfer_to_claim.get(transfer_id) == Some(&claim_id) {
                 self.transfer_to_claim.remove(transfer_id);
             }
@@ -723,6 +831,7 @@ impl OperationRegistry {
         self.release(claim_id).is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn register_announce(
         &mut self,
         claim_id: Option<ClaimId>,
@@ -731,6 +840,7 @@ impl OperationRegistry {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
+        expected_node: FileNode,
     ) -> ClaimId {
         match claim_id {
             Some(cid) => self.promote_staged_to_announce(
@@ -740,8 +850,16 @@ impl OperationRegistry {
                 path,
                 kind,
                 content_hash,
+                expected_node,
             ),
-            None => self.record_announce(transfer_id, checkout_id, path, kind, content_hash),
+            None => self.record_announce(
+                transfer_id,
+                checkout_id,
+                path,
+                kind,
+                content_hash,
+                expected_node,
+            ),
         }
     }
 
@@ -752,6 +870,7 @@ impl OperationRegistry {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
+        expected_node: FileNode,
     ) -> ClaimId {
         if let Some(prev) = self
             .checkouts
@@ -767,10 +886,12 @@ impl OperationRegistry {
                 path,
                 kind,
                 content_hash,
+                expected_node,
             },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn promote_staged_to_announce(
         &mut self,
         claim_id: ClaimId,
@@ -779,6 +900,7 @@ impl OperationRegistry {
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
+        expected_node: FileNode,
     ) -> ClaimId {
         if let Some(prev) = self
             .checkouts
@@ -803,6 +925,7 @@ impl OperationRegistry {
                 path: path.clone(),
                 kind,
                 content_hash,
+                expected_node,
             };
             self.index_transfer(transfer_id, claim_id);
             self.checkouts
@@ -813,7 +936,14 @@ impl OperationRegistry {
             claim_id
         } else {
             self.release(claim_id);
-            self.record_announce(transfer_id, checkout_id, path, kind, content_hash)
+            self.record_announce(
+                transfer_id,
+                checkout_id,
+                path,
+                kind,
+                content_hash,
+                expected_node,
+            )
         }
     }
 
@@ -873,6 +1003,7 @@ impl OperationRegistry {
         checkout_id: &str,
         from: CanonicalPath,
         to: CanonicalPath,
+        expected_to_node: FileNode,
         from_dir: Option<(DirCasBasis, FileMetadata)>,
     ) -> ClaimId {
         self.insert_claim(
@@ -881,12 +1012,32 @@ impl OperationRegistry {
                 transfer_id,
                 from,
                 to,
+                expected_to_node,
                 from_dir,
             },
         )
     }
 
-    pub(super) fn record_recovery(
+    pub(super) fn record_recovery_push(
+        &mut self,
+        transfer_id: TransferId,
+        checkout_id: &str,
+        epoch_id: EpochId,
+        path: CanonicalPath,
+        expected_node: FileNode,
+    ) -> ClaimId {
+        self.insert_claim(
+            checkout_id,
+            ClaimOp::RecoveryPush {
+                transfer_id,
+                epoch_id,
+                path,
+                expected_node,
+            },
+        )
+    }
+
+    pub(super) fn record_recovery_delete(
         &mut self,
         transfer_id: TransferId,
         checkout_id: &str,
@@ -895,7 +1046,7 @@ impl OperationRegistry {
     ) -> ClaimId {
         self.insert_claim(
             checkout_id,
-            ClaimOp::Recovery {
+            ClaimOp::RecoveryDelete {
                 transfer_id,
                 epoch_id,
                 path,
@@ -912,7 +1063,7 @@ impl OperationRegistry {
             debug_assert!(matches!(
                 released,
                 Some(ReleasedWork {
-                    op: ClaimOp::Recovery { .. },
+                    op: ClaimOp::RecoveryPush { .. } | ClaimOp::RecoveryDelete { .. },
                     ..
                 })
             ));
@@ -1083,9 +1234,10 @@ impl OperationRegistry {
     }
 
     /// Atomically validate and consume a single transfer-bearing operation from
-    /// an inbound `TransferResult`. Mismatched `(checkout_id, path)` or
-    /// disallowed outcomes (e.g. `Accepted`/`Rejected` on `InboundTransfer`)
-    /// return `None` without mutating any state.
+    /// an inbound `TransferResult`. Mismatched `(checkout_id, path)`,
+    /// disallowed outcomes (e.g. `Accepted`/`Rejected` on `InboundTransfer` or
+    /// `Rejected` on recovery), or mismatched expected `FileNode` values return
+    /// `None` without mutating any state.
     pub(super) fn settle_transfer(
         &mut self,
         id: TransferId,
@@ -1097,79 +1249,13 @@ impl OperationRegistry {
             return None;
         }
         let &claim_id = self.transfer_to_claim.get(&id)?;
-        enum Action {
-            Release,
-            Inbound,
-            DeleteStep {
-                checkout_id: String,
-                path: CanonicalPath,
-                dir_basis: Option<DirCasBasis>,
-                now_empty: bool,
-            },
-            Ignore,
+        let rec = self.claims.get(&claim_id)?;
+        if rec.checkout_id != checkout_id || !rec.op.accepts_result(id, path, outcome) {
+            return None;
         }
-        let action = match self.claims.get_mut(&claim_id) {
-            Some(rec) if rec.checkout_id != checkout_id => Action::Ignore,
-            Some(ClaimRecord {
-                op:
-                    ClaimOp::InboundTransfer {
-                        transfer_id,
-                        path: p,
-                        ..
-                    },
-                ..
-            }) if *transfer_id == id && p == path => Action::Inbound,
-            Some(ClaimRecord {
-                op:
-                    ClaimOp::Announce {
-                        transfer_id,
-                        path: p,
-                        ..
-                    },
-                ..
-            }) if *transfer_id == id && p == path => Action::Release,
-            Some(ClaimRecord {
-                op:
-                    ClaimOp::Rename {
-                        transfer_id,
-                        from,
-                        to,
-                        ..
-                    },
-                ..
-            }) if *transfer_id == id && (path == from || path == to) => Action::Release,
-            Some(ClaimRecord {
-                op:
-                    ClaimOp::Recovery {
-                        transfer_id,
-                        path: p,
-                        ..
-                    },
-                ..
-            }) if *transfer_id == id && p == path => Action::Release,
-            Some(ClaimRecord {
-                checkout_id: rec_ck,
-                op: ClaimOp::Delete { remaining, .. },
-            }) => {
-                if remaining.get(&id).is_some_and(|(p, _)| p == path) {
-                    let (entry_path, dir_basis) = remaining.remove(&id).expect("checked");
-                    self.transfer_to_claim.remove(&id);
-                    Action::DeleteStep {
-                        checkout_id: rec_ck.clone(),
-                        path: entry_path,
-                        dir_basis,
-                        now_empty: remaining.is_empty(),
-                    }
-                } else {
-                    Action::Ignore
-                }
-            }
-            _ => Action::Ignore,
-        };
 
-        match action {
-            Action::Ignore => None,
-            Action::Inbound => {
+        match &rec.op {
+            ClaimOp::InboundTransfer { .. } => {
                 let entry = self
                     .pending_bulk
                     .settle_matching(&id, checkout_id, path, outcome)?;
@@ -1187,22 +1273,34 @@ impl OperationRegistry {
                     path: entry.path,
                 })
             }
-            Action::DeleteStep {
-                checkout_id,
-                path,
-                dir_basis,
-                now_empty,
-            } => {
+            ClaimOp::Delete { .. } => {
+                let (rec_ck, entry_path, dir_basis, now_empty) = {
+                    let rec = self.claims.get_mut(&claim_id).expect("checked");
+                    let ClaimOp::Delete { remaining, .. } = &mut rec.op else {
+                        unreachable!("checked Delete");
+                    };
+                    let (entry_path, dir_basis) = remaining.remove(&id).expect("checked");
+                    (
+                        rec.checkout_id.clone(),
+                        entry_path,
+                        dir_basis,
+                        remaining.is_empty(),
+                    )
+                };
+                self.transfer_to_claim.remove(&id);
                 if now_empty {
                     self.release(claim_id);
                 }
                 Some(SettledOperation::Delete {
-                    checkout_id,
-                    path,
+                    checkout_id: rec_ck,
+                    path: entry_path,
                     dir_basis,
                 })
             }
-            Action::Release => {
+            ClaimOp::Announce { .. }
+            | ClaimOp::Rename { .. }
+            | ClaimOp::RecoveryPush { .. }
+            | ClaimOp::RecoveryDelete { .. } => {
                 let released = self.release(claim_id)?;
                 match released.op {
                     ClaimOp::Announce { path, .. } => Some(SettledOperation::Announce {
@@ -1217,13 +1315,25 @@ impl OperationRegistry {
                         to,
                         from_dir,
                     }),
-                    ClaimOp::Recovery { epoch_id, path, .. } => Some(SettledOperation::Recovery {
-                        checkout_id: released.checkout_id,
-                        epoch_id,
-                        path,
-                    }),
-                    _ => None,
+                    ClaimOp::RecoveryPush { epoch_id, path, .. } => {
+                        Some(SettledOperation::RecoveryPush {
+                            checkout_id: released.checkout_id,
+                            epoch_id,
+                            path,
+                        })
+                    }
+                    ClaimOp::RecoveryDelete { epoch_id, path, .. } => {
+                        Some(SettledOperation::RecoveryDelete {
+                            checkout_id: released.checkout_id,
+                            epoch_id,
+                            path,
+                        })
+                    }
+                    _ => unreachable!("checked variant"),
                 }
+            }
+            ClaimOp::Hashing { .. } | ClaimOp::Staged { .. } | ClaimOp::InboundPull { .. } => {
+                unreachable!("non-transfer ClaimOp never accepts_result")
             }
         }
     }
@@ -1251,7 +1361,7 @@ impl OperationRegistry {
                 } if *tid == transfer_id && p == path && *content_hash == want_hash => {
                     Some(AbortedFulfill::Announce)
                 }
-                ClaimOp::Recovery {
+                ClaimOp::RecoveryPush {
                     transfer_id: tid,
                     path: p,
                     ..
@@ -1374,7 +1484,13 @@ impl OperationRegistry {
         &self,
     ) -> impl Iterator<Item = (&str, TransferId, EpochId, &CanonicalPath)> {
         self.claims.values().filter_map(|rec| match &rec.op {
-            ClaimOp::Recovery {
+            ClaimOp::RecoveryPush {
+                transfer_id,
+                epoch_id,
+                path,
+                ..
+            }
+            | ClaimOp::RecoveryDelete {
                 transfer_id,
                 epoch_id,
                 path,
@@ -1443,7 +1559,8 @@ impl OperationRegistry {
                     assert!(expected_transfers.insert(*transfer_id, claim_id).is_none());
                     expected_renames += 1;
                 }
-                ClaimOp::Recovery { transfer_id, .. } => {
+                ClaimOp::RecoveryPush { transfer_id, .. }
+                | ClaimOp::RecoveryDelete { transfer_id, .. } => {
                     assert!(!transfer_id.is_none());
                     assert!(expected_transfers.insert(*transfer_id, claim_id).is_none());
                     assert!(
@@ -1549,5 +1666,372 @@ impl OperationRegistry {
                 entry.transfer_id
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::file_node;
+    use crate::meta::hash_bytes;
+
+    fn p(raw: &str) -> CanonicalPath {
+        CanonicalPath::parse(raw).expect("valid canonical path")
+    }
+
+    #[test]
+    fn settle_transfer_enforces_full_outcome_and_expected_node_matrix() {
+        let mut reg = OperationRegistry::new();
+        let meta = FileMetadata::file(4, 1_700_000_000_000, 0o100644, hash_bytes(b"body"));
+        let expected = file_node(&meta);
+        let wrong = FileNode::from_bytes([0xee; 32]);
+        assert_ne!(expected, wrong);
+        let ep = EpochId::from_bytes([0x44; 16]);
+
+        // 1. Announce: only Accepted(Some(expected)) / Rejected(_) / Failed(_) on exact (ck, path).
+        let ann_id = TransferId(1);
+        reg.register_announce(
+            None,
+            ann_id,
+            "src",
+            p("/src/a.txt"),
+            EntryKind::File,
+            meta.content_hash(),
+            expected,
+        );
+        reg.assert_invariants();
+        for (tid, ck, path, outcome) in [
+            (TransferId::NONE, "src", p("/src/a.txt"), TransferOutcome::Accepted(Some(expected))),
+            (TransferId(999), "src", p("/src/a.txt"), TransferOutcome::Accepted(Some(expected))),
+            (ann_id, "bak", p("/src/a.txt"), TransferOutcome::Accepted(Some(expected))),
+            (ann_id, "bak", p("/src/a.txt"), TransferOutcome::Rejected(None)),
+            (ann_id, "bak", p("/src/a.txt"), TransferOutcome::Failed(TransferFailure::KeepLive)),
+            (ann_id, "src", p("/src/other.txt"), TransferOutcome::Accepted(Some(expected))),
+            (ann_id, "src", p("/src/other.txt"), TransferOutcome::Rejected(None)),
+            (ann_id, "src", p("/src/other.txt"), TransferOutcome::Failed(TransferFailure::KeepLive)),
+            (ann_id, "src", p("/src/a.txt"), TransferOutcome::Accepted(None)),
+            (ann_id, "src", p("/src/a.txt"), TransferOutcome::Accepted(Some(wrong))),
+        ] {
+            reg.assert_invariants();
+            assert_eq!(reg.settle_transfer(tid, ck, &path, &outcome), None);
+            reg.assert_invariants();
+            assert!(reg.contains_transfer(ann_id));
+            assert!(reg.is_blocked("src", &p("/src/a.txt"), LockKind::Point));
+        }
+        assert_eq!(
+            reg.settle_transfer(
+                ann_id,
+                "src",
+                &p("/src/a.txt"),
+                &TransferOutcome::Accepted(Some(expected)),
+            ),
+            Some(SettledOperation::Announce {
+                checkout_id: "src".into(),
+                path: p("/src/a.txt"),
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        for (tid, outcome) in [
+            (TransferId(2), TransferOutcome::Rejected(None)),
+            (TransferId(3), TransferOutcome::Rejected(Some(meta.clone()))),
+            (TransferId(4), TransferOutcome::Failed(TransferFailure::KeepLive)),
+        ] {
+            reg.register_announce(
+                None,
+                tid,
+                "src",
+                p("/src/a.txt"),
+                EntryKind::File,
+                meta.content_hash(),
+                expected,
+            );
+            assert_eq!(
+                reg.settle_transfer(tid, "src", &p("/src/a.txt"), &outcome),
+                Some(SettledOperation::Announce {
+                    checkout_id: "src".into(),
+                    path: p("/src/a.txt"),
+                })
+            );
+            assert!(reg.is_empty());
+            reg.assert_invariants();
+        }
+
+        // 2. Delete: only Accepted(None) / Rejected(_) / Failed(_) matching remaining[id].path.
+        let (del_child, del_dir) = (TransferId(10), TransferId(11));
+        reg.record_delete(
+            "src",
+            p("/src/d"),
+            HashMap::from([
+                (del_child, (p("/src/d/child"), None)),
+                (del_dir, (p("/src/d"), None)),
+            ]),
+        );
+        for (tid, ck, path, outcome) in [
+            (del_child, "bak", p("/src/d/child"), TransferOutcome::Accepted(None)),
+            (del_child, "src", p("/src/d"), TransferOutcome::Accepted(None)),
+            (del_child, "src", p("/src/d"), TransferOutcome::Rejected(None)),
+            (del_child, "src", p("/src/d"), TransferOutcome::Failed(TransferFailure::DirNotEmpty)),
+            (del_child, "src", p("/src/d/child"), TransferOutcome::Accepted(Some(expected))),
+            (del_child, "src", p("/src/d/child"), TransferOutcome::Accepted(Some(wrong))),
+        ] {
+            reg.assert_invariants();
+            assert_eq!(reg.settle_transfer(tid, ck, &path, &outcome), None);
+            reg.assert_invariants();
+            assert!(reg.contains_transfer(del_child));
+            assert!(reg.contains_transfer(del_dir));
+            assert!(reg.is_blocked("src", &p("/src/d/new"), LockKind::Point));
+        }
+        assert_eq!(
+            reg.settle_transfer(del_child, "src", &p("/src/d/child"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Delete {
+                checkout_id: "src".into(),
+                path: p("/src/d/child"),
+                dir_basis: None,
+            })
+        );
+        reg.assert_invariants();
+        assert!(!reg.contains_transfer(del_child));
+        assert!(reg.contains_transfer(del_dir));
+        assert_eq!(
+            reg.settle_transfer(del_dir, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(wrong))),
+            None
+        );
+        reg.assert_invariants();
+        assert_eq!(
+            reg.settle_transfer(del_dir, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::Delete {
+                checkout_id: "src".into(),
+                path: p("/src/d"),
+                dir_basis: None,
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        for (tid, outcome) in [
+            (TransferId(12), TransferOutcome::Rejected(Some(meta.clone()))),
+            (TransferId(13), TransferOutcome::Failed(TransferFailure::DirNotEmpty)),
+        ] {
+            reg.record_delete(
+                "src",
+                p("/src/d"),
+                HashMap::from([(tid, (p("/src/d"), None))]),
+            );
+            assert_eq!(
+                reg.settle_transfer(tid, "src", &p("/src/d"), &outcome),
+                Some(SettledOperation::Delete {
+                    checkout_id: "src".into(),
+                    path: p("/src/d"),
+                    dir_basis: None,
+                })
+            );
+            assert!(reg.is_empty());
+            reg.assert_invariants();
+        }
+
+        // 3. Rename: Accepted(Some(expected_to_node)) ONLY on `to`; Rejected/Failed on `from` or `to`.
+        let ren_id = TransferId(20);
+        reg.record_rename(ren_id, "src", p("/src/from"), p("/src/to"), expected, None);
+        for (ck, path, outcome) in [
+            ("bak", p("/src/to"), TransferOutcome::Accepted(Some(expected))),
+            ("src", p("/src/other"), TransferOutcome::Accepted(Some(expected))),
+            ("src", p("/src/other"), TransferOutcome::Rejected(None)),
+            ("src", p("/src/other"), TransferOutcome::Failed(TransferFailure::InvalidRename)),
+            ("src", p("/src/from"), TransferOutcome::Accepted(Some(expected))),
+            ("src", p("/src/from"), TransferOutcome::Accepted(None)),
+            ("src", p("/src/to"), TransferOutcome::Accepted(None)),
+            ("src", p("/src/to"), TransferOutcome::Accepted(Some(wrong))),
+        ] {
+            reg.assert_invariants();
+            assert_eq!(reg.settle_transfer(ren_id, ck, &path, &outcome), None);
+            reg.assert_invariants();
+            assert!(reg.contains_transfer(ren_id));
+            assert_eq!(reg.rename_count(), 1);
+            assert!(reg.is_blocked("src", &p("/src/from"), LockKind::Point));
+            assert!(reg.is_blocked("src", &p("/src/to"), LockKind::Point));
+        }
+        assert_eq!(
+            reg.settle_transfer(
+                ren_id,
+                "src",
+                &p("/src/to"),
+                &TransferOutcome::Accepted(Some(expected)),
+            ),
+            Some(SettledOperation::Rename {
+                checkout_id: "src".into(),
+                from: p("/src/from"),
+                to: p("/src/to"),
+                from_dir: None,
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        for (tid, path, outcome) in [
+            (TransferId(21), p("/src/from"), TransferOutcome::Rejected(None)),
+            (TransferId(22), p("/src/to"), TransferOutcome::Rejected(Some(meta.clone()))),
+            (TransferId(23), p("/src/from"), TransferOutcome::Failed(TransferFailure::InvalidRename)),
+            (TransferId(24), p("/src/to"), TransferOutcome::Failed(TransferFailure::InvalidRename)),
+        ] {
+            reg.record_rename(tid, "src", p("/src/from"), p("/src/to"), expected, None);
+            assert_eq!(
+                reg.settle_transfer(tid, "src", &path, &outcome),
+                Some(SettledOperation::Rename {
+                    checkout_id: "src".into(),
+                    from: p("/src/from"),
+                    to: p("/src/to"),
+                    from_dir: None,
+                })
+            );
+            assert!(reg.is_empty());
+            reg.assert_invariants();
+        }
+
+        // 4. RecoveryPush: Accepted(Some(expected)) or Failed(_); NEVER Rejected(_) or Accepted(None/wrong).
+        let rp_id = TransferId(30);
+        reg.record_recovery_push(rp_id, "src", ep, p("/src/rp.txt"), expected);
+        for (ck, path, outcome) in [
+            ("bak", p("/src/rp.txt"), TransferOutcome::Accepted(Some(expected))),
+            ("src", p("/src/other.txt"), TransferOutcome::Accepted(Some(expected))),
+            ("src", p("/src/other.txt"), TransferOutcome::Failed(TransferFailure::MissingHash)),
+            ("src", p("/src/rp.txt"), TransferOutcome::Accepted(None)),
+            ("src", p("/src/rp.txt"), TransferOutcome::Accepted(Some(wrong))),
+            ("src", p("/src/rp.txt"), TransferOutcome::Rejected(None)),
+            ("src", p("/src/rp.txt"), TransferOutcome::Rejected(Some(meta.clone()))),
+        ] {
+            reg.assert_invariants();
+            assert_eq!(reg.settle_transfer(rp_id, ck, &path, &outcome), None);
+            reg.assert_invariants();
+            assert!(reg.contains_transfer(rp_id));
+            assert_eq!(reg.pending_recovery_count("src"), 1);
+        }
+        assert_eq!(
+            reg.settle_transfer(
+                rp_id,
+                "src",
+                &p("/src/rp.txt"),
+                &TransferOutcome::Accepted(Some(expected)),
+            ),
+            Some(SettledOperation::RecoveryPush {
+                checkout_id: "src".into(),
+                epoch_id: ep,
+                path: p("/src/rp.txt"),
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        let rp_fail_id = TransferId(31);
+        reg.record_recovery_push(rp_fail_id, "src", ep, p("/src/rp.txt"), expected);
+        assert_eq!(
+            reg.settle_transfer(
+                rp_fail_id,
+                "src",
+                &p("/src/rp.txt"),
+                &TransferOutcome::Failed(TransferFailure::MissingHash),
+            ),
+            Some(SettledOperation::RecoveryPush {
+                checkout_id: "src".into(),
+                epoch_id: ep,
+                path: p("/src/rp.txt"),
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        // 5. RecoveryDelete: Accepted(None) or Failed(_); NEVER Rejected(_) or Accepted(Some(_)).
+        let rd_id = TransferId(40);
+        reg.record_recovery_delete(rd_id, "src", ep, p("/src/rd.txt"));
+        for (ck, path, outcome) in [
+            ("bak", p("/src/rd.txt"), TransferOutcome::Accepted(None)),
+            ("src", p("/src/other.txt"), TransferOutcome::Accepted(None)),
+            ("src", p("/src/other.txt"), TransferOutcome::Failed(TransferFailure::DirNotEmpty)),
+            ("src", p("/src/rd.txt"), TransferOutcome::Accepted(Some(expected))),
+            ("src", p("/src/rd.txt"), TransferOutcome::Accepted(Some(wrong))),
+            ("src", p("/src/rd.txt"), TransferOutcome::Rejected(None)),
+            ("src", p("/src/rd.txt"), TransferOutcome::Rejected(Some(meta.clone()))),
+        ] {
+            reg.assert_invariants();
+            assert_eq!(reg.settle_transfer(rd_id, ck, &path, &outcome), None);
+            reg.assert_invariants();
+            assert!(reg.contains_transfer(rd_id));
+            assert_eq!(reg.pending_recovery_count("src"), 1);
+        }
+        // SignatureRequest abort must not consume RecoveryDelete either.
+        assert_eq!(
+            reg.abort_outbound_fulfill(rd_id, "src", &p("/src/rd.txt"), meta.content_hash()),
+            AbortedFulfill::None
+        );
+        reg.assert_invariants();
+        assert_eq!(
+            reg.settle_transfer(rd_id, "src", &p("/src/rd.txt"), &TransferOutcome::Accepted(None)),
+            Some(SettledOperation::RecoveryDelete {
+                checkout_id: "src".into(),
+                epoch_id: ep,
+                path: p("/src/rd.txt"),
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        let rd_fail_id = TransferId(41);
+        reg.record_recovery_delete(rd_fail_id, "src", ep, p("/src/rd.txt"));
+        assert_eq!(
+            reg.settle_transfer(
+                rd_fail_id,
+                "src",
+                &p("/src/rd.txt"),
+                &TransferOutcome::Failed(TransferFailure::DirNotEmpty),
+            ),
+            Some(SettledOperation::RecoveryDelete {
+                checkout_id: "src".into(),
+                epoch_id: ep,
+                path: p("/src/rd.txt"),
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        // 6. InboundTransfer: ONLY Failed(_) on exact (ck, path); NEVER Accepted(_) or Rejected(_).
+        let in_id = TransferId(50);
+        reg.track_inbound_transfer(
+            in_id,
+            "src",
+            p("/src/in.txt"),
+            meta.clone(),
+            SidecarPolicy::AlwaysIfDiffers,
+        );
+        for (ck, path, outcome) in [
+            ("bak", p("/src/in.txt"), TransferOutcome::Failed(TransferFailure::MissingHash)),
+            ("src", p("/src/other.txt"), TransferOutcome::Failed(TransferFailure::MissingHash)),
+            ("src", p("/src/in.txt"), TransferOutcome::Accepted(None)),
+            ("src", p("/src/in.txt"), TransferOutcome::Accepted(Some(expected))),
+            ("src", p("/src/in.txt"), TransferOutcome::Accepted(Some(wrong))),
+            ("src", p("/src/in.txt"), TransferOutcome::Rejected(None)),
+            ("src", p("/src/in.txt"), TransferOutcome::Rejected(Some(meta.clone()))),
+        ] {
+            reg.assert_invariants();
+            assert_eq!(reg.settle_transfer(in_id, ck, &path, &outcome), None);
+            reg.assert_invariants();
+            assert!(reg.contains_transfer(in_id));
+            assert_eq!(reg.pending_inbound_count(), 1);
+            assert!(reg.is_blocked("src", &p("/src/in.txt"), LockKind::Point));
+        }
+        assert_eq!(
+            reg.settle_transfer(
+                in_id,
+                "src",
+                &p("/src/in.txt"),
+                &TransferOutcome::Failed(TransferFailure::MissingHash),
+            ),
+            Some(SettledOperation::Inbound {
+                checkout_id: "src".into(),
+                path: p("/src/in.txt"),
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
     }
 }

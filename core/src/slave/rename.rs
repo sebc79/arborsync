@@ -297,6 +297,7 @@ impl Slave {
             checkout_id,
             from.clone(),
             to.clone(),
+            file_node(&found),
             from_dir,
         );
         if from_present {

@@ -3981,3 +3981,389 @@ fn on_actor_pre_seal_barrier_catches_leaf_edit_between_run_and_finish() {
         "stale snapshot must not overwrite index when on-actor barrier rejects"
     );
 }
+
+#[test]
+fn announcement_does_not_consume_delete_ack() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let f = a.local("src").join("x");
+
+    let v1 = a.seed_remote_file("src", P, b"v1-synced");
+    let v1_node = file_node(&v1);
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v1_node));
+
+    fs::write(&f, b"v2-announced").unwrap();
+    let first = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let (id, v2) = match &first[..] {
+        [ProtocolMessage::FileAnnounce {
+            transfer_id, new, ..
+        }] => (*transfer_id, new.clone()),
+        other => panic!("expected FileAnnounce for v2, got {other:?}"),
+    };
+    let v2_node = file_node(&v2);
+    assert_ne!(v1_node, v2_node);
+
+    // Queue a follow-up local edit while `id` is in flight; it must wait for `id`.
+    fs::write(&f, b"v3-queued").unwrap();
+    assert!(
+        a.note_local("src", LocalEvent::Changed(p(P)))
+            .unwrap()
+            .is_empty(),
+        "v3 edit must stay blocked while v2 FileAnnounce is in flight"
+    );
+
+    // A delete ack (`Accepted(None)`) carrying the FileAnnounce's TransferId MUST NOT
+    // consume the Announce claim or wipe `last_synced`.
+    assert!(a.send(cas_accept(id, "src", P, None)).is_empty());
+    assert_eq!(
+        a.last_synced("src", &p(P)).unwrap(),
+        Some(v1_node),
+        "delete ack must not clear last_synced for an in-flight FileAnnounce"
+    );
+    assert!(
+        a.drain_hashes().unwrap().is_empty(),
+        "delete ack must not consume FileAnnounce claim or unblock queued v3 edit"
+    );
+
+    // The matching `Accepted(Some(v2_node))` settles cleanly and unblocks v3 with basis = v2_node.
+    assert!(a.send(cas_accept(id, "src", P, Some(v2_node))).is_empty());
+    assert_eq!(a.last_synced("src", &p(P)).unwrap(), Some(v2_node));
+    let follow = a.drain_hashes().unwrap();
+    assert!(
+        matches!(
+            &follow[..],
+            [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"v3-queued")
+                    && *basis == Some(v2_node)
+        ),
+        "expected v3 FileAnnounce after matching accept, got {follow:?}"
+    );
+}
+
+#[test]
+fn operation_settlement_enforces_full_outcome_and_expected_node_matrix() {
+    use arborsync_core::FileNode;
+    use arborsync_core::recovery::{EpochId, RecoveryEntry};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let local = a.local("src");
+    let wrong_node = FileNode::from_bytes([0xde; 32]);
+    let wrong_meta = file_meta(b"wrong-meta");
+
+    // 1. Announce: ignores Accepted(None) and Accepted(Some(wrong_node)), settles on Accepted(Some(expected)).
+    {
+        let path = "/src/ann.txt";
+        let host = local.join("ann.txt");
+        let v1 = a.seed_remote_file("src", path, b"ann-v1");
+        let v1_node = file_node(&v1);
+
+        fs::write(&host, b"ann-v2").unwrap();
+        let out = a.note_local("src", LocalEvent::Changed(p(path))).unwrap();
+        let (ann_id, v2) = match &out[..] {
+            [ProtocolMessage::FileAnnounce {
+                transfer_id, new, ..
+            }] => (*transfer_id, new.clone()),
+            other => panic!("expected FileAnnounce, got {other:?}"),
+        };
+        let v2_node = file_node(&v2);
+        assert_ne!(v2_node, wrong_node);
+
+        fs::write(&host, b"ann-v3-queued").unwrap();
+        assert!(a.note_local("src", LocalEvent::Changed(p(path))).unwrap().is_empty());
+
+        for bogus in [
+            cas_accept(ann_id, "src", path, None),
+            cas_accept(ann_id, "src", path, Some(wrong_node)),
+            cas_accept(ann_id, "src", path, Some(v1_node)),
+        ] {
+            assert!(a.send(bogus).is_empty());
+            assert_eq!(a.last_synced("src", &p(path)).unwrap(), Some(v1_node));
+            assert!(a.drain_hashes().unwrap().is_empty());
+        }
+
+        assert!(a.send(cas_accept(ann_id, "src", path, Some(v2_node))).is_empty());
+        assert_eq!(a.last_synced("src", &p(path)).unwrap(), Some(v2_node));
+        let follow = a.drain_hashes().unwrap();
+        let (v3_id, v3) = match &follow[..] {
+            [ProtocolMessage::FileAnnounce {
+                transfer_id,
+                path: mp,
+                new,
+                basis,
+                ..
+            }] if mp == &p(path)
+                && new.content_hash() == hash_bytes(b"ann-v3-queued")
+                && *basis == Some(v2_node) =>
+            {
+                (*transfer_id, new.clone())
+            }
+            other => panic!("expected queued v3 FileAnnounce, got {other:?}"),
+        };
+        assert!(a.send(cas_accept(v3_id, "src", path, Some(file_node(&v3)))).is_empty());
+    }
+
+    // 2. Delete: ignores Accepted(Some(wrong_node)), settles on Accepted(None) and clears last_synced.
+    {
+        let path = "/src/del.txt";
+        let host = local.join("del.txt");
+        let v1 = a.seed_remote_file("src", path, b"del-v1");
+        let v1_node = file_node(&v1);
+
+        fs::remove_file(&host).unwrap();
+        let out = a.note_local("src", LocalEvent::Removed(p(path))).unwrap();
+        let del_id = match &out[..] {
+            [ProtocolMessage::Delete { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected Delete, got {other:?}"),
+        };
+
+        fs::write(&host, b"del-recreated").unwrap();
+        assert!(a.note_local("src", LocalEvent::Changed(p(path))).unwrap().is_empty());
+
+        for bogus in [
+            cas_accept(del_id, "src", path, Some(wrong_node)),
+            cas_accept(del_id, "src", path, Some(v1_node)),
+        ] {
+            assert!(a.send(bogus).is_empty());
+            assert_eq!(a.last_synced("src", &p(path)).unwrap(), Some(v1_node));
+            assert!(a.drain_hashes().unwrap().is_empty());
+        }
+
+        assert!(a.send(cas_accept(del_id, "src", path, None)).is_empty());
+        assert_eq!(a.last_synced("src", &p(path)).unwrap(), None);
+        let follow = a.drain_hashes().unwrap();
+        let (re_id, re_meta) = match &follow[..] {
+            [ProtocolMessage::FileAnnounce {
+                transfer_id,
+                path: mp,
+                new,
+                basis: None,
+                ..
+            }] if mp == &p(path) && new.content_hash() == hash_bytes(b"del-recreated") => {
+                (*transfer_id, new.clone())
+            }
+            other => panic!("expected recreated FileAnnounce, got {other:?}"),
+        };
+        assert!(a.send(cas_accept(re_id, "src", path, Some(file_node(&re_meta)))).is_empty());
+    }
+
+    // 3. Rename: ignores Accepted(None), Accepted(Some(wrong_node)), and Accepted(Some(expected)) on `from`;
+    //    settles ONLY on Accepted(Some(expected_to_node)) on `to`.
+    {
+        let from = "/src/ren_from.txt";
+        let to = "/src/ren_to.txt";
+        let v1 = a.seed_remote_file("src", from, b"ren-v1");
+        let v1_node = file_node(&v1);
+        assert_eq!(a.last_synced("src", &p(from)).unwrap(), Some(v1_node));
+        assert_eq!(a.last_synced("src", &p(to)).unwrap(), None);
+
+        fs::rename(local.join("ren_from.txt"), local.join("ren_to.txt")).unwrap();
+        let out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p(from),
+                    to: p(to),
+                },
+            )
+            .unwrap();
+        let (ren_id, to_new) = match &out[..] {
+            [ProtocolMessage::Rename {
+                transfer_id,
+                to_new,
+                ..
+            }] => (*transfer_id, to_new.clone()),
+            other => panic!("expected Rename, got {other:?}"),
+        };
+        let expected_to = file_node(&to_new);
+        assert_ne!(expected_to, wrong_node);
+
+        // Queue a follow-up edit at `to` while the Rename claim is live.
+        fs::write(local.join("ren_to.txt"), b"ren-v2-edited").unwrap();
+        assert!(a.note_local("src", LocalEvent::Changed(p(to))).unwrap().is_empty());
+
+        for bogus in [
+            cas_accept(ren_id, "src", to, None),
+            cas_accept(ren_id, "src", to, Some(wrong_node)),
+            cas_accept(ren_id, "src", from, Some(expected_to)),
+            cas_accept(ren_id, "src", from, None),
+        ] {
+            assert!(a.send(bogus).is_empty());
+            assert_eq!(a.last_synced("src", &p(from)).unwrap(), Some(v1_node));
+            assert_eq!(a.last_synced("src", &p(to)).unwrap(), None);
+            assert!(a.drain_hashes().unwrap().is_empty());
+        }
+
+        assert!(a.send(cas_accept(ren_id, "src", to, Some(expected_to))).is_empty());
+        assert_eq!(a.last_synced("src", &p(from)).unwrap(), None);
+        assert_eq!(a.last_synced("src", &p(to)).unwrap(), Some(expected_to));
+        let follow = a.drain_hashes().unwrap();
+        let (v2_id, v2_meta) = match &follow[..] {
+            [ProtocolMessage::FileAnnounce {
+                transfer_id,
+                path: mp,
+                new,
+                basis,
+                ..
+            }] if mp == &p(to)
+                && new.content_hash() == hash_bytes(b"ren-v2-edited")
+                && *basis == Some(expected_to) =>
+            {
+                (*transfer_id, new.clone())
+            }
+            other => panic!("expected queued edit at rename target, got {other:?}"),
+        };
+        assert!(a.send(cas_accept(v2_id, "src", to, Some(file_node(&v2_meta)))).is_empty());
+    }
+
+    // 4 & 5. RecoveryPush & RecoveryDelete: reject inconsistent Accepted nodes AND Rejected(_);
+    //        verify recovery ops stay pending (blocking RecoveryRootReport) until valid Accepted settles.
+    {
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        let (_, _) = a
+            .arm_source_recovery("src", Some(p("/src")), Some("rec-mat001".into()))
+            .unwrap();
+        let ep = EpochId::from_bytes([0x66; 16]);
+        let _ = a.send(ProtocolMessage::RecoveryState {
+            entries: vec![RecoveryEntry::recovering(
+                p("/src"),
+                ep,
+                1,
+                Some("src".into()),
+            )],
+        });
+        let _ = a.finish_crawl().unwrap();
+        let _ = a.poll_convergence_reports().unwrap();
+
+        // 4. RecoveryPush
+        let rp_path = "/src/rp.txt";
+        let rp_host = local.join("rp.txt");
+        fs::write(&rp_host, b"rec-push-body").unwrap();
+        let rp_out = a.note_local("src", LocalEvent::Changed(p(rp_path))).unwrap();
+        let (rp_id, rp_meta) = match &rp_out[..] {
+            [ProtocolMessage::RecoveryPush {
+                transfer_id, new, ..
+            }] => (*transfer_id, new.clone()),
+            other => panic!("expected RecoveryPush, got {other:?}"),
+        };
+        let rp_node = file_node(&rp_meta);
+        assert_ne!(rp_node, wrong_node);
+        assert!(a.poll_convergence_reports().unwrap().is_empty());
+
+        for bogus in [
+            cas_accept(rp_id, "src", rp_path, None),
+            cas_accept(rp_id, "src", rp_path, Some(wrong_node)),
+            cas_reject(rp_id, "src", rp_path, None),
+            cas_reject(rp_id, "src", rp_path, Some(wrong_meta.clone())),
+        ] {
+            assert!(a.send(bogus).is_empty());
+            assert_eq!(a.last_synced("src", &p(rp_path)).unwrap(), None);
+            assert!(
+                a.poll_convergence_reports().unwrap().is_empty(),
+                "inconsistent result must leave RecoveryPush pending and suppress convergence report"
+            );
+        }
+
+        let rp_settled = a.send(cas_accept(rp_id, "src", rp_path, Some(rp_node)));
+        assert!(
+            rp_settled
+                .iter()
+                .any(|m| matches!(m, ProtocolMessage::RecoveryRootReport { .. })),
+            "valid Accepted(Some(rp_node)) must settle RecoveryPush and emit RecoveryRootReport: {rp_settled:?}"
+        );
+        assert_eq!(a.last_synced("src", &p(rp_path)).unwrap(), Some(rp_node));
+
+        // 5. RecoveryDelete
+        fs::remove_file(&rp_host).unwrap();
+        let rd_out = a.note_local("src", LocalEvent::Removed(p(rp_path))).unwrap();
+        let rd_id = match &rd_out[..] {
+            [ProtocolMessage::RecoveryDelete { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected RecoveryDelete, got {other:?}"),
+        };
+        assert!(a.poll_convergence_reports().unwrap().is_empty());
+
+        for bogus in [
+            cas_accept(rd_id, "src", rp_path, Some(wrong_node)),
+            cas_accept(rd_id, "src", rp_path, Some(rp_node)),
+            cas_reject(rd_id, "src", rp_path, None),
+            cas_reject(rd_id, "src", rp_path, Some(rp_meta.clone())),
+        ] {
+            assert!(a.send(bogus).is_empty());
+            assert_eq!(a.last_synced("src", &p(rp_path)).unwrap(), Some(rp_node));
+            assert!(
+                a.poll_convergence_reports().unwrap().is_empty(),
+                "inconsistent result must leave RecoveryDelete pending and suppress convergence report"
+            );
+        }
+
+        let rd_settled = a.send(cas_accept(rd_id, "src", rp_path, None));
+        assert!(
+            rd_settled
+                .iter()
+                .any(|m| matches!(m, ProtocolMessage::RecoveryRootReport { .. })),
+            "valid Accepted(None) must settle RecoveryDelete and emit RecoveryRootReport: {rd_settled:?}"
+        );
+        assert_eq!(a.last_synced("src", &p(rp_path)).unwrap(), None);
+
+        let _ = a.cancel_source_recovery("src").unwrap();
+    }
+
+    // 6. InboundTransfer: ignores Accepted(None), Accepted(Some(_)), and Rejected(_);
+    //    settles ONLY on Failed(_) and unblocks queued local work.
+    {
+        let in_path = "/src/inb.txt";
+        let in_host = local.join("inb.txt");
+        let incoming = file_meta(b"remote-inbound-bytes");
+        let in_node = file_node(&incoming);
+
+        let sig_req = a.send(announce("src", in_path, incoming.clone(), None));
+        let in_id = match &sig_req[..] {
+            [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected SignatureRequest, got {other:?}"),
+        };
+
+        fs::write(&in_host, b"local-waiting-on-inbound").unwrap();
+        assert!(a.note_local("src", LocalEvent::Changed(p(in_path))).unwrap().is_empty());
+
+        for bogus in [
+            cas_accept(in_id, "src", in_path, None),
+            cas_accept(in_id, "src", in_path, Some(wrong_node)),
+            cas_accept(in_id, "src", in_path, Some(in_node)),
+            cas_reject(in_id, "src", in_path, None),
+            cas_reject(in_id, "src", in_path, Some(incoming.clone())),
+        ] {
+            assert!(a.send(bogus).is_empty());
+            assert_eq!(a.last_synced("src", &p(in_path)).unwrap(), None);
+            assert!(
+                a.drain_hashes().unwrap().is_empty(),
+                "bogus outcome must not settle InboundTransfer or unblock queued local work"
+            );
+        }
+
+        assert!(
+            a.send(transfer_failed(
+                in_id,
+                "src",
+                in_path,
+                TransferFailure::MissingHash
+            ))
+            .is_empty()
+        );
+        let unblocked = a.drain_hashes().unwrap();
+        assert!(
+            matches!(
+                &unblocked[..],
+                [ProtocolMessage::FileAnnounce { path, new, .. }]
+                    if path == &p(in_path)
+                        && new.content_hash() == hash_bytes(b"local-waiting-on-inbound")
+            ),
+            "Failed(MissingHash) must settle InboundTransfer and unblock queued local edit: {unblocked:?}"
+        );
+    }
+}

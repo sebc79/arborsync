@@ -701,7 +701,7 @@ impl Slave {
                             && !found.is_dir()
                         {
                             let del_id = self.alloc_transfer_id();
-                            self.register_recovery_op(
+                            self.register_recovery_delete(
                                 del_id,
                                 checkout_id,
                                 epoch_id,
@@ -716,11 +716,12 @@ impl Slave {
                             });
                         }
                         let push_id = self.alloc_transfer_id();
-                        self.register_recovery_op(
+                        self.register_recovery_push(
                             push_id,
                             checkout_id,
                             epoch_id,
                             child_path.clone(),
+                            file_node(&found),
                         );
                         let is_dir = found.is_dir();
                         plan.send.push(ProtocolMessage::RecoveryPush {
@@ -752,7 +753,7 @@ impl Slave {
                         }
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();
-                            self.register_recovery_op(
+                            self.register_recovery_delete(
                                 transfer_id,
                                 checkout_id,
                                 epoch_id,
@@ -786,7 +787,7 @@ impl Slave {
                     )?);
                 } else {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_op(
+                    self.register_recovery_delete(
                         transfer_id,
                         checkout_id,
                         epoch_id,

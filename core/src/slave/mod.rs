@@ -1070,20 +1070,36 @@ impl Slave {
                         to,
                         ..
                     } => {
+                        debug_assert!(node.is_some(), "Rename must settle with Some(expected_to_node)");
                         self.write_last_synced(&checkout_id, &from, None, None)?;
                         self.write_accepted_last_synced(&checkout_id, &to, node)?;
                     }
-                    SettledOperation::Announce { checkout_id, path }
-                    | SettledOperation::Delete {
-                        checkout_id, path, ..
-                    } => {
+                    SettledOperation::Announce { checkout_id, path } => {
+                        debug_assert!(node.is_some(), "Announce must settle with Some(expected_node)");
                         self.write_accepted_last_synced(&checkout_id, &path, node)?;
                     }
-                    SettledOperation::Recovery {
+                    SettledOperation::Delete {
                         checkout_id, path, ..
                     } => {
+                        debug_assert!(node.is_none(), "Delete must settle with None");
+                        self.write_accepted_last_synced(&checkout_id, &path, None)?;
+                    }
+                    SettledOperation::RecoveryPush {
+                        checkout_id, path, ..
+                    } => {
+                        debug_assert!(
+                            node.is_some(),
+                            "RecoveryPush must settle with Some(expected_node)"
+                        );
                         self.clear_convergence_cache(&checkout_id);
                         self.write_accepted_last_synced(&checkout_id, &path, node)?;
+                    }
+                    SettledOperation::RecoveryDelete {
+                        checkout_id, path, ..
+                    } => {
+                        debug_assert!(node.is_none(), "RecoveryDelete must settle with None");
+                        self.clear_convergence_cache(&checkout_id);
+                        self.write_accepted_last_synced(&checkout_id, &path, None)?;
                     }
                 }
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
@@ -1097,7 +1113,8 @@ impl Slave {
                     SettledOperation::Announce { checkout_id, .. }
                     | SettledOperation::Delete { checkout_id, .. }
                     | SettledOperation::Rename { checkout_id, .. } => (checkout_id, false),
-                    SettledOperation::Recovery { checkout_id, .. } => {
+                    SettledOperation::RecoveryPush { checkout_id, .. }
+                    | SettledOperation::RecoveryDelete { checkout_id, .. } => {
                         self.clear_convergence_cache(&checkout_id);
                         (checkout_id, true)
                     }
@@ -1128,12 +1145,16 @@ impl Slave {
         result_path: &CanonicalPath,
         current: Option<FileMetadata>,
     ) -> Result<SlaveStep, SlaveError> {
-        let (checkout_id, target_path, was_recovery) = match &settled {
-            SettledOperation::Inbound { .. } => unreachable!(),
+        let (checkout_id, target_path) = match &settled {
+            SettledOperation::Inbound { .. }
+            | SettledOperation::RecoveryPush { .. }
+            | SettledOperation::RecoveryDelete { .. } => {
+                unreachable!("only steady outbound operations can settle on TransferOutcome::Rejected")
+            }
             SettledOperation::Announce { checkout_id, path }
             | SettledOperation::Delete {
                 checkout_id, path, ..
-            } => (checkout_id.clone(), path.clone(), false),
+            } => (checkout_id.clone(), path.clone()),
             SettledOperation::Rename {
                 checkout_id,
                 from,
@@ -1145,24 +1166,13 @@ impl Slave {
                 } else {
                     to.clone()
                 };
-                (checkout_id.clone(), target_path, false)
-            }
-            SettledOperation::Recovery {
-                checkout_id, path, ..
-            } => {
-                self.clear_convergence_cache(checkout_id);
-                (checkout_id.clone(), path.clone(), true)
+                (checkout_id.clone(), target_path)
             }
         };
         if !self.checkouts.contains_key(&checkout_id)
             || self.is_inbound_blocked(&checkout_id, &target_path)
         {
-            let out = if was_recovery {
-                self.maybe_emit_convergence_reports()?
-            } else {
-                Vec::new()
-            };
-            return Ok(SlaveStep::Reply(Reply::Send(out)));
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         let mut preserve_recreated = false;
         match &settled {
@@ -1195,6 +1205,7 @@ impl Slave {
                                     &checkout_id,
                                     from.clone(),
                                     to.clone(),
+                                    file_node(to_new),
                                     Some((
                                         DirCasBasis {
                                             basis: new_basis,
@@ -1304,9 +1315,12 @@ impl Slave {
                     }
                 }
             }
-            SettledOperation::Announce { .. }
-            | SettledOperation::Recovery { .. }
-            | SettledOperation::Inbound { .. } => {}
+            SettledOperation::Announce { .. } => {}
+            SettledOperation::RecoveryPush { .. }
+            | SettledOperation::RecoveryDelete { .. }
+            | SettledOperation::Inbound { .. } => {
+                unreachable!("only steady outbound operations can settle on TransferOutcome::Rejected")
+            }
         }
         if preserve_recreated {
             self.write_last_synced(&checkout_id, &target_path, None, None)?;
@@ -2146,8 +2160,12 @@ mod tests {
             panic!("expected retry Rename");
         };
         slave.assert_operation_invariants();
-        let retry_ren_id = match &ren_retry[..] {
-            [ProtocolMessage::Rename { transfer_id, .. }] => *transfer_id,
+        let (retry_ren_id, retry_to_new) = match &ren_retry[..] {
+            [ProtocolMessage::Rename {
+                transfer_id,
+                to_new,
+                ..
+            }] => (*transfer_id, to_new.clone()),
             other => panic!("expected retry Rename, got {other:?}"),
         };
         slave
@@ -2155,7 +2173,7 @@ mod tests {
                 retry_ren_id,
                 "src",
                 p("/src/r2"),
-                Some(file_node(r_meta)),
+                Some(file_node(&retry_to_new)),
             ))
             .unwrap();
         slave.assert_operation_invariants();
