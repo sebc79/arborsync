@@ -401,6 +401,8 @@ pub fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
             .map(|(id, central)| CheckoutRef {
                 id: (*id).into(),
                 central: p(central),
+                op_generation: 0,
+                settled_op_seq: 0,
             })
             .collect(),
     }

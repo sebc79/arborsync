@@ -1321,7 +1321,7 @@ mod tests {
         let id = TransferId(7);
         let expected = FileNode::from_bytes([0x22; 32]);
         let wrong = FileNode::from_bytes([0x88; 32]);
-        let op_id = crate::protocol::OperationId::from_bytes([0x31; 16]);
+        let op_id = crate::protocol::OperationId::new(1, 0x31).unwrap();
         state.record_rename(
             id,
             op_id,
@@ -1385,9 +1385,9 @@ mod tests {
         let mut state = OperationRegistry::new();
         let (id_a, id_b, id_d) = (TransferId(10), TransferId(11), TransferId(12));
         let (op_a, op_b, op_d) = (
-            crate::protocol::OperationId::from_bytes([0x41; 16]),
-            crate::protocol::OperationId::from_bytes([0x42; 16]),
-            crate::protocol::OperationId::from_bytes([0x43; 16]),
+            crate::protocol::OperationId::new(1, 0x41).unwrap(),
+            crate::protocol::OperationId::new(1, 0x42).unwrap(),
+            crate::protocol::OperationId::new(1, 0x43).unwrap(),
         );
         state.record_delete(
             "src",
@@ -1660,7 +1660,7 @@ mod tests {
             )
             .expect("blocker");
         let ren_node = FileNode::from_bytes([0x20; 32]);
-        let ren_op = crate::protocol::OperationId::from_bytes([0x50; 16]);
+        let ren_op = crate::protocol::OperationId::new(1, 0x50).unwrap();
         assert_eq!(
             reg.acquire_op(
                 "src",
@@ -1711,8 +1711,8 @@ mod tests {
             mode: 0o040755,
             retried: false,
         };
-        let del_sub_op = crate::protocol::OperationId::from_bytes([0x51; 16]);
-        let del_root_op = crate::protocol::OperationId::from_bytes([0x52; 16]);
+        let del_sub_op = crate::protocol::OperationId::new(1, 0x51).unwrap();
+        let del_root_op = crate::protocol::OperationId::new(1, 0x52).unwrap();
         let mut rem = HashMap::new();
         rem.insert(TransferId(30), (p("/src/d/sub"), del_sub_op, Some(basis.clone())));
         rem.insert(TransferId(31), (p("/src/d"), del_root_op, Some(basis.clone())));

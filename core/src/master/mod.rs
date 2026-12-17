@@ -589,6 +589,7 @@ impl Master {
                 root,
                 rescan_complete,
             ),
+            ProtocolMessage::OpWatermark { .. } => Ok(MasterStep::Reply(Reply::Quiet)),
             other => Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
                 "unsupported",
                 format!("{other:?}"),

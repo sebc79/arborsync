@@ -24,7 +24,8 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+    CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
@@ -182,6 +183,7 @@ struct Checkout {
     quarantined_prefixes: HashSet<CanonicalPath>,
     no_sidecar_prefixes: HashSet<CanonicalPath>,
     last_reported_convergence: HashMap<(CanonicalPath, EpochId), Option<SubtreeRoot>>,
+    op_seq: Option<(u64, u64)>,
 }
 
 impl Checkout {
@@ -200,6 +202,7 @@ impl Checkout {
             quarantined_prefixes: HashSet::new(),
             no_sidecar_prefixes: HashSet::new(),
             last_reported_convergence: HashMap::new(),
+            op_seq: None,
         }
     }
 
@@ -341,6 +344,37 @@ impl Slave {
         let id = self.next_transfer_id;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
         TransferId(id)
+    }
+
+    pub(super) fn alloc_op_id(&mut self, checkout_id: &str) -> Result<OperationId, SlaveError> {
+        let (ck, needs_init) = {
+            let state = self.checkout(checkout_id)?;
+            (state.id.clone(), state.op_seq.is_none())
+        };
+        if needs_init {
+            let persisted = self.store.outbound_op_seq(&ck).map_err(SlaveError::index)?;
+            let state = self.checkout_mut(checkout_id)?;
+            state.op_seq = Some(persisted.unwrap_or_else(|| (OperationId::random_generation(), 1)));
+        }
+        let state = self.checkout_mut(checkout_id)?;
+        let (generation, next_seq) = state.op_seq.as_mut().expect("op_seq initialized");
+        let seq = *next_seq;
+        *next_seq = seq.saturating_add(1);
+        Ok(OperationId {
+            generation: *generation,
+            seq,
+        })
+    }
+
+    pub(super) fn sync_checkout_op_seq(&mut self, checkout_id: &str, committed: (u64, u64)) {
+        if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
+            checkout.op_seq = match checkout.op_seq {
+                Some((cur_gen, cur_next)) if cur_gen == committed.0 => {
+                    Some((cur_gen, cur_next.max(committed.1)))
+                }
+                _ => Some(committed),
+            };
+        }
     }
 
     #[cfg(test)]
@@ -710,9 +744,17 @@ impl Slave {
                 .checkouts()
                 .iter()
                 .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
-                .map(|checkout| CheckoutRef {
-                    id: checkout.id().as_str().into(),
-                    central: checkout.central().clone(),
+                .map(|checkout| {
+                    let (op_generation, settled_op_seq) = self
+                        .store
+                        .checkout_op_watermark(checkout.id())
+                        .unwrap_or((0, 0));
+                    CheckoutRef {
+                        id: checkout.id().as_str().into(),
+                        central: checkout.central().clone(),
+                        op_generation,
+                        settled_op_seq,
+                    }
                 })
                 .collect(),
         }

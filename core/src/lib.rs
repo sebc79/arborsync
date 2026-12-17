@@ -50,10 +50,10 @@ pub use path::{
 pub use protocol::OperationId;
 pub use storage::{
     CheckoutId, CommittedOpOutcome, DirectoryRename, DurableDeleteBasis, DurableOutboundOp,
-    IndexedMeta, LastSyncedRow, LeafRename, MAX_COMMITTED_OPS_PER_CHECKOUT, MutationId,
-    PendingDelete, PendingRename, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
-    RenameEvidence, UnverifiedClear, UnverifiedClearOp, VerificationBatch, VerificationPolicy,
-    VerificationReceipt, VerificationScopes,
+    ImmutableRenamePayload, IndexedMeta, LastSyncedRow, LeafRename, MutationId, PendingDelete,
+    PendingDeleteSpec, PendingRename, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
+    RenameEvidence, SubtreeFallback, UnverifiedClear, UnverifiedClearOp, VerificationBatch,
+    VerificationPolicy, VerificationReceipt, VerificationScopes,
 };
 pub use tune::{FulfillAdmission, FulfillCap, Tune, WorkerCount, WorkerCountSpec};
 pub use watch::LocalEvent;

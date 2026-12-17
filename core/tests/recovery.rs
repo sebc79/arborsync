@@ -693,6 +693,8 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
                 checkouts: vec![arborsync_core::protocol::CheckoutRef {
                     id: "src".into(),
                     central: p("/src"),
+                    op_generation: 0,
+                    settled_op_seq: 0,
                 }],
             },
         )

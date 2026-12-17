@@ -7,11 +7,11 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, PathScopes, canonical_to_host, strip_central};
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{OperationId, ProtocolMessage};
 use crate::recovery::EpochId;
 use crate::storage::{
-    CheckoutId, DurableDeleteBasis, DurableOutboundOp, PendingDelete, PendingRename,
-    VerificationBatch, VerificationPolicy, VerificationScopes,
+    CheckoutId, DurableDeleteBasis, DurableOutboundOp, PendingDelete, PendingDeleteSpec,
+    PendingRename, VerificationBatch, VerificationPolicy, VerificationScopes,
 };
 use crate::watch::LocalEvent;
 
@@ -198,11 +198,11 @@ impl PlannedBatch {
     }
 }
 
-pub(super) fn build_pending_delete(
+pub(super) fn build_pending_delete_spec(
     path: CanonicalPath,
     meta: &FileMetadata,
     last_synced: Option<FileNode>,
-) -> PendingDelete {
+) -> PendingDeleteSpec {
     let basis_node = last_synced.unwrap_or_else(|| file_node(meta));
     let basis = if meta.is_dir() {
         DurableDeleteBasis::Directory {
@@ -212,7 +212,18 @@ pub(super) fn build_pending_delete(
     } else {
         DurableDeleteBasis::Leaf(basis_node)
     };
-    PendingDelete::new(path, basis)
+    PendingDeleteSpec::new(path, basis)
+}
+
+pub(super) fn build_pending_delete(
+    op_id: OperationId,
+    path: CanonicalPath,
+    meta: &FileMetadata,
+    last_synced: Option<FileNode>,
+) -> PendingDelete {
+    let spec = build_pending_delete_spec(path, meta, last_synced);
+    PendingDelete::new(op_id, spec.path().clone(), spec.basis())
+        .expect("allocated OperationId must be non-zero")
 }
 
 pub(super) fn sort_pending_deletes_deepest_first(entries: &mut Vec<PendingDelete>) {
@@ -615,6 +626,7 @@ impl Slave {
             rescan_mutations: Vec<RescanMutations>,
             root_reports: Vec<ProtocolMessage>,
             convergence_readings: Vec<(String, CanonicalPath, EpochId, Option<SubtreeRoot>)>,
+            updated_op_seqs: Vec<(String, (u64, u64))>,
         }
 
         // Phase 1: Fallible pre-transaction reads (disk + read-only DB).
@@ -741,6 +753,7 @@ impl Slave {
                 Vec::with_capacity(batch.finished_rescans.len());
             let mut root_reports: Vec<ProtocolMessage> =
                 Vec::with_capacity(batch.finished_rescans.len());
+            let mut updated_op_seqs: Vec<(String, (u64, u64))> = Vec::new();
 
             // 2a. Apply all deferred index ops in FIFO order, coalescing
             // consecutive non-unverified-only `Delete` runs for the same
@@ -913,7 +926,9 @@ impl Slave {
                         continue;
                     };
                     if let Some(meta) = indexed.get(path) {
+                        let op_id = tx.alloc_operation_id(&walk.ck)?;
                         rescan_durable_deletes.push(build_pending_delete(
+                            op_id,
                             path.clone(),
                             meta,
                             Some(row.node),
@@ -959,6 +974,11 @@ impl Slave {
                 for delete in &rescan_durable_deletes {
                     tx.put_pending_outbound(&walk.ck, &DurableOutboundOp::Delete(delete.clone()))?;
                 }
+                if !rescan_durable_deletes.is_empty() {
+                    if let Some(seq) = tx.outbound_op_seq(&walk.ck)? {
+                        updated_op_seqs.push((walk.checkout_id.clone(), seq));
+                    }
+                }
                 for path in &prep.absent_unverified {
                     tx.clear_hash_unverified(&walk.ck, path)?;
                 }
@@ -988,6 +1008,7 @@ impl Slave {
                 rescan_mutations,
                 root_reports,
                 convergence_readings,
+                updated_op_seqs,
             })
         });
 
@@ -1001,6 +1022,9 @@ impl Slave {
 
         // Phase 3: Transaction committed! Execute purely infallible in-memory
         // updates and schedule post-rename rediscovery using minted receipts.
+        for (checkout_id, seq) in outcome.updated_op_seqs {
+            self.sync_checkout_op_seq(&checkout_id, seq);
+        }
         let committed_ops = batch.deferred_index.take_all();
         let committed_rescans = std::mem::take(&mut batch.finished_rescans);
 
@@ -1889,8 +1913,14 @@ impl Slave {
                 continue;
             }
             let last_synced = self.last_synced(checkout_id, &entry_path)?;
+            let op_id = self.alloc_op_id(checkout_id)?;
             seen.insert(entry_path.clone());
-            entries.push(build_pending_delete(entry_path, &entry_meta, last_synced));
+            entries.push(build_pending_delete(
+                op_id,
+                entry_path,
+                &entry_meta,
+                last_synced,
+            ));
         }
         if is_dir {
             for entry in self.collect_pending_delete_entries(&ck, path)? {

@@ -10,10 +10,11 @@ use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::{OperationId, ProtocolMessage, TransferFailure, TransferId};
 use crate::storage::{
-    DurableDeleteBasis, DurableOutboundOp, PendingDelete, PendingRename, RenameEvidence,
+    DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDelete,
+    PendingDeleteSpec, PendingRename, SubtreeFallback,
 };
 
-use super::local::{DeferredIndexOp, DeferredJournalOp, PlannedBatch, build_pending_delete};
+use super::local::{DeferredIndexOp, DeferredJournalOp, PlannedBatch, build_pending_delete_spec};
 use super::operations::DirCasBasis;
 use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
@@ -376,19 +377,30 @@ impl Slave {
             } else if matches!(to_collected, meta::Collected::Skipped) {
                 self.mark_unresolved(checkout_id, &to)?;
             }
-            let fallback = pending.fallback_deletes();
             batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::CancelExact {
                 ck: ck.clone(),
-                path: from,
+                path: from.clone(),
             }));
-            for del in &fallback {
-                batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::Put {
-                    ck: ck.clone(),
-                    op: DurableOutboundOp::Delete(del.clone()),
-                }));
+            match pending.fallback() {
+                SubtreeFallback::Complete(specs) => {
+                    for spec in specs {
+                        let op_id = self.alloc_op_id(checkout_id)?;
+                        let del = PendingDelete::new(op_id, spec.path().clone(), spec.basis())
+                            .expect("alloc_op_id returns non-zero OperationId");
+                        batch.push_deferred_index(DeferredIndexOp::Journal(
+                            DeferredJournalOp::Put {
+                                ck: ck.clone(),
+                                op: DurableOutboundOp::Delete(del.clone()),
+                            },
+                        ));
+                        valid_deletes.push(del);
+                    }
+                    self.schedule_rename_rediscovery(checkout_id, [to]);
+                }
+                SubtreeFallback::RequiresReconciliation => {
+                    self.schedule_rename_rediscovery(checkout_id, [from, to]);
+                }
             }
-            valid_deletes.extend(fallback);
-            self.schedule_rename_rediscovery(checkout_id, [to]);
             return Ok(true);
         }
 
@@ -512,14 +524,13 @@ impl Slave {
 
         let ck = self.checkout(checkout_id)?.id.clone();
         let from_dir_mode = from_prev.is_dir().then(|| from_prev.mode());
-        let op_id = OperationId::random();
-        let expected_to_node = file_node(&found);
-        let evidence = RenameEvidence::from_metadata(&found);
+        let op_id = self.alloc_op_id(checkout_id)?;
+        let to_payload = ImmutableRenamePayload::new(found.clone());
         let durable_rename = if let Some(mode) = from_dir_mode {
             let mut source_deletes = Vec::new();
             let mut seen = HashSet::new();
             seen.insert(from.clone());
-            source_deletes.push(PendingDelete::new(
+            source_deletes.push(PendingDeleteSpec::new(
                 from.clone(),
                 DurableDeleteBasis::Directory {
                     basis: from_basis,
@@ -538,13 +549,20 @@ impl Slave {
                     continue;
                 }
                 let last_synced = self.last_synced(checkout_id, &entry_path)?;
-                source_deletes.push(build_pending_delete(entry_path, &entry_meta, last_synced));
+                source_deletes.push(build_pending_delete_spec(
+                    entry_path,
+                    &entry_meta,
+                    last_synced,
+                ));
             }
             for entry in self.collect_pending_delete_entries(&ck, &from)? {
                 if self.outbound_mode(checkout_id, entry.path()) == OutboundMode::Steady
                     && seen.insert(entry.path().clone())
                 {
-                    source_deletes.push(entry);
+                    source_deletes.push(PendingDeleteSpec::new(
+                        entry.path().clone(),
+                        entry.basis(),
+                    ));
                 }
             }
             PendingRename::subtree(
@@ -553,19 +571,11 @@ impl Slave {
                 to.clone(),
                 from_basis,
                 mode,
-                expected_to_node,
-                evidence,
+                to_payload,
                 source_deletes,
             )
         } else {
-            PendingRename::leaf(
-                op_id,
-                from.clone(),
-                to.clone(),
-                from_basis,
-                expected_to_node,
-                evidence,
-            )
+            PendingRename::leaf(op_id, from.clone(), to.clone(), from_basis, to_payload)
         };
         self.emit_rename_into(
             checkout_id,

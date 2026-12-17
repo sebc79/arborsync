@@ -9,9 +9,9 @@ use crate::recovery::{
     CheckoutEpochReport, ClearedEpoch, EpochId, RecoveryClaim, RecoveryEntry,
 };
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v2";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v3";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 pub const MAX_DIR_LIST_PAYLOAD: usize = MAX_CONTROL_FRAME / 4;
@@ -47,6 +47,8 @@ pub struct Envelope {
 pub struct CheckoutRef {
     pub id: String,
     pub central: CanonicalPath,
+    pub op_generation: u64,
+    pub settled_op_seq: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -103,41 +105,69 @@ impl TransferId {
     }
 }
 
-/// Cross-session durable identifier for an outbound delete or rename operation.
+/// Cross-session durable monotonic identifier for an outbound delete or rename
+/// operation.
 ///
-/// Minted once when a local delete or rename is journaled in `PENDING_OUTBOUND`
-/// and preserved across reconnects, restarts, and retries so the master can
-/// deduplicate replayed operations idempotently.
+/// Allocated from a per-checkout `(generation, seq)` monotonic sequence when a
+/// local delete or rename is journaled in `PENDING_OUTBOUND` and preserved
+/// across reconnects, restarts, and retries so the master can deduplicate
+/// replayed operations idempotently and reclaim settled ledger entries via
+/// contiguous watermarks.
 #[derive(
     Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default,
 )]
-pub struct OperationId(pub [u8; 16]);
+pub struct OperationId {
+    pub generation: u64,
+    pub seq: u64,
+}
 
 impl OperationId {
-    pub const NONE: Self = Self([0; 16]);
+    pub const NONE: Self = Self {
+        generation: 0,
+        seq: 0,
+    };
 
     pub const fn is_none(self) -> bool {
-        u128::from_ne_bytes(self.0) == 0
+        self.generation == 0 || self.seq == 0
     }
 
-    pub fn random() -> Self {
+    pub const fn new(generation: u64, seq: u64) -> Option<Self> {
+        if generation == 0 || seq == 0 {
+            None
+        } else {
+            Some(Self { generation, seq })
+        }
+    }
+
+    pub fn random_generation() -> u64 {
         let rng = SystemRandom::new();
-        let mut out = [0u8; 16];
+        let mut out = [0u8; 8];
         loop {
             rng.fill(&mut out).expect("system CSPRNG failed");
-            let id = Self(out);
-            if !id.is_none() {
-                return id;
+            let generation = u64::from_le_bytes(out);
+            if generation != 0 {
+                return generation;
             }
         }
     }
 
-    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
-        Self(bytes)
+    pub const fn to_be_bytes(self) -> [u8; 16] {
+        let g = self.generation.to_be_bytes();
+        let s = self.seq.to_be_bytes();
+        [
+            g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], s[0], s[1], s[2], s[3], s[4], s[5],
+            s[6], s[7],
+        ]
     }
 
-    pub const fn as_bytes(&self) -> &[u8; 16] {
-        &self.0
+    pub const fn from_be_bytes(bytes: [u8; 16]) -> Self {
+        let generation = u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let seq = u64::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        Self { generation, seq }
     }
 }
 
@@ -339,6 +369,13 @@ pub enum ProtocolMessage {
     EpochCleared {
         checkout_id: String,
         epochs: Vec<ClearedEpoch>,
+    },
+    /// Slave -> Master: contiguous durably settled operation watermark for
+    /// reclaiming acknowledged entries in `COMMITTED_OPERATIONS`.
+    OpWatermark {
+        checkout_id: String,
+        generation: u64,
+        settled_seq: u64,
     },
 }
 

@@ -2,20 +2,20 @@ use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{CanonicalPath, EntryName};
 use arborsync_core::protocol::{
-    BulkEncoding, BulkHeader, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME, PROTOCOL_PREAMBLE,
-    PROTOCOL_VERSION, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-    TransferResult, decode_bulk, decode_bulk_header, decode_control, encode_bulk,
+    BulkEncoding, BulkHeader, CheckoutRef, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME,
+    OperationId, PROTOCOL_PREAMBLE, PROTOCOL_VERSION, ProtocolMessage, TransferFailure, TransferId,
+    TransferOutcome, TransferResult, decode_bulk, decode_bulk_header, decode_control, encode_bulk,
     encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
 };
 use arborsync_core::test_support::{name, p};
 
 #[test]
-fn preamble_is_ascii_arborsync_v2() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v2");
+fn preamble_is_ascii_arborsync_v3() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v3");
 }
 
 #[test]
-fn encode_is_length_prefixed_envelope_version_2() {
+fn encode_is_length_prefixed_envelope_version_3() {
     let msg = ProtocolMessage::Disconnect {
         reason: "bye".into(),
     };
@@ -235,7 +235,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_two() {
+fn envelope_version_constant_is_three() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -243,7 +243,7 @@ fn envelope_version_constant_is_two() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 2);
+    assert_eq!(env.version, 3);
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn decode_accepts_a_tight_control_frame() {
 #[test]
 fn decode_rejects_unsupported_envelope_version() {
     let env = Envelope {
-        version: 3,
+        version: 4,
         msg: ProtocolMessage::Disconnect { reason: "x".into() },
     };
     let payload = bincode::serde::encode_to_vec(&env, bincode::config::standard()).unwrap();
@@ -292,20 +292,141 @@ fn decode_rejects_unsupported_envelope_version() {
     frame.extend_from_slice(&payload);
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(3)
+        FrameError::UnsupportedVersion(4)
     );
 }
 
 #[test]
-fn decode_rejects_unknown_v3_variant_as_unsupported_version() {
-    let mut payload = bincode::serde::encode_to_vec(3u16, bincode::config::standard()).unwrap();
-    payload.extend(bincode::serde::encode_to_vec(15u32, bincode::config::standard()).unwrap());
+fn decode_rejects_unknown_v4_variant_as_unsupported_version() {
+    let mut payload = bincode::serde::encode_to_vec(4u16, bincode::config::standard()).unwrap();
+    payload.extend(bincode::serde::encode_to_vec(25u32, bincode::config::standard()).unwrap());
     let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
 
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(3)
+        FrameError::UnsupportedVersion(4)
+    );
+}
+
+#[test]
+fn v3_golden_frames_and_v2_rejection() {
+    // 1. Subscribe with CheckoutRef { id, central, op_generation, settled_op_seq }.
+    let subscribe = ProtocolMessage::Subscribe {
+        slave_id: "s1".into(),
+        checkouts: vec![CheckoutRef {
+            id: "c1".into(),
+            central: p("/src"),
+            op_generation: 7,
+            settled_op_seq: 42,
+        }],
+    };
+    let golden_subscribe: &[u8] = &[
+        0, 0, 0, 16, // payload_len = 16
+        3,  // PROTOCOL_VERSION = 3
+        0,  // ProtocolMessage::Subscribe
+        2, b's', b'1', // slave_id
+        1,  // checkouts.len() = 1
+        2, b'c', b'1', // checkout.id
+        4, b'/', b's', b'r', b'c', // checkout.central
+        7,  // op_generation = 7
+        42, // settled_op_seq = 42
+    ];
+    assert_eq!(encode_control(&subscribe).unwrap(), golden_subscribe);
+    assert_eq!(
+        decode_control(golden_subscribe).unwrap(),
+        (subscribe, golden_subscribe.len())
+    );
+
+    // 2. Delete with structured monotonic OperationId { generation, seq }.
+    let delete = ProtocolMessage::Delete {
+        transfer_id: TransferId(11),
+        op_id: OperationId::new(7, 9).unwrap(),
+        checkout_id: "c1".into(),
+        path: p("/src/a"),
+        basis: FileNode::from_bytes([0x11; 32]),
+    };
+    let mut golden_delete = vec![
+        0, 0, 0, 47, // payload_len = 47
+        3,  // PROTOCOL_VERSION = 3
+        8,  // ProtocolMessage::Delete
+        11, // transfer_id = 11
+        7, 9, // op_id = { generation: 7, seq: 9 }
+        2, b'c', b'1', // checkout_id
+        6, b'/', b's', b'r', b'c', b'/', b'a', // path
+    ];
+    golden_delete.extend_from_slice(&[0x11; 32]);
+    assert_eq!(encode_control(&delete).unwrap(), golden_delete);
+    assert_eq!(
+        decode_control(&golden_delete).unwrap(),
+        (delete, golden_delete.len())
+    );
+
+    // 3. Rename with structured monotonic OperationId { generation, seq }.
+    let rename = ProtocolMessage::Rename {
+        transfer_id: TransferId(12),
+        op_id: OperationId::new(7, 10).unwrap(),
+        checkout_id: "c1".into(),
+        from: p("/src/a"),
+        to: p("/src/b"),
+        from_basis: FileNode::from_bytes([0x22; 32]),
+        to_new: FileMetadata::directory(100, 0o040755),
+    };
+    let mut golden_rename = vec![
+        0, 0, 0, 59, // payload_len = 59
+        3,  // PROTOCOL_VERSION = 3
+        9,  // ProtocolMessage::Rename
+        12, // transfer_id = 12
+        7, 10, // op_id = { generation: 7, seq: 10 }
+        2, b'c', b'1', // checkout_id
+        6, b'/', b's', b'r', b'c', b'/', b'a', // from
+        6, b'/', b's', b'r', b'c', b'/', b'b', // to
+    ];
+    golden_rename.extend_from_slice(&[0x22; 32]);
+    golden_rename.extend_from_slice(&[
+        1,   // WireFileMetadata::Dir
+        200, // zigzag(100i64) = 200
+        251, 0xED, 0x41, // varint(0o040755u32 = 16877 = 0x41ED)
+    ]);
+    assert_eq!(encode_control(&rename).unwrap(), golden_rename);
+    assert_eq!(
+        decode_control(&golden_rename).unwrap(),
+        (rename, golden_rename.len())
+    );
+
+    // 4. OpWatermark.
+    let watermark = ProtocolMessage::OpWatermark {
+        checkout_id: "c1".into(),
+        generation: 7,
+        settled_seq: 42,
+    };
+    let golden_watermark: &[u8] = &[
+        0, 0, 0, 7, // payload_len = 7
+        3, // PROTOCOL_VERSION = 3
+        20, // ProtocolMessage::OpWatermark
+        2, b'c', b'1', // checkout_id
+        7,  // generation = 7
+        42, // settled_seq = 42
+    ];
+    assert_eq!(encode_control(&watermark).unwrap(), golden_watermark);
+    assert_eq!(
+        decode_control(golden_watermark).unwrap(),
+        (watermark, golden_watermark.len())
+    );
+
+    // 5. Protocol v2 frames are rejected explicitly as UnsupportedVersion(2).
+    let v2_subscribe_frame: &[u8] = &[
+        0, 0, 0, 14, // payload_len = 14
+        2,  // legacy PROTOCOL_VERSION = 2
+        0,  // ProtocolMessage::Subscribe
+        2, b's', b'1', // slave_id
+        1,  // checkouts.len() = 1
+        2, b'c', b'1', // checkout.id
+        4, b'/', b's', b'r', b'c', // checkout.central (v2 had no op_generation / settled_op_seq)
+    ];
+    assert_eq!(
+        decode_control(v2_subscribe_frame).unwrap_err(),
+        FrameError::UnsupportedVersion(2)
     );
 }
 
