@@ -6,7 +6,7 @@ use crate::crawl::{
     DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked,
 };
 use crate::hash::ContentHash;
-use crate::hashing::{HashKey, HashNeed, HashPlan};
+use crate::hashing::{HashKey, HashNeed};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, DirMetadata, EntryKind, FileMetadata, Inspected};
@@ -17,7 +17,7 @@ use crate::protocol::ProtocolMessage;
 use crate::rules::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
 
-use super::local::PlannedBatch;
+use super::local::{DeferredIndexOp, PlannedBatch};
 use super::operations::LockKind;
 use super::outbound::DirtyMode;
 use super::{RemoveOutcome, Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
@@ -44,7 +44,12 @@ impl Slave {
     }
 
     pub fn crawl_step(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let plan = self.step_crawl(STEP_BUDGET)?;
+        let mut batch = PlannedBatch::default();
+        if let Err(err) = self.step_crawl_into(STEP_BUDGET, &mut batch) {
+            self.rollback_planned_batch(batch);
+            return Err(err);
+        }
+        let plan = self.publish_planned_batch(batch)?;
         self.pending_hash.extend(plan.hash);
         for msg in &plan.send {
             self.status.outbound(None, msg);
@@ -112,9 +117,10 @@ impl Slave {
             match outcome {
                 Ok(Some(row)) => {
                     if first_err.is_none() {
-                        match self.absorb_walked(&front_id, std::iter::once(row)) {
-                            Ok(part) => batch.extend_from(part),
-                            Err(err) => first_err = Some(err),
+                        if let Err(err) =
+                            self.absorb_walked_into(&front_id, std::iter::once(row), &mut batch)
+                        {
+                            first_err = Some(err);
                         }
                     }
                 }
@@ -132,18 +138,19 @@ impl Slave {
             return Err(err);
         }
         if let Some(walk) = self.crawl.take_finished_rescan() {
-            match self.commit_rescan(walk) {
-                Ok(msgs) => {
-                    batch.plan.send.extend(msgs);
-                    self.status.rescan(None);
-                }
-                Err(err) => {
-                    self.rollback_planned_batch(batch);
-                    return Err(err);
-                }
+            let finish_res = (|| -> Result<(), SlaveError> {
+                self.commit_deferred_index_ops(&mut batch)?;
+                let msgs = self.commit_rescan(walk)?;
+                batch.plan.send.extend(msgs);
+                self.status.rescan(None);
+                Ok(())
+            })();
+            if let Err(err) = finish_res {
+                self.rollback_planned_batch(batch);
+                return Err(err);
             }
         }
-        let plan = batch.publish();
+        let plan = self.publish_planned_batch(batch)?;
         self.pending_hash.extend(plan.hash);
         for msg in &plan.send {
             self.status.outbound(None, msg);
@@ -177,26 +184,36 @@ impl Slave {
         &mut self,
         mut keep_going: impl FnMut(&Self) -> bool,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = Vec::new();
-        while keep_going(self) {
-            let pending = self.take_hash_jobs();
-            if !pending.is_empty() {
-                out.extend(self.drain_hash_jobs(pending)?);
-                continue;
+        let mut outer = PlannedBatch::default();
+        let res = (|| -> Result<(), SlaveError> {
+            while keep_going(self) || !outer.plan.hash.is_empty() {
+                let mut pending = self.take_hash_jobs();
+                pending.extend(std::mem::take(&mut outer.plan.hash));
+                if !pending.is_empty() {
+                    self.drain_hash_jobs_into(pending, &mut outer)?;
+                    continue;
+                }
+                if !self.crawl.runnable() {
+                    break;
+                }
+                self.step_crawl_into(usize::MAX, &mut outer)?;
+                let jobs = std::mem::take(&mut outer.plan.hash);
+                if !jobs.is_empty() {
+                    self.drain_hash_jobs_into(jobs, &mut outer)?;
+                }
             }
-            if !self.crawl.runnable() {
-                break;
-            }
-            let plan = self.step_crawl(usize::MAX)?;
-            out.extend(plan.send);
-            if !plan.hash.is_empty() {
-                out.extend(self.drain_hash_jobs(plan.hash)?);
-            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.rollback_planned_batch(outer);
+            return Err(err);
         }
-        for msg in &out {
+        let plan = self.publish_planned_batch(outer)?;
+        self.pending_hash.extend(plan.hash);
+        for msg in &plan.send {
             self.status.outbound(None, msg);
         }
-        Ok(out)
+        Ok(plan.send)
     }
 
     pub(super) fn on_subscribe_reject(
@@ -229,26 +246,45 @@ impl Slave {
         for id in &ids {
             self.start_rescan(id)?;
         }
-        let plan = self.step_crawl(STEP_BUDGET)?;
+        let mut batch = PlannedBatch::default();
+        let res = (|| -> Result<Vec<ProtocolMessage>, SlaveError> {
+            self.step_crawl_into(STEP_BUDGET, &mut batch)?;
+            let still_rescanning: Vec<String> = ids
+                .into_iter()
+                .filter(|id| self.crawl.rescanning(id))
+                .collect();
+            let reports = if !still_rescanning.is_empty() {
+                self.commit_deferred_index_ops(&mut batch)?;
+                self.root_reports_for(&still_rescanning)?
+            } else {
+                Vec::new()
+            };
+            if self
+                .checkouts
+                .values()
+                .any(|ck| !ck.quarantined_prefixes.is_empty())
+            {
+                batch.plan.send.push(self.epoch_report());
+            }
+            batch.check_convergence = true;
+            Ok(reports)
+        })();
+        let reports = match res {
+            Ok(reports) => reports,
+            Err(err) => {
+                self.rollback_planned_batch(batch);
+                return Err(err);
+            }
+        };
+        let plan = self.publish_planned_batch(batch)?;
         self.pending_hash.extend(plan.hash);
-        let mut out = plan.send;
-        let still_rescanning: Vec<String> = ids
-            .into_iter()
-            .filter(|id| self.crawl.rescanning(id))
-            .collect();
-        if !still_rescanning.is_empty() {
-            let mut reports = self.root_reports_for(&still_rescanning)?;
-            reports.extend(out);
-            out = reports;
-        }
-        if self
-            .checkouts
-            .values()
-            .any(|ck| !ck.quarantined_prefixes.is_empty())
-        {
-            out.push(self.epoch_report());
-        }
-        out.extend(self.maybe_emit_convergence_reports()?);
+        let out = if reports.is_empty() {
+            plan.send
+        } else {
+            let mut out = reports;
+            out.extend(plan.send);
+            out
+        };
         Ok(Reply::Send(out))
     }
 
@@ -303,12 +339,20 @@ impl Slave {
     ) -> Result<Reply, SlaveError> {
         self.outbound.remove_inbound_pull(&checkout_id, &path);
         if self.maybe_materialize_sealed_dir(&checkout_id, &path)? == EnsuredDir::Diverged {
-            let mut out = self.pump_outbound_to_pending()?;
-            let plan = self.step_crawl(STEP_BUDGET)?;
+            let mut batch = PlannedBatch::default();
+            let res = (|| -> Result<(), SlaveError> {
+                self.pump_outbound_batch_into(None, &mut batch)?;
+                self.step_crawl_into(STEP_BUDGET, &mut batch)?;
+                batch.check_convergence = true;
+                Ok(())
+            })();
+            if let Err(err) = res {
+                self.rollback_planned_batch(batch);
+                return Err(err);
+            }
+            let plan = self.publish_planned_batch(batch)?;
             self.pending_hash.extend(plan.hash);
-            out.extend(plan.send);
-            out.extend(self.maybe_emit_convergence_reports()?);
-            return Ok(Reply::Send(out));
+            return Ok(Reply::Send(plan.send));
         }
         let ck = self.checkout(&checkout_id)?.id.clone();
         let page_end = entries
@@ -346,9 +390,14 @@ impl Slave {
             page_end,
             by_name,
         ));
-        let mut plan = self.step_crawl(STEP_BUDGET)?;
+        let mut batch = PlannedBatch::default();
+        if let Err(err) = self.step_crawl_into(STEP_BUDGET, &mut batch) {
+            self.rollback_planned_batch(batch);
+            return Err(err);
+        }
+        batch.check_convergence = true;
+        let plan = self.publish_planned_batch(batch)?;
         self.pending_hash.extend(plan.hash);
-        plan.send.extend(self.maybe_emit_convergence_reports()?);
         Ok(Reply::Send(plan.send))
     }
 
@@ -582,16 +631,24 @@ impl Slave {
         Ok(())
     }
 
-    pub(super) fn step_crawl(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
+    pub(super) fn step_crawl_into(
+        &mut self,
+        budget: usize,
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
         if self.crawl.has_pages() {
-            return self.step_dir_list(budget);
+            return self.step_dir_list_into(budget, batch);
         }
-        self.step_rescan(budget)
+        self.step_rescan_into(budget, batch)
     }
 
-    fn step_rescan(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
+    fn step_rescan_into(
+        &mut self,
+        budget: usize,
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
         let Some(walk) = self.crawl.front_rescan_mut() else {
-            return Ok(HashPlan::default());
+            return Ok(());
         };
         let ck = walk.ck.clone();
         let checkout_id = walk.checkout_id.clone();
@@ -609,36 +666,27 @@ impl Slave {
                 }
             }
         };
-        let mut batch = match self.absorb_walked(&checkout_id, newly) {
-            Ok(batch) => batch,
-            Err(err) => {
-                self.abort_rescan(&checkout_id);
-                return Err(err);
-            }
-        };
-        let Some(walk) = self.crawl.take_finished_rescan() else {
-            return Ok(batch.publish());
-        };
-        match self.commit_rescan(walk) {
-            Ok(msgs) => {
-                batch.plan.send.extend(msgs);
-                self.status.rescan(None);
-                Ok(batch.publish())
-            }
-            Err(err) => {
-                self.rollback_planned_batch(batch);
-                Err(err)
-            }
+        if let Err(err) = self.absorb_walked_into(&checkout_id, newly, batch) {
+            self.abort_rescan(&checkout_id);
+            return Err(err);
         }
+        let Some(walk) = self.crawl.take_finished_rescan() else {
+            return Ok(());
+        };
+        self.commit_deferred_index_ops(batch)?;
+        let msgs = self.commit_rescan(walk)?;
+        batch.plan.send.extend(msgs);
+        self.status.rescan(None);
+        Ok(())
     }
 
-    fn absorb_walked(
+    fn absorb_walked_into(
         &mut self,
         checkout_id: &str,
         newly: impl IntoIterator<Item = Walked>,
-    ) -> Result<PlannedBatch, SlaveError> {
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
-        let mut batch = PlannedBatch::default();
         let mut unverified = VerificationBatch::default();
         let res = (|| -> Result<(), SlaveError> {
             for row in newly {
@@ -693,7 +741,7 @@ impl Slave {
                             checkout_id,
                             path.clone(),
                             found.clone(),
-                            &mut batch,
+                            batch,
                         )?;
                         if !index_updated {
                             if found.is_dir() {
@@ -748,10 +796,9 @@ impl Slave {
                     log::warn!("persist skipped hashes on absorb_walked error: {mark_err}");
                 }
             }
-            self.rollback_planned_batch(batch);
             return Err(err);
         }
-        Ok(batch)
+        Ok(())
     }
 
     fn commit_rescan(&mut self, walk: RescanWalk) -> Result<Vec<ProtocolMessage>, SlaveError> {
@@ -867,10 +914,14 @@ impl Slave {
         Ok(())
     }
 
-    fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
+    fn step_dir_list_into(
+        &mut self,
+        budget: usize,
+        planned: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
         let (checkout_id, parent, batch, next) = {
             let Some(page) = self.crawl.front_page_mut() else {
-                return Ok(HashPlan::default());
+                return Ok(());
             };
             let checkout_id = page.checkout_id.clone();
             let parent = page.path.clone();
@@ -908,33 +959,22 @@ impl Slave {
             (checkout_id, parent, batch, next)
         };
         self.crawl.pop_page_if_empty();
-        let mut planned = PlannedBatch::default();
-        let res = (|| -> Result<(), SlaveError> {
-            for (entry, slave_child, master_child) in batch {
-                self.apply_dir_child(
-                    &checkout_id,
-                    &parent,
-                    &entry,
-                    slave_child.as_ref(),
-                    master_child.as_ref(),
-                    &mut planned,
-                )?;
-            }
-            if let Some(next) = next {
-                planned.plan.send.push(next);
-            } else if !self.crawl.has_pages() {
-                planned
-                    .plan
-                    .send
-                    .extend(self.maybe_emit_convergence_reports()?);
-            }
-            Ok(())
-        })();
-        if let Err(err) = res {
-            self.rollback_planned_batch(planned);
-            return Err(err);
+        for (entry, slave_child, master_child) in batch {
+            self.apply_dir_child(
+                &checkout_id,
+                &parent,
+                &entry,
+                slave_child.as_ref(),
+                master_child.as_ref(),
+                planned,
+            )?;
         }
-        Ok(planned.publish())
+        if let Some(next) = next {
+            planned.plan.send.push(next);
+        } else if !self.crawl.has_pages() {
+            planned.check_convergence = true;
+        }
+        Ok(())
     }
 
     fn apply_dir_child(
@@ -1143,12 +1183,13 @@ impl Slave {
                         }));
                     }
                     Inspected::Absent => {
-                        if local_meta.is_some() {
-                            let ck = self.checkout(checkout_id)?.id.clone();
-                            self.write_index(&ck, &child_path, None, index::LastSynced::Keep)?;
-                        } else {
-                            self.clear_unresolved_prefix(checkout_id, &child_path)?;
-                        }
+                        let ck = self.checkout(checkout_id)?.id.clone();
+                        batch.push_deferred_index(DeferredIndexOp::Delete {
+                            checkout_id: checkout_id.into(),
+                            ck,
+                            path: child_path.clone(),
+                            clear_unverified_only: local_meta.is_none(),
+                        });
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();
                             if let Some(claim_id) = self.register_recovery_delete(

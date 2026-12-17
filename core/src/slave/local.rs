@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::crawl::RescanEntry;
 use crate::hashing::{HashDone, HashKey, HashNeed, HashPlan, VerifiedHash};
@@ -7,7 +7,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
-use crate::storage::{CheckoutId, VerificationBatch};
+use crate::storage::{CheckoutId, VerificationBatch, VerificationScopes};
 use crate::watch::LocalEvent;
 
 use super::operations::{ClaimId, ClaimOp, DirCasBasis, LockKind};
@@ -15,18 +15,48 @@ use super::outbound::{DirtyMode, PersistedCoverage, StageMode};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
+/// Deferred local `redb` index mutation queued inside a [`PlannedBatch`].
+///
+/// Local `Rename` and `Delete` planning acquires provisional `Subtree` claims
+/// in `OperationRegistry` immediately (preventing any subsequent entry in the
+/// same batch from conflicting), while deferring `redb` mutations until
+/// [`Slave::commit_deferred_index_ops`] / [`Slave::publish_planned_batch`]
+/// succeeds after all fallible filesystem inspection completes. Dropping an
+/// unpublished [`PlannedBatch`] on error leaves `redb` completely unmutated.
+pub(super) enum DeferredIndexOp {
+    Rename {
+        checkout_id: String,
+        ck: CheckoutId,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        found: FileMetadata,
+        from_present: bool,
+    },
+    Delete {
+        checkout_id: String,
+        ck: CheckoutId,
+        path: CanonicalPath,
+        clear_unverified_only: bool,
+    },
+}
+
 /// Owned transaction for a `Slave` planning step.
 ///
 /// Every provisional `ClaimId` registered in `OperationRegistry` (`Hashing`,
 /// `Announce`, `Delete`, `Rename`, `RecoveryPush`, `RecoveryDelete`,
-/// `InboundPull`) is recorded in `claims`. Calling [`Self::publish`] hands the
-/// completed `HashPlan` to the caller; any error path MUST call
-/// [`Slave::rollback_planned_batch`] to release every provisional claim and
+/// `InboundPull`) is recorded in `claims`, and every deferred local `Delete` /
+/// `Rename` index mutation is queued in `deferred_index`. Calling
+/// [`Slave::publish_planned_batch`] commits all deferred index ops, emits any
+/// deferred convergence reports, and hands the completed `HashPlan` to the
+/// caller; any error path MUST call [`Slave::rollback_planned_batch`] to
+/// release every provisional claim, drop uncommitted deferred index ops, and
 /// preserve durable verification obligations.
 #[derive(Default)]
 pub(super) struct PlannedBatch {
     pub(super) plan: HashPlan,
     pub(super) claims: Vec<ClaimId>,
+    pub(super) deferred_index: VecDeque<DeferredIndexOp>,
+    pub(super) check_convergence: bool,
 }
 
 impl PlannedBatch {
@@ -34,12 +64,38 @@ impl PlannedBatch {
         self.claims.push(claim_id);
     }
 
+    pub(super) fn push_deferred_index(&mut self, op: DeferredIndexOp) {
+        self.deferred_index.push_back(op);
+    }
+
+    pub(super) fn has_deferred_delete_cover(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> bool {
+        self.deferred_index.iter().any(|op| match op {
+            DeferredIndexOp::Delete {
+                checkout_id: op_ck,
+                path: op_path,
+                clear_unverified_only: false,
+                ..
+            } => op_ck == checkout_id && op_path.covers(path),
+            _ => false,
+        })
+    }
+
     pub(super) fn extend_from(&mut self, other: Self) {
         self.plan.append(other.plan);
         self.claims.extend(other.claims);
+        self.deferred_index.extend(other.deferred_index);
+        self.check_convergence |= other.check_convergence;
     }
 
-    pub(super) fn publish(self) -> HashPlan {
+    fn publish(self) -> HashPlan {
+        debug_assert!(
+            self.deferred_index.is_empty(),
+            "deferred index ops must be committed before PlannedBatch::publish"
+        );
         self.plan
     }
 }
@@ -51,7 +107,14 @@ impl Slave {
 
     pub fn drain_hashes(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let jobs = self.take_hash_jobs();
-        self.drain_hash_jobs(jobs)
+        let mut outer = PlannedBatch::default();
+        if let Err(err) = self.drain_hash_jobs_into(jobs, &mut outer) {
+            self.rollback_planned_batch(outer);
+            return Err(err);
+        }
+        let plan = self.publish_planned_batch(outer)?;
+        self.pending_hash.extend(plan.hash);
+        Ok(plan.send)
     }
 
     pub fn start_hashed(&mut self, key: &HashKey) {
@@ -71,8 +134,7 @@ impl Slave {
         checkout_id: &str,
         event: LocalEvent,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let plan = self.plan_local(checkout_id, event)?;
-        self.drain_plan(plan)
+        self.note_local_batch(checkout_id, std::iter::once(event))
     }
 
     pub fn commit_hashed(&mut self, done: HashDone) -> Result<Vec<ProtocolMessage>, SlaveError> {
@@ -84,6 +146,20 @@ impl Slave {
         dones: impl IntoIterator<Item = HashDone>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut batch = PlannedBatch::default();
+        if let Err(err) = self.commit_hashed_batch_into(dones, &mut batch) {
+            self.rollback_planned_batch(batch);
+            return Err(err);
+        }
+        let plan = self.publish_planned_batch(batch)?;
+        self.pending_hash.extend(plan.hash);
+        Ok(plan.send)
+    }
+
+    pub(super) fn commit_hashed_batch_into(
+        &mut self,
+        dones: impl IntoIterator<Item = HashDone>,
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
         let mut staged = Vec::new();
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
         let mut dirs_to_scan: Vec<(String, CanonicalPath)> = Vec::new();
@@ -206,7 +282,7 @@ impl Slave {
                         self.finish_rescan_hash(&id, &path, None);
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() == done.previous.as_ref() {
-                            let should_clear = self.note_removed_into(&id, &path, &mut batch)?;
+                            let should_clear = self.note_removed_into(&id, &path, batch)?;
                             if should_clear {
                                 unverified.clear_prefix(ck_id, path);
                             }
@@ -221,7 +297,7 @@ impl Slave {
             unverified
                 .commit_marks(&self.store)
                 .map_err(SlaveError::index)?;
-            self.commit_staged(std::mem::take(&mut staged), &mut batch)?;
+            self.commit_staged(std::mem::take(&mut staged), batch)?;
             staged_committed = true;
             unverified
                 .commit_clears(&self.store)
@@ -229,19 +305,14 @@ impl Slave {
             for (id, dir) in dirs_to_scan {
                 self.mark_existing_children_dirty(&id, &dir, DirtyMode::FORCED_SUBTREE)?;
             }
-            let pumped = self.pump_outbound_batch(None)?;
-            batch.extend_from(pumped);
-            batch
-                .plan
-                .send
-                .extend(self.maybe_emit_convergence_reports()?);
+            self.pump_outbound_batch_into(None, batch)?;
+            batch.check_convergence = true;
             Ok(())
         })();
         if !staged.is_empty() {
             self.release_staged(staged);
         }
         if let Err(err) = res {
-            self.rollback_planned_batch(batch);
             if !staged_committed {
                 for (id, path) in staged_paths.into_keys() {
                     self.finish_rescan_hash(&id, &path, None);
@@ -290,27 +361,32 @@ impl Slave {
             }
             return Err(err);
         }
-        let plan = batch.publish();
+        Ok(())
+    }
+
+    pub(super) fn drain_planned_batch(
+        &mut self,
+        mut outer: PlannedBatch,
+    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let mut jobs = self.take_hash_jobs();
+        jobs.extend(std::mem::take(&mut outer.plan.hash));
+        if let Err(err) = self.drain_hash_jobs_into(jobs, &mut outer) {
+            self.rollback_planned_batch(outer);
+            return Err(err);
+        }
+        let plan = self.publish_planned_batch(outer)?;
         self.pending_hash.extend(plan.hash);
+        for msg in &plan.send {
+            self.status.outbound(None, msg);
+        }
         Ok(plan.send)
     }
 
-    pub(super) fn drain_plan(
-        &mut self,
-        plan: HashPlan,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = plan.send;
-        let mut jobs = self.take_hash_jobs();
-        jobs.extend(plan.hash);
-        out.extend(self.drain_hash_jobs(jobs)?);
-        Ok(out)
-    }
-
-    pub(super) fn drain_hash_jobs(
+    pub(super) fn drain_hash_jobs_into(
         &mut self,
         mut jobs: Vec<HashNeed>,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = Vec::new();
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
         while !jobs.is_empty() {
             let dones: Vec<_> = jobs
                 .into_iter()
@@ -319,27 +395,118 @@ impl Slave {
                     need.run()
                 })
                 .collect();
-            out.extend(self.commit_hashed_batch(dones)?);
+            self.commit_hashed_batch_into(dones, batch)?;
             jobs = self.take_hash_jobs();
+            jobs.extend(std::mem::take(&mut batch.plan.hash));
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// Roll back every provisional `ClaimId` and `HashNeed` in an unpublished
-    /// [`PlannedBatch`] after a planning error: release every provisional claim
-    /// (`Hashing`, `Announce`, `Delete`, `Rename`, `RecoveryPush`,
-    /// `RecoveryDelete`, `InboundPull`), unwind matching `active_hash_gen` /
-    /// `hashing` / rescan `awaiting_hash` state, persist forced verification
-    /// obligations into `UNVERIFIED_HASHES` in a single atomic `redb` batch,
-    /// re-queue affected paths for forced rediscovery, and invalidate affected
-    /// recovery convergence caches.
+    pub(super) fn commit_deferred_index_ops(
+        &mut self,
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
+        while let Some(op) = batch.deferred_index.pop_front() {
+            match op {
+                DeferredIndexOp::Rename {
+                    checkout_id,
+                    ck,
+                    from,
+                    to,
+                    found,
+                    from_present,
+                } => {
+                    self.index_ancestors(&checkout_id, &to, index::LastSynced::Keep)?;
+                    let receipt =
+                        self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
+                    self.clear_convergence_cache(&checkout_id);
+                    if from_present {
+                        self.schedule_rename_rediscovery(&checkout_id, [from]);
+                    }
+                    if found.is_dir() || found.is_file() {
+                        // `rename_index` atomically persisted `UNVERIFIED_HASHES`
+                        // for `to` and all moved regular-file descendants via
+                        // `MarkDestinationFiles`.
+                        self.schedule_rename_rediscovery_with(
+                            &checkout_id,
+                            [to.clone()],
+                            DirtyMode::FORCED_SUBTREE.with_persisted(
+                                PersistedCoverage::from_receipt(&receipt, &ck, &to),
+                            ),
+                        );
+                    }
+                }
+                DeferredIndexOp::Delete {
+                    checkout_id,
+                    ck,
+                    path,
+                    clear_unverified_only,
+                } => {
+                    if clear_unverified_only {
+                        self.clear_unresolved_prefix(&checkout_id, &path)?;
+                    } else {
+                        self.write_index(&ck, &path, None, index::LastSynced::Keep)?;
+                        self.clear_convergence_cache(&checkout_id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_planned_batch(
+        &mut self,
+        mut batch: PlannedBatch,
+    ) -> Result<HashPlan, SlaveError> {
+        let res = (|| -> Result<(), SlaveError> {
+            self.commit_deferred_index_ops(&mut batch)?;
+            if batch.check_convergence {
+                batch
+                    .plan
+                    .send
+                    .extend(self.maybe_emit_convergence_reports()?);
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.rollback_planned_batch(batch);
+            return Err(err);
+        }
+        Ok(batch.publish())
+    }
+
+    /// Roll back every provisional `ClaimId`, deferred index mutation, and
+    /// `HashNeed` in an unpublished [`PlannedBatch`] after a planning error:
+    /// release every provisional claim (`Hashing`, `Announce`, `Delete`,
+    /// `Rename`, `RecoveryPush`, `RecoveryDelete`, `InboundPull`), drop any
+    /// uncommitted `deferred_index` mutations so `redb` stays untouched,
+    /// unwind matching `active_hash_gen` / `hashing` / `pending_hash` / rescan
+    /// `awaiting_hash` state, persist forced verification obligations into
+    /// `UNVERIFIED_HASHES` in a single atomic `redb` batch, re-queue affected
+    /// paths for forced rediscovery, and invalidate affected recovery
+    /// convergence caches.
     pub(super) fn rollback_planned_batch(&mut self, batch: PlannedBatch) {
-        if batch.claims.is_empty() && batch.plan.hash.is_empty() {
+        if batch.claims.is_empty()
+            && batch.plan.hash.is_empty()
+            && batch.deferred_index.is_empty()
+            && !batch
+                .plan
+                .send
+                .iter()
+                .any(|msg| matches!(msg, ProtocolMessage::RecoveryRootReport { .. }))
+        {
             return;
         }
         let mut unverified = VerificationBatch::default();
+        let mut rename_scopes: HashMap<String, VerificationScopes> = HashMap::new();
         let mut requeue_dirty: Vec<(String, CanonicalPath, DirtyMode)> = Vec::new();
         let mut clear_convergence: HashSet<String> = HashSet::new();
+
+        for msg in &batch.plan.send {
+            if let ProtocolMessage::RecoveryRootReport { checkout_id, .. } = msg {
+                clear_convergence.insert(checkout_id.clone());
+            }
+        }
 
         let mark_if_covered =
             |checkouts: &HashMap<String, super::Checkout>,
@@ -360,6 +527,13 @@ impl Slave {
             let checkout_id = released.checkout_id;
             match released.op {
                 ClaimOp::Hashing { path } => {
+                    let key = HashKey::Checkout {
+                        id: checkout_id.clone(),
+                        path: path.clone(),
+                    };
+                    self.active_hash_gen.remove(&key);
+                    self.hashing.remove(&key);
+                    self.pending_hash.retain(|need| need.key != key);
                     self.crawl.clear_awaiting_hash(&checkout_id, &path);
                     self.finish_rescan_hash(&checkout_id, &path, None);
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &path);
@@ -375,6 +549,8 @@ impl Slave {
                 ClaimOp::Rename { from, to, .. } => {
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &from);
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &to);
+                    self.add_blocked_scope(&mut rename_scopes, &checkout_id, &from, true);
+                    self.add_blocked_scope(&mut rename_scopes, &checkout_id, &to, true);
                     requeue_dirty.push((checkout_id.clone(), from, DirtyMode::FORCED_SUBTREE));
                     requeue_dirty.push((checkout_id, to, DirtyMode::FORCED_SUBTREE));
                 }
@@ -389,6 +565,30 @@ impl Slave {
             }
         }
 
+        for op in batch.deferred_index {
+            match op {
+                DeferredIndexOp::Delete {
+                    checkout_id, path, ..
+                } => {
+                    mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &path);
+                    requeue_dirty.push((checkout_id, path, DirtyMode::FORCED_SUBTREE));
+                }
+                DeferredIndexOp::Rename {
+                    checkout_id,
+                    from,
+                    to,
+                    ..
+                } => {
+                    mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &from);
+                    mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &to);
+                    self.add_blocked_scope(&mut rename_scopes, &checkout_id, &from, true);
+                    self.add_blocked_scope(&mut rename_scopes, &checkout_id, &to, true);
+                    requeue_dirty.push((checkout_id.clone(), from, DirtyMode::FORCED_SUBTREE));
+                    requeue_dirty.push((checkout_id, to, DirtyMode::FORCED_SUBTREE));
+                }
+            }
+        }
+
         for need in batch.plan.hash {
             if need.generation != 0 {
                 if self.active_hash_gen.get(&need.key) != Some(&need.generation) {
@@ -397,6 +597,7 @@ impl Slave {
                 self.active_hash_gen.remove(&need.key);
             }
             self.hashing.remove(&need.key);
+            self.pending_hash.retain(|p| p.key != need.key);
             if let HashKey::Checkout { id, path } = need.key {
                 self.outbound.release_hashing(&id, &path);
                 self.crawl.clear_awaiting_hash(&id, &path);
@@ -408,6 +609,11 @@ impl Slave {
         if unverified.has_marks() {
             if let Err(err) = unverified.commit_marks(&self.store) {
                 log::warn!("persist unresolved hashes on unpublished batch rollback: {err}");
+            }
+        }
+        if !rename_scopes.is_empty() {
+            if let Err(err) = self.persist_blocked_scopes(rename_scopes) {
+                log::warn!("persist rename scopes on unpublished batch rollback: {err}");
             }
         }
 
@@ -713,8 +919,8 @@ impl Slave {
         if meta::still_present(&host).map_err(SlaveError::io(&host))? {
             return Ok(false);
         }
-        self.reconcile_delete_into(checkout_id, path, batch)?;
-        Ok(true)
+        let deferred = self.reconcile_delete_into(checkout_id, path, batch)?;
+        Ok(!deferred)
     }
 
     pub(super) fn reconcile_delete_into(
@@ -722,16 +928,52 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
         batch: &mut PlannedBatch,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<bool, SlaveError> {
+        if batch.has_deferred_delete_cover(checkout_id, path) {
+            return Ok(true);
+        }
         let Some(previous) = self.meta(checkout_id, path)? else {
-            return Ok(());
+            let policy = self.path_policy(checkout_id, path);
+            if policy.outbound == OutboundMode::Steady {
+                if let Some(basis) = self.last_synced(checkout_id, path)? {
+                    let ck = self.checkout(checkout_id)?.id.clone();
+                    let transfer_id = self.alloc_transfer_id();
+                    let mut remaining = HashMap::with_capacity(1);
+                    remaining.insert(transfer_id, (path.clone(), None));
+                    if let Some(claim_id) =
+                        self.outbound
+                            .record_delete(checkout_id, path.clone(), remaining)
+                    {
+                        batch.push_claim(claim_id);
+                    }
+                    batch.plan.send.push(ProtocolMessage::Delete {
+                        transfer_id,
+                        checkout_id: checkout_id.into(),
+                        path: path.clone(),
+                        basis,
+                    });
+                    batch.push_deferred_index(DeferredIndexOp::Delete {
+                        checkout_id: checkout_id.into(),
+                        ck,
+                        path: path.clone(),
+                        clear_unverified_only: true,
+                    });
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         };
         let ck = self.checkout(checkout_id)?.id.clone();
         let policy = self.path_policy(checkout_id, path);
         match policy.outbound {
             OutboundMode::RecoveryPush(epoch_id) => {
                 let recursive = previous.is_dir();
-                self.write_index(&ck, path, None, index::LastSynced::Keep)?;
+                batch.push_deferred_index(DeferredIndexOp::Delete {
+                    checkout_id: checkout_id.into(),
+                    ck,
+                    path: path.clone(),
+                    clear_unverified_only: false,
+                });
                 if policy.can_emit_recovery_delete {
                     let transfer_id = self.alloc_transfer_id();
                     if let Some(claim_id) = self.register_recovery_delete(
@@ -750,11 +992,16 @@ impl Slave {
                         recursive,
                     });
                 }
-                return Ok(());
+                return Ok(true);
             }
             OutboundMode::Suppress => {
-                self.write_index(&ck, path, None, index::LastSynced::Keep)?;
-                return Ok(());
+                batch.push_deferred_index(DeferredIndexOp::Delete {
+                    checkout_id: checkout_id.into(),
+                    ck,
+                    path: path.clone(),
+                    clear_unverified_only: false,
+                });
+                return Ok(true);
             }
             OutboundMode::Steady => {}
         }
@@ -788,7 +1035,12 @@ impl Slave {
                 basis,
             });
         }
-        self.write_index(&ck, path, None, index::LastSynced::Keep)?;
+        batch.push_deferred_index(DeferredIndexOp::Delete {
+            checkout_id: checkout_id.into(),
+            ck,
+            path: path.clone(),
+            clear_unverified_only: false,
+        });
         if let Some(claim_id) = self
             .outbound
             .record_delete(checkout_id, path.clone(), remaining)
@@ -796,6 +1048,6 @@ impl Slave {
             batch.push_claim(claim_id);
         }
         batch.plan.send.extend(msgs);
-        Ok(())
+        Ok(true)
     }
 }

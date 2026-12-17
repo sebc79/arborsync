@@ -10,9 +10,9 @@ use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
-use super::local::PlannedBatch;
+use super::local::{DeferredIndexOp, PlannedBatch};
 use super::operations::DirCasBasis;
-use super::outbound::{DirtyMode, PersistedCoverage};
+use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
 use super::{
     RemoveOutcome, RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep,
@@ -329,8 +329,6 @@ impl Slave {
         }
 
         let ck = self.checkout(checkout_id)?.id.clone();
-        self.index_ancestors(checkout_id, &to, index::LastSynced::Keep)?;
-        let receipt = self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
         let from_dir = from_prev.is_dir().then(|| {
             (
                 DirCasBasis {
@@ -351,19 +349,14 @@ impl Slave {
             from_dir,
         );
         batch.push_claim(claim_id);
-        if from_present {
-            self.schedule_rename_rediscovery(checkout_id, [from.clone()]);
-        }
-        if found.is_dir() || found.is_file() {
-            // `rename_index` atomically persisted `UNVERIFIED_HASHES` for `to`
-            // and all moved regular-file descendants via `MarkDestinationFiles`.
-            self.schedule_rename_rediscovery_with(
-                checkout_id,
-                [to.clone()],
-                DirtyMode::FORCED_SUBTREE
-                    .with_persisted(PersistedCoverage::from_receipt(&receipt, &ck, &to)),
-            );
-        }
+        batch.push_deferred_index(DeferredIndexOp::Rename {
+            checkout_id: checkout_id.into(),
+            ck,
+            from: from.clone(),
+            to: to.clone(),
+            found: found.clone(),
+            from_present,
+        });
         batch.plan.send.push(ProtocolMessage::Rename {
             transfer_id,
             checkout_id: checkout_id.into(),

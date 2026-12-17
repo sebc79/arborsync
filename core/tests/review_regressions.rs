@@ -15183,3 +15183,310 @@ fn duplicate_rename_hints_deduplicate_subtree_scans_on_slave_and_master() {
         );
     }
 }
+
+#[test]
+fn failed_batch_preserves_delete_for_retry_without_recreate() {
+    use std::os::unix::fs::symlink;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let local = a.local("src");
+    fs::remove_file(local.join("x")).unwrap();
+
+    // Symlink loop `z -> z` causes `/src/z/y` (depth 3) to fail AFTER `/src/x`
+    // (depth 2) has already planned a provisional `Delete` claim and queued
+    // `DeferredIndexOp::Delete`.
+    symlink("z", local.join("z")).unwrap();
+    let err = a.plan_local_batch(
+        "src",
+        [
+            LocalEvent::Removed(p(P)),
+            LocalEvent::Changed(p("/src/z/y")),
+        ],
+    );
+    assert!(
+        err.is_err(),
+        "batch with trailing ELOOP path must fail: {err:?}"
+    );
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().as_ref(),
+        Some(&old),
+        "failed batch must leave redb META unmutated when DeferredIndexOp::Delete rolls back"
+    );
+
+    // Without recreating `/src/x`, remove `z` and retry `Removed("/src/x")` + `rescan`.
+    fs::remove_file(local.join("z")).unwrap();
+    let retried = a.note_local("src", LocalEvent::Removed(p(P))).unwrap();
+    let rescanned = a.rescan("src").unwrap();
+    assert!(
+        retried
+            .iter()
+            .chain(rescanned.iter())
+            .any(|m| matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p(P) && *basis == file_node(&old)
+            )),
+        "retry without recreate must emit Delete for /src/x: retried={retried:?} rescanned={rescanned:?}"
+    );
+    assert!(
+        a.meta("src", &p(P)).unwrap().is_none(),
+        "/src/x must be absent from META after Delete commits"
+    );
+
+    // Belt-and-suspenders: even when META is already cleared (e.g. offline rescan)
+    // while LAST_SYNCED still holds `basis`, steady `Removed` still emits `Delete`.
+    let old_b = a.seed_remote_file("src", "/src/b", b"old-b");
+    fs::remove_file(local.join("b")).unwrap();
+    let _ = a.rescan("src").unwrap();
+    assert!(a.meta("src", &p("/src/b")).unwrap().is_none());
+    let emitted_b = a.note_local("src", LocalEvent::Removed(p("/src/b"))).unwrap();
+    assert!(
+        emitted_b.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete { path, basis, .. }
+                if path == &p("/src/b") && *basis == file_node(&old_b)
+        )),
+        "belt-and-suspenders Delete must emit from LAST_SYNCED even when META is None: {emitted_b:?}"
+    );
+}
+
+#[test]
+fn failed_batch_preserves_rename_for_retry_without_recreate() {
+    use std::os::unix::fs::symlink;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", "/src/x", b"old");
+    let local = a.local("src");
+    fs::rename(local.join("x"), local.join("y")).unwrap();
+
+    // Symlink loop `z -> z` causes `/src/z/y` to fail AFTER `Renamed(x -> y)`
+    // has recorded its provisional `Rename` claim and queued `DeferredIndexOp::Rename`.
+    symlink("z", local.join("z")).unwrap();
+    let err = a.plan_local_batch(
+        "src",
+        [
+            LocalEvent::Renamed {
+                from: p("/src/x"),
+                to: p("/src/y"),
+            },
+            LocalEvent::Changed(p("/src/z/y")),
+        ],
+    );
+    assert!(
+        err.is_err(),
+        "batch with trailing ELOOP path after rename must fail: {err:?}"
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/x")).unwrap().as_ref(),
+        Some(&old),
+        "failed batch must leave /src/x unmutated in redb META"
+    );
+    assert!(
+        a.meta("src", &p("/src/y")).unwrap().is_none(),
+        "failed batch must not move /src/y into redb META"
+    );
+
+    // Without recreating `/src/x` or modifying `/src/y`, remove `z` and retry `Renamed`.
+    fs::remove_file(local.join("z")).unwrap();
+    let retried = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/x"),
+                to: p("/src/y"),
+            },
+        )
+        .unwrap();
+    let rescanned = a.rescan("src").unwrap();
+    assert!(
+        retried
+            .iter()
+            .chain(rescanned.iter())
+            .any(|m| matches!(
+                m,
+                ProtocolMessage::Rename { from, to, from_basis, .. }
+                    if from == &p("/src/x") && to == &p("/src/y") && *from_basis == file_node(&old)
+            )),
+        "retry without recreate must emit Rename(/src/x -> /src/y): retried={retried:?} rescanned={rescanned:?}"
+    );
+    assert!(a.meta("src", &p("/src/x")).unwrap().is_none());
+    assert!(a.meta("src", &p("/src/y")).unwrap().is_some());
+}
+
+#[test]
+fn finish_crawl_two_checkouts_error_rolls_back_first_checkout_announce_claim() {
+    use arborsync_core::storage::RedbStorage;
+
+    let s = SyncSandbox::new();
+    let local1 = s.add_checkout("dev-alice", "ck1");
+    let local2 = s.add_checkout("dev-alice", "ck2");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("ck1", "/src", &local1), ("ck2", "/docs", &local2)],
+        store,
+        MemoryContent::new(),
+    );
+
+    // Create `/src/f` (`v1`) in `ck1` and queue rescans for both checkouts.
+    fs::write(local1.join("f"), b"v1").unwrap();
+    a.request_rescan("ck1").unwrap();
+    a.request_rescan("ck2").unwrap();
+
+    // Replace `ck2`'s root directory with a regular file so `step_rescan_into`
+    // fails with ENOTDIR (works even as root) AFTER `ck1` has already hashed
+    // `/src/f` (`v1`) and registered an unpublished `Announce` claim.
+    let saved_ck2 = local2.with_extension("saved");
+    fs::rename(&local2, &saved_ck2).unwrap();
+    fs::write(&local2, b"not-a-directory").unwrap();
+
+    let err = a.finish_crawl();
+    assert!(
+        err.is_err(),
+        "finish_crawl must fail when checkout ck2 root is NotADirectory: {err:?}"
+    );
+
+    // Restore `ck2` directory, edit `/src/f` in `ck1` to `v2`, and verify
+    // `ck1`'s unpublished `Announce` claim was rolled back (not leaked).
+    fs::remove_file(&local2).unwrap();
+    fs::rename(&saved_ck2, &local2).unwrap();
+
+    fs::write(local1.join("f"), b"v2").unwrap();
+    let emitted = a.note_local("ck1", LocalEvent::Changed(p("/src/f"))).unwrap();
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { checkout_id, path, new, .. }
+                if checkout_id == "ck1"
+                    && path == &p("/src/f")
+                    && new.content_hash() == hash_bytes(b"v2")
+        )),
+        "rolled-back ck1 Announce claim must allow immediate FileAnnounce for `v2`: {emitted:?}"
+    );
+    assert_eq!(
+        a.meta("ck1", &p("/src/f"))
+            .unwrap()
+            .expect("/src/f indexed in ck1")
+            .content_hash(),
+        hash_bytes(b"v2"),
+        "ck1 index must reflect `v2` after rollback + note_local"
+    );
+}
+
+#[test]
+fn note_local_batch_drain_error_rolls_back_earlier_claims_and_deferred_deletes() {
+    use std::os::unix::fs::symlink;
+
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    let old_x = a.seed_remote_file("src", "/src/x", b"old");
+    a.seed_remote_dir("src", "/src/dir");
+    a.seed_remote_file("src", "/src/dir/f", b"f-unchanged");
+
+    // Seed an off-actor `HashNeed` for `/src/dir/f` in `pending_hash` holding a
+    // `Hashing` claim on `/src/dir/f`. Because `/src/dir/f` is unchanged on disk,
+    // draining it releases its `Hashing` claim without acquiring an `Announce`
+    // claim, unblocking the queued `RenameHint` on `/src/dir` inside `drain_planned_batch`.
+    store
+        .mark_hash_unverified(&CheckoutId::new("src"), &p("/src/dir/f"))
+        .unwrap();
+    a.request_rescan("src").unwrap();
+    for msg in a.crawl_step().unwrap() {
+        if let ProtocolMessage::FileAnnounce {
+            transfer_id,
+            checkout_id,
+            path,
+            new,
+            ..
+        } = msg
+        {
+            a.send(cas_accept(
+                transfer_id,
+                &checkout_id,
+                path.as_str(),
+                Some(file_node(&new)),
+            ));
+        }
+    }
+
+    fs::remove_file(local.join("x")).unwrap();
+    symlink("target1", local.join("y")).unwrap();
+    symlink("z", local.join("z")).unwrap();
+
+    // `plan_local_batch_owned` SUCCEEDS:
+    // - `Renamed(/src/dir -> /src/z/loop)` is blocked by `/src/dir/f`'s `Hashing` claim;
+    // - `/src/x` registers a provisional `Delete` claim + `DeferredIndexOp::Delete`;
+    // - `/src/y` registers a provisional synchronous symlink `Announce` claim.
+    // Then `drain_planned_batch` drains `/src/dir/f`, unblocks `Renamed(/src/dir -> /src/z/loop)`,
+    // and hits ELOOP on `/src/z/loop`, rolling back the entire outer `PlannedBatch`.
+    let err = a.note_local_batch(
+        "src",
+        [
+            LocalEvent::Removed(p("/src/x")),
+            LocalEvent::Changed(p("/src/y")),
+            LocalEvent::Renamed {
+                from: p("/src/dir"),
+                to: p("/src/z/loop"),
+            },
+        ],
+    );
+    assert!(
+        err.is_err(),
+        "drain-phase ELOOP must fail note_local_batch: {err:?}"
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/x")).unwrap().as_ref(),
+        Some(&old_x),
+        "drain-phase rollback must leave /src/x unmutated in redb META"
+    );
+
+    // Clean up symlink loop `z`, retarget `/src/y` to `target2`, and retry both events.
+    fs::remove_file(local.join("z")).unwrap();
+    fs::remove_file(local.join("y")).unwrap();
+    symlink("target2", local.join("y")).unwrap();
+
+    let emitted = a
+        .note_local_batch(
+            "src",
+            [
+                LocalEvent::Removed(p("/src/x")),
+                LocalEvent::Changed(p("/src/y")),
+            ],
+        )
+        .unwrap();
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete { path, basis, .. }
+                if path == &p("/src/x") && *basis == file_node(&old_x)
+        )),
+        "rolled-back deferred delete must emit Delete for /src/x on retry: {emitted:?}"
+    );
+    assert!(
+        a.meta("src", &p("/src/x")).unwrap().is_none(),
+        "/src/x must be absent from META after retry commits"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/y")
+                    && new.is_symlink()
+                    && new.content_hash() == hash_bytes(b"target2")
+        )),
+        "rolled-back Announce claim must allow immediate FileAnnounce for retargeted /src/y: {emitted:?}"
+    );
+}

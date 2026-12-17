@@ -17,6 +17,7 @@ use crate::recovery::{
 use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
+use super::local::PlannedBatch;
 use super::operations::ClaimId;
 use super::reconcile::EnsuredDir;
 use super::{Checkout, RemoveOutcome, Reply, Slave, SlaveError};
@@ -793,20 +794,29 @@ impl Slave {
 
         let mut out = Vec::new();
         if self.subscribed {
-            if need_epoch_report {
-                out.push(self.epoch_report());
-            }
-            for id in kick_rescans {
-                if self.checkouts.contains_key(&id) {
-                    self.start_rescan(&id)?;
+            let mut batch = PlannedBatch::default();
+            let res = (|| -> Result<(), SlaveError> {
+                if need_epoch_report {
+                    batch.plan.send.push(self.epoch_report());
                 }
+                for id in kick_rescans {
+                    if self.checkouts.contains_key(&id) {
+                        self.start_rescan(&id)?;
+                    }
+                }
+                if self.crawl.pending() {
+                    self.step_crawl_into(STEP_BUDGET, &mut batch)?;
+                }
+                batch.check_convergence = true;
+                Ok(())
+            })();
+            if let Err(err) = res {
+                self.rollback_planned_batch(batch);
+                return Err(err);
             }
-            if self.crawl.pending() {
-                let plan = self.step_crawl(STEP_BUDGET)?;
-                self.pending_hash.extend(plan.hash);
-                out.extend(plan.send);
-            }
-            out.extend(self.maybe_emit_convergence_reports()?);
+            let plan = self.publish_planned_batch(batch)?;
+            self.pending_hash.extend(plan.hash);
+            out = plan.send;
         }
         Ok(Reply::Send(out))
     }

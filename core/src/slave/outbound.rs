@@ -359,20 +359,17 @@ impl OperationRegistry {
 pub(super) enum StageMode<'a> {
     /// Batch staging during `drain_dirty_paths`: acquires a `Staged` lock in
     /// `OperationRegistry` so subsequent entries in the same batch see conflicts in O(depth).
-    Locked {
-        staged: &'a mut Vec<StagedAnnounce>,
-        released_transient: &'a mut bool,
-    },
+    Locked(&'a mut Vec<StagedAnnounce>),
     /// Single-entry staging during `dispatch_path`: committed immediately on return.
     Direct(&'a mut Vec<StagedAnnounce>),
 }
 
 impl Slave {
-    pub fn plan_local_batch(
+    pub(super) fn plan_local_batch_owned(
         &mut self,
         checkout_id: &str,
         events: impl IntoIterator<Item = LocalEvent>,
-    ) -> Result<HashPlan, SlaveError> {
+    ) -> Result<(PlannedBatch, usize), SlaveError> {
         let (ck, central) = self.checkout_id_central(checkout_id)?;
 
         // Stage 1: Normalize all incoming events (infallible, no disk I/O).
@@ -443,8 +440,20 @@ impl Slave {
         }
 
         // Stage 3: Execute fallible filesystem inspection and outbound planning
-        // under `PlannedBatch` rollback ownership.
-        let plan = self.pump_outbound_with_premarked(checkout_id, receipt.newly_marked())?;
+        // under `PlannedBatch` rollback ownership (unpublished so outer
+        // boundaries such as `note_local_batch` retain ownership across hash
+        // draining).
+        let batch = self.pump_outbound_batch(Some((checkout_id, receipt.newly_marked())))?;
+        Ok((batch, count))
+    }
+
+    pub fn plan_local_batch(
+        &mut self,
+        checkout_id: &str,
+        events: impl IntoIterator<Item = LocalEvent>,
+    ) -> Result<HashPlan, SlaveError> {
+        let (batch, count) = self.plan_local_batch_owned(checkout_id, events)?;
+        let plan = self.publish_planned_batch(batch)?;
         for _ in 0..count {
             self.status.local(None);
         }
@@ -459,8 +468,12 @@ impl Slave {
         checkout_id: &str,
         events: impl IntoIterator<Item = LocalEvent>,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let plan = self.plan_local_batch(checkout_id, events)?;
-        self.drain_plan(plan)
+        let (batch, count) = self.plan_local_batch_owned(checkout_id, events)?;
+        let send = self.drain_planned_batch(batch)?;
+        for _ in 0..count {
+            self.status.local(None);
+        }
+        Ok(send)
     }
 
     /// Notify the slave that fulfilling a master `SignatureRequest` for
@@ -503,11 +516,13 @@ impl Slave {
         }
         self.outbound
             .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
-        let mut out = self.pump_outbound_to_pending()?;
+        let mut batch = self.pump_outbound_batch(None)?;
         if was_recovery {
-            out.extend(self.maybe_emit_convergence_reports()?);
+            batch.check_convergence = true;
         }
-        Ok(out)
+        let plan = self.publish_planned_batch(batch)?;
+        self.pending_hash.extend(plan.hash);
+        Ok(plan.send)
     }
 
     fn is_dirty_blocked(&self, checkout_id: &str, path: &CanonicalPath, lock: LockKind) -> bool {
@@ -521,25 +536,19 @@ impl Slave {
     }
 
     pub(super) fn pump_and_report(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = self.pump_outbound_to_pending()?;
-        out.extend(self.maybe_emit_convergence_reports()?);
-        Ok(out)
+        let mut batch = self.pump_outbound_batch(None)?;
+        batch.check_convergence = true;
+        let plan = self.publish_planned_batch(batch)?;
+        self.pending_hash.extend(plan.hash);
+        Ok(plan.send)
     }
 
     /// Always drain rename hints BEFORE shallower-first dirty paths so a
     /// same-window `mv old old.bak; mkdir old` records its Rename claim first
     /// and holds recreated paths until the Rename CAS settles.
     pub(super) fn pump_outbound(&mut self) -> Result<HashPlan, SlaveError> {
-        self.pump_outbound_batch(None).map(PlannedBatch::publish)
-    }
-
-    pub(super) fn pump_outbound_with_premarked(
-        &mut self,
-        checkout_id: &str,
-        pre_marked: &HashSet<CanonicalPath>,
-    ) -> Result<HashPlan, SlaveError> {
-        self.pump_outbound_batch(Some((checkout_id, pre_marked)))
-            .map(PlannedBatch::publish)
+        let batch = self.pump_outbound_batch(None)?;
+        self.publish_planned_batch(batch)
     }
 
     pub(super) fn pump_outbound_batch(
@@ -547,19 +556,24 @@ impl Slave {
         pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
     ) -> Result<PlannedBatch, SlaveError> {
         let mut batch = PlannedBatch::default();
-        let res = (|| -> Result<(), SlaveError> {
-            self.drain_rename_hints(pre_marked, &mut batch)?;
-            self.drain_dirty_paths(&mut batch)?;
-            Ok(())
-        })();
-        if let Err(err) = res {
+        if let Err(err) = self.pump_outbound_batch_into(pre_marked, &mut batch) {
             self.rollback_planned_batch(batch);
             return Err(err);
         }
         Ok(batch)
     }
 
-    fn add_blocked_scope(
+    pub(super) fn pump_outbound_batch_into(
+        &mut self,
+        pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
+        self.drain_rename_hints(pre_marked, batch)?;
+        self.drain_dirty_paths(batch)?;
+        Ok(())
+    }
+
+    pub(super) fn add_blocked_scope(
         &self,
         scopes_by_checkout: &mut HashMap<String, VerificationScopes>,
         checkout_id: &str,
@@ -582,7 +596,7 @@ impl Slave {
         }
     }
 
-    fn persist_blocked_scopes(
+    pub(super) fn persist_blocked_scopes(
         &self,
         scopes_by_checkout: HashMap<String, VerificationScopes>,
     ) -> Result<HashMap<String, (CheckoutId, VerificationReceipt)>, SlaveError> {
@@ -699,12 +713,9 @@ impl Slave {
         unverified: &mut VerificationBatch,
         batch: &mut PlannedBatch,
     ) -> Result<bool, SlaveError> {
-        let (staged, lock_staged, released_transient) = match stage {
-            StageMode::Locked {
-                staged,
-                released_transient,
-            } => (staged, true, Some(released_transient)),
-            StageMode::Direct(staged) => (staged, false, None),
+        let (staged, lock_staged) = match stage {
+            StageMode::Locked(staged) => (staged, true),
+            StageMode::Direct(staged) => (staged, false),
         };
         match inspected {
             Inspected::Ready(found) => {
@@ -750,13 +761,6 @@ impl Slave {
                 Ok(false)
             }
             Inspected::Absent => {
-                if !staged.is_empty() {
-                    let released =
-                        self.commit_staged_tracking(std::mem::take(staged), batch)?;
-                    if let Some(flag) = released_transient {
-                        *flag |= released;
-                    }
-                }
                 let should_clear = self.note_removed_into(checkout_id, &path, batch)?;
                 if should_clear {
                     unverified.clear_prefix(ck.clone(), path);
@@ -833,10 +837,7 @@ impl Slave {
                         mode,
                         indexed.into_meta(),
                         inspected,
-                        StageMode::Locked {
-                            staged: &mut staged,
-                            released_transient: &mut released_transient,
-                        },
+                        StageMode::Locked(&mut staged),
                         &mut unverified,
                         batch,
                     )?;

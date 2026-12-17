@@ -1502,7 +1502,7 @@ impl Slave {
                                 match self.pump_outbound_batch(None) {
                                     Ok(pumped) => {
                                         batch.extend_from(pumped);
-                                        let plan = batch.publish();
+                                        let plan = self.publish_planned_batch(batch)?;
                                         self.pending_hash.extend(plan.hash);
                                         return Ok(SlaveStep::Reply(Reply::Send(plan.send)));
                                     }
@@ -1678,11 +1678,13 @@ impl Slave {
             | TransferFailure::NoSession
             | TransferFailure::UnknownCheckout
             | TransferFailure::Other { .. } => {
-                let mut out = self.pump_outbound_to_pending()?;
+                let mut batch = self.pump_outbound_batch(None)?;
                 if was_recovery {
-                    out.extend(self.maybe_emit_convergence_reports()?);
+                    batch.check_convergence = true;
                 }
-                Ok(SlaveStep::Reply(Reply::Send(out)))
+                let plan = self.publish_planned_batch(batch)?;
+                self.pending_hash.extend(plan.hash);
+                Ok(SlaveStep::Reply(Reply::Send(plan.send)))
             }
         }
     }
