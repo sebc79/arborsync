@@ -15,8 +15,8 @@ use crate::storage::{
 };
 
 use super::local::{DeferredIndexOp, PlannedBatch, build_pending_delete_spec};
-use super::operations::DirCasBasis;
-use super::outbound::DirtyMode;
+use super::operations::{DirCasBasis, LockKind};
+use super::outbound::{Admission, DirtyMode, OutboundFootprint};
 use super::recovery::OutboundMode;
 use super::{
     RemoveOutcome, RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep,
@@ -358,12 +358,12 @@ impl Slave {
         to: CanonicalPath,
         pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
         batch: &mut PlannedBatch,
-    ) -> Result<(), SlaveError> {
+    ) -> Result<Admission, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
         let (from_res, to_res) = (is_reserved(&central, &from), is_reserved(&central, &to));
         if from_res || to_res || from == to || from.covers(&to) || to.covers(&from) {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
-            return Ok(());
+            return Ok(Admission::Allowed);
         }
         let from_presence = self.checkout_fs(checkout_id)?.probe_presence(&from)?;
         let from_present = match from_presence {
@@ -384,13 +384,13 @@ impl Slave {
             || to_policy.outbound != OutboundMode::Steady
         {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
-            return Ok(());
+            return Ok(Admission::Allowed);
         }
 
         let host = self.host_for(checkout_id, &to)?;
         let from_indexed = self.indexed_meta(checkout_id, &from)?;
+        let ck = self.checkout(checkout_id)?.id.clone();
         if from_indexed.meta().is_none() {
-            let ck = self.checkout(checkout_id)?.id.clone();
             if let Some(DurableOutboundOp::Rename(pending)) = self
                 .store
                 .get_pending_outbound(&ck, &from)
@@ -398,19 +398,42 @@ impl Slave {
             {
                 let same_dest = pending.to() == &to;
                 let dest_policy = self.path_policy(checkout_id, pending.to());
-                let dest_ok = !dest_policy.quarantined
+                let dest_policy_ok = !dest_policy.quarantined
                     && !dest_policy.source_shielded
-                    && dest_policy.outbound == OutboundMode::Steady
-                    && (same_dest
-                        || !self
+                    && dest_policy.outbound == OutboundMode::Steady;
+                if dest_policy_ok {
+                    if !same_dest
+                        && self
                             .outbound
-                            .has_subtree_rename_or_delete(checkout_id, pending.to()));
-                if dest_ok {
+                            .is_blocked(checkout_id, pending.to(), LockKind::Subtree)
+                    {
+                        return Ok(Admission::Blocked);
+                    }
+                    let unrelated_overlap: Vec<_> = self
+                        .store
+                        .collect_overlapping_pending_outbound(&ck, &[pending.to()])
+                        .map_err(SlaveError::index)?
+                        .into_iter()
+                        .filter(|(k, _)| k != &from)
+                        .collect();
+                    if !unrelated_overlap.is_empty() {
+                        if self.subscribed {
+                            let to_path = pending.to().clone();
+                            self.dispatch_blocking_pending_ops_into(
+                                checkout_id,
+                                &ck,
+                                &[&to_path],
+                                unrelated_overlap,
+                                batch,
+                            )?;
+                        }
+                        return Ok(Admission::Blocked);
+                    }
                     self.replay_pending_rename_into(checkout_id, pending, batch)?;
                     if !same_dest {
                         self.schedule_rename_rediscovery(checkout_id, [to]);
                     }
-                    return Ok(());
+                    return Ok(Admission::Allowed);
                 }
             }
             if from_present {
@@ -418,7 +441,19 @@ impl Slave {
             } else {
                 self.schedule_rename_rediscovery(checkout_id, [to]);
             }
-            return Ok(());
+            return Ok(Admission::Allowed);
+        }
+        if self.admit_outbound_footprint_into(
+            checkout_id,
+            &ck,
+            OutboundFootprint::Rename {
+                from: &from,
+                to: &to,
+            },
+            batch,
+        )? == Admission::Blocked
+        {
+            return Ok(Admission::Blocked);
         }
         let from_cache_hint = if pre_marked
             .is_some_and(|(cid, set)| cid == checkout_id && set.contains(&from))
@@ -433,11 +468,11 @@ impl Slave {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
                 self.schedule_rename_rediscovery(checkout_id, [from, to]);
-                return Ok(());
+                return Ok(Admission::Allowed);
             }
             meta::Collected::Skipped => {
                 self.mark_unresolved(checkout_id, &to)?;
-                return Ok(());
+                return Ok(Admission::Allowed);
             }
         };
         let from_prev = from_indexed.into_meta().expect("checked present");
@@ -455,10 +490,9 @@ impl Slave {
                 && self.dir_index_matches_disk(checkout_id, &from, &host, pre_marked)?);
         if !same_content || !agreed_matches || !dir_matches {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
-            return Ok(());
+            return Ok(Admission::Allowed);
         }
 
-        let ck = self.checkout(checkout_id)?.id.clone();
         let from_dir_mode = from_prev.is_dir().then(|| from_prev.mode());
         let to_payload = ImmutableRenamePayload::new(found.clone());
         let rename_spec = if let Some(mode) = from_dir_mode {
@@ -514,7 +548,7 @@ impl Slave {
         };
         let Some(rename_spec) = rename_spec else {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
-            return Ok(());
+            return Ok(Admission::Allowed);
         };
         let from_claim = self
             .outbound
@@ -532,7 +566,7 @@ impl Slave {
             rename_spec: Some(Box::new(rename_spec)),
             provisional_claims: vec![from_claim, to_claim],
         });
-        Ok(())
+        Ok(Admission::Allowed)
     }
 
     pub(super) fn schedule_rename_rediscovery(

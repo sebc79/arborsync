@@ -6,7 +6,8 @@ use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
 use crate::storage::{
-    CheckoutId, VerificationBatch, VerificationPolicy, VerificationReceipt, VerificationScopes,
+    CheckoutId, DurableOutboundOp, VerificationBatch, VerificationPolicy, VerificationReceipt,
+    VerificationScopes,
 };
 use crate::watch::LocalEvent;
 
@@ -299,6 +300,11 @@ impl RenameHintQueue {
             .is_some_and(|trie| trie.has_structural_cover(path))
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.hints.is_empty()
+    }
+
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.hints.clear();
         self.tries.clear();
@@ -391,6 +397,25 @@ impl OperationRegistry {
         self.rename_hints
             .retain_for_checkout(checkout_id, |h| superseded(&h.from) || superseded(&h.to));
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum OutboundFootprint<'a> {
+    /// Exact directory point entry (only conflicts with covering ancestors or exact entry).
+    Entry(&'a CanonicalPath),
+    /// Non-directory or recursive subtree (conflicts with ancestors, exact entry, or descendants).
+    Subtree(&'a CanonicalPath),
+    /// Rename touching both `from` and `to` subtrees.
+    Rename {
+        from: &'a CanonicalPath,
+        to: &'a CanonicalPath,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Admission {
+    Allowed,
+    Blocked,
 }
 
 pub(super) enum StageMode<'a> {
@@ -578,6 +603,157 @@ impl Slave {
         self.outbound.is_blocked(checkout_id, path, lock)
     }
 
+    pub(super) fn admit_outbound_footprint_into(
+        &mut self,
+        checkout_id: &str,
+        ck: &CheckoutId,
+        footprint: OutboundFootprint<'_>,
+        batch: &mut PlannedBatch,
+    ) -> Result<Admission, SlaveError> {
+        // Step 1: Check active in-memory claims (and queued rename hints).
+        let in_memory_blocked = match footprint {
+            OutboundFootprint::Entry(p) => {
+                self.outbound.is_blocked(checkout_id, p, LockKind::Point)
+            }
+            OutboundFootprint::Subtree(p) => {
+                self.outbound.is_blocked(checkout_id, p, LockKind::Subtree)
+            }
+            OutboundFootprint::Rename { from, to } => {
+                self.outbound.is_blocked(checkout_id, from, LockKind::Subtree)
+                    || self.outbound.is_blocked(checkout_id, to, LockKind::Subtree)
+            }
+        };
+        if in_memory_blocked {
+            return Ok(Admission::Blocked);
+        }
+
+        // Step 2 & 3: Check durable `PENDING_OUTBOUND` (steady-state only) and
+        // dispatch overlapping blocking ops when subscribed.
+        self.admit_durable_journal_footprint_into(checkout_id, ck, footprint, batch)
+    }
+
+    /// Durable-journal half of [`Self::admit_outbound_footprint_into`]: checks
+    /// steady-state `PENDING_OUTBOUND` overlap and, when subscribed, dispatches
+    /// the overlapping blocking ops into `batch`. Used directly by
+    /// `StageMode::Direct` (`dispatch_path` during `DirListResponse` reconcile),
+    /// where `apply_dir_child` has already checked structural/inbound/hashing
+    /// claims while intentionally allowing reconcile to re-announce an
+    /// unsettled `FileAnnounce`.
+    pub(super) fn admit_durable_journal_footprint_into(
+        &mut self,
+        checkout_id: &str,
+        ck: &CheckoutId,
+        footprint: OutboundFootprint<'_>,
+        batch: &mut PlannedBatch,
+    ) -> Result<Admission, SlaveError> {
+        // Step 2: Check durable `PENDING_OUTBOUND` (steady-state only).
+        let (is_steady, durable_overlap) = match footprint {
+            OutboundFootprint::Entry(p) => {
+                let steady = self.outbound_mode(checkout_id, p) == OutboundMode::Steady;
+                let overlap = steady
+                    && self
+                        .store
+                        .has_unsettled_journal_cover(ck, p)
+                        .map_err(SlaveError::index)?;
+                (steady, overlap)
+            }
+            OutboundFootprint::Subtree(p) => {
+                let steady = self.outbound_mode(checkout_id, p) == OutboundMode::Steady;
+                let overlap = steady
+                    && self
+                        .store
+                        .has_unsettled_journal_overlap(ck, p)
+                        .map_err(SlaveError::index)?;
+                (steady, overlap)
+            }
+            OutboundFootprint::Rename { from, to } => {
+                let steady = self.outbound_mode(checkout_id, from) == OutboundMode::Steady
+                    && self.outbound_mode(checkout_id, to) == OutboundMode::Steady;
+                let overlap = steady
+                    && (self
+                        .store
+                        .has_unsettled_journal_overlap(ck, from)
+                        .map_err(SlaveError::index)?
+                        || self
+                            .store
+                            .has_unsettled_journal_overlap(ck, to)
+                            .map_err(SlaveError::index)?);
+                (steady, overlap)
+            }
+        };
+        if !is_steady || !durable_overlap {
+            return Ok(Admission::Allowed);
+        }
+
+        // Step 3: Durable overlap exists with no active in-memory owner yet.
+        // If subscribed, immediately dispatch the overlapping durable ops into
+        // `batch` so the blocked operation is guaranteed forward progress.
+        if self.subscribed {
+            let paths: [&CanonicalPath; 2];
+            let slice: &[&CanonicalPath] = match footprint {
+                OutboundFootprint::Entry(p) | OutboundFootprint::Subtree(p) => {
+                    paths = [p, p];
+                    &paths[..1]
+                }
+                OutboundFootprint::Rename { from, to } => {
+                    paths = [from, to];
+                    &paths[..]
+                }
+            };
+            let blocking_ops = self
+                .store
+                .collect_overlapping_pending_outbound(ck, slice)
+                .map_err(SlaveError::index)?;
+            self.dispatch_blocking_pending_ops_into(checkout_id, ck, slice, blocking_ops, batch)?;
+        }
+        Ok(Admission::Blocked)
+    }
+
+    pub(super) fn dispatch_blocking_pending_ops_into(
+        &mut self,
+        checkout_id: &str,
+        ck: &CheckoutId,
+        footprint_paths: &[&CanonicalPath],
+        mut blocking_ops: Vec<(CanonicalPath, DurableOutboundOp)>,
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
+        if blocking_ops.is_empty() {
+            return Ok(());
+        }
+        // If an overlapping strict-ancestor directory Delete was matched, pull
+        // in its subtree pending ops so children are always dispatched
+        // deepest-first before their parent directory Delete.
+        let ancestor_dir_deletes: Vec<CanonicalPath> = blocking_ops
+            .iter()
+            .filter_map(|(key_path, op)| match op {
+                DurableOutboundOp::Delete(del)
+                    if del.basis().is_dir()
+                        && !footprint_paths.iter().any(|p| p.covers(key_path)) =>
+                {
+                    Some(key_path.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !ancestor_dir_deletes.is_empty() {
+            let mut seen: HashSet<CanonicalPath> =
+                blocking_ops.iter().map(|(k, _)| k.clone()).collect();
+            for dir_path in ancestor_dir_deletes {
+                for (k, op) in self
+                    .store
+                    .range_pending_outbound(ck, &dir_path)
+                    .map_err(SlaveError::index)?
+                {
+                    if seen.insert(k.clone()) {
+                        blocking_ops.push((k, op));
+                    }
+                }
+            }
+        }
+        let _ = self.restore_pending_entries_into(checkout_id, blocking_ops, batch)?;
+        Ok(())
+    }
+
     pub(super) fn pump_outbound_to_pending(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let plan = self.pump_outbound()?;
         self.pending_hash.extend(plan.hash);
@@ -705,13 +881,33 @@ impl Slave {
                     self.outbound.rename_hints.push_back(hint);
                     continue;
                 }
-                self.dispatch_rename_into(
+                if self.dispatch_rename_into(
                     &hint.checkout_id,
-                    hint.from,
-                    hint.to,
+                    hint.from.clone(),
+                    hint.to.clone(),
                     pre_marked,
                     batch,
-                )?;
+                )? == Admission::Blocked
+                {
+                    if !hint.is_persisted() {
+                        self.add_blocked_scope(
+                            &mut blocked_scopes,
+                            &hint.checkout_id,
+                            &hint.from,
+                            true,
+                        );
+                        self.add_blocked_scope(
+                            &mut blocked_scopes,
+                            &hint.checkout_id,
+                            &hint.to,
+                            true,
+                        );
+                    }
+                    // Push back immediately so later hints in this pass see the
+                    // structural lock conflict and preserve ordering.
+                    self.outbound.rename_hints.push_back(hint);
+                    continue;
+                }
             }
             let receipts = self.persist_blocked_scopes(std::mem::take(&mut blocked_scopes))?;
             self.outbound.rename_hints.apply_receipts(&receipts);
@@ -769,19 +965,26 @@ impl Slave {
         };
         match inspected {
             Inspected::Ready(found) => {
-                if !lock_staged
-                    && self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
-                    && self
-                        .store
-                        .has_unsettled_journal_cover(ck, &path)
-                        .map_err(SlaveError::index)?
-                {
-                    if found.is_file() {
-                        unverified.mark(ck.clone(), path.clone());
+                if !lock_staged {
+                    let footprint = if found.is_dir() {
+                        OutboundFootprint::Entry(&path)
+                    } else {
+                        OutboundFootprint::Subtree(&path)
+                    };
+                    if self.admit_durable_journal_footprint_into(
+                        checkout_id,
+                        ck,
+                        footprint,
+                        batch,
+                    )? == Admission::Blocked
+                    {
+                        if found.is_file() {
+                            unverified.mark(ck.clone(), path.clone());
+                        }
+                        self.outbound
+                            .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                        return Ok(false);
                     }
-                    self.outbound
-                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
-                    return Ok(false);
                 }
                 let recurse = found.is_dir() && mode.recurse_dirs;
                 let is_dir = found.is_dir();
@@ -814,11 +1017,12 @@ impl Slave {
             }
             Inspected::NeedHash(host) => {
                 if !lock_staged
-                    && self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
-                    && self
-                        .store
-                        .has_unsettled_journal_cover(ck, &path)
-                        .map_err(SlaveError::index)?
+                    && self.admit_durable_journal_footprint_into(
+                        checkout_id,
+                        ck,
+                        OutboundFootprint::Subtree(&path),
+                        batch,
+                    )? == Admission::Blocked
                 {
                     unverified.mark(ck.clone(), path.clone());
                     self.outbound
@@ -890,36 +1094,49 @@ impl Slave {
                     }
                     // Directory announces only need a Point lock so children can pipeline;
                     // files, symlinks, hashes, and deletes require a Subtree lock.
-                    let needs_subtree = !matches!(&inspected, Inspected::Skipped)
-                        && !matches!(&inspected, Inspected::Ready(m) if m.is_dir());
-                    if needs_subtree
-                        && self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree)
-                    {
-                        if mode.needs_persist(&ck, &path) {
-                            self.add_blocked_scope(
-                                &mut blocked_scopes,
+                    let admission = match &inspected {
+                        Inspected::Ready(found) => {
+                            let footprint = if found.is_dir() {
+                                OutboundFootprint::Entry(&path)
+                            } else {
+                                OutboundFootprint::Subtree(&path)
+                            };
+                            self.admit_outbound_footprint_into(
                                 &checkout_id,
-                                &path,
-                                mode.force_subtree,
-                            );
+                                &ck,
+                                footprint,
+                                batch,
+                            )?
                         }
-                        blocked_dirty.push((checkout_id, path, mode));
-                        continue;
-                    }
-                    if matches!(&inspected, Inspected::Ready(_) | Inspected::NeedHash(_))
-                        && self.outbound_mode(&checkout_id, &path) == OutboundMode::Steady
-                        && self
-                            .store
-                            .has_unsettled_journal_cover(&ck, &path)
-                            .map_err(SlaveError::index)?
-                    {
-                        let blocked_mode = mode.merge(DirtyMode::FORCED_SUBTREE, &ck, &path);
+                        Inspected::NeedHash(_) => self.admit_outbound_footprint_into(
+                            &checkout_id,
+                            &ck,
+                            OutboundFootprint::Subtree(&path),
+                            batch,
+                        )?,
+                        Inspected::Absent => {
+                            if self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree) {
+                                Admission::Blocked
+                            } else {
+                                Admission::Allowed
+                            }
+                        }
+                        Inspected::Skipped => Admission::Allowed,
+                    };
+                    if admission == Admission::Blocked {
+                        let is_present =
+                            matches!(&inspected, Inspected::Ready(_) | Inspected::NeedHash(_));
+                        let blocked_mode = if is_present {
+                            mode.merge(DirtyMode::FORCED_SUBTREE, &ck, &path)
+                        } else {
+                            mode
+                        };
                         if blocked_mode.needs_persist(&ck, &path) {
                             self.add_blocked_scope(
                                 &mut blocked_scopes,
                                 &checkout_id,
                                 &path,
-                                true,
+                                blocked_mode.force_subtree,
                             );
                         }
                         if matches!(&inspected, Inspected::NeedHash(_))

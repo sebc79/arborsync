@@ -734,7 +734,7 @@ impl Slave {
         }
         self.subscribed = false;
         self.last_reported_watermark.clear();
-        self.outbound.clear_all();
+        self.outbound.clear_session();
         self.crawl.clear();
         self.invalidate_all_hashes();
         for checkout in self.checkouts.values_mut() {
@@ -1570,9 +1570,41 @@ impl Slave {
             apply::Mutation::ForceRemove { recursive: true },
             disposition,
             None,
-        )? {
-            apply::TxOutcome::Ready(validated) => validated,
-            apply::TxOutcome::Diverged(_) => unreachable!("recursive ForceRemove never diverges"),
+        ) {
+            Ok(apply::TxOutcome::Ready(validated)) => validated,
+            Ok(apply::TxOutcome::Diverged(_)) => {
+                unreachable!("recursive ForceRemove never diverges")
+            }
+            Err(apply::ApplyError::EscapesRoot)
+                if self.checkout_fs(&checkout_id)?.probe_presence(&path)?
+                    == meta::PathPresence::Gone =>
+            {
+                let ck = self.checkout(&checkout_id)?.id.clone();
+                if indexed.is_some() {
+                    index::commit_leaves(
+                        &self.store,
+                        &ck,
+                        [index::LeafChange {
+                            path: &path,
+                            meta: None,
+                            last_synced: index::LastSynced::AdoptLeaf,
+                        }],
+                    )
+                    .map_err(SlaveError::index)?;
+                } else {
+                    self.store
+                        .write_batch(|batch| {
+                            batch.del_last_synced(&ck, &path)?;
+                            batch.clear_hash_unverified_prefix(&ck, &path)?;
+                            batch.cancel_pending_subtree(&ck, &path)
+                        })
+                        .map_err(SlaveError::index)?;
+                }
+                self.invalidate_hash_prefix(&checkout_id, &path);
+                self.clear_convergence_cache(&checkout_id);
+                return Ok(Reply::Send(self.pump_and_report()?));
+            }
+            Err(err) => return Err(err.into()),
         };
         let ck = self.checkout(&checkout_id)?.id.clone();
         let had_displaced = validated.displaced().is_some();
@@ -2805,9 +2837,30 @@ impl Slave {
             apply::Mutation::ForceRemove { recursive: true },
             disposition,
             None,
-        )? {
-            apply::TxOutcome::Ready(validated) => validated,
-            apply::TxOutcome::Diverged(_) => unreachable!("recursive ForceRemove never diverges"),
+        ) {
+            Ok(apply::TxOutcome::Ready(validated)) => validated,
+            Ok(apply::TxOutcome::Diverged(_)) => {
+                unreachable!("recursive ForceRemove never diverges")
+            }
+            Err(apply::ApplyError::EscapesRoot)
+                if self.checkout_fs(checkout_id)?.probe_presence(path)?
+                    == meta::PathPresence::Gone =>
+            {
+                let ck = self.checkout(checkout_id)?.id.clone();
+                index::commit_leaves(
+                    &self.store,
+                    &ck,
+                    [index::LeafChange {
+                        path,
+                        meta: None,
+                        last_synced: index::LastSynced::AdoptLeaf,
+                    }],
+                )
+                .map_err(SlaveError::index)?;
+                self.invalidate_hash_prefix(checkout_id, path);
+                return Ok(RemoveOutcome::Removed);
+            }
+            Err(err) => return Err(err.into()),
         };
         if let Some(displaced) = validated.displaced() {
             if let Err(err) = self.preserve_displaced(

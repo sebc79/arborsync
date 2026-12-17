@@ -921,7 +921,7 @@ impl OperationRegistry {
             || self.rename_hints.conflicts_with(checkout_id, path, kind)
     }
 
-    pub(super) fn has_subtree_rename_or_delete(
+    pub(super) fn has_active_structural_cover(
         &self,
         checkout_id: &str,
         path: &CanonicalPath,
@@ -929,6 +929,14 @@ impl OperationRegistry {
         self.checkouts
             .get(checkout_id)
             .is_some_and(|ck| ck.trie.has_structural_cover(path))
+    }
+
+    pub(super) fn has_subtree_rename_or_delete(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> bool {
+        self.has_active_structural_cover(checkout_id, path)
             || self.rename_hints.has_structural_cover(checkout_id, path)
     }
 
@@ -1944,7 +1952,10 @@ impl OperationRegistry {
         }
     }
 
-    pub(super) fn clear_all(&mut self) {
+    /// Clear session-scoped in-flight state while preserving queued local
+    /// `rename_hints` (e.g. a local rename blocked behind a durable
+    /// `PENDING_OUTBOUND` op before `SubscribeAck` completes).
+    pub(super) fn clear_session(&mut self) {
         self.claims.clear();
         self.checkouts.clear();
         self.transfer_to_claim.clear();
@@ -1956,12 +1967,17 @@ impl OperationRegistry {
         self.meta_count = 0;
         self.pull_count = 0;
         self.dirty.clear();
-        self.rename_hints.clear();
         if let Ok(mut queue) = self.dropped_meta_jobs.lock() {
             queue.clear();
             self.has_dropped_meta_jobs.store(false, Ordering::Release);
         }
         self.needs_pump = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_all(&mut self) {
+        self.clear_session();
+        self.rename_hints.clear();
     }
 
     pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) {

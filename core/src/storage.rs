@@ -2551,6 +2551,40 @@ impl RedbStorage {
         self.begin_read()?.has_unsettled_journal_cover(ck, path)
     }
 
+    /// True if any unsettled journal entry (`PendingDelete.path`,
+    /// `PendingRename.from`, or `PendingRename.to`) overlaps `prefix` (exact
+    /// match, strict ancestor, or strict descendant). Performs key-existence
+    /// lookups only with zero `PENDING_OUTBOUND` value decodes and
+    /// short-circuits in 1 seek when the checkout's outbound journal is empty.
+    pub fn has_unsettled_journal_overlap(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        self.begin_read()?.has_unsettled_journal_overlap(ck, prefix)
+    }
+
+    /// True if `ck` has any unsettled row in `PENDING_OUTBOUND`. Performs a
+    /// single seek on `0x00 || ck || 0x00 ..` in `PENDING_OUTBOUND_SEQ` with
+    /// zero `PENDING_OUTBOUND` value decodes.
+    pub fn has_any_pending_outbound(&self, ck: &CheckoutId) -> Result<bool, RedbStoreError> {
+        self.begin_read()?.has_any_pending_outbound(ck)
+    }
+
+    /// Collect every `PENDING_OUTBOUND` row for `ck` that overlaps any path in
+    /// `paths` (exact, strict ancestor, or descendant match on `key_path`, OR
+    /// exact, strict ancestor, or descendant match on `0x02` rename-destination
+    /// entries resolved back to `from_path`). Deduplicates by `key_path` and
+    /// decodes only the overlapping rows.
+    pub fn collect_overlapping_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        paths: &[&CanonicalPath],
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        self.begin_read()?
+            .collect_overlapping_pending_outbound(ck, paths)
+    }
+
     /// Settle a pending delete at `(ck, path)` if and only if the stored row is
     /// `DurableOutboundOp::Delete(d)` AND `d.op_id() == expected_op_id`.
     /// Short-circuits with 0 write transactions returning
@@ -3668,6 +3702,173 @@ impl RedbReadTxn {
         has_unsettled_journal_cover_in_tables(pending, seq, ck, path)
     }
 
+    /// True if any unsettled journal entry (`PendingDelete.path`,
+    /// `PendingRename.from`, or `PendingRename.to`) overlaps `prefix` (exact
+    /// match, strict ancestor, or strict descendant). Performs key-existence
+    /// lookups only with zero `PENDING_OUTBOUND` value decodes and
+    /// short-circuits in 1 seek when the checkout's outbound journal is empty.
+    pub fn has_unsettled_journal_overlap(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        let Some(pending) = self.pending_outbound_table()? else {
+            return Ok(false);
+        };
+        let Some(seq) = self.pending_outbound_seq_table()? else {
+            return Ok(self.has_pending_outbound_covering(ck, prefix)?
+                || has_any_in_prefix(pending, ck, prefix)?);
+        };
+        has_unsettled_journal_overlap_in_tables(pending, seq, ck, prefix)
+    }
+
+    /// True if `ck` has any unsettled row in `PENDING_OUTBOUND`. Performs a
+    /// single seek on `0x00 || ck || 0x00 ..` in `PENDING_OUTBOUND_SEQ` with
+    /// zero `PENDING_OUTBOUND` value decodes.
+    pub fn has_any_pending_outbound(&self, ck: &CheckoutId) -> Result<bool, RedbStoreError> {
+        if let Some(seq) = self.pending_outbound_seq_table()? {
+            return has_any_pending_outbound_in_seq(seq, ck);
+        }
+        let Some(pending) = self.pending_outbound_table()? else {
+            return Ok(false);
+        };
+        let start = checkout_bound(ck, 0);
+        let end = checkout_bound(ck, 1);
+        Ok(pending
+            .range(start.as_slice()..end.as_slice())?
+            .next()
+            .transpose()?
+            .is_some())
+    }
+
+    /// Collect every `PENDING_OUTBOUND` row for `ck` that overlaps any path in
+    /// `paths` (exact, strict ancestor, or descendant match on `key_path`, OR
+    /// exact, strict ancestor, or descendant match on `0x02` rename-destination
+    /// entries resolved back to `from_path`). Deduplicates by `key_path` and
+    /// decodes only the overlapping rows.
+    pub fn collect_overlapping_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        paths: &[&CanonicalPath],
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(pending) = self.pending_outbound_table()? else {
+            return Ok(Vec::new());
+        };
+        let seq = self.pending_outbound_seq_table()?;
+        if let Some(seq_table) = seq {
+            if !has_any_pending_outbound_in_seq(seq_table, ck)? {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut seen: BTreeSet<CanonicalPath> = BTreeSet::new();
+        let mut out: Vec<(CanonicalPath, DurableOutboundOp)> = Vec::new();
+        let decode = |bytes: &[u8]| -> Result<DurableOutboundOp, RedbStoreError> {
+            #[cfg(any(test, feature = "test-support"))]
+            self.pending_outbound_decode_count
+                .fetch_add(1, Ordering::Relaxed);
+            decode_pending_outbound(bytes)
+        };
+
+        for &path in paths {
+            // 1. Strict ancestors in `PENDING_OUTBOUND`.
+            for ancestor in path.ancestors() {
+                if seen.contains(&ancestor) {
+                    continue;
+                }
+                let anc_key = storage_key(ck, &ancestor);
+                if let Some(val) = pending.get(anc_key.as_slice())? {
+                    let op = decode(val.value())?;
+                    seen.insert(ancestor.clone());
+                    out.push((ancestor, op));
+                }
+            }
+            // 2. Exact match and strict descendants in `PENDING_OUTBOUND`.
+            for_each_in_prefix(pending, ck, path, |key_path, bytes| {
+                if !seen.insert(key_path.clone()) {
+                    return Ok(());
+                }
+                let op = decode(bytes)?;
+                out.push((key_path, op));
+                Ok(())
+            })?;
+        }
+
+        // 3. Exact, strict ancestor, and descendant `0x02` rename-dest matches
+        //    in `PENDING_OUTBOUND_SEQ` -> resolve each `from_path` in `PENDING_OUTBOUND`.
+        if let Some(seq_table) = seq {
+            let mut rename_froms: BTreeSet<CanonicalPath> = BTreeSet::new();
+            for &path in paths {
+                if path.as_str() != "/" {
+                    let exact_start = pending_outbound_rename_dest_path_bound(ck, path, 0);
+                    let exact_end = pending_outbound_rename_dest_path_bound(ck, path, 1);
+                    collect_rename_dest_froms_in_range(
+                        seq_table,
+                        &exact_start,
+                        &exact_end,
+                        &mut rename_froms,
+                    )?;
+                    for ancestor in path.ancestors() {
+                        let anc_start = pending_outbound_rename_dest_path_bound(ck, &ancestor, 0);
+                        let anc_end = pending_outbound_rename_dest_path_bound(ck, &ancestor, 1);
+                        collect_rename_dest_froms_in_range(
+                            seq_table,
+                            &anc_start,
+                            &anc_end,
+                            &mut rename_froms,
+                        )?;
+                    }
+                }
+                let (desc_start, desc_end) = pending_outbound_rename_dest_descendant_range(ck, path);
+                collect_rename_dest_froms_in_range(
+                    seq_table,
+                    &desc_start,
+                    &desc_end,
+                    &mut rename_froms,
+                )?;
+            }
+            for from_path in rename_froms {
+                if seen.contains(&from_path) {
+                    continue;
+                }
+                let fkey = storage_key(ck, &from_path);
+                if let Some(val) = pending.get(fkey.as_slice())? {
+                    let op = decode(val.value())?;
+                    seen.insert(from_path.clone());
+                    out.push((from_path, op));
+                }
+            }
+        } else {
+            // Defensive fallback if `PENDING_OUTBOUND_SEQ` is absent.
+            let start = checkout_bound(ck, 0);
+            let end = checkout_bound(ck, 1);
+            for item in pending.range(start.as_slice()..end.as_slice())? {
+                let (key, value) = item?;
+                let Some(key_path) = path_from_key(ck, key.value()) else {
+                    continue;
+                };
+                if seen.contains(&key_path) {
+                    continue;
+                }
+                let op = decode(value.value())?;
+                if let DurableOutboundOp::Rename(ref ren) = op {
+                    if paths
+                        .iter()
+                        .any(|p| ren.to().covers(p) || p.covers(ren.to()))
+                    {
+                        seen.insert(key_path.clone());
+                        out.push((key_path, op));
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     pub fn outbound_op_seq(
         &self,
         ck: &CheckoutId,
@@ -4576,6 +4777,32 @@ impl<'txn> RedbWriteBatch<'txn> {
         has_unsettled_journal_cover_in_tables(pending, seq, ck, path)
     }
 
+    /// True if any unsettled journal entry (`PendingDelete.path`,
+    /// `PendingRename.from`, or `PendingRename.to`) overlaps `prefix` (exact
+    /// match, strict ancestor, or strict descendant), performing key-existence
+    /// lookups only (zero decodes).
+    pub fn has_unsettled_journal_overlap(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        if self.pending_outbound.is_none() {
+            self.pending_outbound = Some(self.txn.open_table(PENDING_OUTBOUND)?);
+        }
+        if self.pending_outbound_seq.is_none() {
+            self.pending_outbound_seq = Some(self.txn.open_table(PENDING_OUTBOUND_SEQ)?);
+        }
+        let pending = self
+            .pending_outbound
+            .as_ref()
+            .expect("pending_outbound table opened");
+        let seq = self
+            .pending_outbound_seq
+            .as_ref()
+            .expect("pending_outbound_seq table opened");
+        has_unsettled_journal_overlap_in_tables(pending, seq, ck, prefix)
+    }
+
     pub fn get_pending_outbound(
         &mut self,
         ck: &CheckoutId,
@@ -5205,6 +5432,41 @@ fn pending_outbound_rename_dest_key(
     key
 }
 
+fn has_any_pending_outbound_in_seq<S: ReadableTable<&'static [u8], &'static [u8]>>(
+    seq: &S,
+    ck: &CheckoutId,
+) -> Result<bool, RedbStoreError> {
+    let s_start = pending_outbound_seq_checkout_bound(ck, 0);
+    let s_end = pending_outbound_seq_checkout_bound(ck, 1);
+    Ok(seq
+        .range(s_start.as_slice()..s_end.as_slice())?
+        .next()
+        .transpose()?
+        .is_some())
+}
+
+fn pending_outbound_rename_dest_descendant_range(
+    ck: &CheckoutId,
+    prefix: &CanonicalPath,
+) -> (Vec<u8>, Vec<u8>) {
+    if prefix.as_str() == "/" {
+        return (
+            pending_outbound_rename_dest_checkout_bound(ck, 0),
+            pending_outbound_rename_dest_checkout_bound(ck, 1),
+        );
+    }
+    let prefix_bytes = prefix.as_str().as_bytes();
+    let mut start = Vec::with_capacity(1 + ck.0.len() + 1 + prefix_bytes.len() + 1);
+    start.push(0x02);
+    start.extend_from_slice(ck.0.as_bytes());
+    start.push(0x00);
+    start.extend_from_slice(prefix_bytes);
+    start.push(b'/');
+    let mut end = start.clone();
+    increment_key(&mut end);
+    (start, end)
+}
+
 fn has_pending_rename_dest_at<S: ReadableTable<&'static [u8], &'static [u8]>>(
     seq_table: &S,
     ck: &CheckoutId,
@@ -5219,7 +5481,35 @@ fn has_pending_rename_dest_at<S: ReadableTable<&'static [u8], &'static [u8]>>(
         .is_some())
 }
 
-fn has_unsettled_journal_cover_in_tables<P, S>(
+fn has_pending_rename_dest_descendant<S: ReadableTable<&'static [u8], &'static [u8]>>(
+    seq_table: &S,
+    ck: &CheckoutId,
+    prefix: &CanonicalPath,
+) -> Result<bool, RedbStoreError> {
+    let (start, end) = pending_outbound_rename_dest_descendant_range(ck, prefix);
+    Ok(seq_table
+        .range(start.as_slice()..end.as_slice())?
+        .next()
+        .transpose()?
+        .is_some())
+}
+
+fn collect_rename_dest_froms_in_range<S: ReadableTable<&'static [u8], &'static [u8]>>(
+    seq_table: &S,
+    start: &[u8],
+    end: &[u8],
+    out: &mut BTreeSet<CanonicalPath>,
+) -> Result<(), RedbStoreError> {
+    for item in seq_table.range(start..end)? {
+        let (_, val) = item?;
+        if let Ok(raw) = std::str::from_utf8(val.value()) {
+            out.insert(CanonicalPath::from_stored(raw));
+        }
+    }
+    Ok(())
+}
+
+fn has_unsettled_journal_cover_in_tables_nonempty<P, S>(
     pending: &P,
     seq: &S,
     ck: &CheckoutId,
@@ -5229,19 +5519,6 @@ where
     P: ReadableTable<&'static [u8], &'static [u8]>,
     S: ReadableTable<&'static [u8], &'static [u8]>,
 {
-    // Fast-path: if `PENDING_OUTBOUND_SEQ` has no `0x00` entry for `ck`,
-    // the checkout's outbound journal is empty (1 seek, 0 decodes).
-    let s_start = pending_outbound_seq_checkout_bound(ck, 0);
-    let s_end = pending_outbound_seq_checkout_bound(ck, 1);
-    if seq
-        .range(s_start.as_slice()..s_end.as_slice())?
-        .next()
-        .transpose()?
-        .is_none()
-    {
-        return Ok(false);
-    }
-
     // 1. Check `PENDING_OUTBOUND` for exact `path` or any strict ancestor
     //    (key existence only, 0 decodes — covers `PendingDelete.path` and
     //    `PendingRename.from` + subtrees).
@@ -5269,6 +5546,51 @@ where
     }
 
     Ok(false)
+}
+
+fn has_unsettled_journal_cover_in_tables<P, S>(
+    pending: &P,
+    seq: &S,
+    ck: &CheckoutId,
+    path: &CanonicalPath,
+) -> Result<bool, RedbStoreError>
+where
+    P: ReadableTable<&'static [u8], &'static [u8]>,
+    S: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    // Fast-path: if `PENDING_OUTBOUND_SEQ` has no `0x00` entry for `ck`,
+    // the checkout's outbound journal is empty (1 seek, 0 decodes).
+    if !has_any_pending_outbound_in_seq(seq, ck)? {
+        return Ok(false);
+    }
+    has_unsettled_journal_cover_in_tables_nonempty(pending, seq, ck, path)
+}
+
+fn has_unsettled_journal_overlap_in_tables<P, S>(
+    pending: &P,
+    seq: &S,
+    ck: &CheckoutId,
+    prefix: &CanonicalPath,
+) -> Result<bool, RedbStoreError>
+where
+    P: ReadableTable<&'static [u8], &'static [u8]>,
+    S: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    // Fast-path: if `PENDING_OUTBOUND_SEQ` has no `0x00` entry for `ck`,
+    // the checkout's outbound journal is empty (1 seek, 0 decodes).
+    if !has_any_pending_outbound_in_seq(seq, ck)? {
+        return Ok(false);
+    }
+    // 1. Exact or strict ancestor in `PENDING_OUTBOUND` or `0x02` rename-dest.
+    if has_unsettled_journal_cover_in_tables_nonempty(pending, seq, ck, prefix)? {
+        return Ok(true);
+    }
+    // 2. Any entry at or under `prefix` in `PENDING_OUTBOUND` (1 seek, 0 decodes).
+    if has_any_in_prefix(pending, ck, prefix)? {
+        return Ok(true);
+    }
+    // 3. Any `0x02` rename-dest entry under `prefix` in `PENDING_OUTBOUND_SEQ` (1 seek, 0 decodes).
+    has_pending_rename_dest_descendant(seq, ck, prefix)
 }
 
 fn insert_pending_outbound_seq_entries(
@@ -12313,5 +12635,206 @@ mod prefix_keys {
         assert!(upgraded.has_unsettled_journal_cover(&ck, &p("/src/y")).unwrap());
         upgraded.delete_checkout(&ck).unwrap();
         assert!(!upgraded.has_unsettled_journal_cover(&ck, &p("/src/y")).unwrap());
+    }
+
+    #[test]
+    fn unsettled_journal_overlap_and_targeted_collection_cover_ancestors_descendants_and_rename_dests()
+    {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let other_ck = CheckoutId::new("ck2");
+        let f1 = meta(1);
+        let d = FileMetadata::directory(10, 0o040755);
+
+        // 1. Empty journal fast-paths perform 0 decodes.
+        let before = store.pending_outbound_decode_count();
+        assert!(!store.has_any_pending_outbound(&ck).unwrap());
+        assert!(!store.has_unsettled_journal_overlap(&ck, &p("/src/a")).unwrap());
+        assert!(
+            store
+                .collect_overlapping_pending_outbound(&ck, &[&p("/src/a")])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.pending_outbound_decode_count() - before, 0);
+
+        // 2. Populate diverse unsettled ops in `ck` and an unrelated op in `other_ck`:
+        //    - Delete `/src/del_dir/sub/leaf` (descendant delete under `/src/del_dir`)
+        //    - Delete `/src/anc_del` (ancestor delete covering `/src/anc_del/child`)
+        //    - Rename `/src/old_a/deep` -> `/src/new_a/deep` (descendant from & descendant to)
+        //    - Rename `/src/old_dir` -> `/src/new_dir` (ancestor from & ancestor to)
+        //    - Unrelated Delete `/src/unrelated_1`, `/src/unrelated_2`, `/src/del_dir-dash/x`,
+        //      and Rename `/src/u_from` -> `/src/new_a-dash/x` (tests `-` < `/` boundary!)
+        store
+            .write_batch(|batch| {
+                batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/del_dir/sub/leaf"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/anc_del"),
+                    DurableDeleteBasis::Directory {
+                        basis: file_node(&d),
+                        mode: 0o040755,
+                        retried: false,
+                    },
+                )?;
+                batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::leaf(
+                        p("/src/old_a/deep"),
+                        p("/src/new_a/deep"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f1.clone()),
+                    )
+                    .unwrap(),
+                )?;
+                batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::subtree(
+                        p("/src/old_dir"),
+                        p("/src/new_dir"),
+                        file_node(&d),
+                        0o040755,
+                        ImmutableRenamePayload::new(d.clone()),
+                        vec![PendingDeleteSpec::new(
+                            p("/src/old_dir"),
+                            DurableDeleteBasis::Directory {
+                                basis: file_node(&d),
+                                mode: 0o040755,
+                                retried: false,
+                            },
+                        )],
+                    )
+                    .unwrap(),
+                )?;
+                batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/unrelated_1"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/unrelated_2"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/del_dir-dash/x"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::leaf(
+                        p("/src/u_from"),
+                        p("/src/new_a-dash/x"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f1.clone()),
+                    )
+                    .unwrap(),
+                )?;
+                batch.enqueue_pending_delete(
+                    &other_ck,
+                    p("/src/other_only"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+
+                // Verify `RedbWriteBatch::has_unsettled_journal_overlap` in-txn.
+                assert!(batch.has_unsettled_journal_overlap(&ck, &p("/src/del_dir"))?);
+                assert!(batch.has_unsettled_journal_overlap(&ck, &p("/src/new_a"))?);
+                assert!(!batch.has_unsettled_journal_overlap(&ck, &p("/src/none"))?);
+                Ok(())
+            })
+            .unwrap();
+
+        // 3. Zero-decode assertions for `has_any_pending_outbound` and `has_unsettled_journal_overlap`.
+        let before = store.pending_outbound_decode_count();
+        assert!(store.has_any_pending_outbound(&ck).unwrap());
+        assert!(store.has_any_pending_outbound(&other_ck).unwrap());
+        assert!(!store.has_any_pending_outbound(&CheckoutId::new("ck3")).unwrap());
+
+        // Descendant delete under prefix `/src/del_dir` overlaps `/src/del_dir` (even though cover is false!).
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/del_dir")).unwrap());
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/src/del_dir")).unwrap());
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/src/del_dir/sub")).unwrap());
+        assert!(!store.has_unsettled_journal_overlap(&ck, &p("/src/del_dir2")).unwrap());
+
+        // Ancestor delete `/src/anc_del` overlaps `/src/anc_del/child/grandchild`.
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/src/anc_del/child/grandchild")).unwrap());
+        assert!(!store.has_unsettled_journal_overlap(&ck, &p("/src/anc_del2")).unwrap());
+
+        // Descendant rename-from `/src/old_a/deep` and descendant rename-to `/src/new_a/deep`.
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/old_a")).unwrap());
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/src/old_a")).unwrap());
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/new_a")).unwrap());
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/src/new_a")).unwrap());
+        assert!(!store.has_unsettled_journal_overlap(&ck, &p("/src/new_a2")).unwrap());
+
+        // Ancestor rename-from `/src/old_dir` and ancestor rename-to `/src/new_dir`.
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/src/old_dir/x/y")).unwrap());
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/src/new_dir/x/y")).unwrap());
+
+        // Root `/` overlaps everything in `ck`, and `other_ck` is isolated.
+        assert!(store.has_unsettled_journal_overlap(&ck, &p("/")).unwrap());
+        assert!(!store.has_unsettled_journal_overlap(&other_ck, &p("/src/del_dir")).unwrap());
+        assert_eq!(
+            store.pending_outbound_decode_count() - before,
+            0,
+            "has_any_pending_outbound and has_unsettled_journal_overlap must perform 0 decodes"
+        );
+
+        // 4. Targeted collection decodes ONLY the overlapping rows and deduplicates by key_path.
+        //    (a) Descendant delete under `/src/del_dir` (must NOT match `/src/del_dir-dash/x`).
+        let before = store.pending_outbound_decode_count();
+        let rows = store
+            .collect_overlapping_pending_outbound(&ck, &[&p("/src/del_dir")])
+            .unwrap();
+        let keys: Vec<_> = rows.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(keys, vec![p("/src/del_dir/sub/leaf")]);
+        assert_eq!(store.pending_outbound_decode_count() - before, 1);
+
+        //    (b) Descendant rename-dest under `/src/new_a` (must resolve `from_path = /src/old_a/deep`
+        //        and must NOT match `/src/new_a-dash/x`).
+        let before = store.pending_outbound_decode_count();
+        let rows = store
+            .collect_overlapping_pending_outbound(&ck, &[&p("/src/new_a")])
+            .unwrap();
+        let keys: Vec<_> = rows.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(keys, vec![p("/src/old_a/deep")]);
+        assert_eq!(store.pending_outbound_decode_count() - before, 1);
+
+        //    (c) Ancestor rename-dest `/src/new_dir/sub/file` + ancestor delete `/src/anc_del/sub`
+        //        + duplicate overlapping path `/src/old_dir/child` (deduplicates `/src/old_dir`!).
+        let before = store.pending_outbound_decode_count();
+        let rows = store
+            .collect_overlapping_pending_outbound(
+                &ck,
+                &[
+                    &p("/src/new_dir/sub/file"),
+                    &p("/src/anc_del/sub"),
+                    &p("/src/old_dir/child"),
+                ],
+            )
+            .unwrap();
+        let mut keys: Vec<_> = rows.iter().map(|(k, _)| k.clone()).collect();
+        keys.sort();
+        assert_eq!(keys, vec![p("/src/anc_del"), p("/src/old_dir")]);
+        assert_eq!(
+            store.pending_outbound_decode_count() - before,
+            2,
+            "targeted collection must decode each overlapping row at most once and skip unrelated rows"
+        );
+
+        //    (d) Non-overlapping path decodes 0 rows.
+        let before = store.pending_outbound_decode_count();
+        assert!(
+            store
+                .collect_overlapping_pending_outbound(&ck, &[&p("/src/clean")])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.pending_outbound_decode_count() - before, 0);
     }
 }

@@ -243,12 +243,13 @@ impl Slave {
     pub(super) fn on_subscribe_ack(&mut self) -> Result<Reply, SlaveError> {
         self.persist_in_flight_obligations(None)?;
         self.subscribed = true;
-        self.outbound.clear_all();
+        self.outbound.clear_session();
         self.invalidate_all_hashes();
         let ids = self.sorted_checkout_ids();
         let mut batch = PlannedBatch::default();
         let res = (|| -> Result<Vec<String>, SlaveError> {
-            if self.restore_pending_outbound_into(&mut batch)? {
+            let restored = self.restore_pending_outbound_into(&mut batch)?;
+            if restored || !self.outbound.rename_hints.is_empty() {
                 self.pump_outbound_batch_into(None, &mut batch)?;
             }
             for id in &ids {
@@ -323,9 +324,35 @@ impl Slave {
         path: CanonicalPath,
         matched: bool,
     ) -> Result<Reply, SlaveError> {
-        let (_ck, central) = self.checkout_id_central(checkout_id)?;
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
         if matched {
-            return Ok(Reply::Send(Vec::new()));
+            if !self
+                .store
+                .has_any_pending_outbound(&ck)
+                .map_err(SlaveError::index)?
+            {
+                return Ok(Reply::Send(Vec::new()));
+            }
+            let mut batch = PlannedBatch::default();
+            let res = (|| -> Result<(), SlaveError> {
+                let entries = self
+                    .store
+                    .list_pending_outbound(&ck)
+                    .map_err(SlaveError::index)?;
+                let scheduled =
+                    self.restore_pending_entries_into(checkout_id, entries, &mut batch)?;
+                if scheduled {
+                    self.pump_outbound_batch_into(None, &mut batch)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = res {
+                self.rollback_planned_batch(batch);
+                return Err(err);
+            }
+            let plan = self.publish_planned_batch(batch)?;
+            self.pending_hash.extend(plan.hash);
+            return Ok(Reply::Send(plan.send));
         }
         if let Some(msgs) = self.handle_recovery_root_ack_mismatch(checkout_id, &path)? {
             return Ok(Reply::Send(msgs));
@@ -711,10 +738,15 @@ impl Slave {
                             continue;
                         }
                         if self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
-                            && self
-                                .store
-                                .has_unsettled_journal_cover(&ck, &path)
-                                .map_err(SlaveError::index)?
+                            && if found.is_dir() {
+                                self.store
+                                    .has_unsettled_journal_cover(&ck, &path)
+                                    .map_err(SlaveError::index)?
+                            } else {
+                                self.store
+                                    .has_unsettled_journal_overlap(&ck, &path)
+                                    .map_err(SlaveError::index)?
+                            }
                         {
                             if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
                                 walk.found.remove(&path);
@@ -791,7 +823,7 @@ impl Slave {
                             if self.outbound_mode(id, path) == OutboundMode::Steady
                                 && self
                                     .store
-                                    .has_unsettled_journal_cover(&ck, path)
+                                    .has_unsettled_journal_overlap(&ck, path)
                                     .map_err(SlaveError::index)?
                             {
                                 if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {

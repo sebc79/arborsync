@@ -16,7 +16,7 @@ use crate::storage::{
 use crate::watch::LocalEvent;
 
 use super::operations::{ClaimHandle, ClaimId, ClaimOp, DirCasBasis, LockKind};
-use super::outbound::{DirtyMode, PersistedCoverage, RenameHint, StageMode};
+use super::outbound::{Admission, DirtyMode, OutboundFootprint, PersistedCoverage, RenameHint, StageMode};
 use super::recovery::OutboundMode;
 use super::{CheckoutFs, Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -400,18 +400,13 @@ impl Slave {
                             current_in_progress = None;
                             continue;
                         }
-                        if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
-                            self.outbound
-                                .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
-                            self.finish_rescan_hash(&id, &path, None);
-                            current_in_progress = None;
-                            continue;
-                        }
-                        if self.outbound_mode(&id, &path) == OutboundMode::Steady
-                            && self
-                                .store
-                                .has_unsettled_journal_cover(&ck_id, &path)
-                                .map_err(SlaveError::index)?
+                        let footprint = if found.is_dir() {
+                            OutboundFootprint::Entry(&path)
+                        } else {
+                            OutboundFootprint::Subtree(&path)
+                        };
+                        if self.admit_outbound_footprint_into(&id, &ck_id, footprint, batch)?
+                            == Admission::Blocked
                         {
                             if found.is_file() {
                                 unverified.mark(ck_id, path.clone());
@@ -1840,7 +1835,7 @@ impl Slave {
                     {
                         continue;
                     }
-                    if self.outbound.has_subtree_rename_or_delete(checkout_id, path) {
+                    if self.outbound.has_active_structural_cover(checkout_id, path) {
                         continue;
                     }
                     valid_deletes.push(pending);
@@ -1859,10 +1854,10 @@ impl Slave {
                     }
                     if self
                         .outbound
-                        .has_subtree_rename_or_delete(checkout_id, pending.from())
+                        .has_active_structural_cover(checkout_id, pending.from())
                         || self
                             .outbound
-                            .has_subtree_rename_or_delete(checkout_id, pending.to())
+                            .has_active_structural_cover(checkout_id, pending.to())
                     {
                         continue;
                     }
@@ -1874,7 +1869,7 @@ impl Slave {
         valid_deletes.retain(|d| {
             !self
                 .outbound
-                .has_subtree_rename_or_delete(checkout_id, d.path())
+                .has_active_structural_cover(checkout_id, d.path())
         });
         let roots = self.emit_pending_deletes_into(checkout_id, valid_deletes, batch);
         if !roots.is_empty() {
@@ -1923,7 +1918,7 @@ impl Slave {
                         && p.outbound == OutboundMode::Steady
                         && !self
                             .outbound
-                            .has_subtree_rename_or_delete(checkout_id, entry.path())
+                            .has_active_structural_cover(checkout_id, entry.path())
                 })
                 .collect();
             if entries.is_empty() {
