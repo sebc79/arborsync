@@ -19,6 +19,7 @@ use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
 use super::local::{DeferredIndexOp, PlannedBatch};
 use super::operations::LockKind;
 use super::outbound::DirtyMode;
+use super::recovery::OutboundMode;
 use super::{RemoveOutcome, Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,6 +710,17 @@ impl Slave {
                             }
                             continue;
                         }
+                        if self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
+                            && self
+                                .store
+                                .has_pending_outbound_covering(&ck, &path)
+                                .map_err(SlaveError::index)?
+                        {
+                            if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                                walk.found.remove(&path);
+                            }
+                            continue;
+                        }
                         if found.is_file() && self.is_unresolved(checkout_id, &path)? {
                             if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
                                 walk.found.remove(&path);
@@ -771,6 +783,17 @@ impl Slave {
                             {
                                 self.outbound
                                     .mark_dirty(id, path.clone(), DirtyMode::RECONCILE);
+                                if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                                    walk.awaiting_hash.remove(path);
+                                }
+                                continue;
+                            }
+                            if self.outbound_mode(id, path) == OutboundMode::Steady
+                                && self
+                                    .store
+                                    .has_pending_outbound_covering(&ck, path)
+                                    .map_err(SlaveError::index)?
+                            {
                                 if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
                                     walk.awaiting_hash.remove(path);
                                 }

@@ -24,15 +24,16 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, JournalPosition, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-    TransferResult,
+    CheckoutRef, JournalPosition, OperationId, ProtocolMessage, TransferFailure, TransferId,
+    TransferOutcome, TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{
-    CheckoutId, DurableOutboundOp, IndexedMeta, PendingDelete, RedbStorage, RedbStoreError,
-    SubtreeFallback, VerificationPolicy, VerificationReceipt, VerificationScopes,
+    CheckoutId, DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, IndexedMeta,
+    PendingDelete, PendingDeleteSpec, PendingRename, RedbStorage, RedbStoreError, SubtreeFallback,
+    VerificationPolicy, VerificationReceipt, VerificationScopes,
 };
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
@@ -801,7 +802,7 @@ impl Slave {
         let should_emit = force
             || legacy_just_settled
             || match prev {
-                None => settled_seq >= OP_WATERMARK_BATCH,
+                None | Some((0, _, _)) => settled_seq >= OP_WATERMARK_BATCH,
                 Some((pg, ps, _)) => {
                     pg != generation || settled_seq.saturating_sub(ps) >= OP_WATERMARK_BATCH
                 }
@@ -1869,44 +1870,105 @@ impl Slave {
                                 .map(|m| m.file_type().is_dir())
                                 .unwrap_or(false);
                             if from_gone && to_is_dir {
-                                let retry_id = self.alloc_transfer_id();
-                                let retry_claim = self.outbound.record_rename(
-                                    retry_id,
-                                    *op_id,
-                                    &checkout_id,
-                                    from.clone(),
-                                    to.clone(),
-                                    file_node(to_new),
-                                    Some((
-                                        DirCasBasis {
-                                            basis: new_basis,
-                                            mode: prev.mode,
-                                            retried: true,
-                                        },
-                                        to_new.clone(),
-                                    )),
-                                );
-                                let mut batch = PlannedBatch::default();
-                                batch.push_claim(retry_claim);
-                                batch.plan.send.push(ProtocolMessage::Rename {
-                                    transfer_id: retry_id,
-                                    op_id: Some(*op_id),
-                                    checkout_id,
-                                    from: from.clone(),
-                                    to: to.clone(),
-                                    from_basis: new_basis,
-                                    to_new: to_new.clone(),
-                                });
-                                match self.pump_outbound_batch(None) {
-                                    Ok(pumped) => {
-                                        batch.extend_from(pumped);
-                                        let plan = self.publish_planned_batch(batch)?;
-                                        self.pending_hash.extend(plan.hash);
-                                        return Ok(SlaveStep::Reply(Reply::Send(plan.send)));
-                                    }
-                                    Err(err) => {
-                                        self.rollback_planned_batch(batch);
-                                        return Err(err);
+                                let ck = self.checkout(&checkout_id)?.id.clone();
+                                let (retry_op, updated_seq) = self
+                                    .store
+                                    .write_batch(|tx| {
+                                        match tx.get_pending_outbound(&ck, from)? {
+                                            Some(DurableOutboundOp::Rename(existing))
+                                                if existing.op_id() == *op_id =>
+                                            {
+                                                if existing.retried() {
+                                                    return Ok((None, None));
+                                                }
+                                                let new_pos = tx.alloc_journal_position(&ck)?;
+                                                let Some(retry_op) =
+                                                    existing.retry_with_basis(new_pos, new_basis)
+                                                else {
+                                                    return Ok((None, None));
+                                                };
+                                                tx.settle_pending_rename(&ck, from, *op_id)?;
+                                                tx.put_pending_outbound(
+                                                    &ck,
+                                                    &DurableOutboundOp::Rename(retry_op.clone()),
+                                                )?;
+                                                let seq = tx.outbound_op_seq(&ck)?;
+                                                Ok((Some(retry_op), seq))
+                                            }
+                                            Some(_) => Ok((None, None)),
+                                            None => {
+                                                let new_pos = tx.alloc_journal_position(&ck)?;
+                                                let fallback = SubtreeFallback::Complete(vec![
+                                                    PendingDeleteSpec::new(
+                                                        from.clone(),
+                                                        DurableDeleteBasis::Directory {
+                                                            basis: new_basis,
+                                                            mode: prev.mode,
+                                                            retried: false,
+                                                        },
+                                                    ),
+                                                ]);
+                                                let retry_op = PendingRename::subtree_with_identity(
+                                                    OperationId::Positioned(new_pos),
+                                                    new_pos,
+                                                    from.clone(),
+                                                    to.clone(),
+                                                    new_basis,
+                                                    prev.mode,
+                                                    ImmutableRenamePayload::new(to_new.clone()),
+                                                    fallback,
+                                                    true,
+                                                );
+                                                let seq = tx.outbound_op_seq(&ck)?;
+                                                Ok((retry_op, seq))
+                                            }
+                                        }
+                                    })
+                                    .map_err(SlaveError::index)?;
+                                if let Some(seq) = updated_seq {
+                                    self.sync_checkout_op_seq(&checkout_id, seq);
+                                }
+                                if let Some(retry_op) = retry_op {
+                                    let retry_id = self.alloc_transfer_id();
+                                    let retry_claim = self.outbound.record_rename(
+                                        retry_id,
+                                        retry_op.op_id(),
+                                        &checkout_id,
+                                        from.clone(),
+                                        to.clone(),
+                                        retry_op.expected_to_node(),
+                                        Some((
+                                            DirCasBasis {
+                                                basis: new_basis,
+                                                mode: prev.mode,
+                                                retried: true,
+                                            },
+                                            retry_op.to_payload().to_wire_metadata(),
+                                        )),
+                                    );
+                                    let mut batch = PlannedBatch::default();
+                                    batch.push_claim(retry_claim);
+                                    batch
+                                        .plan
+                                        .send
+                                        .push(retry_op.to_wire_message(retry_id, &checkout_id));
+                                    match self.pump_outbound_batch(None) {
+                                        Ok(pumped) => {
+                                            batch.extend_from(pumped);
+                                            let plan = self.publish_planned_batch(batch)?;
+                                            self.pending_hash.extend(plan.hash);
+                                            let mut out = plan.send;
+                                            if let Some(wm) =
+                                                self.maybe_emit_op_watermark(&checkout_id, false)?
+                                            {
+                                                out.push(wm);
+                                            }
+                                            return Ok(SlaveStep::Reply(Reply::Send(out)));
+                                        }
+                                        Err(err) => {
+                                            self.rollback_planned_batch(batch);
+                                            return Err(err);
+                                        }
                                     }
                                 }
                             }
@@ -2129,27 +2191,74 @@ impl Slave {
                     ) {
                         let host = self.host_for(&checkout_id, &target_path)?;
                         if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                            let retry_id = self.alloc_transfer_id();
-                            self.outbound.record_delete_dir_retry(
-                                retry_id,
-                                &checkout_id,
-                                target_path.clone(),
-                                *op_id,
-                                DirCasBasis {
-                                    basis: new_basis,
-                                    mode: prev.mode,
-                                    retried: true,
-                                },
-                            );
-                            let mut msgs = vec![ProtocolMessage::Delete {
-                                transfer_id: retry_id,
-                                op_id: Some(*op_id),
-                                checkout_id,
-                                path: target_path,
-                                basis: new_basis,
-                            }];
-                            msgs.extend(self.pump_outbound_to_pending()?);
-                            return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                            let ck = self.checkout(&checkout_id)?.id.clone();
+                            let (retry_op, updated_seq) = self
+                                .store
+                                .write_batch(|tx| {
+                                    match tx.get_pending_outbound(&ck, &target_path)? {
+                                        Some(DurableOutboundOp::Delete(existing))
+                                            if existing.op_id() == *op_id =>
+                                        {
+                                            if existing.basis().retried() {
+                                                return Ok((None, None));
+                                            }
+                                            let new_pos = tx.alloc_journal_position(&ck)?;
+                                            let Some(retry_op) =
+                                                existing.retry_with_basis(new_pos, new_basis)
+                                            else {
+                                                return Ok((None, None));
+                                            };
+                                            tx.settle_pending_delete(&ck, &target_path, *op_id)?;
+                                            tx.put_pending_outbound(
+                                                &ck,
+                                                &DurableOutboundOp::Delete(retry_op.clone()),
+                                            )?;
+                                            let seq = tx.outbound_op_seq(&ck)?;
+                                            Ok((Some(retry_op), seq))
+                                        }
+                                        Some(_) => Ok((None, None)),
+                                        None => {
+                                            let new_pos = tx.alloc_journal_position(&ck)?;
+                                            let retry_op = PendingDelete::new(
+                                                new_pos,
+                                                target_path.clone(),
+                                                DurableDeleteBasis::Directory {
+                                                    basis: new_basis,
+                                                    mode: prev.mode,
+                                                    retried: true,
+                                                },
+                                            );
+                                            let seq = tx.outbound_op_seq(&ck)?;
+                                            Ok((Some(retry_op), seq))
+                                        }
+                                    }
+                                })
+                                .map_err(SlaveError::index)?;
+                            if let Some(seq) = updated_seq {
+                                self.sync_checkout_op_seq(&checkout_id, seq);
+                            }
+                            if let Some(retry_op) = retry_op {
+                                let retry_id = self.alloc_transfer_id();
+                                self.outbound.record_delete_dir_retry(
+                                    retry_id,
+                                    &checkout_id,
+                                    target_path.clone(),
+                                    retry_op.op_id(),
+                                    DirCasBasis {
+                                        basis: new_basis,
+                                        mode: prev.mode,
+                                        retried: true,
+                                    },
+                                );
+                                let mut msgs = vec![retry_op.to_wire_message(retry_id, &checkout_id)];
+                                msgs.extend(self.pump_outbound_to_pending()?);
+                                if let Some(wm) =
+                                    self.maybe_emit_op_watermark(&checkout_id, false)?
+                                {
+                                    msgs.push(wm);
+                                }
+                                return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                            }
                         }
                     }
                 }

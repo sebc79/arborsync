@@ -8,7 +8,7 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
-use crate::protocol::{OperationId, ProtocolMessage, TransferFailure, TransferId};
+use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::storage::{
     DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDeleteSpec,
     PendingRename,
@@ -276,49 +276,37 @@ impl Slave {
         Ok(ApplyRenameOutcome::Applied)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit_rename_into(
+    pub(super) fn emit_pending_rename_into(
         &mut self,
         checkout_id: &str,
-        op_id: OperationId,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_basis: FileNode,
-        from_dir_mode: Option<u32>,
-        retried: bool,
-        to_new: FileMetadata,
+        pending: &PendingRename,
         batch: &mut PlannedBatch,
     ) {
-        let from_dir = from_dir_mode.map(|mode| {
+        let from_dir = pending.from_dir_mode().map(|mode| {
             (
                 DirCasBasis {
-                    basis: from_basis,
+                    basis: pending.from_basis(),
                     mode,
-                    retried,
+                    retried: pending.retried(),
                 },
-                to_new.clone(),
+                pending.to_payload().to_wire_metadata(),
             )
         });
         let transfer_id = self.alloc_transfer_id();
         let claim_id = self.outbound.record_rename(
             transfer_id,
-            op_id,
+            pending.op_id(),
             checkout_id,
-            from.clone(),
-            to.clone(),
-            file_node(&to_new),
+            pending.from().clone(),
+            pending.to().clone(),
+            pending.expected_to_node(),
             from_dir,
         );
         batch.push_claim(claim_id);
-        batch.plan.send.push(ProtocolMessage::Rename {
-            transfer_id,
-            op_id: Some(op_id),
-            checkout_id: checkout_id.into(),
-            from,
-            to,
-            from_basis,
-            to_new,
-        });
+        batch
+            .plan
+            .send
+            .push(pending.to_wire_message(transfer_id, checkout_id));
     }
 
     /// Replay a durable [`PendingRename`] with its exact immutable wire payload
@@ -338,23 +326,12 @@ impl Slave {
         let (ck, central) = self.checkout_id_central(checkout_id)?;
         let from = pending.from().clone();
         let to = pending.to().clone();
-        let to_new = pending.to_payload().to_wire_metadata();
-        let is_dir = to_new.is_dir();
-        let is_file = to_new.is_file();
+        let is_dir = pending.to_payload().kind() == crate::meta::EntryKind::Dir;
+        let is_file = pending.to_payload().kind() == crate::meta::EntryKind::File;
         let from_host = self.host_for(checkout_id, &from)?;
         let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
 
-        self.emit_rename_into(
-            checkout_id,
-            pending.op_id(),
-            from.clone(),
-            to.clone(),
-            pending.from_basis(),
-            pending.from_dir_mode(),
-            pending.retried(),
-            to_new,
-            batch,
-        );
+        self.emit_pending_rename_into(checkout_id, &pending, batch);
         batch.push_deferred_index(DeferredIndexOp::CertifySubtree {
             checkout_id: checkout_id.into(),
             ck,
@@ -472,7 +449,6 @@ impl Slave {
         let ck = self.checkout(checkout_id)?.id.clone();
         let from_dir_mode = from_prev.is_dir().then(|| from_prev.mode());
         let position = self.alloc_journal_position(checkout_id)?;
-        let op_id = OperationId::from_position(position);
         let to_payload = ImmutableRenamePayload::new(found.clone());
         let durable_rename = if let Some(mode) = from_dir_mode {
             let mut source_deletes = Vec::new();
@@ -526,17 +502,11 @@ impl Slave {
         } else {
             PendingRename::leaf(position, from.clone(), to.clone(), from_basis, to_payload)
         };
-        self.emit_rename_into(
-            checkout_id,
-            durable_rename.as_ref().map_or(op_id, PendingRename::op_id),
-            from.clone(),
-            to.clone(),
-            from_basis,
-            from_dir_mode,
-            false,
-            found.clone(),
-            batch,
-        );
+        let Some(durable_rename) = durable_rename else {
+            self.schedule_rename_rediscovery(checkout_id, [from, to]);
+            return Ok(());
+        };
+        self.emit_pending_rename_into(checkout_id, &durable_rename, batch);
         batch.push_deferred_index(DeferredIndexOp::Rename {
             checkout_id: checkout_id.into(),
             ck,
@@ -544,7 +514,7 @@ impl Slave {
             to,
             found,
             from_present,
-            durable_rename: durable_rename.map(Box::new),
+            durable_rename: Box::new(durable_rename),
         });
         Ok(())
     }

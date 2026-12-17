@@ -2301,6 +2301,16 @@ impl RedbStorage {
         self.begin_read()?.range_pending_outbound(ck, prefix)
     }
 
+    /// True if `path` or any of its ancestors has a pending outbound entry in
+    /// `PENDING_OUTBOUND`. Performs key-existence lookups only (zero value decodes).
+    pub fn has_pending_outbound_covering(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        self.begin_read()?.has_pending_outbound_covering(ck, path)
+    }
+
     /// Settle a pending delete at `(ck, path)` if and only if the stored row is
     /// `DurableOutboundOp::Delete(d)` AND `d.op_id() == expected_op_id`.
     /// Short-circuits with 0 write transactions when absent, when a different op
@@ -3381,6 +3391,29 @@ impl RedbReadTxn {
         has_any_in_prefix(table, ck, prefix)
     }
 
+    /// True if `path` or any of its ancestors has a pending outbound entry in
+    /// `PENDING_OUTBOUND`. Performs key-existence lookups only (zero value decodes).
+    pub fn has_pending_outbound_covering(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        let Some(table) = self.pending_outbound_table()? else {
+            return Ok(false);
+        };
+        let key = storage_key(ck, path);
+        if table.get(key.as_slice())?.is_some() {
+            return Ok(true);
+        }
+        for ancestor in path.ancestors() {
+            let anc_key = storage_key(ck, &ancestor);
+            if table.get(anc_key.as_slice())?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn outbound_op_seq(
         &self,
         ck: &CheckoutId,
@@ -4252,11 +4285,13 @@ impl<'txn> RedbWriteBatch<'txn> {
         path: &CanonicalPath,
         expected_op_id: OperationId,
     ) -> Result<(), RedbStoreError> {
-        if matches!(
-            self.get_pending_outbound(ck, path)?,
-            Some(DurableOutboundOp::Delete(ref del)) if del.op_id() == expected_op_id
-        ) {
-            self.cancel_pending_exact(ck, path)?;
+        let Some(op) = self.get_pending_outbound(ck, path)? else {
+            return Ok(());
+        };
+        if matches!(op, DurableOutboundOp::Delete(ref del) if del.op_id() == expected_op_id) {
+            let key = storage_key(ck, path);
+            self.pending_outbound_table()?.remove(key.as_slice())?;
+            remove_pending_outbound_seq_entries(self.pending_outbound_seq_table()?, ck, &op)?;
         }
         Ok(())
     }
@@ -4269,11 +4304,13 @@ impl<'txn> RedbWriteBatch<'txn> {
         from: &CanonicalPath,
         expected_op_id: OperationId,
     ) -> Result<(), RedbStoreError> {
-        if matches!(
-            self.get_pending_outbound(ck, from)?,
-            Some(DurableOutboundOp::Rename(ref ren)) if ren.op_id() == expected_op_id
-        ) {
-            self.cancel_pending_exact(ck, from)?;
+        let Some(op) = self.get_pending_outbound(ck, from)? else {
+            return Ok(());
+        };
+        if matches!(op, DurableOutboundOp::Rename(ref ren) if ren.op_id() == expected_op_id) {
+            let key = storage_key(ck, from);
+            self.pending_outbound_table()?.remove(key.as_slice())?;
+            remove_pending_outbound_seq_entries(self.pending_outbound_seq_table()?, ck, &op)?;
         }
         Ok(())
     }

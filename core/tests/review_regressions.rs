@@ -18640,3 +18640,866 @@ fn intervening_step_after_dropped_apply_meta_job_preserves_needs_pump() {
         "reap_dead_inbound_meta() must pump after dropped ApplyMetaOutcome + intervening RootAck: {pumped_y:?}"
     );
 }
+
+/// Round 23 Finding 1: Upgrading an on-disk ASPO v2 Slave DB and ASCO v1 Master
+/// DB for a committed rename `/src/x -> /src/y` whose ACK was lost must preserve
+/// the 16-byte `OperationId::Legacy` identity across both upgrades, report
+/// `CheckoutRef.legacy_ops_settled == false` on `Subscribe` so Master retains
+/// its migrated `0x03` legacy row, replay `Accepted(Some(to_node))` without
+/// resurrecting `/src/x`, and emit `OpWatermark { legacy_ops_settled: true }` on
+/// settlement so Master reclaims the `0x03` legacy ledger row.
+#[test]
+fn upgraded_aspo_v2_slave_and_asco_v1_master_preserve_rename_identity_and_reclaim_legacy() {
+    use arborsync_core::{
+        CanonicalPath, CommittedOpOutcome, DurableOutboundOp, FileNode, OperationId, RenameEvidence,
+        master::Reply as MasterReply,
+        protocol::CheckoutRef,
+        storage::{CheckoutId, RedbStorage},
+    };
+    use redb::{Database, ReadableTable, TableDefinition};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyLeafRenameV2 {
+        op_id: [u8; 16],
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        expected_to_node: FileNode,
+        evidence: RenameEvidence,
+    }
+
+    #[derive(Serialize)]
+    enum LegacyPendingOutboundV2 {
+        #[allow(dead_code)]
+        Delete(()),
+        LeafRename(LegacyLeafRenameV2),
+    }
+
+    #[derive(Serialize)]
+    struct LegacyAscoV1 {
+        seq: u64,
+        outcome: CommittedOpOutcome,
+    }
+
+    const SCHEMA_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("schema_meta");
+    const PENDING_OUTBOUND: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pending_outbound");
+    const PENDING_OUTBOUND_SEQ: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("pending_outbound_seq");
+    const COMMITTED_OPERATIONS: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new("committed_operations");
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    let local = s.add_checkout("dev-alice", "src");
+    let slave_db_path = s.slave_db("dev-alice");
+    let master_db_path = s.master_db();
+    let ck = CheckoutId::new("src");
+    let legacy_raw_id = [0x42u8; 16];
+    let legacy_op_id = OperationId::legacy(legacy_raw_id).unwrap();
+    let payload = b"round23-legacy-rename-payload";
+
+    // Step 1: Create initial synced state `/src/x`, rename `/src/x -> /src/y` on
+    // Slave, commit the rename on Master, and drop the ACK before Slave sees it.
+    let (from_basis, committed_to_node, to_meta) = {
+        let (_master_store, mut m) = open_persistent_master(&s, &cfg_path);
+        let slave_store = RedbStorage::open(&slave_db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            slave_store,
+            MemoryContent::new(),
+        );
+        let sub = a.subscribe();
+        let ack = match m.handle(ALICE, sub).unwrap() {
+            MasterReply::Send(msg) => msg,
+            other => panic!("expected SubscribeAck, got {other:?}"),
+        };
+        let _ = a.send(ack);
+        let _ = a.finish_crawl().unwrap();
+
+        let x_meta = m.seed_file(ALICE, "src", "/src/x", payload);
+        a.offer(payload);
+        a.send(announce("src", "/src/x", x_meta.clone(), None));
+        let from_basis = file_node(&x_meta);
+
+        fs::rename(local.join("x"), local.join("y")).unwrap();
+        let out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/x"),
+                    to: p("/src/y"),
+                },
+            )
+            .unwrap();
+        let (rename_msg, to_meta) = match &out[..] {
+            [msg @ ProtocolMessage::Rename { from, to, to_new, .. }]
+                if from == &p("/src/x") && to == &p("/src/y") =>
+            {
+                (msg.clone(), to_new.clone())
+            }
+            other => panic!("expected Rename(/src/x -> /src/y), got {other:?}"),
+        };
+        let committed_to_node = match m.handle(ALICE, rename_msg).unwrap() {
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                path,
+                outcome: TransferOutcome::Accepted(Some(node)),
+                ..
+            })) if path == p("/src/y") => node,
+            other => panic!("expected Master Accepted(Some(node)), got {other:?}"),
+        };
+        assert!(!s.central_exists("src/x"));
+        assert_eq!(fs::read(s.central_root().join("src/y")).unwrap(), payload);
+        (from_basis, committed_to_node, to_meta)
+    };
+
+    // Step 2: Downgrade Slave DB's PENDING_OUTBOUND to on-disk ASPO v2 with
+    // 16-byte `legacy_raw_id`, and downgrade Master DB's COMMITTED_OPERATIONS
+    // to on-disk ASCO v1 (`0x00` row + legacy `0x01`/`0x02` FIFO rows).
+    {
+        let db = Database::open(&slave_db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut schema = txn.open_table(SCHEMA_META).unwrap();
+            schema
+                .insert(
+                    b"pending_outbound_schema_version".as_slice(),
+                    2u16.to_le_bytes().as_slice(),
+                )
+                .unwrap();
+            let _ = schema.remove(b"outbound_op_seq\0src".as_slice()).unwrap();
+        }
+        {
+            let mut pending = txn.open_table(PENDING_OUTBOUND).unwrap();
+            let existing: Vec<Vec<u8>> = pending
+                .iter()
+                .unwrap()
+                .map(|r| r.unwrap().0.value().to_vec())
+                .collect();
+            for key in existing {
+                pending.remove(key.as_slice()).unwrap();
+            }
+            let mut key = b"src".to_vec();
+            key.push(0);
+            key.extend_from_slice(b"/src/x");
+            let mut val = Vec::new();
+            val.extend_from_slice(b"ASPO");
+            val.extend_from_slice(&2u16.to_le_bytes());
+            let body = bincode::serde::encode_to_vec(
+                LegacyPendingOutboundV2::LeafRename(LegacyLeafRenameV2 {
+                    op_id: legacy_raw_id,
+                    from: p("/src/x"),
+                    to: p("/src/y"),
+                    from_basis,
+                    expected_to_node: committed_to_node,
+                    evidence: RenameEvidence::from_metadata(&to_meta),
+                }),
+                bincode::config::standard(),
+            )
+            .unwrap();
+            val.extend_from_slice(&body);
+            pending.insert(key.as_slice(), val.as_slice()).unwrap();
+        }
+        {
+            let mut seq_tbl = txn.open_table(PENDING_OUTBOUND_SEQ).unwrap();
+            let existing: Vec<Vec<u8>> = seq_tbl
+                .iter()
+                .unwrap()
+                .map(|r| r.unwrap().0.value().to_vec())
+                .collect();
+            for key in existing {
+                seq_tbl.remove(key.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+    {
+        let db = Database::open(&master_db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut schema = txn.open_table(SCHEMA_META).unwrap();
+            let _ = schema
+                .remove(b"committed_ops_schema_version".as_slice())
+                .unwrap();
+        }
+        {
+            let mut committed = txn.open_table(COMMITTED_OPERATIONS).unwrap();
+            let existing: Vec<Vec<u8>> = committed
+                .iter()
+                .unwrap()
+                .map(|r| r.unwrap().0.value().to_vec())
+                .collect();
+            for key in existing {
+                committed.remove(key.as_slice()).unwrap();
+            }
+            let mut key = vec![0x00];
+            key.extend_from_slice(b"dev-alice\0src\0");
+            key.extend_from_slice(&legacy_raw_id);
+            let mut val = Vec::new();
+            val.extend_from_slice(b"ASCO");
+            val.extend_from_slice(&1u16.to_le_bytes());
+            let body = bincode::serde::encode_to_vec(
+                LegacyAscoV1 {
+                    seq: 1,
+                    outcome: CommittedOpOutcome::RenameAccepted {
+                        from: p("/src/x"),
+                        to: p("/src/y"),
+                        to_node: committed_to_node,
+                    },
+                },
+                bincode::config::standard(),
+            )
+            .unwrap();
+            val.extend_from_slice(&body);
+            committed.insert(key.as_slice(), val.as_slice()).unwrap();
+            committed
+                .insert(
+                    b"\x01dev-alice\0src\0\0\0\0\0\0\0\0\x01".as_slice(),
+                    legacy_raw_id.as_slice(),
+                )
+                .unwrap();
+            committed
+                .insert(
+                    b"\x02dev-alice\0src".as_slice(),
+                    2u64.to_le_bytes().as_slice(),
+                )
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // Step 3: Reopen both Master and Slave (atomic ASCO v3 and ASPO v4 upgrades),
+    // subscribe, replay legacy Rename, settle, and reclaim legacy ledger entry.
+    {
+        let (master_store, mut m) = open_persistent_master(&s, &cfg_path);
+        assert_eq!(
+            master_store
+                .count_committed_operations("dev-alice", "src")
+                .unwrap(),
+            1,
+            "ASCO v1 row must migrate to 0x03 ASCO v3"
+        );
+        let slave_store = RedbStorage::open(&slave_db_path).unwrap();
+        assert!(matches!(
+            slave_store.get_pending_outbound(&ck, &p("/src/x")).unwrap(),
+            Some(DurableOutboundOp::Rename(ref ren)) if ren.op_id() == legacy_op_id
+        ));
+
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            slave_store.clone(),
+            MemoryContent::new(),
+        );
+        let sub = a.subscribe();
+        assert!(
+            matches!(
+                &sub,
+                ProtocolMessage::Subscribe { checkouts, .. }
+                    if matches!(
+                        &checkouts[..],
+                        [CheckoutRef { id, legacy_ops_settled: false, .. }] if id == "src"
+                    )
+            ),
+            "Subscribe must advertise legacy_ops_settled == false while legacy op is pending: {sub:?}"
+        );
+        let sub_ack = match m.handle(ALICE, sub).unwrap() {
+            MasterReply::Send(msg @ ProtocolMessage::SubscribeAck { .. }) => msg,
+            other => panic!("expected SubscribeAck, got {other:?}"),
+        };
+        assert_eq!(
+            master_store
+                .count_committed_operations("dev-alice", "src")
+                .unwrap(),
+            1,
+            "Master MUST retain migrated 0x03 legacy row while legacy_ops_settled == false"
+        );
+
+        let mut reconnect_msgs = a.send(sub_ack);
+        reconnect_msgs.extend(a.finish_crawl().unwrap());
+        let replayed_rename = reconnect_msgs
+            .iter()
+            .find(|msg| {
+                matches!(
+                    msg,
+                    ProtocolMessage::Rename { op_id, from, to, .. }
+                        if *op_id == Some(legacy_op_id)
+                            && from == &p("/src/x")
+                            && to == &p("/src/y")
+                )
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("expected replayed legacy Rename({legacy_op_id:?}): {reconnect_msgs:?}")
+            });
+
+        let master_accept = match m.handle(ALICE, replayed_rename).unwrap() {
+            MasterReply::Send(msg) => {
+                assert!(matches!(
+                    &msg,
+                    ProtocolMessage::TransferResult(TransferResult {
+                        path,
+                        outcome: TransferOutcome::Accepted(Some(got)),
+                        ..
+                    }) if *path == p("/src/y") && *got == committed_to_node
+                ));
+                msg
+            }
+            other => panic!("expected Master Accepted(Some(committed_to_node)), got {other:?}"),
+        };
+
+        let follow_up = a.send_and_drain(master_accept);
+        let watermark = follow_up
+            .iter()
+            .find(|msg| {
+                matches!(
+                    msg,
+                    ProtocolMessage::OpWatermark {
+                        checkout_id,
+                        legacy_ops_settled: true,
+                        ..
+                    } if checkout_id == "src"
+                )
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("expected OpWatermark(legacy_ops_settled: true) after settling legacy op: {follow_up:?}")
+            });
+
+        assert!(matches!(
+            m.handle(ALICE, watermark).unwrap(),
+            MasterReply::Quiet
+        ));
+        assert_eq!(
+            master_store
+                .count_committed_operations("dev-alice", "src")
+                .unwrap(),
+            0,
+            "Master must reclaim 0x03 legacy row once OpWatermark reports legacy_ops_settled == true"
+        );
+        assert!(!s.central_exists("src/x"));
+        assert!(!local.join("x").exists());
+        assert_eq!(fs::read(s.central_root().join("src/y")).unwrap(), payload);
+        assert_eq!(fs::read(local.join("y")).unwrap(), payload);
+        assert!(slave_store.list_pending_outbound(&ck).unwrap().is_empty());
+    }
+}
+
+/// Round 23 Finding 2: Recreating `/src/x = new` offline after Master already
+/// committed `Delete(/src/x)` (whose ACK was lost) must replay `Delete(/src/x)`
+/// FIRST on reconnect, settle Master's idempotent `Accepted(None)`, and then
+/// announce `/src/x = new` with `basis: None` without any conflict sidecar.
+#[test]
+fn recreating_file_after_lost_delete_ack_announces_creation_without_conflict() {
+    use arborsync_core::{
+        master::Reply as MasterReply,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    let (_master_store, mut m) = open_persistent_master(&s, &cfg_path);
+    let local = s.add_checkout("dev-alice", "src");
+    let slave_db_path = s.slave_db("dev-alice");
+    let ck = CheckoutId::new("src");
+
+    // Session 1: sync `/src/x = old`, delete `/src/x`, deliver Delete to Master
+    // so Master commits it, then disconnect BEFORE Slave receives Accepted(None).
+    let orig_op_id = {
+        let store = RedbStorage::open(&slave_db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let sub = a.subscribe();
+        let ack = match m.handle(ALICE, sub).unwrap() {
+            MasterReply::Send(msg) => msg,
+            other => panic!("expected SubscribeAck, got {other:?}"),
+        };
+        let _ = a.send(ack);
+        let _ = a.finish_crawl().unwrap();
+
+        let old_meta = m.seed_file(ALICE, "src", "/src/x", b"old");
+        a.offer(b"old");
+        a.send(announce("src", "/src/x", old_meta, None));
+
+        fs::remove_file(local.join("x")).unwrap();
+        let del_msgs = a.note_local("src", LocalEvent::Removed(p("/src/x"))).unwrap();
+        let (del_msg, op_id) = match &del_msgs[..] {
+            [msg @ ProtocolMessage::Delete { path, op_id: Some(op_id), .. }]
+                if path == &p("/src/x") =>
+            {
+                (msg.clone(), *op_id)
+            }
+            other => panic!("expected Delete(/src/x) with op_id, got {other:?}"),
+        };
+        assert!(matches!(
+            m.handle(ALICE, del_msg).unwrap(),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                path,
+                outcome: TransferOutcome::Accepted(None),
+                ..
+            })) if path == p("/src/x")
+        ));
+        assert!(!s.central_exists("src/x"));
+        assert!(store.get_pending_outbound(&ck, &p("/src/x")).unwrap().is_some());
+        op_id
+    };
+
+    // Offline: recreate `/src/x = new` on disk.
+    fs::write(local.join("x"), b"new").unwrap();
+
+    // Session 2: reopen Slave, verify pre-SubscribeAck rescan does NOT cancel
+    // PendingDelete(/src/x), then reconnect -> Slave replays Delete(/src/x)
+    // FIRST -> Master returns Accepted(None) -> Slave emits FileAnnounce(x, new, None).
+    {
+        let store = RedbStorage::open(&slave_db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+
+        let _ = a.rescan("src").unwrap();
+        assert!(
+            store.get_pending_outbound(&ck, &p("/src/x")).unwrap().is_some(),
+            "offline rescan before SubscribeAck must not prematurely cancel PendingDelete(/src/x)"
+        );
+
+        let sub = a.subscribe();
+        let sub_ack = match m.handle(ALICE, sub).unwrap() {
+            MasterReply::Send(msg) => msg,
+            other => panic!("expected SubscribeAck, got {other:?}"),
+        };
+        let mut reconnect_msgs = a.send(sub_ack);
+        reconnect_msgs.extend(a.finish_crawl().unwrap());
+
+        assert!(
+            !reconnect_msgs.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/x")
+            )),
+            "FileAnnounce(/src/x) must be blocked behind replayed Delete(/src/x): {reconnect_msgs:?}"
+        );
+        let replayed_delete = reconnect_msgs
+            .iter()
+            .find(|msg| {
+                matches!(
+                    msg,
+                    ProtocolMessage::Delete { path, op_id, .. }
+                        if path == &p("/src/x") && *op_id == Some(orig_op_id)
+                )
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("expected replayed Delete(/src/x, {orig_op_id:?}): {reconnect_msgs:?}")
+            });
+
+        let master_accept = match m.handle(ALICE, replayed_delete).unwrap() {
+            MasterReply::Send(msg) => {
+                assert!(matches!(
+                    &msg,
+                    ProtocolMessage::TransferResult(TransferResult {
+                        path,
+                        outcome: TransferOutcome::Accepted(None),
+                        ..
+                    }) if *path == p("/src/x")
+                ));
+                msg
+            }
+            other => panic!("expected Master idempotent Accepted(None), got {other:?}"),
+        };
+
+        let follow_up = a.send_and_drain(master_accept);
+        assert!(
+            follow_up.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p("/src/x")
+                        && new.content_hash() == hash_bytes(b"new")
+                        && basis.is_none()
+            )),
+            "post-settlement FORCED_SUBTREE must emit FileAnnounce(/src/x, new, basis=None): {follow_up:?}"
+        );
+
+        m.offer(b"new");
+        let results = deliver_slave_msgs_to_master(&mut m, ALICE, &mut a, follow_up);
+        assert!(results.iter().any(|r| {
+            r.path == p("/src/x") && matches!(r.outcome, TransferOutcome::Accepted(Some(_)))
+        }));
+        assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), b"new");
+        assert_eq!(fs::read(local.join("x")).unwrap(), b"new");
+        let conflicts_dir = local.join(".arborsync-conflicts");
+        assert!(
+            !conflicts_dir.exists()
+                || fs::read_dir(&conflicts_dir).unwrap().next().is_none(),
+            "conflict directory must remain empty"
+        );
+        assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+    }
+}
+
+/// Round 23 Finding 3 (Delete): A directory mtime-drift CAS retry on Delete must
+/// allocate a fresh `OperationId`, persist `(Op B, N2, retried: true)` atomically
+/// in `PENDING_OUTBOUND`, replay `(Op B, N2)` after reopen, and refuse a second
+/// retry on a subsequent mtime-only `CasReject`.
+#[test]
+fn directory_delete_mtime_cas_retry_allocates_fresh_op_id_and_persists_retried_budget() {
+    use arborsync_core::{
+        DurableDeleteBasis, DurableOutboundOp,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+    let ck = CheckoutId::new("src");
+
+    // Session 1: sync `/src/d`, delete `/src/d` (Op A, N1), receive mtime-only
+    // CasReject(N2) -> must retry with Op B != Op A and N2, persisting retried=true.
+    let (op_a, op_b, n1, n2, dir_mode) = {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let d_meta = a.seed_remote_dir("src", "/src/d");
+        let n1 = file_node(&d_meta);
+        let dir_mode = d_meta.mode();
+
+        fs::remove_dir(local.join("d")).unwrap();
+        let out = a.note_local("src", LocalEvent::Removed(p("/src/d"))).unwrap();
+        let (tid_a, op_a) = match &out[..] {
+            [ProtocolMessage::Delete {
+                transfer_id,
+                op_id: Some(op_id),
+                path,
+                basis,
+                ..
+            }] if path == &p("/src/d") && *basis == n1 => (*transfer_id, *op_id),
+            other => panic!("expected Delete(/src/d, N1), got {other:?}"),
+        };
+
+        let dir_n2 = dir_meta_at(MTIME + 10_000_000_000, dir_mode);
+        let n2 = file_node(&dir_n2);
+        assert_ne!(n1, n2);
+
+        let retry_msgs = a.send(cas_reject(tid_a, "src", "/src/d", Some(dir_n2)));
+        let op_b = match &retry_msgs[..] {
+            [ProtocolMessage::Delete {
+                op_id: Some(op_id),
+                path,
+                basis,
+                ..
+            }] if path == &p("/src/d") && *basis == n2 => *op_id,
+            other => panic!("expected retried Delete(/src/d, N2), got {other:?}"),
+        };
+        assert_ne!(op_b, op_a, "dir-mtime CAS retry must allocate a fresh OperationId");
+
+        match store.get_pending_outbound(&ck, &p("/src/d")).unwrap() {
+            Some(DurableOutboundOp::Delete(ref del)) => {
+                assert_eq!(del.op_id(), op_b);
+                assert_eq!(
+                    del.basis(),
+                    DurableDeleteBasis::Directory {
+                        basis: n2,
+                        mode: dir_mode,
+                        retried: true,
+                    }
+                );
+            }
+            other => panic!("expected persisted retried PendingDelete, got {other:?}"),
+        }
+        (op_a, op_b, n1, n2, dir_mode)
+    };
+
+    // Session 2: reopen Slave, reconnect -> must replay (Op B, N2), NOT (Op A, N1),
+    // and a second mtime-only CasReject(N3) must NOT retry a second time.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let mut reconnect_msgs = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        reconnect_msgs.extend(a.finish_crawl().unwrap());
+
+        let tid_replayed = reconnect_msgs
+            .iter()
+            .find_map(|msg| match msg {
+                ProtocolMessage::Delete {
+                    transfer_id,
+                    op_id,
+                    path,
+                    basis,
+                    ..
+                } if path == &p("/src/d") => {
+                    assert_eq!(*op_id, Some(op_b), "reconnect must replay Op B, not Op A ({op_a:?})");
+                    assert_eq!(*basis, n2, "reconnect must replay N2, not N1 ({n1:?})");
+                    Some(*transfer_id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected replayed Delete(/src/d, Op B): {reconnect_msgs:?}"));
+
+        let dir_n3 = dir_meta_at(MTIME + 20_000_000_000, dir_mode);
+        let second_reject = a.send(cas_reject(tid_replayed, "src", "/src/d", Some(dir_n3)));
+        assert!(
+            !second_reject.iter().any(|msg| matches!(msg, ProtocolMessage::Delete { .. })),
+            "persisted retried=true budget must prevent a second retry after reopen: {second_reject:?}"
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/d")).unwrap(),
+            None,
+            "terminal rejection must settle PendingDelete(/src/d)"
+        );
+    }
+}
+
+/// Round 23 Finding 3 (Rename): A directory mtime-drift CAS retry on Rename must
+/// allocate a fresh `OperationId`, persist `(Op B, N2, retried: true)` atomically
+/// in `PENDING_OUTBOUND`, replay `(Op B, N2)` after reopen, and refuse a second
+/// retry on a subsequent mtime-only `CasReject`.
+#[test]
+fn directory_rename_mtime_cas_retry_allocates_fresh_op_id_and_persists_retried_budget() {
+    use arborsync_core::{
+        DurableOutboundOp,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+    let ck = CheckoutId::new("src");
+
+    // Session 1: sync `/src/d`, rename `d -> e` (Op A, N1), receive mtime-only
+    // CasReject(N2) at `/src/d` -> must retry with Op B != Op A and N2, persisting retried=true.
+    let (op_a, op_b, n1, n2, dir_mode) = {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let d_meta = a.seed_remote_dir("src", "/src/d");
+        let n1 = file_node(&d_meta);
+        let dir_mode = d_meta.mode();
+
+        fs::rename(local.join("d"), local.join("e")).unwrap();
+        let out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/d"),
+                    to: p("/src/e"),
+                },
+            )
+            .unwrap();
+        let (tid_a, op_a) = match &out[..] {
+            [ProtocolMessage::Rename {
+                transfer_id,
+                op_id: Some(op_id),
+                from,
+                to,
+                from_basis,
+                ..
+            }] if from == &p("/src/d") && to == &p("/src/e") && *from_basis == n1 => {
+                (*transfer_id, *op_id)
+            }
+            other => panic!("expected Rename(/src/d -> /src/e, N1), got {other:?}"),
+        };
+
+        let dir_n2 = dir_meta_at(MTIME + 10_000_000_000, dir_mode);
+        let n2 = file_node(&dir_n2);
+        assert_ne!(n1, n2);
+
+        let retry_msgs = a.send(cas_reject(tid_a, "src", "/src/d", Some(dir_n2)));
+        let op_b = match &retry_msgs[..] {
+            [ProtocolMessage::Rename {
+                op_id: Some(op_id),
+                from,
+                to,
+                from_basis,
+                ..
+            }] if from == &p("/src/d") && to == &p("/src/e") && *from_basis == n2 => *op_id,
+            other => panic!("expected retried Rename(/src/d -> /src/e, N2), got {other:?}"),
+        };
+        assert_ne!(op_b, op_a, "dir-mtime CAS retry must allocate a fresh OperationId");
+
+        match store.get_pending_outbound(&ck, &p("/src/d")).unwrap() {
+            Some(DurableOutboundOp::Rename(ref ren)) => {
+                assert_eq!(ren.op_id(), op_b);
+                assert_eq!(ren.from_basis(), n2);
+                assert!(ren.retried(), "retried flag must be persisted on PendingRename");
+            }
+            other => panic!("expected persisted retried PendingRename, got {other:?}"),
+        }
+        (op_a, op_b, n1, n2, dir_mode)
+    };
+
+    // Session 2: reopen Slave, reconnect -> must replay (Op B, N2), NOT (Op A, N1),
+    // and a second mtime-only CasReject(N3) must NOT retry a second time.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let mut reconnect_msgs = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        reconnect_msgs.extend(a.finish_crawl().unwrap());
+
+        let tid_replayed = reconnect_msgs
+            .iter()
+            .find_map(|msg| match msg {
+                ProtocolMessage::Rename {
+                    transfer_id,
+                    op_id,
+                    from,
+                    to,
+                    from_basis,
+                    ..
+                } if from == &p("/src/d") && to == &p("/src/e") => {
+                    assert_eq!(*op_id, Some(op_b), "reconnect must replay Op B, not Op A ({op_a:?})");
+                    assert_eq!(*from_basis, n2, "reconnect must replay N2, not N1 ({n1:?})");
+                    Some(*transfer_id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("expected replayed Rename(/src/d -> /src/e, Op B): {reconnect_msgs:?}")
+            });
+
+        let dir_n3 = dir_meta_at(MTIME + 20_000_000_000, dir_mode);
+        let second_reject = a.send(cas_reject(tid_replayed, "src", "/src/d", Some(dir_n3)));
+        assert!(
+            !second_reject
+                .iter()
+                .any(|msg| matches!(msg, ProtocolMessage::Rename { .. })),
+            "persisted retried=true budget must prevent a second retry after reopen: {second_reject:?}"
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/d")).unwrap(),
+            None,
+            "terminal rejection must settle PendingRename(/src/d)"
+        );
+    }
+}
+
+/// Round 23 Finding 4: Settling 1,000 pending deletes one-by-one must scale in
+/// O(N) `PENDING_OUTBOUND` decodes (never O(N²) ~500,000), and querying
+/// `store.checkout_op_watermark(&ck)` directly while 500 ops remain must perform
+/// zero `PENDING_OUTBOUND` decodes via the `PENDING_OUTBOUND_SEQ` secondary index.
+#[test]
+fn watermark_settlement_of_1000_deletes_performs_zero_pending_outbound_decodes() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    const N: usize = 1_000;
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    // 1. Create and sync 1,000 files under `/src/many`.
+    let _ = a.seed_remote_dir("src", "/src/many");
+    let many_dir = local.join("many");
+    let paths: Vec<arborsync_core::CanonicalPath> = (0..N)
+        .map(|i| p(&format!("/src/many/f{i:04}")))
+        .collect();
+    for i in 0..N {
+        fs::write(many_dir.join(format!("f{i:04}")), format!("v{i}")).unwrap();
+    }
+    let announce_msgs = a
+        .note_local_batch("src", paths.iter().cloned().map(LocalEvent::Changed))
+        .unwrap();
+    assert_eq!(announce_msgs.len(), N);
+    for msg in announce_msgs {
+        match msg {
+            ProtocolMessage::FileAnnounce {
+                transfer_id,
+                path,
+                new,
+                ..
+            } => {
+                a.send(cas_accept(
+                    transfer_id,
+                    "src",
+                    path.as_str(),
+                    Some(file_node(&new)),
+                ));
+            }
+            other => panic!("expected FileAnnounce, got {other:?}"),
+        }
+    }
+
+    // 2. Delete all 1,000 files (producing 1,000 PendingDelete rows).
+    for i in 0..N {
+        fs::remove_file(many_dir.join(format!("f{i:04}"))).unwrap();
+    }
+    let _undelivered = a
+        .note_local_batch("src", paths.iter().cloned().map(LocalEvent::Removed))
+        .unwrap();
+
+    // 3. Subscribe and replay all 1,000 deletes.
+    let _ = a.subscribe();
+    let mut ack_msgs = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    ack_msgs.extend(a.finish_crawl().unwrap());
+
+    let deletes: Vec<_> = ack_msgs
+        .into_iter()
+        .filter_map(|msg| match msg {
+            ProtocolMessage::Delete {
+                transfer_id, path, ..
+            } => Some((transfer_id, path)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletes.len(), N);
+
+    // 4. Settle all 1,000 Delete CasAccepts one-by-one and verify strictly O(N)
+    //    total PENDING_OUTBOUND decodes and 0 decodes for checkout_op_watermark().
+    let before = store.pending_outbound_decode_count();
+    for (idx, (tid, path)) in deletes.into_iter().enumerate() {
+        let _ = a.send(cas_accept(tid, "src", path.as_str(), None));
+        if idx + 1 == N / 2 {
+            let wm_before = store.pending_outbound_decode_count();
+            let (gen_id, settled_seq, legacy_settled) = store.checkout_op_watermark(&ck).unwrap();
+            assert_eq!(
+                store.pending_outbound_decode_count() - wm_before,
+                0,
+                "checkout_op_watermark must perform 0 PENDING_OUTBOUND decodes while 500 ops remain"
+            );
+            assert_ne!(gen_id, 0);
+            assert!(legacy_settled);
+            assert!(settled_seq < N as u64);
+        }
+    }
+    let total_decodes = store.pending_outbound_decode_count() - before;
+    assert!(
+        total_decodes <= 2_000,
+        "settling {N} deletes must be strictly O(N) <= 2,000 PENDING_OUTBOUND decodes, got {total_decodes}"
+    );
+    assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+}
