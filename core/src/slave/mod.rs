@@ -29,13 +29,15 @@ use crate::protocol::{
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
-use crate::storage::{CheckoutId, IndexedMeta, RedbStorage, RedbStoreError};
+use crate::storage::{
+    CheckoutId, IndexedMeta, RedbStorage, RedbStoreError, VerificationReceipt, VerificationScopes,
+};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
 use local::PlannedBatch;
 use operations::{ClaimId, DirCasBasis, OperationRegistry, SettledOperation};
-use outbound::{DirtyMode, DurableCoverage};
+use outbound::{DirtyMode, PersistedCoverage};
 use recovery::SourceState;
 
 pub use crate::apply::{ApplyError, BulkJobId, RollbackError};
@@ -585,47 +587,36 @@ impl Slave {
     /// checkout's convergence cache so the next pump / root report immediately
     /// reconciles actual disk state.
     pub(super) fn on_commit_diverged(&mut self, checkout_id: &str, paths: &[&CanonicalPath]) {
-        let mut persisted_subtree = false;
-        if let Some(checkout) = self.checkouts.get(checkout_id) {
+        let receipt = if let Some(checkout) = self.checkouts.get(checkout_id) {
             let ck = checkout.id.clone();
-            let mut entries: Vec<(CheckoutId, CanonicalPath)> = Vec::new();
-            let mut seen: HashSet<CanonicalPath> = HashSet::new();
-            let mut scan_ok = true;
+            let central = checkout.central.clone();
+            let mut scopes = VerificationScopes::default();
             for path in paths {
-                if seen.insert((*path).clone()) {
-                    entries.push((ck.clone(), (*path).clone()));
-                }
-                match self.store.range_meta(&ck, path) {
-                    Ok(rows) => {
-                        for (desc_path, meta) in rows {
-                            if meta.is_file() && seen.insert(desc_path.clone()) {
-                                entries.push((ck.clone(), desc_path));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        scan_ok = false;
-                        log::warn!(
-                            "list descendants for unresolved commit divergence {checkout_id} {}: {err}",
-                            path.as_str()
-                        );
-                    }
+                if central.covers(path) && !is_reserved(&central, path) {
+                    scopes.add_subtree((*path).clone());
                 }
             }
-            match self.store.mark_hashes_unverified_multi(entries) {
-                Ok(()) => persisted_subtree = scan_ok,
+            match scopes.persist_for_checkout(&self.store, &ck, |p| {
+                central.covers(p) && !is_reserved(&central, p)
+            }) {
+                Ok(receipt) => Some((ck, receipt)),
                 Err(err) => {
-                    log::warn!("persist unresolved hashes on commit divergence {checkout_id}: {err}");
+                    log::warn!(
+                        "persist unresolved hashes on commit divergence {checkout_id}: {err}"
+                    );
+                    None
                 }
             }
-        }
-        let dirty_mode = if persisted_subtree {
-            DirtyMode::FORCED_SUBTREE.with_persisted(DurableCoverage::Subtree)
         } else {
-            DirtyMode::FORCED_SUBTREE
+            None
         };
         for path in paths {
             self.invalidate_hash_prefix(checkout_id, path);
+            let dirty_mode = match &receipt {
+                Some((ck, r)) => DirtyMode::FORCED_SUBTREE
+                    .with_persisted(PersistedCoverage::from_receipt(r, ck, path)),
+                None => DirtyMode::FORCED_SUBTREE,
+            };
             self.outbound
                 .mark_dirty(checkout_id, (*path).clone(), dirty_mode);
         }
@@ -812,8 +803,8 @@ impl Slave {
         to: &CanonicalPath,
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
-    ) -> Result<(), SlaveError> {
-        index::rename_subtree_with_hook(
+    ) -> Result<VerificationReceipt, SlaveError> {
+        let ((), receipt) = index::rename_subtree_verified(
             &self.store,
             ck,
             from,
@@ -828,7 +819,7 @@ impl Slave {
         let checkout_id = ck.as_str();
         self.invalidate_hash_prefix(checkout_id, from);
         self.invalidate_hash_prefix(checkout_id, to);
-        Ok(())
+        Ok(receipt.expect("MarkDestinationFiles always mints a VerificationReceipt"))
     }
 
     pub fn note_status_error(&mut self, slave: Option<&str>, reason: impl Into<String>) {
@@ -1535,7 +1526,8 @@ impl Slave {
                         let ck = self.checkout(&checkout_id)?.id.clone();
                         if let Some(moved) = moved {
                             self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
-                            self.rename_index(&ck, to, from, &moved, index::LastSynced::Keep)?;
+                            let _receipt =
+                                self.rename_index(&ck, to, from, &moved, index::LastSynced::Keep)?;
                         } else {
                             self.write_index(&ck, to, None, index::LastSynced::Keep)?;
                         }

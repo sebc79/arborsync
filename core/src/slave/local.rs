@@ -11,7 +11,7 @@ use crate::storage::{CheckoutId, VerificationBatch};
 use crate::watch::LocalEvent;
 
 use super::operations::{ClaimId, ClaimOp, DirCasBasis, LockKind};
-use super::outbound::{DirtyMode, DurableCoverage, StageMode};
+use super::outbound::{DirtyMode, PersistedCoverage, StageMode};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -376,11 +376,7 @@ impl Slave {
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &from);
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &to);
                     requeue_dirty.push((checkout_id.clone(), from, DirtyMode::FORCED_SUBTREE));
-                    requeue_dirty.push((
-                        checkout_id,
-                        to,
-                        DirtyMode::FORCED_SUBTREE.with_persisted(DurableCoverage::Subtree),
-                    ));
+                    requeue_dirty.push((checkout_id, to, DirtyMode::FORCED_SUBTREE));
                 }
                 ClaimOp::RecoveryPush { path, .. } | ClaimOp::RecoveryDelete { path, .. } => {
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &path);
@@ -409,25 +405,15 @@ impl Slave {
             }
         }
 
-        let marks_persisted = if unverified.has_marks() {
-            match unverified.commit_marks(&self.store) {
-                Ok(()) => true,
-                Err(err) => {
-                    log::warn!("persist unresolved hashes on unpublished batch rollback: {err}");
-                    false
-                }
+        if unverified.has_marks() {
+            if let Err(err) = unverified.commit_marks(&self.store) {
+                log::warn!("persist unresolved hashes on unpublished batch rollback: {err}");
             }
-        } else {
-            true
-        };
+        }
 
         for (checkout_id, path, mode) in requeue_dirty {
-            let mode = if marks_persisted {
-                mode
-            } else {
-                mode.with_persisted(DurableCoverage::None)
-            };
-            self.outbound.mark_dirty(&checkout_id, path, mode);
+            self.outbound
+                .mark_dirty(&checkout_id, path, mode.with_persisted(PersistedCoverage::NONE));
         }
         for checkout_id in clear_convergence {
             self.clear_convergence_cache(&checkout_id);

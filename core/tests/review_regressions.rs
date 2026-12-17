@@ -15014,3 +15014,172 @@ fn blocked_subtree_rename_and_dirty_do_not_rescan_on_repeated_pumps() {
         );
     }
 }
+
+#[test]
+fn duplicate_rename_hints_deduplicate_subtree_scans_on_slave_and_master() {
+    use arborsync_core::config::LoadedMaster;
+    use arborsync_core::master::Master;
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    const DUPLICATE_HINTS: usize = 64;
+
+    let build_events = || {
+        let mut events = Vec::with_capacity(DUPLICATE_HINTS + 2);
+        for _ in 0..DUPLICATE_HINTS {
+            events.push(LocalEvent::Renamed {
+                from: p("/src/a"),
+                to: p("/src/b"),
+            });
+        }
+        events.push(LocalEvent::Renamed {
+            from: p("/src/a/sub"),
+            to: p("/src/b/sub"),
+        });
+        events.push(LocalEvent::Renamed {
+            from: p("/src/a/sub"),
+            to: p("/src/b/sub"),
+        });
+        events
+    };
+
+    // Part 1: Slave with `/src/a` blocked by an in-flight FileAnnounce on `/src/a/f00`.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let store = RedbStorage::in_memory().unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        a.seed_remote_dir("src", "/src/a");
+        a.seed_remote_dir("src", "/src/a/sub");
+        for i in 0..15 {
+            a.seed_remote_file("src", &format!("/src/a/f{i:02}"), format!("body-{i:02}").as_bytes());
+        }
+        for i in 0..5 {
+            a.seed_remote_file(
+                "src",
+                &format!("/src/a/sub/s{i:02}"),
+                format!("sub-{i:02}").as_bytes(),
+            );
+        }
+        a.seed_remote_file("src", "/src/other", b"v0");
+
+        // Block `/src/a` with an in-flight announce on `/src/a/f00`.
+        fs::write(local.join("a/f00"), b"edited-f00").unwrap();
+        let blocker = a
+            .note_local("src", LocalEvent::Changed(p("/src/a/f00")))
+            .unwrap();
+        assert!(matches!(
+            &blocker[..],
+            [ProtocolMessage::FileAnnounce { path, .. }] if path == &p("/src/a/f00")
+        ));
+
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+
+        store.reset_range_meta_calls();
+        store.reset_write_txn_count();
+        let plan = a.plan_local_batch("src", build_events()).unwrap();
+        assert!(
+            plan.send.is_empty() && plan.hash.is_empty(),
+            "blocked duplicate rename batch must defer without emitting: {plan:?}"
+        );
+        assert!(
+            store.range_meta_calls() <= 2,
+            "Slave duplicate + nested rename hints must deduplicate to <= 2 range_meta calls, got {}",
+            store.range_meta_calls()
+        );
+        assert!(
+            store.write_txn_count() <= 1,
+            "Slave Stage 2 must commit all marks in at most 1 write txn, got {}",
+            store.write_txn_count()
+        );
+
+        let ck = CheckoutId::new("src");
+        for i in 0..15 {
+            assert!(
+                store
+                    .is_hash_unverified(&ck, &p(&format!("/src/a/f{i:02}")))
+                    .unwrap(),
+                "/src/a/f{i:02} must be durably marked unverified"
+            );
+        }
+        for i in 0..5 {
+            assert!(
+                store
+                    .is_hash_unverified(&ck, &p(&format!("/src/a/sub/s{i:02}")))
+                    .unwrap(),
+                "/src/a/sub/s{i:02} must be durably marked unverified"
+            );
+        }
+
+        // Subsequent unrelated edit must not rescan the persisted blocked hints.
+        store.reset_range_meta_calls();
+        fs::write(local.join("other"), b"v1").unwrap();
+        let _ = a
+            .note_local("src", LocalEvent::Changed(p("/src/other")))
+            .unwrap();
+        assert_eq!(
+            store.range_meta_calls(),
+            0,
+            "persisted blocked duplicate + nested RenameHints must perform 0 additional range_meta scans"
+        );
+    }
+
+    // Part 2: Master ingesting 64 identical + nested rename hints in one batch.
+    {
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+        let store = RedbStorage::in_memory().unwrap();
+        let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+        let central = s.central_root();
+
+        for i in 0..15 {
+            s.tree(&central)
+                .file(&format!("src/a/f{i:02}"), format!("body-{i:02}").as_bytes());
+        }
+        for i in 0..5 {
+            s.tree(&central).file(
+                &format!("src/a/sub/s{i:02}"),
+                format!("sub-{i:02}").as_bytes(),
+            );
+        }
+        m.note_local(LocalEvent::Changed(p("/src/a"))).unwrap();
+
+        fs::rename(central.join("src/a"), central.join("src/b")).unwrap();
+
+        store.reset_range_meta_calls();
+        let plan = m.plan_local_batch(build_events()).unwrap();
+        assert!(
+            store.range_meta_calls() <= 2,
+            "Master duplicate + nested rename hints must deduplicate to <= 2 range_meta calls, got {}",
+            store.range_meta_calls()
+        );
+        assert!(
+            !plan.hash.is_empty(),
+            "Master rename batch should enqueue forced verification hashes for moved files"
+        );
+
+        let dones: Vec<_> = plan
+            .hash
+            .into_iter()
+            .map(|need| {
+                m.start_hashed(&need.key);
+                need.run()
+            })
+            .collect();
+        let follow = m.commit_hashed_batch(dones).unwrap();
+        assert!(follow.hash.is_empty());
+        assert!(store.get_meta(&CheckoutId::master(), &p("/src/a")).unwrap().is_none());
+        assert!(store.get_meta(&CheckoutId::master(), &p("/src/b/f00")).unwrap().is_some());
+        assert!(store.get_meta(&CheckoutId::master(), &p("/src/b/sub/s04")).unwrap().is_some());
+        assert!(
+            store
+                .list_unverified_hashes(&CheckoutId::master())
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

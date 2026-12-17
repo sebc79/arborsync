@@ -12,7 +12,7 @@ use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
 use super::local::PlannedBatch;
 use super::operations::DirCasBasis;
-use super::outbound::{DirtyMode, DurableCoverage};
+use super::outbound::{DirtyMode, PersistedCoverage};
 use super::recovery::OutboundMode;
 use super::{
     RemoveOutcome, RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep,
@@ -330,7 +330,7 @@ impl Slave {
 
         let ck = self.checkout(checkout_id)?.id.clone();
         self.index_ancestors(checkout_id, &to, index::LastSynced::Keep)?;
-        self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
+        let receipt = self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
         let from_dir = from_prev.is_dir().then(|| {
             (
                 DirCasBasis {
@@ -360,7 +360,8 @@ impl Slave {
             self.schedule_rename_rediscovery_with(
                 checkout_id,
                 [to.clone()],
-                DirtyMode::FORCED_SUBTREE.with_persisted(DurableCoverage::Subtree),
+                DirtyMode::FORCED_SUBTREE
+                    .with_persisted(PersistedCoverage::from_receipt(&receipt, &ck, &to)),
             );
         }
         batch.plan.send.push(ProtocolMessage::Rename {

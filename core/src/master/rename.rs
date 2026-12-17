@@ -453,7 +453,7 @@ impl Master {
         &mut self,
         from: CanonicalPath,
         to: CanonicalPath,
-        pre_marked: &HashSet<CanonicalPath>,
+        pre_marked: Option<&HashSet<CanonicalPath>>,
         unverified: &mut VerificationBatch,
     ) -> Result<HashPlan, MasterError> {
         let from_reserved = from.has_reserved_root_name();
@@ -478,7 +478,7 @@ impl Master {
             }
             return self.rediscover_rename_paths([to], unverified);
         }
-        let from_cache_hint = if pre_marked.contains(&from) {
+        let from_cache_hint = if pre_marked.is_some_and(|set| set.contains(&from)) {
             from_indexed.meta()
         } else {
             from_indexed.cache_hint()
@@ -542,7 +542,7 @@ impl Master {
         &self,
         from: &CanonicalPath,
         to_host: &Path,
-        pre_marked: &HashSet<CanonicalPath>,
+        pre_marked: Option<&HashSet<CanonicalPath>>,
     ) -> Result<bool, MasterError> {
         let indexed = self
             .store
@@ -552,7 +552,9 @@ impl Master {
             if &entry_path == from {
                 continue;
             }
-            if !pre_marked.contains(&entry_path) && self.is_unresolved(&entry_path)? {
+            if !pre_marked.is_some_and(|set| set.contains(&entry_path))
+                && self.is_unresolved(&entry_path)?
+            {
                 return Ok(false);
             }
             let rel = strip_central(from, &entry_path)?;

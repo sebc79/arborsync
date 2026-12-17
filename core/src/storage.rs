@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -338,6 +339,217 @@ impl VerificationBatch {
         store.clear_hashes_unverified_ops(&self.clears)?;
         self.clears.clear();
         Ok(())
+    }
+}
+
+/// Checkout-scoped normalized collection of verification requirements: minimal
+/// non-overlapping subtree prefixes and exact paths not covered by any subtree
+/// prefix.
+///
+/// Inserting a broader prefix removes any subsumed narrower prefixes and exact
+/// entries via bounded `BTreeSet` range scans, and inserting a prefix or exact
+/// entry already covered by an existing subtree prefix is a no-op.
+/// [`Self::persist_for_checkout`] scans each minimal non-overlapping subtree
+/// at most once in a single read transaction, commits all newly marked regular
+/// files in a single write transaction, and returns an unforgeable
+/// [`VerificationReceipt`] only after the write transaction commits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerificationScopes {
+    subtrees: BTreeSet<CanonicalPath>,
+    entries: BTreeSet<CanonicalPath>,
+}
+
+impl VerificationScopes {
+    pub fn is_empty(&self) -> bool {
+        self.subtrees.is_empty() && self.entries.is_empty()
+    }
+
+    pub fn subtrees(&self) -> &BTreeSet<CanonicalPath> {
+        &self.subtrees
+    }
+
+    pub fn entries(&self) -> &BTreeSet<CanonicalPath> {
+        &self.entries
+    }
+
+    fn has_covering_subtree(&self, path: &CanonicalPath) -> bool {
+        if self.subtrees.is_empty() {
+            return false;
+        }
+        if self.subtrees.contains(path.as_str()) {
+            return true;
+        }
+        if path.is_root() {
+            return false;
+        }
+        if self.subtrees.contains("/") {
+            return true;
+        }
+        let mut cur = path.as_str();
+        while let Some((head, _)) = cur.rsplit_once('/') {
+            if head.is_empty() {
+                break;
+            }
+            if self.subtrees.contains(head) {
+                return true;
+            }
+            cur = head;
+        }
+        false
+    }
+
+    /// Add a subtree prefix, ignoring prefixes already covered by an existing
+    /// subtree/ancestor and removing any subsumed narrower prefixes or exact
+    /// entries via bounded `BTreeSet` range scans.
+    pub fn add_subtree(&mut self, prefix: CanonicalPath) {
+        if self.has_covering_subtree(&prefix) {
+            return;
+        }
+        if prefix.is_root() {
+            self.subtrees.clear();
+            self.entries.clear();
+            self.subtrees.insert(prefix);
+            return;
+        }
+        let subsumed_subtrees: Vec<CanonicalPath> = prefix.with_strict_descendant_bounds(|lo, hi| {
+            self.subtrees.range::<str, _>((lo, hi)).cloned().collect()
+        });
+        for sub in subsumed_subtrees {
+            self.subtrees.remove(&sub);
+        }
+        self.entries.remove(&prefix);
+        let subsumed_entries: Vec<CanonicalPath> = prefix.with_strict_descendant_bounds(|lo, hi| {
+            self.entries.range::<str, _>((lo, hi)).cloned().collect()
+        });
+        for entry in subsumed_entries {
+            self.entries.remove(&entry);
+        }
+        self.subtrees.insert(prefix);
+    }
+
+    /// Add an exact entry path, ignoring paths already covered by a subtree
+    /// prefix or already present.
+    pub fn add_entry(&mut self, path: CanonicalPath) {
+        if self.has_covering_subtree(&path) {
+            return;
+        }
+        self.entries.insert(path);
+    }
+
+    pub fn covers_entry(&self, path: &CanonicalPath) -> bool {
+        self.has_covering_subtree(path) || self.entries.contains(path)
+    }
+
+    pub fn covers_subtree(&self, prefix: &CanonicalPath) -> bool {
+        self.has_covering_subtree(prefix)
+    }
+
+    /// Durably mark every indexed, currently-verified regular file covered by
+    /// `self` and accepted by `include_path` for checkout `ck`.
+    ///
+    /// Short-circuits with 0 read transactions and 0 write transactions when
+    /// `self.is_empty()`. Otherwise opens ONE read transaction, scans each
+    /// minimal non-overlapping subtree prefix once via `range_meta`, looks up
+    /// each remaining exact entry once via `get_indexed_meta`, commits all
+    /// newly marked regular files in ONE write transaction via
+    /// [`VerificationBatch::commit_marks`], and returns a
+    /// [`VerificationReceipt`] only after `Ok(())`.
+    pub fn persist_for_checkout(
+        &self,
+        store: &RedbStorage,
+        ck: &CheckoutId,
+        include_path: impl Fn(&CanonicalPath) -> bool,
+    ) -> Result<VerificationReceipt, RedbStoreError> {
+        if self.is_empty() {
+            return Ok(VerificationReceipt {
+                ck: ck.clone(),
+                scopes: self.clone(),
+                newly_marked: HashSet::new(),
+            });
+        }
+        let read_txn = store.begin_read()?;
+        let mut batch = VerificationBatch::default();
+        let mut newly_marked = HashSet::new();
+        for prefix in &self.subtrees {
+            for (desc_path, meta) in read_txn.range_meta(ck, prefix)? {
+                if meta.is_file()
+                    && include_path(&desc_path)
+                    && !read_txn.is_hash_unverified(ck, &desc_path)?
+                    && newly_marked.insert(desc_path.clone())
+                {
+                    batch.mark(ck.clone(), desc_path);
+                }
+            }
+        }
+        for path in &self.entries {
+            if include_path(path) {
+                if let IndexedMeta::Cached(meta) = read_txn.get_indexed_meta(ck, path)? {
+                    if meta.is_file() && newly_marked.insert(path.clone()) {
+                        batch.mark(ck.clone(), path.clone());
+                    }
+                }
+            }
+        }
+        drop(read_txn);
+        batch.commit_marks(store)?;
+        Ok(VerificationReceipt {
+            ck: ck.clone(),
+            scopes: self.clone(),
+            newly_marked,
+        })
+    }
+}
+
+/// Unforgeable proof that `UNVERIFIED_HASHES` markers for every eligible
+/// indexed regular file in `scopes` for `ck` have been durably committed to
+/// `redb`.
+///
+/// All fields are private; instances are minted only after a storage write
+/// transaction commits (`VerificationScopes::persist_for_checkout` or
+/// `index::rename_subtree_verified` with `MarkDestinationFiles`).
+#[derive(Clone, Debug)]
+pub struct VerificationReceipt {
+    ck: CheckoutId,
+    scopes: VerificationScopes,
+    newly_marked: HashSet<CanonicalPath>,
+}
+
+impl VerificationReceipt {
+    pub fn covers_entry(&self, ck: &CheckoutId, path: &CanonicalPath) -> bool {
+        &self.ck == ck && self.scopes.covers_entry(path)
+    }
+
+    pub fn covers_subtree(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> bool {
+        &self.ck == ck && self.scopes.covers_subtree(prefix)
+    }
+
+    pub fn was_newly_marked(&self, path: &CanonicalPath) -> bool {
+        self.newly_marked.contains(path)
+    }
+
+    pub fn newly_marked(&self) -> &HashSet<CanonicalPath> {
+        &self.newly_marked
+    }
+
+    pub(crate) fn from_atomic_subtree(ck: CheckoutId, prefix: CanonicalPath) -> Self {
+        let mut scopes = VerificationScopes::default();
+        scopes.add_subtree(prefix);
+        Self {
+            ck,
+            scopes,
+            newly_marked: HashSet::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_atomic_entry(ck: CheckoutId, path: CanonicalPath) -> Self {
+        let mut scopes = VerificationScopes::default();
+        scopes.add_entry(path);
+        Self {
+            ck,
+            scopes,
+            newly_marked: HashSet::new(),
+        }
     }
 }
 
@@ -4844,5 +5056,201 @@ mod prefix_keys {
         batch.commit_clears(&store).unwrap();
         assert_eq!(store.write_txn_count(), 1);
         assert!(store.list_unverified_hashes(&ck2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verification_scopes_deduplicate_and_subsume_overlapping_prefixes() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck1 = CheckoutId::new("ck1");
+        let ck2 = CheckoutId::new("ck2");
+
+        // 1. Empty scopes short-circuit with 0 read scans and 0 write txns.
+        let empty = VerificationScopes::default();
+        assert!(empty.is_empty());
+        store.reset_range_meta_calls();
+        store.reset_write_txn_count();
+        let empty_receipt = empty.persist_for_checkout(&store, &ck1, |_| true).unwrap();
+        assert_eq!(store.range_meta_calls(), 0);
+        assert_eq!(store.write_txn_count(), 0);
+        assert!(!empty_receipt.covers_entry(&ck1, &p("/src/a")));
+        assert!(!empty_receipt.covers_subtree(&ck1, &p("/src")));
+        assert!(empty_receipt.newly_marked().is_empty());
+
+        // 2. Normalization: duplicate exacts, duplicate subtrees, parent subsuming
+        //    children/entries, child ignored under existing parent, and sibling
+        //    isolation around '/' (0x2F) vs '-', '.', '0', '2'.
+        let mut scopes = VerificationScopes::default();
+        scopes.add_entry(p("/src/a/f1"));
+        scopes.add_entry(p("/src/a/f1")); // duplicate exact
+        scopes.add_entry(p("/src/a/sub/f2"));
+        scopes.add_entry(p("/src/a"));
+        scopes.add_entry(p("/src/other"));
+        scopes.add_entry(p("/src-dash/f"));
+        scopes.add_entry(p("/src.dot/f"));
+        scopes.add_entry(p("/src2/f"));
+        scopes.add_subtree(p("/src/a/sub"));
+        scopes.add_subtree(p("/src/a/sub/deep")); // ignored under /src/a/sub
+        scopes.add_subtree(p("/src/a/sub")); // duplicate subtree
+        scopes.add_subtree(p("/src2/sub"));
+        assert!(scopes.subtrees().contains(&p("/src/a/sub")));
+        assert!(!scopes.subtrees().contains(&p("/src/a/sub/deep")));
+        assert!(!scopes.entries().contains(&p("/src/a/sub/f2")));
+
+        // Broad parent `/src/a` subsumes `/src/a/sub` and exact `/src/a`, `/src/a/f1`,
+        // while leaving siblings `/src/other`, `/src-dash/f`, `/src.dot/f`, `/src2/f`, `/src2/sub`.
+        scopes.add_subtree(p("/src/a"));
+        assert_eq!(
+            scopes.subtrees().iter().cloned().collect::<Vec<_>>(),
+            vec![p("/src/a"), p("/src2/sub")]
+        );
+        assert_eq!(
+            scopes.entries().iter().cloned().collect::<Vec<_>>(),
+            vec![
+                p("/src-dash/f"),
+                p("/src.dot/f"),
+                p("/src/other"),
+                p("/src2/f"),
+            ]
+        );
+
+        // Child subtree and entry under already-covered `/src/a` are ignored.
+        scopes.add_subtree(p("/src/a/nested"));
+        scopes.add_entry(p("/src/a/nested/leaf"));
+        assert_eq!(scopes.subtrees().len(), 2);
+        assert_eq!(scopes.entries().len(), 4);
+
+        // Sibling `/src` covers `/src/a` and `/src/other`, NOT `/src-dash`, `/src.dot`, or `/src2`.
+        let mut sibling_scopes = scopes.clone();
+        sibling_scopes.add_subtree(p("/src"));
+        assert_eq!(
+            sibling_scopes.subtrees().iter().cloned().collect::<Vec<_>>(),
+            vec![p("/src"), p("/src2/sub")]
+        );
+        assert_eq!(
+            sibling_scopes.entries().iter().cloned().collect::<Vec<_>>(),
+            vec![p("/src-dash/f"), p("/src.dot/f"), p("/src2/f")]
+        );
+        assert!(sibling_scopes.covers_subtree(&p("/src")));
+        assert!(sibling_scopes.covers_subtree(&p("/src/a")));
+        assert!(sibling_scopes.covers_entry(&p("/src/other")));
+        assert!(!sibling_scopes.covers_subtree(&p("/src2")));
+        assert!(!sibling_scopes.covers_entry(&p("/src2/unlisted")));
+        assert!(!sibling_scopes.covers_subtree(&p("/src-dash")));
+        assert!(!sibling_scopes.covers_subtree(&p("/src.dot")));
+
+        // Root `/` subsumes every subtree and exact entry.
+        let mut root_scopes = sibling_scopes.clone();
+        root_scopes.add_subtree(CanonicalPath::root());
+        assert_eq!(
+            root_scopes.subtrees().iter().cloned().collect::<Vec<_>>(),
+            vec![CanonicalPath::root()]
+        );
+        assert!(root_scopes.entries().is_empty());
+        assert!(root_scopes.covers_subtree(&p("/anything/deep")));
+        assert!(root_scopes.covers_entry(&p("/anything/deep/file")));
+
+        // 3. End-to-end `persist_for_checkout` + `VerificationReceipt` semantics.
+        let dir_meta = FileMetadata::directory(0, 0o040755);
+        let file_meta = |b: u8| FileMetadata::file(4, 1, 0o100644, ContentHash::from_bytes([b; 32]));
+        let link_meta = FileMetadata::symlink(4, 1, 0o120777, ContentHash::from_bytes([9; 32]));
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck1, &p("/src/a"), &dir_meta)?;
+                batch.put_meta(&ck1, &p("/src/a/f1"), &file_meta(1))?;
+                batch.put_meta(&ck1, &p("/src/a/already"), &file_meta(2))?;
+                batch.put_meta(&ck1, &p("/src/a/link"), &link_meta)?;
+                batch.put_meta(&ck1, &p("/src/a/filtered"), &file_meta(3))?;
+                batch.put_meta(&ck1, &p("/src/a/sub"), &dir_meta)?;
+                batch.put_meta(&ck1, &p("/src/a/sub/f2"), &file_meta(4))?;
+                batch.put_meta(&ck1, &p("/src/other"), &file_meta(5))?;
+                batch.put_meta(&ck1, &p("/src/other_dir"), &dir_meta)?;
+                batch.put_meta(&ck1, &p("/src2/sub"), &dir_meta)?;
+                batch.put_meta(&ck1, &p("/src2/sub/f3"), &file_meta(6))?;
+                // Another checkout must stay isolated.
+                batch.put_meta(&ck2, &p("/src/a/f1"), &file_meta(7))?;
+                // Pre-mark `/src/a/already` so it is NOT counted in `newly_marked`.
+                batch.mark_hash_unverified(&ck1, &p("/src/a/already"))?;
+                Ok(())
+            })
+            .unwrap();
+
+        scopes.add_entry(p("/src/other_dir"));
+        scopes.add_entry(p("/src/absent"));
+        store.reset_range_meta_calls();
+        store.reset_write_txn_count();
+        let receipt = scopes
+            .persist_for_checkout(&store, &ck1, |path| path != &p("/src/a/filtered"))
+            .unwrap();
+
+        // Exactly 2 minimal subtrees (`/src/a` and `/src2/sub`) => 2 range_meta calls, 1 write txn.
+        assert_eq!(store.range_meta_calls(), 2);
+        assert_eq!(store.write_txn_count(), 1);
+
+        // Receipt coverage checks checkout identity and subtree/entry boundaries.
+        assert!(receipt.covers_subtree(&ck1, &p("/src/a")));
+        assert!(receipt.covers_subtree(&ck1, &p("/src/a/sub")));
+        assert!(receipt.covers_entry(&ck1, &p("/src/a/f1")));
+        assert!(receipt.covers_entry(&ck1, &p("/src/other")));
+        assert!(!receipt.covers_subtree(&ck1, &p("/src/other")));
+        assert!(!receipt.covers_subtree(&ck2, &p("/src/a")));
+        assert!(!receipt.covers_entry(&ck2, &p("/src/other")));
+        assert!(!receipt.covers_subtree(&ck1, &p("/src")));
+        assert!(!receipt.covers_subtree(&ck1, &p("/src2")));
+
+        // Only newly marked regular files accepted by `include_path` appear in `newly_marked`.
+        let expected_newly: HashSet<CanonicalPath> = [
+            p("/src/a/f1"),
+            p("/src/a/sub/f2"),
+            p("/src/other"),
+            p("/src2/sub/f3"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(receipt.newly_marked(), &expected_newly);
+        assert!(receipt.was_newly_marked(&p("/src/a/f1")));
+        assert!(receipt.was_newly_marked(&p("/src/other")));
+        assert!(!receipt.was_newly_marked(&p("/src/a/already")));
+        assert!(!receipt.was_newly_marked(&p("/src/a/link")));
+        assert!(!receipt.was_newly_marked(&p("/src/a/filtered")));
+        assert!(!receipt.was_newly_marked(&p("/src/a")));
+        assert!(!receipt.was_newly_marked(&p("/src/other_dir")));
+        assert!(!receipt.was_newly_marked(&p("/src/absent")));
+
+        assert_eq!(
+            store.list_unverified_hashes(&ck1).unwrap(),
+            vec![
+                p("/src/a/already"),
+                p("/src/a/f1"),
+                p("/src/a/sub/f2"),
+                p("/src/other"),
+                p("/src2/sub/f3"),
+            ]
+        );
+        assert!(store.list_unverified_hashes(&ck2).unwrap().is_empty());
+
+        // Re-persisting the same scopes opens 0 write txns and reports empty `newly_marked`.
+        store.reset_range_meta_calls();
+        store.reset_write_txn_count();
+        let second_receipt = scopes
+            .persist_for_checkout(&store, &ck1, |path| path != &p("/src/a/filtered"))
+            .unwrap();
+        assert_eq!(store.range_meta_calls(), 2);
+        assert_eq!(store.write_txn_count(), 0);
+        assert!(second_receipt.newly_marked().is_empty());
+        assert!(second_receipt.covers_subtree(&ck1, &p("/src/a")));
+        assert!(second_receipt.covers_entry(&ck1, &p("/src/other")));
+
+        // Atomic receipt constructors respect checkout and subtree/entry distinctions.
+        let atomic_sub = VerificationReceipt::from_atomic_subtree(ck1.clone(), p("/src/moved"));
+        assert!(atomic_sub.covers_subtree(&ck1, &p("/src/moved")));
+        assert!(atomic_sub.covers_subtree(&ck1, &p("/src/moved/sub")));
+        assert!(atomic_sub.covers_entry(&ck1, &p("/src/moved/f")));
+        assert!(!atomic_sub.covers_subtree(&ck2, &p("/src/moved")));
+
+        let atomic_entry = VerificationReceipt::from_atomic_entry(ck1.clone(), p("/src/one"));
+        assert!(atomic_entry.covers_entry(&ck1, &p("/src/one")));
+        assert!(!atomic_entry.covers_subtree(&ck1, &p("/src/one")));
+        assert!(!atomic_entry.covers_entry(&ck1, &p("/src/one/child")));
+        assert!(!atomic_entry.covers_entry(&ck2, &p("/src/one")));
     }
 }

@@ -7,6 +7,7 @@ use crate::meta::{EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, EntryName, join_central, strip_central};
 use crate::storage::{
     CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch,
+    VerificationReceipt,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +141,37 @@ pub fn rename_subtree(
         verification,
         |_| Ok(()),
     )
+}
+
+/// Like [`rename_subtree_with_hook`], additionally minting a
+/// [`VerificationReceipt`] when `verification == RenameVerification::MarkDestinationFiles`
+/// and the `redb` write transaction commits with `Ok`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rename_subtree_verified<T>(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    from: &CanonicalPath,
+    to: &CanonicalPath,
+    to_new: &FileMetadata,
+    missing_ancestors: &[(CanonicalPath, FileMetadata)],
+    last_synced: LastSynced,
+    verification: RenameVerification,
+    hook: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
+) -> Result<(T, Option<VerificationReceipt>), RedbStoreError> {
+    let value = rename_subtree_with_hook(
+        store,
+        ck,
+        from,
+        to,
+        to_new,
+        missing_ancestors,
+        last_synced,
+        verification,
+        hook,
+    )?;
+    let receipt = (verification == RenameVerification::MarkDestinationFiles)
+        .then(|| VerificationReceipt::from_atomic_subtree(ck.clone(), to.clone()));
+    Ok((value, receipt))
 }
 
 /// Like [`rename_subtree`], additionally indexing `missing_ancestors` for `to`
@@ -1485,5 +1517,79 @@ mod tests {
             store.get_indexed_meta(&ck, &p("/src/f3")).unwrap(),
             IndexedMeta::Cached(single)
         );
+    }
+
+    #[test]
+    fn rename_subtree_verified_mints_receipt_only_on_mark_destination_commit() {
+        let store = mem_store();
+        let ck = CheckoutId::new("src");
+        let other_ck = CheckoutId::new("other");
+        let d = dir_meta();
+        let f = file(1);
+        commit_leaves(
+            &store,
+            &ck,
+            [
+                LeafChange {
+                    path: &p("/src/a"),
+                    meta: Some(&d),
+                    last_synced: LastSynced::Keep,
+                },
+                LeafChange {
+                    path: &p("/src/a/x"),
+                    meta: Some(&f),
+                    last_synced: LastSynced::Keep,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Hook error rolls back transaction and yields Err (no receipt).
+        let err = rename_subtree_verified(
+            &store,
+            &ck,
+            &p("/src/a"),
+            &p("/src/b"),
+            &d,
+            &[],
+            LastSynced::Keep,
+            RenameVerification::MarkDestinationFiles,
+            |_| Err::<(), _>(RedbStoreError::BadHash),
+        );
+        assert!(err.is_err());
+
+        // PreserveExisting commits without minting a VerificationReceipt.
+        let ((), none_receipt) = rename_subtree_verified(
+            &store,
+            &ck,
+            &p("/src/a"),
+            &p("/src/b"),
+            &d,
+            &[],
+            LastSynced::Keep,
+            RenameVerification::PreserveExisting,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(none_receipt.is_none());
+
+        // MarkDestinationFiles commits and mints a checkout-bound subtree receipt covering `to`.
+        let ((), some_receipt) = rename_subtree_verified(
+            &store,
+            &ck,
+            &p("/src/b"),
+            &p("/src/c"),
+            &d,
+            &[],
+            LastSynced::Keep,
+            RenameVerification::MarkDestinationFiles,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let receipt = some_receipt.expect("MarkDestinationFiles must mint a VerificationReceipt");
+        assert!(receipt.covers_subtree(&ck, &p("/src/c")));
+        assert!(receipt.covers_entry(&ck, &p("/src/c/x")));
+        assert!(!receipt.covers_subtree(&ck, &p("/src/b")));
+        assert!(!receipt.covers_subtree(&other_ck, &p("/src/c")));
     }
 }

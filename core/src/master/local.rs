@@ -6,7 +6,9 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
-use crate::storage::{CheckoutId, IndexedMeta, RedbStorage, RedbStoreError, VerificationBatch};
+use crate::storage::{
+    CheckoutId, RedbStorage, RedbStoreError, VerificationBatch, VerificationScopes,
+};
 use crate::watch::LocalEvent;
 
 use super::roster::Origin;
@@ -81,56 +83,39 @@ impl Master {
         // Stage 2: Durably record `UNVERIFIED_HASHES` marks for every already-indexed
         // cached regular file covered by forced `dirty` entries and every indexed
         // regular file / descendant under `renames` in ONE read txn + ONE write txn
-        // BEFORE inspecting any path on disk.
-        let mut unverified = VerificationBatch::default();
-        let mut stage2_marked: HashSet<CanonicalPath> = HashSet::new();
-        if !dirty.is_empty() || !renames.is_empty() {
-            let ck = CheckoutId::master();
-            let read_txn = self.store.begin_read().map_err(MasterError::index)?;
-            for ((_, path), (_, force_rehash)) in &dirty {
-                if *force_rehash && !path.has_reserved_root_name() {
-                    if let IndexedMeta::Cached(meta) = read_txn
-                        .get_indexed_meta(&ck, path)
-                        .map_err(MasterError::index)?
-                    {
-                        if meta.is_file() && stage2_marked.insert(path.clone()) {
-                            unverified.mark(ck.clone(), path.clone());
-                        }
-                    }
-                }
+        // BEFORE inspecting any path on disk, deduplicating duplicate/overlapping
+        // prefixes via `VerificationScopes`.
+        let mut scopes = VerificationScopes::default();
+        for ((_, path), (_, force_rehash)) in &dirty {
+            if *force_rehash && !path.has_reserved_root_name() {
+                scopes.add_entry(path.clone());
             }
-            for (from, to) in &renames {
-                for endpoint in [from, to] {
-                    if !endpoint.has_reserved_root_name() {
-                        for (desc_path, meta) in read_txn
-                            .range_meta(&ck, endpoint)
-                            .map_err(MasterError::index)?
-                        {
-                            if meta.is_file()
-                                && !desc_path.has_reserved_root_name()
-                                && !self.path_under_active_recovery(&desc_path)
-                                && !read_txn
-                                    .is_hash_unverified(&ck, &desc_path)
-                                    .map_err(MasterError::index)?
-                                && stage2_marked.insert(desc_path.clone())
-                            {
-                                unverified.mark(ck.clone(), desc_path);
-                            }
-                        }
-                    }
-                }
-            }
-            drop(read_txn);
-            unverified
-                .commit_marks(&self.store)
-                .map_err(MasterError::index)?;
         }
+        for (from, to) in &renames {
+            if !from.has_reserved_root_name() {
+                scopes.add_subtree(from.clone());
+            }
+            if !to.has_reserved_root_name() {
+                scopes.add_subtree(to.clone());
+            }
+        }
+        let receipt = scopes
+            .persist_for_checkout(&self.store, &CheckoutId::master(), |p| {
+                !p.has_reserved_root_name() && !self.path_under_active_recovery(p)
+            })
+            .map_err(MasterError::index)?;
 
         // Stage 3: Execute fallible filesystem inspection and plan construction.
+        let mut unverified = VerificationBatch::default();
         let mut plan = HashPlan::default();
         let res = (|| -> Result<(), MasterError> {
             for (from, to) in renames {
-                plan.append(self.note_renamed(from, to, &stage2_marked, &mut unverified)?);
+                plan.append(self.note_renamed(
+                    from,
+                    to,
+                    Some(receipt.newly_marked()),
+                    &mut unverified,
+                )?);
             }
             for ((_, path), (recurse_dirs, force_rehash)) in dirty {
                 plan.append(self.note_changed_inner(
