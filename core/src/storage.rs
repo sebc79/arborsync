@@ -16,7 +16,7 @@ use crate::merkle::{
     DirChild, empty_dir_node, file_node, file_node_with_raw_mode, hash_dir_entry_bytes,
 };
 use crate::meta::{EntryKind, FileMetadata, decode_wire_with_raw_mode};
-use crate::path::{CanonicalPath, EntryName};
+use crate::path::{CanonicalPath, EntryName, PathScopes, strip_central};
 use crate::recovery::{
     AppliedEpochRecord, EpochId, MasterRecoveryMark, RecoveryWriteIntent, SealedEpoch,
     SlaveEpochRecord, SourceRecovery,
@@ -136,6 +136,10 @@ const LAST_SYNCED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("last_sy
 /// until a verified observation supersedes or deletes the entry.
 const UNVERIFIED_HASHES: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("unverified_hashes");
+/// Durable per-checkout pending outbound delete and rename operations keyed by
+/// `(checkout_id, key_path)` (`root` for `Delete`, `from` for `Rename`) so
+/// crash/restart/reconnect cannot lose uncommitted outbound CAS intent.
+const PENDING_OUTBOUND: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pending_outbound");
 const RECOVERY_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_epochs");
 const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_epochs");
 const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
@@ -342,6 +346,116 @@ impl VerificationBatch {
     }
 }
 
+/// Saved CAS basis for one entry inside a durable pending outbound deletion.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurableDeleteBasis {
+    Leaf(FileNode),
+    Directory { basis: FileNode, mode: u32 },
+}
+
+/// One path + CAS basis pair inside a durable pending outbound deletion.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DurableDeleteEntry {
+    pub path: CanonicalPath,
+    pub basis: DurableDeleteBasis,
+}
+
+/// Durable representation of an outbound delete or rename whose local index
+/// mutation has been committed and whose remote CAS settlement is still pending.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum DurableOutboundOp {
+    Delete {
+        root: CanonicalPath,
+        /// Non-empty, deepest-first (descendants before parent) list of
+        /// deletion entries preserving every CAS basis and directory mode.
+        entries: Vec<DurableDeleteEntry>,
+    },
+    Rename {
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        from_dir_mode: Option<u32>,
+        to_new: FileMetadata,
+    },
+}
+
+impl DurableOutboundOp {
+    /// Construct a validated `Delete` operation: filters entries to those
+    /// covered by `root`, returns `None` when no entries remain, sorts entries
+    /// strictly deepest-first (then lexicographically by path), and deduplicates
+    /// identical entry paths.
+    pub fn delete(root: CanonicalPath, mut entries: Vec<DurableDeleteEntry>) -> Option<Self> {
+        entries.retain(|entry| root.covers(&entry.path));
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_by(|a, b| {
+            b.path
+                .depth()
+                .cmp(&a.path.depth())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        entries.dedup_by(|a, b| a.path == b.path);
+        Some(Self::Delete { root, entries })
+    }
+
+    pub fn key_path(&self) -> &CanonicalPath {
+        match self {
+            Self::Delete { root, .. } => root,
+            Self::Rename { from, .. } => from,
+        }
+    }
+}
+
+/// Policy bounding which paths a [`VerificationReceipt`] is permitted to
+/// certify: only paths under `root`, never reserved root entries
+/// (`.arborsync-tmp`, `.arborsync-conflicts`), and never excluded prefixes
+/// (such as active recovery prefixes on the master).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerificationPolicy {
+    root: CanonicalPath,
+    excluded_prefixes: PathScopes,
+}
+
+impl VerificationPolicy {
+    pub fn for_root(root: CanonicalPath) -> Self {
+        Self {
+            root,
+            excluded_prefixes: PathScopes::default(),
+        }
+    }
+
+    pub fn exclude_prefix(&mut self, prefix: CanonicalPath) {
+        self.excluded_prefixes.add_subtree(prefix);
+    }
+
+    fn allows_root_relative(&self, path: &CanonicalPath) -> bool {
+        strip_central(&self.root, path).is_ok_and(|relative| !relative.has_reserved_root_name())
+    }
+
+    /// True iff `path` is under `root`, is not a reserved root entry, and is
+    /// not covered by any excluded prefix.
+    pub fn allows_entry(&self, path: &CanonicalPath) -> bool {
+        self.allows_root_relative(path) && !self.excluded_prefixes.covers_entry(path)
+    }
+
+    /// True iff the entire subtree rooted at `prefix` is under `root`, is not
+    /// under a reserved root entry, and does not overlap any excluded prefix.
+    pub fn allows_subtree(&self, prefix: &CanonicalPath) -> bool {
+        self.allows_root_relative(prefix) && !self.excluded_prefixes.overlaps_subtree(prefix)
+    }
+
+    fn may_contain_allowed_entries(&self, prefix: &CanonicalPath) -> bool {
+        if !self.root.covers(prefix) && !prefix.covers(&self.root) {
+            return false;
+        }
+        if strip_central(&self.root, prefix).is_ok_and(|rel| rel.has_reserved_root_name()) {
+            return false;
+        }
+        !self.excluded_prefixes.covers_subtree(prefix)
+    }
+}
+
 /// Checkout-scoped normalized collection of verification requirements: minimal
 /// non-overlapping subtree prefixes and exact paths not covered by any subtree
 /// prefix.
@@ -351,129 +465,93 @@ impl VerificationBatch {
 /// entry already covered by an existing subtree prefix is a no-op.
 /// [`Self::persist_for_checkout`] scans each minimal non-overlapping subtree
 /// at most once in a single read transaction, commits all newly marked regular
-/// files in a single write transaction, and returns an unforgeable
+/// files in a single write transaction, and returns a policy-bound, unforgeable
 /// [`VerificationReceipt`] only after the write transaction commits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerificationScopes {
-    subtrees: BTreeSet<CanonicalPath>,
-    entries: BTreeSet<CanonicalPath>,
+    scopes: PathScopes,
 }
 
 impl VerificationScopes {
     pub fn is_empty(&self) -> bool {
-        self.subtrees.is_empty() && self.entries.is_empty()
+        self.scopes.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.scopes.clear();
     }
 
     pub fn subtrees(&self) -> &BTreeSet<CanonicalPath> {
-        &self.subtrees
+        self.scopes.subtrees()
     }
 
     pub fn entries(&self) -> &BTreeSet<CanonicalPath> {
-        &self.entries
-    }
-
-    fn has_covering_subtree(&self, path: &CanonicalPath) -> bool {
-        if self.subtrees.is_empty() {
-            return false;
-        }
-        if self.subtrees.contains(path.as_str()) {
-            return true;
-        }
-        if path.is_root() {
-            return false;
-        }
-        if self.subtrees.contains("/") {
-            return true;
-        }
-        let mut cur = path.as_str();
-        while let Some((head, _)) = cur.rsplit_once('/') {
-            if head.is_empty() {
-                break;
-            }
-            if self.subtrees.contains(head) {
-                return true;
-            }
-            cur = head;
-        }
-        false
+        self.scopes.entries()
     }
 
     /// Add a subtree prefix, ignoring prefixes already covered by an existing
     /// subtree/ancestor and removing any subsumed narrower prefixes or exact
     /// entries via bounded `BTreeSet` range scans.
     pub fn add_subtree(&mut self, prefix: CanonicalPath) {
-        if self.has_covering_subtree(&prefix) {
-            return;
-        }
-        if prefix.is_root() {
-            self.subtrees.clear();
-            self.entries.clear();
-            self.subtrees.insert(prefix);
-            return;
-        }
-        let subsumed_subtrees: Vec<CanonicalPath> = prefix.with_strict_descendant_bounds(|lo, hi| {
-            self.subtrees.range::<str, _>((lo, hi)).cloned().collect()
-        });
-        for sub in subsumed_subtrees {
-            self.subtrees.remove(&sub);
-        }
-        self.entries.remove(&prefix);
-        let subsumed_entries: Vec<CanonicalPath> = prefix.with_strict_descendant_bounds(|lo, hi| {
-            self.entries.range::<str, _>((lo, hi)).cloned().collect()
-        });
-        for entry in subsumed_entries {
-            self.entries.remove(&entry);
-        }
-        self.subtrees.insert(prefix);
+        self.scopes.add_subtree(prefix);
     }
 
     /// Add an exact entry path, ignoring paths already covered by a subtree
     /// prefix or already present.
     pub fn add_entry(&mut self, path: CanonicalPath) {
-        if self.has_covering_subtree(&path) {
-            return;
-        }
-        self.entries.insert(path);
+        self.scopes.add_entry(path);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.scopes.merge(&other.scopes);
     }
 
     pub fn covers_entry(&self, path: &CanonicalPath) -> bool {
-        self.has_covering_subtree(path) || self.entries.contains(path)
+        self.scopes.covers_entry(path)
     }
 
     pub fn covers_subtree(&self, prefix: &CanonicalPath) -> bool {
-        self.has_covering_subtree(prefix)
+        self.scopes.covers_subtree(prefix)
+    }
+
+    pub fn overlaps_subtree(&self, prefix: &CanonicalPath) -> bool {
+        self.scopes.overlaps_subtree(prefix)
     }
 
     /// Durably mark every indexed, currently-verified regular file covered by
-    /// `self` and accepted by `include_path` for checkout `ck`.
+    /// `self` and permitted by `policy` for checkout `ck`.
     ///
     /// Short-circuits with 0 read transactions and 0 write transactions when
     /// `self.is_empty()`. Otherwise opens ONE read transaction, scans each
     /// minimal non-overlapping subtree prefix once via `range_meta`, looks up
     /// each remaining exact entry once via `get_indexed_meta`, commits all
     /// newly marked regular files in ONE write transaction via
-    /// [`VerificationBatch::commit_marks`], and returns a
+    /// [`VerificationBatch::commit_marks`], and returns a policy-bound
     /// [`VerificationReceipt`] only after `Ok(())`.
     pub fn persist_for_checkout(
         &self,
         store: &RedbStorage,
         ck: &CheckoutId,
-        include_path: impl Fn(&CanonicalPath) -> bool,
+        policy: VerificationPolicy,
     ) -> Result<VerificationReceipt, RedbStoreError> {
         if self.is_empty() {
             return Ok(VerificationReceipt {
                 ck: ck.clone(),
                 scopes: self.clone(),
+                policy,
                 newly_marked: HashSet::new(),
             });
         }
         let read_txn = store.begin_read()?;
         let mut batch = VerificationBatch::default();
         let mut newly_marked = HashSet::new();
-        for prefix in &self.subtrees {
+        for prefix in self.scopes.subtrees() {
+            if !policy.may_contain_allowed_entries(prefix) {
+                continue;
+            }
             for (desc_path, meta) in read_txn.range_meta(ck, prefix)? {
                 if meta.is_file()
-                    && include_path(&desc_path)
+                    && policy.allows_entry(&desc_path)
                     && !read_txn.is_hash_unverified(ck, &desc_path)?
                     && newly_marked.insert(desc_path.clone())
                 {
@@ -481,8 +559,8 @@ impl VerificationScopes {
                 }
             }
         }
-        for path in &self.entries {
-            if include_path(path) {
+        for path in self.scopes.entries() {
+            if policy.allows_entry(path) {
                 if let IndexedMeta::Cached(meta) = read_txn.get_indexed_meta(ck, path)? {
                     if meta.is_file() && newly_marked.insert(path.clone()) {
                         batch.mark(ck.clone(), path.clone());
@@ -495,32 +573,35 @@ impl VerificationScopes {
         Ok(VerificationReceipt {
             ck: ck.clone(),
             scopes: self.clone(),
+            policy,
             newly_marked,
         })
     }
 }
 
-/// Unforgeable proof that `UNVERIFIED_HASHES` markers for every eligible
-/// indexed regular file in `scopes` for `ck` have been durably committed to
-/// `redb`.
+/// Unforgeable, policy-bound proof that `UNVERIFIED_HASHES` markers for every
+/// eligible indexed regular file in `scopes` for `ck` have been durably
+/// committed to `redb`.
 ///
-/// All fields are private; instances are minted only after a storage write
-/// transaction commits (`VerificationScopes::persist_for_checkout` or
-/// `index::rename_subtree_verified` with `MarkDestinationFiles`).
+/// All fields are private; instances are minted exclusively inside
+/// `core/src/storage.rs` after a storage write transaction commits
+/// ([`VerificationScopes::persist_for_checkout`] or
+/// [`RedbStorage::write_batch_with_receipts`]).
 #[derive(Clone, Debug)]
 pub struct VerificationReceipt {
     ck: CheckoutId,
     scopes: VerificationScopes,
+    policy: VerificationPolicy,
     newly_marked: HashSet<CanonicalPath>,
 }
 
 impl VerificationReceipt {
     pub fn covers_entry(&self, ck: &CheckoutId, path: &CanonicalPath) -> bool {
-        &self.ck == ck && self.scopes.covers_entry(path)
+        &self.ck == ck && self.policy.allows_entry(path) && self.scopes.covers_entry(path)
     }
 
     pub fn covers_subtree(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> bool {
-        &self.ck == ck && self.scopes.covers_subtree(prefix)
+        &self.ck == ck && self.policy.allows_subtree(prefix) && self.scopes.covers_subtree(prefix)
     }
 
     pub fn was_newly_marked(&self, path: &CanonicalPath) -> bool {
@@ -530,27 +611,12 @@ impl VerificationReceipt {
     pub fn newly_marked(&self) -> &HashSet<CanonicalPath> {
         &self.newly_marked
     }
+}
 
-    pub(crate) fn from_atomic_subtree(ck: CheckoutId, prefix: CanonicalPath) -> Self {
-        let mut scopes = VerificationScopes::default();
-        scopes.add_subtree(prefix);
-        Self {
-            ck,
-            scopes,
-            newly_marked: HashSet::new(),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn from_atomic_entry(ck: CheckoutId, path: CanonicalPath) -> Self {
-        let mut scopes = VerificationScopes::default();
-        scopes.add_entry(path);
-        Self {
-            ck,
-            scopes,
-            newly_marked: HashSet::new(),
-        }
-    }
+struct PendingCertification {
+    ck: CheckoutId,
+    scopes: VerificationScopes,
+    policy: VerificationPolicy,
 }
 
 /// On-disk (or in-memory) storage backed by a single redb database (`spec.md` §13).
@@ -689,6 +755,7 @@ impl RedbStorage {
             CHILDREN,
             LAST_SYNCED,
             UNVERIFIED_HASHES,
+            PENDING_OUTBOUND,
             RECOVERY_EPOCHS,
             SLAVE_EPOCHS,
             APPLIED_RECOVERY,
@@ -1022,6 +1089,87 @@ impl RedbStorage {
         self.begin_read()?.range_last_synced(ck, prefix)
     }
 
+    pub fn put_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+        op: &DurableOutboundOp,
+    ) -> Result<(), RedbStoreError> {
+        self.write_batch(|batch| batch.put_pending_outbound(ck, key_path, op))
+    }
+
+    pub fn get_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+    ) -> Result<Option<DurableOutboundOp>, RedbStoreError> {
+        self.begin_read()?.get_pending_outbound(ck, key_path)
+    }
+
+    pub fn del_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.write_batch(|batch| batch.del_pending_outbound(ck, key_path))
+    }
+
+    pub fn del_pending_outbound_prefix(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.write_batch(|batch| batch.del_pending_outbound_prefix(ck, prefix))
+    }
+
+    pub fn list_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        self.begin_read()?.list_pending_outbound(ck)
+    }
+
+    pub fn range_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        self.begin_read()?.range_pending_outbound(ck, prefix)
+    }
+
+    /// Remove one settled path from a persisted `DurableOutboundOp::Delete` row
+    /// at `(ck, root)`, deleting the row when its entry list becomes empty.
+    /// Short-circuits with 0 write transactions if no matching delete entry exists.
+    pub fn remove_pending_delete_entry(
+        &self,
+        ck: &CheckoutId,
+        root: &CanonicalPath,
+        settled_path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        let needs_update = matches!(
+            self.get_pending_outbound(ck, root)?,
+            Some(DurableOutboundOp::Delete { entries, .. })
+                if entries.iter().any(|entry| &entry.path == settled_path)
+        );
+        if !needs_update {
+            return Ok(());
+        }
+        self.write_batch(|batch| batch.remove_pending_delete_entry(ck, root, settled_path))
+    }
+
+    /// Delete `(ck, key_path)` from `PENDING_OUTBOUND` if present,
+    /// short-circuiting with 0 write transactions when absent.
+    pub fn clear_pending_outbound_if_present(
+        &self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        if self.get_pending_outbound(ck, key_path)?.is_none() {
+            return Ok(());
+        }
+        self.write_batch(|batch| batch.del_pending_outbound(ck, key_path))
+    }
+
     pub fn begin_write(&self) -> Result<RedbWriteTxn, RedbStoreError> {
         Ok(RedbWriteTxn {
             txn: self.db.begin_write()?,
@@ -1035,15 +1183,37 @@ impl RedbStorage {
         &self,
         f: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
     ) -> Result<T, RedbStoreError> {
+        let (out, _) = self.write_batch_with_receipts(f)?;
+        Ok(out)
+    }
+
+    /// Execute a write batch inside a single write transaction and mint
+    /// [`VerificationReceipt`]s for every scope certified via
+    /// [`RedbWriteBatch::certify_subtree`] ONLY AFTER `txn.commit()?` succeeds.
+    pub fn write_batch_with_receipts<T>(
+        &self,
+        f: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
+    ) -> Result<(T, Vec<VerificationReceipt>), RedbStoreError> {
         let mut txn = self.begin_write()?;
         #[cfg(any(test, feature = "test-support"))]
         self.write_txn_count.fetch_add(1, Ordering::Relaxed);
-        let out = {
+        let (out, pending) = {
             let mut batch = txn.batch();
-            f(&mut batch)?
+            let out = f(&mut batch)?;
+            let pending = std::mem::take(&mut batch.pending_certifications);
+            (out, pending)
         };
         txn.commit()?;
-        Ok(out)
+        let receipts = pending
+            .into_iter()
+            .map(|entry| VerificationReceipt {
+                ck: entry.ck,
+                scopes: entry.scopes,
+                policy: entry.policy,
+                newly_marked: HashSet::new(),
+            })
+            .collect();
+        Ok((out, receipts))
     }
 
     pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
@@ -1054,6 +1224,7 @@ impl RedbStorage {
             CHILDREN,
             LAST_SYNCED,
             UNVERIFIED_HASHES,
+            PENDING_OUTBOUND,
             APPLIED_RECOVERY,
         ] {
             delete_checkout_table(&txn, table, ck)?;
@@ -1513,6 +1684,7 @@ pub struct RedbReadTxn {
     children: OnceCell<BytesReadTable>,
     last_synced: OnceCell<BytesReadTable>,
     unverified_hashes: OnceCell<Option<BytesReadTable>>,
+    pending_outbound: OnceCell<Option<BytesReadTable>>,
 }
 
 impl RedbReadTxn {
@@ -1531,6 +1703,7 @@ impl RedbReadTxn {
             children: OnceCell::new(),
             last_synced: OnceCell::new(),
             unverified_hashes: OnceCell::new(),
+            pending_outbound: OnceCell::new(),
         }
     }
 
@@ -1560,6 +1733,18 @@ impl RedbReadTxn {
             Err(err) => return Err(err.into()),
         };
         Ok(self.unverified_hashes.get_or_init(|| opened).as_ref())
+    }
+
+    fn pending_outbound_table(&self) -> Result<Option<&BytesReadTable>, RedbStoreError> {
+        if let Some(slot) = self.pending_outbound.get() {
+            return Ok(slot.as_ref());
+        }
+        let opened = match self.txn.open_table(PENDING_OUTBOUND) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(self.pending_outbound.get_or_init(|| opened).as_ref())
     }
 
     pub fn get_meta(
@@ -1709,6 +1894,48 @@ impl RedbReadTxn {
     ) -> Result<Vec<(CanonicalPath, LastSyncedRow)>, RedbStoreError> {
         collect_prefix(self.last_synced_table()?, ck, prefix, LastSyncedRow::decode)
     }
+
+    pub fn get_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+    ) -> Result<Option<DurableOutboundOp>, RedbStoreError> {
+        let Some(table) = self.pending_outbound_table()? else {
+            return Ok(None);
+        };
+        get_row_from_table(table, ck, key_path, decode_bincode)
+    }
+
+    pub fn list_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        let Some(table) = self.pending_outbound_table()? else {
+            return Ok(Vec::new());
+        };
+        let start = checkout_bound(ck, 0);
+        let end = checkout_bound(ck, 1);
+        let mut out = Vec::new();
+        for item in table.range(start.as_slice()..end.as_slice())? {
+            let (key, value) = item?;
+            let Some(path) = path_from_key(ck, key.value()) else {
+                continue;
+            };
+            out.push((path, decode_bincode(value.value())?));
+        }
+        Ok(out)
+    }
+
+    pub fn range_pending_outbound(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        let Some(table) = self.pending_outbound_table()? else {
+            return Ok(Vec::new());
+        };
+        collect_prefix(table, ck, prefix, decode_bincode)
+    }
 }
 
 fn open_cached_read_table<'a>(
@@ -1747,9 +1974,11 @@ pub struct RedbWriteBatch<'txn> {
     children: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     unverified_hashes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    pending_outbound: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_epochs: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_intents: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     committed_mutations: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    pending_certifications: Vec<PendingCertification>,
 }
 
 impl<'txn> RedbWriteBatch<'txn> {
@@ -1762,9 +1991,11 @@ impl<'txn> RedbWriteBatch<'txn> {
             children: None,
             last_synced: None,
             unverified_hashes: None,
+            pending_outbound: None,
             recovery_epochs: None,
             recovery_intents: None,
             committed_mutations: None,
+            pending_certifications: Vec::new(),
         }
     }
 
@@ -1814,6 +2045,18 @@ impl<'txn> RedbWriteBatch<'txn> {
             .unverified_hashes
             .as_mut()
             .expect("unverified_hashes table opened"))
+    }
+
+    fn pending_outbound_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.pending_outbound.is_none() {
+            self.pending_outbound = Some(self.txn.open_table(PENDING_OUTBOUND)?);
+        }
+        Ok(self
+            .pending_outbound
+            .as_mut()
+            .expect("pending_outbound table opened"))
     }
 
     fn recovery_epochs_table(
@@ -2082,6 +2325,106 @@ impl<'txn> RedbWriteBatch<'txn> {
         }
     }
 
+    /// Queue a subtree certification on this write batch so
+    /// [`RedbStorage::write_batch_with_receipts`] mints a policy-bound
+    /// [`VerificationReceipt`] ONLY AFTER the write transaction commits.
+    pub(crate) fn certify_subtree(
+        &mut self,
+        ck: CheckoutId,
+        prefix: CanonicalPath,
+        policy: VerificationPolicy,
+    ) {
+        if let Some(existing) = self
+            .pending_certifications
+            .iter_mut()
+            .find(|entry| entry.ck == ck && entry.policy == policy)
+        {
+            existing.scopes.add_subtree(prefix);
+        } else {
+            let mut scopes = VerificationScopes::default();
+            scopes.add_subtree(prefix);
+            self.pending_certifications.push(PendingCertification {
+                ck,
+                scopes,
+                policy,
+            });
+        }
+    }
+
+    pub fn put_pending_outbound(
+        &mut self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+        op: &DurableOutboundOp,
+    ) -> Result<(), RedbStoreError> {
+        let encoded = encode_bincode(op)?;
+        put_row(self.pending_outbound_table()?, ck, key_path, &encoded)
+    }
+
+    pub fn get_pending_outbound(
+        &mut self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+    ) -> Result<Option<DurableOutboundOp>, RedbStoreError> {
+        get_row_from_table(self.pending_outbound_table()?, ck, key_path, decode_bincode)
+    }
+
+    pub fn del_pending_outbound(
+        &mut self,
+        ck: &CheckoutId,
+        key_path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        remove_key(self.pending_outbound_table()?, ck, key_path)
+    }
+
+    pub fn del_pending_outbound_prefix(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        delete_interest_prefix(self.pending_outbound_table()?, ck, prefix)
+    }
+
+    pub fn range_pending_outbound(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        collect_prefix(self.pending_outbound_table()?, ck, prefix, decode_bincode)
+    }
+
+    pub fn remove_pending_delete_entry(
+        &mut self,
+        ck: &CheckoutId,
+        root: &CanonicalPath,
+        settled_path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        let Some(DurableOutboundOp::Delete {
+            root: stored_root,
+            mut entries,
+        }) = self.get_pending_outbound(ck, root)?
+        else {
+            return Ok(());
+        };
+        let before = entries.len();
+        entries.retain(|entry| &entry.path != settled_path);
+        if entries.len() == before {
+            return Ok(());
+        }
+        if entries.is_empty() {
+            self.del_pending_outbound(ck, root)
+        } else {
+            self.put_pending_outbound(
+                ck,
+                root,
+                &DurableOutboundOp::Delete {
+                    root: stored_root,
+                    entries,
+                },
+            )
+        }
+    }
+
     /// Drop everything at or below `prefix` from all per-path index tables.
     pub fn purge_prefix(
         &mut self,
@@ -2091,7 +2434,8 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_meta_prefix(ck, prefix)?;
         self.del_dir_prefix(ck, prefix)?;
         self.del_last_synced_prefix(ck, prefix)?;
-        self.clear_hash_unverified_prefix(ck, prefix)
+        self.clear_hash_unverified_prefix(ck, prefix)?;
+        self.del_pending_outbound_prefix(ck, prefix)
     }
 
     /// Drop one path from all per-path index tables.
@@ -2103,7 +2447,8 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_meta(ck, path)?;
         self.del_dir_node(ck, path)?;
         self.del_last_synced(ck, path)?;
-        self.clear_hash_unverified(ck, path)
+        self.clear_hash_unverified(ck, path)?;
+        self.del_pending_outbound(ck, path)
     }
 
     pub fn put_committed_mutation(&mut self, id: MutationId) -> Result<(), RedbStoreError> {
@@ -5069,7 +5414,9 @@ mod prefix_keys {
         assert!(empty.is_empty());
         store.reset_range_meta_calls();
         store.reset_write_txn_count();
-        let empty_receipt = empty.persist_for_checkout(&store, &ck1, |_| true).unwrap();
+        let empty_receipt = empty
+            .persist_for_checkout(&store, &ck1, VerificationPolicy::for_root(CanonicalPath::root()))
+            .unwrap();
         assert_eq!(store.range_meta_calls(), 0);
         assert_eq!(store.write_txn_count(), 0);
         assert!(!empty_receipt.covers_entry(&ck1, &p("/src/a")));
@@ -5178,26 +5525,32 @@ mod prefix_keys {
         scopes.add_entry(p("/src/absent"));
         store.reset_range_meta_calls();
         store.reset_write_txn_count();
+        let mut policy = VerificationPolicy::for_root(CanonicalPath::root());
+        policy.exclude_prefix(p("/src/a/filtered"));
         let receipt = scopes
-            .persist_for_checkout(&store, &ck1, |path| path != &p("/src/a/filtered"))
+            .persist_for_checkout(&store, &ck1, policy.clone())
             .unwrap();
 
         // Exactly 2 minimal subtrees (`/src/a` and `/src2/sub`) => 2 range_meta calls, 1 write txn.
         assert_eq!(store.range_meta_calls(), 2);
         assert_eq!(store.write_txn_count(), 1);
 
-        // Receipt coverage checks checkout identity and subtree/entry boundaries.
-        assert!(receipt.covers_subtree(&ck1, &p("/src/a")));
+        // Receipt coverage checks checkout identity, policy exclusions, and subtree/entry boundaries.
+        // `/src/a` overlaps excluded `/src/a/filtered`, so `covers_subtree("/src/a")` is false,
+        // while unaffected descendant subtrees like `/src/a/sub` and `/src2/sub` are covered.
+        assert!(!receipt.covers_subtree(&ck1, &p("/src/a")));
         assert!(receipt.covers_subtree(&ck1, &p("/src/a/sub")));
+        assert!(receipt.covers_subtree(&ck1, &p("/src2/sub")));
         assert!(receipt.covers_entry(&ck1, &p("/src/a/f1")));
+        assert!(!receipt.covers_entry(&ck1, &p("/src/a/filtered")));
         assert!(receipt.covers_entry(&ck1, &p("/src/other")));
         assert!(!receipt.covers_subtree(&ck1, &p("/src/other")));
-        assert!(!receipt.covers_subtree(&ck2, &p("/src/a")));
+        assert!(!receipt.covers_subtree(&ck2, &p("/src/a/sub")));
         assert!(!receipt.covers_entry(&ck2, &p("/src/other")));
         assert!(!receipt.covers_subtree(&ck1, &p("/src")));
         assert!(!receipt.covers_subtree(&ck1, &p("/src2")));
 
-        // Only newly marked regular files accepted by `include_path` appear in `newly_marked`.
+        // Only newly marked regular files permitted by `policy` appear in `newly_marked`.
         let expected_newly: HashSet<CanonicalPath> = [
             p("/src/a/f1"),
             p("/src/a/sub/f2"),
@@ -5232,25 +5585,108 @@ mod prefix_keys {
         store.reset_range_meta_calls();
         store.reset_write_txn_count();
         let second_receipt = scopes
-            .persist_for_checkout(&store, &ck1, |path| path != &p("/src/a/filtered"))
+            .persist_for_checkout(&store, &ck1, policy)
             .unwrap();
         assert_eq!(store.range_meta_calls(), 2);
         assert_eq!(store.write_txn_count(), 0);
         assert!(second_receipt.newly_marked().is_empty());
-        assert!(second_receipt.covers_subtree(&ck1, &p("/src/a")));
+        assert!(!second_receipt.covers_subtree(&ck1, &p("/src/a")));
+        assert!(second_receipt.covers_subtree(&ck1, &p("/src/a/sub")));
         assert!(second_receipt.covers_entry(&ck1, &p("/src/other")));
 
-        // Atomic receipt constructors respect checkout and subtree/entry distinctions.
-        let atomic_sub = VerificationReceipt::from_atomic_subtree(ck1.clone(), p("/src/moved"));
+        // Transaction-minted receipts via `write_batch_with_receipts` + `certify_subtree`
+        // respect checkout identity, policy bounds, and only mint on commit.
+        let err = store.write_batch_with_receipts(|batch| {
+            batch.certify_subtree(
+                ck1.clone(),
+                p("/src/aborted"),
+                VerificationPolicy::for_root(p("/src")),
+            );
+            Err::<(), _>(RedbStoreError::BadHash)
+        });
+        assert!(err.is_err());
+
+        let ((), receipts) = store
+            .write_batch_with_receipts(|batch| {
+                batch.certify_subtree(
+                    ck1.clone(),
+                    p("/src/moved"),
+                    VerificationPolicy::for_root(p("/src")),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        let atomic_sub = &receipts[0];
         assert!(atomic_sub.covers_subtree(&ck1, &p("/src/moved")));
         assert!(atomic_sub.covers_subtree(&ck1, &p("/src/moved/sub")));
         assert!(atomic_sub.covers_entry(&ck1, &p("/src/moved/f")));
         assert!(!atomic_sub.covers_subtree(&ck2, &p("/src/moved")));
+    }
 
-        let atomic_entry = VerificationReceipt::from_atomic_entry(ck1.clone(), p("/src/one"));
-        assert!(atomic_entry.covers_entry(&ck1, &p("/src/one")));
-        assert!(!atomic_entry.covers_subtree(&ck1, &p("/src/one")));
-        assert!(!atomic_entry.covers_entry(&ck1, &p("/src/one/child")));
-        assert!(!atomic_entry.covers_entry(&ck2, &p("/src/one")));
+    #[test]
+    fn verification_receipt_never_certifies_excluded_or_reserved_paths() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck");
+        let dir_meta = FileMetadata::directory(0, 0o040755);
+        let file_meta = |b: u8| FileMetadata::file(4, 1, 0o100644, ContentHash::from_bytes([b; 32]));
+
+        store
+            .write_batch(|batch| {
+                batch.put_meta(&ck, &p("/src"), &dir_meta)?;
+                batch.put_meta(&ck, &p("/src/rec"), &dir_meta)?;
+                batch.put_meta(&ck, &p("/src/rec/x"), &file_meta(1))?;
+                batch.put_meta(&ck, &p("/src/other"), &dir_meta)?;
+                batch.put_meta(&ck, &p("/src/other/x"), &file_meta(2))?;
+                batch.put_meta(&ck, &p("/.arborsync-tmp"), &dir_meta)?;
+                batch.put_meta(&ck, &p("/.arborsync-tmp/staged"), &file_meta(3))?;
+                batch.put_meta(&ck, &p("/.arborsync-conflicts/c"), &file_meta(4))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut policy = VerificationPolicy::for_root(CanonicalPath::root());
+        policy.exclude_prefix(p("/src/rec"));
+
+        let mut scopes = VerificationScopes::default();
+        scopes.add_subtree(CanonicalPath::root());
+
+        let receipt = scopes.persist_for_checkout(&store, &ck, policy).unwrap();
+
+        assert!(!receipt.covers_entry(&ck, &p("/src/rec/x")));
+        assert!(!receipt.covers_subtree(&ck, &p("/src/rec")));
+        assert!(!receipt.covers_subtree(&ck, &p("/src")));
+        assert!(!receipt.covers_subtree(&ck, &CanonicalPath::root()));
+        assert!(!receipt.covers_entry(&ck, &p("/.arborsync-tmp")));
+        assert!(!receipt.covers_entry(&ck, &p("/.arborsync-tmp/staged")));
+        assert!(!receipt.covers_subtree(&ck, &p("/.arborsync-tmp")));
+        assert!(!receipt.covers_entry(&ck, &p("/.arborsync-conflicts/c")));
+        assert!(receipt.covers_subtree(&ck, &p("/src/other")));
+        assert!(receipt.covers_entry(&ck, &p("/src/other/x")));
+
+        assert!(!store.is_hash_unverified(&ck, &p("/src/rec/x")).unwrap());
+        assert!(
+            !store
+                .is_hash_unverified(&ck, &p("/.arborsync-tmp/staged"))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_hash_unverified(&ck, &p("/.arborsync-conflicts/c"))
+                .unwrap()
+        );
+        assert!(store.is_hash_unverified(&ck, &p("/src/other/x")).unwrap());
+
+        // Checkout-scoped root also rejects reserved entries directly under that root
+        // and paths outside that root.
+        let mut scoped_policy = VerificationPolicy::for_root(p("/src"));
+        scoped_policy.exclude_prefix(p("/src/rec"));
+        assert!(!scoped_policy.allows_entry(&p("/src/.arborsync-tmp/x")));
+        assert!(!scoped_policy.allows_subtree(&p("/src/.arborsync-tmp")));
+        assert!(!scoped_policy.allows_entry(&p("/outside/x")));
+        assert!(!scoped_policy.allows_subtree(&p("/src")));
+        assert!(scoped_policy.allows_subtree(&p("/src/other")));
+        assert!(scoped_policy.allows_entry(&p("/src/other/x")));
+        assert!(scoped_policy.allows_entry(&p("/src/other/.arborsync-tmp")));
     }
 }

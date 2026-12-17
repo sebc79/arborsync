@@ -7,7 +7,7 @@ use crate::meta::{EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, EntryName, join_central, strip_central};
 use crate::storage::{
     CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch,
-    VerificationReceipt,
+    VerificationPolicy, VerificationReceipt,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,9 +143,11 @@ pub fn rename_subtree(
     )
 }
 
-/// Like [`rename_subtree_with_hook`], additionally minting a
-/// [`VerificationReceipt`] when `verification == RenameVerification::MarkDestinationFiles`
-/// and the `redb` write transaction commits with `Ok`.
+/// Like [`rename_subtree_with_hook`], additionally certifying `to` with
+/// `policy` and minting a [`VerificationReceipt`] via
+/// [`RedbStorage::write_batch_with_receipts`] when
+/// `verification == RenameVerification::MarkDestinationFiles` and the `redb`
+/// write transaction commits with `Ok`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rename_subtree_verified<T>(
     store: &RedbStorage,
@@ -156,22 +158,26 @@ pub(crate) fn rename_subtree_verified<T>(
     missing_ancestors: &[(CanonicalPath, FileMetadata)],
     last_synced: LastSynced,
     verification: RenameVerification,
+    policy: VerificationPolicy,
     hook: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
 ) -> Result<(T, Option<VerificationReceipt>), RedbStoreError> {
-    let value = rename_subtree_with_hook(
-        store,
-        ck,
-        from,
-        to,
-        to_new,
-        missing_ancestors,
-        last_synced,
-        verification,
-        hook,
-    )?;
-    let receipt = (verification == RenameVerification::MarkDestinationFiles)
-        .then(|| VerificationReceipt::from_atomic_subtree(ck.clone(), to.clone()));
-    Ok((value, receipt))
+    let cert_policy =
+        (verification == RenameVerification::MarkDestinationFiles).then_some(policy);
+    let (value, mut receipts) = store.write_batch_with_receipts(|batch| {
+        apply_rename_in_batch(
+            batch,
+            ck,
+            from,
+            to,
+            to_new,
+            missing_ancestors,
+            last_synced,
+            verification,
+            cert_policy.as_ref(),
+        )?;
+        hook(batch)
+    })?;
+    Ok((value, receipts.pop()))
 }
 
 /// Like [`rename_subtree`], additionally indexing `missing_ancestors` for `to`
@@ -192,103 +198,139 @@ pub fn rename_subtree_with_hook<T>(
     hook: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
 ) -> Result<T, RedbStoreError> {
     store.write_batch(|batch| {
-        let purge_to = to != from
-            && (batch.get_meta(ck, to)?.is_some()
-                || (to_new.is_dir() && last_synced == LastSynced::AdoptLeaf));
-        let (descendant_meta, descendant_last_synced, descendant_unverified) = if to_new.is_dir() {
-            let metas: Vec<(CanonicalPath, FileMetadata)> = batch
-                .range_meta(ck, from)?
-                .into_iter()
-                .filter(|(path, _)| path != from)
-                .map(|(old_path, meta)| (remap_prefix(from, to, &old_path), meta))
-                .collect();
-            let synced: Vec<(CanonicalPath, CanonicalPath, LastSyncedRow)> = batch
-                .range_last_synced(ck, from)?
-                .into_iter()
-                .filter(|(path, _)| path != from)
-                .map(|(old_path, row)| {
-                    let new_path = remap_prefix(from, to, &old_path);
-                    (old_path, new_path, row)
-                })
-                .collect();
-            let unverified: Vec<CanonicalPath> = batch
-                .range_unverified_hashes(ck, from)?
-                .into_iter()
-                .filter(|path| path != from)
-                .map(|old_path| remap_prefix(from, to, &old_path))
-                .collect();
-            (metas, synced, unverified)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-
-        let mut changes: Vec<LeafChange<'_>> =
-            Vec::with_capacity(missing_ancestors.len() + descendant_meta.len() + 3);
-        for (dir, found) in missing_ancestors {
-            changes.push(LeafChange {
-                path: dir,
-                meta: Some(found),
-                last_synced,
-            });
-        }
-        changes.push(LeafChange {
-            path: from,
-            meta: None,
+        apply_rename_in_batch(
+            batch,
+            ck,
+            from,
+            to,
+            to_new,
+            missing_ancestors,
             last_synced,
-        });
-        if purge_to {
-            changes.push(LeafChange {
-                path: to,
-                meta: None,
-                last_synced,
-            });
-        }
-        changes.push(LeafChange {
-            path: to,
-            meta: Some(to_new),
-            last_synced,
-        });
-        for (new_path, meta) in &descendant_meta {
-            changes.push(LeafChange {
-                path: new_path,
-                meta: Some(meta),
-                last_synced: LastSynced::Keep,
-            });
-        }
-
-        apply_leaves_in_batch(batch, ck, &changes, &[])?;
-
-        if to != from && !purge_to && to_new.is_dir() {
-            batch.clear_hash_unverified_prefix(ck, to)?;
-        }
-        for new_path in &descendant_unverified {
-            batch.mark_hash_unverified(ck, new_path)?;
-        }
-        if verification == RenameVerification::MarkDestinationFiles {
-            if to_new.is_file() {
-                batch.mark_hash_unverified(ck, to)?;
-            } else if to_new.is_dir() {
-                for (new_path, meta) in &descendant_meta {
-                    if meta.is_file() {
-                        batch.mark_hash_unverified(ck, new_path)?;
-                    }
-                }
-            }
-        }
-
-        if last_synced == LastSynced::Keep {
-            for (old_path, _, _) in &descendant_last_synced {
-                batch.del_last_synced(ck, old_path)?;
-            }
-        }
-        for (_, new_path, row) in &descendant_last_synced {
-            batch.put_last_synced(ck, new_path, row.node, row.content_hash)?;
-        }
+            verification,
+            None,
+        )?;
         hook(batch)
     })
 }
 
-fn apply_leaves_in_batch<'a>(
+/// Apply a subtree rename inside an existing [`RedbWriteBatch`], optionally
+/// marking moved regular-file destinations in `UNVERIFIED_HASHES` and queueing
+/// a policy-bound [`RedbWriteBatch::certify_subtree`] receipt when `policy` is
+/// supplied alongside [`RenameVerification::MarkDestinationFiles`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_rename_in_batch(
+    batch: &mut RedbWriteBatch<'_>,
+    ck: &CheckoutId,
+    from: &CanonicalPath,
+    to: &CanonicalPath,
+    to_new: &FileMetadata,
+    missing_ancestors: &[(CanonicalPath, FileMetadata)],
+    last_synced: LastSynced,
+    verification: RenameVerification,
+    policy: Option<&VerificationPolicy>,
+) -> Result<(), RedbStoreError> {
+    let purge_to = to != from
+        && (batch.get_meta(ck, to)?.is_some()
+            || (to_new.is_dir() && last_synced == LastSynced::AdoptLeaf));
+    let (descendant_meta, descendant_last_synced, descendant_unverified) = if to_new.is_dir() {
+        let metas: Vec<(CanonicalPath, FileMetadata)> = batch
+            .range_meta(ck, from)?
+            .into_iter()
+            .filter(|(path, _)| path != from)
+            .map(|(old_path, meta)| (remap_prefix(from, to, &old_path), meta))
+            .collect();
+        let synced: Vec<(CanonicalPath, CanonicalPath, LastSyncedRow)> = batch
+            .range_last_synced(ck, from)?
+            .into_iter()
+            .filter(|(path, _)| path != from)
+            .map(|(old_path, row)| {
+                let new_path = remap_prefix(from, to, &old_path);
+                (old_path, new_path, row)
+            })
+            .collect();
+        let unverified: Vec<CanonicalPath> = batch
+            .range_unverified_hashes(ck, from)?
+            .into_iter()
+            .filter(|path| path != from)
+            .map(|old_path| remap_prefix(from, to, &old_path))
+            .collect();
+        (metas, synced, unverified)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let mut changes: Vec<LeafChange<'_>> =
+        Vec::with_capacity(missing_ancestors.len() + descendant_meta.len() + 3);
+    for (dir, found) in missing_ancestors {
+        changes.push(LeafChange {
+            path: dir,
+            meta: Some(found),
+            last_synced,
+        });
+    }
+    changes.push(LeafChange {
+        path: from,
+        meta: None,
+        last_synced,
+    });
+    if purge_to {
+        changes.push(LeafChange {
+            path: to,
+            meta: None,
+            last_synced,
+        });
+    }
+    changes.push(LeafChange {
+        path: to,
+        meta: Some(to_new),
+        last_synced,
+    });
+    for (new_path, meta) in &descendant_meta {
+        changes.push(LeafChange {
+            path: new_path,
+            meta: Some(meta),
+            last_synced: LastSynced::Keep,
+        });
+    }
+
+    apply_leaves_in_batch(batch, ck, &changes, &[])?;
+
+    if to != from && !purge_to && to_new.is_dir() {
+        batch.clear_hash_unverified_prefix(ck, to)?;
+    }
+    for new_path in &descendant_unverified {
+        batch.mark_hash_unverified(ck, new_path)?;
+    }
+    if verification == RenameVerification::MarkDestinationFiles {
+        let allowed = |path: &CanonicalPath| policy.is_none_or(|p| p.allows_entry(path));
+        if to_new.is_file() {
+            if allowed(to) {
+                batch.mark_hash_unverified(ck, to)?;
+            }
+        } else if to_new.is_dir() {
+            for (new_path, meta) in &descendant_meta {
+                if meta.is_file() && allowed(new_path) {
+                    batch.mark_hash_unverified(ck, new_path)?;
+                }
+            }
+        }
+        if let Some(policy) = policy {
+            batch.certify_subtree(ck.clone(), to.clone(), policy.clone());
+        }
+    }
+
+    if last_synced == LastSynced::Keep {
+        for (old_path, _, _) in &descendant_last_synced {
+            batch.del_last_synced(ck, old_path)?;
+        }
+    }
+    for (_, new_path, row) in &descendant_last_synced {
+        batch.put_last_synced(ck, new_path, row.node, row.content_hash)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_leaves_in_batch<'a>(
     batch: &mut RedbWriteBatch<'_>,
     ck: &CheckoutId,
     changes: &[LeafChange<'a>],
@@ -353,8 +395,10 @@ fn apply_leaf(
             batch.put_meta(ck, change.path, meta)?;
             if meta.is_dir() {
                 batch.clear_hash_unverified(ck, change.path)?;
+                batch.del_pending_outbound(ck, change.path)?;
             } else {
                 batch.clear_hash_unverified_prefix(ck, change.path)?;
+                batch.del_pending_outbound_prefix(ck, change.path)?;
             }
             if change.last_synced == LastSynced::AdoptLeaf {
                 batch.put_last_synced(
@@ -1544,6 +1588,8 @@ mod tests {
         )
         .unwrap();
 
+        let policy = VerificationPolicy::for_root(p("/src"));
+
         // Hook error rolls back transaction and yields Err (no receipt).
         let err = rename_subtree_verified(
             &store,
@@ -1554,6 +1600,7 @@ mod tests {
             &[],
             LastSynced::Keep,
             RenameVerification::MarkDestinationFiles,
+            policy.clone(),
             |_| Err::<(), _>(RedbStoreError::BadHash),
         );
         assert!(err.is_err());
@@ -1568,6 +1615,7 @@ mod tests {
             &[],
             LastSynced::Keep,
             RenameVerification::PreserveExisting,
+            policy.clone(),
             |_| Ok(()),
         )
         .unwrap();
@@ -1583,6 +1631,7 @@ mod tests {
             &[],
             LastSynced::Keep,
             RenameVerification::MarkDestinationFiles,
+            policy,
             |_| Ok(()),
         )
         .unwrap();
@@ -1591,5 +1640,260 @@ mod tests {
         assert!(receipt.covers_entry(&ck, &p("/src/c/x")));
         assert!(!receipt.covers_subtree(&ck, &p("/src/b")));
         assert!(!receipt.covers_subtree(&other_ck, &p("/src/c")));
+    }
+
+    #[test]
+    fn pending_outbound_persists_across_reopen_sorts_deepest_first_and_clears_on_replacement() {
+        use crate::storage::{DurableDeleteBasis, DurableDeleteEntry, DurableOutboundOp};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let ck1 = CheckoutId::new("ck1");
+        let ck2 = CheckoutId::new("ck2");
+
+        let f1 = file(1);
+        let f2 = file(2);
+        let d = dir_meta();
+
+        // 1. Validated `DurableOutboundOp::delete` filters out-of-root entries,
+        //    returns None when empty, deduplicates, and sorts strictly deepest-first.
+        assert!(
+            DurableOutboundOp::delete(
+                p("/src/dir"),
+                vec![DurableDeleteEntry {
+                    path: p("/src/other"),
+                    basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+                }],
+            )
+            .is_none()
+        );
+        assert!(DurableOutboundOp::delete(p("/src/dir"), Vec::new()).is_none());
+
+        let delete_op = DurableOutboundOp::delete(
+            p("/src/dir"),
+            vec![
+                DurableDeleteEntry {
+                    path: p("/src/dir"),
+                    basis: DurableDeleteBasis::Directory {
+                        basis: file_node(&d),
+                        mode: 0o040755,
+                    },
+                },
+                DurableDeleteEntry {
+                    path: p("/src/dir/a"),
+                    basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+                },
+                DurableDeleteEntry {
+                    path: p("/src/dir/sub/deep"),
+                    basis: DurableDeleteBasis::Leaf(file_node(&f2)),
+                },
+                DurableDeleteEntry {
+                    path: p("/src/dir/sub"),
+                    basis: DurableDeleteBasis::Directory {
+                        basis: file_node(&d),
+                        mode: 0o040755,
+                    },
+                },
+                // Out-of-root entry must be filtered out; duplicate path deduplicated.
+                DurableDeleteEntry {
+                    path: p("/src/dir2/outside"),
+                    basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+                },
+                DurableDeleteEntry {
+                    path: p("/src/dir/a"),
+                    basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+                },
+            ],
+        )
+        .expect("non-empty delete op");
+
+        let expected_order = vec![
+            p("/src/dir/sub/deep"),
+            p("/src/dir/a"),
+            p("/src/dir/sub"),
+            p("/src/dir"),
+        ];
+        match &delete_op {
+            DurableOutboundOp::Delete { root, entries } => {
+                assert_eq!(root, &p("/src/dir"));
+                let paths: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
+                assert_eq!(paths, expected_order);
+            }
+            _ => panic!("expected Delete op"),
+        }
+
+        let rename_op = DurableOutboundOp::Rename {
+            from: p("/src/old"),
+            to: p("/src/new"),
+            from_basis: file_node(&f1),
+            from_dir_mode: None,
+            to_new: f2.clone(),
+        };
+
+        // 2. Persist on disk, close, reopen, and verify durability & checkout isolation.
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            store
+                .put_pending_outbound(&ck1, delete_op.key_path(), &delete_op)
+                .unwrap();
+            store
+                .put_pending_outbound(&ck1, rename_op.key_path(), &rename_op)
+                .unwrap();
+            store
+                .put_pending_outbound(&ck2, delete_op.key_path(), &delete_op)
+                .unwrap();
+        }
+
+        let store = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(
+            store.get_pending_outbound(&ck1, &p("/src/dir")).unwrap(),
+            Some(delete_op.clone())
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck1, &p("/src/old")).unwrap(),
+            Some(rename_op.clone())
+        );
+        assert_eq!(
+            store.list_pending_outbound(&ck1).unwrap(),
+            vec![
+                (p("/src/dir"), delete_op.clone()),
+                (p("/src/old"), rename_op.clone()),
+            ]
+        );
+        assert_eq!(
+            store.range_pending_outbound(&ck1, &p("/src/dir")).unwrap(),
+            vec![(p("/src/dir"), delete_op.clone())]
+        );
+
+        // 3. `remove_pending_delete_entry` and `clear_pending_outbound_if_present`
+        //    short-circuit with 0 write txns when no matching row/entry exists.
+        store.reset_write_txn_count();
+        store
+            .remove_pending_delete_entry(&ck1, &p("/src/missing"), &p("/src/missing/x"))
+            .unwrap();
+        store
+            .remove_pending_delete_entry(&ck1, &p("/src/dir"), &p("/src/dir/nonexistent"))
+            .unwrap();
+        store
+            .remove_pending_delete_entry(&ck1, &p("/src/old"), &p("/src/old"))
+            .unwrap();
+        store
+            .clear_pending_outbound_if_present(&ck1, &p("/src/missing"))
+            .unwrap();
+        assert_eq!(store.write_txn_count(), 0);
+
+        // Removing settled entries one by one preserves remaining entries until empty.
+        store
+            .remove_pending_delete_entry(&ck1, &p("/src/dir"), &p("/src/dir/sub/deep"))
+            .unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        match store
+            .get_pending_outbound(&ck1, &p("/src/dir"))
+            .unwrap()
+            .unwrap()
+        {
+            DurableOutboundOp::Delete { entries, .. } => {
+                let paths: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
+                assert_eq!(paths, vec![p("/src/dir/a"), p("/src/dir/sub"), p("/src/dir")]);
+            }
+            _ => panic!("expected Delete op"),
+        }
+        for path in [p("/src/dir/a"), p("/src/dir/sub"), p("/src/dir")] {
+            store
+                .remove_pending_delete_entry(&ck1, &p("/src/dir"), &path)
+                .unwrap();
+        }
+        assert_eq!(
+            store.get_pending_outbound(&ck1, &p("/src/dir")).unwrap(),
+            None
+        );
+
+        // 4. Atomic clearing when `index::commit_leaves` writes a new file or dir:
+        //    - Replacing `/src/dir` with a File clears `/src/dir` AND descendant pending ops.
+        //    - Replacing `/src/keep` with a Dir clears exact `/src/keep`, preserving `/src/keep/child`.
+        let child_delete = DurableOutboundOp::delete(
+            p("/src/dir/child"),
+            vec![DurableDeleteEntry {
+                path: p("/src/dir/child"),
+                basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+            }],
+        )
+        .unwrap();
+        let keep_root_delete = DurableOutboundOp::delete(
+            p("/src/keep"),
+            vec![DurableDeleteEntry {
+                path: p("/src/keep"),
+                basis: DurableDeleteBasis::Directory {
+                    basis: file_node(&d),
+                    mode: 0o040755,
+                },
+            }],
+        )
+        .unwrap();
+        let keep_child_delete = DurableOutboundOp::delete(
+            p("/src/keep/child"),
+            vec![DurableDeleteEntry {
+                path: p("/src/keep/child"),
+                basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+            }],
+        )
+        .unwrap();
+        store
+            .put_pending_outbound(&ck1, &p("/src/dir"), &delete_op)
+            .unwrap();
+        store
+            .put_pending_outbound(&ck1, &p("/src/dir/child"), &child_delete)
+            .unwrap();
+        store
+            .put_pending_outbound(&ck1, &p("/src/keep"), &keep_root_delete)
+            .unwrap();
+        store
+            .put_pending_outbound(&ck1, &p("/src/keep/child"), &keep_child_delete)
+            .unwrap();
+
+        commit_leaves(
+            &store,
+            &ck1,
+            [
+                LeafChange {
+                    path: &p("/src/dir"),
+                    meta: Some(&f1),
+                    last_synced: LastSynced::Keep,
+                },
+                LeafChange {
+                    path: &p("/src/keep"),
+                    meta: Some(&d),
+                    last_synced: LastSynced::Keep,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_pending_outbound(&ck1, &p("/src/dir")).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_pending_outbound(&ck1, &p("/src/dir/child"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck1, &p("/src/keep")).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_pending_outbound(&ck1, &p("/src/keep/child"))
+                .unwrap(),
+            Some(keep_child_delete)
+        );
+        // `ck2` remains untouched until `delete_checkout(&ck2)`.
+        assert_eq!(
+            store.get_pending_outbound(&ck2, &p("/src/dir")).unwrap(),
+            Some(delete_op)
+        );
+        store.delete_checkout(&ck2).unwrap();
+        assert!(store.list_pending_outbound(&ck2).unwrap().is_empty());
     }
 }

@@ -7,7 +7,8 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::storage::{
-    CheckoutId, RedbStorage, RedbStoreError, VerificationBatch, VerificationScopes,
+    CheckoutId, RedbStorage, RedbStoreError, VerificationBatch, VerificationPolicy,
+    VerificationScopes,
 };
 use crate::watch::LocalEvent;
 
@@ -99,10 +100,12 @@ impl Master {
                 scopes.add_subtree(to.clone());
             }
         }
+        let mut policy = VerificationPolicy::for_root(CanonicalPath::root());
+        for prefix in self.recovery.active_recovering_prefixes() {
+            policy.exclude_prefix(prefix);
+        }
         let receipt = scopes
-            .persist_for_checkout(&self.store, &CheckoutId::master(), |p| {
-                !p.has_reserved_root_name() && !self.path_under_active_recovery(p)
-            })
+            .persist_for_checkout(&self.store, &CheckoutId::master(), policy)
             .map_err(MasterError::index)?;
 
         // Stage 3: Execute fallible filesystem inspection and plan construction.

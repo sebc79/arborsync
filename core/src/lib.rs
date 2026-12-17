@@ -44,12 +44,14 @@ pub use meta::{
     SymlinkMetadata, VerifiedMetadata,
 };
 pub use path::{
-    CanonicalPath, EntryName, PathError, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
-    is_reserved_root_entry, local_to_canonical, strip_central,
+    CanonicalPath, EntryName, PathError, PathScopes, RESERVED_CONFLICTS, RESERVED_TMP,
+    canonical_to_host, is_reserved_root_entry, local_to_canonical, strip_central,
 };
 pub use storage::{
-    CheckoutId, IndexedMeta, LastSyncedRow, MutationId, RedbReadTxn, RedbStorage, RedbWriteBatch,
-    RedbWriteTxn, UnverifiedClear, UnverifiedClearOp, VerificationBatch,
+    CheckoutId, DurableDeleteBasis, DurableDeleteEntry, DurableOutboundOp, IndexedMeta,
+    LastSyncedRow, MutationId, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
+    UnverifiedClear, UnverifiedClearOp, VerificationBatch, VerificationPolicy, VerificationReceipt,
+    VerificationScopes,
 };
 pub use tune::{FulfillAdmission, FulfillCap, Tune, WorkerCount, WorkerCountSpec};
 pub use watch::LocalEvent;

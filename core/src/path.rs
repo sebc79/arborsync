@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -195,6 +196,138 @@ impl<'de> Deserialize<'de> for CanonicalPath {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
         Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Normalized collection of non-overlapping subtree prefixes and exact paths
+/// not already covered by any subtree prefix.
+///
+/// Inserting a broader prefix removes any subsumed narrower prefixes and exact
+/// entries via bounded `BTreeSet` range scans, and inserting a prefix or exact
+/// entry already covered by an existing subtree prefix is a no-op.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathScopes {
+    subtrees: BTreeSet<CanonicalPath>,
+    entries: BTreeSet<CanonicalPath>,
+}
+
+impl PathScopes {
+    pub fn is_empty(&self) -> bool {
+        self.subtrees.is_empty() && self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.subtrees.clear();
+        self.entries.clear();
+    }
+
+    pub fn subtrees(&self) -> &BTreeSet<CanonicalPath> {
+        &self.subtrees
+    }
+
+    pub fn entries(&self) -> &BTreeSet<CanonicalPath> {
+        &self.entries
+    }
+
+    fn has_covering_subtree(&self, path: &CanonicalPath) -> bool {
+        if self.subtrees.is_empty() {
+            return false;
+        }
+        if self.subtrees.contains(path.as_str()) {
+            return true;
+        }
+        if path.is_root() {
+            return false;
+        }
+        if self.subtrees.contains("/") {
+            return true;
+        }
+        let mut cur = path.as_str();
+        while let Some((head, _)) = cur.rsplit_once('/') {
+            if head.is_empty() {
+                break;
+            }
+            if self.subtrees.contains(head) {
+                return true;
+            }
+            cur = head;
+        }
+        false
+    }
+
+    /// Add a subtree prefix, ignoring prefixes already covered by an existing
+    /// subtree/ancestor and removing any subsumed narrower prefixes or exact
+    /// entries via bounded `BTreeSet` range scans.
+    pub fn add_subtree(&mut self, prefix: CanonicalPath) {
+        if self.has_covering_subtree(&prefix) {
+            return;
+        }
+        if prefix.is_root() {
+            self.subtrees.clear();
+            self.entries.clear();
+            self.subtrees.insert(prefix);
+            return;
+        }
+        let subsumed_subtrees: Vec<CanonicalPath> = prefix.with_strict_descendant_bounds(|lo, hi| {
+            self.subtrees.range::<str, _>((lo, hi)).cloned().collect()
+        });
+        for sub in subsumed_subtrees {
+            self.subtrees.remove(&sub);
+        }
+        self.entries.remove(&prefix);
+        let subsumed_entries: Vec<CanonicalPath> = prefix.with_strict_descendant_bounds(|lo, hi| {
+            self.entries.range::<str, _>((lo, hi)).cloned().collect()
+        });
+        for entry in subsumed_entries {
+            self.entries.remove(&entry);
+        }
+        self.subtrees.insert(prefix);
+    }
+
+    /// Add an exact entry path, ignoring paths already covered by a subtree
+    /// prefix or already present.
+    pub fn add_entry(&mut self, path: CanonicalPath) {
+        if self.has_covering_subtree(&path) {
+            return;
+        }
+        self.entries.insert(path);
+    }
+
+    /// Merge all subtrees and exact entries from `other` into `self`,
+    /// preserving normalization.
+    pub fn merge(&mut self, other: &Self) {
+        for sub in &other.subtrees {
+            self.add_subtree(sub.clone());
+        }
+        for entry in &other.entries {
+            self.add_entry(entry.clone());
+        }
+    }
+
+    pub fn covers_entry(&self, path: &CanonicalPath) -> bool {
+        self.has_covering_subtree(path) || self.entries.contains(path)
+    }
+
+    pub fn covers_subtree(&self, prefix: &CanonicalPath) -> bool {
+        self.has_covering_subtree(prefix)
+    }
+
+    /// True iff any subtree or exact entry in `self` is covered by `prefix`
+    /// OR `prefix` (or an ancestor of `prefix`) is in `self.subtrees`.
+    pub fn overlaps_subtree(&self, prefix: &CanonicalPath) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if prefix.is_root() {
+            return true;
+        }
+        if self.has_covering_subtree(prefix) || self.entries.contains(prefix.as_str()) {
+            return true;
+        }
+        prefix.with_strict_descendant_bounds(|lo, hi| {
+            self.subtrees.range::<str, _>((lo, hi)).next().is_some()
+                || self.entries.range::<str, _>((lo, hi)).next().is_some()
+        })
     }
 }
 
@@ -623,5 +756,117 @@ mod stored {
         assert!(path_a.file_name().unwrap().to_str().unwrap().len() <= 255);
         assert!(path_b.file_name().unwrap().to_str().unwrap().len() <= 255);
         assert_ne!(path_a, path_b);
+    }
+
+    #[test]
+    fn path_scopes_subsumption_overlap_and_exact_dedup() {
+        let p = |raw: &str| CanonicalPath::parse(raw).unwrap();
+
+        let mut scopes = PathScopes::default();
+        assert!(scopes.is_empty());
+        assert!(!scopes.overlaps_subtree(&CanonicalPath::root()));
+        assert!(!scopes.overlaps_subtree(&p("/src")));
+
+        // Exact entry deduplication & sibling boundaries around '/' vs '-', '.', '2'.
+        scopes.add_entry(p("/src/a/f1"));
+        scopes.add_entry(p("/src/a/f1"));
+        scopes.add_entry(p("/src/a/sub/f2"));
+        scopes.add_entry(p("/src/a"));
+        scopes.add_entry(p("/src/other"));
+        scopes.add_entry(p("/src-dash/f"));
+        scopes.add_entry(p("/src.dot/f"));
+        scopes.add_entry(p("/src2/f"));
+
+        // Exact entry `/src/a` overlaps `/src` and `/src/a`, NOT `/src/a/sub` (exact is not subtree),
+        // and `/src/a/sub/f2` DOES overlap `/src/a/sub`.
+        assert!(scopes.overlaps_subtree(&p("/src")));
+        assert!(scopes.overlaps_subtree(&p("/src/a")));
+        assert!(scopes.overlaps_subtree(&p("/src/a/sub")));
+        assert!(!scopes.overlaps_subtree(&p("/src/other/child")));
+        assert!(scopes.overlaps_subtree(&p("/src/other")));
+        assert!(!scopes.overlaps_subtree(&p("/src3")));
+
+        // Adding a narrower subtree subsumes covered exact entries and narrower subtrees.
+        scopes.add_subtree(p("/src/a/sub"));
+        scopes.add_subtree(p("/src/a/sub/deep"));
+        scopes.add_subtree(p("/src/a/sub"));
+        scopes.add_subtree(p("/src2/sub"));
+        assert!(scopes.subtrees().contains(&p("/src/a/sub")));
+        assert!(!scopes.subtrees().contains(&p("/src/a/sub/deep")));
+        assert!(!scopes.entries().contains(&p("/src/a/sub/f2")));
+
+        // Broader subtree `/src/a` subsumes `/src/a/sub` and exact `/src/a`, `/src/a/f1`,
+        // leaving siblings untouched.
+        scopes.add_subtree(p("/src/a"));
+        assert_eq!(
+            scopes.subtrees().iter().cloned().collect::<Vec<_>>(),
+            vec![p("/src/a"), p("/src2/sub")]
+        );
+        assert_eq!(
+            scopes.entries().iter().cloned().collect::<Vec<_>>(),
+            vec![
+                p("/src-dash/f"),
+                p("/src.dot/f"),
+                p("/src/other"),
+                p("/src2/f"),
+            ]
+        );
+
+        // Descendant entry/subtree under `/src/a` is ignored.
+        scopes.add_entry(p("/src/a/nested/file"));
+        scopes.add_subtree(p("/src/a/nested"));
+        assert_eq!(scopes.subtrees().len(), 2);
+        assert_eq!(scopes.entries().len(), 4);
+
+        // `covers_entry` / `covers_subtree` / `overlaps_subtree` with sibling boundary `/src` vs `/src2`.
+        let mut src_only = PathScopes::default();
+        src_only.add_subtree(p("/src"));
+        assert!(src_only.covers_subtree(&p("/src")));
+        assert!(src_only.covers_subtree(&p("/src/a")));
+        assert!(src_only.covers_entry(&p("/src/a/b")));
+        assert!(src_only.overlaps_subtree(&CanonicalPath::root()));
+        assert!(src_only.overlaps_subtree(&p("/src")));
+        assert!(src_only.overlaps_subtree(&p("/src/deep")));
+        assert!(!src_only.covers_subtree(&p("/src2")));
+        assert!(!src_only.covers_entry(&p("/src2/f")));
+        assert!(!src_only.overlaps_subtree(&p("/src2")));
+        assert!(!src_only.overlaps_subtree(&p("/src-dash")));
+        assert!(!src_only.overlaps_subtree(&p("/src.dot")));
+
+        // Merge combines two scopes and preserves normalization.
+        let mut merged = scopes.clone();
+        merged.merge(&src_only);
+        assert_eq!(
+            merged.subtrees().iter().cloned().collect::<Vec<_>>(),
+            vec![p("/src"), p("/src2/sub")]
+        );
+        assert_eq!(
+            merged.entries().iter().cloned().collect::<Vec<_>>(),
+            vec![p("/src-dash/f"), p("/src.dot/f"), p("/src2/f")]
+        );
+
+        // Exact-only overlap checks: exact `/a/b` overlaps `/a` and `/a/b`, NOT `/a/b/c` or `/a/b2`.
+        let mut exact_only = PathScopes::default();
+        exact_only.add_entry(p("/a/b"));
+        assert!(exact_only.overlaps_subtree(&CanonicalPath::root()));
+        assert!(exact_only.overlaps_subtree(&p("/a")));
+        assert!(exact_only.overlaps_subtree(&p("/a/b")));
+        assert!(!exact_only.overlaps_subtree(&p("/a/b/c")));
+        assert!(!exact_only.overlaps_subtree(&p("/a/b2")));
+        assert!(!exact_only.overlaps_subtree(&p("/a2")));
+
+        // Root `/` subsumes everything; `clear` empties both sets.
+        merged.add_subtree(CanonicalPath::root());
+        assert_eq!(
+            merged.subtrees().iter().cloned().collect::<Vec<_>>(),
+            vec![CanonicalPath::root()]
+        );
+        assert!(merged.entries().is_empty());
+        assert!(merged.covers_subtree(&p("/anything")));
+        assert!(merged.overlaps_subtree(&p("/anything")));
+
+        merged.clear();
+        assert!(merged.is_empty());
+        assert!(!merged.overlaps_subtree(&CanonicalPath::root()));
     }
 }

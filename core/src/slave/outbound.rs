@@ -5,31 +5,33 @@ use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
-use crate::storage::{CheckoutId, VerificationBatch, VerificationReceipt, VerificationScopes};
+use crate::storage::{
+    CheckoutId, VerificationBatch, VerificationPolicy, VerificationReceipt, VerificationScopes,
+};
 use crate::watch::LocalEvent;
 
 use super::local::PlannedBatch;
 use super::operations::{AbortedFulfill, CheckoutLockTrie, LockKind, OperationRegistry};
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CoverageLevel {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Coverage {
     None,
-    Entry,
-    Subtree,
+    Entry { ck: CheckoutId, path: CanonicalPath },
+    Subtree { ck: CheckoutId, prefix: CanonicalPath },
 }
 
-/// Unforgeable proof of durable `UNVERIFIED_HASHES` coverage attached to a
-/// [`DirtyMode`].
+/// Unforgeable, checkout-and-path-bound proof of durable `UNVERIFIED_HASHES`
+/// coverage attached to a [`DirtyMode`].
 ///
-/// The inner [`CoverageLevel`] is private to `slave::outbound`; the ONLY
+/// The inner [`Coverage`] is private to `slave::outbound`; the ONLY
 /// non-[`Self::NONE`] constructor is [`Self::from_receipt`], which derives
-/// coverage directly from a committed [`VerificationReceipt`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PersistedCoverage(CoverageLevel);
+/// bound coverage directly from a committed [`VerificationReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PersistedCoverage(Coverage);
 
 impl PersistedCoverage {
-    pub(super) const NONE: Self = Self(CoverageLevel::None);
+    pub(super) const NONE: Self = Self(Coverage::None);
 
     pub(super) fn from_receipt(
         receipt: &VerificationReceipt,
@@ -37,24 +39,37 @@ impl PersistedCoverage {
         path: &CanonicalPath,
     ) -> Self {
         if receipt.covers_subtree(ck, path) {
-            Self(CoverageLevel::Subtree)
+            Self(Coverage::Subtree {
+                ck: ck.clone(),
+                prefix: path.clone(),
+            })
         } else if receipt.covers_entry(ck, path) {
-            Self(CoverageLevel::Entry)
+            Self(Coverage::Entry {
+                ck: ck.clone(),
+                path: path.clone(),
+            })
         } else {
             Self::NONE
         }
     }
 
-    const fn is_none(self) -> bool {
-        matches!(self.0, CoverageLevel::None)
+    fn covers_entry(&self, ck: &CheckoutId, path: &CanonicalPath) -> bool {
+        match &self.0 {
+            Coverage::None => false,
+            Coverage::Entry { ck: c, path: p } => c == ck && p == path,
+            Coverage::Subtree { ck: c, prefix } => c == ck && prefix.covers(path),
+        }
     }
 
-    const fn is_subtree(self) -> bool {
-        matches!(self.0, CoverageLevel::Subtree)
+    fn covers_subtree(&self, ck: &CheckoutId, prefix: &CanonicalPath) -> bool {
+        match &self.0 {
+            Coverage::Subtree { ck: c, prefix: p } => c == ck && p.covers(prefix),
+            Coverage::None | Coverage::Entry { .. } => false,
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DirtyMode {
     pub(super) recurse_dirs: bool,
     pub(super) skip_unchanged: bool,
@@ -92,7 +107,7 @@ impl DirtyMode {
     pub(super) const CHILD_SCAN: Self = Self::new(true, true, false, false);
     pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false, false);
 
-    pub(super) const fn with_persisted(mut self, coverage: PersistedCoverage) -> Self {
+    pub(super) fn with_persisted(mut self, coverage: PersistedCoverage) -> Self {
         if self.force_rehash {
             self.persisted = coverage;
         } else {
@@ -111,50 +126,65 @@ impl DirtyMode {
             return self;
         }
         let next = PersistedCoverage::from_receipt(receipt, ck, path);
-        self.persisted = match (self.persisted.0, next.0) {
-            (CoverageLevel::Subtree, _) | (_, CoverageLevel::Subtree) => {
-                PersistedCoverage(CoverageLevel::Subtree)
+        self.persisted = match (&self.persisted.0, &next.0) {
+            (_, Coverage::None) => self.persisted,
+            (Coverage::Subtree { ck: c, prefix }, Coverage::Subtree { ck: nc, prefix: np })
+                if c == ck && nc == ck && prefix.covers(np) =>
+            {
+                self.persisted
             }
-            (CoverageLevel::Entry, _) | (_, CoverageLevel::Entry) => {
-                PersistedCoverage(CoverageLevel::Entry)
+            (_, Coverage::Subtree { .. }) => next,
+            (Coverage::Subtree { ck: c, prefix }, Coverage::Entry { .. })
+                if c == ck && prefix.covers(path) =>
+            {
+                self.persisted
             }
-            (CoverageLevel::None, CoverageLevel::None) => PersistedCoverage::NONE,
+            (_, Coverage::Entry { .. }) => next,
         };
         self
     }
 
-    pub(super) const fn needs_persist(self) -> bool {
+    pub(super) fn needs_persist(&self, ck: &CheckoutId, path: &CanonicalPath) -> bool {
         if !self.force_rehash {
             false
         } else if self.force_subtree {
-            !self.persisted.is_subtree()
+            !self.persisted.covers_subtree(ck, path)
         } else {
-            self.persisted.is_none()
+            !self.persisted.covers_entry(ck, path)
         }
     }
 
-    pub(super) fn merge(self, other: Self) -> Self {
+    pub(super) fn merge(self, other: Self, ck: &CheckoutId, path: &CanonicalPath) -> Self {
         let force_rehash = self.force_rehash || other.force_rehash;
         let force_subtree = self.force_subtree || other.force_subtree;
         let persisted = if !force_rehash {
             PersistedCoverage::NONE
-        } else if self.needs_persist() || other.needs_persist() {
-            // At least one side carries an unpersisted forced mutation; drop
-            // durable coverage so the next blocked check persists it.
+        } else if self.needs_persist(ck, path) || other.needs_persist(ck, path) {
+            // At least one side carries an unpersisted forced mutation (or a
+            // proof that does not match `(ck, path)`); drop durable coverage so
+            // the next blocked check persists it.
             PersistedCoverage::NONE
         } else if !self.force_rehash {
             other.persisted
         } else if !other.force_rehash {
             self.persisted
         } else {
-            match (self.persisted.0, other.persisted.0) {
-                (CoverageLevel::Subtree, _) | (_, CoverageLevel::Subtree) => {
-                    PersistedCoverage(CoverageLevel::Subtree)
+            match (&self.persisted.0, &other.persisted.0) {
+                (
+                    Coverage::Subtree { prefix: p1, .. },
+                    Coverage::Subtree { prefix: p2, .. },
+                ) => {
+                    if p1.covers(p2) {
+                        self.persisted
+                    } else {
+                        other.persisted
+                    }
                 }
-                (CoverageLevel::Entry, _) | (_, CoverageLevel::Entry) => {
-                    PersistedCoverage(CoverageLevel::Entry)
-                }
-                (CoverageLevel::None, CoverageLevel::None) => PersistedCoverage::NONE,
+                (Coverage::Subtree { .. }, _) => self.persisted,
+                (_, Coverage::Subtree { .. }) => other.persisted,
+                (Coverage::Entry { .. }, _) => self.persisted,
+                (_, Coverage::Entry { .. }) => other.persisted,
+                (Coverage::None, Coverage::None) => PersistedCoverage::NONE,
             }
         };
         Self {
@@ -166,12 +196,11 @@ impl DirtyMode {
         }
     }
 
-    pub(super) const fn child_mode(self) -> Self {
+    pub(super) fn child_mode(&self) -> Self {
         if self.force_subtree {
-            let coverage = if self.persisted.is_subtree() {
-                PersistedCoverage(CoverageLevel::Subtree)
-            } else {
-                PersistedCoverage::NONE
+            let coverage = match &self.persisted.0 {
+                Coverage::Subtree { .. } => self.persisted.clone(),
+                Coverage::None | Coverage::Entry { .. } => PersistedCoverage::NONE,
             };
             Self::FORCED_SUBTREE.with_persisted(coverage)
         } else {
@@ -305,11 +334,18 @@ impl RenameHintQueue {
 
 impl OperationRegistry {
     pub(super) fn mark_dirty(&mut self, checkout_id: &str, path: CanonicalPath, mode: DirtyMode) {
+        let ck = CheckoutId::new(checkout_id);
         let key = (checkout_id.to_string(), path.depth(), path);
-        self.dirty
-            .entry(key)
-            .and_modify(|existing| *existing = existing.merge(mode))
-            .or_insert(mode);
+        match self.dirty.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                let p = occ.key().2.clone();
+                let existing = occ.get().clone();
+                *occ.get_mut() = existing.merge(mode, &ck, &p);
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                vac.insert(mode);
+            }
+        }
     }
 
     pub(super) fn pop_dirty(&mut self) -> Option<(String, CanonicalPath, DirtyMode)> {
@@ -380,17 +416,29 @@ impl Slave {
             match event {
                 LocalEvent::Changed(path) | LocalEvent::Removed(path) => {
                     let key = (path.depth(), path);
-                    dirty
-                        .entry(key)
-                        .and_modify(|existing| *existing = existing.merge(DirtyMode::CHANGED))
-                        .or_insert(DirtyMode::CHANGED);
+                    match dirty.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(mut occ) => {
+                            let p = occ.key().1.clone();
+                            let existing = occ.get().clone();
+                            *occ.get_mut() = existing.merge(DirtyMode::CHANGED, &ck, &p);
+                        }
+                        std::collections::btree_map::Entry::Vacant(vac) => {
+                            vac.insert(DirtyMode::CHANGED);
+                        }
+                    }
                 }
                 LocalEvent::Metadata(path) => {
                     let key = (path.depth(), path);
-                    dirty
-                        .entry(key)
-                        .and_modify(|existing| *existing = existing.merge(DirtyMode::METADATA))
-                        .or_insert(DirtyMode::METADATA);
+                    match dirty.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(mut occ) => {
+                            let p = occ.key().1.clone();
+                            let existing = occ.get().clone();
+                            *occ.get_mut() = existing.merge(DirtyMode::METADATA, &ck, &p);
+                        }
+                        std::collections::btree_map::Entry::Vacant(vac) => {
+                            vac.insert(DirtyMode::METADATA);
+                        }
+                    }
                 }
                 LocalEvent::Renamed { from, to } => {
                     renames.push((from, to));
@@ -419,10 +467,9 @@ impl Slave {
                 scopes.add_subtree(to.clone());
             }
         }
+        let policy = VerificationPolicy::for_root(central);
         let receipt = scopes
-            .persist_for_checkout(&self.store, &ck, |p| {
-                central.covers(p) && !is_reserved(&central, p)
-            })
+            .persist_for_checkout(&self.store, &ck, policy)
             .map_err(SlaveError::index)?;
 
         for ((_, path), mode) in dirty {
@@ -610,10 +657,9 @@ impl Slave {
             };
             let ck = checkout.id.clone();
             let central = checkout.central.clone();
+            let policy = VerificationPolicy::for_root(central);
             let receipt = scopes
-                .persist_for_checkout(&self.store, &ck, |p| {
-                    central.covers(p) && !is_reserved(&central, p)
-                })
+                .persist_for_checkout(&self.store, &ck, policy)
                 .map_err(SlaveError::index)?;
             receipts.insert(checkout_id, (ck, receipt));
         }
@@ -784,11 +830,11 @@ impl Slave {
             let mut receipts: HashMap<String, (CheckoutId, VerificationReceipt)> = HashMap::new();
             let res = (|| -> Result<(), SlaveError> {
                 while let Some((checkout_id, path, mode)) = self.outbound.pop_dirty() {
-                    if !self.checkouts.contains_key(&checkout_id) {
+                    let Some(ck) = self.checkouts.get(&checkout_id).map(|c| c.id.clone()) else {
                         continue;
-                    }
+                    };
                     if self.is_dirty_blocked(&checkout_id, &path, LockKind::Point) {
-                        if mode.needs_persist() {
+                        if mode.needs_persist(&ck, &path) {
                             self.add_blocked_scope(
                                 &mut blocked_scopes,
                                 &checkout_id,
@@ -819,7 +865,7 @@ impl Slave {
                     if needs_subtree
                         && self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree)
                     {
-                        if mode.needs_persist() {
+                        if mode.needs_persist(&ck, &path) {
                             self.add_blocked_scope(
                                 &mut blocked_scopes,
                                 &checkout_id,
@@ -906,7 +952,8 @@ impl Slave {
             |p, err| SlaveError::io(p)(err),
             SlaveError::from,
             |child, _| {
-                self.outbound.mark_dirty(checkout_id, child, child_mode);
+                self.outbound
+                    .mark_dirty(checkout_id, child, child_mode.clone());
                 Ok(false)
             },
         )?;
@@ -916,7 +963,8 @@ impl Slave {
             {
                 let child = crate::path::join_central(dir, entry.name().as_str())?;
                 if !is_reserved(&central, &child) {
-                    self.outbound.mark_dirty(checkout_id, child, child_mode);
+                    self.outbound
+                        .mark_dirty(checkout_id, child, child_mode.clone());
                 }
             }
         }
@@ -953,6 +1001,8 @@ mod tests {
 
     #[test]
     fn dirty_mode_merge_is_commutative_associative_and_idempotent() {
+        let ck = CheckoutId::new("src");
+        let path = p("/src/d");
         let modes = [
             DirtyMode::CHANGED,
             DirtyMode::FORCED_SUBTREE,
@@ -961,30 +1011,35 @@ mod tests {
             DirtyMode::CHILD_SCAN,
             DirtyMode::SINGLE_ENTRY,
         ];
-        for &a in &modes {
-            assert_eq!(a.merge(a), a);
-            assert_eq!(a.merge(DirtyMode::FORCED_SUBTREE), DirtyMode::FORCED_SUBTREE);
-            for &b in &modes {
-                assert_eq!(a.merge(b), b.merge(a));
-                for &c in &modes {
-                    assert_eq!(a.merge(b).merge(c), a.merge(b.merge(c)));
+        for a in &modes {
+            assert_eq!(a.clone().merge(a.clone(), &ck, &path), *a);
+            assert_eq!(
+                a.clone().merge(DirtyMode::FORCED_SUBTREE, &ck, &path),
+                DirtyMode::FORCED_SUBTREE
+            );
+            for b in &modes {
+                assert_eq!(
+                    a.clone().merge(b.clone(), &ck, &path),
+                    b.clone().merge(a.clone(), &ck, &path)
+                );
+                for c in &modes {
+                    assert_eq!(
+                        a.clone()
+                            .merge(b.clone(), &ck, &path)
+                            .merge(c.clone(), &ck, &path),
+                        a.clone()
+                            .merge(b.clone().merge(c.clone(), &ck, &path), &ck, &path)
+                    );
                 }
             }
         }
-        const {
-            assert!(DirtyMode::CHANGED.force_rehash);
-            assert!(!DirtyMode::CHANGED.force_subtree);
-            assert!(DirtyMode::FORCED_SUBTREE.force_rehash);
-            assert!(DirtyMode::FORCED_SUBTREE.force_subtree);
-            assert!(!DirtyMode::RECONCILE.force_rehash);
-            assert!(!DirtyMode::RECONCILE.force_subtree);
-            assert!(!DirtyMode::METADATA.force_rehash);
-            assert!(!DirtyMode::METADATA.force_subtree);
-            assert!(!DirtyMode::CHILD_SCAN.force_rehash);
-            assert!(!DirtyMode::CHILD_SCAN.force_subtree);
-            assert!(!DirtyMode::SINGLE_ENTRY.force_rehash);
-            assert!(!DirtyMode::SINGLE_ENTRY.force_subtree);
-        }
+        let flags = |m: &DirtyMode| (m.force_rehash, m.force_subtree);
+        assert_eq!(flags(&modes[0]), (true, false));
+        assert_eq!(flags(&modes[1]), (true, true));
+        assert_eq!(flags(&modes[2]), (false, false));
+        assert_eq!(flags(&modes[3]), (false, false));
+        assert_eq!(flags(&modes[4]), (false, false));
+        assert_eq!(flags(&modes[5]), (false, false));
         assert_eq!(
             DirtyMode::FORCED_SUBTREE.child_mode(),
             DirtyMode::FORCED_SUBTREE
@@ -995,23 +1050,23 @@ mod tests {
         assert_eq!(DirtyMode::CHILD_SCAN.child_mode(), DirtyMode::CHILD_SCAN);
         assert_eq!(DirtyMode::SINGLE_ENTRY.child_mode(), DirtyMode::CHILD_SCAN);
         assert_eq!(
-            DirtyMode::METADATA.merge(DirtyMode::CHANGED),
+            DirtyMode::METADATA.merge(DirtyMode::CHANGED, &ck, &path),
             DirtyMode::CHANGED
         );
         assert_eq!(
-            DirtyMode::CHILD_SCAN.merge(DirtyMode::CHANGED),
+            DirtyMode::CHILD_SCAN.merge(DirtyMode::CHANGED, &ck, &path),
             DirtyMode::CHANGED
         );
         assert_eq!(
-            DirtyMode::RECONCILE.merge(DirtyMode::CHANGED),
+            DirtyMode::RECONCILE.merge(DirtyMode::CHANGED, &ck, &path),
             DirtyMode::CHANGED
         );
         assert_eq!(
-            DirtyMode::CHILD_SCAN.merge(DirtyMode::METADATA),
+            DirtyMode::CHILD_SCAN.merge(DirtyMode::METADATA, &ck, &path),
             DirtyMode::CHILD_SCAN
         );
         assert_eq!(
-            DirtyMode::METADATA.merge(DirtyMode::RECONCILE),
+            DirtyMode::METADATA.merge(DirtyMode::RECONCILE, &ck, &path),
             DirtyMode::RECONCILE
         );
     }
@@ -1022,17 +1077,20 @@ mod tests {
         let ck = CheckoutId::new("src");
         let other_ck = CheckoutId::new("other");
         let path = p("/src/d");
+        let child = p("/src/d/child");
+        let other_path = p("/src/other");
+        let policy = VerificationPolicy::for_root(p("/src"));
 
         let mut entry_scopes = VerificationScopes::default();
         entry_scopes.add_entry(path.clone());
         let entry_receipt = entry_scopes
-            .persist_for_checkout(&store, &ck, |_| true)
+            .persist_for_checkout(&store, &ck, policy.clone())
             .unwrap();
 
         let mut subtree_scopes = VerificationScopes::default();
         subtree_scopes.add_subtree(path.clone());
         let subtree_receipt = subtree_scopes
-            .persist_for_checkout(&store, &ck, |_| true)
+            .persist_for_checkout(&store, &ck, policy)
             .unwrap();
 
         let entry_cov = PersistedCoverage::from_receipt(&entry_receipt, &ck, &path);
@@ -1044,21 +1102,30 @@ mod tests {
             PersistedCoverage::NONE
         );
         assert_eq!(
-            PersistedCoverage::from_receipt(&subtree_receipt, &ck, &p("/src/other")),
+            PersistedCoverage::from_receipt(&subtree_receipt, &ck, &other_path),
             PersistedCoverage::NONE
         );
 
-        let changed_entry = DirtyMode::CHANGED.with_persisted(entry_cov);
+        let changed_entry = DirtyMode::CHANGED.with_persisted(entry_cov.clone());
         let subtree_persisted = DirtyMode::FORCED_SUBTREE.with_persisted(subtree_cov);
         let subtree_entry = DirtyMode::FORCED_SUBTREE.with_persisted(entry_cov);
 
-        assert!(!DirtyMode::METADATA.needs_persist());
-        assert!(!DirtyMode::RECONCILE.needs_persist());
-        assert!(DirtyMode::CHANGED.needs_persist());
-        assert!(!changed_entry.needs_persist());
-        assert!(DirtyMode::FORCED_SUBTREE.needs_persist());
-        assert!(subtree_entry.needs_persist());
-        assert!(!subtree_persisted.needs_persist());
+        assert!(!DirtyMode::METADATA.needs_persist(&ck, &path));
+        assert!(!DirtyMode::RECONCILE.needs_persist(&ck, &path));
+        assert!(DirtyMode::CHANGED.needs_persist(&ck, &path));
+        assert!(!changed_entry.needs_persist(&ck, &path));
+        assert!(DirtyMode::FORCED_SUBTREE.needs_persist(&ck, &path));
+        assert!(subtree_entry.needs_persist(&ck, &path));
+        assert!(!subtree_persisted.needs_persist(&ck, &path));
+
+        // Bound coverage is checked against `(ck, path)`: mismatched checkout or path
+        // can NEVER silently reuse another entry's proof, while subtree proof covers descendants.
+        assert!(changed_entry.needs_persist(&other_ck, &path));
+        assert!(changed_entry.needs_persist(&ck, &other_path));
+        assert!(changed_entry.needs_persist(&ck, &child));
+        assert!(subtree_persisted.needs_persist(&other_ck, &path));
+        assert!(subtree_persisted.needs_persist(&ck, &other_path));
+        assert!(!subtree_persisted.needs_persist(&ck, &child));
 
         // `apply_receipt` upgrades monotonically and never downgrades existing coverage.
         assert_eq!(
@@ -1070,11 +1137,13 @@ mod tests {
             subtree_persisted
         );
         assert_eq!(
-            subtree_entry.apply_receipt(&subtree_receipt, &ck, &path),
+            subtree_entry.clone().apply_receipt(&subtree_receipt, &ck, &path),
             subtree_persisted
         );
         assert_eq!(
-            subtree_persisted.apply_receipt(&entry_receipt, &other_ck, &path),
+            subtree_persisted
+                .clone()
+                .apply_receipt(&entry_receipt, &other_ck, &path),
             subtree_persisted
         );
         assert_eq!(
@@ -1084,42 +1153,44 @@ mod tests {
 
         // Fresh unpersisted forced mutation resets persisted coverage in either merge order.
         assert_eq!(
-            subtree_persisted.merge(DirtyMode::CHANGED),
+            subtree_persisted.clone().merge(DirtyMode::CHANGED, &ck, &path),
             DirtyMode::FORCED_SUBTREE
         );
         assert_eq!(
-            DirtyMode::CHANGED.merge(subtree_persisted),
+            DirtyMode::CHANGED.merge(subtree_persisted.clone(), &ck, &path),
             DirtyMode::FORCED_SUBTREE
         );
         assert_eq!(
-            changed_entry.merge(DirtyMode::CHANGED),
+            changed_entry.clone().merge(DirtyMode::CHANGED, &ck, &path),
             DirtyMode::CHANGED
         );
         assert_eq!(
-            DirtyMode::CHANGED.merge(changed_entry),
+            DirtyMode::CHANGED.merge(changed_entry.clone(), &ck, &path),
             DirtyMode::CHANGED
         );
 
         // Non-forced merges preserve existing coverage; both-persisted keeps strongest coverage.
         assert_eq!(
-            subtree_persisted.merge(DirtyMode::METADATA),
+            subtree_persisted.clone().merge(DirtyMode::METADATA, &ck, &path),
             subtree_persisted
         );
         assert_eq!(
-            DirtyMode::METADATA.merge(subtree_persisted),
+            DirtyMode::METADATA.merge(subtree_persisted.clone(), &ck, &path),
             subtree_persisted
         );
         assert_eq!(
-            subtree_persisted.merge(changed_entry),
+            subtree_persisted.clone().merge(changed_entry.clone(), &ck, &path),
             subtree_persisted
         );
         assert_eq!(
-            changed_entry.merge(subtree_persisted),
+            changed_entry.clone().merge(subtree_persisted.clone(), &ck, &path),
             subtree_persisted
         );
 
         // child_mode propagates Subtree coverage, never Entry-only coverage.
         assert_eq!(subtree_persisted.child_mode(), subtree_persisted);
+        assert!(!subtree_persisted.child_mode().needs_persist(&ck, &child));
+        assert!(subtree_persisted.child_mode().needs_persist(&other_ck, &child));
         assert_eq!(subtree_entry.child_mode(), DirtyMode::FORCED_SUBTREE);
         assert_eq!(changed_entry.child_mode(), DirtyMode::CHILD_SCAN);
     }
@@ -1856,10 +1927,11 @@ mod tests {
         let store = crate::storage::RedbStorage::in_memory().unwrap();
         let src_ck = CheckoutId::new("src");
         let bak_ck = CheckoutId::new("bak");
+        let src_policy = VerificationPolicy::for_root(p("/src"));
         let mut partial_scopes = VerificationScopes::default();
         partial_scopes.add_subtree(p("/src/a"));
         let partial_receipt = partial_scopes
-            .persist_for_checkout(&store, &src_ck, |_| true)
+            .persist_for_checkout(&store, &src_ck, src_policy.clone())
             .unwrap();
         let mut full_scopes = VerificationScopes::default();
         full_scopes.add_subtree(p("/src/a"));
@@ -1867,7 +1939,7 @@ mod tests {
         full_scopes.add_subtree(p("/src/c"));
         full_scopes.add_subtree(p("/src/d"));
         let full_receipt = full_scopes
-            .persist_for_checkout(&store, &src_ck, |_| true)
+            .persist_for_checkout(&store, &src_ck, src_policy)
             .unwrap();
 
         let mut h1 = RenameHint::new("src", p("/src/a"), p("/src/b"));

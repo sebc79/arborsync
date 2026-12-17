@@ -30,7 +30,8 @@ use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{
-    CheckoutId, IndexedMeta, RedbStorage, RedbStoreError, VerificationReceipt, VerificationScopes,
+    CheckoutId, IndexedMeta, RedbStorage, RedbStoreError, VerificationPolicy, VerificationReceipt,
+    VerificationScopes,
 };
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
@@ -596,9 +597,8 @@ impl Slave {
                     scopes.add_subtree((*path).clone());
                 }
             }
-            match scopes.persist_for_checkout(&self.store, &ck, |p| {
-                central.covers(p) && !is_reserved(&central, p)
-            }) {
+            let policy = VerificationPolicy::for_root(central);
+            match scopes.persist_for_checkout(&self.store, &ck, policy) {
                 Ok(receipt) => Some((ck, receipt)),
                 Err(err) => {
                     log::warn!(
@@ -804,6 +804,9 @@ impl Slave {
         to_new: &FileMetadata,
         last_synced: index::LastSynced,
     ) -> Result<VerificationReceipt, SlaveError> {
+        let checkout_id = ck.as_str();
+        let central = self.checkout(checkout_id)?.central.clone();
+        let policy = VerificationPolicy::for_root(central);
         let ((), receipt) = index::rename_subtree_verified(
             &self.store,
             ck,
@@ -813,10 +816,10 @@ impl Slave {
             &[],
             last_synced,
             index::RenameVerification::MarkDestinationFiles,
+            policy,
             |_| Ok(()),
         )
         .map_err(SlaveError::index)?;
-        let checkout_id = ck.as_str();
         self.invalidate_hash_prefix(checkout_id, from);
         self.invalidate_hash_prefix(checkout_id, to);
         Ok(receipt.expect("MarkDestinationFiles always mints a VerificationReceipt"))

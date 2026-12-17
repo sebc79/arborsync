@@ -387,7 +387,7 @@ impl Slave {
         };
         for path in paths {
             if !is_reserved(&central, &path) {
-                self.outbound.mark_dirty(checkout_id, path, mode);
+                self.outbound.mark_dirty(checkout_id, path, mode.clone());
             }
         }
     }
