@@ -13816,3 +13816,296 @@ fn forced_subtree_rename_and_unchanged_rehash_batch_redb_transactions() {
         );
     }
 }
+
+#[test]
+fn crash_behind_announce() {
+    use arborsync_core::storage::RedbStorage;
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store,
+            MemoryContent::new(),
+        );
+        a.seed_remote_file("src", P, b"old");
+
+        let f = local.join("x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+        fs::write(&f, b"mid").unwrap();
+        filetime::set_file_mtime(&f, orig_mtime).unwrap();
+
+        let emitted = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+        assert!(
+            matches!(
+                &emitted[..],
+                [ProtocolMessage::FileAnnounce { path, new, .. }]
+                    if path == &p(P) && new.content_hash() == hash_bytes(b"mid")
+            ),
+            "expected in-flight FileAnnounce for `mid`, got {emitted:?}"
+        );
+
+        // Same-size, same-mtime edit while FileAnnounce is still in flight.
+        fs::write(&f, b"new").unwrap();
+        filetime::set_file_mtime(&f, orig_mtime).unwrap();
+
+        let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+        assert!(
+            plan.send.is_empty() && plan.hash.is_empty(),
+            "edit behind in-flight FileAnnounce must defer without emitting or hashing: {plan:?}"
+        );
+        // Simulate abrupt crash: drop without reset_session_state().
+        drop(a);
+    }
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    let mut b = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store,
+        MemoryContent::new(),
+    );
+    let emitted = b.rescan("src").unwrap();
+    assert_eq!(
+        b.meta("src", &p(P))
+            .unwrap()
+            .expect("/src/x indexed after reopen + rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "reopen + rescan must rehash same-stat edit that arrived behind an in-flight FileAnnounce"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"new")
+        )),
+        "expected FileAnnounce for `new` after reopen + rescan: {emitted:?}"
+    );
+}
+
+#[test]
+fn drain_error() {
+    use std::os::unix::fs::symlink;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let local = a.local("src");
+
+    a.seed_remote_file("src", P, b"old");
+    let f = local.join("x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+    fs::write(&f, b"new").unwrap();
+    filetime::set_file_mtime(&f, orig_mtime).unwrap();
+
+    // Symlink loop `z -> z` causes `/src/z/y` to fail mid-batch AFTER `/src/x`
+    // has already been enqueued into the unpublished `HashPlan`.
+    symlink("z", local.join("z")).unwrap();
+    let err = a.plan_local_batch(
+        "src",
+        [
+            LocalEvent::Changed(p(P)),
+            LocalEvent::Changed(p("/src/z/y")),
+        ],
+    );
+    assert!(
+        err.is_err(),
+        "batch containing path through symlink loop must fail: {err:?}"
+    );
+
+    fs::remove_file(local.join("z")).unwrap();
+    let _ = a.rescan("src").unwrap();
+    let _ = a.finish_crawl().unwrap();
+    assert!(
+        !a.crawl_pending(),
+        "crawl must not wedge on orphaned Hashing claim after mid-batch drain error"
+    );
+    assert_eq!(
+        a.meta("src", &p(P))
+            .unwrap()
+            .expect("/src/x indexed after recovery rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "recovery rescan must observe same-stat `new` content after unpublished plan unwind"
+    );
+}
+
+#[test]
+fn crash_behind_blocked_forced_subtree_dirty_preserves_descendant_verification() {
+    use arborsync_core::storage::RedbStorage;
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store,
+            MemoryContent::new(),
+        );
+        a.seed_remote_dir("src", "/src/dir");
+        a.seed_remote_file("src", "/src/dir/y", b"old");
+
+        let y = local.join("dir/y");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&y).unwrap());
+        fs::write(&y, b"mid").unwrap();
+        filetime::set_file_mtime(&y, orig_mtime).unwrap();
+
+        let emitted = a
+            .note_local("src", LocalEvent::Changed(p("/src/dir/y")))
+            .unwrap();
+        assert!(
+            matches!(
+                &emitted[..],
+                [ProtocolMessage::FileAnnounce { path, new, .. }]
+                    if path == &p("/src/dir/y") && new.content_hash() == hash_bytes(b"mid")
+            ),
+            "expected in-flight FileAnnounce on /src/dir/y, got {emitted:?}"
+        );
+
+        // Same-size, same-mtime edit on descendant `/src/dir/y` while in-flight
+        // Announce blocks subtree operations under `/src/dir`.
+        fs::write(&y, b"new").unwrap();
+        filetime::set_file_mtime(&y, orig_mtime).unwrap();
+
+        // Subtree-level forced event on `/src/dir` (does not mention `/src/dir/y` directly).
+        let plan = a
+            .plan_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/dir"),
+                    to: p("/src/dir2"),
+                },
+            )
+            .unwrap();
+        assert!(
+            plan.send.is_empty() && plan.hash.is_empty(),
+            "subtree rename on /src/dir must defer behind in-flight /src/dir/y Announce: {plan:?}"
+        );
+        // Simulate abrupt crash without reset_session_state().
+        drop(a);
+    }
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    let mut b = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store,
+        MemoryContent::new(),
+    );
+    let emitted = b.rescan("src").unwrap();
+    assert_eq!(
+        b.meta("src", &p("/src/dir/y"))
+            .unwrap()
+            .expect("/src/dir/y indexed after reopen + rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "reopen + rescan must rehash regular-file descendant /src/dir/y after blocked forced-subtree event"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/dir/y") && new.content_hash() == hash_bytes(b"new")
+        )),
+        "expected FileAnnounce for /src/dir/y with `new`: {emitted:?}"
+    );
+}
+
+#[test]
+fn crash_behind_blocked_rename_hint_preserves_destination_verification() {
+    use arborsync_core::storage::RedbStorage;
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store,
+            MemoryContent::new(),
+        );
+        a.seed_remote_file("src", "/src/a", b"v1");
+        a.seed_remote_file("src", "/src/b", b"old");
+
+        let f_a = local.join("a");
+        let f_b = local.join("b");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&f_b).unwrap());
+        fs::write(&f_b, b"mid").unwrap();
+        filetime::set_file_mtime(&f_b, orig_mtime).unwrap();
+
+        // Keep an in-flight Announce blocking `/src/b`.
+        let emitted = a
+            .note_local("src", LocalEvent::Changed(p("/src/b")))
+            .unwrap();
+        assert!(
+            matches!(
+                &emitted[..],
+                [ProtocolMessage::FileAnnounce { path, new, .. }]
+                    if path == &p("/src/b") && new.content_hash() == hash_bytes(b"mid")
+            ),
+            "expected in-flight FileAnnounce on /src/b, got {emitted:?}"
+        );
+
+        // Rename `a -> b` and same-stat edit `b` to `new` (matching indexed `b`'s size & mtime).
+        fs::rename(&f_a, &f_b).unwrap();
+        fs::write(&f_b, b"new").unwrap();
+        filetime::set_file_mtime(&f_b, orig_mtime).unwrap();
+
+        let plan = a
+            .plan_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        assert!(
+            plan.send.is_empty() && plan.hash.is_empty(),
+            "rename hint onto blocked /src/b must defer: {plan:?}"
+        );
+        // Simulate abrupt crash without reset_session_state().
+        drop(a);
+    }
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    let mut b = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store,
+        MemoryContent::new(),
+    );
+    let emitted = b.rescan("src").unwrap();
+    assert_eq!(
+        b.meta("src", &p("/src/b"))
+            .unwrap()
+            .expect("/src/b indexed after reopen + rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "reopen + rescan must rehash /src/b to `new` after crash behind blocked rename hint"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/b") && new.content_hash() == hash_bytes(b"new")
+        )),
+        "expected FileAnnounce for /src/b with `new`: {emitted:?}"
+    );
+}

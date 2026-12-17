@@ -126,12 +126,21 @@ impl Slave {
             }
         }
         if let Some(err) = first_err {
+            self.retire_unpublished_plan(plan);
             self.abort_rescan(&front_id);
             return Err(err);
         }
         if let Some(walk) = self.crawl.take_finished_rescan() {
-            plan.send.extend(self.commit_rescan(walk)?);
-            self.status.rescan(None);
+            match self.commit_rescan(walk) {
+                Ok(msgs) => {
+                    plan.send.extend(msgs);
+                    self.status.rescan(None);
+                }
+                Err(err) => {
+                    self.retire_unpublished_plan(plan);
+                    return Err(err);
+                }
+            }
         }
         self.pending_hash.extend(plan.hash);
         for msg in &plan.send {
@@ -608,9 +617,17 @@ impl Slave {
         let Some(walk) = self.crawl.take_finished_rescan() else {
             return Ok(plan);
         };
-        plan.send.extend(self.commit_rescan(walk)?);
-        self.status.rescan(None);
-        Ok(plan)
+        match self.commit_rescan(walk) {
+            Ok(msgs) => {
+                plan.send.extend(msgs);
+                self.status.rescan(None);
+                Ok(plan)
+            }
+            Err(err) => {
+                self.retire_unpublished_plan(plan);
+                Err(err)
+            }
+        }
     }
 
     fn absorb_walked(
@@ -713,6 +730,23 @@ impl Slave {
                     }
                 }
             }
+            self.store
+                .mark_hashes_unverified(&ck, to_mark.iter())
+                .map_err(SlaveError::index)?;
+            to_mark.clear();
+            let clears: Vec<UnverifiedClear<'_>> = to_clear
+                .iter()
+                .map(|(path, is_prefix)| {
+                    if *is_prefix {
+                        UnverifiedClear::Prefix(path)
+                    } else {
+                        UnverifiedClear::Exact(path)
+                    }
+                })
+                .collect();
+            self.store
+                .clear_hashes_unverified_batch(&ck, &clears)
+                .map_err(SlaveError::index)?;
             Ok(())
         })();
         if let Err(err) = res {
@@ -721,24 +755,9 @@ impl Slave {
                     log::warn!("persist skipped hashes on absorb_walked error: {mark_err}");
                 }
             }
+            self.retire_unpublished_plan(plan);
             return Err(err);
         }
-        self.store
-            .mark_hashes_unverified(&ck, to_mark.iter())
-            .map_err(SlaveError::index)?;
-        let clears: Vec<UnverifiedClear<'_>> = to_clear
-            .iter()
-            .map(|(path, is_prefix)| {
-                if *is_prefix {
-                    UnverifiedClear::Prefix(path)
-                } else {
-                    UnverifiedClear::Exact(path)
-                }
-            })
-            .collect();
-        self.store
-            .clear_hashes_unverified_batch(&ck, &clears)
-            .map_err(SlaveError::index)?;
         Ok(plan)
     }
 
@@ -897,19 +916,26 @@ impl Slave {
         };
         self.crawl.pop_page_if_empty();
         let mut plan = HashPlan::default();
-        for (entry, slave_child, master_child) in batch {
-            plan.append(self.apply_dir_child(
-                &checkout_id,
-                &parent,
-                &entry,
-                slave_child.as_ref(),
-                master_child.as_ref(),
-            )?);
-        }
-        if let Some(next) = next {
-            plan.send.push(next);
-        } else if !self.crawl.has_pages() {
-            plan.send.extend(self.maybe_emit_convergence_reports()?);
+        let res = (|| -> Result<(), SlaveError> {
+            for (entry, slave_child, master_child) in batch {
+                plan.append(self.apply_dir_child(
+                    &checkout_id,
+                    &parent,
+                    &entry,
+                    slave_child.as_ref(),
+                    master_child.as_ref(),
+                )?);
+            }
+            if let Some(next) = next {
+                plan.send.push(next);
+            } else if !self.crawl.has_pages() {
+                plan.send.extend(self.maybe_emit_convergence_reports()?);
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.retire_unpublished_plan(plan);
+            return Err(err);
         }
         Ok(plan)
     }

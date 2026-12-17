@@ -294,6 +294,42 @@ impl Slave {
         Ok(out)
     }
 
+    /// Unwind every `HashNeed` in an unpublished `HashPlan` after a planning
+    /// error: remove its matching generation from `active_hash_gen`, clear
+    /// `hashing`, release the `OperationRegistry` `Hashing` claim, clear any
+    /// rescan `awaiting_hash`/`found` dependency, and persist all retired paths
+    /// into `UNVERIFIED_HASHES` in a single atomic `redb` batch.
+    pub(super) fn retire_unpublished_plan(&mut self, plan: HashPlan) {
+        if plan.hash.is_empty() {
+            return;
+        }
+        let mut to_mark: Vec<(CheckoutId, CanonicalPath)> = Vec::new();
+        for need in plan.hash {
+            if need.generation != 0 {
+                if self.active_hash_gen.get(&need.key) != Some(&need.generation) {
+                    continue;
+                }
+                self.active_hash_gen.remove(&need.key);
+            }
+            self.hashing.remove(&need.key);
+            if let HashKey::Checkout { id, path } = need.key {
+                self.outbound.release_hashing(&id, &path);
+                self.crawl.clear_awaiting_hash(&id, &path);
+                self.finish_rescan_hash(&id, &path, None);
+                if let Some(checkout) = self.checkouts.get(&id) {
+                    if checkout.central.covers(&path) {
+                        to_mark.push((checkout.id.clone(), path));
+                    }
+                }
+            }
+        }
+        if !to_mark.is_empty() {
+            if let Err(err) = self.store.mark_hashes_unverified_multi(to_mark) {
+                log::warn!("persist unresolved hashes on unpublished plan unwind: {err}");
+            }
+        }
+    }
+
     pub(super) fn enqueue_hash(&mut self, mut need: HashNeed) -> HashPlan {
         if let HashKey::Checkout { ref id, ref path } = need.key {
             self.crawl.defer_to_hash(id, path);
@@ -367,11 +403,23 @@ impl Slave {
             StageMode::Direct(&mut staged),
             &mut unverified,
         )?;
-        unverified.flush_marks(&self.store)?;
-        plan.send.extend(self.commit_staged(staged)?);
-        unverified.flush_clears(&self.store)?;
-        if walked {
-            plan.append(self.pump_outbound()?);
+        let res = (|| -> Result<(), SlaveError> {
+            unverified.flush_marks(&self.store)?;
+            plan.send.extend(self.commit_staged(staged)?);
+            unverified.flush_clears(&self.store)?;
+            if walked {
+                plan.append(self.pump_outbound()?);
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if !unverified.mark.is_empty() {
+                if let Err(mark_err) = unverified.flush_marks(&self.store) {
+                    log::warn!("persist unresolved hashes on dispatch_path error: {mark_err}");
+                }
+            }
+            self.retire_unpublished_plan(plan);
+            return Err(err);
         }
         Ok(plan)
     }

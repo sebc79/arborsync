@@ -345,28 +345,99 @@ impl Slave {
     /// and holds recreated paths until the Rename CAS settles.
     pub(super) fn pump_outbound(&mut self) -> Result<HashPlan, SlaveError> {
         let mut plan = HashPlan::default();
-        self.drain_rename_hints(&mut plan)?;
-        self.drain_dirty_paths(&mut plan)?;
+        let res = (|| -> Result<(), SlaveError> {
+            self.drain_rename_hints(&mut plan)?;
+            self.drain_dirty_paths(&mut plan)?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.retire_unpublished_plan(plan);
+            return Err(err);
+        }
         Ok(plan)
+    }
+
+    fn queue_blocked_forced_unverified(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        mode: DirtyMode,
+        unverified: &mut UnverifiedBatch,
+    ) -> Result<(), SlaveError> {
+        if !mode.force_rehash {
+            return Ok(());
+        }
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        if is_reserved(&central, path) || !central.covers(path) {
+            return Ok(());
+        }
+        if mode.force_subtree {
+            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+            for (desc_path, meta) in read_txn
+                .range_meta(&ck, path)
+                .map_err(SlaveError::index)?
+            {
+                if meta.is_file()
+                    && central.covers(&desc_path)
+                    && !is_reserved(&central, &desc_path)
+                    && !read_txn
+                        .is_hash_unverified(&ck, &desc_path)
+                        .map_err(SlaveError::index)?
+                {
+                    unverified.mark.push((ck.clone(), desc_path));
+                }
+            }
+        } else {
+            let indexed = self
+                .store
+                .get_indexed_meta(&ck, path)
+                .map_err(SlaveError::index)?;
+            if indexed.meta().is_some_and(FileMetadata::is_file) && !indexed.needs_verification() {
+                unverified.mark.push((ck, path.clone()));
+            }
+        }
+        Ok(())
     }
 
     fn drain_rename_hints(&mut self, plan: &mut HashPlan) -> Result<(), SlaveError> {
         let hints = self.outbound.rename_hints.take_all();
-        for hint in hints {
-            if !self.checkouts.contains_key(&hint.checkout_id) {
-                continue;
+        let mut unverified = UnverifiedBatch::default();
+        let res = (|| -> Result<(), SlaveError> {
+            for hint in hints {
+                if !self.checkouts.contains_key(&hint.checkout_id) {
+                    continue;
+                }
+                let blocked = [&hint.from, &hint.to]
+                    .iter()
+                    .any(|p| self.outbound.is_blocked(&hint.checkout_id, p, LockKind::Subtree));
+                if blocked {
+                    self.queue_blocked_forced_unverified(
+                        &hint.checkout_id,
+                        &hint.from,
+                        DirtyMode::FORCED_SUBTREE,
+                        &mut unverified,
+                    )?;
+                    self.queue_blocked_forced_unverified(
+                        &hint.checkout_id,
+                        &hint.to,
+                        DirtyMode::FORCED_SUBTREE,
+                        &mut unverified,
+                    )?;
+                    self.outbound.rename_hints.push_back(hint);
+                    continue;
+                }
+                plan.send
+                    .extend(self.dispatch_rename(&hint.checkout_id, hint.from, hint.to)?);
             }
-            let blocked = [&hint.from, &hint.to]
-                .iter()
-                .any(|p| self.outbound.is_blocked(&hint.checkout_id, p, LockKind::Subtree));
-            if blocked {
-                self.outbound.rename_hints.push_back(hint);
-                continue;
+            unverified.flush_marks(&self.store)?;
+            Ok(())
+        })();
+        if res.is_err() && !unverified.mark.is_empty() {
+            if let Err(err) = unverified.flush_marks(&self.store) {
+                log::warn!("persist unresolved hashes on drain_rename_hints error: {err}");
             }
-            plan.send
-                .extend(self.dispatch_rename(&hint.checkout_id, hint.from, hint.to)?);
         }
-        Ok(())
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -469,6 +540,12 @@ impl Slave {
                         continue;
                     }
                     if self.is_dirty_blocked(&checkout_id, &path, LockKind::Point) {
+                        self.queue_blocked_forced_unverified(
+                            &checkout_id,
+                            &path,
+                            mode,
+                            &mut unverified,
+                        )?;
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
                     }
@@ -492,6 +569,14 @@ impl Slave {
                     if needs_subtree
                         && self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree)
                     {
+                        if !same_stat_forced || mode.force_subtree {
+                            self.queue_blocked_forced_unverified(
+                                &checkout_id,
+                                &path,
+                                mode,
+                                &mut unverified,
+                            )?;
+                        }
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
                     }
