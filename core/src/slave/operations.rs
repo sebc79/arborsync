@@ -8,7 +8,7 @@ use crate::merkle::{DirChild, file_node};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::CanonicalPath;
 use crate::protocol::{
-    BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    BulkHeader, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
 };
 use crate::recovery::{EpochId, prefixes_overlap};
 
@@ -256,13 +256,15 @@ pub(super) enum ClaimOp {
     },
     Delete {
         root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
+        remaining: HashMap<TransferId, (CanonicalPath, OperationId, Option<DirCasBasis>)>,
     },
     Rename {
         transfer_id: TransferId,
+        op_id: OperationId,
         from: CanonicalPath,
         to: CanonicalPath,
         expected_to_node: FileNode,
+        replay_to_node: Option<FileNode>,
         from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
     RecoveryPush {
@@ -340,7 +342,7 @@ impl ClaimOp {
                     }
             }
             Self::Delete { remaining, .. } => {
-                remaining.get(&id).is_some_and(|(p, _)| p == path)
+                remaining.get(&id).is_some_and(|(p, _, _)| p == path)
                     && match outcome {
                         TransferOutcome::Accepted(node) => node.is_none(),
                         TransferOutcome::Rejected(_) | TransferOutcome::Failed(_) => true,
@@ -351,13 +353,15 @@ impl ClaimOp {
                 from,
                 to,
                 expected_to_node,
+                replay_to_node,
                 ..
             } => {
                 *transfer_id == id
                     && match outcome {
-                        TransferOutcome::Accepted(node) => {
-                            path == to && *node == Some(*expected_to_node)
+                        TransferOutcome::Accepted(Some(got)) => {
+                            path == to && (*got == *expected_to_node || *replay_to_node == Some(*got))
                         }
+                        TransferOutcome::Accepted(None) => false,
                         TransferOutcome::Rejected(_) | TransferOutcome::Failed(_) => {
                             path == from || path == to
                         }
@@ -452,12 +456,15 @@ pub(super) enum SettledOperation {
     Delete {
         checkout_id: String,
         path: CanonicalPath,
+        op_id: OperationId,
         dir_basis: Option<DirCasBasis>,
     },
     Rename {
         checkout_id: String,
+        op_id: OperationId,
         from: CanonicalPath,
         to: CanonicalPath,
+        replay_to_node: Option<FileNode>,
         from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
     RecoveryPush {
@@ -1021,7 +1028,7 @@ impl OperationRegistry {
         &mut self,
         checkout_id: &str,
         root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
+        remaining: HashMap<TransferId, (CanonicalPath, OperationId, Option<DirCasBasis>)>,
     ) -> Option<ClaimId> {
         if remaining.is_empty() {
             return None;
@@ -1034,6 +1041,7 @@ impl OperationRegistry {
         transfer_id: TransferId,
         checkout_id: &str,
         path: CanonicalPath,
+        op_id: OperationId,
         dir_basis: DirCasBasis,
     ) -> ClaimId {
         if let Some(claim_id) = self.find_covering_delete(checkout_id, &path) {
@@ -1042,13 +1050,13 @@ impl OperationRegistry {
                 ..
             }) = self.claims.get_mut(&claim_id)
             {
-                remaining.insert(transfer_id, (path, Some(dir_basis)));
+                remaining.insert(transfer_id, (path, op_id, Some(dir_basis)));
                 self.index_transfer(transfer_id, claim_id);
                 return claim_id;
             }
         }
         let mut remaining = HashMap::with_capacity(1);
-        remaining.insert(transfer_id, (path.clone(), Some(dir_basis)));
+        remaining.insert(transfer_id, (path.clone(), op_id, Some(dir_basis)));
         self.insert_claim(checkout_id, ClaimOp::Delete { root: path, remaining })
     }
 
@@ -1068,22 +1076,27 @@ impl OperationRegistry {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_rename(
         &mut self,
         transfer_id: TransferId,
+        op_id: OperationId,
         checkout_id: &str,
         from: CanonicalPath,
         to: CanonicalPath,
         expected_to_node: FileNode,
+        replay_to_node: Option<FileNode>,
         from_dir: Option<(DirCasBasis, FileMetadata)>,
     ) -> ClaimId {
         self.insert_claim(
             checkout_id,
             ClaimOp::Rename {
                 transfer_id,
+                op_id,
                 from,
                 to,
                 expected_to_node,
+                replay_to_node,
                 from_dir,
             },
         )
@@ -1630,15 +1643,16 @@ impl OperationRegistry {
                 })
             }
             ClaimOp::Delete { .. } => {
-                let (rec_ck, entry_path, dir_basis, now_empty) = {
+                let (rec_ck, entry_path, op_id, dir_basis, now_empty) = {
                     let rec = self.claims.get_mut(&claim_id).expect("checked");
                     let ClaimOp::Delete { remaining, .. } = &mut rec.op else {
                         unreachable!("checked Delete");
                     };
-                    let (entry_path, dir_basis) = remaining.remove(&id).expect("checked");
+                    let (entry_path, op_id, dir_basis) = remaining.remove(&id).expect("checked");
                     (
                         rec.checkout_id.clone(),
                         entry_path,
+                        op_id,
                         dir_basis,
                         remaining.is_empty(),
                     )
@@ -1650,6 +1664,7 @@ impl OperationRegistry {
                 Some(SettledOperation::Delete {
                     checkout_id: rec_ck,
                     path: entry_path,
+                    op_id,
                     dir_basis,
                 })
             }
@@ -1664,11 +1679,18 @@ impl OperationRegistry {
                         path,
                     }),
                     ClaimOp::Rename {
-                        from, to, from_dir, ..
-                    } => Some(SettledOperation::Rename {
-                        checkout_id: released.checkout_id,
+                        op_id,
                         from,
                         to,
+                        replay_to_node,
+                        from_dir,
+                        ..
+                    } => Some(SettledOperation::Rename {
+                        checkout_id: released.checkout_id,
+                        op_id,
+                        from,
+                        to,
+                        replay_to_node,
                         from_dir,
                     }),
                     ClaimOp::RecoveryPush { epoch_id, path, .. } => {
@@ -2165,12 +2187,14 @@ mod tests {
 
         // 2. Delete: only Accepted(None) / Rejected(_) / Failed(_) matching remaining[id].path.
         let (del_child, del_dir) = (TransferId(10), TransferId(11));
+        let op_del_child = OperationId::from_bytes([0x11; 16]);
+        let op_del_dir = OperationId::from_bytes([0x12; 16]);
         reg.record_delete(
             "src",
             p("/src/d"),
             HashMap::from([
-                (del_child, (p("/src/d/child"), None)),
-                (del_dir, (p("/src/d"), None)),
+                (del_child, (p("/src/d/child"), op_del_child, None)),
+                (del_dir, (p("/src/d"), op_del_dir, None)),
             ]),
         );
         for (tid, ck, path, outcome) in [
@@ -2193,6 +2217,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/child"),
+                op_id: op_del_child,
                 dir_basis: None,
             })
         );
@@ -2209,6 +2234,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
+                op_id: op_del_dir,
                 dir_basis: None,
             })
         );
@@ -2222,13 +2248,14 @@ mod tests {
             reg.record_delete(
                 "src",
                 p("/src/d"),
-                HashMap::from([(tid, (p("/src/d"), None))]),
+                HashMap::from([(tid, (p("/src/d"), op_del_dir, None))]),
             );
             assert_eq!(
                 reg.settle_transfer(tid, "src", &p("/src/d"), &outcome),
                 Some(SettledOperation::Delete {
                     checkout_id: "src".into(),
                     path: p("/src/d"),
+                    op_id: op_del_dir,
                     dir_basis: None,
                 })
             );
@@ -2236,9 +2263,22 @@ mod tests {
             reg.assert_invariants();
         }
 
-        // 3. Rename: Accepted(Some(expected_to_node)) ONLY on `to`; Rejected/Failed on `from` or `to`.
+        // 3. Rename: Accepted(Some(expected_to_node | replay_to_node)) ONLY on `to`; Rejected/Failed on `from` or `to`.
         let ren_id = TransferId(20);
-        reg.record_rename(ren_id, "src", p("/src/from"), p("/src/to"), expected, None);
+        let op_ren = OperationId::from_bytes([0x21; 16]);
+        let replay_orig = FileNode::from_bytes([0x33; 32]);
+        assert_ne!(replay_orig, expected);
+        assert_ne!(replay_orig, wrong);
+        reg.record_rename(
+            ren_id,
+            op_ren,
+            "src",
+            p("/src/from"),
+            p("/src/to"),
+            expected,
+            None,
+            None,
+        );
         for (ck, path, outcome) in [
             ("bak", p("/src/to"), TransferOutcome::Accepted(Some(expected))),
             ("src", p("/src/other"), TransferOutcome::Accepted(Some(expected))),
@@ -2248,6 +2288,7 @@ mod tests {
             ("src", p("/src/from"), TransferOutcome::Accepted(None)),
             ("src", p("/src/to"), TransferOutcome::Accepted(None)),
             ("src", p("/src/to"), TransferOutcome::Accepted(Some(wrong))),
+            ("src", p("/src/to"), TransferOutcome::Accepted(Some(replay_orig))),
         ] {
             reg.assert_invariants();
             assert_eq!(reg.settle_transfer(ren_id, ck, &path, &outcome), None);
@@ -2266,8 +2307,50 @@ mod tests {
             ),
             Some(SettledOperation::Rename {
                 checkout_id: "src".into(),
+                op_id: op_ren,
                 from: p("/src/from"),
                 to: p("/src/to"),
+                replay_to_node: None,
+                from_dir: None,
+            })
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        // Replayed rename accepts original committed `replay_to_node` as well as `expected_to_node`.
+        let replay_id = TransferId(25);
+        reg.record_rename(
+            replay_id,
+            op_ren,
+            "src",
+            p("/src/from"),
+            p("/src/to"),
+            expected,
+            Some(replay_orig),
+            None,
+        );
+        assert_eq!(
+            reg.settle_transfer(
+                replay_id,
+                "src",
+                &p("/src/to"),
+                &TransferOutcome::Accepted(Some(wrong)),
+            ),
+            None
+        );
+        assert_eq!(
+            reg.settle_transfer(
+                replay_id,
+                "src",
+                &p("/src/to"),
+                &TransferOutcome::Accepted(Some(replay_orig)),
+            ),
+            Some(SettledOperation::Rename {
+                checkout_id: "src".into(),
+                op_id: op_ren,
+                from: p("/src/from"),
+                to: p("/src/to"),
+                replay_to_node: Some(replay_orig),
                 from_dir: None,
             })
         );
@@ -2280,13 +2363,24 @@ mod tests {
             (TransferId(23), p("/src/from"), TransferOutcome::Failed(TransferFailure::InvalidRename)),
             (TransferId(24), p("/src/to"), TransferOutcome::Failed(TransferFailure::InvalidRename)),
         ] {
-            reg.record_rename(tid, "src", p("/src/from"), p("/src/to"), expected, None);
+            reg.record_rename(
+                tid,
+                op_ren,
+                "src",
+                p("/src/from"),
+                p("/src/to"),
+                expected,
+                None,
+                None,
+            );
             assert_eq!(
                 reg.settle_transfer(tid, "src", &path, &outcome),
                 Some(SettledOperation::Rename {
                     checkout_id: "src".into(),
+                    op_id: op_ren,
                     from: p("/src/from"),
                     to: p("/src/to"),
+                    replay_to_node: None,
                     from_dir: None,
                 })
             );

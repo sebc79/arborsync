@@ -24,8 +24,7 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-    TransferResult,
+    CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
@@ -1686,8 +1685,10 @@ impl Slave {
         let mut undone_reconcile_from: Option<CanonicalPath> = None;
         match &settled {
             SettledOperation::Rename {
+                op_id,
                 from,
                 to,
+                replay_to_node,
                 from_dir,
                 ..
             } => {
@@ -1711,10 +1712,12 @@ impl Slave {
                                 let retry_id = self.alloc_transfer_id();
                                 let retry_claim = self.outbound.record_rename(
                                     retry_id,
+                                    *op_id,
                                     &checkout_id,
                                     from.clone(),
                                     to.clone(),
                                     file_node(to_new),
+                                    *replay_to_node,
                                     Some((
                                         DirCasBasis {
                                             basis: new_basis,
@@ -1724,18 +1727,11 @@ impl Slave {
                                         to_new.clone(),
                                     )),
                                 );
-                                let retry_op_id = self
-                                    .checkout(&checkout_id)
-                                    .ok()
-                                    .and_then(|c| {
-                                        self.store.get_pending_outbound(&c.id, from).ok().flatten()
-                                    })
-                                    .map_or(OperationId::NONE, |op| op.op_id());
                                 let mut batch = PlannedBatch::default();
                                 batch.push_claim(retry_claim);
                                 batch.plan.send.push(ProtocolMessage::Rename {
                                     transfer_id: retry_id,
-                                    op_id: retry_op_id,
+                                    op_id: *op_id,
                                     checkout_id,
                                     from: from.clone(),
                                     to: to.clone(),
@@ -1815,7 +1811,9 @@ impl Slave {
                     }
                 }
             }
-            SettledOperation::Delete { dir_basis, .. } => {
+            SettledOperation::Delete {
+                op_id, dir_basis, ..
+            } => {
                 if let Some(prev) = dir_basis {
                     if let Some(new_basis) = should_retry_dir_mtime_cas(
                         prev.basis,
@@ -1830,25 +1828,16 @@ impl Slave {
                                 retry_id,
                                 &checkout_id,
                                 target_path.clone(),
+                                *op_id,
                                 DirCasBasis {
                                     basis: new_basis,
                                     mode: prev.mode,
                                     retried: true,
                                 },
                             );
-                            let retry_op_id = self
-                                .checkout(&checkout_id)
-                                .ok()
-                                .and_then(|c| {
-                                    self.store
-                                        .get_pending_outbound(&c.id, &target_path)
-                                        .ok()
-                                        .flatten()
-                                })
-                                .map_or(OperationId::NONE, |op| op.op_id());
                             let mut msgs = vec![ProtocolMessage::Delete {
                                 transfer_id: retry_id,
-                                op_id: retry_op_id,
+                                op_id: *op_id,
                                 checkout_id,
                                 path: target_path,
                                 basis: new_basis,

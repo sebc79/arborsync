@@ -10,7 +10,7 @@ use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::{OperationId, ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
-use crate::storage::{CheckoutId, VerificationBatch};
+use crate::storage::{CheckoutId, CommittedOpOutcome, VerificationBatch};
 
 use super::roster::{InterestKey, Origin};
 use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
@@ -28,6 +28,7 @@ impl Master {
         &mut self,
         peer: [u8; 32],
         transfer_id: TransferId,
+        op_id: OperationId,
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,
@@ -90,6 +91,26 @@ impl Master {
                 to,
                 TransferFailure::InvalidRename,
             )));
+        }
+        if !op_id.is_none() {
+            if let Some(CommittedOpOutcome::RenameAccepted {
+                from: rec_from,
+                to: rec_to,
+                to_node,
+            }) = self
+                .store
+                .get_committed_operation(session.slave.as_str(), checkout.as_str(), op_id)
+                .map_err(MasterError::index)?
+            {
+                if rec_from == from && rec_to == to {
+                    return Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+                        transfer_id,
+                        checkout_id,
+                        to,
+                        Some(to_node),
+                    )));
+                }
+            }
         }
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &from);
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &to);
@@ -169,6 +190,7 @@ impl Master {
         match self.commit_applied_rename(
             validated,
             &origin,
+            op_id,
             &from,
             &to,
             &from_previous,
@@ -382,10 +404,12 @@ impl Master {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_applied_rename(
         &mut self,
         validated: apply::ValidatedMutation,
         origin: &Origin,
+        op_id: OperationId,
         from: &CanonicalPath,
         to: &CanonicalPath,
         from_previous: &FileMetadata,
@@ -406,6 +430,20 @@ impl Master {
                 |batch| {
                     if let Some(id) = mutation_id {
                         batch.put_committed_mutation(id)?;
+                    }
+                    if let Origin::Slave { slave, checkout } = origin {
+                        if !op_id.is_none() {
+                            batch.put_committed_operation(
+                                slave.as_str(),
+                                checkout.as_str(),
+                                op_id,
+                                &CommittedOpOutcome::RenameAccepted {
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                    to_node: file_node(to_new),
+                                },
+                            )?;
+                        }
                     }
                     Ok(())
                 },

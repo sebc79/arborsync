@@ -33,7 +33,7 @@ use crate::protocol::{
 use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
-use crate::storage::{CheckoutId, IndexedMeta, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, CommittedOpOutcome, IndexedMeta, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
@@ -455,13 +455,14 @@ impl Master {
             ),
             ProtocolMessage::Delete {
                 transfer_id,
-                op_id: _,
+                op_id,
                 checkout_id,
                 path,
                 basis,
             } => self.on_delete(
                 peer,
                 transfer_id,
+                op_id,
                 checkout_id,
                 path,
                 IncomingAuthority::SteadyCas(Some(basis)),
@@ -469,7 +470,7 @@ impl Master {
             ),
             ProtocolMessage::Rename {
                 transfer_id,
-                op_id: _,
+                op_id,
                 checkout_id,
                 from,
                 to,
@@ -478,6 +479,7 @@ impl Master {
             } => Ok(MasterStep::Reply(self.on_rename(
                 peer,
                 transfer_id,
+                op_id,
                 checkout_id,
                 from,
                 to,
@@ -567,6 +569,7 @@ impl Master {
             } => self.on_delete(
                 peer,
                 transfer_id,
+                OperationId::NONE,
                 checkout_id,
                 path,
                 IncomingAuthority::Recovery(epoch_id),
@@ -1133,10 +1136,12 @@ impl Master {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_delete(
         &mut self,
         peer: [u8; 32],
         transfer_id: TransferId,
+        op_id: OperationId,
         checkout_id: String,
         path: CanonicalPath,
         incoming: IncomingAuthority,
@@ -1169,6 +1174,19 @@ impl Master {
                     TransferFailure::InvalidRoot,
                 ),
             )));
+        }
+        if !op_id.is_none() {
+            if let Some(CommittedOpOutcome::DeleteAccepted { path: rec_path }) = self
+                .store
+                .get_committed_operation(session.slave.as_str(), checkout.as_str(), op_id)
+                .map_err(MasterError::index)?
+            {
+                if rec_path == path {
+                    return Ok(MasterStep::Reply(Reply::Send(
+                        ProtocolMessage::transfer_accepted(transfer_id, checkout_id, path, None),
+                    )));
+                }
+            }
         }
         match authority {
             WriteAuthority::SteadyCas { .. } => {
@@ -1287,6 +1305,7 @@ impl Master {
         let committed = match self.commit_applied_remove(
             validated,
             &origin,
+            op_id,
             &path,
             previous.as_ref(),
             &authority,
@@ -1489,6 +1508,7 @@ impl Master {
         &mut self,
         validated: apply::ValidatedMutation,
         origin: &Origin,
+        op_id: OperationId,
         path: &CanonicalPath,
         previous: Option<&FileMetadata>,
         authority: &WriteAuthority,
@@ -1516,6 +1536,16 @@ impl Master {
                 |batch| {
                     if let Some(id) = mutation_id {
                         batch.put_committed_mutation(id)?;
+                    }
+                    if let Origin::Slave { slave, checkout } = origin {
+                        if !op_id.is_none() {
+                            batch.put_committed_operation(
+                                slave.as_str(),
+                                checkout.as_str(),
+                                op_id,
+                                &CommittedOpOutcome::DeleteAccepted { path: path.clone() },
+                            )?;
+                        }
                     }
                     match authority {
                         WriteAuthority::Recovery { epoch_id, prefix } => {

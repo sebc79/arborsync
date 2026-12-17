@@ -1632,7 +1632,7 @@ impl Slave {
                 let transfer_id = self.alloc_transfer_id();
                 let op_id = entry.op_id();
                 let path = entry.path().clone();
-                remaining.insert(transfer_id, (path.clone(), dir_basis));
+                remaining.insert(transfer_id, (path.clone(), op_id, dir_basis));
                 msgs.push(ProtocolMessage::Delete {
                     transfer_id,
                     op_id,

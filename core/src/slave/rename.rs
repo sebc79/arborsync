@@ -285,6 +285,7 @@ impl Slave {
         from_basis: FileNode,
         from_dir_mode: Option<u32>,
         live_to: FileMetadata,
+        replay_to_node: Option<FileNode>,
         batch: &mut PlannedBatch,
     ) {
         let from_dir = from_dir_mode.map(|mode| {
@@ -300,10 +301,12 @@ impl Slave {
         let transfer_id = self.alloc_transfer_id();
         let claim_id = self.outbound.record_rename(
             transfer_id,
+            op_id,
             checkout_id,
             from.clone(),
             to.clone(),
             file_node(&live_to),
+            replay_to_node,
             from_dir,
         );
         batch.push_claim(claim_id);
@@ -356,6 +359,7 @@ impl Slave {
                         pending.from_basis(),
                         pending.from_dir_mode(),
                         live,
+                        Some(pending.expected_to_node()),
                         batch,
                     );
                     if needs_certify {
@@ -571,6 +575,7 @@ impl Slave {
             from_basis,
             from_dir_mode,
             found.clone(),
+            None,
             batch,
         );
         batch.push_deferred_index(DeferredIndexOp::Rename {

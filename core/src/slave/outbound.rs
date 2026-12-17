@@ -1319,7 +1319,17 @@ mod tests {
         let id = TransferId(7);
         let expected = FileNode::from_bytes([0x22; 32]);
         let wrong = FileNode::from_bytes([0x88; 32]);
-        state.record_rename(id, "src", p("/src/a"), p("/src/b"), expected, None);
+        let op_id = crate::protocol::OperationId::from_bytes([0x31; 16]);
+        state.record_rename(
+            id,
+            op_id,
+            "src",
+            p("/src/a"),
+            p("/src/b"),
+            expected,
+            None,
+            None,
+        );
         assert_eq!(state.rename_count(), 1);
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
@@ -1355,8 +1365,10 @@ mod tests {
             state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(Some(expected))),
             Some(SettledOperation::Rename {
                 checkout_id: "src".into(),
+                op_id,
                 from: p("/src/a"),
                 to: p("/src/b"),
+                replay_to_node: None,
                 from_dir: None,
             })
         );
@@ -1370,13 +1382,18 @@ mod tests {
     fn delete_claim_stays_locked_until_all_remaining_paths_resolve() {
         let mut state = OperationRegistry::new();
         let (id_a, id_b, id_d) = (TransferId(10), TransferId(11), TransferId(12));
+        let (op_a, op_b, op_d) = (
+            crate::protocol::OperationId::from_bytes([0x41; 16]),
+            crate::protocol::OperationId::from_bytes([0x42; 16]),
+            crate::protocol::OperationId::from_bytes([0x43; 16]),
+        );
         state.record_delete(
             "src",
             p("/src/d"),
             HashMap::from([
-                (id_a, (p("/src/d/a"), None)),
-                (id_b, (p("/src/d/b"), None)),
-                (id_d, (p("/src/d"), None)),
+                (id_a, (p("/src/d/a"), op_a, None)),
+                (id_b, (p("/src/d/b"), op_b, None)),
+                (id_d, (p("/src/d"), op_d, None)),
             ]),
         );
         assert!(state.is_blocked("src", &p("/src/d/new"), LockKind::Point));
@@ -1392,6 +1409,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/a"),
+                op_id: op_a,
                 dir_basis: None,
             })
         );
@@ -1405,6 +1423,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/b"),
+                op_id: op_b,
                 dir_basis: None,
             })
         );
@@ -1415,6 +1434,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
+                op_id: op_d,
                 dir_basis: None,
             })
         );
@@ -1638,14 +1658,17 @@ mod tests {
             )
             .expect("blocker");
         let ren_node = FileNode::from_bytes([0x20; 32]);
+        let ren_op = crate::protocol::OperationId::from_bytes([0x50; 16]);
         assert_eq!(
             reg.acquire_op(
                 "src",
                 ClaimOp::Rename {
                     transfer_id: TransferId(20),
+                    op_id: ren_op,
                     from: p("/src/old"),
                     to: p("/src/dst"),
                     expected_to_node: ren_node,
+                    replay_to_node: None,
                     from_dir: None,
                 },
             ),
@@ -1661,9 +1684,11 @@ mod tests {
                 "src",
                 ClaimOp::Rename {
                     transfer_id: TransferId(20),
+                    op_id: ren_op,
                     from: p("/src/old"),
                     to: p("/src/dst"),
                     expected_to_node: ren_node,
+                    replay_to_node: None,
                     from_dir: None,
                 },
             )
@@ -1684,9 +1709,11 @@ mod tests {
             mode: 0o040755,
             retried: false,
         };
+        let del_sub_op = crate::protocol::OperationId::from_bytes([0x51; 16]);
+        let del_root_op = crate::protocol::OperationId::from_bytes([0x52; 16]);
         let mut rem = HashMap::new();
-        rem.insert(TransferId(30), (p("/src/d/sub"), Some(basis.clone())));
-        rem.insert(TransferId(31), (p("/src/d"), Some(basis.clone())));
+        rem.insert(TransferId(30), (p("/src/d/sub"), del_sub_op, Some(basis.clone())));
+        rem.insert(TransferId(31), (p("/src/d"), del_root_op, Some(basis.clone())));
         let _del = reg
             .acquire_op(
                 "src",
@@ -1710,6 +1737,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/sub"),
+                op_id: del_sub_op,
                 dir_basis: Some(basis.clone()),
             })
         );
@@ -1718,7 +1746,13 @@ mod tests {
             retried: true,
             ..basis.clone()
         };
-        reg.record_delete_dir_retry(TransferId(32), "src", p("/src/d/sub"), retry_basis.clone());
+        reg.record_delete_dir_retry(
+            TransferId(32),
+            "src",
+            p("/src/d/sub"),
+            del_sub_op,
+            retry_basis.clone(),
+        );
         reg.assert_invariants();
         assert_eq!(
             reg.settle_transfer(
@@ -1730,6 +1764,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
+                op_id: del_root_op,
                 dir_basis: Some(basis.clone()),
             })
         );
@@ -1745,13 +1780,20 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/sub"),
+                op_id: del_sub_op,
                 dir_basis: Some(retry_basis.clone()),
             })
         );
         assert!(reg.is_empty());
 
         // Retry with no covering delete claim creates a fresh Delete claim on that path.
-        reg.record_delete_dir_retry(TransferId(33), "src", p("/src/d"), retry_basis.clone());
+        reg.record_delete_dir_retry(
+            TransferId(33),
+            "src",
+            p("/src/d"),
+            del_root_op,
+            retry_basis.clone(),
+        );
         assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/child")));
         assert_eq!(
             reg.settle_transfer(
@@ -1763,6 +1805,7 @@ mod tests {
             Some(SettledOperation::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
+                op_id: del_root_op,
                 dir_basis: Some(retry_basis),
             })
         );
