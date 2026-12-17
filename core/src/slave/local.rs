@@ -385,6 +385,21 @@ impl Slave {
                             current_in_progress = None;
                             continue;
                         }
+                        if self.outbound_mode(&id, &path) == OutboundMode::Steady
+                            && self
+                                .store
+                                .has_unsettled_journal_cover(&ck_id, &path)
+                                .map_err(SlaveError::index)?
+                        {
+                            if found.is_file() {
+                                unverified.mark(ck_id, path.clone());
+                            }
+                            self.outbound
+                                .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
+                            self.finish_rescan_hash(&id, &path, None);
+                            current_in_progress = None;
+                            continue;
+                        }
                         let is_dir = found.is_dir();
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() != done.previous.as_ref() {
@@ -962,7 +977,8 @@ impl Slave {
                         .outbound
                         .has_subtree_rename_or_delete(&walk.checkout_id, path)
                         || (self.outbound_mode(&walk.checkout_id, path) == OutboundMode::Steady
-                            && pending_sources.covers_entry(path))
+                            && (pending_sources.covers_entry(path)
+                                || pending_rename_dests.covers_entry(path)))
                     {
                         continue;
                     }
@@ -1632,9 +1648,9 @@ impl Slave {
         checkout_id: &str,
         mut deletes: Vec<PendingDelete>,
         batch: &mut PlannedBatch,
-    ) {
+    ) -> Vec<CanonicalPath> {
         if deletes.is_empty() {
-            return;
+            return Vec::new();
         }
         deletes.sort_by(|a, b| {
             a.path()
@@ -1659,6 +1675,7 @@ impl Slave {
                 }
             }
         }
+        let mut roots = Vec::with_capacity(groups.len());
         for (root, mut entries) in groups {
             sort_pending_deletes_deepest_first(&mut entries);
             let mut msgs = Vec::with_capacity(entries.len());
@@ -1671,11 +1688,16 @@ impl Slave {
                 remaining.insert(transfer_id, (path, op_id, dir_basis));
                 msgs.push(entry.to_wire_message(transfer_id, checkout_id));
             }
-            if let Some(claim_id) = self.outbound.record_delete(checkout_id, root, remaining) {
+            if let Some(claim_id) =
+                self.outbound
+                    .record_delete(checkout_id, root.clone(), remaining)
+            {
                 batch.push_claim(claim_id);
             }
+            roots.push(root);
             batch.plan.send.extend(msgs);
         }
+        roots
     }
 
     pub(super) fn restore_pending_outbound_into(
@@ -1731,28 +1753,7 @@ impl Slave {
                     if self.outbound.has_subtree_rename_or_delete(checkout_id, path) {
                         continue;
                     }
-                    let host = self.host_for(checkout_id, path)?;
-                    match std::fs::symlink_metadata(&host) {
-                        Err(err) if meta::is_absent_err(&err) => {
-                            valid_deletes.push(pending);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                            log::warn!("keeping {}: permission denied", host.display());
-                            self.mark_unresolved(checkout_id, path)?;
-                            valid_deletes.push(pending);
-                        }
-                        Err(err) => return Err(SlaveError::io(&host)(err)),
-                        Ok(_) => {
-                            let recreated = path.clone();
-                            valid_deletes.push(pending);
-                            self.outbound.mark_dirty(
-                                checkout_id,
-                                recreated,
-                                DirtyMode::FORCED_SUBTREE,
-                            );
-                            scheduled_dirty = true;
-                        }
-                    }
+                    valid_deletes.push(pending);
                 }
                 DurableOutboundOp::Rename(pending) => {
                     let from_policy = self.path_policy(checkout_id, pending.from());
@@ -1785,7 +1786,30 @@ impl Slave {
                 .outbound
                 .has_subtree_rename_or_delete(checkout_id, d.path())
         });
-        self.emit_pending_deletes_into(checkout_id, valid_deletes, batch);
+        let roots = self.emit_pending_deletes_into(checkout_id, valid_deletes, batch);
+        if !roots.is_empty() {
+            let (_, local, central) = self.checkout_info(checkout_id)?;
+            for root in roots {
+                let relative = strip_central(&central, &root)?;
+                match meta::probe_presence_confined(&local, &relative)
+                    .map_err(SlaveError::io(&canonical_to_host(&local, &relative)))?
+                {
+                    meta::PathPresence::Here => {
+                        self.outbound
+                            .mark_dirty(checkout_id, root, DirtyMode::FORCED_SUBTREE);
+                        scheduled_dirty = true;
+                    }
+                    meta::PathPresence::Unreadable => {
+                        log::warn!(
+                            "keeping {}: permission denied",
+                            canonical_to_host(&local, &relative).display()
+                        );
+                        self.mark_unresolved(checkout_id, &root)?;
+                    }
+                    meta::PathPresence::Gone => {}
+                }
+            }
+        }
         Ok(scheduled_dirty)
     }
 

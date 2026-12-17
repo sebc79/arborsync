@@ -24,16 +24,16 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, JournalPosition, OperationId, ProtocolMessage, TransferFailure, TransferId,
-    TransferOutcome, TransferResult,
+    CheckoutRef, JournalPosition, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{
-    CheckoutId, CheckoutWatermark, DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload,
-    IndexedMeta, PendingDelete, PendingDeleteSpec, PendingRename, RedbStorage, RedbStoreError,
-    SubtreeFallback, VerificationPolicy, VerificationReceipt, VerificationScopes,
+    CheckoutId, CheckoutWatermark, DurableOutboundOp, IndexedMeta, JournalSettlement,
+    PendingDelete, RedbStorage, RedbStoreError, RetryOutcome, SubtreeFallback, VerificationPolicy,
+    VerificationReceipt, VerificationScopes,
 };
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
@@ -754,10 +754,16 @@ impl Slave {
             .iter()
             .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
         {
-            let wm = self
-                .store
-                .checkout_op_watermark(checkout.id())
-                .unwrap_or(CheckoutWatermark::UNVERIFIED);
+            let wm = match self.store.checkout_op_watermark(checkout.id()) {
+                Ok(wm) => wm,
+                Err(err) => {
+                    log::warn!(
+                        "read checkout {} op watermark failed; reporting unverified watermark: {err}",
+                        checkout.id().as_str()
+                    );
+                    CheckoutWatermark::UNVERIFIED
+                }
+            };
             reported.insert(checkout.id().as_str().to_string(), wm);
             checkouts.push(CheckoutRef {
                 id: checkout.id().as_str().into(),
@@ -1714,17 +1720,22 @@ impl Slave {
                             }),
                             None => None,
                         };
-                        self.store
+                        let settlement = self
+                            .store
                             .write_batch(|batch| {
-                                batch.del_last_synced(&ck, &from)?;
-                                batch.settle_pending_rename(&ck, &from, op_id)?;
-                                if let Some(accepted) = node {
-                                    batch.put_last_synced(&ck, &to, accepted, to_content)?;
+                                let settlement = batch.settle_pending_rename(&ck, &from, op_id)?;
+                                if settlement.is_settled() {
+                                    batch.del_last_synced(&ck, &from)?;
+                                    if let Some(accepted) = node {
+                                        batch.put_last_synced(&ck, &to, accepted, to_content)?;
+                                    }
                                 }
-                                Ok(())
+                                Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        watermark_checkout = Some(checkout_id);
+                        if settlement.is_settled() {
+                            watermark_checkout = Some(checkout_id);
+                        }
                     }
                     SettledOperation::Announce { checkout_id, path } => {
                         debug_assert!(node.is_some(), "Announce must settle with Some(expected_node)");
@@ -1738,14 +1749,19 @@ impl Slave {
                     } => {
                         debug_assert!(node.is_none(), "Delete must settle with None");
                         let ck = self.checkout(&checkout_id)?.id.clone();
-                        self.store
+                        let settlement = self
+                            .store
                             .write_batch(|batch| {
-                                batch.del_last_synced(&ck, &path)?;
-                                batch.settle_pending_delete(&ck, &path, op_id)?;
-                                Ok(())
+                                let settlement = batch.settle_pending_delete(&ck, &path, op_id)?;
+                                if settlement.is_settled() {
+                                    batch.del_last_synced(&ck, &path)?;
+                                }
+                                Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        watermark_checkout = Some(checkout_id);
+                        if settlement.is_settled() {
+                            watermark_checkout = Some(checkout_id);
+                        }
                     }
                     SettledOperation::RecoveryPush {
                         checkout_id, path, ..
@@ -1858,7 +1874,7 @@ impl Slave {
                 ..
             } => {
                 if target_path == *from {
-                    if let Some((prev, to_new)) = from_dir {
+                    if let Some((prev, _to_new)) = from_dir {
                         if let Some(new_basis) = should_retry_dir_mtime_cas(
                             prev.basis,
                             prev.mode,
@@ -1875,64 +1891,24 @@ impl Slave {
                                 .unwrap_or(false);
                             if from_gone && to_is_dir {
                                 let ck = self.checkout(&checkout_id)?.id.clone();
-                                let (retry_op, updated_seq) = self
+                                let (retry_outcome, updated_seq) = self
                                     .store
                                     .write_batch(|tx| {
-                                        match tx.get_pending_outbound(&ck, from)? {
-                                            Some(DurableOutboundOp::Rename(existing))
-                                                if existing.op_id() == *op_id =>
-                                            {
-                                                if existing.retried() {
-                                                    return Ok((None, None));
-                                                }
-                                                let new_pos = tx.alloc_journal_position(&ck)?;
-                                                let Some(retry_op) =
-                                                    existing.retry_with_basis(new_pos, new_basis)
-                                                else {
-                                                    return Ok((None, None));
-                                                };
-                                                tx.settle_pending_rename(&ck, from, *op_id)?;
-                                                tx.put_pending_outbound(
-                                                    &ck,
-                                                    &DurableOutboundOp::Rename(retry_op.clone()),
-                                                )?;
-                                                let seq = tx.outbound_op_seq(&ck)?;
-                                                Ok((Some(retry_op), seq))
-                                            }
-                                            Some(_) => Ok((None, None)),
-                                            None => {
-                                                let new_pos = tx.alloc_journal_position(&ck)?;
-                                                let fallback = SubtreeFallback::Complete(vec![
-                                                    PendingDeleteSpec::new(
-                                                        from.clone(),
-                                                        DurableDeleteBasis::Directory {
-                                                            basis: new_basis,
-                                                            mode: prev.mode,
-                                                            retried: false,
-                                                        },
-                                                    ),
-                                                ]);
-                                                let retry_op = PendingRename::subtree_with_identity(
-                                                    OperationId::Positioned(new_pos),
-                                                    new_pos,
-                                                    from.clone(),
-                                                    to.clone(),
-                                                    new_basis,
-                                                    prev.mode,
-                                                    ImmutableRenamePayload::new(to_new.clone()),
-                                                    fallback,
-                                                    true,
-                                                );
-                                                let seq = tx.outbound_op_seq(&ck)?;
-                                                Ok((retry_op, seq))
-                                            }
-                                        }
+                                        let outcome = tx.replace_rejected_rename(
+                                            &ck, from, *op_id, new_basis,
+                                        )?;
+                                        let seq = if matches!(outcome, RetryOutcome::Persisted(_)) {
+                                            tx.outbound_op_seq(&ck)?
+                                        } else {
+                                            None
+                                        };
+                                        Ok((outcome, seq))
                                     })
                                     .map_err(SlaveError::index)?;
                                 if let Some(seq) = updated_seq {
                                     self.sync_checkout_op_seq(&checkout_id, seq);
                                 }
-                                if let Some(retry_op) = retry_op {
+                                if let RetryOutcome::Persisted(retry_op) = retry_outcome {
                                     let retry_id = self.alloc_transfer_id();
                                     let retry_claim = self.outbound.record_rename(
                                         retry_id,
@@ -1980,10 +1956,6 @@ impl Slave {
                     }
                 }
                 let ck = self.checkout(&checkout_id)?.id.clone();
-                let pending_rename = self
-                    .store
-                    .get_pending_outbound(&ck, from)
-                    .map_err(SlaveError::index)?;
                 let from_host = self.host_for(&checkout_id, from)?;
                 let to_host = self.host_for(&checkout_id, to)?;
                 let from_present =
@@ -1992,145 +1964,154 @@ impl Slave {
                     meta::still_present(&to_host).map_err(SlaveError::io(&to_host))?;
 
                 if !from_present && !to_present {
-                    if let Some(DurableOutboundOp::Rename(pending)) =
-                        pending_rename.filter(|op| op.op_id() == *op_id)
-                    {
-                        match pending.fallback() {
-                            SubtreeFallback::Complete(specs) => {
-                                let (fallback_deletes, updated_seq) = self
-                                    .store
-                                    .write_batch(|tx| {
-                                        tx.settle_pending_rename(&ck, from, *op_id)?;
-                                        index::apply_leaves_in_batch(
-                                            tx,
+                    enum RenameFallbackOutcome {
+                        Superseded,
+                        Complete {
+                            deletes: Vec<PendingDelete>,
+                            updated_seq: Option<(u64, u64)>,
+                        },
+                        RequiresReconciliation,
+                    }
+                    let outcome = self
+                        .store
+                        .write_batch(|tx| {
+                            let JournalSettlement::Settled(pending) =
+                                tx.settle_pending_rename(&ck, from, *op_id)?
+                            else {
+                                return Ok(RenameFallbackOutcome::Superseded);
+                            };
+                            index::apply_leaves_in_batch(
+                                tx,
+                                &ck,
+                                &[index::LeafChange {
+                                    path: to,
+                                    meta: None,
+                                    last_synced: index::LastSynced::AdoptLeaf,
+                                }],
+                                &[],
+                            )?;
+                            match pending.fallback() {
+                                SubtreeFallback::Complete(specs) => {
+                                    let mut dels = Vec::with_capacity(specs.len());
+                                    for spec in &specs {
+                                        let del_pos = tx.alloc_journal_position(&ck)?;
+                                        let del = PendingDelete::new(
+                                            del_pos,
+                                            spec.path().clone(),
+                                            spec.basis(),
+                                        );
+                                        tx.put_pending_outbound(
                                             &ck,
-                                            &[index::LeafChange {
-                                                path: to,
-                                                meta: None,
-                                                last_synced: index::LastSynced::AdoptLeaf,
-                                            }],
-                                            &[],
+                                            &DurableOutboundOp::Delete(del.clone()),
                                         )?;
-                                        let mut dels = Vec::with_capacity(specs.len());
-                                        for spec in &specs {
-                                            let del_pos = tx.alloc_journal_position(&ck)?;
-                                            let del = PendingDelete::new(
-                                                del_pos,
-                                                spec.path().clone(),
-                                                spec.basis(),
-                                            );
-                                            tx.put_pending_outbound(
-                                                &ck,
-                                                &DurableOutboundOp::Delete(del.clone()),
-                                            )?;
-                                            dels.push(del);
-                                        }
-                                        let seq = tx.outbound_op_seq(&ck)?;
-                                        Ok((dels, seq))
+                                        dels.push(del);
+                                    }
+                                    let seq = tx.outbound_op_seq(&ck)?;
+                                    Ok(RenameFallbackOutcome::Complete {
+                                        deletes: dels,
+                                        updated_seq: seq,
                                     })
-                                    .map_err(SlaveError::index)?;
-                                if let Some(seq) = updated_seq {
-                                    self.sync_checkout_op_seq(&checkout_id, seq);
                                 }
-                                self.invalidate_hash_prefix(&checkout_id, from);
-                                self.invalidate_hash_prefix(&checkout_id, to);
-                                self.clear_convergence_cache(&checkout_id);
-                                self.outbound.clear_dirty_for_path(&checkout_id, to, false);
-
-                                let mut batch = PlannedBatch::default();
-                                self.emit_pending_deletes_into(
-                                    &checkout_id,
-                                    fallback_deletes,
-                                    &mut batch,
-                                );
-
-                                if target_path == *to {
-                                    if let Some(winner) = current {
-                                        let step = match self.apply_new(
-                                            &checkout_id,
-                                            to.clone(),
-                                            winner,
-                                            SidecarPolicy::AlwaysIfDiffers,
-                                        ) {
-                                            Ok(step) => step,
-                                            Err(err) => {
-                                                self.rollback_planned_batch(batch);
-                                                return Err(err);
-                                            }
-                                        };
-                                        let pumped = match self.pump_outbound_to_pending() {
-                                            Ok(pumped) => pumped,
-                                            Err(err) => {
-                                                self.rollback_planned_batch(batch);
-                                                return Err(err);
-                                            }
-                                        };
-                                        let mut out = batch.plan.send;
-                                        out.extend(pumped);
-                                        if let Some(wm) =
-                                            self.maybe_emit_op_watermark(&checkout_id, false)?
-                                        {
-                                            out.push(wm);
-                                        }
-                                        return Ok(prepend_step_messages(out, step));
-                                    }
-                                }
-
-                                match self.pump_outbound_batch(None) {
-                                    Ok(pumped) => {
-                                        batch.extend_from(pumped);
-                                        batch.check_convergence = true;
-                                        let plan = self.publish_planned_batch(batch)?;
-                                        self.pending_hash.extend(plan.hash);
-                                        let mut out = plan.send;
-                                        if let Some(wm) =
-                                            self.maybe_emit_op_watermark(&checkout_id, false)?
-                                        {
-                                            out.push(wm);
-                                        }
-                                        return Ok(SlaveStep::Reply(Reply::Send(out)));
-                                    }
-                                    Err(err) => {
-                                        self.rollback_planned_batch(batch);
-                                        return Err(err);
-                                    }
+                                SubtreeFallback::RequiresReconciliation => {
+                                    Ok(RenameFallbackOutcome::RequiresReconciliation)
                                 }
                             }
-                            SubtreeFallback::RequiresReconciliation => {
-                                self.store
-                                    .write_batch(|tx| {
-                                        tx.settle_pending_rename(&ck, from, *op_id)?;
-                                        index::apply_leaves_in_batch(
-                                            tx,
-                                            &ck,
-                                            &[index::LeafChange {
-                                                path: to,
-                                                meta: None,
-                                                last_synced: index::LastSynced::AdoptLeaf,
-                                            }],
-                                            &[],
-                                        )
-                                    })
-                                    .map_err(SlaveError::index)?;
-                                self.invalidate_hash_prefix(&checkout_id, from);
-                                self.invalidate_hash_prefix(&checkout_id, to);
-                                self.clear_convergence_cache(&checkout_id);
-                                self.start_rescan(&checkout_id)?;
-                                self.schedule_rename_rediscovery(
-                                    &checkout_id,
-                                    [from.clone(), to.clone()],
-                                );
+                        })
+                        .map_err(SlaveError::index)?;
+                    match outcome {
+                        RenameFallbackOutcome::Superseded => {
+                            return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                        }
+                        RenameFallbackOutcome::Complete {
+                            deletes: fallback_deletes,
+                            updated_seq,
+                        } => {
+                            if let Some(seq) = updated_seq {
+                                self.sync_checkout_op_seq(&checkout_id, seq);
+                            }
+                            self.invalidate_hash_prefix(&checkout_id, from);
+                            self.invalidate_hash_prefix(&checkout_id, to);
+                            self.clear_convergence_cache(&checkout_id);
+                            self.outbound.clear_dirty_for_path(&checkout_id, to, false);
+
+                            let mut batch = PlannedBatch::default();
+                            self.emit_pending_deletes_into(
+                                &checkout_id,
+                                fallback_deletes,
+                                &mut batch,
+                            );
+
+                            if target_path == *to {
+                                if let Some(winner) = current {
+                                    let step = match self.apply_new(
+                                        &checkout_id,
+                                        to.clone(),
+                                        winner,
+                                        SidecarPolicy::AlwaysIfDiffers,
+                                    ) {
+                                        Ok(step) => step,
+                                        Err(err) => {
+                                            self.rollback_planned_batch(batch);
+                                            return Err(err);
+                                        }
+                                    };
+                                    let pumped = match self.pump_outbound_to_pending() {
+                                        Ok(pumped) => pumped,
+                                        Err(err) => {
+                                            self.rollback_planned_batch(batch);
+                                            return Err(err);
+                                        }
+                                    };
+                                    let mut out = batch.plan.send;
+                                    out.extend(pumped);
+                                    if let Some(wm) =
+                                        self.maybe_emit_op_watermark(&checkout_id, false)?
+                                    {
+                                        out.push(wm);
+                                    }
+                                    return Ok(prepend_step_messages(out, step));
+                                }
+                            }
+
+                            match self.pump_outbound_batch(None) {
+                                Ok(pumped) => {
+                                    batch.extend_from(pumped);
+                                    batch.check_convergence = true;
+                                    let plan = self.publish_planned_batch(batch)?;
+                                    self.pending_hash.extend(plan.hash);
+                                    let mut out = plan.send;
+                                    if let Some(wm) =
+                                        self.maybe_emit_op_watermark(&checkout_id, false)?
+                                    {
+                                        out.push(wm);
+                                    }
+                                    return Ok(SlaveStep::Reply(Reply::Send(out)));
+                                }
+                                Err(err) => {
+                                    self.rollback_planned_batch(batch);
+                                    return Err(err);
+                                }
                             }
                         }
-                    } else {
-                        self.store
-                            .settle_pending_rename_if_present(&ck, from, *op_id)
-                            .map_err(SlaveError::index)?;
+                        RenameFallbackOutcome::RequiresReconciliation => {
+                            self.invalidate_hash_prefix(&checkout_id, from);
+                            self.invalidate_hash_prefix(&checkout_id, to);
+                            self.clear_convergence_cache(&checkout_id);
+                            self.start_rescan(&checkout_id)?;
+                            self.schedule_rename_rediscovery(
+                                &checkout_id,
+                                [from.clone(), to.clone()],
+                            );
+                        }
                     }
                 } else {
-                    self.store
+                    let settlement = self
+                        .store
                         .settle_pending_rename_if_present(&ck, from, *op_id)
                         .map_err(SlaveError::index)?;
+                    if !settlement.is_settled() {
+                        return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                    }
                     match self.undo_rename_disk(&checkout_id, from, to) {
                         Ok(true) => {
                             let moved = self.meta(&checkout_id, to)?;
@@ -2196,52 +2177,27 @@ impl Slave {
                         let host = self.host_for(&checkout_id, &target_path)?;
                         if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
                             let ck = self.checkout(&checkout_id)?.id.clone();
-                            let (retry_op, updated_seq) = self
+                            let (retry_outcome, updated_seq) = self
                                 .store
                                 .write_batch(|tx| {
-                                    match tx.get_pending_outbound(&ck, &target_path)? {
-                                        Some(DurableOutboundOp::Delete(existing))
-                                            if existing.op_id() == *op_id =>
-                                        {
-                                            if existing.basis().retried() {
-                                                return Ok((None, None));
-                                            }
-                                            let new_pos = tx.alloc_journal_position(&ck)?;
-                                            let Some(retry_op) =
-                                                existing.retry_with_basis(new_pos, new_basis)
-                                            else {
-                                                return Ok((None, None));
-                                            };
-                                            tx.settle_pending_delete(&ck, &target_path, *op_id)?;
-                                            tx.put_pending_outbound(
-                                                &ck,
-                                                &DurableOutboundOp::Delete(retry_op.clone()),
-                                            )?;
-                                            let seq = tx.outbound_op_seq(&ck)?;
-                                            Ok((Some(retry_op), seq))
-                                        }
-                                        Some(_) => Ok((None, None)),
-                                        None => {
-                                            let new_pos = tx.alloc_journal_position(&ck)?;
-                                            let retry_op = PendingDelete::new(
-                                                new_pos,
-                                                target_path.clone(),
-                                                DurableDeleteBasis::Directory {
-                                                    basis: new_basis,
-                                                    mode: prev.mode,
-                                                    retried: true,
-                                                },
-                                            );
-                                            let seq = tx.outbound_op_seq(&ck)?;
-                                            Ok((Some(retry_op), seq))
-                                        }
-                                    }
+                                    let outcome = tx.replace_rejected_delete(
+                                        &ck,
+                                        &target_path,
+                                        *op_id,
+                                        new_basis,
+                                    )?;
+                                    let seq = if matches!(outcome, RetryOutcome::Persisted(_)) {
+                                        tx.outbound_op_seq(&ck)?
+                                    } else {
+                                        None
+                                    };
+                                    Ok((outcome, seq))
                                 })
                                 .map_err(SlaveError::index)?;
                             if let Some(seq) = updated_seq {
                                 self.sync_checkout_op_seq(&checkout_id, seq);
                             }
-                            if let Some(retry_op) = retry_op {
+                            if let RetryOutcome::Persisted(retry_op) = retry_outcome {
                                 let retry_id = self.alloc_transfer_id();
                                 self.outbound.record_delete_dir_retry(
                                     retry_id,
@@ -2267,9 +2223,13 @@ impl Slave {
                     }
                 }
                 let ck = self.checkout(&checkout_id)?.id.clone();
-                self.store
+                let settlement = self
+                    .store
                     .settle_pending_delete_if_present(&ck, &target_path, *op_id)
                     .map_err(SlaveError::index)?;
+                if !settlement.is_settled() {
+                    return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                }
                 if current.is_none() {
                     let host = self.host_for(&checkout_id, &target_path)?;
                     if meta::still_present(&host).map_err(SlaveError::io(&host))? {

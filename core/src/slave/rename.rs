@@ -323,13 +323,14 @@ impl Slave {
         pending: PendingRename,
         batch: &mut PlannedBatch,
     ) -> Result<(), SlaveError> {
-        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
         let from = pending.from().clone();
         let to = pending.to().clone();
         let is_dir = pending.to_payload().kind() == crate::meta::EntryKind::Dir;
         let is_file = pending.to_payload().kind() == crate::meta::EntryKind::File;
-        let from_host = self.host_for(checkout_id, &from)?;
-        let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
+        let from_rel = strip_central(&central, &from)?;
+        let from_presence = meta::probe_presence_confined(&local, &from_rel)
+            .map_err(SlaveError::io(&canonical_to_host(&local, &from_rel)))?;
 
         self.emit_pending_rename_into(checkout_id, &pending, batch);
         batch.push_deferred_index(DeferredIndexOp::CertifySubtree {
@@ -340,8 +341,18 @@ impl Slave {
             is_dir,
             is_file,
         });
-        if from_present {
-            self.schedule_rename_rediscovery(checkout_id, [from]);
+        match from_presence {
+            PathPresence::Here => {
+                self.schedule_rename_rediscovery(checkout_id, [from]);
+            }
+            PathPresence::Unreadable => {
+                log::warn!(
+                    "keeping {}: permission denied",
+                    canonical_to_host(&local, &from_rel).display()
+                );
+                self.mark_unresolved(checkout_id, &from)?;
+            }
+            PathPresence::Gone => {}
         }
         Ok(())
     }

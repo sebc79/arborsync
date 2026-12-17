@@ -713,7 +713,7 @@ impl Slave {
                         if self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
                             && self
                                 .store
-                                .has_pending_outbound_covering(&ck, &path)
+                                .has_unsettled_journal_cover(&ck, &path)
                                 .map_err(SlaveError::index)?
                         {
                             if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
@@ -791,7 +791,7 @@ impl Slave {
                             if self.outbound_mode(id, path) == OutboundMode::Steady
                                 && self
                                     .store
-                                    .has_pending_outbound_covering(&ck, path)
+                                    .has_unsettled_journal_cover(&ck, path)
                                     .map_err(SlaveError::index)?
                             {
                                 if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {

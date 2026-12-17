@@ -12,6 +12,7 @@ use crate::watch::LocalEvent;
 
 use super::local::PlannedBatch;
 use super::operations::{AbortedFulfill, CheckoutLockTrie, LockKind, OperationRegistry};
+use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,6 +769,20 @@ impl Slave {
         };
         match inspected {
             Inspected::Ready(found) => {
+                if !lock_staged
+                    && self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
+                    && self
+                        .store
+                        .has_unsettled_journal_cover(ck, &path)
+                        .map_err(SlaveError::index)?
+                {
+                    if found.is_file() {
+                        unverified.mark(ck.clone(), path.clone());
+                    }
+                    self.outbound
+                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                    return Ok(false);
+                }
                 let recurse = found.is_dir() && mode.recurse_dirs;
                 let is_dir = found.is_dir();
                 let is_symlink = found.is_symlink();
@@ -798,6 +813,18 @@ impl Slave {
                 Ok(recurse)
             }
             Inspected::NeedHash(host) => {
+                if !lock_staged
+                    && self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
+                    && self
+                        .store
+                        .has_unsettled_journal_cover(ck, &path)
+                        .map_err(SlaveError::index)?
+                {
+                    unverified.mark(ck.clone(), path.clone());
+                    self.outbound
+                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                    return Ok(false);
+                }
                 batch.extend_from(self.enqueue_hash(HashNeed {
                     key: HashKey::Checkout {
                         id: checkout_id.into(),
@@ -877,6 +904,30 @@ impl Slave {
                             );
                         }
                         blocked_dirty.push((checkout_id, path, mode));
+                        continue;
+                    }
+                    if matches!(&inspected, Inspected::Ready(_) | Inspected::NeedHash(_))
+                        && self.outbound_mode(&checkout_id, &path) == OutboundMode::Steady
+                        && self
+                            .store
+                            .has_unsettled_journal_cover(&ck, &path)
+                            .map_err(SlaveError::index)?
+                    {
+                        let blocked_mode = mode.merge(DirtyMode::FORCED_SUBTREE, &ck, &path);
+                        if blocked_mode.needs_persist(&ck, &path) {
+                            self.add_blocked_scope(
+                                &mut blocked_scopes,
+                                &checkout_id,
+                                &path,
+                                true,
+                            );
+                        }
+                        if matches!(&inspected, Inspected::NeedHash(_))
+                            || matches!(&inspected, Inspected::Ready(m) if m.is_file())
+                        {
+                            unverified.mark(ck.clone(), path.clone());
+                        }
+                        blocked_dirty.push((checkout_id, path, blocked_mode));
                         continue;
                     }
                     self.apply_inspected_dirty(

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::hash::ContentHash;
+use crate::path::CanonicalPath;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -543,6 +544,48 @@ pub(crate) fn probe_presence(host: &Path) -> io::Result<PathPresence> {
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(PathPresence::Unreadable),
         Err(err) => Err(err),
     }
+}
+
+/// Probe whether `relative` exists beneath `root` by validating each parent
+/// component one step at a time via `symlink_metadata`.
+///
+/// If any parent component is absent, returns `PathPresence::Gone`.
+/// If any parent component is not a directory (regular file, symlink,
+/// self-referential symlink loop `d -> d`, FIFO, etc.), stops traversal
+/// immediately and returns `PathPresence::Gone` so intermediate symlinks or
+/// non-directories never produce `ELOOP` or `ENOTDIR`. Only the final
+/// component may be a symlink (including a dangling or self-referential
+/// symlink), which returns `PathPresence::Here`.
+pub(crate) fn probe_presence_confined(
+    root: &Path,
+    relative: &CanonicalPath,
+) -> io::Result<PathPresence> {
+    let rel = relative.as_str().trim_start_matches('/');
+    if rel.is_empty() {
+        return probe_presence(root);
+    }
+    let mut current = root.to_path_buf();
+    let mut parts = rel.split('/').filter(|part| !part.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let is_last = parts.peek().is_none();
+        match fs::symlink_metadata(&current) {
+            Ok(md) => {
+                if is_last {
+                    return Ok(PathPresence::Here);
+                }
+                if !md.file_type().is_dir() {
+                    return Ok(PathPresence::Gone);
+                }
+            }
+            Err(err) if is_absent_err(&err) => return Ok(PathPresence::Gone),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(PathPresence::Unreadable);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    probe_presence(root)
 }
 
 pub(crate) fn still_present(host: &Path) -> io::Result<bool> {
@@ -2022,5 +2065,57 @@ mod tests {
         };
         assert!(!refreshed_snap.ctime_racy);
         assert!(refreshed_snap.verify_fresh(&large, &refreshed_meta).unwrap());
+    }
+
+    #[test]
+    fn probe_presence_confined_stops_at_symlink_loops_and_non_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Self-referential symlink loop `d -> d`:
+        //    probing `/d` succeeds as `Here` (final symlink is not followed),
+        //    while probing `/d/x` returns `Gone` without `ELOOP`.
+        std::os::unix::fs::symlink("d", root.join("d")).unwrap();
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap(),
+            PathPresence::Here
+        );
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
+            PathPresence::Gone
+        );
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
+            PathPresence::Gone
+        );
+
+        // 2. Regular file `f`:
+        //    probing `/f` returns `Here`, while `/f/x` returns `Gone` without `ENOTDIR`.
+        fs::write(root.join("f"), b"regular").unwrap();
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap(),
+            PathPresence::Here
+        );
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
+            PathPresence::Gone
+        );
+
+        // 3. Real directory `dir/x`:
+        //    existing child returns `Here`, missing child returns `Gone`.
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/x"), b"hello").unwrap();
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/dir").unwrap()).unwrap(),
+            PathPresence::Here
+        );
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/dir/x").unwrap()).unwrap(),
+            PathPresence::Here
+        );
+        assert_eq!(
+            probe_presence_confined(root, &CanonicalPath::parse("/dir/missing").unwrap()).unwrap(),
+            PathPresence::Gone
+        );
     }
 }

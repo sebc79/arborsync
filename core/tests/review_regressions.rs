@@ -13032,12 +13032,21 @@ fn hard_crash_mid_forced_hash_survives_reopen_on_slave_and_master() {
 
 #[test]
 fn disconnect_while_forced_dirty_subtree_blocked_by_rename_rehashes_descendants() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
     let s = SyncSandbox::new();
-    let mut a = alice_slave(&s, MemoryContent::new());
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
     a.seed_remote_dir("src", "/src/a");
     let old_y = a.seed_remote_file("src", "/src/a/y", b"old");
 
-    let local = a.local("src");
     let orig_mtime =
         filetime::FileTime::from_last_modification_time(&fs::metadata(local.join("a/y")).unwrap());
 
@@ -13075,8 +13084,46 @@ fn disconnect_while_forced_dirty_subtree_blocked_by_rename_rehashes_descendants(
 
     // Disconnect BEFORE CasAccept arrives for the Rename.
     a.reset_session_state();
+    assert!(
+        store.is_hash_unverified(&ck, &p("/src/b/y")).unwrap(),
+        "disconnect while FORCED_SUBTREE is blocked behind Rename must persist descendant obligations"
+    );
 
-    let emitted = a.rescan("src").unwrap();
+    // Offline rescan before SubscribeAck must not prematurely announce `/src/b/y`
+    // while `PendingRename(/src/a -> /src/b)` is unsettled (Round 24 Finding 6).
+    let offline = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+    assert!(
+        !offline.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/b/y")
+        )),
+        "offline rescan must stay blocked behind unsettled PendingRename(/src/a -> /src/b): {offline:?}"
+    );
+    assert!(store.is_hash_unverified(&ck, &p("/src/b/y")).unwrap());
+
+    // Reconnect: SubscribeAck replays Rename(/src/a -> /src/b), and settling it
+    // unblocks `/src/b/y` to rehash and announce `new` with basis `old_y`.
+    let mut ack_msgs = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    ack_msgs.extend(a.finish_crawl().unwrap());
+    let (ren_tid, to_node) = ack_msgs
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::Rename {
+                transfer_id,
+                from,
+                to,
+                to_new,
+                ..
+            } if from == &p("/src/a") && to == &p("/src/b") => Some((*transfer_id, file_node(to_new))),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected replayed Rename(/src/a -> /src/b), got {ack_msgs:?}"));
+
+    let mut emitted = a.send_and_drain(cas_accept(ren_tid, "src", "/src/b", Some(to_node)));
+    emitted.extend(a.finish_crawl().unwrap());
     assert!(!a.crawl_pending());
     assert_eq!(
         a.meta("src", &p("/src/b/y"))
@@ -13084,7 +13131,7 @@ fn disconnect_while_forced_dirty_subtree_blocked_by_rename_rehashes_descendants(
             .unwrap()
             .content_hash(),
         hash_bytes(b"new"),
-        "disconnect while FORCED_SUBTREE is blocked behind Rename must persist descendant obligations"
+        "settling replayed Rename after disconnect must rehash descendant `/src/b/y` to `new`"
     );
     assert!(
         emitted.iter().any(|m| matches!(
@@ -13311,20 +13358,54 @@ fn crash_after_rename() {
     }
 
     let store = RedbStorage::open(&db_path).unwrap();
+    let ck = arborsync_core::storage::CheckoutId::new("src");
+    assert!(
+        store.is_hash_unverified(&ck, &p("/src/b/y")).unwrap(),
+        "hard crash after dir rename must have persisted descendant unverified marker"
+    );
     let mut b = s.open_slave_with_store(
         "dev-alice",
         &[("src", "/src", &local)],
-        store,
+        store.clone(),
         MemoryContent::new(),
     );
-    let emitted = b.rescan("src").unwrap();
+    let offline = b.rescan("src").unwrap();
+    assert!(
+        !offline.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/b/y")
+        )),
+        "offline rescan before SubscribeAck must stay blocked behind unsettled PendingRename: {offline:?}"
+    );
+    assert!(store.is_hash_unverified(&ck, &p("/src/b/y")).unwrap());
+
+    let mut ack_msgs = b.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    ack_msgs.extend(b.finish_crawl().unwrap());
+    let (ren_tid, to_node) = ack_msgs
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::Rename {
+                transfer_id,
+                from,
+                to,
+                to_new,
+                ..
+            } if from == &p("/src/a") && to == &p("/src/b") => Some((*transfer_id, file_node(to_new))),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected replayed Rename(/src/a -> /src/b), got {ack_msgs:?}"));
+
+    let mut emitted = b.send_and_drain(cas_accept(ren_tid, "src", "/src/b", Some(to_node)));
+    emitted.extend(b.finish_crawl().unwrap());
     assert_eq!(
         b.meta("src", &p("/src/b/y"))
             .unwrap()
-            .expect("/src/b/y indexed after reopen + rescan")
+            .expect("/src/b/y indexed after reopen + settlement")
             .content_hash(),
         hash_bytes(b"new"),
-        "reopen + rescan must detect same-stat edit inside renamed dir after hard crash"
+        "reopen + replay settlement must detect same-stat edit inside renamed dir after hard crash"
     );
     assert!(
         emitted.iter().any(|m| matches!(
@@ -13332,7 +13413,7 @@ fn crash_after_rename() {
             ProtocolMessage::FileAnnounce { path, new, .. }
                 if path == &p("/src/b/y") && new.content_hash() == hash_bytes(b"new")
         )),
-        "expected FileAnnounce for /src/b/y with `new` after reopen + rescan: {emitted:?}"
+        "expected FileAnnounce for /src/b/y with `new` after reopen + settlement: {emitted:?}"
     );
 }
 
@@ -13435,20 +13516,57 @@ fn crash_after_file_rename_preserves_verification_on_slave_and_master() {
         }
 
         let store = RedbStorage::open(&db_path).unwrap();
+        let ck = arborsync_core::storage::CheckoutId::new("src");
+        assert!(
+            store.is_hash_unverified(&ck, &p("/src/b")).unwrap(),
+            "hard crash after file rename must have persisted unverified marker on /src/b"
+        );
         let mut b = s.open_slave_with_store(
             "dev-alice",
             &[("src", "/src", &local)],
-            store,
+            store.clone(),
             MemoryContent::new(),
         );
-        let _ = b.rescan("src").unwrap();
+        let offline = b.rescan("src").unwrap();
+        assert!(
+            !offline.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/b")
+            )),
+            "offline rescan before SubscribeAck must stay blocked behind unsettled PendingRename: {offline:?}"
+        );
+        assert!(store.is_hash_unverified(&ck, &p("/src/b")).unwrap());
+
+        let mut ack_msgs = b.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        ack_msgs.extend(b.finish_crawl().unwrap());
+        let (ren_tid, to_node) = ack_msgs
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::Rename {
+                    transfer_id,
+                    from,
+                    to,
+                    to_new,
+                    ..
+                } if from == &p("/src/a") && to == &p("/src/b") => {
+                    Some((*transfer_id, file_node(to_new)))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("expected replayed Rename(/src/a -> /src/b), got {ack_msgs:?}")
+            });
+        let _ = b.send_and_drain(cas_accept(ren_tid, "src", "/src/b", Some(to_node)));
+        let _ = b.finish_crawl().unwrap();
         assert_eq!(
             b.meta("src", &p("/src/b"))
                 .unwrap()
                 .expect("/src/b indexed on slave")
                 .content_hash(),
             hash_bytes(b"new"),
-            "slave reopen + rescan must commit `new` after hard crash on file rename"
+            "slave reopen + replay settlement must commit `new` after hard crash on file rename"
         );
     }
 
@@ -16177,8 +16295,12 @@ fn recreating_deleted_directory_preserves_pending_child_deletions() {
         child
     };
 
-    // Session 2: reopen, recreate `/src/d` as empty directory, settle dir announce,
-    // verify `/src/d/x` remains in PENDING_OUTBOUND and explicit Removed emits Delete.
+    // Session 2: reopen, recreate `/src/d` as empty directory.
+    // 1) Local `Changed("/src/d")` BEFORE `SubscribeAck` must be blocked by unsettled
+    //    `PendingDelete("/src/d")` (Round 24 Finding 6) without cancelling the journal.
+    // 2) An inbound directory announcement `FileAnnounce("/src/d", Dir)` cancels ONLY
+    //    `/src/d` while preserving `/src/d/x` (Round 20 Finding 2), and explicit
+    //    `Removed("/src/d/x")` still emits `Delete("/src/d/x")`.
     {
         let store = RedbStorage::open(&db_path).unwrap();
         let mut a = s.open_slave_with_store(
@@ -16188,28 +16310,40 @@ fn recreating_deleted_directory_preserves_pending_child_deletions() {
             MemoryContent::new(),
         );
         fs::create_dir(local.join("d")).unwrap();
-        let created = a.note_local("src", LocalEvent::Changed(p("/src/d"))).unwrap();
-        let (tid, dir_node) = match &created[..] {
-            [ProtocolMessage::FileAnnounce { transfer_id, path, new, .. }]
-                if path == &p("/src/d") && new.is_dir() =>
-            {
-                (*transfer_id, file_node(new))
-            }
-            other => panic!("expected dir FileAnnounce for recreated /src/d, got {other:?}"),
-        };
-        a.send(cas_accept(tid, "src", "/src/d", Some(dir_node)));
-
-        assert_eq!(
-            store.get_pending_outbound(&ck, &p("/src/d")).unwrap(),
-            None,
-            "recreating /src/d as a dir cancels only /src/d"
+        let blocked = a.note_local("src", LocalEvent::Changed(p("/src/d"))).unwrap();
+        assert!(
+            blocked.is_empty(),
+            "local Changed(/src/d) before SubscribeAck must be blocked by unsettled PendingDelete(/src/d): {blocked:?}"
+        );
+        assert!(
+            matches!(
+                store.get_pending_outbound(&ck, &p("/src/d")).unwrap(),
+                Some(DurableOutboundOp::Delete(_))
+            ),
+            "blocked local Changed(/src/d) must preserve PendingDelete(/src/d)"
         );
         assert!(
             matches!(
                 store.get_pending_outbound(&ck, &p("/src/d/x")).unwrap(),
                 Some(DurableOutboundOp::Delete(_))
             ),
-            "recreating /src/d as a dir must preserve pending child delete /src/d/x"
+            "blocked local Changed(/src/d) must preserve PendingDelete(/src/d/x)"
+        );
+
+        let dir_meta = dir_meta_at(MTIME, 0o755);
+        a.send(announce("src", "/src/d", dir_meta, None));
+
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/d")).unwrap(),
+            None,
+            "inbound directory replacement of /src/d cancels only /src/d"
+        );
+        assert!(
+            matches!(
+                store.get_pending_outbound(&ck, &p("/src/d/x")).unwrap(),
+                Some(DurableOutboundOp::Delete(_))
+            ),
+            "inbound directory replacement of /src/d must preserve pending child delete /src/d/x"
         );
 
         let explicit_del = a.note_local("src", LocalEvent::Removed(p("/src/d/x"))).unwrap();
@@ -19506,4 +19640,625 @@ fn watermark_settlement_of_1000_deletes_performs_zero_pending_outbound_decodes()
         "settling {N} deletes must be strictly O(N) <= 2,000 PENDING_OUTBOUND decodes, got {total_decodes}"
     );
     assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+}
+
+/// Round 24 Finding 1: When a local directory deletion (seq 1) is superseded by an
+/// intervening inbound `Delete` that clears its `PENDING_OUTBOUND` row, a delayed
+/// mtime-only `CasReject` for the original outbound delete MUST NOT fabricate or
+/// transmit an unjournaled retry delete, and MUST NOT allocate seq 2 or advance
+/// the watermark past seq 1.
+#[test]
+fn directory_delete_cas_retry_superseded_by_inbound_delete_is_not_sent() {
+    use arborsync_core::{
+        protocol::TransferId,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    let _ = a.subscribe();
+    let _ = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    let _ = a.finish_crawl().unwrap();
+
+    let d_meta = a.seed_remote_dir("src", "/src/d");
+    let n1 = file_node(&d_meta);
+    let dir_mode = d_meta.mode();
+
+    // Local directory delete allocates seq 1 and persists PendingDelete(/src/d).
+    fs::remove_dir(local.join("d")).unwrap();
+    let out = a.note_local("src", LocalEvent::Removed(p("/src/d"))).unwrap();
+    let tid_1 = match &out[..] {
+        [ProtocolMessage::Delete {
+            transfer_id,
+            op_id: Some(_),
+            path,
+            basis,
+            ..
+        }] if path == &p("/src/d") && *basis == n1 => *transfer_id,
+        other => panic!("expected Delete(/src/d, N1), got {other:?}"),
+    };
+    assert!(store.get_pending_outbound(&ck, &p("/src/d")).unwrap().is_some());
+    let seq_before = store.outbound_op_seq(&ck).unwrap().expect("op_seq allocated");
+    assert_eq!(seq_before.1, 2, "seq 1 should leave next_seq == 2");
+
+    // Intervening inbound Delete clears the journal row.
+    a.send(ProtocolMessage::Delete {
+        transfer_id: TransferId(999),
+        op_id: None,
+        checkout_id: "src".into(),
+        path: p("/src/d"),
+        basis: n1,
+    });
+    assert_eq!(
+        store.get_pending_outbound(&ck, &p("/src/d")).unwrap(),
+        None,
+        "inbound Delete must clear PendingDelete(/src/d)"
+    );
+    let wm_before = store.checkout_op_watermark(&ck).unwrap();
+    assert_eq!(wm_before.settled_seq, 1);
+
+    // Delayed mtime-only CasReject for the original outbound delete must NOT emit
+    // any retry, must leave PENDING_OUTBOUND empty, and must not advance op_seq/watermark.
+    let dir_n2 = dir_meta_at(MTIME + 10_000_000_000, dir_mode);
+    let reply = a.send(cas_reject(tid_1, "src", "/src/d", Some(dir_n2)));
+    assert!(
+        !reply.iter().any(|m| matches!(m, ProtocolMessage::Delete { .. })),
+        "superseded dir delete must never emit an unjournaled CAS retry: {reply:?}"
+    );
+    assert!(
+        store.list_pending_outbound(&ck).unwrap().is_empty(),
+        "journal must remain empty after superseded CasReject"
+    );
+    assert_eq!(
+        store.outbound_op_seq(&ck).unwrap(),
+        Some(seq_before),
+        "superseded CasReject must not allocate an unjournaled seq 2"
+    );
+    assert_eq!(
+        store.checkout_op_watermark(&ck).unwrap(),
+        wm_before,
+        "watermark must not advance past seq 1"
+    );
+}
+
+/// Round 24 Finding 2 (Delete Accepted): After an inbound `FileAnnounce(x, fresh)`
+/// supersedes an in-flight outbound `Delete(x)` (setting `LAST_SYNCED[x] = fresh`
+/// and clearing `PendingDelete(x)`), a delayed `CasAccept(None)` for the original
+/// delete MUST preserve disk (`fresh`), `META[x]` (`fresh`), AND `LAST_SYNCED[x]`!
+#[test]
+fn stale_delete_acceptance_after_inbound_replacement_preserves_last_synced() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    let _old = a.seed_remote_file("src", "/src/x", b"old");
+
+    fs::remove_file(local.join("x")).unwrap();
+    let out = a.note_local("src", LocalEvent::Removed(p("/src/x"))).unwrap();
+    let tid_del = match &out[..] {
+        [ProtocolMessage::Delete {
+            transfer_id,
+            op_id: Some(_),
+            path,
+            ..
+        }] if path == &p("/src/x") => *transfer_id,
+        other => panic!("expected Delete(/src/x), got {other:?}"),
+    };
+    assert!(store.get_pending_outbound(&ck, &p("/src/x")).unwrap().is_some());
+
+    // Inbound FileAnnounce(x, fresh) supersedes PendingDelete(x) and updates LAST_SYNCED[x].
+    let fresh_meta = file_meta_at(b"fresh", MTIME + 5_000_000_000, 0o644);
+    a.offer(b"fresh");
+    a.send(announce("src", "/src/x", fresh_meta.clone(), None));
+    assert_eq!(fs::read(local.join("x")).unwrap(), b"fresh");
+    assert_eq!(a.meta("src", &p("/src/x")).unwrap(), Some(fresh_meta.clone()));
+    assert_eq!(
+        store.get_last_synced(&ck, &p("/src/x")).unwrap(),
+        Some(file_node(&fresh_meta))
+    );
+    assert_eq!(store.get_pending_outbound(&ck, &p("/src/x")).unwrap(), None);
+
+    // Delayed CasAccept(None) for the superseded original Delete must NOT clear LAST_SYNCED[x].
+    let _ = a.send(cas_accept(tid_del, "src", "/src/x", None));
+
+    assert_eq!(fs::read(local.join("x")).unwrap(), b"fresh");
+    assert_eq!(a.meta("src", &p("/src/x")).unwrap(), Some(fresh_meta.clone()));
+    assert_eq!(
+        store.get_last_synced(&ck, &p("/src/x")).unwrap(),
+        Some(file_node(&fresh_meta)),
+        "stale Delete acceptance after inbound replacement must preserve LAST_SYNCED[x]"
+    );
+}
+
+/// Round 24 Finding 2 (Rename Rejected): After inbound changes supersede an
+/// in-flight outbound `Rename(x -> y)` (clearing `PendingRename(x)`), a delayed
+/// `CasReject` for the original rename MUST NOT run `undo_rename_disk`, MUST NOT
+/// roll back `y -> x`, MUST NOT touch `LAST_SYNCED`, and MUST NOT apply stale
+/// rejection `current`.
+#[test]
+fn stale_rename_rejection_after_supersedence_does_not_rollback_disk() {
+    use arborsync_core::{
+        protocol::TransferId,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    let old_meta = a.seed_remote_file("src", "/src/x", b"old");
+
+    fs::rename(local.join("x"), local.join("y")).unwrap();
+    let out = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/x"),
+                to: p("/src/y"),
+            },
+        )
+        .unwrap();
+    let tid_ren = match &out[..] {
+        [ProtocolMessage::Rename {
+            transfer_id,
+            op_id: Some(_),
+            from,
+            to,
+            ..
+        }] if from == &p("/src/x") && to == &p("/src/y") => *transfer_id,
+        other => panic!("expected Rename(/src/x -> /src/y), got {other:?}"),
+    };
+    assert!(store.get_pending_outbound(&ck, &p("/src/x")).unwrap().is_some());
+
+    // Supersede PendingRename(/src/x -> /src/y) via inbound Delete(/src/x) and
+    // inbound FileAnnounce(/src/y, fresh_y).
+    a.send(ProtocolMessage::Delete {
+        transfer_id: TransferId(998),
+        op_id: None,
+        checkout_id: "src".into(),
+        path: p("/src/x"),
+        basis: file_node(&old_meta),
+    });
+    let fresh_y = file_meta_at(b"fresh_y", MTIME + 5_000_000_000, 0o644);
+    a.offer(b"fresh_y");
+    a.send(announce("src", "/src/y", fresh_y.clone(), None));
+    assert_eq!(store.get_pending_outbound(&ck, &p("/src/x")).unwrap(), None);
+    assert!(!local.join("x").exists());
+    assert_eq!(fs::read(local.join("y")).unwrap(), b"fresh_y");
+    assert_eq!(
+        store.get_last_synced(&ck, &p("/src/y")).unwrap(),
+        Some(file_node(&fresh_y))
+    );
+
+    // Delayed CasReject for the superseded Rename must NOT roll back `y -> x` or
+    // apply stale winner at `/src/x`.
+    let stale_winner = file_meta_at(b"stale_winner", MTIME + 1_000_000_000, 0o644);
+    let reply = a.send(cas_reject(tid_ren, "src", "/src/x", Some(stale_winner)));
+
+    assert!(
+        !local.join("x").exists(),
+        "superseded Rename rejection must not undo rename back onto /src/x"
+    );
+    assert_eq!(
+        fs::read(local.join("y")).unwrap(),
+        b"fresh_y",
+        "superseded Rename rejection must preserve live /src/y"
+    );
+    assert_eq!(
+        store.get_last_synced(&ck, &p("/src/y")).unwrap(),
+        Some(file_node(&fresh_y)),
+        "superseded Rename rejection must preserve LAST_SYNCED[/src/y]"
+    );
+    assert_eq!(store.get_last_synced(&ck, &p("/src/x")).unwrap(), None);
+    assert!(
+        !reply.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::SignatureRequest { path, .. }
+                | ProtocolMessage::FileAnnounce { path, .. }
+                if path == &p("/src/x")
+        )),
+        "superseded Rename rejection must not pull or announce /src/x: {reply:?}"
+    );
+}
+
+/// Round 24 Finding 3: Replacing an offline-deleted directory `/src/d` (with
+/// pending deletes for `/src/d/x` and `/src/d`) by a self-referential symlink
+/// loop `d -> d` MUST NOT fail `SubscribeAck` with `ELOOP`; `SubscribeAck` must
+/// replay `Delete(/src/d/x)` then `Delete(/src/d)`, and after Master accepts both,
+/// Slave must announce symlink `/src/d` cleanly.
+#[test]
+fn symlink_loop_replacing_deleted_directory_does_not_fail_subscribe_ack() {
+    use arborsync_core::{
+        CanonicalPath,
+        protocol::TransferId,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+    let ck = CheckoutId::new("src");
+
+    // Session 1: sync `/src/d/x`, delete `/src/d` recursively undelivered.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        a.seed_remote_dir("src", "/src/d");
+        a.seed_remote_file("src", "/src/d/x", b"child");
+
+        fs::remove_dir_all(local.join("d")).unwrap();
+        let undelivered = a.note_local("src", LocalEvent::Removed(p("/src/d"))).unwrap();
+        assert_eq!(undelivered.len(), 2);
+        assert!(store.get_pending_outbound(&ck, &p("/src/d/x")).unwrap().is_some());
+        assert!(store.get_pending_outbound(&ck, &p("/src/d")).unwrap().is_some());
+    }
+
+    // Offline: replace `d` on disk with self-referential symlink `d -> d`.
+    std::os::unix::fs::symlink("d", local.join("d")).unwrap();
+
+    // Session 2: reopen Slave and process SubscribeAck -> must succeed (no ELOOP!).
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+
+        let mut ack_msgs = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        ack_msgs.extend(a.finish_crawl().unwrap());
+
+        let deletes: Vec<(TransferId, CanonicalPath)> = ack_msgs
+            .iter()
+            .filter_map(|m| match m {
+                ProtocolMessage::Delete {
+                    transfer_id, path, ..
+                } => Some((*transfer_id, path.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deletes.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+            vec![p("/src/d/x"), p("/src/d")],
+            "SubscribeAck must replay Delete(/src/d/x) then Delete(/src/d): {ack_msgs:?}"
+        );
+        assert!(
+            !ack_msgs.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/d")
+            )),
+            "symlink /src/d must remain blocked behind Delete(/src/d) until settlement: {ack_msgs:?}"
+        );
+
+        // Settle child delete first; `/src/d` still blocked until dir delete settles.
+        let after_x = a.send_and_drain(cas_accept(deletes[0].0, "src", "/src/d/x", None));
+        assert!(
+            !after_x.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/d")
+            )),
+            "symlink /src/d must stay blocked until Delete(/src/d) settles: {after_x:?}"
+        );
+
+        // Settle dir delete; Slave must now announce symlink `/src/d` with basis = None.
+        let after_d = a.send_and_drain(cas_accept(deletes[1].0, "src", "/src/d", None));
+        let (sym_tid, sym_meta) = after_d
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::FileAnnounce {
+                    transfer_id,
+                    path,
+                    new,
+                    basis,
+                    ..
+                } if path == &p("/src/d") && new.is_symlink() && basis.is_none() => {
+                    Some((*transfer_id, new.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("expected FileAnnounce(/src/d, Symlink, basis=None): {after_d:?}")
+            });
+        assert_eq!(sym_meta.content_hash(), hash_bytes(b"d"));
+
+        let _ = a.send(cas_accept(
+            sym_tid,
+            "src",
+            "/src/d",
+            Some(file_node(&sym_meta)),
+        ));
+        assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+        assert_eq!(a.meta("src", &p("/src/d")).unwrap(), Some(sym_meta));
+    }
+}
+
+/// Round 24 Finding 6: Submitting `LocalEvent::Changed("/src/x")` BEFORE
+/// `SubscribeAck` while `PendingDelete("/src/x")` is unsettled in
+/// `PENDING_OUTBOUND` must emit NO `FileAnnounce` and preserve
+/// `PendingDelete("/src/x")` so `SubscribeAck` replays `Delete("/src/x")` first,
+/// Master returns idempotent `Accepted(None)`, and Slave then announces
+/// `FileAnnounce("/src/x", new, basis = None)` with zero conflict.
+#[test]
+fn local_changed_before_subscribe_ack_is_blocked_by_unsettled_pending_delete() {
+    use arborsync_core::{
+        DurableOutboundOp,
+        master::Reply as MasterReply,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    let (_master_store, mut m) = open_persistent_master(&s, &cfg_path);
+    let local = s.add_checkout("dev-alice", "src");
+    let slave_db_path = s.slave_db("dev-alice");
+    let ck = CheckoutId::new("src");
+
+    // Session 1: sync `/src/x = old`, delete `/src/x`, Master accepts Delete,
+    // disconnect BEFORE Slave receives Accepted(None).
+    let orig_op_id = {
+        let store = RedbStorage::open(&slave_db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let sub = a.subscribe();
+        let ack = match m.handle(ALICE, sub).unwrap() {
+            MasterReply::Send(msg) => msg,
+            other => panic!("expected SubscribeAck, got {other:?}"),
+        };
+        let _ = a.send(ack);
+        let _ = a.finish_crawl().unwrap();
+
+        let old_meta = m.seed_file(ALICE, "src", "/src/x", b"old");
+        a.offer(b"old");
+        a.send(announce("src", "/src/x", old_meta, None));
+
+        fs::remove_file(local.join("x")).unwrap();
+        let del_msgs = a.note_local("src", LocalEvent::Removed(p("/src/x"))).unwrap();
+        let (del_msg, op_id) = match &del_msgs[..] {
+            [msg @ ProtocolMessage::Delete {
+                path,
+                op_id: Some(op_id),
+                ..
+            }] if path == &p("/src/x") => (msg.clone(), *op_id),
+            other => panic!("expected Delete(/src/x) with op_id, got {other:?}"),
+        };
+        assert!(matches!(
+            m.handle(ALICE, del_msg).unwrap(),
+            MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
+                path,
+                outcome: TransferOutcome::Accepted(None),
+                ..
+            })) if path == p("/src/x")
+        ));
+        assert!(!s.central_exists("src/x"));
+        assert!(store.get_pending_outbound(&ck, &p("/src/x")).unwrap().is_some());
+        op_id
+    };
+
+    // Offline: recreate `/src/x = new` on disk.
+    fs::write(local.join("x"), b"new").unwrap();
+
+    // Session 2: reopen Slave, deliver LocalEvent::Changed("/src/x") BEFORE SubscribeAck.
+    {
+        let store = RedbStorage::open(&slave_db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+
+        let before_ack = a.note_local("src", LocalEvent::Changed(p("/src/x"))).unwrap();
+        assert!(
+            !before_ack.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/x")
+            )),
+            "Changed(/src/x) before SubscribeAck must not emit FileAnnounce: {before_ack:?}"
+        );
+        assert!(
+            matches!(
+                store.get_pending_outbound(&ck, &p("/src/x")).unwrap(),
+                Some(DurableOutboundOp::Delete(ref del)) if del.op_id() == orig_op_id
+            ),
+            "Changed(/src/x) before SubscribeAck must preserve PendingDelete(/src/x)"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/x")).unwrap(),
+            None,
+            "blocked Changed(/src/x) must not overwrite META"
+        );
+
+        // Now subscribe -> SubscribeAck replays Delete(/src/x) -> Master returns Accepted(None)
+        // -> Slave announces FileAnnounce(/src/x, new, basis=None) -> Master accepts cleanly.
+        let sub = a.subscribe();
+        let sub_ack = match m.handle(ALICE, sub).unwrap() {
+            MasterReply::Send(msg) => msg,
+            other => panic!("expected SubscribeAck, got {other:?}"),
+        };
+        let mut reconnect_msgs = a.send(sub_ack);
+        reconnect_msgs.extend(a.finish_crawl().unwrap());
+
+        let replayed_delete = reconnect_msgs
+            .iter()
+            .find(|msg| {
+                matches!(
+                    msg,
+                    ProtocolMessage::Delete { path, op_id, .. }
+                        if path == &p("/src/x") && *op_id == Some(orig_op_id)
+                )
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("expected replayed Delete(/src/x, {orig_op_id:?}): {reconnect_msgs:?}")
+            });
+
+        let master_accept = match m.handle(ALICE, replayed_delete).unwrap() {
+            MasterReply::Send(msg) => msg,
+            other => panic!("expected Master Accepted(None), got {other:?}"),
+        };
+
+        let follow_up = a.send_and_drain(master_accept);
+        assert!(
+            follow_up.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p("/src/x")
+                        && new.content_hash() == hash_bytes(b"new")
+                        && basis.is_none()
+            )),
+            "post-settlement must emit FileAnnounce(/src/x, new, basis=None): {follow_up:?}"
+        );
+
+        m.offer(b"new");
+        let results = deliver_slave_msgs_to_master(&mut m, ALICE, &mut a, follow_up);
+        assert!(results.iter().any(|r| {
+            r.path == p("/src/x") && matches!(r.outcome, TransferOutcome::Accepted(Some(_)))
+        }));
+        assert_eq!(fs::read(s.central_root().join("src/x")).unwrap(), b"new");
+        assert_eq!(fs::read(local.join("x")).unwrap(), b"new");
+        let conflicts_dir = local.join(".arborsync-conflicts");
+        assert!(
+            !conflicts_dir.exists()
+                || fs::read_dir(&conflicts_dir).unwrap().next().is_none(),
+            "conflict directory must remain empty"
+        );
+        assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+    }
+}
+
+/// Round 24 Finding 7: `CheckoutWatermark::UNVERIFIED` must have
+/// `{ generation: 0, settled_seq: 0, legacy_ops_settled: false }`, and passing
+/// it in `Subscribe` to `Master` must NEVER reclaim `0x03` legacy entries in
+/// `COMMITTED_OPERATIONS`.
+#[test]
+fn unverified_checkout_watermark_never_authorizes_legacy_reclamation() {
+    use arborsync_core::{
+        CheckoutWatermark, CommittedOpOutcome, LegacyOperationId, OperationId,
+        master::Reply as MasterReply,
+        protocol::CheckoutRef,
+    };
+
+    assert_eq!(
+        CheckoutWatermark::UNVERIFIED,
+        CheckoutWatermark {
+            generation: 0,
+            settled_seq: 0,
+            legacy_ops_settled: false,
+        }
+    );
+
+    let s = SyncSandbox::new();
+    let cfg_path = two_slave_master_config(&s);
+    let (master_store, mut m) = open_persistent_master(&s, &cfg_path);
+
+    let legacy_op = OperationId::Legacy(
+        LegacyOperationId::from_bytes([
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ])
+        .unwrap(),
+    );
+    let expected_outcome = CommittedOpOutcome::DeleteAccepted {
+        path: p("/src/legacy"),
+    };
+    master_store
+        .put_committed_operation("dev-alice", "src", legacy_op, &expected_outcome)
+        .unwrap();
+    assert_eq!(
+        master_store
+            .get_committed_operation("dev-alice", "src", legacy_op)
+            .unwrap(),
+        Some(expected_outcome.clone())
+    );
+
+    // Subscribe with CheckoutWatermark::UNVERIFIED -> must NOT reclaim 0x03 legacy entry.
+    let unverified = CheckoutWatermark::UNVERIFIED;
+    let reply = m
+        .handle(
+            ALICE,
+            ProtocolMessage::Subscribe {
+                slave_id: "dev-alice".into(),
+                checkouts: vec![CheckoutRef {
+                    id: "src".into(),
+                    central: p("/src"),
+                    op_generation: unverified.generation,
+                    settled_op_seq: unverified.settled_seq,
+                    legacy_ops_settled: unverified.legacy_ops_settled,
+                }],
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, MasterReply::Send(ProtocolMessage::SubscribeAck { .. })));
+    assert_eq!(
+        master_store
+            .get_committed_operation("dev-alice", "src", legacy_op)
+            .unwrap(),
+        Some(expected_outcome),
+        "CheckoutWatermark::UNVERIFIED must never authorize reclaiming legacy 0x03 committed ops"
+    );
+
+    // Sanity check: once a verified watermark reports `legacy_ops_settled: true`,
+    // Master DOES reclaim the 0x03 legacy entry.
+    let reply = m
+        .handle(
+            ALICE,
+            ProtocolMessage::Subscribe {
+                slave_id: "dev-alice".into(),
+                checkouts: vec![CheckoutRef {
+                    id: "src".into(),
+                    central: p("/src"),
+                    op_generation: 0,
+                    settled_op_seq: 0,
+                    legacy_ops_settled: true,
+                }],
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, MasterReply::Send(ProtocolMessage::SubscribeAck { .. })));
+    assert_eq!(
+        master_store
+            .get_committed_operation("dev-alice", "src", legacy_op)
+            .unwrap(),
+        None,
+        "verified watermark with legacy_ops_settled=true should reclaim legacy 0x03 entry"
+    );
 }
