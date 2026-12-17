@@ -1119,18 +1119,26 @@ impl Slave {
                     self.index_ancestors(&checkout_id, &path, index::LastSynced::AdoptLeaf)?;
                     self.write_index(&ck, &path, Some(&new), index::LastSynced::AdoptLeaf)?;
                 } else {
-                    self.write_last_synced(
-                        &checkout_id,
-                        &path,
-                        Some(file_node(&new)),
-                        Some(new.content_hash()),
-                    )?;
+                    let ck = self.checkout(&checkout_id)?.id.clone();
+                    self.store
+                        .write_batch(|batch| {
+                            batch.put_last_synced(
+                                &ck,
+                                &path,
+                                file_node(&new),
+                                Some(new.content_hash()),
+                            )?;
+                            if new.is_dir() {
+                                batch.clear_hash_unverified(&ck, &path)?;
+                                batch.del_pending_outbound(&ck, &path)?;
+                                batch.remove_pending_delete_under_ancestors(&ck, &path, false)
+                            } else {
+                                batch.clear_hash_unverified_prefix(&ck, &path)?;
+                                batch.remove_pending_delete_prefix(&ck, &path)
+                            }
+                        })
+                        .map_err(SlaveError::index)?;
                     self.invalidate_hash_for_write(&checkout_id, &path, new.is_dir());
-                    if new.is_dir() {
-                        self.clear_unresolved(&checkout_id, &path)?;
-                    } else {
-                        self.clear_unresolved_prefix(&checkout_id, &path)?;
-                    }
                 }
                 self.clear_convergence_cache(&checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
@@ -1274,6 +1282,7 @@ impl Slave {
                     .write_batch(|batch| {
                         batch.del_last_synced(&ck, &path)?;
                         batch.clear_hash_unverified_prefix(&ck, &path)?;
+                        batch.remove_pending_delete_prefix(&ck, &path)?;
                         if let Some(id) = mutation_id {
                             batch.put_committed_mutation(id)?;
                         }
@@ -1347,8 +1356,23 @@ impl Slave {
                         ..
                     } => {
                         debug_assert!(node.is_some(), "Rename must settle with Some(expected_to_node)");
-                        self.write_last_synced(&checkout_id, &from, None, None)?;
-                        self.write_accepted_last_synced(&checkout_id, &to, node)?;
+                        let ck = self.checkout(&checkout_id)?.id.clone();
+                        let to_content = match node {
+                            Some(accepted) => self.meta(&checkout_id, &to)?.and_then(|local| {
+                                (file_node(&local) == accepted).then_some(local.content_hash())
+                            }),
+                            None => None,
+                        };
+                        self.store
+                            .write_batch(|batch| {
+                                batch.del_last_synced(&ck, &from)?;
+                                batch.del_pending_outbound(&ck, &from)?;
+                                if let Some(accepted) = node {
+                                    batch.put_last_synced(&ck, &to, accepted, to_content)?;
+                                }
+                                Ok(())
+                            })
+                            .map_err(SlaveError::index)?;
                     }
                     SettledOperation::Announce { checkout_id, path } => {
                         debug_assert!(node.is_some(), "Announce must settle with Some(expected_node)");
@@ -1358,7 +1382,13 @@ impl Slave {
                         checkout_id, path, ..
                     } => {
                         debug_assert!(node.is_none(), "Delete must settle with None");
-                        self.write_accepted_last_synced(&checkout_id, &path, None)?;
+                        let ck = self.checkout(&checkout_id)?.id.clone();
+                        self.store
+                            .write_batch(|batch| {
+                                batch.del_last_synced(&ck, &path)?;
+                                batch.remove_pending_delete_path(&ck, &path)
+                            })
+                            .map_err(SlaveError::index)?;
                     }
                     SettledOperation::RecoveryPush {
                         checkout_id, path, ..
@@ -1518,6 +1548,10 @@ impl Slave {
                         }
                     }
                 }
+                let ck = self.checkout(&checkout_id)?.id.clone();
+                self.store
+                    .clear_pending_outbound_if_present(&ck, from)
+                    .map_err(SlaveError::index)?;
                 match self.undo_rename_disk(&checkout_id, from, to) {
                     Ok(true) => {
                         let moved = self.meta(&checkout_id, to)?;
@@ -1603,6 +1637,10 @@ impl Slave {
                         }
                     }
                 }
+                let ck = self.checkout(&checkout_id)?.id.clone();
+                self.store
+                    .remove_pending_delete_path(&ck, &target_path)
+                    .map_err(SlaveError::index)?;
                 if current.is_none() {
                     let host = self.host_for(&checkout_id, &target_path)?;
                     if meta::still_present(&host).map_err(SlaveError::io(&host))? {

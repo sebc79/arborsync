@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::config::LoadedSlave;
 use crate::crawl::STEP_BUDGET;
-use crate::hash::FileNode;
+use crate::hash::{FileNode, SubtreeRoot};
 use crate::index;
 use crate::merkle::file_node;
 use crate::path::{CanonicalPath, canonical_to_host, is_reserved_root_entry, strip_central};
@@ -874,6 +874,7 @@ impl Slave {
         };
         self.store
             .write_batch(|batch| {
+                batch.remove_pending_delete_prefix(ck, prefix)?;
                 for (path, meta) in &entries {
                     if overwrite_all || !existing.contains(path) {
                         batch.put_last_synced(
@@ -906,9 +907,10 @@ impl Slave {
             )
     }
 
-    pub(super) fn maybe_emit_convergence_reports(
-        &mut self,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+    pub(super) fn convergence_targets(
+        &self,
+        extra_publishing: &HashSet<&str>,
+    ) -> Result<Vec<(String, CheckoutId, CanonicalPath, EpochId)>, SlaveError> {
         if !self.subscribed {
             return Ok(Vec::new());
         }
@@ -918,48 +920,69 @@ impl Slave {
                 continue;
             }
             let (ck, central) = self.checkout_id_central(&id)?;
-            let mut targets = Vec::new();
-            {
-                let checkout = self.checkout(&id)?;
-                if checkout.source_state.is_publishing()
-                    && !self.outbound.has_pending_recovery(&id)
-                {
-                    if let Some((sr, epoch)) = checkout.source_state.active_epoch() {
-                        targets.push((sr.prefix.clone(), epoch.id));
-                    }
-                }
-                for entry in &checkout.recovery_fences {
-                    if matches!(entry.kind, WireRecoveryKind::Sealed { .. })
-                        && !checkout.quarantined_prefixes.contains(&entry.prefix)
-                    {
-                        let report_path = if central.covers(&entry.prefix) {
-                            entry.prefix.clone()
-                        } else {
-                            central.clone()
-                        };
-                        targets.push((report_path, entry.epoch_id));
-                    }
+            let checkout = self.checkout(&id)?;
+            let is_publishing = checkout.source_state.is_publishing()
+                || (extra_publishing.contains(id.as_str())
+                    && checkout.source_state.active_epoch().is_some());
+            if is_publishing && !self.outbound.has_pending_recovery(&id) {
+                if let Some((sr, epoch)) = checkout.source_state.active_epoch() {
+                    out.push((id.clone(), ck.clone(), sr.prefix.clone(), epoch.id));
                 }
             }
-            for (report_path, epoch_id) in targets {
-                let root = index::subtree_root_opt(&self.store, &ck, &report_path)
-                    .map_err(SlaveError::index)?;
-                let key = (report_path.clone(), epoch_id);
-                if self.checkout(&id)?.last_reported_convergence.get(&key).copied() != Some(root) {
-                    self.checkout_mut(&id)?
-                        .last_reported_convergence
-                        .insert(key, root);
-                    out.push(ProtocolMessage::RecoveryRootReport {
-                        checkout_id: id.clone(),
-                        epoch_id,
-                        path: report_path,
-                        root,
-                        rescan_complete: true,
-                    });
+            for entry in &checkout.recovery_fences {
+                if matches!(entry.kind, WireRecoveryKind::Sealed { .. })
+                    && !checkout.quarantined_prefixes.contains(&entry.prefix)
+                {
+                    let report_path = if central.covers(&entry.prefix) {
+                        entry.prefix.clone()
+                    } else {
+                        central.clone()
+                    };
+                    out.push((id.clone(), ck.clone(), report_path, entry.epoch_id));
                 }
             }
         }
         Ok(out)
+    }
+
+    pub(super) fn apply_convergence_readings(
+        &mut self,
+        readings: Vec<(String, CanonicalPath, EpochId, Option<SubtreeRoot>)>,
+    ) -> Vec<ProtocolMessage> {
+        let mut out = Vec::new();
+        for (id, report_path, epoch_id, root) in readings {
+            let Some(checkout) = self.checkouts.get_mut(&id) else {
+                continue;
+            };
+            let key = (report_path.clone(), epoch_id);
+            if checkout.last_reported_convergence.get(&key).copied() != Some(root) {
+                checkout.last_reported_convergence.insert(key, root);
+                out.push(ProtocolMessage::RecoveryRootReport {
+                    checkout_id: id,
+                    epoch_id,
+                    path: report_path,
+                    root,
+                    rescan_complete: true,
+                });
+            }
+        }
+        out
+    }
+
+    pub(super) fn maybe_emit_convergence_reports(
+        &mut self,
+    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let targets = self.convergence_targets(&HashSet::new())?;
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut readings = Vec::with_capacity(targets.len());
+        for (id, ck, report_path, epoch_id) in targets {
+            let root =
+                index::subtree_root_opt(&self.store, &ck, &report_path).map_err(SlaveError::index)?;
+            readings.push((id, report_path, epoch_id, root));
+        }
+        Ok(self.apply_convergence_readings(readings))
     }
 
     /// Public poll for the daemon loop to flush any ready convergence probes
@@ -969,14 +992,11 @@ impl Slave {
         Ok(self.record_outbound(msgs))
     }
 
-    pub(super) fn on_rescan_committed(
-        &mut self,
-        checkout_id: &str,
-    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let checkout = self.checkout_mut(checkout_id)?;
-        checkout.source_state.mark_rescan_ready();
-        checkout.last_reported_convergence.clear();
-        self.maybe_emit_convergence_reports()
+    pub(super) fn mark_rescan_committed(&mut self, checkout_id: &str) {
+        if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
+            checkout.source_state.mark_rescan_ready();
+            checkout.last_reported_convergence.clear();
+        }
     }
 
     pub(super) fn handle_recovery_root_ack_mismatch(

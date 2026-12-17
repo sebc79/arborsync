@@ -1157,6 +1157,38 @@ impl RedbStorage {
         self.write_batch(|batch| batch.remove_pending_delete_entry(ck, root, settled_path))
     }
 
+    /// Remove `settled_path` from any persisted `DurableOutboundOp::Delete` row
+    /// at `(ck, settled_path)` or any ancestor of `settled_path`, deleting any
+    /// row whose entry list becomes empty. Short-circuits with 0 write
+    /// transactions when no matching delete entry exists.
+    pub fn remove_pending_delete_path(
+        &self,
+        ck: &CheckoutId,
+        settled_path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        let read_txn = self.begin_read()?;
+        let mut roots = Vec::new();
+        for cand in std::iter::once(settled_path.clone()).chain(settled_path.ancestors()) {
+            if matches!(
+                read_txn.get_pending_outbound(ck, &cand)?,
+                Some(DurableOutboundOp::Delete { entries, .. })
+                    if entries.iter().any(|entry| &entry.path == settled_path)
+            ) {
+                roots.push(cand);
+            }
+        }
+        drop(read_txn);
+        if roots.is_empty() {
+            return Ok(());
+        }
+        self.write_batch(|batch| {
+            for root in &roots {
+                batch.remove_pending_delete_entry(ck, root, settled_path)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Delete `(ck, key_path)` from `PENDING_OUTBOUND` if present,
     /// short-circuiting with 0 write transactions when absent.
     pub fn clear_pending_outbound_if_present(
@@ -2106,6 +2138,14 @@ impl<'txn> RedbWriteBatch<'txn> {
         })
     }
 
+    pub fn get_dir_node(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<DirNode>, RedbStoreError> {
+        get_row_from_table(self.dir_nodes_table()?, ck, path, decode_dir_node)
+    }
+
     pub fn get_last_synced_row(
         &mut self,
         ck: &CheckoutId,
@@ -2312,6 +2352,15 @@ impl<'txn> RedbWriteBatch<'txn> {
         delete_interest_prefix(self.unverified_hashes_table()?, ck, prefix)
     }
 
+    pub fn is_hash_unverified(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        let key = storage_key(ck, path);
+        Ok(self.unverified_hashes_table()?.get(key.as_slice())?.is_some())
+    }
+
     pub fn range_unverified_hashes(
         &self,
         ck: &CheckoutId,
@@ -2425,6 +2474,67 @@ impl<'txn> RedbWriteBatch<'txn> {
         }
     }
 
+    /// Remove `settled_path` from any `DurableOutboundOp::Delete` row at
+    /// `(ck, settled_path)` or any ancestor of `settled_path`, deleting any row
+    /// whose entry list becomes empty.
+    pub fn remove_pending_delete_path(
+        &mut self,
+        ck: &CheckoutId,
+        settled_path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.remove_pending_delete_entry(ck, settled_path, settled_path)?;
+        for anc in settled_path.ancestors() {
+            self.remove_pending_delete_entry(ck, &anc, settled_path)?;
+        }
+        Ok(())
+    }
+
+    /// Strip entries matching `prefix` from any `DurableOutboundOp::Delete` row
+    /// stored at a strict ancestor of `prefix`. When `recursive` is true, strips
+    /// every entry covered by `prefix`; otherwise strips only exact `prefix`.
+    pub fn remove_pending_delete_under_ancestors(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+        recursive: bool,
+    ) -> Result<(), RedbStoreError> {
+        for anc in prefix.ancestors() {
+            let Some(DurableOutboundOp::Delete { root, mut entries }) =
+                self.get_pending_outbound(ck, &anc)?
+            else {
+                continue;
+            };
+            let before = entries.len();
+            entries.retain(|entry| {
+                if recursive {
+                    !prefix.covers(&entry.path)
+                } else {
+                    &entry.path != prefix
+                }
+            });
+            if entries.len() == before {
+                continue;
+            }
+            if entries.is_empty() {
+                self.del_pending_outbound(ck, &anc)?;
+            } else {
+                self.put_pending_outbound(ck, &anc, &DurableOutboundOp::Delete { root, entries })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete every `PENDING_OUTBOUND` row at or below `prefix` and strip all
+    /// entries covered by `prefix` from any ancestor `Delete` rows.
+    pub fn remove_pending_delete_prefix(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.del_pending_outbound_prefix(ck, prefix)?;
+        self.remove_pending_delete_under_ancestors(ck, prefix, true)
+    }
+
     /// Drop everything at or below `prefix` from all per-path index tables.
     pub fn purge_prefix(
         &mut self,
@@ -2435,7 +2545,7 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_dir_prefix(ck, prefix)?;
         self.del_last_synced_prefix(ck, prefix)?;
         self.clear_hash_unverified_prefix(ck, prefix)?;
-        self.del_pending_outbound_prefix(ck, prefix)
+        self.remove_pending_delete_prefix(ck, prefix)
     }
 
     /// Drop one path from all per-path index tables.

@@ -15490,3 +15490,465 @@ fn note_local_batch_drain_error_rolls_back_earlier_claims_and_deferred_deletes()
         "rolled-back Announce claim must allow immediate FileAnnounce for retargeted /src/y: {emitted:?}"
     );
 }
+
+fn deliver_slave_msgs_to_master(
+    m: &mut TestMaster,
+    peer: [u8; 32],
+    a: &mut TestSlave,
+    initial: Vec<ProtocolMessage>,
+) -> Vec<TransferResult> {
+    let mut queue = std::collections::VecDeque::from(initial);
+    let mut results = Vec::new();
+    while let Some(msg) = queue.pop_front() {
+        match m.handle(peer, msg).unwrap() {
+            arborsync_core::master::Reply::Send(reply) => {
+                if let ProtocolMessage::TransferResult(ref tr) = reply {
+                    results.push(tr.clone());
+                }
+                for next in a.send_and_drain(reply) {
+                    queue.push_back(next);
+                }
+            }
+            arborsync_core::master::Reply::SendMany(replies) => {
+                for reply in replies {
+                    if let ProtocolMessage::TransferResult(ref tr) = reply {
+                        results.push(tr.clone());
+                    }
+                    for next in a.send_and_drain(reply) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+            arborsync_core::master::Reply::Quiet | arborsync_core::master::Reply::Hangup { .. } => {
+            }
+            other => panic!("unexpected master reply during delete delivery: {other:?}"),
+        }
+    }
+    results
+}
+
+fn sync_dir_and_child_from_master(
+    m: &mut TestMaster,
+    peer: [u8; 32],
+    a: &mut TestSlave,
+    ck_name: &str,
+    dir: &str,
+    child: &str,
+    bytes: &[u8],
+) {
+    let d_meta = m.seed_dir(peer, ck_name, dir);
+    let x_meta = m.seed_file(peer, ck_name, child, bytes);
+    a.offer(bytes);
+    let _ = a.send(announce(ck_name, dir, d_meta, None));
+    let _ = a.send(announce(ck_name, child, x_meta, None));
+}
+
+#[test]
+fn finish_crawl_two_checkouts_error_preserves_first_checkout_meta_and_delete() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let local1 = s.add_checkout("dev-alice", "ck1");
+    let local2 = s.add_checkout("dev-alice", "ck2");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("ck1", "/src", &local1), ("ck2", "/docs", &local2)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    let old_f = a.seed_remote_file("ck1", "/src/f", b"indexed-v1");
+    // Queue a pending hash for `/src/f` in `ck1` and rescans for both checkouts.
+    store
+        .mark_hash_unverified(&CheckoutId::new("ck1"), &p("/src/f"))
+        .unwrap();
+    a.request_rescan("ck1").unwrap();
+    a.request_rescan("ck2").unwrap();
+    let _ = a.crawl_step().unwrap();
+
+    // Remove `/src/f` before hashing completes and break `ck2` with ENOTDIR.
+    fs::remove_file(local1.join("f")).unwrap();
+    let saved_ck2 = local2.with_extension("saved");
+    fs::rename(&local2, &saved_ck2).unwrap();
+    fs::write(&local2, b"not-a-directory").unwrap();
+
+    let err = a.finish_crawl();
+    assert!(
+        err.is_err(),
+        "finish_crawl must fail when checkout ck2 root is ENOTDIR: {err:?}"
+    );
+    assert_eq!(
+        a.meta("ck1", &p("/src/f")).unwrap().as_ref(),
+        Some(&old_f),
+        "failed finish_crawl must NOT prematurely commit ck1 deferred delete to META"
+    );
+    assert!(
+        a.crawl_pending(),
+        "rolled-back finished rescan for ck1 must remain re-queued"
+    );
+
+    // Repair `ck2`, re-request `ck2` rescan, and finish crawl -> must emit Delete for `/src/f`.
+    fs::remove_file(&local2).unwrap();
+    fs::rename(&saved_ck2, &local2).unwrap();
+    a.request_rescan("ck2").unwrap();
+    let emitted = a.finish_crawl().unwrap();
+    assert!(
+        emitted.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { checkout_id, path, basis, .. }
+                if checkout_id == "ck1"
+                    && path == &p("/src/f")
+                    && *basis == file_node(&old_f)
+        )),
+        "finish_crawl after repairing ck2 must emit Delete for /src/f: {emitted:?}"
+    );
+    assert!(
+        a.meta("ck1", &p("/src/f")).unwrap().is_none(),
+        "/src/f must be removed from META once finish_crawl commits"
+    );
+}
+
+#[test]
+fn directory_delete_after_rescan_emits_full_descendant_first_deletes_with_dir_basis() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    sync_dir_and_child_from_master(&mut m, ALICE, &mut a, "src", "/src/d", "/src/d/x", b"child-v1");
+    assert!(s.central_exists("src/d/x"));
+
+    // Remove `/src/d` on disk and run `rescan` BEFORE `Removed("/src/d")` arrives.
+    fs::remove_dir_all(local.join("d")).unwrap();
+    let _ = a.rescan("src").unwrap();
+    assert!(a.meta("src", &p("/src/d")).unwrap().is_none());
+    assert!(a.meta("src", &p("/src/d/x")).unwrap().is_none());
+
+    let emitted = a.note_local("src", LocalEvent::Removed(p("/src/d"))).unwrap();
+    let delete_paths: Vec<String> = emitted
+        .iter()
+        .filter_map(|msg| match msg {
+            ProtocolMessage::Delete { path, .. } => Some(path.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delete_paths,
+        vec!["/src/d/x".to_string(), "/src/d".to_string()],
+        "Removed(/src/d) after rescan must emit descendant-first Deletes: {emitted:?}"
+    );
+
+    // Deliver to Master (handling any dir-mtime retry via preserved DirCasBasis).
+    let results = deliver_slave_msgs_to_master(&mut m, ALICE, &mut a, emitted);
+    assert!(
+        results.iter().any(|r| {
+            r.path == p("/src/d/x") && matches!(r.outcome, TransferOutcome::Accepted(None))
+        }),
+        "Master must accept Delete(/src/d/x): {results:?}"
+    );
+    assert!(
+        results.iter().any(|r| {
+            r.path == p("/src/d") && matches!(r.outcome, TransferOutcome::Accepted(None))
+        }),
+        "Master must accept Delete(/src/d) (including DirCasBasis mtime retry if needed): {results:?}"
+    );
+    assert!(!s.central_exists("src/d/x"));
+    assert!(!s.central_exists("src/d"));
+    assert!(
+        store
+            .list_pending_outbound(&CheckoutId::new("src"))
+            .unwrap()
+            .is_empty(),
+        "PENDING_OUTBOUND must be empty after both Deletes settle"
+    );
+}
+
+#[test]
+fn directory_delete_retry_after_failed_multi_checkout_crawl_emits_all_descendants() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    let _ = m
+        .handle(ALICE, subscribe("dev-alice", &[("ck1", "/src")]))
+        .unwrap();
+
+    let local1 = s.add_checkout("dev-alice", "ck1");
+    let local2 = s.add_checkout("dev-alice", "ck2");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("ck1", "/src", &local1), ("ck2", "/docs", &local2)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    sync_dir_and_child_from_master(&mut m, ALICE, &mut a, "ck1", "/src/d", "/src/d/x", b"child-v2");
+
+    // Queue pending hash on `/src/d/x`, remove `/src/d` + `/src/d/x`, and break `ck2` with ENOTDIR.
+    store
+        .mark_hash_unverified(&CheckoutId::new("ck1"), &p("/src/d/x"))
+        .unwrap();
+    a.request_rescan("ck1").unwrap();
+    a.request_rescan("ck2").unwrap();
+    let crawl_msgs = a.crawl_step().unwrap();
+    let _ = deliver_slave_msgs_to_master(&mut m, ALICE, &mut a, crawl_msgs);
+
+    fs::remove_dir_all(local1.join("d")).unwrap();
+    let saved_ck2 = local2.with_extension("saved");
+    fs::rename(&local2, &saved_ck2).unwrap();
+    fs::write(&local2, b"not-a-directory").unwrap();
+
+    let err = a.finish_crawl();
+    assert!(err.is_err(), "ENOTDIR on ck2 must fail finish_crawl: {err:?}");
+    assert!(
+        a.meta("ck1", &p("/src/d")).unwrap().is_some()
+            && a.meta("ck1", &p("/src/d/x")).unwrap().is_some(),
+        "rollback must preserve both /src/d and /src/d/x in ck1 META"
+    );
+
+    // Repair `ck2`, retry `Removed("/src/d")` -> must emit `/src/d/x` then `/src/d` and Master accepts both.
+    fs::remove_file(&local2).unwrap();
+    fs::rename(&saved_ck2, &local2).unwrap();
+    let emitted = a.note_local("ck1", LocalEvent::Removed(p("/src/d"))).unwrap();
+    let delete_paths: Vec<String> = emitted
+        .iter()
+        .filter_map(|msg| match msg {
+            ProtocolMessage::Delete { path, .. } => Some(path.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delete_paths,
+        vec!["/src/d/x".to_string(), "/src/d".to_string()],
+        "retry after failed multi-checkout crawl must emit descendant-first Deletes: {emitted:?}"
+    );
+
+    let results = deliver_slave_msgs_to_master(&mut m, ALICE, &mut a, emitted);
+    assert!(results.iter().any(|r| {
+        r.path == p("/src/d/x") && matches!(r.outcome, TransferOutcome::Accepted(None))
+    }));
+    assert!(results.iter().any(|r| {
+        r.path == p("/src/d") && matches!(r.outcome, TransferOutcome::Accepted(None))
+    }));
+    assert!(!s.central_exists("src/d"));
+    assert!(
+        store
+            .list_pending_outbound(&CheckoutId::new("ck1"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn directory_delete_persists_across_reopen_and_recovers_full_subtree() {
+    use arborsync_core::{
+        DurableDeleteBasis, DurableOutboundOp,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+    let ck = CheckoutId::new("src");
+
+    // Session 1: sync `/src/d` + `/src/d/x`, delete locally (committing META removal
+    // and PENDING_OUTBOUND), then drop Slave + DB WITHOUT delivering to Master.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        sync_dir_and_child_from_master(
+            &mut m,
+            ALICE,
+            &mut a,
+            "src",
+            "/src/d",
+            "/src/d/x",
+            b"persisted-child",
+        );
+
+        fs::remove_dir_all(local.join("d")).unwrap();
+        let undelivered = a.note_local("src", LocalEvent::Removed(p("/src/d"))).unwrap();
+        assert_eq!(undelivered.len(), 2);
+        assert!(a.meta("src", &p("/src/d")).unwrap().is_none());
+        assert!(a.meta("src", &p("/src/d/x")).unwrap().is_none());
+        match store.get_pending_outbound(&ck, &p("/src/d")).unwrap() {
+            Some(DurableOutboundOp::Delete { root, entries }) => {
+                assert_eq!(root, p("/src/d"));
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].path, p("/src/d/x"));
+                assert!(matches!(entries[0].basis, DurableDeleteBasis::Leaf(_)));
+                assert_eq!(entries[1].path, p("/src/d"));
+                assert!(matches!(
+                    entries[1].basis,
+                    DurableDeleteBasis::Directory { .. }
+                ));
+            }
+            other => panic!("expected persisted DurableOutboundOp::Delete, got {other:?}"),
+        }
+    }
+
+    // Session 2: reopen on-disk redb database, retry `Removed("/src/d")`, deliver to Master.
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        assert!(a.meta("src", &p("/src/d")).unwrap().is_none());
+        assert!(a.meta("src", &p("/src/d/x")).unwrap().is_none());
+
+        let recovered = a.note_local("src", LocalEvent::Removed(p("/src/d"))).unwrap();
+        let delete_paths: Vec<String> = recovered
+            .iter()
+            .filter_map(|msg| match msg {
+                ProtocolMessage::Delete { path, .. } => Some(path.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            delete_paths,
+            vec!["/src/d/x".to_string(), "/src/d".to_string()],
+            "reopened Slave must recover full descendant-first Deletes from PENDING_OUTBOUND: {recovered:?}"
+        );
+
+        let results = deliver_slave_msgs_to_master(&mut m, ALICE, &mut a, recovered);
+        assert!(results.iter().any(|r| {
+            r.path == p("/src/d/x") && matches!(r.outcome, TransferOutcome::Accepted(None))
+        }));
+        assert!(results.iter().any(|r| {
+            r.path == p("/src/d") && matches!(r.outcome, TransferOutcome::Accepted(None))
+        }));
+        assert!(!s.central_exists("src/d/x"));
+        assert!(!s.central_exists("src/d"));
+        assert!(
+            store.list_pending_outbound(&ck).unwrap().is_empty(),
+            "settlement must clear PENDING_OUTBOUND across reopen"
+        );
+    }
+}
+
+#[test]
+fn verification_receipt_never_certifies_excluded_master_recovery_prefix() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage, VerificationPolicy, VerificationScopes};
+
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::master();
+    let rec_dir = dir_meta();
+    let rec_file = file_meta(b"recovery-protected");
+    let sib_dir = dir_meta();
+    let sib_file = file_meta(b"sibling-allowed");
+
+    store
+        .write_batch(|batch| {
+            batch.put_meta(&ck, &p("/src"), &rec_dir)?;
+            batch.put_meta(&ck, &p("/src/rec"), &rec_dir)?;
+            batch.put_meta(&ck, &p("/src/rec/a.txt"), &rec_file)?;
+            batch.put_meta(&ck, &p("/src/sib"), &sib_dir)?;
+            batch.put_meta(&ck, &p("/src/sib/b.txt"), &sib_file)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut policy = VerificationPolicy::for_root(p("/"));
+    policy.exclude_prefix(p("/src/rec"));
+
+    let mut scopes = VerificationScopes::default();
+    scopes.add_subtree(p("/src"));
+    let receipt = scopes
+        .persist_for_checkout(&store, &ck, policy.clone())
+        .unwrap();
+
+    // Excluded recovery prefix must NOT be marked in UNVERIFIED_HASHES or certified.
+    assert!(!store.is_hash_unverified(&ck, &p("/src/rec/a.txt")).unwrap());
+    assert!(store.is_hash_unverified(&ck, &p("/src/sib/b.txt")).unwrap());
+
+    assert!(!receipt.covers_entry(&ck, &p("/src/rec")));
+    assert!(!receipt.covers_entry(&ck, &p("/src/rec/a.txt")));
+    assert!(!receipt.covers_subtree(&ck, &p("/src/rec")));
+    assert!(
+        !receipt.covers_subtree(&ck, &p("/src")),
+        "subtree overlapping excluded recovery prefix must not be certified"
+    );
+    assert!(receipt.covers_entry(&ck, &p("/src/sib/b.txt")));
+    assert!(receipt.covers_subtree(&ck, &p("/src/sib")));
+}
+
+#[test]
+fn deferred_index_queue_handles_many_sibling_deletes_in_single_txn() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    const COUNT: usize = 512;
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+    let ck = CheckoutId::new("src");
+
+    for i in 0..COUNT {
+        let name = format!("/src/f{i:03}");
+        a.seed_remote_file("src", &name, format!("body-{i}").as_bytes());
+    }
+    for i in 0..COUNT {
+        fs::remove_file(local.join(format!("f{i:03}"))).unwrap();
+    }
+
+    store.reset_write_txn_count();
+    let events = (0..COUNT).map(|i| LocalEvent::Removed(p(&format!("/src/f{i:03}"))));
+    let plan = a.plan_local_batch("src", events).unwrap();
+    let write_txns = store.write_txn_count();
+
+    let delete_count = plan
+        .send
+        .iter()
+        .filter(|m| matches!(m, ProtocolMessage::Delete { .. }))
+        .count();
+    assert_eq!(
+        delete_count, COUNT,
+        "all {COUNT} sibling deletes must be emitted"
+    );
+    assert!(
+        write_txns <= 2,
+        "512 sibling deletes must commit in O(1) write transactions (1 marker txn + 1 publish txn), got {write_txns}"
+    );
+    for i in 0..COUNT {
+        let path = p(&format!("/src/f{i:03}"));
+        assert!(
+            a.meta("src", &path).unwrap().is_none(),
+            "{} must be deleted from META",
+            path.as_str()
+        );
+    }
+    assert_eq!(
+        store.list_pending_outbound(&ck).unwrap().len(),
+        COUNT,
+        "all {COUNT} sibling deletes must be durably recorded in PENDING_OUTBOUND"
+    );
+}

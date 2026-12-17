@@ -396,9 +396,10 @@ fn apply_leaf(
             if meta.is_dir() {
                 batch.clear_hash_unverified(ck, change.path)?;
                 batch.del_pending_outbound(ck, change.path)?;
+                batch.remove_pending_delete_under_ancestors(ck, change.path, false)?;
             } else {
                 batch.clear_hash_unverified_prefix(ck, change.path)?;
-                batch.del_pending_outbound_prefix(ck, change.path)?;
+                batch.remove_pending_delete_prefix(ck, change.path)?;
             }
             if change.last_synced == LastSynced::AdoptLeaf {
                 batch.put_last_synced(
@@ -484,6 +485,48 @@ pub fn subtree_root_opt(
     if meta.is_dir() {
         Ok(Some(
             txn.get_dir_node(ck, path)?
+                .unwrap_or_else(empty_dir_node)
+                .into(),
+        ))
+    } else {
+        Ok(Some(file_node(&meta).into()))
+    }
+}
+
+pub(crate) fn subtree_root_in_batch(
+    batch: &mut RedbWriteBatch<'_>,
+    ck: &CheckoutId,
+    central: &CanonicalPath,
+) -> Result<SubtreeRoot, RedbStoreError> {
+    if let Some(node) = batch.get_dir_node(ck, central)? {
+        return Ok(node.into());
+    }
+    match batch.get_meta(ck, central)? {
+        Some(meta) if !meta.is_dir() => Ok(file_node(&meta).into()),
+        _ => Ok(empty_dir_node().into()),
+    }
+}
+
+pub(crate) fn subtree_root_opt_in_batch(
+    batch: &mut RedbWriteBatch<'_>,
+    ck: &CheckoutId,
+    path: &CanonicalPath,
+) -> Result<Option<SubtreeRoot>, RedbStoreError> {
+    let Some(meta) = batch.get_meta(ck, path)? else {
+        if path.as_str() == "/" {
+            return Ok(Some(
+                batch
+                    .get_dir_node(ck, path)?
+                    .unwrap_or_else(empty_dir_node)
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    };
+    if meta.is_dir() {
+        Ok(Some(
+            batch
+                .get_dir_node(ck, path)?
                 .unwrap_or_else(empty_dir_node)
                 .into(),
         ))

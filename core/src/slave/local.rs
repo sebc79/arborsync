@@ -1,13 +1,18 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use crate::crawl::RescanEntry;
+use crate::crawl::{RescanEntry, RescanWalk};
+use crate::hash::{FileNode, SubtreeRoot};
 use crate::hashing::{HashDone, HashKey, HashNeed, HashPlan, VerifiedHash};
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
-use crate::path::CanonicalPath;
+use crate::path::{CanonicalPath, PathScopes, canonical_to_host, strip_central};
 use crate::protocol::ProtocolMessage;
-use crate::storage::{CheckoutId, VerificationBatch, VerificationScopes};
+use crate::recovery::EpochId;
+use crate::storage::{
+    CheckoutId, DurableDeleteBasis, DurableDeleteEntry, DurableOutboundOp, VerificationBatch,
+    VerificationPolicy, VerificationScopes,
+};
 use crate::watch::LocalEvent;
 
 use super::operations::{ClaimId, ClaimOp, DirCasBasis, LockKind};
@@ -20,9 +25,10 @@ use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 /// Local `Rename` and `Delete` planning acquires provisional `Subtree` claims
 /// in `OperationRegistry` immediately (preventing any subsequent entry in the
 /// same batch from conflicting), while deferring `redb` mutations until
-/// [`Slave::commit_deferred_index_ops`] / [`Slave::publish_planned_batch`]
-/// succeeds after all fallible filesystem inspection completes. Dropping an
-/// unpublished [`PlannedBatch`] on error leaves `redb` completely unmutated.
+/// [`Slave::publish_planned_batch`] commits all deferred ops and finished
+/// rescans inside ONE atomic `redb` write transaction after all fallible
+/// filesystem inspection completes. Dropping an unpublished [`PlannedBatch`]
+/// on error leaves `redb` completely unmutated.
 pub(super) enum DeferredIndexOp {
     Rename {
         checkout_id: String,
@@ -31,31 +37,101 @@ pub(super) enum DeferredIndexOp {
         to: CanonicalPath,
         found: FileMetadata,
         from_present: bool,
+        durable_op: Option<DurableOutboundOp>,
     },
     Delete {
         checkout_id: String,
         ck: CheckoutId,
         path: CanonicalPath,
         clear_unverified_only: bool,
+        durable_op: Option<DurableOutboundOp>,
     },
+}
+
+/// Queue of deferred local `redb` index mutations paired with a per-checkout
+/// [`PathScopes`] index for O(depth) deferred-delete coverage checks.
+#[derive(Default)]
+pub(super) struct DeferredIndexQueue {
+    ops: VecDeque<DeferredIndexOp>,
+    delete_scopes: HashMap<String, PathScopes>,
+}
+
+impl DeferredIndexQueue {
+    #[allow(dead_code)]
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn push(&mut self, op: DeferredIndexOp) {
+        if let DeferredIndexOp::Delete {
+            checkout_id,
+            path,
+            clear_unverified_only: false,
+            ..
+        } = &op
+        {
+            self.delete_scopes
+                .entry(checkout_id.clone())
+                .or_default()
+                .add_subtree(path.clone());
+        }
+        self.ops.push_back(op);
+    }
+
+    pub(super) fn has_delete_cover(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
+        self.delete_scopes
+            .get(checkout_id)
+            .is_some_and(|scopes| scopes.covers_entry(path))
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        self.ops.extend(other.ops);
+        for (checkout_id, scopes) in other.delete_scopes {
+            self.delete_scopes
+                .entry(checkout_id)
+                .or_default()
+                .merge(&scopes);
+        }
+    }
+
+    pub(super) fn take_all(&mut self) -> VecDeque<DeferredIndexOp> {
+        self.delete_scopes.clear();
+        std::mem::take(&mut self.ops)
+    }
+
+    pub(super) fn iter(&self) -> std::collections::vec_deque::Iter<'_, DeferredIndexOp> {
+        self.ops.iter()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn len(&self) -> usize {
+        self.ops.len()
+    }
 }
 
 /// Owned transaction for a `Slave` planning step.
 ///
 /// Every provisional `ClaimId` registered in `OperationRegistry` (`Hashing`,
 /// `Announce`, `Delete`, `Rename`, `RecoveryPush`, `RecoveryDelete`,
-/// `InboundPull`) is recorded in `claims`, and every deferred local `Delete` /
-/// `Rename` index mutation is queued in `deferred_index`. Calling
-/// [`Slave::publish_planned_batch`] commits all deferred index ops, emits any
-/// deferred convergence reports, and hands the completed `HashPlan` to the
-/// caller; any error path MUST call [`Slave::rollback_planned_batch`] to
-/// release every provisional claim, drop uncommitted deferred index ops, and
-/// preserve durable verification obligations.
+/// `InboundPull`) is recorded in `claims`, every deferred local `Delete` /
+/// `Rename` index mutation is queued in `deferred_index`, and every completed
+/// [`RescanWalk`] is buffered in `finished_rescans`. Calling
+/// [`Slave::publish_planned_batch`] commits all deferred index ops and finished
+/// rescans inside a single atomic `redb` write transaction, emits any root and
+/// convergence reports, and hands the completed `HashPlan` to the caller; any
+/// error path MUST call [`Slave::rollback_planned_batch`] to release every
+/// provisional claim, drop uncommitted deferred index ops, re-queue rolled-back
+/// rescans, and preserve durable verification obligations.
 #[derive(Default)]
 pub(super) struct PlannedBatch {
     pub(super) plan: HashPlan,
     pub(super) claims: Vec<ClaimId>,
-    pub(super) deferred_index: VecDeque<DeferredIndexOp>,
+    pub(super) deferred_index: DeferredIndexQueue,
+    pub(super) finished_rescans: Vec<RescanWalk>,
     pub(super) check_convergence: bool,
 }
 
@@ -65,7 +141,7 @@ impl PlannedBatch {
     }
 
     pub(super) fn push_deferred_index(&mut self, op: DeferredIndexOp) {
-        self.deferred_index.push_back(op);
+        self.deferred_index.push(op);
     }
 
     pub(super) fn has_deferred_delete_cover(
@@ -73,21 +149,14 @@ impl PlannedBatch {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> bool {
-        self.deferred_index.iter().any(|op| match op {
-            DeferredIndexOp::Delete {
-                checkout_id: op_ck,
-                path: op_path,
-                clear_unverified_only: false,
-                ..
-            } => op_ck == checkout_id && op_path.covers(path),
-            _ => false,
-        })
+        self.deferred_index.has_delete_cover(checkout_id, path)
     }
 
     pub(super) fn extend_from(&mut self, other: Self) {
         self.plan.append(other.plan);
         self.claims.extend(other.claims);
         self.deferred_index.extend(other.deferred_index);
+        self.finished_rescans.extend(other.finished_rescans);
         self.check_convergence |= other.check_convergence;
     }
 
@@ -96,7 +165,42 @@ impl PlannedBatch {
             self.deferred_index.is_empty(),
             "deferred index ops must be committed before PlannedBatch::publish"
         );
+        debug_assert!(
+            self.finished_rescans.is_empty(),
+            "finished rescans must be committed before PlannedBatch::publish"
+        );
         self.plan
+    }
+}
+
+pub(super) fn build_durable_delete_entry(
+    path: CanonicalPath,
+    meta: &FileMetadata,
+    last_synced: Option<FileNode>,
+) -> DurableDeleteEntry {
+    let basis_node = last_synced.unwrap_or_else(|| file_node(meta));
+    let basis = if meta.is_dir() {
+        DurableDeleteBasis::Directory {
+            basis: basis_node,
+            mode: meta.mode(),
+        }
+    } else {
+        DurableDeleteBasis::Leaf(basis_node)
+    };
+    DurableDeleteEntry { path, basis }
+}
+
+pub(super) fn delete_basis_parts(basis: DurableDeleteBasis) -> (FileNode, Option<DirCasBasis>) {
+    match basis {
+        DurableDeleteBasis::Leaf(node) => (node, None),
+        DurableDeleteBasis::Directory { basis, mode } => (
+            basis,
+            Some(DirCasBasis {
+                basis,
+                mode,
+                retried: false,
+            }),
+        ),
     }
 }
 
@@ -402,11 +506,473 @@ impl Slave {
         Ok(())
     }
 
-    pub(super) fn commit_deferred_index_ops(
+    fn collect_missing_ancestors_for_batch(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        deferred: &DeferredIndexQueue,
+    ) -> Result<Vec<(CanonicalPath, FileMetadata)>, SlaveError> {
+        let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
+        ancestors.reverse();
+        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let mut missing: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
+        for dir in ancestors {
+            if !central.covers(&dir) {
+                continue;
+            }
+            if !deferred.has_delete_cover(checkout_id, &dir)
+                && self
+                    .store
+                    .get_meta(&ck, &dir)
+                    .map_err(SlaveError::index)?
+                    .is_some()
+            {
+                continue;
+            }
+            let relative = strip_central(&central, &dir)?;
+            let host = crate::path::confine_host(&local, &relative)?;
+            let Some(found) = meta::collect_dir_metadata(&host).map_err(SlaveError::io(&host))?
+            else {
+                continue;
+            };
+            missing.push((dir, found.into_file_metadata()));
+        }
+        Ok(missing)
+    }
+
+    pub(super) fn publish_planned_batch(
         &mut self,
-        batch: &mut PlannedBatch,
-    ) -> Result<(), SlaveError> {
-        while let Some(op) = batch.deferred_index.pop_front() {
+        mut batch: PlannedBatch,
+    ) -> Result<HashPlan, SlaveError> {
+        if batch.deferred_index.is_empty() && batch.finished_rescans.is_empty() {
+            if batch.check_convergence {
+                match self.maybe_emit_convergence_reports() {
+                    Ok(reports) => batch.plan.send.extend(reports),
+                    Err(err) => {
+                        self.rollback_planned_batch(batch);
+                        return Err(err);
+                    }
+                }
+            }
+            return Ok(batch.publish());
+        }
+
+        struct PreparedRename {
+            central: CanonicalPath,
+            missing_ancestors: Vec<(CanonicalPath, FileMetadata)>,
+        }
+        struct PreparedRescan {
+            absent_paths: HashSet<CanonicalPath>,
+            absent_unverified: Vec<CanonicalPath>,
+            emit_root_report: bool,
+        }
+        struct PreparedPublish {
+            renames: Vec<PreparedRename>,
+            rescans: Vec<PreparedRescan>,
+            convergence_targets: Vec<(String, CheckoutId, CanonicalPath, EpochId)>,
+        }
+        struct RescanMutations {
+            checkout_id: String,
+            entries: Vec<(CanonicalPath, Option<bool>)>,
+        }
+        struct CommittedOutcome {
+            rename_indexed_ancestors: Vec<(String, Vec<(CanonicalPath, bool)>)>,
+            rescan_mutations: Vec<RescanMutations>,
+            root_reports: Vec<ProtocolMessage>,
+            convergence_readings: Vec<(String, CanonicalPath, EpochId, Option<SubtreeRoot>)>,
+        }
+
+        // Phase 1: Fallible pre-transaction reads (disk + read-only DB).
+        // `batch` is only borrowed here so any error rolls back EVERY claim,
+        // deferred index op, and finished rescan intact.
+        let prep_res = (|| -> Result<PreparedPublish, SlaveError> {
+            let mut prepared_renames = Vec::new();
+            for op in batch.deferred_index.iter() {
+                if let DeferredIndexOp::Rename {
+                    checkout_id, to, ..
+                } = op
+                {
+                    let (_, central) = self.checkout_id_central(checkout_id)?;
+                    let missing_ancestors = self.collect_missing_ancestors_for_batch(
+                        checkout_id,
+                        to,
+                        &batch.deferred_index,
+                    )?;
+                    prepared_renames.push(PreparedRename {
+                        central,
+                        missing_ancestors,
+                    });
+                }
+            }
+
+            let mut prepared_rescans = Vec::with_capacity(batch.finished_rescans.len());
+            let mut extra_publishing: HashSet<&str> = HashSet::new();
+            for walk in &batch.finished_rescans {
+                extra_publishing.insert(walk.checkout_id.as_str());
+                let indexed_paths = self
+                    .store
+                    .range_meta(&walk.ck, &walk.central)
+                    .map_err(SlaveError::index)?;
+                let mut absent_paths = HashSet::new();
+                for (path, _) in &indexed_paths {
+                    if walk.found.contains_key(path)
+                        || self
+                            .outbound
+                            .has_subtree_rename_or_delete(&walk.checkout_id, path)
+                    {
+                        continue;
+                    }
+                    let relative = strip_central(&walk.central, path)?;
+                    let host = canonical_to_host(&walk.local, &relative);
+                    if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                        absent_paths.insert(path.clone());
+                    }
+                }
+                let unverified = self
+                    .store
+                    .range_unverified_hashes(&walk.ck, &walk.central)
+                    .map_err(SlaveError::index)?;
+                let mut absent_unverified = Vec::new();
+                for path in unverified {
+                    if walk.found.contains_key(&path)
+                        || self
+                            .outbound
+                            .has_subtree_rename_or_delete(&walk.checkout_id, &path)
+                        || self.outbound.has_hashing(&walk.checkout_id, &path)
+                    {
+                        continue;
+                    }
+                    if absent_paths.contains(&path) {
+                        absent_unverified.push(path);
+                        continue;
+                    }
+                    let Ok(relative) = strip_central(&walk.central, &path) else {
+                        continue;
+                    };
+                    let host = canonical_to_host(&walk.local, &relative);
+                    if matches!(meta::still_present(&host), Ok(false)) {
+                        absent_unverified.push(path);
+                    }
+                }
+                let emit_root_report = !self.is_central_covered_by_recovery(&walk.checkout_id);
+                prepared_rescans.push(PreparedRescan {
+                    absent_paths,
+                    absent_unverified,
+                    emit_root_report,
+                });
+            }
+
+            if !batch.finished_rescans.is_empty() {
+                self.store
+                    .repair_legacy_meta_if_seen()
+                    .map_err(SlaveError::index)?;
+            }
+
+            let convergence_targets =
+                if batch.check_convergence || !batch.finished_rescans.is_empty() {
+                    self.convergence_targets(&extra_publishing)?
+                } else {
+                    Vec::new()
+                };
+            Ok(PreparedPublish {
+                renames: prepared_renames,
+                rescans: prepared_rescans,
+                convergence_targets,
+            })
+        })();
+
+        let PreparedPublish {
+            renames: prepared_renames,
+            rescans: prepared_rescans,
+            convergence_targets,
+        } = match prep_res {
+            Ok(prep) => prep,
+            Err(err) => {
+                self.rollback_planned_batch(batch);
+                return Err(err);
+            }
+        };
+
+        // Phase 2: Commit ALL deferred index mutations, finished rescans,
+        // `PENDING_OUTBOUND` rows, and post-rename `VerificationPolicy`
+        // certifications inside ONE single ACID `write_batch_with_receipts`
+        // transaction, and read post-commit root/convergence hashes inside the
+        // same transaction so nothing after `txn.commit()?` can fail.
+        let ops: Vec<&DeferredIndexOp> = batch.deferred_index.iter().collect();
+        let tx_res = self.store.write_batch_with_receipts(|tx| {
+            let mut rename_indexed_ancestors: Vec<(String, Vec<(CanonicalPath, bool)>)> =
+                Vec::new();
+            let mut rescan_mutations: Vec<RescanMutations> =
+                Vec::with_capacity(batch.finished_rescans.len());
+            let mut root_reports: Vec<ProtocolMessage> =
+                Vec::with_capacity(batch.finished_rescans.len());
+
+            // 2a. Apply all deferred index ops in FIFO order, coalescing
+            // consecutive non-unverified-only `Delete` runs for the same
+            // checkout into one `apply_leaves_in_batch` call.
+            let mut rename_idx = 0usize;
+            let mut i = 0usize;
+            while i < ops.len() {
+                match ops[i] {
+                    DeferredIndexOp::Delete {
+                        ck,
+                        clear_unverified_only: false,
+                        ..
+                    } => {
+                        let run_ck = ck;
+                        let start = i;
+                        while i < ops.len() {
+                            match ops[i] {
+                                DeferredIndexOp::Delete {
+                                    ck: next_ck,
+                                    clear_unverified_only: false,
+                                    ..
+                                } if next_ck == run_ck => i += 1,
+                                _ => break,
+                            }
+                        }
+                        let changes: Vec<index::LeafChange<'_>> = ops[start..i]
+                            .iter()
+                            .map(|op| match op {
+                                DeferredIndexOp::Delete { path, .. } => index::LeafChange {
+                                    path,
+                                    meta: None,
+                                    last_synced: index::LastSynced::Keep,
+                                },
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        index::apply_leaves_in_batch(tx, run_ck, &changes, &[])?;
+                        for op in &ops[start..i] {
+                            if let DeferredIndexOp::Delete {
+                                durable_op: Some(durable),
+                                ..
+                            } = op
+                            {
+                                tx.del_pending_outbound_prefix(run_ck, durable.key_path())?;
+                                tx.put_pending_outbound(run_ck, durable.key_path(), durable)?;
+                            }
+                        }
+                    }
+                    DeferredIndexOp::Delete {
+                        ck,
+                        path,
+                        clear_unverified_only: true,
+                        ..
+                    } => {
+                        tx.clear_hash_unverified_prefix(ck, path)?;
+                        i += 1;
+                    }
+                    DeferredIndexOp::Rename {
+                        checkout_id,
+                        ck,
+                        from,
+                        to,
+                        found,
+                        durable_op,
+                        ..
+                    } => {
+                        let prep = &prepared_renames[rename_idx];
+                        rename_idx += 1;
+                        let mut filtered_ancestors = Vec::new();
+                        for (dir, meta) in &prep.missing_ancestors {
+                            if tx.get_meta(ck, dir)?.is_none() {
+                                filtered_ancestors.push((dir.clone(), meta.clone()));
+                            }
+                        }
+                        let policy = VerificationPolicy::for_root(prep.central.clone());
+                        index::apply_rename_in_batch(
+                            tx,
+                            ck,
+                            from,
+                            to,
+                            found,
+                            &filtered_ancestors,
+                            index::LastSynced::Keep,
+                            index::RenameVerification::MarkDestinationFiles,
+                            Some(&policy),
+                        )?;
+                        if let Some(durable) = durable_op {
+                            tx.put_pending_outbound(ck, durable.key_path(), durable)?;
+                        }
+                        rename_indexed_ancestors.push((
+                            checkout_id.clone(),
+                            filtered_ancestors
+                                .into_iter()
+                                .map(|(dir, m)| (dir, m.is_dir()))
+                                .collect(),
+                        ));
+                        i += 1;
+                    }
+                }
+            }
+
+            // 2b. Apply all finished rescans against the post-2a transactional
+            // `META` state inside the same write batch.
+            for (walk, prep) in batch.finished_rescans.iter().zip(prepared_rescans.iter()) {
+                let indexed: BTreeMap<CanonicalPath, FileMetadata> = tx
+                    .range_meta(&walk.ck, &walk.central)?
+                    .into_iter()
+                    .collect();
+                let mut missing_paths: Vec<&CanonicalPath> = Vec::new();
+                for path in indexed.keys() {
+                    if walk.found.contains_key(path)
+                        || self
+                            .outbound
+                            .has_subtree_rename_or_delete(&walk.checkout_id, path)
+                        || !prep.absent_paths.contains(path)
+                    {
+                        continue;
+                    }
+                    missing_paths.push(path);
+                }
+
+                // Build durable `PENDING_OUTBOUND` deletes for maximal steady-state
+                // missing roots that have a `LAST_SYNCED` basis while `META` is intact.
+                let mut steady_synced_missing: Vec<(&CanonicalPath, &FileMetadata, FileNode)> =
+                    Vec::new();
+                for &path in &missing_paths {
+                    if self.outbound_mode(&walk.checkout_id, path) != OutboundMode::Steady {
+                        continue;
+                    }
+                    let Some(row) = tx.get_last_synced_row(&walk.ck, path)? else {
+                        continue;
+                    };
+                    if let Some(meta) = indexed.get(path) {
+                        steady_synced_missing.push((path, meta, row.node));
+                    }
+                }
+                steady_synced_missing
+                    .sort_by(|a, b| a.0.depth().cmp(&b.0.depth()).then_with(|| a.0.cmp(b.0)));
+                let mut grouped_deletes: BTreeMap<CanonicalPath, Vec<DurableDeleteEntry>> =
+                    BTreeMap::new();
+                for (path, meta, basis_node) in steady_synced_missing {
+                    let entry = build_durable_delete_entry(path.clone(), meta, Some(basis_node));
+                    let ancestor_root = path
+                        .ancestors()
+                        .find(|anc| grouped_deletes.contains_key(anc));
+                    if let Some(root) = ancestor_root {
+                        grouped_deletes
+                            .get_mut(&root)
+                            .expect("ancestor root present")
+                            .push(entry);
+                    } else {
+                        grouped_deletes.insert(path.clone(), vec![entry]);
+                    }
+                }
+                let mut rescan_durable_ops: Vec<DurableOutboundOp> =
+                    Vec::with_capacity(grouped_deletes.len());
+                for (root, mut entries) in grouped_deletes {
+                    let mut seen: HashSet<CanonicalPath> =
+                        entries.iter().map(|e| e.path.clone()).collect();
+                    for (_, existing) in tx.range_pending_outbound(&walk.ck, &root)? {
+                        if let DurableOutboundOp::Delete {
+                            entries: existing_entries,
+                            ..
+                        } = existing
+                        {
+                            for entry in existing_entries {
+                                if root.covers(&entry.path) && seen.insert(entry.path.clone()) {
+                                    entries.push(entry);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(op) = DurableOutboundOp::delete(root, entries) {
+                        rescan_durable_ops.push(op);
+                    }
+                }
+
+                let mut changes: Vec<index::LeafChange<'_>> =
+                    Vec::with_capacity(missing_paths.len());
+                let mut mutations: Vec<(CanonicalPath, Option<bool>)> = Vec::new();
+                for &path in &missing_paths {
+                    changes.push(index::LeafChange {
+                        path,
+                        meta: None,
+                        last_synced: index::LastSynced::Keep,
+                    });
+                    mutations.push((path.clone(), None));
+                }
+                for (path, entry) in &walk.found {
+                    if self
+                        .outbound
+                        .has_subtree_rename_or_delete(&walk.checkout_id, path)
+                    {
+                        continue;
+                    }
+                    if entry.meta.is_file() && tx.is_hash_unverified(&walk.ck, path)? {
+                        continue;
+                    }
+                    let current = indexed.get(path);
+                    if current == Some(&entry.meta) || current != entry.expected.as_ref() {
+                        continue;
+                    }
+                    changes.push(index::LeafChange {
+                        path,
+                        meta: Some(&entry.meta),
+                        last_synced: index::LastSynced::Keep,
+                    });
+                    mutations.push((path.clone(), Some(entry.meta.is_dir())));
+                }
+                if !changes.is_empty() {
+                    index::apply_leaves_in_batch(tx, &walk.ck, &changes, &[])?;
+                }
+                for op in &rescan_durable_ops {
+                    tx.del_pending_outbound_prefix(&walk.ck, op.key_path())?;
+                    tx.put_pending_outbound(&walk.ck, op.key_path(), op)?;
+                }
+                for path in &prep.absent_unverified {
+                    tx.clear_hash_unverified(&walk.ck, path)?;
+                }
+                if prep.emit_root_report {
+                    let root = index::subtree_root_in_batch(tx, &walk.ck, &walk.central)?;
+                    root_reports.push(ProtocolMessage::RootReport {
+                        root,
+                        path: walk.central.clone(),
+                        checkout_id: walk.checkout_id.clone(),
+                    });
+                }
+                rescan_mutations.push(RescanMutations {
+                    checkout_id: walk.checkout_id.clone(),
+                    entries: mutations,
+                });
+            }
+
+            // 2c. Compute convergence report roots inside the same transaction.
+            let mut convergence_readings = Vec::with_capacity(convergence_targets.len());
+            for (id, ck, report_path, epoch_id) in &convergence_targets {
+                let root = index::subtree_root_opt_in_batch(tx, ck, report_path)?;
+                convergence_readings.push((id.clone(), report_path.clone(), *epoch_id, root));
+            }
+
+            Ok(CommittedOutcome {
+                rename_indexed_ancestors,
+                rescan_mutations,
+                root_reports,
+                convergence_readings,
+            })
+        });
+
+        let (outcome, receipts) = match tx_res {
+            Ok(committed) => committed,
+            Err(err) => {
+                self.rollback_planned_batch(batch);
+                return Err(SlaveError::index(err));
+            }
+        };
+
+        // Phase 3: Transaction committed! Execute purely infallible in-memory
+        // updates and schedule post-rename rediscovery using minted receipts.
+        let committed_ops = batch.deferred_index.take_all();
+        let committed_rescans = std::mem::take(&mut batch.finished_rescans);
+
+        for (checkout_id, ancestors) in outcome.rename_indexed_ancestors {
+            for (dir, is_dir) in ancestors {
+                self.invalidate_hash_for_write(&checkout_id, &dir, is_dir);
+            }
+        }
+        for op in committed_ops {
             match op {
                 DeferredIndexOp::Rename {
                     checkout_id,
@@ -415,80 +981,81 @@ impl Slave {
                     to,
                     found,
                     from_present,
+                    ..
                 } => {
-                    self.index_ancestors(&checkout_id, &to, index::LastSynced::Keep)?;
-                    let receipt =
-                        self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
+                    self.invalidate_hash_prefix(&checkout_id, &from);
+                    self.invalidate_hash_prefix(&checkout_id, &to);
                     self.clear_convergence_cache(&checkout_id);
                     if from_present {
                         self.schedule_rename_rediscovery(&checkout_id, [from]);
                     }
                     if found.is_dir() || found.is_file() {
-                        // `rename_index` atomically persisted `UNVERIFIED_HASHES`
-                        // for `to` and all moved regular-file descendants via
-                        // `MarkDestinationFiles`.
+                        let coverage = receipts
+                            .iter()
+                            .find_map(|r| {
+                                let cov = PersistedCoverage::from_receipt(r, &ck, &to);
+                                (cov != PersistedCoverage::NONE).then_some(cov)
+                            })
+                            .unwrap_or(PersistedCoverage::NONE);
                         self.schedule_rename_rediscovery_with(
                             &checkout_id,
-                            [to.clone()],
-                            DirtyMode::FORCED_SUBTREE.with_persisted(
-                                PersistedCoverage::from_receipt(&receipt, &ck, &to),
-                            ),
+                            [to],
+                            DirtyMode::FORCED_SUBTREE.with_persisted(coverage),
                         );
                     }
                 }
                 DeferredIndexOp::Delete {
                     checkout_id,
-                    ck,
                     path,
                     clear_unverified_only,
+                    ..
                 } => {
-                    if clear_unverified_only {
-                        self.clear_unresolved_prefix(&checkout_id, &path)?;
-                    } else {
-                        self.write_index(&ck, &path, None, index::LastSynced::Keep)?;
+                    if !clear_unverified_only {
+                        self.invalidate_hash_prefix(&checkout_id, &path);
                         self.clear_convergence_cache(&checkout_id);
                     }
                 }
             }
         }
-        Ok(())
-    }
-
-    pub(super) fn publish_planned_batch(
-        &mut self,
-        mut batch: PlannedBatch,
-    ) -> Result<HashPlan, SlaveError> {
-        let res = (|| -> Result<(), SlaveError> {
-            self.commit_deferred_index_ops(&mut batch)?;
-            if batch.check_convergence {
-                batch
-                    .plan
-                    .send
-                    .extend(self.maybe_emit_convergence_reports()?);
+        for RescanMutations {
+            checkout_id,
+            entries,
+        } in outcome.rescan_mutations
+        {
+            for (path, is_dir_opt) in entries {
+                match is_dir_opt {
+                    Some(is_dir) => self.invalidate_hash_for_write(&checkout_id, &path, is_dir),
+                    None => self.invalidate_hash_prefix(&checkout_id, &path),
+                }
             }
-            Ok(())
-        })();
-        if let Err(err) = res {
-            self.rollback_planned_batch(batch);
-            return Err(err);
         }
+        for walk in committed_rescans {
+            self.mark_rescan_committed(&walk.checkout_id);
+            self.status.rescan(None);
+        }
+        batch.plan.send.extend(outcome.root_reports);
+        batch
+            .plan
+            .send
+            .extend(self.apply_convergence_readings(outcome.convergence_readings));
         Ok(batch.publish())
     }
 
-    /// Roll back every provisional `ClaimId`, deferred index mutation, and
-    /// `HashNeed` in an unpublished [`PlannedBatch`] after a planning error:
-    /// release every provisional claim (`Hashing`, `Announce`, `Delete`,
-    /// `Rename`, `RecoveryPush`, `RecoveryDelete`, `InboundPull`), drop any
-    /// uncommitted `deferred_index` mutations so `redb` stays untouched,
-    /// unwind matching `active_hash_gen` / `hashing` / `pending_hash` / rescan
-    /// `awaiting_hash` state, persist forced verification obligations into
-    /// `UNVERIFIED_HASHES` in a single atomic `redb` batch, re-queue affected
-    /// paths for forced rediscovery, and invalidate affected recovery
-    /// convergence caches.
-    pub(super) fn rollback_planned_batch(&mut self, batch: PlannedBatch) {
+    /// Roll back every provisional `ClaimId`, deferred index mutation, finished
+    /// rescan, and `HashNeed` in an unpublished [`PlannedBatch`] after a
+    /// planning error: release every provisional claim (`Hashing`, `Announce`,
+    /// `Delete`, `Rename`, `RecoveryPush`, `RecoveryDelete`, `InboundPull`),
+    /// drop any uncommitted `deferred_index` mutations so `redb` stays
+    /// untouched, re-queue any rolled-back `finished_rescans`, unwind matching
+    /// `active_hash_gen` / `hashing` / `pending_hash` / rescan `awaiting_hash`
+    /// state, persist forced verification obligations into `UNVERIFIED_HASHES`
+    /// in a single atomic `redb` batch, re-queue affected paths for forced
+    /// rediscovery, and invalidate affected recovery convergence caches.
+    pub(super) fn rollback_planned_batch(&mut self, mut batch: PlannedBatch) {
         if batch.claims.is_empty()
             && batch.plan.hash.is_empty()
             && batch.deferred_index.is_empty()
+            && batch.finished_rescans.is_empty()
             && !batch
                 .plan
                 .send
@@ -565,7 +1132,7 @@ impl Slave {
             }
         }
 
-        for op in batch.deferred_index {
+        for op in batch.deferred_index.take_all() {
             match op {
                 DeferredIndexOp::Delete {
                     checkout_id, path, ..
@@ -623,6 +1190,22 @@ impl Slave {
         }
         for checkout_id in clear_convergence {
             self.clear_convergence_cache(&checkout_id);
+        }
+        for walk in batch.finished_rescans {
+            if !self.checkouts.contains_key(&walk.checkout_id) {
+                continue;
+            }
+            if let Err(err) = self.start_rescan(&walk.checkout_id) {
+                log::warn!(
+                    "re-queue rescan for {} after batch rollback failed: {err}",
+                    walk.checkout_id
+                );
+                self.outbound.mark_dirty(
+                    &walk.checkout_id,
+                    walk.central,
+                    DirtyMode::FORCED_SUBTREE,
+                );
+            }
         }
     }
 
@@ -923,6 +1506,40 @@ impl Slave {
         Ok(!deferred)
     }
 
+    fn collect_pending_delete_entries(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Vec<DurableDeleteEntry>, SlaveError> {
+        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+        let mut out = Vec::new();
+        for anc in path.ancestors() {
+            if let Some(DurableOutboundOp::Delete { entries, .. }) = read_txn
+                .get_pending_outbound(ck, &anc)
+                .map_err(SlaveError::index)?
+            {
+                for entry in entries {
+                    if path.covers(&entry.path) {
+                        out.push(entry);
+                    }
+                }
+            }
+        }
+        for (_, op) in read_txn
+            .range_pending_outbound(ck, path)
+            .map_err(SlaveError::index)?
+        {
+            if let DurableOutboundOp::Delete { entries, .. } = op {
+                for entry in entries {
+                    if path.covers(&entry.path) {
+                        out.push(entry);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn reconcile_delete_into(
         &mut self,
         checkout_id: &str,
@@ -934,34 +1551,48 @@ impl Slave {
         }
         let Some(previous) = self.meta(checkout_id, path)? else {
             let policy = self.path_policy(checkout_id, path);
-            if policy.outbound == OutboundMode::Steady {
-                if let Some(basis) = self.last_synced(checkout_id, path)? {
-                    let ck = self.checkout(checkout_id)?.id.clone();
-                    let transfer_id = self.alloc_transfer_id();
-                    let mut remaining = HashMap::with_capacity(1);
-                    remaining.insert(transfer_id, (path.clone(), None));
-                    if let Some(claim_id) =
-                        self.outbound
-                            .record_delete(checkout_id, path.clone(), remaining)
-                    {
-                        batch.push_claim(claim_id);
-                    }
-                    batch.plan.send.push(ProtocolMessage::Delete {
-                        transfer_id,
-                        checkout_id: checkout_id.into(),
-                        path: path.clone(),
-                        basis,
-                    });
-                    batch.push_deferred_index(DeferredIndexOp::Delete {
-                        checkout_id: checkout_id.into(),
-                        ck,
-                        path: path.clone(),
-                        clear_unverified_only: true,
-                    });
-                    return Ok(true);
-                }
+            if policy.outbound != OutboundMode::Steady {
+                return Ok(false);
             }
-            return Ok(false);
+            let ck = self.checkout(checkout_id)?.id.clone();
+            let pending_entries: Vec<DurableDeleteEntry> = self
+                .collect_pending_delete_entries(&ck, path)?
+                .into_iter()
+                .filter(|entry| self.outbound_mode(checkout_id, &entry.path) == OutboundMode::Steady)
+                .collect();
+            let Some(DurableOutboundOp::Delete { entries, .. }) =
+                DurableOutboundOp::delete(path.clone(), pending_entries)
+            else {
+                return Ok(false);
+            };
+            let mut msgs = Vec::with_capacity(entries.len());
+            let mut remaining = HashMap::with_capacity(entries.len());
+            for entry in entries {
+                let (basis, dir_basis) = delete_basis_parts(entry.basis);
+                let transfer_id = self.alloc_transfer_id();
+                remaining.insert(transfer_id, (entry.path.clone(), dir_basis));
+                msgs.push(ProtocolMessage::Delete {
+                    transfer_id,
+                    checkout_id: checkout_id.into(),
+                    path: entry.path,
+                    basis,
+                });
+            }
+            if let Some(claim_id) = self
+                .outbound
+                .record_delete(checkout_id, path.clone(), remaining)
+            {
+                batch.push_claim(claim_id);
+            }
+            batch.plan.send.extend(msgs);
+            batch.push_deferred_index(DeferredIndexOp::Delete {
+                checkout_id: checkout_id.into(),
+                ck,
+                path: path.clone(),
+                clear_unverified_only: true,
+                durable_op: None,
+            });
+            return Ok(true);
         };
         let ck = self.checkout(checkout_id)?.id.clone();
         let policy = self.path_policy(checkout_id, path);
@@ -973,6 +1604,7 @@ impl Slave {
                     ck,
                     path: path.clone(),
                     clear_unverified_only: false,
+                    durable_op: None,
                 });
                 if policy.can_emit_recovery_delete {
                     let transfer_id = self.alloc_transfer_id();
@@ -1000,46 +1632,65 @@ impl Slave {
                     ck,
                     path: path.clone(),
                     clear_unverified_only: false,
+                    durable_op: None,
                 });
                 return Ok(true);
             }
             OutboundMode::Steady => {}
         }
-        let entries = if previous.is_dir() {
-            let mut entries = self.store.range_meta(&ck, path).map_err(SlaveError::index)?;
-            entries.sort_by_key(|(entry_path, _)| std::cmp::Reverse(entry_path.depth()));
-            entries
+        let is_dir = previous.is_dir();
+        let meta_entries = if is_dir {
+            self.store.range_meta(&ck, path).map_err(SlaveError::index)?
         } else {
             vec![(path.clone(), previous)]
         };
-        let mut msgs = Vec::with_capacity(entries.len());
-        let mut remaining = HashMap::with_capacity(entries.len());
-        for (entry_path, entry_meta) in entries {
+        let mut seen: HashSet<CanonicalPath> = HashSet::with_capacity(meta_entries.len());
+        let mut durable_entries = Vec::with_capacity(meta_entries.len());
+        for (entry_path, entry_meta) in meta_entries {
             if self.outbound_mode(checkout_id, &entry_path) != OutboundMode::Steady {
                 continue;
             }
-            let basis = self
-                .last_synced(checkout_id, &entry_path)?
-                .unwrap_or_else(|| file_node(&entry_meta));
-            let dir_basis = entry_meta.is_dir().then_some(DirCasBasis {
-                basis,
-                mode: entry_meta.mode(),
-                retried: false,
-            });
-            let transfer_id = self.alloc_transfer_id();
-            remaining.insert(transfer_id, (entry_path.clone(), dir_basis));
-            msgs.push(ProtocolMessage::Delete {
-                transfer_id,
-                checkout_id: checkout_id.into(),
-                path: entry_path,
-                basis,
-            });
+            let last_synced = self.last_synced(checkout_id, &entry_path)?;
+            seen.insert(entry_path.clone());
+            durable_entries.push(build_durable_delete_entry(
+                entry_path,
+                &entry_meta,
+                last_synced,
+            ));
+        }
+        if is_dir {
+            for entry in self.collect_pending_delete_entries(&ck, path)? {
+                if self.outbound_mode(checkout_id, &entry.path) == OutboundMode::Steady
+                    && seen.insert(entry.path.clone())
+                {
+                    durable_entries.push(entry);
+                }
+            }
+        }
+        let durable_op = DurableOutboundOp::delete(path.clone(), durable_entries);
+        let mut msgs = Vec::new();
+        let mut remaining = HashMap::new();
+        if let Some(DurableOutboundOp::Delete { entries, .. }) = &durable_op {
+            msgs.reserve(entries.len());
+            remaining.reserve(entries.len());
+            for entry in entries {
+                let (basis, dir_basis) = delete_basis_parts(entry.basis);
+                let transfer_id = self.alloc_transfer_id();
+                remaining.insert(transfer_id, (entry.path.clone(), dir_basis));
+                msgs.push(ProtocolMessage::Delete {
+                    transfer_id,
+                    checkout_id: checkout_id.into(),
+                    path: entry.path.clone(),
+                    basis,
+                });
+            }
         }
         batch.push_deferred_index(DeferredIndexOp::Delete {
             checkout_id: checkout_id.into(),
             ck,
             path: path.clone(),
             clear_unverified_only: false,
+            durable_op,
         });
         if let Some(claim_id) = self
             .outbound

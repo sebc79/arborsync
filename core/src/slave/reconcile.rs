@@ -10,9 +10,7 @@ use crate::hashing::{HashKey, HashNeed};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, DirMetadata, EntryKind, FileMetadata, Inspected};
-use crate::path::{
-    CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
-};
+use crate::path::{CanonicalPath, EntryName, confine_host, join_central};
 use crate::protocol::ProtocolMessage;
 use crate::rules::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
@@ -138,17 +136,8 @@ impl Slave {
             return Err(err);
         }
         if let Some(walk) = self.crawl.take_finished_rescan() {
-            let finish_res = (|| -> Result<(), SlaveError> {
-                self.commit_deferred_index_ops(&mut batch)?;
-                let msgs = self.commit_rescan(walk)?;
-                batch.plan.send.extend(msgs);
-                self.status.rescan(None);
-                Ok(())
-            })();
-            if let Err(err) = finish_res {
-                self.rollback_planned_batch(batch);
-                return Err(err);
-            }
+            batch.finished_rescans.push(walk);
+            batch.check_convergence = true;
         }
         let plan = self.publish_planned_batch(batch)?;
         self.pending_hash.extend(plan.hash);
@@ -185,13 +174,25 @@ impl Slave {
         mut keep_going: impl FnMut(&Self) -> bool,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut outer = PlannedBatch::default();
+        let mut pumped_outbound = false;
         let res = (|| -> Result<(), SlaveError> {
-            while keep_going(self) || !outer.plan.hash.is_empty() {
+            loop {
                 let mut pending = self.take_hash_jobs();
                 pending.extend(std::mem::take(&mut outer.plan.hash));
                 if !pending.is_empty() {
                     self.drain_hash_jobs_into(pending, &mut outer)?;
+                    pumped_outbound = true;
                     continue;
+                }
+                if !pumped_outbound {
+                    pumped_outbound = true;
+                    self.pump_outbound_batch_into(None, &mut outer)?;
+                    if !outer.plan.hash.is_empty() || !self.pending_hash.is_empty() {
+                        continue;
+                    }
+                }
+                if !keep_going(self) {
+                    break;
                 }
                 if !self.crawl.runnable() {
                     break;
@@ -247,18 +248,12 @@ impl Slave {
             self.start_rescan(id)?;
         }
         let mut batch = PlannedBatch::default();
-        let res = (|| -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let res = (|| -> Result<Vec<String>, SlaveError> {
             self.step_crawl_into(STEP_BUDGET, &mut batch)?;
             let still_rescanning: Vec<String> = ids
                 .into_iter()
                 .filter(|id| self.crawl.rescanning(id))
                 .collect();
-            let reports = if !still_rescanning.is_empty() {
-                self.commit_deferred_index_ops(&mut batch)?;
-                self.root_reports_for(&still_rescanning)?
-            } else {
-                Vec::new()
-            };
             if self
                 .checkouts
                 .values()
@@ -267,10 +262,10 @@ impl Slave {
                 batch.plan.send.push(self.epoch_report());
             }
             batch.check_convergence = true;
-            Ok(reports)
+            Ok(still_rescanning)
         })();
-        let reports = match res {
-            Ok(reports) => reports,
+        let still_rescanning = match res {
+            Ok(ids) => ids,
             Err(err) => {
                 self.rollback_planned_batch(batch);
                 return Err(err);
@@ -278,6 +273,11 @@ impl Slave {
         };
         let plan = self.publish_planned_batch(batch)?;
         self.pending_hash.extend(plan.hash);
+        let reports = if !still_rescanning.is_empty() {
+            self.root_reports_for(&still_rescanning)?
+        } else {
+            Vec::new()
+        };
         let out = if reports.is_empty() {
             plan.send
         } else {
@@ -673,10 +673,8 @@ impl Slave {
         let Some(walk) = self.crawl.take_finished_rescan() else {
             return Ok(());
         };
-        self.commit_deferred_index_ops(batch)?;
-        let msgs = self.commit_rescan(walk)?;
-        batch.plan.send.extend(msgs);
-        self.status.rescan(None);
+        batch.finished_rescans.push(walk);
+        batch.check_convergence = true;
         Ok(())
     }
 
@@ -797,119 +795,6 @@ impl Slave {
                 }
             }
             return Err(err);
-        }
-        Ok(())
-    }
-
-    fn commit_rescan(&mut self, walk: RescanWalk) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let indexed: BTreeMap<_, _> = self
-            .store
-            .range_meta(&walk.ck, &walk.central)
-            .map_err(SlaveError::index)?
-            .into_iter()
-            .collect();
-        let mut changes = Vec::new();
-        for path in indexed.keys() {
-            if walk.found.contains_key(path)
-                || self
-                    .outbound
-                    .has_subtree_rename_or_delete(&walk.checkout_id, path)
-            {
-                continue;
-            }
-            let relative = strip_central(&walk.central, path)?;
-            let host = canonical_to_host(&walk.local, &relative);
-            if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                continue;
-            }
-            changes.push(index::LeafChange {
-                path,
-                meta: None,
-                last_synced: index::LastSynced::Keep,
-            });
-        }
-        for (path, entry) in &walk.found {
-            if self
-                .outbound
-                .has_subtree_rename_or_delete(&walk.checkout_id, path)
-            {
-                continue;
-            }
-            if entry.meta.is_file() && self.is_unresolved(&walk.checkout_id, path)? {
-                continue;
-            }
-            let current = indexed.get(path);
-            if current == Some(&entry.meta) {
-                continue;
-            }
-            if current != entry.expected.as_ref() {
-                continue;
-            }
-            changes.push(index::LeafChange {
-                path,
-                meta: Some(&entry.meta),
-                last_synced: index::LastSynced::Keep,
-            });
-        }
-        if !changes.is_empty() {
-            self.write_indexes(&walk.ck, changes)?;
-        }
-        self.prune_absent_unresolved(
-            &walk.ck,
-            &walk.checkout_id,
-            &walk.local,
-            &walk.central,
-            &walk.found,
-        )?;
-        self.store
-            .repair_legacy_meta_if_seen()
-            .map_err(SlaveError::index)?;
-        let checkout_id = walk.checkout_id;
-        let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;
-        out.extend(self.on_rescan_committed(&checkout_id)?);
-        Ok(out)
-    }
-
-    fn prune_absent_unresolved(
-        &mut self,
-        ck: &CheckoutId,
-        checkout_id: &str,
-        local: &std::path::Path,
-        central: &CanonicalPath,
-        found: &BTreeMap<CanonicalPath, crate::crawl::RescanEntry>,
-    ) -> Result<(), SlaveError> {
-        let unverified = self
-            .store
-            .range_unverified_hashes(ck, central)
-            .map_err(SlaveError::index)?;
-        if unverified.is_empty() {
-            return Ok(());
-        }
-        let mut to_clear = Vec::new();
-        for path in unverified {
-            if found.contains_key(&path)
-                || self.outbound.has_subtree_rename_or_delete(checkout_id, &path)
-                || self.outbound.has_hashing(checkout_id, &path)
-            {
-                continue;
-            }
-            let Ok(relative) = strip_central(central, &path) else {
-                continue;
-            };
-            let host = canonical_to_host(local, &relative);
-            if matches!(meta::still_present(&host), Ok(false)) {
-                to_clear.push(path);
-            }
-        }
-        if !to_clear.is_empty() {
-            self.store
-                .write_batch(|batch| {
-                    for path in &to_clear {
-                        batch.clear_hash_unverified(ck, path)?;
-                    }
-                    Ok(())
-                })
-                .map_err(SlaveError::index)?;
         }
         Ok(())
     }
@@ -1189,6 +1074,7 @@ impl Slave {
                             ck,
                             path: child_path.clone(),
                             clear_unverified_only: local_meta.is_none(),
+                            durable_op: None,
                         });
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();

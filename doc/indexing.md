@@ -53,7 +53,7 @@ impl RedbWriteBatch<'_> {
 
 ## Key layout and tables
 
-Path-keyed tables (`meta`, `dir_nodes`, `last_synced`, `applied_recovery`) use:
+Path-keyed tables (`meta`, `dir_nodes`, `last_synced`, `unverified_hashes`, `pending_outbound`, `applied_recovery`) use:
 
 ```
 key = checkout_id bytes || 0x00 || canonical path UTF-8
@@ -65,19 +65,21 @@ The parent-indexed `children` table uses:
 key = checkout_id bytes || 0x00 || parent_path UTF-8 || 0x00 || child_name UTF-8
 ```
 
-`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 11 `redb` tables in `core/src/storage.rs`:
+`0x00` cannot appear in UTF-8, so checkout and parent-directory ranges stay strictly isolated and naturally ordered by raw UTF-8 child name. All 13 persistent `redb` tables in `core/src/storage.rs`:
 
 1. `schema_meta` — database-global schema version metadata (`b"meta_schema_version"` → `u16le META_SCHEMA_VERSION`). Serves as an O(1) startup completion marker: reopening an already-v3 database skips scanning `meta` completely (0 rows scanned), unknown/future schema versions fail fast with `RedbStoreError::UnsupportedMetaSchema`, and fresh or pre-v3 databases stamp v3 atomically once migration completes.
 2. `meta` — `(ck, path)` → `u16le META_SCHEMA_VERSION || bincode(FileMetadata)` (`META_SCHEMA_VERSION = 3`, canonical POSIX file-type bits in `FileMetadata` with matching derived `children`/`dir_nodes` hashes; pre-v3 databases are migrated atomically on `RedbStorage::open` in bounded `1024`-row batches using a transaction-local depth-ordered temporary table `_migration_dirty_dirs_tmp` deleted before commit so peak auxiliary memory stays strictly O(`MIGRATION_BATCH_SIZE`) with zero persistent trace, `RedbStorage::open_existing` decodes v2 read-only, and unexpected v2 rows encountered during reads trip a zero-hot-path-overhead `saw_legacy_meta` flag repaired via `repair_legacy_meta_if_seen` at rescan commit).
 3. `dir_nodes` — `(ck, path)` → 32 raw bytes (`DirNode`).
 4. `children` — `(ck, parent_path, child_name)` → 33 raw bytes (`u8 EntryKind || 32-byte FileNode/DirNode`). Maintained atomically by `put_meta`, `del_meta`, `del_meta_prefix`, `put_dir_node`, and `del_dir_node` inside the same write batch. On open, if `children` is empty while `meta` is non-empty, `RedbStorage::open` backfills `children` once in one transaction.
 5. `last_synced` — `(ck, path)` → 32 raw bytes (`FileNode`) or 64 bytes (`FileNode || content_hash`) when the agreed content hash is known. Both widths decode; incoming `Delete` uses the stored content hash to skip meta-only sidecars.
-6. `recovery_epochs` — master: canonical prefix → `bincode(MasterRecoveryMark)` (`Replacing`, `Recovering`, or `Sealed` with 128-bit `EpochId` and monotonic `seq`), plus `\0next_seq` (`u64le`).
-7. `recovery_intents` — master: canonical prefix → durable pre-mutation recovery write/delete intent, cleared atomically inside the index `write_batch` alongside `recovery_epochs.has_writes` or resolved safely on reopen after crash.
-8. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
-9. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
-10. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
-11. `committed_mutations` — master & slave: 16-byte random `MutationId` → empty marker written atomically in the index `write_batch` whenever a filesystem mutation creates a durable v2 `.arborsync-tmp/displaced/*.record`, enabling 3-bucket crash-restartable startup recovery (`core/src/apply/recovery.rs`) without resurrecting committed deletes or retained conflicts; pruned best-effort after reclaiming/detaching the displaced entry or on startup recovery.
+6. `unverified_hashes` — master & slave: `(ck, path)` → empty marker recording paths whose cached regular-file content hash is suspect/unresolved and MUST NOT be reused by stat-cache lookups via `IndexedMeta`. Cleared atomically on verified completion (`index::apply_leaf`, `VerificationBatch::commit_clears`), remapped atomically inside `index::apply_rename_in_batch`, and certified via policy-bound `VerificationReceipt`s (`VerificationPolicy` + `RedbStorage::write_batch_with_receipts` / `VerificationScopes::persist_for_checkout`).
+7. `pending_outbound` — slave: `(ck, key_path)` → `bincode(DurableOutboundOp)` persisting uncommitted steady-state `Delete` (deepest-first `DurableDeleteEntry` list preserving `DurableDeleteBasis::Leaf(FileNode)` and `DurableDeleteBasis::Directory { basis, mode }`) and `Rename` intent atomically alongside `META` mutations in `Slave::publish_planned_batch`, recovering full subtree deletes with `DirCasBasis` and renames across rescan pruning, failed multi-checkout crawls, and crash/reopen; cleared atomically on settlement, remote overwrite/delete, `index::apply_leaf`, and `delete_checkout`.
+8. `recovery_epochs` — master: canonical prefix → `bincode(MasterRecoveryMark)` (`Replacing`, `Recovering`, or `Sealed` with 128-bit `EpochId` and monotonic `seq`), plus `\0next_seq` (`u64le`).
+9. `recovery_intents` — master: canonical prefix → durable pre-mutation recovery write/delete intent, cleared atomically inside the index `write_batch` alongside `recovery_epochs.has_writes` or resolved safely on reopen after crash.
+10. `slave_epochs` — master: `(slave_id || 0x00 || checkout_id || 0x00 || prefix)` → `bincode(SlaveEpochRecord)` for server-side epoch clearance verification.
+11. `applied_recovery` — slave: `(ck, prefix)` → `bincode(AppliedEpochRecord)` recording epochs cleared by that checkout.
+12. `source_recovery` — slave: `ck` → `bincode(SourceRecovery)` persisting an armed authoritative recovery push shield across disconnects and restarts.
+13. `committed_mutations` — master & slave: 16-byte random `MutationId` → empty marker written atomically in the index `write_batch` whenever a filesystem mutation creates a durable v2 `.arborsync-tmp/displaced/*.record`, enabling 3-bucket crash-restartable startup recovery (`core/src/apply/recovery.rs`) without resurrecting committed deletes or retained conflicts; pruned best-effort after reclaiming/detaching the displaced entry or on startup recovery.
 
 The `u16le` schema prefix on `meta` rows prevents an incompatible encoding change from silently misinterpreting stored rows (`RedbStoreError::UnsupportedMetaSchema`).
 
@@ -110,7 +112,7 @@ Directory child lists for reconcile (`list_children_page`, `list_children_range`
 
 ## Checkout removal
 
-`delete_checkout(ck)` atomically drops all keys for `ck` across `meta`, `dir_nodes`, `children`, `last_synced`, `applied_recovery`, and `source_recovery`. Files on disk are not touched.
+`delete_checkout(ck)` atomically drops all keys for `ck` across `meta`, `dir_nodes`, `children`, `last_synced`, `unverified_hashes`, `pending_outbound`, `applied_recovery`, and `source_recovery`. Files on disk are not touched.
 
 ## Crash safety
 

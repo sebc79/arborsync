@@ -9,6 +9,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
+use crate::storage::DurableOutboundOp;
 
 use super::local::{DeferredIndexOp, PlannedBatch};
 use super::operations::DirCasBasis;
@@ -94,38 +95,55 @@ impl Slave {
                 if from_indexed.is_some() {
                     self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
                 } else {
-                    self.write_last_synced(&checkout_id, &from, None, None)?;
+                    self.store
+                        .write_batch(|batch| {
+                            batch.del_last_synced(&ck, &from)?;
+                            batch.clear_hash_unverified_prefix(&ck, &from)?;
+                            batch.remove_pending_delete_prefix(&ck, &from)
+                        })
+                        .map_err(SlaveError::index)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
-                    self.clear_unresolved_prefix(&checkout_id, &from)?;
                 }
                 if to_indexed.as_ref() != Some(&to_new) {
                     self.index_ancestors(&checkout_id, &to, index::LastSynced::AdoptLeaf)?;
                     self.write_index(&ck, &to, Some(&to_new), index::LastSynced::AdoptLeaf)?;
                 } else {
-                    self.write_last_synced(
-                        &checkout_id,
-                        &to,
-                        Some(file_node(&to_new)),
-                        Some(to_new.content_hash()),
-                    )?;
+                    self.store
+                        .write_batch(|batch| {
+                            batch.put_last_synced(
+                                &ck,
+                                &to,
+                                file_node(&to_new),
+                                Some(to_new.content_hash()),
+                            )?;
+                            if to_new.is_dir() {
+                                batch.clear_hash_unverified(&ck, &to)?;
+                                batch.del_pending_outbound(&ck, &to)?;
+                                batch.remove_pending_delete_under_ancestors(&ck, &to, false)
+                            } else {
+                                batch.clear_hash_unverified_prefix(&ck, &to)?;
+                                batch.remove_pending_delete_prefix(&ck, &to)
+                            }
+                        })
+                        .map_err(SlaveError::index)?;
                     self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
-                    if to_new.is_dir() {
-                        self.clear_unresolved(&checkout_id, &to)?;
-                    } else {
-                        self.clear_unresolved_prefix(&checkout_id, &to)?;
-                    }
                 }
                 self.clear_convergence_cache(&checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
             }
             RenameAction::CreateAtTo => {
+                let ck = self.checkout(&checkout_id)?.id.clone();
                 if from_indexed.is_some() {
-                    let ck = self.checkout(&checkout_id)?.id.clone();
                     self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
                 } else {
-                    self.write_last_synced(&checkout_id, &from, None, None)?;
+                    self.store
+                        .write_batch(|batch| {
+                            batch.del_last_synced(&ck, &from)?;
+                            batch.clear_hash_unverified_prefix(&ck, &from)?;
+                            batch.remove_pending_delete_prefix(&ck, &from)
+                        })
+                        .map_err(SlaveError::index)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
-                    self.clear_unresolved_prefix(&checkout_id, &from)?;
                 }
                 self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)
             }
@@ -283,6 +301,59 @@ impl Slave {
         let host = self.host_for(checkout_id, &to)?;
         let from_indexed = self.indexed_meta(checkout_id, &from)?;
         if from_indexed.meta().is_none() {
+            if !from_present {
+                let ck = self.checkout(checkout_id)?.id.clone();
+                if let Some(DurableOutboundOp::Rename {
+                    from: stored_from,
+                    to: stored_to,
+                    from_basis,
+                    from_dir_mode,
+                    to_new,
+                }) = self
+                    .store
+                    .get_pending_outbound(&ck, &from)
+                    .map_err(SlaveError::index)?
+                {
+                    if stored_from == from && stored_to == to {
+                        if let meta::Collected::Present(live) =
+                            meta::collect_for_rescan_status(&host, Some(&to_new))
+                                .map_err(SlaveError::io(&host))?
+                        {
+                            if live.kind() == to_new.kind() && live.content() == to_new.content() {
+                                let from_dir = from_dir_mode.map(|mode| {
+                                    (
+                                        DirCasBasis {
+                                            basis: from_basis,
+                                            mode,
+                                            retried: false,
+                                        },
+                                        live.clone(),
+                                    )
+                                });
+                                let transfer_id = self.alloc_transfer_id();
+                                let claim_id = self.outbound.record_rename(
+                                    transfer_id,
+                                    checkout_id,
+                                    from.clone(),
+                                    to.clone(),
+                                    file_node(&live),
+                                    from_dir,
+                                );
+                                batch.push_claim(claim_id);
+                                batch.plan.send.push(ProtocolMessage::Rename {
+                                    transfer_id,
+                                    checkout_id: checkout_id.into(),
+                                    from,
+                                    to,
+                                    from_basis,
+                                    to_new: live,
+                                });
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
             if from_present {
                 self.schedule_rename_rediscovery(checkout_id, [from, to]);
             } else {
@@ -348,6 +419,13 @@ impl Slave {
             file_node(&found),
             from_dir,
         );
+        let durable_op = Some(DurableOutboundOp::Rename {
+            from: from.clone(),
+            to: to.clone(),
+            from_basis,
+            from_dir_mode: from_prev.is_dir().then(|| from_prev.mode()),
+            to_new: found.clone(),
+        });
         batch.push_claim(claim_id);
         batch.push_deferred_index(DeferredIndexOp::Rename {
             checkout_id: checkout_id.into(),
@@ -356,6 +434,7 @@ impl Slave {
             to: to.clone(),
             found: found.clone(),
             from_present,
+            durable_op,
         });
         batch.plan.send.push(ProtocolMessage::Rename {
             transfer_id,
