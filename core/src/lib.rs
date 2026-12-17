@@ -48,10 +48,10 @@ pub use path::{
     canonical_to_host, is_reserved_root_entry, local_to_canonical, strip_central,
 };
 pub use storage::{
-    CheckoutId, DurableDeleteBasis, DurableDeleteEntry, DurableOutboundOp, IndexedMeta,
-    LastSyncedRow, MutationId, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
-    UnverifiedClear, UnverifiedClearOp, VerificationBatch, VerificationPolicy, VerificationReceipt,
-    VerificationScopes,
+    CheckoutId, DurableDeleteBasis, DurableOutboundOp, IndexedMeta, LastSyncedRow, MutationId,
+    PendingDelete, PendingRename, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
+    RenameEvidence, UnverifiedClear, UnverifiedClearOp, VerificationBatch, VerificationPolicy,
+    VerificationReceipt, VerificationScopes,
 };
 pub use tune::{FulfillAdmission, FulfillCap, Tune, WorkerCount, WorkerCountSpec};
 pub use watch::LocalEvent;

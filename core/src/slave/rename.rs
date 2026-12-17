@@ -9,7 +9,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
-use crate::storage::DurableOutboundOp;
+use crate::storage::{DurableOutboundOp, PendingRename, RenameEvidence};
 
 use super::local::{DeferredIndexOp, PlannedBatch};
 use super::operations::DirCasBasis;
@@ -99,7 +99,7 @@ impl Slave {
                         .write_batch(|batch| {
                             batch.del_last_synced(&ck, &from)?;
                             batch.clear_hash_unverified_prefix(&ck, &from)?;
-                            batch.remove_pending_delete_prefix(&ck, &from)
+                            batch.cancel_pending_subtree(&ck, &from)
                         })
                         .map_err(SlaveError::index)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
@@ -118,12 +118,10 @@ impl Slave {
                             )?;
                             if to_new.is_dir() {
                                 batch.clear_hash_unverified(&ck, &to)?;
-                                batch.del_pending_outbound(&ck, &to)?;
-                                batch.remove_pending_delete_under_ancestors(&ck, &to, false)
                             } else {
                                 batch.clear_hash_unverified_prefix(&ck, &to)?;
-                                batch.remove_pending_delete_prefix(&ck, &to)
                             }
+                            batch.cancel_pending_for_replacement(&ck, &to, to_new.is_dir())
                         })
                         .map_err(SlaveError::index)?;
                     self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
@@ -140,7 +138,7 @@ impl Slave {
                         .write_batch(|batch| {
                             batch.del_last_synced(&ck, &from)?;
                             batch.clear_hash_unverified_prefix(&ck, &from)?;
-                            batch.remove_pending_delete_prefix(&ck, &from)
+                            batch.cancel_pending_subtree(&ck, &from)
                         })
                         .map_err(SlaveError::index)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
@@ -303,24 +301,19 @@ impl Slave {
         if from_indexed.meta().is_none() {
             if !from_present {
                 let ck = self.checkout(checkout_id)?.id.clone();
-                if let Some(DurableOutboundOp::Rename {
-                    from: stored_from,
-                    to: stored_to,
-                    from_basis,
-                    from_dir_mode,
-                    to_new,
-                }) = self
+                if let Some(DurableOutboundOp::Rename(pending)) = self
                     .store
                     .get_pending_outbound(&ck, &from)
                     .map_err(SlaveError::index)?
                 {
-                    if stored_from == from && stored_to == to {
+                    if pending.from() == &from && pending.to() == &to {
                         if let meta::Collected::Present(live) =
-                            meta::collect_for_rescan_status(&host, Some(&to_new))
+                            meta::collect_for_rescan_status(&host, None)
                                 .map_err(SlaveError::io(&host))?
                         {
-                            if live.kind() == to_new.kind() && live.content() == to_new.content() {
-                                let from_dir = from_dir_mode.map(|mode| {
+                            if pending.evidence().matches_live(&live) {
+                                let from_basis = pending.from_basis();
+                                let from_dir = pending.from_dir_mode().map(|mode| {
                                     (
                                         DirCasBasis {
                                             basis: from_basis,
@@ -419,13 +412,13 @@ impl Slave {
             file_node(&found),
             from_dir,
         );
-        let durable_op = Some(DurableOutboundOp::Rename {
-            from: from.clone(),
-            to: to.clone(),
+        let durable_rename = PendingRename::new(
+            from.clone(),
+            to.clone(),
             from_basis,
-            from_dir_mode: from_prev.is_dir().then(|| from_prev.mode()),
-            to_new: found.clone(),
-        });
+            from_prev.is_dir().then(|| from_prev.mode()),
+            RenameEvidence::from_metadata(&found),
+        );
         batch.push_claim(claim_id);
         batch.push_deferred_index(DeferredIndexOp::Rename {
             checkout_id: checkout_id.into(),
@@ -434,7 +427,7 @@ impl Slave {
             to: to.clone(),
             found: found.clone(),
             from_present,
-            durable_op,
+            durable_rename,
         });
         batch.plan.send.push(ProtocolMessage::Rename {
             transfer_id,

@@ -10,8 +10,8 @@ use crate::path::{CanonicalPath, PathScopes, canonical_to_host, strip_central};
 use crate::protocol::ProtocolMessage;
 use crate::recovery::EpochId;
 use crate::storage::{
-    CheckoutId, DurableDeleteBasis, DurableDeleteEntry, DurableOutboundOp, VerificationBatch,
-    VerificationPolicy, VerificationScopes,
+    CheckoutId, DurableDeleteBasis, DurableOutboundOp, PendingDelete, PendingRename,
+    VerificationBatch, VerificationPolicy, VerificationScopes,
 };
 use crate::watch::LocalEvent;
 
@@ -37,14 +37,14 @@ pub(super) enum DeferredIndexOp {
         to: CanonicalPath,
         found: FileMetadata,
         from_present: bool,
-        durable_op: Option<DurableOutboundOp>,
+        durable_rename: Option<PendingRename>,
     },
     Delete {
         checkout_id: String,
         ck: CheckoutId,
         path: CanonicalPath,
         clear_unverified_only: bool,
-        durable_op: Option<DurableOutboundOp>,
+        durable_deletes: Vec<PendingDelete>,
     },
 }
 
@@ -173,11 +173,11 @@ impl PlannedBatch {
     }
 }
 
-pub(super) fn build_durable_delete_entry(
+pub(super) fn build_pending_delete(
     path: CanonicalPath,
     meta: &FileMetadata,
     last_synced: Option<FileNode>,
-) -> DurableDeleteEntry {
+) -> PendingDelete {
     let basis_node = last_synced.unwrap_or_else(|| file_node(meta));
     let basis = if meta.is_dir() {
         DurableDeleteBasis::Directory {
@@ -187,7 +187,17 @@ pub(super) fn build_durable_delete_entry(
     } else {
         DurableDeleteBasis::Leaf(basis_node)
     };
-    DurableDeleteEntry { path, basis }
+    PendingDelete::new(path, basis)
+}
+
+pub(super) fn sort_pending_deletes_deepest_first(entries: &mut Vec<PendingDelete>) {
+    entries.sort_by(|a, b| {
+        b.path()
+            .depth()
+            .cmp(&a.path().depth())
+            .then_with(|| a.path().cmp(b.path()))
+    });
+    entries.dedup_by(|a, b| a.path() == b.path());
 }
 
 pub(super) fn delete_basis_parts(basis: DurableDeleteBasis) -> (FileNode, Option<DirCasBasis>) {
@@ -745,12 +755,15 @@ impl Slave {
                         index::apply_leaves_in_batch(tx, run_ck, &changes, &[])?;
                         for op in &ops[start..i] {
                             if let DeferredIndexOp::Delete {
-                                durable_op: Some(durable),
-                                ..
+                                durable_deletes, ..
                             } = op
                             {
-                                tx.del_pending_outbound_prefix(run_ck, durable.key_path())?;
-                                tx.put_pending_outbound(run_ck, durable.key_path(), durable)?;
+                                for delete in durable_deletes {
+                                    tx.put_pending_outbound(
+                                        run_ck,
+                                        &DurableOutboundOp::Delete(delete.clone()),
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -769,7 +782,7 @@ impl Slave {
                         from,
                         to,
                         found,
-                        durable_op,
+                        durable_rename,
                         ..
                     } => {
                         let prep = &prepared_renames[rename_idx];
@@ -792,8 +805,11 @@ impl Slave {
                             index::RenameVerification::MarkDestinationFiles,
                             Some(&policy),
                         )?;
-                        if let Some(durable) = durable_op {
-                            tx.put_pending_outbound(ck, durable.key_path(), durable)?;
+                        if let Some(rename) = durable_rename {
+                            tx.put_pending_outbound(
+                                ck,
+                                &DurableOutboundOp::Rename(rename.clone()),
+                            )?;
                         }
                         rename_indexed_ancestors.push((
                             checkout_id.clone(),
@@ -827,10 +843,10 @@ impl Slave {
                     missing_paths.push(path);
                 }
 
-                // Build durable `PENDING_OUTBOUND` deletes for maximal steady-state
-                // missing roots that have a `LAST_SYNCED` basis while `META` is intact.
-                let mut steady_synced_missing: Vec<(&CanonicalPath, &FileMetadata, FileNode)> =
-                    Vec::new();
+                // Build durable individual `PENDING_OUTBOUND` delete rows for
+                // steady-state missing entries that have a `LAST_SYNCED` basis
+                // while `META` is intact.
+                let mut rescan_durable_deletes: Vec<PendingDelete> = Vec::new();
                 for &path in &missing_paths {
                     if self.outbound_mode(&walk.checkout_id, path) != OutboundMode::Steady {
                         continue;
@@ -839,47 +855,11 @@ impl Slave {
                         continue;
                     };
                     if let Some(meta) = indexed.get(path) {
-                        steady_synced_missing.push((path, meta, row.node));
-                    }
-                }
-                steady_synced_missing
-                    .sort_by(|a, b| a.0.depth().cmp(&b.0.depth()).then_with(|| a.0.cmp(b.0)));
-                let mut grouped_deletes: BTreeMap<CanonicalPath, Vec<DurableDeleteEntry>> =
-                    BTreeMap::new();
-                for (path, meta, basis_node) in steady_synced_missing {
-                    let entry = build_durable_delete_entry(path.clone(), meta, Some(basis_node));
-                    let ancestor_root = path
-                        .ancestors()
-                        .find(|anc| grouped_deletes.contains_key(anc));
-                    if let Some(root) = ancestor_root {
-                        grouped_deletes
-                            .get_mut(&root)
-                            .expect("ancestor root present")
-                            .push(entry);
-                    } else {
-                        grouped_deletes.insert(path.clone(), vec![entry]);
-                    }
-                }
-                let mut rescan_durable_ops: Vec<DurableOutboundOp> =
-                    Vec::with_capacity(grouped_deletes.len());
-                for (root, mut entries) in grouped_deletes {
-                    let mut seen: HashSet<CanonicalPath> =
-                        entries.iter().map(|e| e.path.clone()).collect();
-                    for (_, existing) in tx.range_pending_outbound(&walk.ck, &root)? {
-                        if let DurableOutboundOp::Delete {
-                            entries: existing_entries,
-                            ..
-                        } = existing
-                        {
-                            for entry in existing_entries {
-                                if root.covers(&entry.path) && seen.insert(entry.path.clone()) {
-                                    entries.push(entry);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(op) = DurableOutboundOp::delete(root, entries) {
-                        rescan_durable_ops.push(op);
+                        rescan_durable_deletes.push(build_pending_delete(
+                            path.clone(),
+                            meta,
+                            Some(row.node),
+                        ));
                     }
                 }
 
@@ -918,9 +898,8 @@ impl Slave {
                 if !changes.is_empty() {
                     index::apply_leaves_in_batch(tx, &walk.ck, &changes, &[])?;
                 }
-                for op in &rescan_durable_ops {
-                    tx.del_pending_outbound_prefix(&walk.ck, op.key_path())?;
-                    tx.put_pending_outbound(&walk.ck, op.key_path(), op)?;
+                for delete in &rescan_durable_deletes {
+                    tx.put_pending_outbound(&walk.ck, &DurableOutboundOp::Delete(delete.clone()))?;
                 }
                 for path in &prep.absent_unverified {
                     tx.clear_hash_unverified(&walk.ck, path)?;
@@ -1510,33 +1489,18 @@ impl Slave {
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
-    ) -> Result<Vec<DurableDeleteEntry>, SlaveError> {
-        let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-        let mut out = Vec::new();
-        for anc in path.ancestors() {
-            if let Some(DurableOutboundOp::Delete { entries, .. }) = read_txn
-                .get_pending_outbound(ck, &anc)
-                .map_err(SlaveError::index)?
-            {
-                for entry in entries {
-                    if path.covers(&entry.path) {
-                        out.push(entry);
-                    }
-                }
-            }
-        }
-        for (_, op) in read_txn
+    ) -> Result<Vec<PendingDelete>, SlaveError> {
+        let mut out: Vec<PendingDelete> = self
+            .store
             .range_pending_outbound(ck, path)
             .map_err(SlaveError::index)?
-        {
-            if let DurableOutboundOp::Delete { entries, .. } = op {
-                for entry in entries {
-                    if path.covers(&entry.path) {
-                        out.push(entry);
-                    }
-                }
-            }
-        }
+            .into_iter()
+            .filter_map(|(_, op)| match op {
+                DurableOutboundOp::Delete(delete) => Some(delete),
+                DurableOutboundOp::Rename(_) => None,
+            })
+            .collect();
+        sort_pending_deletes_deepest_first(&mut out);
         Ok(out)
     }
 
@@ -1555,26 +1519,26 @@ impl Slave {
                 return Ok(false);
             }
             let ck = self.checkout(checkout_id)?.id.clone();
-            let pending_entries: Vec<DurableDeleteEntry> = self
+            let entries: Vec<PendingDelete> = self
                 .collect_pending_delete_entries(&ck, path)?
                 .into_iter()
-                .filter(|entry| self.outbound_mode(checkout_id, &entry.path) == OutboundMode::Steady)
+                .filter(|entry| {
+                    self.outbound_mode(checkout_id, entry.path()) == OutboundMode::Steady
+                })
                 .collect();
-            let Some(DurableOutboundOp::Delete { entries, .. }) =
-                DurableOutboundOp::delete(path.clone(), pending_entries)
-            else {
+            if entries.is_empty() {
                 return Ok(false);
-            };
+            }
             let mut msgs = Vec::with_capacity(entries.len());
             let mut remaining = HashMap::with_capacity(entries.len());
             for entry in entries {
-                let (basis, dir_basis) = delete_basis_parts(entry.basis);
+                let (basis, dir_basis) = delete_basis_parts(entry.basis());
                 let transfer_id = self.alloc_transfer_id();
-                remaining.insert(transfer_id, (entry.path.clone(), dir_basis));
+                remaining.insert(transfer_id, (entry.path().clone(), dir_basis));
                 msgs.push(ProtocolMessage::Delete {
                     transfer_id,
                     checkout_id: checkout_id.into(),
-                    path: entry.path,
+                    path: entry.path().clone(),
                     basis,
                 });
             }
@@ -1590,7 +1554,7 @@ impl Slave {
                 ck,
                 path: path.clone(),
                 clear_unverified_only: true,
-                durable_op: None,
+                durable_deletes: Vec::new(),
             });
             return Ok(true);
         };
@@ -1604,7 +1568,7 @@ impl Slave {
                     ck,
                     path: path.clone(),
                     clear_unverified_only: false,
-                    durable_op: None,
+                    durable_deletes: Vec::new(),
                 });
                 if policy.can_emit_recovery_delete {
                     let transfer_id = self.alloc_transfer_id();
@@ -1632,7 +1596,7 @@ impl Slave {
                     ck,
                     path: path.clone(),
                     clear_unverified_only: false,
-                    durable_op: None,
+                    durable_deletes: Vec::new(),
                 });
                 return Ok(true);
             }
@@ -1645,52 +1609,44 @@ impl Slave {
             vec![(path.clone(), previous)]
         };
         let mut seen: HashSet<CanonicalPath> = HashSet::with_capacity(meta_entries.len());
-        let mut durable_entries = Vec::with_capacity(meta_entries.len());
+        let mut entries = Vec::with_capacity(meta_entries.len());
         for (entry_path, entry_meta) in meta_entries {
             if self.outbound_mode(checkout_id, &entry_path) != OutboundMode::Steady {
                 continue;
             }
             let last_synced = self.last_synced(checkout_id, &entry_path)?;
             seen.insert(entry_path.clone());
-            durable_entries.push(build_durable_delete_entry(
-                entry_path,
-                &entry_meta,
-                last_synced,
-            ));
+            entries.push(build_pending_delete(entry_path, &entry_meta, last_synced));
         }
         if is_dir {
             for entry in self.collect_pending_delete_entries(&ck, path)? {
-                if self.outbound_mode(checkout_id, &entry.path) == OutboundMode::Steady
-                    && seen.insert(entry.path.clone())
+                if self.outbound_mode(checkout_id, entry.path()) == OutboundMode::Steady
+                    && seen.insert(entry.path().clone())
                 {
-                    durable_entries.push(entry);
+                    entries.push(entry);
                 }
             }
         }
-        let durable_op = DurableOutboundOp::delete(path.clone(), durable_entries);
-        let mut msgs = Vec::new();
-        let mut remaining = HashMap::new();
-        if let Some(DurableOutboundOp::Delete { entries, .. }) = &durable_op {
-            msgs.reserve(entries.len());
-            remaining.reserve(entries.len());
-            for entry in entries {
-                let (basis, dir_basis) = delete_basis_parts(entry.basis);
-                let transfer_id = self.alloc_transfer_id();
-                remaining.insert(transfer_id, (entry.path.clone(), dir_basis));
-                msgs.push(ProtocolMessage::Delete {
-                    transfer_id,
-                    checkout_id: checkout_id.into(),
-                    path: entry.path.clone(),
-                    basis,
-                });
-            }
+        sort_pending_deletes_deepest_first(&mut entries);
+        let mut msgs = Vec::with_capacity(entries.len());
+        let mut remaining = HashMap::with_capacity(entries.len());
+        for entry in &entries {
+            let (basis, dir_basis) = delete_basis_parts(entry.basis());
+            let transfer_id = self.alloc_transfer_id();
+            remaining.insert(transfer_id, (entry.path().clone(), dir_basis));
+            msgs.push(ProtocolMessage::Delete {
+                transfer_id,
+                checkout_id: checkout_id.into(),
+                path: entry.path().clone(),
+                basis,
+            });
         }
         batch.push_deferred_index(DeferredIndexOp::Delete {
             checkout_id: checkout_id.into(),
             ck,
             path: path.clone(),
             clear_unverified_only: false,
-            durable_op,
+            durable_deletes: entries,
         });
         if let Some(claim_id) = self
             .outbound

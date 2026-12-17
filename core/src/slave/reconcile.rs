@@ -12,7 +12,8 @@ use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, DirMetadata, EntryKind, FileMetadata, Inspected};
 use crate::path::{CanonicalPath, EntryName, confine_host, join_central};
 use crate::protocol::ProtocolMessage;
-use crate::rules::{TreeAuthority, WalkAction, decide_under};
+use crate::rules::{LocalReconcileState, TreeAuthority, WalkAction, decide_under};
+use crate::storage::DurableOutboundOp;
 use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
 
 use super::local::{DeferredIndexOp, PlannedBatch};
@@ -888,22 +889,43 @@ impl Slave {
         if policy.source_shielded && authority != TreeAuthority::PushSource {
             return Ok(());
         }
+        let ck = self.checkout(checkout_id)?.id.clone();
         let last_synced = self.last_synced(checkout_id, &child_path)?;
         let local_indexed = self.indexed_meta(checkout_id, &child_path)?;
         let local_meta = local_indexed.meta();
         let local_file = local_meta.map(file_node);
+        let local_state = match local_file {
+            Some(node) => LocalReconcileState::Present(node),
+            None => match self
+                .store
+                .get_pending_outbound(&ck, &child_path)
+                .map_err(SlaveError::index)?
+            {
+                Some(DurableOutboundOp::Delete(_)) => LocalReconcileState::PendingDelete,
+                Some(DurableOutboundOp::Rename(_)) => LocalReconcileState::PendingRename,
+                None => LocalReconcileState::Absent,
+            },
+        };
         match decide_under(
             authority,
             slave_child,
             master_child,
             last_synced,
-            local_file,
+            local_state,
         ) {
             WalkAction::Matched => {}
             WalkAction::Recurse => batch
                 .plan
                 .send
                 .push(dir_list_request(checkout_id, child_path)),
+            WalkAction::ReplayPending => {
+                if local_state == LocalReconcileState::PendingDelete {
+                    let host = self.host_for(checkout_id, &child_path)?;
+                    if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                        self.reconcile_delete_into(checkout_id, &child_path, batch)?;
+                    }
+                }
+            }
             WalkAction::Pull => {
                 if self.crawl.rescanning(checkout_id)
                     && self.rescan_path_unindexed_or_dirty(
@@ -1074,7 +1096,7 @@ impl Slave {
                             ck,
                             path: child_path.clone(),
                             clear_unverified_only: local_meta.is_none(),
-                            durable_op: None,
+                            durable_deletes: Vec::new(),
                         });
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();

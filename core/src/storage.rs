@@ -353,57 +353,177 @@ pub enum DurableDeleteBasis {
     Directory { basis: FileNode, mode: u32 },
 }
 
-/// One path + CAS basis pair inside a durable pending outbound deletion.
+/// Durable pending outbound deletion for a single canonical path.
+///
+/// Stored in `PENDING_OUTBOUND` individually keyed by `(checkout_id, path)`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DurableDeleteEntry {
-    pub path: CanonicalPath,
-    pub basis: DurableDeleteBasis,
+pub struct PendingDelete {
+    path: CanonicalPath,
+    basis: DurableDeleteBasis,
+}
+
+impl PendingDelete {
+    pub fn new(path: CanonicalPath, basis: DurableDeleteBasis) -> Self {
+        Self { path, basis }
+    }
+
+    pub fn path(&self) -> &CanonicalPath {
+        &self.path
+    }
+
+    pub const fn basis(&self) -> DurableDeleteBasis {
+        self.basis
+    }
+}
+
+/// Minimal content-identity evidence captured when a local rename is journaled.
+///
+/// Intentionally NOT a [`FileMetadata`] so it cannot be passed as a stat-cache
+/// hint to filesystem metadata collection.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenameEvidence {
+    kind: EntryKind,
+    content_hash: ContentHash,
+}
+
+impl RenameEvidence {
+    pub fn from_metadata(meta: &FileMetadata) -> Self {
+        Self {
+            kind: meta.kind(),
+            content_hash: meta.content_hash(),
+        }
+    }
+
+    pub const fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
+    pub const fn content_hash(&self) -> ContentHash {
+        self.content_hash
+    }
+
+    pub fn matches_live(&self, live: &FileMetadata) -> bool {
+        live.kind() == self.kind && live.content_hash() == self.content_hash
+    }
+}
+
+/// Durable pending outbound rename keyed by `(checkout_id, from)`.
+///
+/// Construction and deserialization enforce `from != to`, `!from.covers(&to)`,
+/// and `!to.covers(&from)`.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingRename {
+    from: CanonicalPath,
+    to: CanonicalPath,
+    from_basis: FileNode,
+    from_dir_mode: Option<u32>,
+    evidence: RenameEvidence,
+}
+
+impl PendingRename {
+    pub fn new(
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        from_dir_mode: Option<u32>,
+        evidence: RenameEvidence,
+    ) -> Option<Self> {
+        if from == to || from.covers(&to) || to.covers(&from) {
+            return None;
+        }
+        Some(Self {
+            from,
+            to,
+            from_basis,
+            from_dir_mode,
+            evidence,
+        })
+    }
+
+    pub fn from(&self) -> &CanonicalPath {
+        &self.from
+    }
+
+    pub fn to(&self) -> &CanonicalPath {
+        &self.to
+    }
+
+    pub const fn from_basis(&self) -> FileNode {
+        self.from_basis
+    }
+
+    pub const fn from_dir_mode(&self) -> Option<u32> {
+        self.from_dir_mode
+    }
+
+    pub const fn evidence(&self) -> RenameEvidence {
+        self.evidence
+    }
+
+    pub fn as_pending_delete(&self) -> PendingDelete {
+        let basis = match self.from_dir_mode {
+            Some(mode) => DurableDeleteBasis::Directory {
+                basis: self.from_basis,
+                mode,
+            },
+            None => DurableDeleteBasis::Leaf(self.from_basis),
+        };
+        PendingDelete::new(self.from.clone(), basis)
+    }
+}
+
+impl<'de> Deserialize<'de> for PendingRename {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawPendingRename {
+            from: CanonicalPath,
+            to: CanonicalPath,
+            from_basis: FileNode,
+            from_dir_mode: Option<u32>,
+            evidence: RenameEvidence,
+        }
+
+        let raw = RawPendingRename::deserialize(deserializer)?;
+        Self::new(
+            raw.from,
+            raw.to,
+            raw.from_basis,
+            raw.from_dir_mode,
+            raw.evidence,
+        )
+        .ok_or_else(|| {
+            serde::de::Error::custom(
+                "invalid PendingRename: `from` and `to` must be distinct and non-overlapping",
+            )
+        })
+    }
 }
 
 /// Durable representation of an outbound delete or rename whose local index
 /// mutation has been committed and whose remote CAS settlement is still pending.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DurableOutboundOp {
-    Delete {
-        root: CanonicalPath,
-        /// Non-empty, deepest-first (descendants before parent) list of
-        /// deletion entries preserving every CAS basis and directory mode.
-        entries: Vec<DurableDeleteEntry>,
-    },
-    Rename {
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_basis: FileNode,
-        from_dir_mode: Option<u32>,
-        to_new: FileMetadata,
-    },
+    Delete(PendingDelete),
+    Rename(PendingRename),
 }
 
 impl DurableOutboundOp {
-    /// Construct a validated `Delete` operation: filters entries to those
-    /// covered by `root`, returns `None` when no entries remain, sorts entries
-    /// strictly deepest-first (then lexicographically by path), and deduplicates
-    /// identical entry paths.
-    pub fn delete(root: CanonicalPath, mut entries: Vec<DurableDeleteEntry>) -> Option<Self> {
-        entries.retain(|entry| root.covers(&entry.path));
-        if entries.is_empty() {
-            return None;
-        }
-        entries.sort_by(|a, b| {
-            b.path
-                .depth()
-                .cmp(&a.path.depth())
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        entries.dedup_by(|a, b| a.path == b.path);
-        Some(Self::Delete { root, entries })
-    }
-
     pub fn key_path(&self) -> &CanonicalPath {
         match self {
-            Self::Delete { root, .. } => root,
-            Self::Rename { from, .. } => from,
+            Self::Delete(delete) => delete.path(),
+            Self::Rename(rename) => rename.from(),
         }
+    }
+
+    pub const fn is_delete(&self) -> bool {
+        matches!(self, Self::Delete(_))
+    }
+
+    pub const fn is_rename(&self) -> bool {
+        matches!(self, Self::Rename(_))
     }
 }
 
@@ -1092,34 +1212,17 @@ impl RedbStorage {
     pub fn put_pending_outbound(
         &self,
         ck: &CheckoutId,
-        key_path: &CanonicalPath,
         op: &DurableOutboundOp,
     ) -> Result<(), RedbStoreError> {
-        self.write_batch(|batch| batch.put_pending_outbound(ck, key_path, op))
+        self.write_batch(|batch| batch.put_pending_outbound(ck, op))
     }
 
     pub fn get_pending_outbound(
         &self,
         ck: &CheckoutId,
-        key_path: &CanonicalPath,
+        path: &CanonicalPath,
     ) -> Result<Option<DurableOutboundOp>, RedbStoreError> {
-        self.begin_read()?.get_pending_outbound(ck, key_path)
-    }
-
-    pub fn del_pending_outbound(
-        &self,
-        ck: &CheckoutId,
-        key_path: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        self.write_batch(|batch| batch.del_pending_outbound(ck, key_path))
-    }
-
-    pub fn del_pending_outbound_prefix(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        self.write_batch(|batch| batch.del_pending_outbound_prefix(ck, prefix))
+        self.begin_read()?.get_pending_outbound(ck, path)
     }
 
     pub fn list_pending_outbound(
@@ -1137,69 +1240,64 @@ impl RedbStorage {
         self.begin_read()?.range_pending_outbound(ck, prefix)
     }
 
-    /// Remove one settled path from a persisted `DurableOutboundOp::Delete` row
-    /// at `(ck, root)`, deleting the row when its entry list becomes empty.
-    /// Short-circuits with 0 write transactions if no matching delete entry exists.
-    pub fn remove_pending_delete_entry(
+    /// Settle a pending delete at `(ck, path)` if and only if the stored row is
+    /// `DurableOutboundOp::Delete(_)`. Short-circuits with 0 write transactions
+    /// when absent or when a different op kind occupies `(ck, path)`.
+    pub fn settle_pending_delete_if_present(
         &self,
         ck: &CheckoutId,
-        root: &CanonicalPath,
-        settled_path: &CanonicalPath,
+        path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        let needs_update = matches!(
-            self.get_pending_outbound(ck, root)?,
-            Some(DurableOutboundOp::Delete { entries, .. })
-                if entries.iter().any(|entry| &entry.path == settled_path)
-        );
-        if !needs_update {
+        if !matches!(
+            self.get_pending_outbound(ck, path)?,
+            Some(DurableOutboundOp::Delete(_))
+        ) {
             return Ok(());
         }
-        self.write_batch(|batch| batch.remove_pending_delete_entry(ck, root, settled_path))
+        self.write_batch(|batch| batch.settle_pending_delete(ck, path))
     }
 
-    /// Remove `settled_path` from any persisted `DurableOutboundOp::Delete` row
-    /// at `(ck, settled_path)` or any ancestor of `settled_path`, deleting any
-    /// row whose entry list becomes empty. Short-circuits with 0 write
-    /// transactions when no matching delete entry exists.
-    pub fn remove_pending_delete_path(
+    /// Settle a pending rename at `(ck, from)` if and only if the stored row is
+    /// `DurableOutboundOp::Rename(_)`. Short-circuits with 0 write transactions
+    /// when absent or when a different op kind occupies `(ck, from)`.
+    pub fn settle_pending_rename_if_present(
         &self,
         ck: &CheckoutId,
-        settled_path: &CanonicalPath,
+        from: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        let read_txn = self.begin_read()?;
-        let mut roots = Vec::new();
-        for cand in std::iter::once(settled_path.clone()).chain(settled_path.ancestors()) {
-            if matches!(
-                read_txn.get_pending_outbound(ck, &cand)?,
-                Some(DurableOutboundOp::Delete { entries, .. })
-                    if entries.iter().any(|entry| &entry.path == settled_path)
-            ) {
-                roots.push(cand);
-            }
-        }
-        drop(read_txn);
-        if roots.is_empty() {
+        if !matches!(
+            self.get_pending_outbound(ck, from)?,
+            Some(DurableOutboundOp::Rename(_))
+        ) {
             return Ok(());
         }
-        self.write_batch(|batch| {
-            for root in &roots {
-                batch.remove_pending_delete_entry(ck, root, settled_path)?;
-            }
-            Ok(())
-        })
+        self.write_batch(|batch| batch.settle_pending_rename(ck, from))
     }
 
-    /// Delete `(ck, key_path)` from `PENDING_OUTBOUND` if present,
+    /// Remove the exact `(ck, path)` row from `PENDING_OUTBOUND` if present,
     /// short-circuiting with 0 write transactions when absent.
-    pub fn clear_pending_outbound_if_present(
+    pub fn cancel_pending_exact_if_present(
         &self,
         ck: &CheckoutId,
-        key_path: &CanonicalPath,
+        path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        if self.get_pending_outbound(ck, key_path)?.is_none() {
+        if self.get_pending_outbound(ck, path)?.is_none() {
             return Ok(());
         }
-        self.write_batch(|batch| batch.del_pending_outbound(ck, key_path))
+        self.write_batch(|batch| batch.cancel_pending_exact(ck, path))
+    }
+
+    /// Remove every `PENDING_OUTBOUND` row at or below `(ck, prefix)` if any
+    /// exists, short-circuiting with 0 write transactions when the prefix is empty.
+    pub fn cancel_pending_subtree_if_present(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        if !self.begin_read()?.has_pending_outbound_under(ck, prefix)? {
+            return Ok(());
+        }
+        self.write_batch(|batch| batch.cancel_pending_subtree(ck, prefix))
     }
 
     pub fn begin_write(&self) -> Result<RedbWriteTxn, RedbStoreError> {
@@ -1930,12 +2028,12 @@ impl RedbReadTxn {
     pub fn get_pending_outbound(
         &self,
         ck: &CheckoutId,
-        key_path: &CanonicalPath,
+        path: &CanonicalPath,
     ) -> Result<Option<DurableOutboundOp>, RedbStoreError> {
         let Some(table) = self.pending_outbound_table()? else {
             return Ok(None);
         };
-        get_row_from_table(table, ck, key_path, decode_bincode)
+        get_row_from_table(table, ck, path, decode_bincode)
     }
 
     pub fn list_pending_outbound(
@@ -1967,6 +2065,17 @@ impl RedbReadTxn {
             return Ok(Vec::new());
         };
         collect_prefix(table, ck, prefix, decode_bincode)
+    }
+
+    pub fn has_pending_outbound_under(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        let Some(table) = self.pending_outbound_table()? else {
+            return Ok(false);
+        };
+        has_any_in_prefix(table, ck, prefix)
     }
 }
 
@@ -2400,38 +2509,23 @@ impl<'txn> RedbWriteBatch<'txn> {
         }
     }
 
+    /// Write `op` into `PENDING_OUTBOUND`, deriving the storage key exclusively
+    /// from `op.key_path()`.
     pub fn put_pending_outbound(
         &mut self,
         ck: &CheckoutId,
-        key_path: &CanonicalPath,
         op: &DurableOutboundOp,
     ) -> Result<(), RedbStoreError> {
         let encoded = encode_bincode(op)?;
-        put_row(self.pending_outbound_table()?, ck, key_path, &encoded)
+        put_row(self.pending_outbound_table()?, ck, op.key_path(), &encoded)
     }
 
     pub fn get_pending_outbound(
         &mut self,
         ck: &CheckoutId,
-        key_path: &CanonicalPath,
+        path: &CanonicalPath,
     ) -> Result<Option<DurableOutboundOp>, RedbStoreError> {
-        get_row_from_table(self.pending_outbound_table()?, ck, key_path, decode_bincode)
-    }
-
-    pub fn del_pending_outbound(
-        &mut self,
-        ck: &CheckoutId,
-        key_path: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        remove_key(self.pending_outbound_table()?, ck, key_path)
-    }
-
-    pub fn del_pending_outbound_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        delete_interest_prefix(self.pending_outbound_table()?, ck, prefix)
+        get_row_from_table(self.pending_outbound_table()?, ck, path, decode_bincode)
     }
 
     pub fn range_pending_outbound(
@@ -2442,97 +2536,69 @@ impl<'txn> RedbWriteBatch<'txn> {
         collect_prefix(self.pending_outbound_table()?, ck, prefix, decode_bincode)
     }
 
-    pub fn remove_pending_delete_entry(
+    /// Remove ONLY the single row at `(ck, path)`.
+    pub fn cancel_pending_exact(
         &mut self,
         ck: &CheckoutId,
-        root: &CanonicalPath,
-        settled_path: &CanonicalPath,
+        path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        let Some(DurableOutboundOp::Delete {
-            root: stored_root,
-            mut entries,
-        }) = self.get_pending_outbound(ck, root)?
-        else {
-            return Ok(());
-        };
-        let before = entries.len();
-        entries.retain(|entry| &entry.path != settled_path);
-        if entries.len() == before {
-            return Ok(());
-        }
-        if entries.is_empty() {
-            self.del_pending_outbound(ck, root)
+        remove_key(self.pending_outbound_table()?, ck, path)
+    }
+
+    /// Remove every `PENDING_OUTBOUND` row at or below `(ck, prefix)`.
+    pub fn cancel_pending_subtree(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        delete_interest_prefix(self.pending_outbound_table()?, ck, prefix)
+    }
+
+    /// Unified cancellation when `path` is replaced by a live entry:
+    /// - A directory cancels ONLY exact `(ck, path)` so pending deletions of
+    ///   former children under `path/**` survive directory recreation.
+    /// - A non-directory cancels `(ck, path)` and the entire `path/**` subtree.
+    pub fn cancel_pending_for_replacement(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        is_dir: bool,
+    ) -> Result<(), RedbStoreError> {
+        if is_dir {
+            self.cancel_pending_exact(ck, path)
         } else {
-            self.put_pending_outbound(
-                ck,
-                root,
-                &DurableOutboundOp::Delete {
-                    root: stored_root,
-                    entries,
-                },
-            )
+            self.cancel_pending_subtree(ck, path)
         }
     }
 
-    /// Remove `settled_path` from any `DurableOutboundOp::Delete` row at
-    /// `(ck, settled_path)` or any ancestor of `settled_path`, deleting any row
-    /// whose entry list becomes empty.
-    pub fn remove_pending_delete_path(
+    /// Remove `(ck, path)` ONLY if it currently holds `DurableOutboundOp::Delete(_)`.
+    pub fn settle_pending_delete(
         &mut self,
         ck: &CheckoutId,
-        settled_path: &CanonicalPath,
+        path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        self.remove_pending_delete_entry(ck, settled_path, settled_path)?;
-        for anc in settled_path.ancestors() {
-            self.remove_pending_delete_entry(ck, &anc, settled_path)?;
+        if matches!(
+            self.get_pending_outbound(ck, path)?,
+            Some(DurableOutboundOp::Delete(_))
+        ) {
+            self.cancel_pending_exact(ck, path)?;
         }
         Ok(())
     }
 
-    /// Strip entries matching `prefix` from any `DurableOutboundOp::Delete` row
-    /// stored at a strict ancestor of `prefix`. When `recursive` is true, strips
-    /// every entry covered by `prefix`; otherwise strips only exact `prefix`.
-    pub fn remove_pending_delete_under_ancestors(
+    /// Remove `(ck, from)` ONLY if it currently holds `DurableOutboundOp::Rename(_)`.
+    pub fn settle_pending_rename(
         &mut self,
         ck: &CheckoutId,
-        prefix: &CanonicalPath,
-        recursive: bool,
+        from: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        for anc in prefix.ancestors() {
-            let Some(DurableOutboundOp::Delete { root, mut entries }) =
-                self.get_pending_outbound(ck, &anc)?
-            else {
-                continue;
-            };
-            let before = entries.len();
-            entries.retain(|entry| {
-                if recursive {
-                    !prefix.covers(&entry.path)
-                } else {
-                    &entry.path != prefix
-                }
-            });
-            if entries.len() == before {
-                continue;
-            }
-            if entries.is_empty() {
-                self.del_pending_outbound(ck, &anc)?;
-            } else {
-                self.put_pending_outbound(ck, &anc, &DurableOutboundOp::Delete { root, entries })?;
-            }
+        if matches!(
+            self.get_pending_outbound(ck, from)?,
+            Some(DurableOutboundOp::Rename(_))
+        ) {
+            self.cancel_pending_exact(ck, from)?;
         }
         Ok(())
-    }
-
-    /// Delete every `PENDING_OUTBOUND` row at or below `prefix` and strip all
-    /// entries covered by `prefix` from any ancestor `Delete` rows.
-    pub fn remove_pending_delete_prefix(
-        &mut self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        self.del_pending_outbound_prefix(ck, prefix)?;
-        self.remove_pending_delete_under_ancestors(ck, prefix, true)
     }
 
     /// Drop everything at or below `prefix` from all per-path index tables.
@@ -2545,7 +2611,7 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_dir_prefix(ck, prefix)?;
         self.del_last_synced_prefix(ck, prefix)?;
         self.clear_hash_unverified_prefix(ck, prefix)?;
-        self.remove_pending_delete_prefix(ck, prefix)
+        self.cancel_pending_subtree(ck, prefix)
     }
 
     /// Drop one path from all per-path index tables.
@@ -2558,7 +2624,7 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_dir_node(ck, path)?;
         self.del_last_synced(ck, path)?;
         self.clear_hash_unverified(ck, path)?;
-        self.del_pending_outbound(ck, path)
+        self.cancel_pending_exact(ck, path)
     }
 
     pub fn put_committed_mutation(&mut self, id: MutationId) -> Result<(), RedbStoreError> {
@@ -3238,6 +3304,27 @@ fn delete_children_prefix(
     let (desc_start, desc_end) = descendant_range(ck, prefix);
     table.retain_in(desc_start.as_slice()..desc_end.as_slice(), |_, _| false)?;
     Ok(())
+}
+
+fn has_any_in_prefix<T>(
+    table: &T,
+    ck: &CheckoutId,
+    prefix: &CanonicalPath,
+) -> Result<bool, RedbStoreError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    if prefix.as_str() != "/" && table.get(storage_key(ck, prefix).as_slice())?.is_some() {
+        return Ok(true);
+    }
+    let (start, end) = descendant_range(ck, prefix);
+    for item in table.range(start.as_slice()..end.as_slice())? {
+        let (key, _) = item?;
+        if path_from_key(ck, key.value()).is_some_and(|path| prefix.covers(&path)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn for_each_in_prefix<T>(
@@ -5798,5 +5885,172 @@ mod prefix_keys {
         assert!(scoped_policy.allows_subtree(&p("/src/other")));
         assert!(scoped_policy.allows_entry(&p("/src/other/x")));
         assert!(scoped_policy.allows_entry(&p("/src/other/.arborsync-tmp")));
+    }
+
+    #[test]
+    fn pending_rename_enforces_disjoint_paths_on_construction_and_deserialization() {
+        let f1 = meta(1);
+        let f2 = meta(2);
+        let d = FileMetadata::directory(10, 0o040755);
+        let evidence = RenameEvidence::from_metadata(&f1);
+        assert_eq!(evidence.kind(), EntryKind::File);
+        assert_eq!(evidence.content_hash(), f1.content_hash());
+        assert!(evidence.matches_live(&f1));
+        assert!(!evidence.matches_live(&f2));
+        assert!(!evidence.matches_live(&d));
+
+        // Invalid constructions: equal, ancestor->descendant, descendant->ancestor.
+        for (from, to) in [
+            (p("/src/a"), p("/src/a")),
+            (p("/src/dir"), p("/src/dir/sub")),
+            (p("/src/dir/sub"), p("/src/dir")),
+        ] {
+            assert!(
+                PendingRename::new(from.clone(), to.clone(), file_node(&f1), None, evidence)
+                    .is_none(),
+                "expected None for invalid rename {from:?} -> {to:?}"
+            );
+
+            // Wire payload with identical bincode layout must also fail deserialization.
+            #[derive(Serialize)]
+            struct BadRename {
+                from: CanonicalPath,
+                to: CanonicalPath,
+                from_basis: FileNode,
+                from_dir_mode: Option<u32>,
+                evidence: RenameEvidence,
+            }
+            let bytes = encode_bincode(&BadRename {
+                from,
+                to,
+                from_basis: file_node(&f1),
+                from_dir_mode: None,
+                evidence,
+            })
+            .unwrap();
+            assert!(
+                decode_bincode::<PendingRename>(&bytes).is_err(),
+                "deserialization must reject invalid PendingRename"
+            );
+        }
+
+        // Valid rename round-trips through bincode and converts cleanly to PendingDelete.
+        let file_rename =
+            PendingRename::new(p("/src/old"), p("/src/new"), file_node(&f1), None, evidence)
+                .unwrap();
+        let bytes = encode_bincode(&file_rename).unwrap();
+        assert_eq!(decode_bincode::<PendingRename>(&bytes).unwrap(), file_rename);
+        assert_eq!(
+            file_rename.as_pending_delete(),
+            PendingDelete::new(p("/src/old"), DurableDeleteBasis::Leaf(file_node(&f1)))
+        );
+
+        let dir_rename = PendingRename::new(
+            p("/src/old_dir"),
+            p("/src/new_dir"),
+            file_node(&d),
+            Some(0o040755),
+            RenameEvidence::from_metadata(&d),
+        )
+        .unwrap();
+        assert_eq!(
+            dir_rename.as_pending_delete(),
+            PendingDelete::new(
+                p("/src/old_dir"),
+                DurableDeleteBasis::Directory {
+                    basis: file_node(&d),
+                    mode: 0o040755,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn pending_outbound_normalized_keying_replacement_and_settlement() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        let f2 = meta(2);
+        let d = FileMetadata::directory(10, 0o040755);
+
+        let dir_del = DurableOutboundOp::Delete(PendingDelete::new(
+            p("/src/d"),
+            DurableDeleteBasis::Directory {
+                basis: file_node(&d),
+                mode: 0o040755,
+            },
+        ));
+        let child_a_del = DurableOutboundOp::Delete(PendingDelete::new(
+            p("/src/d/a"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        let child_b_del = DurableOutboundOp::Delete(PendingDelete::new(
+            p("/src/d/b"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
+        let rename_op = DurableOutboundOp::Rename(
+            PendingRename::new(
+                p("/src/old"),
+                p("/src/new"),
+                file_node(&f1),
+                None,
+                RenameEvidence::from_metadata(&f1),
+            )
+            .unwrap(),
+        );
+
+        // `put_pending_outbound` derives the key exclusively from `op.key_path()`.
+        store
+            .write_batch(|batch| {
+                batch.put_pending_outbound(&ck, &dir_del)?;
+                batch.put_pending_outbound(&ck, &child_a_del)?;
+                batch.put_pending_outbound(&ck, &child_b_del)?;
+                batch.put_pending_outbound(&ck, &rename_op)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d")).unwrap(), Some(dir_del.clone()));
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d/a")).unwrap(), Some(child_a_del.clone()));
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d/b")).unwrap(), Some(child_b_del.clone()));
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/old")).unwrap(), Some(rename_op.clone()));
+
+        // Short-circuit checks: wrong op kind or absent path takes 0 write txns.
+        store.reset_write_txn_count();
+        store.settle_pending_delete_if_present(&ck, &p("/src/missing")).unwrap();
+        store.settle_pending_delete_if_present(&ck, &p("/src/old")).unwrap();
+        store.settle_pending_rename_if_present(&ck, &p("/src/d/a")).unwrap();
+        store.cancel_pending_exact_if_present(&ck, &p("/src/missing")).unwrap();
+        store.cancel_pending_subtree_if_present(&ck, &p("/src/missing")).unwrap();
+        assert_eq!(store.write_txn_count(), 0);
+        // Existing rows untouched.
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/old")).unwrap(), Some(rename_op.clone()));
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d/a")).unwrap(), Some(child_a_del.clone()));
+
+        // Settling `/src/d/a` removes ONLY `/src/d/a` without touching `/src/d` or `/src/d/b`.
+        store.settle_pending_delete_if_present(&ck, &p("/src/d/a")).unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d/a")).unwrap(), None);
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d")).unwrap(), Some(dir_del.clone()));
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d/b")).unwrap(), Some(child_b_del.clone()));
+
+        // Replacing `/src/d` with a directory cancels ONLY `/src/d`, preserving `/src/d/b`.
+        store
+            .write_batch(|batch| batch.cancel_pending_for_replacement(&ck, &p("/src/d"), true))
+            .unwrap();
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d")).unwrap(), None);
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d/b")).unwrap(), Some(child_b_del.clone()));
+
+        // Replacing `/src/d` with a file cancels `/src/d` AND the entire `/src/d/**` subtree.
+        store.put_pending_outbound(&ck, &dir_del).unwrap();
+        store
+            .write_batch(|batch| batch.cancel_pending_for_replacement(&ck, &p("/src/d"), false))
+            .unwrap();
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d")).unwrap(), None);
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d/b")).unwrap(), None);
+        // Unrelated rename still intact; settling rename clears it in 1 write txn.
+        store.reset_write_txn_count();
+        store.settle_pending_rename_if_present(&ck, &p("/src/old")).unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
     }
 }

@@ -1130,12 +1130,10 @@ impl Slave {
                             )?;
                             if new.is_dir() {
                                 batch.clear_hash_unverified(&ck, &path)?;
-                                batch.del_pending_outbound(&ck, &path)?;
-                                batch.remove_pending_delete_under_ancestors(&ck, &path, false)
                             } else {
                                 batch.clear_hash_unverified_prefix(&ck, &path)?;
-                                batch.remove_pending_delete_prefix(&ck, &path)
                             }
+                            batch.cancel_pending_for_replacement(&ck, &path, new.is_dir())
                         })
                         .map_err(SlaveError::index)?;
                     self.invalidate_hash_for_write(&checkout_id, &path, new.is_dir());
@@ -1282,7 +1280,7 @@ impl Slave {
                     .write_batch(|batch| {
                         batch.del_last_synced(&ck, &path)?;
                         batch.clear_hash_unverified_prefix(&ck, &path)?;
-                        batch.remove_pending_delete_prefix(&ck, &path)?;
+                        batch.cancel_pending_subtree(&ck, &path)?;
                         if let Some(id) = mutation_id {
                             batch.put_committed_mutation(id)?;
                         }
@@ -1366,7 +1364,7 @@ impl Slave {
                         self.store
                             .write_batch(|batch| {
                                 batch.del_last_synced(&ck, &from)?;
-                                batch.del_pending_outbound(&ck, &from)?;
+                                batch.settle_pending_rename(&ck, &from)?;
                                 if let Some(accepted) = node {
                                     batch.put_last_synced(&ck, &to, accepted, to_content)?;
                                 }
@@ -1386,7 +1384,7 @@ impl Slave {
                         self.store
                             .write_batch(|batch| {
                                 batch.del_last_synced(&ck, &path)?;
-                                batch.remove_pending_delete_path(&ck, &path)
+                                batch.settle_pending_delete(&ck, &path)
                             })
                             .map_err(SlaveError::index)?;
                     }
@@ -1550,7 +1548,7 @@ impl Slave {
                 }
                 let ck = self.checkout(&checkout_id)?.id.clone();
                 self.store
-                    .clear_pending_outbound_if_present(&ck, from)
+                    .settle_pending_rename_if_present(&ck, from)
                     .map_err(SlaveError::index)?;
                 match self.undo_rename_disk(&checkout_id, from, to) {
                     Ok(true) => {
@@ -1639,7 +1637,7 @@ impl Slave {
                 }
                 let ck = self.checkout(&checkout_id)?.id.clone();
                 self.store
-                    .remove_pending_delete_path(&ck, &target_path)
+                    .settle_pending_delete_if_present(&ck, &target_path)
                     .map_err(SlaveError::index)?;
                 if current.is_none() {
                     let host = self.host_for(&checkout_id, &target_path)?;

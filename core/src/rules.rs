@@ -172,6 +172,25 @@ pub fn should_retry_dir_mtime_cas(
 // 3. Merkle tree reconciliation walk decisions
 // ---------------------------------------------------------------------------
 
+/// Local reconciliation state for a child path, combining the live index and
+/// the durable `PENDING_OUTBOUND` journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalReconcileState {
+    Absent,
+    Present(FileNode),
+    PendingDelete,
+    PendingRename,
+}
+
+impl LocalReconcileState {
+    pub const fn present_node(self) -> Option<FileNode> {
+        match self {
+            Self::Present(node) => Some(node),
+            Self::Absent | Self::PendingDelete | Self::PendingRename => None,
+        }
+    }
+}
+
 /// Action taken for one child name while merging a local directory against a
 /// master `DirListResponse` page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +200,9 @@ pub enum WalkAction {
     Pull,
     AnnounceCreate,
     AnnounceCas,
+    /// Master still has this child while the local index has a durable pending
+    /// outbound delete or rename for it under `TreeAuthority::Steady`.
+    ReplayPending,
     /// Slave-only under a restore epoch. Steady reconcile still announces that path.
     DropLocal,
     /// Authoritative source slave pushes its version (create or force-replace on master).
@@ -204,17 +226,18 @@ pub fn decide_under(
     slave: Option<&DirChild>,
     master: Option<&DirChild>,
     last_synced: Option<FileNode>,
-    local_node: Option<FileNode>,
+    local: LocalReconcileState,
 ) -> WalkAction {
     match authority {
-        TreeAuthority::Steady => decide_child(slave, master, last_synced, local_node),
+        TreeAuthority::Steady => decide_child(slave, master, last_synced, local),
         TreeAuthority::Restore => match (child_key(slave), child_key(master)) {
             (Some(_), None) => WalkAction::DropLocal,
+            (None, Some(_)) => WalkAction::Pull,
             (Some((EntryKind::Dir, lh)), Some((EntryKind::Dir, rh))) if lh != rh => {
                 WalkAction::Recurse
             }
             (Some(l), Some(r)) if l != r => WalkAction::Pull,
-            _ => decide_child(slave, master, last_synced, local_node),
+            _ => decide_child(slave, master, last_synced, local),
         },
         TreeAuthority::PushSource => match (child_key(slave), child_key(master)) {
             (None, None) => WalkAction::Matched,
@@ -231,13 +254,19 @@ pub fn decide_child(
     slave: Option<&DirChild>,
     master: Option<&DirChild>,
     last_synced: Option<FileNode>,
-    local_node: Option<FileNode>,
+    local: LocalReconcileState,
 ) -> WalkAction {
+    let local_node = local.present_node();
     match (child_key(slave), child_key(master)) {
         (None, None) => WalkAction::Matched,
         (Some(l), Some(r)) if l == r => WalkAction::Matched,
         (Some((EntryKind::Dir, _)), Some((EntryKind::Dir, _))) => WalkAction::Recurse,
-        (None, Some(_)) => WalkAction::Pull,
+        (None, Some(_)) => match local {
+            LocalReconcileState::PendingDelete | LocalReconcileState::PendingRename => {
+                WalkAction::ReplayPending
+            }
+            LocalReconcileState::Absent | LocalReconcileState::Present(_) => WalkAction::Pull,
+        },
         (Some(_), None) => match last_synced {
             Some(_) if local_node != last_synced => WalkAction::AnnounceCas,
             _ => WalkAction::AnnounceCreate,

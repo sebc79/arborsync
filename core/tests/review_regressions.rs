@@ -15792,18 +15792,21 @@ fn directory_delete_persists_across_reopen_and_recovers_full_subtree() {
         assert!(a.meta("src", &p("/src/d")).unwrap().is_none());
         assert!(a.meta("src", &p("/src/d/x")).unwrap().is_none());
         match store.get_pending_outbound(&ck, &p("/src/d")).unwrap() {
-            Some(DurableOutboundOp::Delete { root, entries }) => {
-                assert_eq!(root, p("/src/d"));
-                assert_eq!(entries.len(), 2);
-                assert_eq!(entries[0].path, p("/src/d/x"));
-                assert!(matches!(entries[0].basis, DurableDeleteBasis::Leaf(_)));
-                assert_eq!(entries[1].path, p("/src/d"));
+            Some(DurableOutboundOp::Delete(dir_delete)) => {
+                assert_eq!(dir_delete.path(), &p("/src/d"));
                 assert!(matches!(
-                    entries[1].basis,
+                    dir_delete.basis(),
                     DurableDeleteBasis::Directory { .. }
                 ));
             }
-            other => panic!("expected persisted DurableOutboundOp::Delete, got {other:?}"),
+            other => panic!("expected persisted dir PendingDelete, got {other:?}"),
+        }
+        match store.get_pending_outbound(&ck, &p("/src/d/x")).unwrap() {
+            Some(DurableOutboundOp::Delete(child_delete)) => {
+                assert_eq!(child_delete.path(), &p("/src/d/x"));
+                assert!(matches!(child_delete.basis(), DurableDeleteBasis::Leaf(_)));
+            }
+            other => panic!("expected persisted child PendingDelete, got {other:?}"),
         }
     }
 

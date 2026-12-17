@@ -539,7 +539,7 @@ mod tests {
 
     use super::*;
     use crate::merkle::DirChild;
-    use crate::rules::{WalkAction, decide_child};
+    use crate::rules::{LocalReconcileState, WalkAction, decide_child};
     use crate::storage::RedbStorage;
     use crate::test_support::name;
 
@@ -674,7 +674,12 @@ mod tests {
             node,
         };
         assert_eq!(
-            decide_child(Some(&slave), None, Some(node), Some(node)),
+            decide_child(
+                Some(&slave),
+                None,
+                Some(node),
+                LocalReconcileState::Present(node),
+            ),
             WalkAction::AnnounceCreate
         );
         assert_eq!(fs::read(&central_file).unwrap(), b"same");
@@ -717,7 +722,12 @@ mod tests {
             node: old_node,
         };
         assert_eq!(
-            decide_child(Some(&local), Some(&master), Some(new_node), Some(new_node)),
+            decide_child(
+                Some(&local),
+                Some(&master),
+                Some(new_node),
+                LocalReconcileState::Present(new_node),
+            ),
             WalkAction::Pull
         );
         let extra = meta::collect_from_path(&central.join("src/extra.txt"))
@@ -729,7 +739,7 @@ mod tests {
             node: extra_node,
         };
         assert_eq!(
-            decide_child(None, Some(&extra_child), None, None),
+            decide_child(None, Some(&extra_child), None, LocalReconcileState::Absent),
             WalkAction::Pull
         );
         assert_eq!(fs::read(&central_keep).unwrap(), b"old");

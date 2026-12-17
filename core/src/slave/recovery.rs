@@ -874,7 +874,7 @@ impl Slave {
         };
         self.store
             .write_batch(|batch| {
-                batch.remove_pending_delete_prefix(ck, prefix)?;
+                batch.cancel_pending_subtree(ck, prefix)?;
                 for (path, meta) in &entries {
                     if overwrite_all || !existing.contains(path) {
                         batch.put_last_synced(
