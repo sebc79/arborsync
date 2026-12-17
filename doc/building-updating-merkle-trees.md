@@ -38,10 +38,11 @@ DirNode  = BLAKE3(concat(entries))
 
 | Key | Value |
 |---|---|
-| `(checkout_id, path)` in `meta` | `FileMetadata` (`File \| Dir \| Symlink`, schema v2) |
+| `(checkout_id, path)` in `meta` | `FileMetadata` (`File \| Dir \| Symlink`, schema v3) |
 | `(checkout_id, dir path)` in `dir_nodes` | `DirNode` (32 bytes) |
 | `(checkout_id, parent dir, child name)` in `children` | `u8 kind \|\| 32-byte child FileNode/DirNode` |
 | `(checkout_id, path)` in `last_synced` | last agreed `FileNode` (32 bytes) or `FileNode \|\| content_hash` (64 bytes), including directories |
+| `(checkout_id, path)` in `pending_outbound` | normalized individual `DurableOutboundOp` (`PendingDelete` or validated `PendingRename` with `RenameEvidence`), settled in O(log N) per row |
 
 Master uses `checkout_id = ""`. Cache **every** directory node, not a handful of “important” subtrees. The subtree root of a checkout is `dir_nodes[central]` (or the file’s `FileNode` if `central` names a file).
 
@@ -78,7 +79,7 @@ Given roots `A` and `B` for the same canonical directory path:
   - both present, hashes differ, both dirs → recurse;
   - both present, hashes differ, both files/symlinks → 3-way using `last_synced` (`spec.md` §10).
 
-This is the entire “difference narrowing” protocol (`rules::decide_under`, `rules::decide_child`, and `rules::roots_match_for_checkout` in `core/src/rules.rs`). Direct child lists are read straight from the `children` table with cursor pagination (`list_children_page`). There is no Merkle inclusion proof and no `proof: Vec<u8>` field.
+This is the entire “difference narrowing” protocol (`rules::decide_under`, `rules::decide_child` over typed `LocalReconcileState::{Absent, Present(FileNode), PendingDelete, PendingRename}` → `WalkAction::ReplayPending` for unsettled steady-state local deletes/renames, and `rules::roots_match_for_checkout` in `core/src/rules.rs`). Direct child lists are read straight from the `children` table with cursor pagination (`list_children_page`). There is no Merkle inclusion proof and no `proof: Vec<u8>` field.
 
 Complexity is O(directory entries touched + size of the symmetric difference), not O(log n) in the total file count. That is the correct bound for a path tree.
 

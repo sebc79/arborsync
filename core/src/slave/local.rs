@@ -20,6 +20,23 @@ use super::outbound::{DirtyMode, PersistedCoverage, StageMode};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
+/// Deferred `PENDING_OUTBOUND` journal mutation executed inside the same atomic
+/// `write_batch_with_receipts` transaction as [`DeferredIndexOp`].
+pub(super) enum DeferredJournalOp {
+    CancelExact {
+        ck: CheckoutId,
+        path: CanonicalPath,
+    },
+    CancelSubtree {
+        ck: CheckoutId,
+        prefix: CanonicalPath,
+    },
+    Put {
+        ck: CheckoutId,
+        op: DurableOutboundOp,
+    },
+}
+
 /// Deferred local `redb` index mutation queued inside a [`PlannedBatch`].
 ///
 /// Local `Rename` and `Delete` planning acquires provisional `Subtree` claims
@@ -45,6 +62,14 @@ pub(super) enum DeferredIndexOp {
         path: CanonicalPath,
         clear_unverified_only: bool,
         durable_deletes: Vec<PendingDelete>,
+    },
+    Journal(DeferredJournalOp),
+    CertifySubtree {
+        checkout_id: String,
+        ck: CheckoutId,
+        path: CanonicalPath,
+        central: CanonicalPath,
+        is_file: bool,
     },
 }
 
@@ -820,6 +845,39 @@ impl Slave {
                         ));
                         i += 1;
                     }
+                    DeferredIndexOp::Journal(jop) => {
+                        match jop {
+                            DeferredJournalOp::CancelExact { ck, path } => {
+                                tx.cancel_pending_exact(ck, path)?;
+                            }
+                            DeferredJournalOp::CancelSubtree { ck, prefix } => {
+                                tx.cancel_pending_subtree(ck, prefix)?;
+                            }
+                            DeferredJournalOp::Put { ck, op } => {
+                                tx.put_pending_outbound(ck, op)?;
+                            }
+                        }
+                        i += 1;
+                    }
+                    DeferredIndexOp::CertifySubtree {
+                        ck,
+                        path,
+                        central,
+                        is_file,
+                        ..
+                    } => {
+                        let policy = VerificationPolicy::for_root(central.clone());
+                        for (entry_path, meta) in tx.range_meta(ck, path)? {
+                            if meta.is_file() && policy.allows_entry(&entry_path) {
+                                tx.mark_hash_unverified(ck, &entry_path)?;
+                            }
+                        }
+                        if *is_file && policy.allows_entry(path) {
+                            tx.mark_hash_unverified(ck, path)?;
+                        }
+                        tx.certify_subtree(ck.clone(), path.clone(), policy);
+                        i += 1;
+                    }
                 }
             }
 
@@ -994,6 +1052,26 @@ impl Slave {
                         self.clear_convergence_cache(&checkout_id);
                     }
                 }
+                DeferredIndexOp::Journal(_) => {}
+                DeferredIndexOp::CertifySubtree {
+                    checkout_id,
+                    ck,
+                    path,
+                    ..
+                } => {
+                    let coverage = receipts
+                        .iter()
+                        .find_map(|r| {
+                            let cov = PersistedCoverage::from_receipt(r, &ck, &path);
+                            (cov != PersistedCoverage::NONE).then_some(cov)
+                        })
+                        .unwrap_or(PersistedCoverage::NONE);
+                    self.schedule_rename_rediscovery_with(
+                        &checkout_id,
+                        [path],
+                        DirtyMode::FORCED_SUBTREE.with_persisted(coverage),
+                    );
+                }
             }
         }
         for RescanMutations {
@@ -1131,6 +1209,14 @@ impl Slave {
                     self.add_blocked_scope(&mut rename_scopes, &checkout_id, &to, true);
                     requeue_dirty.push((checkout_id.clone(), from, DirtyMode::FORCED_SUBTREE));
                     requeue_dirty.push((checkout_id, to, DirtyMode::FORCED_SUBTREE));
+                }
+                DeferredIndexOp::Journal(_) => {}
+                DeferredIndexOp::CertifySubtree {
+                    checkout_id, path, ..
+                } => {
+                    mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &path);
+                    self.add_blocked_scope(&mut rename_scopes, &checkout_id, &path, true);
+                    requeue_dirty.push((checkout_id, path, DirtyMode::FORCED_SUBTREE));
                 }
             }
         }
@@ -1504,6 +1590,201 @@ impl Slave {
         Ok(out)
     }
 
+    pub(super) fn emit_pending_deletes_into(
+        &mut self,
+        checkout_id: &str,
+        mut deletes: Vec<PendingDelete>,
+        batch: &mut PlannedBatch,
+    ) {
+        if deletes.is_empty() {
+            return;
+        }
+        deletes.sort_by(|a, b| {
+            a.path()
+                .depth()
+                .cmp(&b.path().depth())
+                .then_with(|| a.path().cmp(b.path()))
+        });
+        deletes.dedup_by(|a, b| a.path() == b.path());
+        let mut groups: BTreeMap<CanonicalPath, Vec<PendingDelete>> = BTreeMap::new();
+        for entry in deletes {
+            let existing_root = entry
+                .path()
+                .ancestors()
+                .find(|anc| groups.contains_key(anc));
+            match existing_root {
+                Some(root) => {
+                    groups.get_mut(&root).expect("root exists").push(entry);
+                }
+                None => {
+                    let root = entry.path().clone();
+                    groups.insert(root, vec![entry]);
+                }
+            }
+        }
+        for (root, mut entries) in groups {
+            sort_pending_deletes_deepest_first(&mut entries);
+            let mut msgs = Vec::with_capacity(entries.len());
+            let mut remaining = HashMap::with_capacity(entries.len());
+            for entry in entries {
+                let (basis, dir_basis) = delete_basis_parts(entry.basis());
+                let transfer_id = self.alloc_transfer_id();
+                let path = entry.path().clone();
+                remaining.insert(transfer_id, (path.clone(), dir_basis));
+                msgs.push(ProtocolMessage::Delete {
+                    transfer_id,
+                    checkout_id: checkout_id.into(),
+                    path,
+                    basis,
+                });
+            }
+            if let Some(claim_id) = self.outbound.record_delete(checkout_id, root, remaining) {
+                batch.push_claim(claim_id);
+            }
+            batch.plan.send.extend(msgs);
+        }
+    }
+
+    pub(super) fn restore_pending_outbound_into(
+        &mut self,
+        batch: &mut PlannedBatch,
+    ) -> Result<bool, SlaveError> {
+        let mut scheduled_dirty = false;
+        for id in self.sorted_checkout_ids() {
+            let ck = self.checkout(&id)?.id.clone();
+            let entries = self
+                .store
+                .list_pending_outbound(&ck)
+                .map_err(SlaveError::index)?;
+            if entries.is_empty() {
+                continue;
+            }
+            scheduled_dirty |= self.restore_pending_entries_into(&id, entries, batch)?;
+        }
+        Ok(scheduled_dirty)
+    }
+
+    /// Revalidate and replay durable `PENDING_OUTBOUND` entries for
+    /// `checkout_id`, processing shallowest-first so recreating a non-directory
+    /// cancels its entire subtree before any descendant entry is inspected.
+    ///
+    /// Returns `true` if any dirty path was scheduled (from a recreated entry
+    /// cancelling its pending op or a diverged rename).
+    pub(super) fn restore_pending_entries_into(
+        &mut self,
+        checkout_id: &str,
+        mut entries: Vec<(CanonicalPath, DurableOutboundOp)>,
+        batch: &mut PlannedBatch,
+    ) -> Result<bool, SlaveError> {
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        let ck = self.checkout(checkout_id)?.id.clone();
+        entries.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
+
+        let mut cancelled_subtrees = PathScopes::default();
+        let mut valid_deletes: Vec<PendingDelete> = Vec::new();
+        let mut scheduled_dirty = false;
+
+        for (_, op) in entries {
+            match op {
+                DurableOutboundOp::Delete(pending) => {
+                    let path = pending.path();
+                    let policy = self.path_policy(checkout_id, path);
+                    if policy.quarantined
+                        || policy.source_shielded
+                        || policy.outbound != OutboundMode::Steady
+                    {
+                        continue;
+                    }
+                    if cancelled_subtrees.covers_entry(path)
+                        || self.outbound.has_subtree_rename_or_delete(checkout_id, path)
+                    {
+                        continue;
+                    }
+                    let host = self.host_for(checkout_id, path)?;
+                    match std::fs::symlink_metadata(&host) {
+                        Err(err) if meta::is_absent_err(&err) => {
+                            valid_deletes.push(pending);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            log::warn!("keeping {}: permission denied", host.display());
+                            self.mark_unresolved(checkout_id, path)?;
+                        }
+                        Err(err) => return Err(SlaveError::io(&host)(err)),
+                        Ok(md) if md.file_type().is_dir() => {
+                            batch.push_deferred_index(DeferredIndexOp::Journal(
+                                DeferredJournalOp::CancelExact {
+                                    ck: ck.clone(),
+                                    path: path.clone(),
+                                },
+                            ));
+                            self.outbound.mark_dirty(
+                                checkout_id,
+                                path.clone(),
+                                DirtyMode::SINGLE_ENTRY,
+                            );
+                            scheduled_dirty = true;
+                        }
+                        Ok(_) => {
+                            cancelled_subtrees.add_subtree(path.clone());
+                            batch.push_deferred_index(DeferredIndexOp::Journal(
+                                DeferredJournalOp::CancelSubtree {
+                                    ck: ck.clone(),
+                                    prefix: path.clone(),
+                                },
+                            ));
+                            self.outbound.mark_dirty(
+                                checkout_id,
+                                path.clone(),
+                                DirtyMode::FORCED_SUBTREE,
+                            );
+                            scheduled_dirty = true;
+                        }
+                    }
+                }
+                DurableOutboundOp::Rename(pending) => {
+                    let from_policy = self.path_policy(checkout_id, pending.from());
+                    let to_policy = self.path_policy(checkout_id, pending.to());
+                    if from_policy.quarantined
+                        || from_policy.source_shielded
+                        || from_policy.outbound != OutboundMode::Steady
+                        || to_policy.quarantined
+                        || to_policy.source_shielded
+                        || to_policy.outbound != OutboundMode::Steady
+                    {
+                        continue;
+                    }
+                    if cancelled_subtrees.covers_entry(pending.from())
+                        || self
+                            .outbound
+                            .has_subtree_rename_or_delete(checkout_id, pending.from())
+                        || self
+                            .outbound
+                            .has_subtree_rename_or_delete(checkout_id, pending.to())
+                    {
+                        continue;
+                    }
+                    scheduled_dirty |= self.replay_pending_rename_into(
+                        checkout_id,
+                        pending,
+                        &mut valid_deletes,
+                        batch,
+                    )?;
+                }
+            }
+        }
+
+        valid_deletes.retain(|d| {
+            !cancelled_subtrees.covers_entry(d.path())
+                && !self
+                    .outbound
+                    .has_subtree_rename_or_delete(checkout_id, d.path())
+        });
+        self.emit_pending_deletes_into(checkout_id, valid_deletes, batch);
+        Ok(scheduled_dirty)
+    }
+
     pub(super) fn reconcile_delete_into(
         &mut self,
         checkout_id: &str,
@@ -1515,7 +1796,10 @@ impl Slave {
         }
         let Some(previous) = self.meta(checkout_id, path)? else {
             let policy = self.path_policy(checkout_id, path);
-            if policy.outbound != OutboundMode::Steady {
+            if policy.quarantined
+                || policy.source_shielded
+                || policy.outbound != OutboundMode::Steady
+            {
                 return Ok(false);
             }
             let ck = self.checkout(checkout_id)?.id.clone();
@@ -1523,32 +1807,19 @@ impl Slave {
                 .collect_pending_delete_entries(&ck, path)?
                 .into_iter()
                 .filter(|entry| {
-                    self.outbound_mode(checkout_id, entry.path()) == OutboundMode::Steady
+                    let p = self.path_policy(checkout_id, entry.path());
+                    !p.quarantined
+                        && !p.source_shielded
+                        && p.outbound == OutboundMode::Steady
+                        && !self
+                            .outbound
+                            .has_subtree_rename_or_delete(checkout_id, entry.path())
                 })
                 .collect();
             if entries.is_empty() {
                 return Ok(false);
             }
-            let mut msgs = Vec::with_capacity(entries.len());
-            let mut remaining = HashMap::with_capacity(entries.len());
-            for entry in entries {
-                let (basis, dir_basis) = delete_basis_parts(entry.basis());
-                let transfer_id = self.alloc_transfer_id();
-                remaining.insert(transfer_id, (entry.path().clone(), dir_basis));
-                msgs.push(ProtocolMessage::Delete {
-                    transfer_id,
-                    checkout_id: checkout_id.into(),
-                    path: entry.path().clone(),
-                    basis,
-                });
-            }
-            if let Some(claim_id) = self
-                .outbound
-                .record_delete(checkout_id, path.clone(), remaining)
-            {
-                batch.push_claim(claim_id);
-            }
-            batch.plan.send.extend(msgs);
+            self.emit_pending_deletes_into(checkout_id, entries, batch);
             batch.push_deferred_index(DeferredIndexOp::Delete {
                 checkout_id: checkout_id.into(),
                 ck,
@@ -1628,19 +1899,7 @@ impl Slave {
             }
         }
         sort_pending_deletes_deepest_first(&mut entries);
-        let mut msgs = Vec::with_capacity(entries.len());
-        let mut remaining = HashMap::with_capacity(entries.len());
-        for entry in &entries {
-            let (basis, dir_basis) = delete_basis_parts(entry.basis());
-            let transfer_id = self.alloc_transfer_id();
-            remaining.insert(transfer_id, (entry.path().clone(), dir_basis));
-            msgs.push(ProtocolMessage::Delete {
-                transfer_id,
-                checkout_id: checkout_id.into(),
-                path: entry.path().clone(),
-                basis,
-            });
-        }
+        self.emit_pending_deletes_into(checkout_id, entries.clone(), batch);
         batch.push_deferred_index(DeferredIndexOp::Delete {
             checkout_id: checkout_id.into(),
             ck,
@@ -1648,13 +1907,6 @@ impl Slave {
             clear_unverified_only: false,
             durable_deletes: entries,
         });
-        if let Some(claim_id) = self
-            .outbound
-            .record_delete(checkout_id, path.clone(), remaining)
-        {
-            batch.push_claim(claim_id);
-        }
-        batch.plan.send.extend(msgs);
         Ok(true)
     }
 }

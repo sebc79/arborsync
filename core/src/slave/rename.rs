@@ -9,9 +9,9 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
-use crate::storage::{DurableOutboundOp, PendingRename, RenameEvidence};
+use crate::storage::{DurableOutboundOp, PendingDelete, PendingRename, RenameEvidence};
 
-use super::local::{DeferredIndexOp, PlannedBatch};
+use super::local::{DeferredIndexOp, DeferredJournalOp, PlannedBatch};
 use super::operations::DirCasBasis;
 use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
@@ -273,6 +273,121 @@ impl Slave {
         Ok(ApplyRenameOutcome::Applied)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_rename_into(
+        &mut self,
+        checkout_id: &str,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        from_dir_mode: Option<u32>,
+        live_to: FileMetadata,
+        batch: &mut PlannedBatch,
+    ) {
+        let from_dir = from_dir_mode.map(|mode| {
+            (
+                DirCasBasis {
+                    basis: from_basis,
+                    mode,
+                    retried: false,
+                },
+                live_to.clone(),
+            )
+        });
+        let transfer_id = self.alloc_transfer_id();
+        let claim_id = self.outbound.record_rename(
+            transfer_id,
+            checkout_id,
+            from.clone(),
+            to.clone(),
+            file_node(&live_to),
+            from_dir,
+        );
+        batch.push_claim(claim_id);
+        batch.plan.send.push(ProtocolMessage::Rename {
+            transfer_id,
+            checkout_id: checkout_id.into(),
+            from,
+            to,
+            from_basis,
+            to_new: live_to,
+        });
+    }
+
+    /// Revalidate a durable [`PendingRename`] against uncached live disk state
+    /// and either:
+    /// - replay it via [`Self::emit_rename_into`] with mandatory transactional
+    ///   destination certification (`DeferredIndexOp::CertifySubtree`),
+    /// - degrade it atomically into a [`PendingDelete`] + `FORCED_SUBTREE` on
+    ///   `to` when `from` is still absent but `to` diverged, or
+    /// - cancel it and force rediscovery of `[from, to]` when `from` reappeared.
+    ///
+    /// Returns `true` iff unblocked dirty rediscovery paths were scheduled.
+    pub(super) fn replay_pending_rename_into(
+        &mut self,
+        checkout_id: &str,
+        pending: PendingRename,
+        valid_deletes: &mut Vec<PendingDelete>,
+        batch: &mut PlannedBatch,
+    ) -> Result<bool, SlaveError> {
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        let from = pending.from().clone();
+        let to = pending.to().clone();
+        let from_host = self.host_for(checkout_id, &from)?;
+        let to_host = self.host_for(checkout_id, &to)?;
+        let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
+        let to_collected =
+            meta::collect_for_rescan_status(&to_host, None).map_err(SlaveError::io(&to_host))?;
+
+        if !from_present {
+            if let meta::Collected::Present(live) = to_collected {
+                if pending.evidence().matches_live(&live) {
+                    let is_file = live.is_file();
+                    let needs_certify = live.is_dir() || is_file;
+                    self.emit_rename_into(
+                        checkout_id,
+                        from,
+                        to.clone(),
+                        pending.from_basis(),
+                        pending.from_dir_mode(),
+                        live,
+                        batch,
+                    );
+                    if needs_certify {
+                        batch.push_deferred_index(DeferredIndexOp::CertifySubtree {
+                            checkout_id: checkout_id.into(),
+                            ck,
+                            path: to,
+                            central,
+                            is_file,
+                        });
+                    }
+                    return Ok(false);
+                }
+            } else if matches!(to_collected, meta::Collected::Skipped) {
+                self.mark_unresolved(checkout_id, &to)?;
+            }
+            let del = pending.as_pending_delete();
+            batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::Put {
+                ck,
+                op: DurableOutboundOp::Delete(del.clone()),
+            }));
+            valid_deletes.push(del);
+            self.schedule_rename_rediscovery(checkout_id, [to]);
+            return Ok(true);
+        }
+
+        if matches!(to_collected, meta::Collected::Skipped) {
+            self.mark_unresolved(checkout_id, &to)?;
+        }
+        batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::CancelExact {
+            ck,
+            path: from.clone(),
+        }));
+        self.schedule_rename_rediscovery(checkout_id, [from, to]);
+        Ok(true)
+    }
+
     pub(super) fn dispatch_rename_into(
         &mut self,
         checkout_id: &str,
@@ -289,8 +404,14 @@ impl Slave {
         }
         let from_host = self.host_for(checkout_id, &from)?;
         let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
-        if self.outbound_mode(checkout_id, &from) != OutboundMode::Steady
-            || self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
+        let from_policy = self.path_policy(checkout_id, &from);
+        let to_policy = self.path_policy(checkout_id, &to);
+        if from_policy.quarantined
+            || from_policy.source_shielded
+            || from_policy.outbound != OutboundMode::Steady
+            || to_policy.quarantined
+            || to_policy.source_shielded
+            || to_policy.outbound != OutboundMode::Steady
         {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
             return Ok(());
@@ -299,52 +420,34 @@ impl Slave {
         let host = self.host_for(checkout_id, &to)?;
         let from_indexed = self.indexed_meta(checkout_id, &from)?;
         if from_indexed.meta().is_none() {
-            if !from_present {
-                let ck = self.checkout(checkout_id)?.id.clone();
-                if let Some(DurableOutboundOp::Rename(pending)) = self
-                    .store
-                    .get_pending_outbound(&ck, &from)
-                    .map_err(SlaveError::index)?
-                {
-                    if pending.from() == &from && pending.to() == &to {
-                        if let meta::Collected::Present(live) =
-                            meta::collect_for_rescan_status(&host, None)
-                                .map_err(SlaveError::io(&host))?
-                        {
-                            if pending.evidence().matches_live(&live) {
-                                let from_basis = pending.from_basis();
-                                let from_dir = pending.from_dir_mode().map(|mode| {
-                                    (
-                                        DirCasBasis {
-                                            basis: from_basis,
-                                            mode,
-                                            retried: false,
-                                        },
-                                        live.clone(),
-                                    )
-                                });
-                                let transfer_id = self.alloc_transfer_id();
-                                let claim_id = self.outbound.record_rename(
-                                    transfer_id,
-                                    checkout_id,
-                                    from.clone(),
-                                    to.clone(),
-                                    file_node(&live),
-                                    from_dir,
-                                );
-                                batch.push_claim(claim_id);
-                                batch.plan.send.push(ProtocolMessage::Rename {
-                                    transfer_id,
-                                    checkout_id: checkout_id.into(),
-                                    from,
-                                    to,
-                                    from_basis,
-                                    to_new: live,
-                                });
-                                return Ok(());
-                            }
-                        }
+            let ck = self.checkout(checkout_id)?.id.clone();
+            if let Some(DurableOutboundOp::Rename(pending)) = self
+                .store
+                .get_pending_outbound(&ck, &from)
+                .map_err(SlaveError::index)?
+            {
+                let same_dest = pending.to() == &to;
+                let dest_policy = self.path_policy(checkout_id, pending.to());
+                let dest_ok = !dest_policy.quarantined
+                    && !dest_policy.source_shielded
+                    && dest_policy.outbound == OutboundMode::Steady
+                    && (same_dest
+                        || !self
+                            .outbound
+                            .has_subtree_rename_or_delete(checkout_id, pending.to()));
+                if dest_ok {
+                    let mut degraded_deletes = Vec::new();
+                    self.replay_pending_rename_into(
+                        checkout_id,
+                        pending,
+                        &mut degraded_deletes,
+                        batch,
+                    )?;
+                    self.emit_pending_deletes_into(checkout_id, degraded_deletes, batch);
+                    if !same_dest {
+                        self.schedule_rename_rediscovery(checkout_id, [to]);
                     }
+                    return Ok(());
                 }
             }
             if from_present {
@@ -393,49 +496,31 @@ impl Slave {
         }
 
         let ck = self.checkout(checkout_id)?.id.clone();
-        let from_dir = from_prev.is_dir().then(|| {
-            (
-                DirCasBasis {
-                    basis: from_basis,
-                    mode: from_prev.mode(),
-                    retried: false,
-                },
-                found.clone(),
-            )
-        });
-        let transfer_id = self.alloc_transfer_id();
-        let claim_id = self.outbound.record_rename(
-            transfer_id,
-            checkout_id,
-            from.clone(),
-            to.clone(),
-            file_node(&found),
-            from_dir,
-        );
+        let from_dir_mode = from_prev.is_dir().then(|| from_prev.mode());
         let durable_rename = PendingRename::new(
             from.clone(),
             to.clone(),
             from_basis,
-            from_prev.is_dir().then(|| from_prev.mode()),
+            from_dir_mode,
             RenameEvidence::from_metadata(&found),
         );
-        batch.push_claim(claim_id);
+        self.emit_rename_into(
+            checkout_id,
+            from.clone(),
+            to.clone(),
+            from_basis,
+            from_dir_mode,
+            found.clone(),
+            batch,
+        );
         batch.push_deferred_index(DeferredIndexOp::Rename {
             checkout_id: checkout_id.into(),
             ck,
-            from: from.clone(),
-            to: to.clone(),
-            found: found.clone(),
-            from_present,
-            durable_rename,
-        });
-        batch.plan.send.push(ProtocolMessage::Rename {
-            transfer_id,
-            checkout_id: checkout_id.into(),
             from,
             to,
-            from_basis,
-            to_new: found,
+            found,
+            from_present,
+            durable_rename,
         });
         Ok(())
     }

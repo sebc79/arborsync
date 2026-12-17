@@ -245,11 +245,14 @@ impl Slave {
         self.outbound.clear_all();
         self.invalidate_all_hashes();
         let ids = self.sorted_checkout_ids();
-        for id in &ids {
-            self.start_rescan(id)?;
-        }
         let mut batch = PlannedBatch::default();
         let res = (|| -> Result<Vec<String>, SlaveError> {
+            if self.restore_pending_outbound_into(&mut batch)? {
+                self.pump_outbound_batch_into(None, &mut batch)?;
+            }
+            for id in &ids {
+                self.start_rescan(id)?;
+            }
             self.step_crawl_into(STEP_BUDGET, &mut batch)?;
             let still_rescanning: Vec<String> = ids
                 .into_iter()
@@ -919,11 +922,12 @@ impl Slave {
                 .send
                 .push(dir_list_request(checkout_id, child_path)),
             WalkAction::ReplayPending => {
-                if local_state == LocalReconcileState::PendingDelete {
-                    let host = self.host_for(checkout_id, &child_path)?;
-                    if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                        self.reconcile_delete_into(checkout_id, &child_path, batch)?;
-                    }
+                let entries = self
+                    .store
+                    .range_pending_outbound(&ck, &child_path)
+                    .map_err(SlaveError::index)?;
+                if self.restore_pending_entries_into(checkout_id, entries, batch)? {
+                    self.pump_outbound_batch_into(None, batch)?;
                 }
             }
             WalkAction::Pull => {
