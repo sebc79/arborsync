@@ -1,3 +1,4 @@
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::{ContentHash, FileNode, SubtreeRoot};
@@ -99,6 +100,44 @@ impl TransferId {
 
     pub const fn raw(self) -> u64 {
         self.0
+    }
+}
+
+/// Cross-session durable identifier for an outbound delete or rename operation.
+///
+/// Minted once when a local delete or rename is journaled in `PENDING_OUTBOUND`
+/// and preserved across reconnects, restarts, and retries so the master can
+/// deduplicate replayed operations idempotently.
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default,
+)]
+pub struct OperationId(pub [u8; 16]);
+
+impl OperationId {
+    pub const NONE: Self = Self([0; 16]);
+
+    pub const fn is_none(self) -> bool {
+        u128::from_ne_bytes(self.0) == 0
+    }
+
+    pub fn random() -> Self {
+        let rng = SystemRandom::new();
+        let mut out = [0u8; 16];
+        loop {
+            rng.fill(&mut out).expect("system CSPRNG failed");
+            let id = Self(out);
+            if !id.is_none() {
+                return id;
+            }
+        }
+    }
+
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
     }
 }
 
@@ -234,12 +273,14 @@ pub enum ProtocolMessage {
     },
     Delete {
         transfer_id: TransferId,
+        op_id: OperationId,
         checkout_id: String,
         path: CanonicalPath,
         basis: FileNode,
     },
     Rename {
         transfer_id: TransferId,
+        op_id: OperationId,
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,

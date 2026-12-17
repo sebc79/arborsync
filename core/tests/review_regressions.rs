@@ -4513,6 +4513,7 @@ fn cross_checkout_dir_rename_announce_to_fans_out_remapped_descendants_with_upda
             BACKUP,
             ProtocolMessage::Rename {
                 transfer_id: arborsync_core::protocol::TransferId(42),
+                op_id: arborsync_core::OperationId::NONE,
                 checkout_id: "bak".into(),
                 from: p("/outside/tree"),
                 to: p("/src/new_parent/tree"),
@@ -7025,6 +7026,7 @@ fn rename_during_sidecar_divergence() {
     });
     let reply = a.send(ProtocolMessage::Rename {
         transfer_id: TransferId::NONE,
+        op_id: arborsync_core::OperationId::NONE,
         checkout_id: "src".into(),
         from: p("/src/from"),
         to: p("/src/to"),
@@ -7934,6 +7936,7 @@ fn rename_source_recreated_and_dest_chmod_during_sidecar() {
         });
         let mut emitted = a.send(ProtocolMessage::Rename {
             transfer_id: TransferId::NONE,
+            op_id: arborsync_core::OperationId::NONE,
             checkout_id: "src".into(),
             from: p("/src/from"),
             to: p("/src/to"),
@@ -8038,6 +8041,7 @@ fn rename_source_recreated_and_dest_chmod_during_sidecar() {
         });
         let reply = a.send(ProtocolMessage::Rename {
             transfer_id: TransferId::NONE,
+            op_id: arborsync_core::OperationId::NONE,
             checkout_id: "src".into(),
             from: p("/src/from_dir"),
             to: p("/src/to_dir"),

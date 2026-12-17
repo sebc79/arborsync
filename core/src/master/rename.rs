@@ -8,7 +8,7 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
-use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
+use crate::protocol::{OperationId, ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
 use crate::storage::{CheckoutId, VerificationBatch};
 
@@ -323,6 +323,7 @@ impl Master {
                                     &key,
                                     ProtocolMessage::Delete {
                                         transfer_id: TransferId::NONE,
+                                        op_id: OperationId::NONE,
                                         checkout_id: checkout_id.clone(),
                                         path: entry_path.clone(),
                                         basis: file_node(entry_meta),
@@ -338,6 +339,7 @@ impl Master {
                             &key,
                             ProtocolMessage::Delete {
                                 transfer_id: TransferId::NONE,
+                                op_id: OperationId::NONE,
                                 checkout_id,
                                 path: from.clone(),
                                 basis: file_node(from_previous),

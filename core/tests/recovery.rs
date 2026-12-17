@@ -269,6 +269,7 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
     let reply = slave
         .handle(ProtocolMessage::Delete {
             transfer_id: TransferId::NONE,
+            op_id: arborsync_core::OperationId::NONE,
             checkout_id: "src".into(),
             path: p("/src/keep.txt"),
             basis: file_node(&keep_meta),
@@ -280,6 +281,7 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
     let reply = slave
         .handle(ProtocolMessage::Rename {
             transfer_id: TransferId::NONE,
+            op_id: arborsync_core::OperationId::NONE,
             checkout_id: "src".into(),
             from: p("/src/keep.txt"),
             to: p("/src/renamed.txt"),
@@ -520,12 +522,14 @@ fn two_key_master_first_token_mismatch_and_non_authoritative_fencing() {
         },
         ProtocolMessage::Delete {
             transfer_id: TransferId::NONE,
+            op_id: arborsync_core::OperationId::NONE,
             checkout_id: "bak".into(),
             path: p("/src"),
             basis: file_node(&FileMetadata::directory(MTIME, 0o040755)),
         },
         ProtocolMessage::Rename {
             transfer_id: TransferId::NONE,
+            op_id: arborsync_core::OperationId::NONE,
             checkout_id: "bak".into(),
             from: p("/src/sub/a.txt"),
             to: p("/docs/stolen.txt"),

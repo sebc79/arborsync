@@ -27,7 +27,9 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
-use crate::protocol::{ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult};
+use crate::protocol::{
+    OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+};
 use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
 use crate::status::{MasterStatus, PeerLive, Queues, StatusLedger};
@@ -159,6 +161,7 @@ impl Fanout {
                 to_new,
             } => ProtocolMessage::Rename {
                 transfer_id: TransferId::NONE,
+                op_id: OperationId::NONE,
                 checkout_id,
                 from: from.clone(),
                 to: to.clone(),
@@ -452,6 +455,7 @@ impl Master {
             ),
             ProtocolMessage::Delete {
                 transfer_id,
+                op_id: _,
                 checkout_id,
                 path,
                 basis,
@@ -465,6 +469,7 @@ impl Master {
             ),
             ProtocolMessage::Rename {
                 transfer_id,
+                op_id: _,
                 checkout_id,
                 from,
                 to,
@@ -1572,6 +1577,7 @@ impl Master {
                         key,
                         ProtocolMessage::Delete {
                             transfer_id: TransferId::NONE,
+                            op_id: OperationId::NONE,
                             checkout_id,
                             path: path.clone(),
                             basis,
@@ -1589,6 +1595,7 @@ impl Master {
                                     key,
                                     ProtocolMessage::Delete {
                                         transfer_id: TransferId::NONE,
+                                        op_id: OperationId::NONE,
                                         checkout_id: checkout_id.clone(),
                                         path: entry_path.clone(),
                                         basis: file_node(entry_meta),

@@ -20,8 +20,8 @@ use crate::path::{
     CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path,
 };
 use crate::protocol::{
-    BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, TransferFailure,
-    TransferId, TransferOutcome, TransferResult,
+    BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, OperationId, ProtocolMessage,
+    TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, WireRecoveryKind};
 use crate::slave::{Reply as SlaveReply, RescanStat, Slave, SlaveError};
@@ -831,6 +831,7 @@ pub fn announce(
 pub fn delete_msg(ck: &str, path: &str, basis: FileNode) -> ProtocolMessage {
     ProtocolMessage::Delete {
         transfer_id: TransferId::NONE,
+        op_id: OperationId::NONE,
         checkout_id: ck.into(),
         path: p(path),
         basis,
@@ -846,6 +847,7 @@ pub fn rename_msg(
 ) -> ProtocolMessage {
     ProtocolMessage::Rename {
         transfer_id: TransferId::NONE,
+        op_id: OperationId::NONE,
         checkout_id: ck.into(),
         from: p(from),
         to: p(to),

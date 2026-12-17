@@ -1572,7 +1572,7 @@ impl Slave {
         Ok(!deferred)
     }
 
-    fn collect_pending_delete_entries(
+    pub(super) fn collect_pending_delete_entries(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
@@ -1630,10 +1630,12 @@ impl Slave {
             for entry in entries {
                 let (basis, dir_basis) = delete_basis_parts(entry.basis());
                 let transfer_id = self.alloc_transfer_id();
+                let op_id = entry.op_id();
                 let path = entry.path().clone();
                 remaining.insert(transfer_id, (path.clone(), dir_basis));
                 msgs.push(ProtocolMessage::Delete {
                     transfer_id,
+                    op_id,
                     checkout_id: checkout_id.into(),
                     path,
                     basis,

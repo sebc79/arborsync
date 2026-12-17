@@ -24,7 +24,8 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+    CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
@@ -1160,6 +1161,7 @@ impl Slave {
             } => self.on_announce(checkout_id, path, new, basis),
             ProtocolMessage::Delete {
                 transfer_id: _,
+                op_id: _,
                 checkout_id,
                 path,
                 basis,
@@ -1170,6 +1172,7 @@ impl Slave {
             )?)),
             ProtocolMessage::Rename {
                 transfer_id,
+                op_id: _,
                 checkout_id,
                 from,
                 to,
@@ -1721,10 +1724,18 @@ impl Slave {
                                         to_new.clone(),
                                     )),
                                 );
+                                let retry_op_id = self
+                                    .checkout(&checkout_id)
+                                    .ok()
+                                    .and_then(|c| {
+                                        self.store.get_pending_outbound(&c.id, from).ok().flatten()
+                                    })
+                                    .map_or(OperationId::NONE, |op| op.op_id());
                                 let mut batch = PlannedBatch::default();
                                 batch.push_claim(retry_claim);
                                 batch.plan.send.push(ProtocolMessage::Rename {
                                     transfer_id: retry_id,
+                                    op_id: retry_op_id,
                                     checkout_id,
                                     from: from.clone(),
                                     to: to.clone(),
@@ -1825,8 +1836,19 @@ impl Slave {
                                     retried: true,
                                 },
                             );
+                            let retry_op_id = self
+                                .checkout(&checkout_id)
+                                .ok()
+                                .and_then(|c| {
+                                    self.store
+                                        .get_pending_outbound(&c.id, &target_path)
+                                        .ok()
+                                        .flatten()
+                                })
+                                .map_or(OperationId::NONE, |op| op.op_id());
                             let mut msgs = vec![ProtocolMessage::Delete {
                                 transfer_id: retry_id,
+                                op_id: retry_op_id,
                                 checkout_id,
                                 path: target_path,
                                 basis: new_basis,

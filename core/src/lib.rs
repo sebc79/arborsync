@@ -47,8 +47,10 @@ pub use path::{
     CanonicalPath, EntryName, PathError, PathScopes, RESERVED_CONFLICTS, RESERVED_TMP,
     canonical_to_host, is_reserved_root_entry, local_to_canonical, strip_central,
 };
+pub use protocol::OperationId;
 pub use storage::{
-    CheckoutId, DurableDeleteBasis, DurableOutboundOp, IndexedMeta, LastSyncedRow, MutationId,
+    CheckoutId, CommittedOpOutcome, DirectoryRename, DurableDeleteBasis, DurableOutboundOp,
+    IndexedMeta, LastSyncedRow, LeafRename, MAX_COMMITTED_OPS_PER_CHECKOUT, MutationId,
     PendingDelete, PendingRename, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
     RenameEvidence, UnverifiedClear, UnverifiedClearOp, VerificationBatch, VerificationPolicy,
     VerificationReceipt, VerificationScopes,

@@ -8,10 +8,12 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
-use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
-use crate::storage::{DurableOutboundOp, PendingDelete, PendingRename, RenameEvidence};
+use crate::protocol::{OperationId, ProtocolMessage, TransferFailure, TransferId};
+use crate::storage::{
+    DurableDeleteBasis, DurableOutboundOp, PendingDelete, PendingRename, RenameEvidence,
+};
 
-use super::local::{DeferredIndexOp, DeferredJournalOp, PlannedBatch};
+use super::local::{DeferredIndexOp, DeferredJournalOp, PlannedBatch, build_pending_delete};
 use super::operations::DirCasBasis;
 use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
@@ -277,6 +279,7 @@ impl Slave {
     pub(super) fn emit_rename_into(
         &mut self,
         checkout_id: &str,
+        op_id: OperationId,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
@@ -306,6 +309,7 @@ impl Slave {
         batch.push_claim(claim_id);
         batch.plan.send.push(ProtocolMessage::Rename {
             transfer_id,
+            op_id,
             checkout_id: checkout_id.into(),
             from,
             to,
@@ -346,6 +350,7 @@ impl Slave {
                     let needs_certify = live.is_dir() || is_file;
                     self.emit_rename_into(
                         checkout_id,
+                        pending.op_id(),
                         from,
                         to.clone(),
                         pending.from_basis(),
@@ -367,12 +372,18 @@ impl Slave {
             } else if matches!(to_collected, meta::Collected::Skipped) {
                 self.mark_unresolved(checkout_id, &to)?;
             }
-            let del = pending.as_pending_delete();
-            batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::Put {
-                ck,
-                op: DurableOutboundOp::Delete(del.clone()),
+            let fallback = pending.fallback_deletes();
+            batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::CancelExact {
+                ck: ck.clone(),
+                path: from,
             }));
-            valid_deletes.push(del);
+            for del in &fallback {
+                batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::Put {
+                    ck: ck.clone(),
+                    op: DurableOutboundOp::Delete(del.clone()),
+                }));
+            }
+            valid_deletes.extend(fallback);
             self.schedule_rename_rediscovery(checkout_id, [to]);
             return Ok(true);
         }
@@ -497,15 +508,64 @@ impl Slave {
 
         let ck = self.checkout(checkout_id)?.id.clone();
         let from_dir_mode = from_prev.is_dir().then(|| from_prev.mode());
-        let durable_rename = PendingRename::new(
-            from.clone(),
-            to.clone(),
-            from_basis,
-            from_dir_mode,
-            RenameEvidence::from_metadata(&found),
-        );
+        let op_id = OperationId::random();
+        let expected_to_node = file_node(&found);
+        let evidence = RenameEvidence::from_metadata(&found);
+        let durable_rename = if let Some(mode) = from_dir_mode {
+            let mut source_deletes = Vec::new();
+            let mut seen = HashSet::new();
+            seen.insert(from.clone());
+            source_deletes.push(PendingDelete::new(
+                from.clone(),
+                DurableDeleteBasis::Directory {
+                    basis: from_basis,
+                    mode,
+                },
+            ));
+            for (entry_path, entry_meta) in self
+                .store
+                .range_meta(&ck, &from)
+                .map_err(SlaveError::index)?
+            {
+                if !seen.insert(entry_path.clone()) {
+                    continue;
+                }
+                if self.outbound_mode(checkout_id, &entry_path) != OutboundMode::Steady {
+                    continue;
+                }
+                let last_synced = self.last_synced(checkout_id, &entry_path)?;
+                source_deletes.push(build_pending_delete(entry_path, &entry_meta, last_synced));
+            }
+            for entry in self.collect_pending_delete_entries(&ck, &from)? {
+                if self.outbound_mode(checkout_id, entry.path()) == OutboundMode::Steady
+                    && seen.insert(entry.path().clone())
+                {
+                    source_deletes.push(entry);
+                }
+            }
+            PendingRename::subtree(
+                op_id,
+                from.clone(),
+                to.clone(),
+                from_basis,
+                mode,
+                expected_to_node,
+                evidence,
+                source_deletes,
+            )
+        } else {
+            PendingRename::leaf(
+                op_id,
+                from.clone(),
+                to.clone(),
+                from_basis,
+                expected_to_node,
+                evidence,
+            )
+        };
         self.emit_rename_into(
             checkout_id,
+            durable_rename.as_ref().map_or(op_id, PendingRename::op_id),
             from.clone(),
             to.clone(),
             from_basis,

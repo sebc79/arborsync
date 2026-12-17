@@ -1721,11 +1721,12 @@ mod tests {
             DurableDeleteBasis::Leaf(file_node(&f2)),
         ));
         let rename_op = DurableOutboundOp::Rename(
-            PendingRename::new(
+            PendingRename::leaf(
+                crate::protocol::OperationId::random(),
                 p("/src/old"),
                 p("/src/new"),
                 file_node(&f1),
-                None,
+                file_node(&f2),
                 RenameEvidence::from_metadata(&f2),
             )
             .unwrap(),
