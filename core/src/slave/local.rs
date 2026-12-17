@@ -1185,6 +1185,7 @@ impl Slave {
                 }
                 ClaimOp::Staged { .. }
                 | ClaimOp::InboundTransfer { .. }
+                | ClaimOp::InboundMeta { .. }
                 | ClaimOp::InboundPull { .. } => {}
             }
         }

@@ -149,6 +149,14 @@ impl TargetIdentity {
         md: &fs::Metadata,
         expected: Option<ExpectedEntry>,
     ) -> io::Result<Self> {
+        Self::from_metadata_and_expected_with_racy(md, expected, false)
+    }
+
+    pub(super) fn from_metadata_and_expected_with_racy(
+        md: &fs::Metadata,
+        expected: Option<ExpectedEntry>,
+        before_racy: bool,
+    ) -> io::Result<Self> {
         let ctime = (md.ctime(), md.ctime_nsec());
         Ok(Self {
             dev: md.dev(),
@@ -157,7 +165,7 @@ impl TargetIdentity {
             expected,
             ctime: Some(ctime),
             nlink: Some(md.nlink()),
-            ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
+            ctime_racy: before_racy || meta::is_ctime_racy(ctime.0, ctime.1),
         })
     }
 

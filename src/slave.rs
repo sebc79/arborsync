@@ -13,7 +13,8 @@ use arborsync_core::protocol::{
     ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 use arborsync_core::slave::{
-    FulfillJob, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError, SlaveStep,
+    ApplyMetaOutcome, FulfillJob, LinkState, Reply, RescanStat, RescanStated, Slave, SlaveError,
+    SlaveStep,
 };
 use arborsync_core::status::SlaveStatus;
 use arborsync_core::transport::{
@@ -37,6 +38,7 @@ type ControlOutboundSlot = Arc<Mutex<Option<UnboundedSender<Vec<ProtocolMessage>
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_QUEUED_LOCAL_EVENTS: usize = 4096;
+const MAX_URGENT_BURST: usize = 8;
 
 struct ControlSlotGuard(ControlOutboundSlot);
 impl Drop for ControlSlotGuard {
@@ -587,7 +589,8 @@ async fn session(
     let (walk_tx, mut walk_rx) = unbounded_channel::<ProtocolMessage>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(msg) = next_outbound(&mut urgent_rx, &mut walk_rx).await {
+        let mut urgent_streak = 0usize;
+        while let Some(msg) = next_outbound(&mut urgent_rx, &mut walk_rx, &mut urgent_streak).await {
             if let Err(err) = transport::write_frame(&mut send, &msg).await {
                 let _ = write_err_tx.send(err);
                 return;
@@ -596,9 +599,11 @@ async fn session(
     });
 
     let (bulk_tx, mut bulk_rx) = unbounded_channel();
+    let (meta_tx, mut meta_rx) = unbounded_channel();
+    let meta_workers = slave.call(|s| s.tune().hashing_workers().get()).await;
     let (mut crawl, mut stat_rx) = CrawlDriver::new();
     let mut hasher = HashPump::new();
-    let mut outbound = Outbound::new(urgent_tx, walk_tx, bulk_tx);
+    let mut outbound = Outbound::new(urgent_tx, walk_tx, bulk_tx, meta_tx, meta_workers);
 
     loop {
         let frame = tokio::select! {
@@ -670,6 +675,10 @@ async fn session(
                 outbound.push_reply(reply)?;
             }
             Some(result) = bulk_rx.recv() => outbound.on_bulk_done(slave, &conn, result).await?,
+            Some(outcome) = meta_rx.recv() => {
+                outbound.on_meta_done(slave, &conn, outcome).await?;
+                crawl.kick(slave, &mut outbound).await?;
+            }
             Some(ctrl_msgs) = ctrl_rx.recv() => {
                 outbound.enqueue(ctrl_msgs)?;
                 crawl.kick(slave, &mut outbound).await?;
@@ -867,11 +876,33 @@ impl CrawlDriver {
 async fn next_outbound(
     urgent: &mut UnboundedReceiver<ProtocolMessage>,
     walk: &mut UnboundedReceiver<ProtocolMessage>,
+    urgent_streak: &mut usize,
 ) -> Option<ProtocolMessage> {
+    if *urgent_streak >= MAX_URGENT_BURST {
+        if let Ok(msg) = walk.try_recv() {
+            *urgent_streak = 0;
+            return Some(msg);
+        }
+    }
     tokio::select! {
         biased;
-        msg = urgent.recv() => match msg { Some(m) => Some(m), None => walk.recv().await },
-        msg = walk.recv() => match msg { Some(m) => Some(m), None => urgent.recv().await },
+        msg = urgent.recv() => match msg {
+            Some(m) => {
+                *urgent_streak = urgent_streak.saturating_add(1);
+                Some(m)
+            }
+            None => {
+                *urgent_streak = 0;
+                walk.recv().await
+            }
+        },
+        msg = walk.recv() => match msg {
+            Some(m) => {
+                *urgent_streak = 0;
+                Some(m)
+            }
+            None => urgent.recv().await,
+        },
     }
 }
 
@@ -973,6 +1004,8 @@ struct Outbound {
     parked: ParkedQueue,
     sending: HashMap<AskKey, IsLarge>,
     bulk_tx: UnboundedSender<BulkDone>,
+    meta_tx: UnboundedSender<ApplyMetaOutcome>,
+    meta_sem: Arc<Semaphore>,
     sig_sem: Arc<Semaphore>,
 }
 
@@ -981,6 +1014,8 @@ impl Outbound {
         urgent_tx: UnboundedSender<ProtocolMessage>,
         walk_tx: UnboundedSender<ProtocolMessage>,
         bulk_tx: UnboundedSender<BulkDone>,
+        meta_tx: UnboundedSender<ApplyMetaOutcome>,
+        meta_workers: usize,
     ) -> Self {
         Self {
             urgent_tx,
@@ -988,6 +1023,8 @@ impl Outbound {
             parked: ParkedQueue::default(),
             sending: HashMap::new(),
             bulk_tx,
+            meta_tx,
+            meta_sem: Arc::new(Semaphore::new(meta_workers.max(1))),
             sig_sem: Arc::new(Semaphore::new(MAX_SIGNATURES)),
         }
     }
@@ -1005,6 +1042,33 @@ impl Outbound {
                 Ok::<_, SlaveError>((step, admission))
             })
             .await?;
+        self.handle_step(slave, conn, step, admission)
+    }
+
+    async fn on_meta_done(
+        &mut self,
+        slave: &SlaveHandle,
+        conn: &Connection,
+        outcome: ApplyMetaOutcome,
+    ) -> anyhow::Result<()> {
+        let (step, admission) = slave
+            .call(move |s| {
+                let step = s.finish_apply_meta(outcome)?;
+                let admission = matches!(step, SlaveStep::FulfillBulk { .. })
+                    .then(|| s.tune().fulfill_admission().expect("slave role"));
+                Ok::<_, SlaveError>((step, admission))
+            })
+            .await?;
+        self.handle_step(slave, conn, step, admission)
+    }
+
+    fn handle_step(
+        &mut self,
+        slave: &SlaveHandle,
+        conn: &Connection,
+        step: SlaveStep,
+        admission: Option<FulfillAdmission>,
+    ) -> anyhow::Result<()> {
         match step {
             SlaveStep::Reply(reply) => self.push_reply(reply),
             SlaveStep::Signature { job, also_send } => {
@@ -1013,6 +1077,26 @@ impl Outbound {
                 daemon::spawn_signature_jobs(&self.sig_sem, vec![job], "slave signature join", move |msgs| {
                     for msg in msgs {
                         let _ = tx.send(msg);
+                    }
+                });
+                Ok(())
+            }
+            SlaveStep::ApplyMeta { job, also_send } => {
+                self.enqueue(also_send)?;
+                let sem = Arc::clone(&self.meta_sem);
+                let tx = self.meta_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    if tx.is_closed() {
+                        return;
+                    }
+                    match tokio::task::spawn_blocking(move || job.run()).await {
+                        Ok(outcome) => {
+                            let _ = tx.send(outcome);
+                        }
+                        Err(err) => log::warn!("slave apply-meta task join: {err}"),
                     }
                 });
                 Ok(())
@@ -1171,7 +1255,11 @@ fn watch_checkout(
     let label = format!("watch {checkout}");
     crate::watch::run_watch_loop(
         local, debounce, rescan_every, rescan_on_arm, &label, control,
-        |host| local_to_canonical(local, central, host).ok(),
+        |host| {
+            let path = local_to_canonical(local, central, host).ok()?;
+            let rel = arborsync_core::path::strip_central(central, &path).ok()?;
+            (!rel.has_reserved_root_name()).then_some(path)
+        },
         |events| tx.send_batch(checkout, events).context("session dropped"),
         || tx.send(Work::Rescan { checkout: checkout.into() }).context("session dropped"),
     )
@@ -1186,7 +1274,8 @@ mod tests {
         let (urgent_tx, _urgent_rx) = unbounded_channel();
         let (walk_tx, _walk_rx) = unbounded_channel();
         let (bulk_tx, _bulk_rx) = unbounded_channel();
-        let mut outbound = Outbound::new(urgent_tx, walk_tx, bulk_tx);
+        let (meta_tx, _meta_rx) = unbounded_channel();
+        let mut outbound = Outbound::new(urgent_tx, walk_tx, bulk_tx, meta_tx, 2);
         let key = (
             TransferId(1),
             "src".into(),
@@ -1216,6 +1305,47 @@ mod tests {
             },
         );
         assert!(outbound.suppress_ask(&key));
+    }
+
+    #[tokio::test]
+    async fn next_outbound_yields_to_walk_after_urgent_burst() {
+        let (urgent_tx, mut urgent_rx) = unbounded_channel();
+        let (walk_tx, mut walk_rx) = unbounded_channel();
+        for i in 1..=20 {
+            urgent_tx
+                .send(ProtocolMessage::SignatureRequest {
+                    transfer_id: TransferId(i),
+                    checkout_id: "shared".into(),
+                    path: CanonicalPath::parse("/shared/a.bin").unwrap(),
+                    want_hash: ContentHash::ZERO,
+                    signature: Vec::new(),
+                })
+                .unwrap();
+        }
+        walk_tx
+            .send(ProtocolMessage::DirListRequest {
+                checkout_id: "knowledge".into(),
+                path: CanonicalPath::parse("/knowledge").unwrap(),
+                after: None,
+            })
+            .unwrap();
+
+        let mut streak = 0usize;
+        let mut saw_walk_at = None;
+        for step in 0..=MAX_URGENT_BURST {
+            let msg = next_outbound(&mut urgent_rx, &mut walk_rx, &mut streak)
+                .await
+                .unwrap();
+            if matches!(msg, ProtocolMessage::DirListRequest { .. }) {
+                saw_walk_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(
+            saw_walk_at,
+            Some(MAX_URGENT_BURST),
+            "walk message must be serviced right after MAX_URGENT_BURST urgent frames"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -785,4 +785,266 @@ fn tcp_dir_rename_and_recreate_swap_preserves_new_files() {
         "unexpected missing_hash in daemon logs:\n{logs}"
     );
     pair.kill_both();
+}
+
+#[test]
+fn cold_start_identical_large_files_with_mtime_drift_settle_idle_over_tcp_without_bulk_downloads() {
+    let sandbox = SyncSandbox::new();
+    let shared_local = sandbox.add_checkout("grok-bot-box", "shared");
+    let knowledge_local = sandbox.add_checkout("grok-bot-box", "knowledge");
+    let master_key = sandbox.path().join("master/master.key");
+    let slave_key = sandbox.slave_root("grok-bot-box").join("slave.key");
+    let master_pub = keygen(&master_key);
+    let slave_pub = keygen(&slave_key);
+
+    let central_shared = sandbox.central_root().join("shared");
+    let central_knowledge = sandbox.central_root().join("knowledge");
+    fs::create_dir_all(&central_shared).unwrap();
+    fs::create_dir_all(&central_knowledge).unwrap();
+
+    // Three byte-identical large files differing only in mtime (10 Dec central vs 13 Dec local),
+    // totaling 16 MiB of payload.
+    let central_mtime: i64 = 1_765_324_800_000_000_000;
+    let local_mtime: i64 = central_mtime + 3 * 86_400 * 1_000_000_000;
+    let large_specs: &[(&str, usize, u8)] = &[
+        ("frt/frt.sqlite", 8 * 1024 * 1024, 0x11),
+        ("frt/frt-copy.pdf", 4 * 1024 * 1024, 0x22),
+        ("frt/direct/trial/4a8cafe6.tgz", 4 * 1024 * 1024, 0x33),
+    ];
+    let mut orig_inos = Vec::new();
+    for &(rel, size, seed) in large_specs {
+        let mut bytes = vec![0u8; size];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 8)) as u8);
+        }
+        sandbox.tree(&central_shared).file(rel, &bytes);
+        sandbox.tree(&central_shared).set_mtime_ns(rel, central_mtime);
+        sandbox.tree(&shared_local).file(rel, &bytes);
+        sandbox.tree(&shared_local).set_mtime_ns(rel, local_mtime);
+        orig_inos.push((rel, fs::symlink_metadata(shared_local.join(rel)).unwrap().ino()));
+    }
+
+    // Plus one central-only file and one genuinely differing file in `shared`.
+    let central_only_bytes = vec![0x44u8; 256 * 1024];
+    sandbox
+        .tree(&central_shared)
+        .file("frt/central-only.bin", &central_only_bytes);
+    let diff_central_bytes = vec![0x55u8; 256 * 1024];
+    let diff_local_bytes = vec![0x66u8; 256 * 1024];
+    sandbox
+        .tree(&central_shared)
+        .file("frt/diff.bin", &diff_central_bytes);
+    sandbox
+        .tree(&shared_local)
+        .file("frt/diff.bin", &diff_local_bytes);
+
+    // Plus two small local files in a second checkout `knowledge`.
+    let log_bytes = b"restored december log\n";
+    let hot_bytes = b"restored hot paths\n";
+    sandbox
+        .tree(&knowledge_local)
+        .file("_archive/log/2026-12.md", log_bytes);
+    sandbox
+        .tree(&knowledge_local)
+        .file("_librarian/hot-paths.md", hot_bytes);
+
+    let master_cfg = MasterConfig {
+        central_root: sandbox.central_root().to_string_lossy().into_owned(),
+        listen_addr: "127.0.0.1:0".into(),
+        transport: TransportKind::Tcp.into(),
+        master_key_path: master_key.to_string_lossy().into_owned(),
+        db_path: sandbox.master_db().to_string_lossy().into_owned(),
+        log_level: "info".into(),
+        watcher_debounce_ms: 200,
+        rescan_interval_seconds: 5,
+        status_interval_seconds: 1,
+        max_checkouts_per_slave: 100,
+        max_connections: 100,
+        max_connection_attempts_per_minute: 60,
+        control_socket: None,
+        control_socket_mode: None,
+        slaves: vec![SlaveAcl {
+            id: "grok-bot-box".into(),
+            public_keys: vec![slave_pub],
+            allowed_prefixes: vec!["/shared".into(), "/knowledge".into()],
+        }],
+        tune: TuneSpec::default(),
+    };
+    let master_cfg_path = sandbox.master_config_path();
+    write_toml(&master_cfg_path, &master_cfg.to_toml().unwrap());
+
+    let master_log = sandbox.path().join("master.log");
+    let slave_log = sandbox.path().join("slave.log");
+    let mut master = KillOnDrop::new(spawn_logged(
+        &["master", "--config", master_cfg_path.to_str().unwrap()],
+        &master_log,
+    ));
+    let master_text = wait_log(
+        master.inner(),
+        &master_log,
+        "listening on ",
+        Duration::from_secs(15),
+    );
+    let master_addr = listen_addr(&master_text);
+
+    let slave_cfg = SlaveConfig {
+        slave_id: "grok-bot-box".into(),
+        master_addr,
+        transport: TransportKind::Tcp,
+        slave_key_path: slave_key.to_string_lossy().into_owned(),
+        master_public_keys: vec![master_pub],
+        db_path: sandbox.slave_db("grok-bot-box").to_string_lossy().into_owned(),
+        log_level: "info".into(),
+        max_checkouts_per_slave: 100,
+        watcher_debounce_ms: 200,
+        rescan_interval_seconds: 5,
+        status_interval_seconds: 1,
+        control_socket: None,
+        control_socket_mode: None,
+        checkouts: vec![
+            CheckoutConfig {
+                id: "shared".into(),
+                central: "/shared".into(),
+                local: shared_local.to_string_lossy().into_owned(),
+            },
+            CheckoutConfig {
+                id: "knowledge".into(),
+                central: "/knowledge".into(),
+                local: knowledge_local.to_string_lossy().into_owned(),
+            },
+        ],
+        tune: TuneSpec::default(),
+    };
+    let slave_cfg_path = sandbox.slave_root("grok-bot-box").join("slave.toml");
+    write_toml(&slave_cfg_path, &slave_cfg.to_toml().unwrap());
+    let mut slave = KillOnDrop::new(spawn_logged(
+        &["slave", "--config", slave_cfg_path.to_str().unwrap()],
+        &slave_log,
+    ));
+
+    let log_tails = || {
+        format!(
+            "--- master.log ---\n{}\n--- slave.log ---\n{}",
+            fs::read_to_string(&master_log).unwrap_or_default(),
+            fs::read_to_string(&slave_log).unwrap_or_default()
+        )
+    };
+
+    wait_log(
+        slave.inner(),
+        &slave_log,
+        "connected to ",
+        Duration::from_secs(15),
+    );
+
+    // Wait for genuine central-only/differing files AND small knowledge uploads to sync.
+    wait_bytes(
+        &shared_local.join("frt/central-only.bin"),
+        &central_only_bytes,
+        Duration::from_secs(30),
+        log_tails,
+    );
+    wait_bytes(
+        &shared_local.join("frt/diff.bin"),
+        &diff_central_bytes,
+        Duration::from_secs(30),
+        log_tails,
+    );
+    wait_bytes(
+        &central_knowledge.join("_archive/log/2026-12.md"),
+        log_bytes,
+        Duration::from_secs(30),
+        log_tails,
+    );
+    wait_bytes(
+        &central_knowledge.join("_librarian/hot-paths.md"),
+        hot_bytes,
+        Duration::from_secs(30),
+        log_tails,
+    );
+
+    // Wait for slave to settle into `health=idle` with zero pending transfers across rescans.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = fs::read_to_string(&slave_log).unwrap_or_default();
+        if text
+            .lines()
+            .any(|l| l.contains("health=idle") && l.contains("pending=0 pending_pulls=0"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "slave never settled into health=idle:\n{}",
+            log_tails()
+        );
+        sleep(Duration::from_millis(100));
+    }
+
+    // All three identical large files must have had their mtime updated in place
+    // (preserving original inode, proving zero bulk download or replacement).
+    for (rel, orig_ino) in orig_inos {
+        let md = fs::symlink_metadata(shared_local.join(rel)).unwrap();
+        assert_eq!(
+            md.ino(),
+            orig_ino,
+            "{rel} inode changed — was replaced instead of metadata updated in place\n{}",
+            log_tails()
+        );
+        let got_mtime = md.mtime() * 1_000_000_000 + md.mtime_nsec();
+        assert_eq!(
+            got_mtime,
+            central_mtime,
+            "{rel} mtime did not update to central's timestamp\n{}",
+            log_tails()
+        );
+    }
+
+    // Verify total bytes downloaded by the slave is nowhere near the 16 MiB of identical files.
+    let slave_text = fs::read_to_string(&slave_log).unwrap_or_default();
+    let master_text = fs::read_to_string(&master_log).unwrap_or_default();
+    let total_bytes_in: u64 = slave_text
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("bytes_in=")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .sum();
+    assert!(
+        total_bytes_in < 2 * 1024 * 1024,
+        "slave downloaded {total_bytes_in} bytes despite 16 MiB of byte-identical files:\n{}",
+        log_tails()
+    );
+    assert!(
+        !slave_text.contains("unknown_transfer") && !master_text.contains("unknown_transfer"),
+        "unexpected unknown_transfer during cold start + aggressive rescans:\n{}",
+        log_tails()
+    );
+    assert!(
+        !slave_text.contains("session closed"),
+        "unexpected session closed drop:\n{}",
+        log_tails()
+    );
+    assert!(
+        !slave_text
+            .lines()
+            .any(|l| l.contains("apply_fail=") && !l.contains("apply_fail=0")),
+        "unexpected apply_fail spike:\n{}",
+        log_tails()
+    );
+
+    // No leftover partial temp files in `.arborsync-tmp/`.
+    let tmp_entries: Vec<_> = fs::read_dir(shared_local.join(".arborsync-tmp"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        tmp_entries.is_empty(),
+        "leftover .arborsync-tmp entries: {tmp_entries:?}\n{}",
+        log_tails()
+    );
+
+    drop(slave);
+    drop(master);
 }

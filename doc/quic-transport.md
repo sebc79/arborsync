@@ -5,7 +5,7 @@ Normative source: `spec.md` §11 and §12. Implementation lives in `core/src/tra
 ## Stack
 
 - **QUIC (default on slave, `transport = "quic"`):** QUIC (RFC 9000) via `quinn` 0.11 (`runtime-tokio`, `rustls-ring`) over UDP.
-- **TCP (`transport = "tcp"`):** TCP (`TCP_NODELAY`) encrypted with `tokio-rustls` 0.26 (`ring`) and multiplexed with `yamux` 0.13. Each `yamux` stream carries a 1-byte kind tag (`0x01` bidirectional control, `0x02` unidirectional bulk, `0x03` keep-alive ping), supporting up to 256 concurrent outbound unidirectional streams per side (`YAMUX_MAX_STREAMS = 544`, 32 KiB split send size, `MAX_UNTAGGED_INBOUND = 64`).
+- **TCP (`transport = "tcp"`):** TCP (`TCP_NODELAY`) encrypted with `tokio-rustls` 0.26 (`ring`) and multiplexed with `yamux` 0.13. Each `yamux` stream carries a 1-byte kind tag (`0x01` bidirectional control, `0x02` unidirectional bulk, `0x03` keep-alive ping), supporting up to 240 concurrent outbound unidirectional streams per side (`TCP_MAX_OUTBOUND_UNI = 240`, leaving headroom below `yamux`'s `MAX_ACK_BACKLOG = 256` for control and keep-alive pings; `YAMUX_MAX_STREAMS = 1024`, 32 KiB split send size, bounded connection receive window, `MAX_UNTAGGED_INBOUND = 64`).
 - **Mutual TLS 1.3 (`core/src/transport/tls.rs`):** Both QUIC and TCP share the exact same `rustls` 0.23 (`ring`) TLS 1.3 security configuration:
   - Persisted 32-byte **Ed25519 static keys** on both sides (`arborsync keygen`, mode `0600`, pinned as `hex:<64 hex chars>`). Both transports use the exact same key files, pins, ACLs, and wire frames.
   - Deterministic self-signed X.509v3 Ed25519 leaf certificates (`CN=arborsync`) synthesized from the 32-byte seed. No intermediates are allowed.

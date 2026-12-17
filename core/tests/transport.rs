@@ -1179,8 +1179,9 @@ async fn tcp_open_uni_backpressure_is_cancel_safe_and_unblocks_on_close() {
     let dir = tempfile::tempdir().unwrap();
     let (client_conn, server_conn, _, _) = connect_pair(dir.path(), TransportKind::Tcp).await;
 
-    let mut held_sends = Vec::with_capacity(256);
-    for _ in 0..256 {
+    let limit = transport::TCP_MAX_OUTBOUND_UNI;
+    let mut held_sends = Vec::with_capacity(limit);
+    for _ in 0..limit {
         let mut s = client_conn.open_uni().await.unwrap();
         s.finish().unwrap();
         held_sends.push(s);
@@ -1190,17 +1191,28 @@ async fn tcp_open_uni_backpressure_is_cancel_safe_and_unblocks_on_close() {
         tokio::time::timeout(Duration::from_millis(80), client_conn.open_uni())
             .await
             .is_err(),
-        "open_uni #257 should wait for receiver stream credits"
+        "open_uni beyond TCP_MAX_OUTBOUND_UNI should wait for receiver stream credits"
     );
+
+    // Even with all outbound uni credits saturated and unaccepted by the peer,
+    // priority stream opens (control / keepalive ping) must still succeed
+    // without blocking on yamux's internal MAX_ACK_BACKLOG = 256 limit.
+    let (_ctrl_tx, _ctrl_rx) = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport::open_control(&client_conn),
+    )
+    .await
+    .expect("priority open_control must not stall behind saturated uni streams")
+    .expect("priority open_control should succeed");
 
     let one = server_conn.accept_uni().await.unwrap();
     drop(one);
 
-    let mut s257 = tokio::time::timeout(Duration::from_secs(5), client_conn.open_uni())
+    let mut s_next = tokio::time::timeout(Duration::from_secs(5), client_conn.open_uni())
         .await
-        .expect("open_uni #257 should wake after server drops 1 stream")
-        .expect("open_uni #257 should succeed");
-    s257.finish().unwrap();
+        .expect("next open_uni should wake after server drops 1 stream")
+        .expect("next open_uni should succeed");
+    s_next.finish().unwrap();
 
     let c_wait = client_conn.clone();
     let waiter = tokio::spawn(async move { c_wait.open_uni().await });
@@ -1277,4 +1289,82 @@ async fn tcp_concurrent_control_flood_across_split_tasks_never_stalls() {
     tokio::time::timeout(Duration::from_secs(15), run)
         .await
         .expect("concurrent split-task TCP control flood stalled");
+}
+
+#[tokio::test]
+async fn tcp_control_reader_surfaces_driver_close_reason_instead_of_generic_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (client_conn, server_conn, _, _) = connect_pair(dir.path(), TransportKind::Tcp).await;
+    let (_c_tx, mut c_rx) = transport::open_control(&client_conn).await.unwrap();
+    let (_s_tx, _s_rx) = transport::accept_control(&server_conn).await.unwrap();
+
+    let waiter = tokio::spawn(async move { transport::read_frame(&mut c_rx).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    client_conn.close(b"idle timeout");
+
+    let err = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("control reader did not unblock on close")
+        .unwrap()
+        .expect_err("expected error on closed control stream");
+    let text = err.to_string();
+    assert!(
+        text.contains("idle timeout"),
+        "expected TCP control reader to surface close reason, got: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn tcp_bidirectional_high_churn_uni_burst_never_hits_too_many_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let (client_conn, server_conn, _, _) = connect_pair(dir.path(), TransportKind::Tcp).await;
+
+    let per_side = 600usize;
+    let payload = b"small-churn-payload";
+    let want_hash = hash_bytes(payload);
+
+    let send_side = |conn: transport::Connection, tag: &'static str| async move {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..per_side {
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            let c = conn.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let xfer = BulkTransfer {
+                    header: BulkHeader {
+                        transfer_id: TransferId(i as u64 + 1),
+                        path: p(&format!("/{tag}/f{i}.bin")),
+                        checkout_id: tag.into(),
+                        want_hash,
+                        encoding: BulkEncoding::Whole,
+                        size: payload.len() as u64,
+                    },
+                    body: payload.to_vec(),
+                };
+                transport::write_bulk(&c, &xfer).await.unwrap();
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+    };
+
+    let recv_side = |conn: transport::Connection| async move {
+        for _ in 0..per_side {
+            let (hdr, body) = transport::accept_bulk(&conn).await.unwrap();
+            assert_eq!(body.len() as u64, hdr.size);
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            send_side(client_conn.clone(), "c"),
+            send_side(server_conn.clone(), "s"),
+            recv_side(server_conn.clone()),
+            recv_side(client_conn.clone()),
+        );
+    })
+    .await
+    .expect("bidirectional high-churn uni burst must not stall or hit TooManyStreams");
 }

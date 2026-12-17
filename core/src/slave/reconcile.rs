@@ -940,10 +940,19 @@ impl Slave {
                 {
                     return Ok(());
                 }
+                let master_dir = matches!(master_child, Some(DirChild::Directory { .. }));
+                if !master_dir
+                    && self.outbound.has_active_inbound_pull_or_matching(
+                        checkout_id,
+                        &child_path,
+                        master_child,
+                    )
+                {
+                    return Ok(());
+                }
                 if authority == TreeAuthority::Restore {
                     self.sidecar_diverged(checkout_id, &child_path)?;
                 }
-                let master_dir = matches!(master_child, Some(DirChild::Directory { .. }));
                 let slave_dir = matches!(slave_child, Some(DirChild::Directory { .. }));
                 if slave_child.is_some()
                     && master_dir != slave_dir
@@ -982,6 +991,18 @@ impl Slave {
                 }
             }
             WalkAction::AnnounceCreate | WalkAction::AnnounceCas => {
+                if self
+                    .outbound
+                    .has_active_inbound_or_hashing(checkout_id, &child_path)
+                {
+                    if local_meta.is_some_and(FileMetadata::is_dir) {
+                        batch
+                            .plan
+                            .send
+                            .push(dir_list_request(checkout_id, child_path));
+                    }
+                    return Ok(());
+                }
                 if master_child.is_none() && last_synced.is_some() && local_file == last_synced {
                     self.write_last_synced(checkout_id, &child_path, None, None)?;
                 }

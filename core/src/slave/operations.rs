@@ -4,6 +4,7 @@ use std::time::Instant;
 use crate::apply::{self, ActiveJobGuard, PendingGen};
 use crate::bulk_tracker::{BulkApplyTracker, CompletedTransferCache, FinishDecision};
 use crate::hash::{ContentHash, FileNode};
+use crate::merkle::{DirChild, file_node};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::CanonicalPath;
 use crate::protocol::{
@@ -280,6 +281,13 @@ pub(super) enum ClaimOp {
         path: CanonicalPath,
         sidecar_policy: SidecarPolicy,
     },
+    InboundMeta {
+        job_id: u64,
+        path: CanonicalPath,
+        new: FileMetadata,
+        sidecar_policy: SidecarPolicy,
+        fail_on_unreadable: bool,
+    },
     InboundPull {
         path: CanonicalPath,
     },
@@ -297,6 +305,7 @@ impl ClaimOp {
         match self {
             Self::Hashing { path }
             | Self::InboundTransfer { path, .. }
+            | Self::InboundMeta { path, .. }
             | Self::InboundPull { path } => f(path, LockKind::Subtree),
             Self::Staged { path, kind } | Self::Announce { path, kind, .. } => {
                 f(path, announce_lock(*kind));
@@ -390,7 +399,10 @@ impl ClaimOp {
                     && path == op_path
                     && matches!(outcome, TransferOutcome::Failed(_))
             }
-            Self::Hashing { .. } | Self::Staged { .. } | Self::InboundPull { .. } => false,
+            Self::Hashing { .. }
+            | Self::Staged { .. }
+            | Self::InboundMeta { .. }
+            | Self::InboundPull { .. } => false,
         }
     }
 
@@ -506,11 +518,21 @@ struct ClaimRecord {
     op: ClaimOp,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FinishedInboundMeta {
+    pub(super) checkout_id: String,
+    pub(super) path: CanonicalPath,
+    pub(super) new: FileMetadata,
+    pub(super) sidecar_policy: SidecarPolicy,
+    pub(super) fail_on_unreadable: bool,
+}
+
 #[derive(Default)]
 struct CheckoutLocks {
     trie: CheckoutLockTrie,
     hashing_to_claim: HashMap<CanonicalPath, ClaimId>,
     announce_to_claim: HashMap<CanonicalPath, ClaimId>,
+    meta_to_claim: HashMap<CanonicalPath, ClaimId>,
     pull_to_claim: HashMap<CanonicalPath, ClaimId>,
     delete_roots: HashMap<CanonicalPath, Vec<ClaimId>>,
 }
@@ -520,6 +542,7 @@ impl CheckoutLocks {
         self.trie.is_empty()
             && self.hashing_to_claim.is_empty()
             && self.announce_to_claim.is_empty()
+            && self.meta_to_claim.is_empty()
             && self.pull_to_claim.is_empty()
             && self.delete_roots.is_empty()
     }
@@ -527,21 +550,25 @@ impl CheckoutLocks {
 
 /// Single authoritative registry for all in-flight [`Slave`] operations and
 /// outbound CAS scheduling state: outbound announces/deletes/renames/hashing/
-/// staged claims, recovery ops, inbound bulk transfers, inbound dir-list pulls,
-/// parents-before-children dirty paths, and queued rename hints.
+/// staged claims, recovery ops, inbound bulk transfers, inbound meta verifies,
+/// inbound dir-list pulls, parents-before-children dirty paths, and queued
+/// rename hints.
 ///
 /// Every secondary index (`checkouts`, `transfer_to_claim`,
-/// `recovery_by_checkout`, and `pending_bulk`'s `ClaimId` payload) holds IDs
-/// only and is maintained in strict bijection with `claims`.
+/// `meta_job_to_claim`, `recovery_by_checkout`, and `pending_bulk`'s `ClaimId`
+/// payload) holds IDs only and is maintained in strict bijection with `claims`.
 pub(super) struct OperationRegistry {
     next_claim_id: u64,
+    next_meta_job_id: u64,
     claims: HashMap<ClaimId, ClaimRecord>,
     checkouts: HashMap<String, CheckoutLocks>,
     transfer_to_claim: HashMap<TransferId, ClaimId>,
+    meta_job_to_claim: HashMap<u64, ClaimId>,
     recovery_by_checkout: HashMap<String, HashSet<ClaimId>>,
     pending_bulk: BulkApplyTracker<TransferId, ClaimId>,
     completed_inbound: CompletedTransferCache<TransferId, SlaveCompletedInbound>,
     rename_count: usize,
+    meta_count: usize,
     pull_count: usize,
     pub(super) dirty: BTreeMap<(String, usize, CanonicalPath), DirtyMode>,
     pub(super) rename_hints: RenameHintQueue,
@@ -551,13 +578,16 @@ impl OperationRegistry {
     pub(super) fn new() -> Self {
         Self {
             next_claim_id: 1,
+            next_meta_job_id: 1,
             claims: HashMap::new(),
             checkouts: HashMap::new(),
             transfer_to_claim: HashMap::new(),
+            meta_job_to_claim: HashMap::new(),
             recovery_by_checkout: HashMap::new(),
             pending_bulk: BulkApplyTracker::new(),
             completed_inbound: CompletedTransferCache::new(),
             rename_count: 0,
+            meta_count: 0,
             pull_count: 0,
             dirty: BTreeMap::new(),
             rename_hints: RenameHintQueue::default(),
@@ -578,6 +608,7 @@ impl OperationRegistry {
             !matches!(
                 op,
                 ClaimOp::InboundTransfer { .. }
+                    | ClaimOp::InboundMeta { .. }
                     | ClaimOp::InboundPull { .. }
                     | ClaimOp::RecoveryPush { .. }
                     | ClaimOp::RecoveryDelete { .. }
@@ -631,6 +662,13 @@ impl OperationRegistry {
                 ClaimOp::Staged { .. } => {}
                 ClaimOp::InboundTransfer { transfer_id, .. } => {
                     self.index_transfer(*transfer_id, claim_id);
+                }
+                ClaimOp::InboundMeta { job_id, path, .. } => {
+                    let prev_path = ck.meta_to_claim.insert(path.clone(), claim_id);
+                    debug_assert!(prev_path.is_none(), "duplicate meta claim for {path:?}");
+                    let prev_job = self.meta_job_to_claim.insert(*job_id, claim_id);
+                    debug_assert!(prev_job.is_none(), "duplicate meta job_id {job_id}");
+                    self.meta_count += 1;
                 }
                 ClaimOp::InboundPull { path } => {
                     let prev = ck.pull_to_claim.insert(path.clone(), claim_id);
@@ -717,6 +755,18 @@ impl OperationRegistry {
                             self.pending_bulk.remove(transfer_id);
                         }
                     }
+                    ClaimOp::InboundMeta { job_id, path, .. } => {
+                        if ck.meta_to_claim.get(path) == Some(&claim_id) {
+                            ck.meta_to_claim.remove(path);
+                        }
+                        if self.meta_job_to_claim.get(job_id) == Some(&claim_id) {
+                            self.meta_job_to_claim.remove(job_id);
+                        }
+                        self.meta_count = self
+                            .meta_count
+                            .checked_sub(1)
+                            .expect("meta_count underflow");
+                    }
                     ClaimOp::InboundPull { path } => {
                         if ck.pull_to_claim.get(path) == Some(&claim_id) {
                             ck.pull_to_claim.remove(path);
@@ -782,7 +832,7 @@ impl OperationRegistry {
     }
 
     pub(super) fn pending_inbound_count(&self) -> usize {
-        self.pending_bulk.len()
+        self.pending_bulk.len() + self.meta_count
     }
 
     pub(super) fn pending_pull_count(&self) -> usize {
@@ -794,7 +844,7 @@ impl OperationRegistry {
             || self
                 .checkouts
                 .get(checkout_id)
-                .is_some_and(|ck| !ck.pull_to_claim.is_empty())
+                .is_some_and(|ck| !ck.pull_to_claim.is_empty() || !ck.meta_to_claim.is_empty())
     }
 
     pub(super) fn pending_recovery_count(&self, checkout_id: &str) -> usize {
@@ -1121,6 +1171,199 @@ impl OperationRegistry {
         claim_id
     }
 
+    pub(super) fn track_inbound_meta(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+        new: FileMetadata,
+        sidecar_policy: SidecarPolicy,
+        fail_on_unreadable: bool,
+    ) -> (u64, ClaimId) {
+        self.drop_inbound_at_path(checkout_id, &path);
+        let job_id = self.next_meta_job_id;
+        self.next_meta_job_id = self
+            .next_meta_job_id
+            .checked_add(1)
+            .expect("meta job_id overflow");
+        let claim_id = self.insert_claim(
+            checkout_id,
+            ClaimOp::InboundMeta {
+                job_id,
+                path,
+                new,
+                sidecar_policy,
+                fail_on_unreadable,
+            },
+        );
+        (job_id, claim_id)
+    }
+
+    pub(super) fn finish_inbound_meta(&mut self, job_id: u64) -> Option<FinishedInboundMeta> {
+        let claim_id = self.meta_job_to_claim.get(&job_id).copied()?;
+        let released = self.release(claim_id)?;
+        let ClaimOp::InboundMeta {
+            path,
+            new,
+            sidecar_policy,
+            fail_on_unreadable,
+            ..
+        } = released.op
+        else {
+            unreachable!("meta_job_to_claim must point to InboundMeta");
+        };
+        Some(FinishedInboundMeta {
+            checkout_id: released.checkout_id,
+            path,
+            new,
+            sidecar_policy,
+            fail_on_unreadable,
+        })
+    }
+
+    /// If an inbound bulk transfer is already pending at `(checkout_id, path)`
+    /// for the exact same target [`FileMetadata`], merge its sidecar policy in
+    /// place instead of evicting and restarting the download.
+    pub(super) fn reuse_matching_inbound_transfer(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        sidecar_policy: SidecarPolicy,
+    ) -> bool {
+        let matching_tid = self
+            .pending_bulk
+            .slot_keys(&(), checkout_id, path)
+            .copied()
+            .find(|tid| {
+                self.pending_bulk
+                    .get(tid)
+                    .is_some_and(|entry| &entry.new == new)
+            });
+        let Some(tid) = matching_tid else {
+            return false;
+        };
+        let claim_id = self
+            .pending_bulk
+            .get(&tid)
+            .expect("slot_keys entry must exist in waiting")
+            .extra;
+        if let Some(rec) = self.claims.get_mut(&claim_id) {
+            if let ClaimOp::InboundTransfer {
+                sidecar_policy: existing_policy,
+                ..
+            } = &mut rec.op
+            {
+                *existing_policy = merge_sidecar_policy(*existing_policy, sidecar_policy);
+            }
+        }
+        true
+    }
+
+    /// If an off-actor `InboundMeta` verification job is already in flight at
+    /// `(checkout_id, path)` for the exact same target [`FileMetadata`], merge
+    /// its policies in place without spawning a duplicate file hash.
+    pub(super) fn reuse_matching_inbound_meta(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        sidecar_policy: SidecarPolicy,
+        fail_on_unreadable: bool,
+    ) -> bool {
+        let Some(claim_id) = self
+            .checkouts
+            .get(checkout_id)
+            .and_then(|ck| ck.meta_to_claim.get(path).copied())
+        else {
+            return false;
+        };
+        let Some(rec) = self.claims.get_mut(&claim_id) else {
+            return false;
+        };
+        let ClaimOp::InboundMeta {
+            new: existing,
+            sidecar_policy: existing_policy,
+            fail_on_unreadable: existing_fail,
+            ..
+        } = &mut rec.op
+        else {
+            return false;
+        };
+        if existing != new {
+            return false;
+        }
+        *existing_policy = merge_sidecar_policy(*existing_policy, sidecar_policy);
+        *existing_fail |= fail_on_unreadable;
+        true
+    }
+
+    /// True if `path` already has an active inbound operation (`InboundTransfer`,
+    /// `InboundMeta`, `InboundPull`) covering it, an active `Hashing` claim, or
+    /// a covering structural `Delete`/`Rename`. Intentionally does NOT treat
+    /// `ClaimOp::Announce` as blocking so reconcile can re-announce leftover
+    /// creates when master does not yet have them.
+    pub(super) fn has_active_inbound_or_hashing(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> bool {
+        if self.has_hashing(checkout_id, path)
+            || self.has_subtree_rename_or_delete(checkout_id, path)
+        {
+            return true;
+        }
+        let ck = self.checkouts.get(checkout_id);
+        let check_path = |p: &CanonicalPath| {
+            self.pending_bulk.has_slot(&(), checkout_id, p)
+                || ck.is_some_and(|c| {
+                    c.meta_to_claim.contains_key(p) || c.pull_to_claim.contains_key(p)
+                })
+        };
+        if check_path(path) {
+            return true;
+        }
+        path.ancestors().any(|anc| check_path(&anc))
+    }
+
+    /// True if `WalkAction::Pull` for a non-directory `path` is already covered
+    /// by an in-flight `InboundPull`, or by an active `InboundTransfer` or
+    /// `InboundMeta` whose target `FileNode` matches `master_child`.
+    pub(super) fn has_active_inbound_pull_or_matching(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        master_child: Option<&DirChild>,
+    ) -> bool {
+        let ck = self.checkouts.get(checkout_id);
+        if ck.is_some_and(|c| c.pull_to_claim.contains_key(path)) {
+            return true;
+        }
+        let Some(DirChild::File { node, .. }) = master_child else {
+            return false;
+        };
+        if self
+            .pending_bulk
+            .slot_keys(&(), checkout_id, path)
+            .any(|tid| {
+                self.pending_bulk
+                    .get(tid)
+                    .is_some_and(|entry| file_node(&entry.new) == *node)
+            })
+        {
+            return true;
+        }
+        if let Some(claim_id) = ck.and_then(|c| c.meta_to_claim.get(path).copied()) {
+            if let Some(rec) = self.claims.get(&claim_id) {
+                if let ClaimOp::InboundMeta { new, .. } = &rec.op {
+                    if file_node(new) == *node {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn prepare_inbound_bulk(&self, header: &BulkHeader) -> Option<EntryKind> {
         self.pending_bulk
             .matching_pending(&header.transfer_id, header)
@@ -1288,6 +1531,13 @@ impl OperationRegistry {
                 self.release(claim_id);
             }
         }
+        if let Some(claim_id) = self
+            .checkouts
+            .get(checkout_id)
+            .and_then(|ck| ck.meta_to_claim.get(path).copied())
+        {
+            self.release(claim_id);
+        }
     }
 
     pub(super) fn clear_inbound_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
@@ -1297,17 +1547,18 @@ impl OperationRegistry {
         {
             self.release(entry.extra);
         }
-        let pull_claims: Vec<ClaimId> = self
+        let covered_claims: Vec<ClaimId> = self
             .checkouts
             .get(checkout_id)
             .map(|ck| {
                 ck.pull_to_claim
                     .iter()
+                    .chain(ck.meta_to_claim.iter())
                     .filter_map(|(path, &claim_id)| prefix.covers(path).then_some(claim_id))
                     .collect()
             })
             .unwrap_or_default();
-        for claim_id in pull_claims {
+        for claim_id in covered_claims {
             self.release(claim_id);
         }
     }
@@ -1437,7 +1688,10 @@ impl OperationRegistry {
                     _ => unreachable!("checked variant"),
                 }
             }
-            ClaimOp::Hashing { .. } | ClaimOp::Staged { .. } | ClaimOp::InboundPull { .. } => {
+            ClaimOp::Hashing { .. }
+            | ClaimOp::Staged { .. }
+            | ClaimOp::InboundMeta { .. }
+            | ClaimOp::InboundPull { .. } => {
                 unreachable!("non-transfer ClaimOp never accepts_result")
             }
         }
@@ -1487,10 +1741,12 @@ impl OperationRegistry {
         self.claims.clear();
         self.checkouts.clear();
         self.transfer_to_claim.clear();
+        self.meta_job_to_claim.clear();
         self.recovery_by_checkout.clear();
         self.pending_bulk.clear();
         self.completed_inbound.clear_scope(&());
         self.rename_count = 0;
+        self.meta_count = 0;
         self.pull_count = 0;
         self.dirty.clear();
         self.rename_hints.clear();
@@ -1565,9 +1821,11 @@ impl OperationRegistry {
         self.claims.is_empty()
             && self.checkouts.is_empty()
             && self.transfer_to_claim.is_empty()
+            && self.meta_job_to_claim.is_empty()
             && self.recovery_by_checkout.is_empty()
             && self.pending_bulk.len() == 0
             && self.rename_count == 0
+            && self.meta_count == 0
             && self.pull_count == 0
     }
 
@@ -1614,6 +1872,8 @@ impl OperationRegistry {
         let mut expected_tries: HashMap<String, CheckoutLockTrie> = HashMap::new();
         let mut expected_hashing: HashMap<(String, CanonicalPath), ClaimId> = HashMap::new();
         let mut expected_announce: HashMap<(String, CanonicalPath), ClaimId> = HashMap::new();
+        let mut expected_meta: HashMap<(String, CanonicalPath), ClaimId> = HashMap::new();
+        let mut expected_meta_jobs: HashMap<u64, ClaimId> = HashMap::new();
         let mut expected_pulls: HashMap<(String, CanonicalPath), ClaimId> = HashMap::new();
         let mut expected_delete_roots: HashMap<(String, CanonicalPath), HashSet<ClaimId>> =
             HashMap::new();
@@ -1622,6 +1882,7 @@ impl OperationRegistry {
         let mut expected_inbound_bulk: HashMap<TransferId, (String, CanonicalPath, ClaimId)> =
             HashMap::new();
         let mut expected_renames = 0usize;
+        let mut expected_meta_count = 0usize;
         let mut expected_pull_count = 0usize;
 
         for (&claim_id, rec) in &self.claims {
@@ -1692,6 +1953,16 @@ impl OperationRegistry {
                             .is_none()
                     );
                 }
+                ClaimOp::InboundMeta { job_id, path, .. } => {
+                    assert!(*job_id != 0);
+                    assert!(expected_meta_jobs.insert(*job_id, claim_id).is_none());
+                    assert!(
+                        expected_meta
+                            .insert((rec.checkout_id.clone(), path.clone()), claim_id)
+                            .is_none()
+                    );
+                    expected_meta_count += 1;
+                }
                 ClaimOp::InboundPull { path } => {
                     assert!(
                         expected_pulls
@@ -1704,8 +1975,10 @@ impl OperationRegistry {
         }
 
         assert_eq!(self.rename_count, expected_renames);
+        assert_eq!(self.meta_count, expected_meta_count);
         assert_eq!(self.pull_count, expected_pull_count);
         assert_eq!(self.transfer_to_claim, expected_transfers);
+        assert_eq!(self.meta_job_to_claim, expected_meta_jobs);
         assert_eq!(self.recovery_by_checkout, expected_recovery);
         for (ck_id, set) in &self.recovery_by_checkout {
             assert!(!set.is_empty(), "empty recovery set left for {ck_id}");
@@ -1714,6 +1987,7 @@ impl OperationRegistry {
         assert_eq!(self.checkouts.len(), expected_tries.len());
         let mut actual_hashing = 0usize;
         let mut actual_announce = 0usize;
+        let mut actual_meta = 0usize;
         let mut actual_pulls = 0usize;
         let mut actual_delete_roots = 0usize;
         for (ck_id, ck) in &self.checkouts {
@@ -1737,6 +2011,13 @@ impl OperationRegistry {
                     Some(&cid)
                 );
                 actual_announce += 1;
+            }
+            for (path, &cid) in &ck.meta_to_claim {
+                assert_eq!(
+                    expected_meta.get(&(ck_id.clone(), path.clone())),
+                    Some(&cid)
+                );
+                actual_meta += 1;
             }
             for (path, &cid) in &ck.pull_to_claim {
                 assert_eq!(
@@ -1762,6 +2043,7 @@ impl OperationRegistry {
         }
         assert_eq!(actual_hashing, expected_hashing.len());
         assert_eq!(actual_announce, expected_announce.len());
+        assert_eq!(actual_meta, expected_meta.len());
         assert_eq!(actual_pulls, expected_pulls.len());
         assert_eq!(actual_delete_roots, expected_delete_roots.len());
 
@@ -1773,6 +2055,21 @@ impl OperationRegistry {
                 "pending_bulk entry {:?} diverged from claims",
                 entry.transfer_id
             );
+        }
+    }
+}
+
+fn merge_sidecar_policy(existing: SidecarPolicy, incoming: SidecarPolicy) -> SidecarPolicy {
+    match (existing, incoming) {
+        (SidecarPolicy::AlwaysIfDiffers, _) | (_, SidecarPolicy::AlwaysIfDiffers) => {
+            SidecarPolicy::AlwaysIfDiffers
+        }
+        (SidecarPolicy::IfChangedFrom(a), SidecarPolicy::IfChangedFrom(b)) => {
+            if a == b {
+                SidecarPolicy::IfChangedFrom(a)
+            } else {
+                SidecarPolicy::AlwaysIfDiffers
+            }
         }
     }
 }

@@ -66,9 +66,45 @@ pub enum Reply {
     Bulk(Box<BulkTransfer>),
 }
 
+/// Off-actor read-only verification job for an in-place regular-file metadata
+/// update (e.g. cold-start `CasReject` or unbased `FileAnnounce` whose local
+/// bytes already match central).
+#[derive(Debug)]
+pub struct ApplyMetaJob {
+    job_id: u64,
+    root: PathBuf,
+    target_rel: CanonicalPath,
+    want_size: u64,
+    want_hash: ContentHash,
+}
+
+impl ApplyMetaJob {
+    pub fn run(self) -> ApplyMetaOutcome {
+        let result = apply::verify_regular_file_for_meta(
+            &self.root,
+            &self.target_rel,
+            self.want_size,
+            self.want_hash,
+        );
+        ApplyMetaOutcome {
+            job_id: self.job_id,
+            result,
+        }
+    }
+}
+
+/// Result of running an [`ApplyMetaJob`] off-actor, returned to
+/// [`Slave::finish_apply_meta`] for atomic metadata update and index commit.
+#[derive(Debug)]
+pub struct ApplyMetaOutcome {
+    job_id: u64,
+    result: Result<apply::VerifyMetaResult, apply::ApplyError>,
+}
+
 /// Unified outcome of one inbound control message on [`Slave`].
 ///
-/// Off-actor disk work (Copia signature generation and bulk file streaming)
+/// Off-actor disk work (Copia signature generation, in-place regular-file
+/// content verification for metadata-only updates, and bulk file streaming)
 /// is returned explicitly so the daemon runs it off-actor while
 /// [`Slave::handle`] executes the exact same transition path inline.
 #[derive(Debug)]
@@ -76,6 +112,10 @@ pub enum SlaveStep {
     Reply(Reply),
     Signature {
         job: SignatureJob,
+        also_send: Vec<ProtocolMessage>,
+    },
+    ApplyMeta {
+        job: ApplyMetaJob,
         also_send: Vec<ProtocolMessage>,
     },
     FulfillBulk {
@@ -200,7 +240,7 @@ pub(super) enum RemoveOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApplyMetaOutcome {
+enum SyncMetaOutcome {
     Applied,
     /// Disk diverged before metadata update; fall back to full replacement
     /// with conflict preservation.
@@ -913,13 +953,29 @@ impl Slave {
     }
 
     pub fn handle(&mut self, msg: ProtocolMessage) -> Result<Reply, SlaveError> {
-        match self.step(msg)? {
+        let step = self.step(msg)?;
+        self.finish_step_sync(step)
+    }
+
+    fn finish_step_sync(&mut self, step: SlaveStep) -> Result<Reply, SlaveError> {
+        match step {
             SlaveStep::Reply(reply) => Ok(reply),
             SlaveStep::Signature { job, also_send } => {
                 let host = job.host.clone();
                 let mut msgs = vec![job.try_build().map_err(SlaveError::io(&host))?];
                 msgs.extend(also_send);
                 Ok(Reply::Send(msgs))
+            }
+            SlaveStep::ApplyMeta { job, also_send } => {
+                let outcome = job.run();
+                let next = self.finish_apply_meta(outcome)?;
+                let mut reply = self.finish_step_sync(next)?;
+                if !also_send.is_empty() {
+                    if let Reply::Send(msgs) = &mut reply {
+                        msgs.extend(also_send);
+                    }
+                }
+                Ok(reply)
             }
             SlaveStep::FulfillBulk { job, .. } => {
                 let reply = self.run_fulfill_sync(job)?;
@@ -929,12 +985,8 @@ impl Slave {
         }
     }
 
-    /// Execute one inbound control message under the actor, returning any
-    /// off-actor disk work explicitly as a [`SlaveStep`].
-    pub fn step(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
-        self.status.inbound(None, &msg);
-        let step = self.step_message(msg)?;
-        match &step {
+    fn record_step(&mut self, step: &SlaveStep) {
+        match step {
             SlaveStep::Reply(reply) => self.record_reply(reply),
             SlaveStep::Signature { job, also_send } => {
                 self.status.outbound(
@@ -951,9 +1003,104 @@ impl Slave {
                     self.status.outbound(None, msg);
                 }
             }
+            SlaveStep::ApplyMeta { also_send, .. } => {
+                for msg in also_send {
+                    self.status.outbound(None, msg);
+                }
+            }
             SlaveStep::FulfillBulk { .. } => {}
         }
+    }
+
+    /// Execute one inbound control message under the actor, returning any
+    /// off-actor disk work explicitly as a [`SlaveStep`].
+    pub fn step(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
+        self.status.inbound(None, &msg);
+        let step = self.step_message(msg)?;
+        self.record_step(&step);
         Ok(step)
+    }
+
+    /// Complete an off-actor [`ApplyMetaJob`] under the actor, applying
+    /// metadata in place if the file still matches or falling back to a bulk
+    /// transfer if bytes diverged.
+    pub fn finish_apply_meta(
+        &mut self,
+        outcome: ApplyMetaOutcome,
+    ) -> Result<SlaveStep, SlaveError> {
+        let step = self.finish_apply_meta_inner(outcome)?;
+        self.record_step(&step);
+        Ok(step)
+    }
+
+    fn finish_apply_meta_inner(
+        &mut self,
+        outcome: ApplyMetaOutcome,
+    ) -> Result<SlaveStep, SlaveError> {
+        let Some(finished) = self.outbound.finish_inbound_meta(outcome.job_id) else {
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+        };
+        if !self.checkouts.contains_key(&finished.checkout_id) {
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+        }
+        if self.is_inbound_blocked(&finished.checkout_id, &finished.path) {
+            return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+        }
+        match outcome.result? {
+            apply::VerifyMetaResult::Unreadable => {
+                if finished.fail_on_unreadable
+                    && !self.suppress_sidecar(&finished.checkout_id, &finished.path)
+                {
+                    return Err(self.unreadable_err(&finished.checkout_id, &finished.path)?);
+                }
+                self.apply_new(
+                    &finished.checkout_id,
+                    finished.path,
+                    finished.new,
+                    finished.sidecar_policy,
+                )
+            }
+            apply::VerifyMetaResult::Diverged => self.apply_new(
+                &finished.checkout_id,
+                finished.path,
+                finished.new,
+                finished.sidecar_policy,
+            ),
+            apply::VerifyMetaResult::Matched(verified) => {
+                let FileMetadata::File(file_meta) = finished.new else {
+                    unreachable!("ApplyMetaJob is only created for regular files");
+                };
+                let (local, relative) = self.checkout_target(&finished.checkout_id, &finished.path)?;
+                let validated = match apply::apply_verified_file_meta_in_place(
+                    &local,
+                    &relative,
+                    *verified,
+                    file_meta,
+                )? {
+                    apply::TxOutcome::Ready(validated) => validated,
+                    apply::TxOutcome::Diverged(_) => {
+                        return self.apply_new(
+                            &finished.checkout_id,
+                            finished.path,
+                            finished.new,
+                            finished.sidecar_policy,
+                        );
+                    }
+                };
+                let outcome = self.commit_validated_meta(
+                    &finished.checkout_id,
+                    &finished.path,
+                    &finished.new,
+                    validated,
+                )?;
+                if outcome == SyncMetaOutcome::Applied {
+                    self.outbound
+                        .clear_dirty_for_path(&finished.checkout_id, &finished.path, false);
+                }
+                self.clear_convergence_cache(&finished.checkout_id);
+                Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
+            }
+        }
     }
 
     fn step_message(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
@@ -1097,18 +1244,26 @@ impl Slave {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         let was_pending_pull = self.outbound.remove_inbound_pull(&checkout_id, &path);
-        let indexed = self.meta(&checkout_id, &path)?;
-        let live_obs = self.observe_live(&checkout_id, &path)?;
-        if matches!(live_obs, Observation::Unreadable) && !policy.suppress_sidecar {
-            return Err(self.unreadable_err(&checkout_id, &path)?);
-        }
-        let current = live_obs.as_meta();
         let effective_basis = if (was_pending_pull || policy.fenced_follower) && basis.is_none() {
             self.last_synced(&checkout_id, &path)?
         } else {
             basis
         };
         let keep_strict_descendants = new.is_dir();
+        if effective_basis.is_none() && new.is_file() {
+            return self.on_unbased_file_announce(
+                &checkout_id,
+                path,
+                new,
+                !policy.suppress_sidecar,
+            );
+        }
+        let indexed = self.meta(&checkout_id, &path)?;
+        let live_obs = self.observe_live(&checkout_id, &path)?;
+        if matches!(live_obs, Observation::Unreadable) && !policy.suppress_sidecar {
+            return Err(self.unreadable_err(&checkout_id, &path)?);
+        }
+        let current = live_obs.as_meta();
         match decide_incoming(current, effective_basis, &new) {
             ReplicaAction::NoopRefresh => {
                 self.outbound.drop_inbound_at_path(&checkout_id, &path);
@@ -1146,11 +1301,11 @@ impl Slave {
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 match self.apply_meta(&checkout_id, &path, &new)? {
-                    ApplyMetaOutcome::Applied | ApplyMetaOutcome::CommitDiverged => {
+                    SyncMetaOutcome::Applied | SyncMetaOutcome::CommitDiverged => {
                         self.clear_convergence_cache(&checkout_id);
                         Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
                     }
-                    ApplyMetaOutcome::FallbackToApplyNew => {
+                    SyncMetaOutcome::FallbackToApplyNew => {
                         // Local entry changed concurrently before metadata could be updated;
                         // fall back to full verified replacement with conflict preservation.
                         self.apply_new(&checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
@@ -1165,10 +1320,56 @@ impl Slave {
             ReplicaAction::Apply => {
                 self.outbound
                     .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                if current
+                    .is_some_and(|c| c.kind() == new.kind() && c.content_hash() == new.content_hash())
+                {
+                    self.outbound.drop_inbound_at_path(&checkout_id, &path);
+                    match self.apply_meta(&checkout_id, &path, &new)? {
+                        SyncMetaOutcome::Applied | SyncMetaOutcome::CommitDiverged => {
+                            self.clear_convergence_cache(&checkout_id);
+                            return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                        }
+                        SyncMetaOutcome::FallbackToApplyNew => {}
+                    }
+                }
                 let policy = SidecarPolicy::IfChangedFrom(
                     current.and_then(|meta| meta.content().map(|(_, hash)| hash)),
                 );
                 self.apply_new(&checkout_id, path, new, policy)
+            }
+        }
+    }
+
+    fn on_unbased_file_announce(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+        new: FileMetadata,
+        fail_on_unreadable: bool,
+    ) -> Result<SlaveStep, SlaveError> {
+        let host = self.host_for(checkout_id, &path)?;
+        match fs::symlink_metadata(&host) {
+            Err(err) if meta::is_absent_err(&err) => {
+                self.outbound.clear_dirty_for_path(checkout_id, &path, false);
+                self.apply_new(checkout_id, path, new, SidecarPolicy::IfChangedFrom(None))
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                if fail_on_unreadable {
+                    return Err(self.unreadable_err(checkout_id, &path)?);
+                }
+                self.outbound.clear_dirty_for_path(checkout_id, &path, false);
+                self.apply_new(checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
+            }
+            Err(err) => Err(SlaveError::io(&host)(err)),
+            Ok(_) => {
+                self.outbound.clear_dirty_for_path(checkout_id, &path, false);
+                self.apply_file_meta_or_new(
+                    checkout_id,
+                    path,
+                    new,
+                    SidecarPolicy::AlwaysIfDiffers,
+                    fail_on_unreadable,
+                )
             }
         }
     }
@@ -1672,11 +1873,12 @@ impl Slave {
                 )?;
                 SlaveStep::Reply(Reply::Send(Vec::new()))
             }
-            Some(winner) => self.apply_new(
+            Some(winner) => self.apply_winner_or_meta(
                 &checkout_id,
                 target_path.clone(),
                 winner,
                 SidecarPolicy::AlwaysIfDiffers,
+                false,
             )?,
         };
         if let Some(from) = undone_reconcile_from {
@@ -1728,6 +1930,121 @@ impl Slave {
         }
     }
 
+    fn apply_winner_or_meta(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+        new: FileMetadata,
+        sidecar_policy: SidecarPolicy,
+        fail_on_unreadable: bool,
+    ) -> Result<SlaveStep, SlaveError> {
+        match new {
+            FileMetadata::File(_) => self.apply_file_meta_or_new(
+                checkout_id,
+                path,
+                new,
+                sidecar_policy,
+                fail_on_unreadable,
+            ),
+            FileMetadata::Dir(_) | FileMetadata::Symlink(_) => {
+                if self.outbound.reuse_matching_inbound_transfer(
+                    checkout_id,
+                    &path,
+                    &new,
+                    sidecar_policy,
+                ) {
+                    return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+                }
+                match self.apply_meta(checkout_id, &path, &new)? {
+                    SyncMetaOutcome::Applied | SyncMetaOutcome::CommitDiverged => {
+                        self.outbound.drop_inbound_at_path(checkout_id, &path);
+                        self.clear_convergence_cache(checkout_id);
+                        Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
+                    }
+                    SyncMetaOutcome::FallbackToApplyNew => {
+                        self.apply_new(checkout_id, path, new, sidecar_policy)
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_file_meta_or_new(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+        new: FileMetadata,
+        sidecar_policy: SidecarPolicy,
+        fail_on_unreadable: bool,
+    ) -> Result<SlaveStep, SlaveError> {
+        let FileMetadata::File(file_meta) = new else {
+            unreachable!("apply_file_meta_or_new only handles regular files");
+        };
+        if self.outbound.reuse_matching_inbound_transfer(
+            checkout_id,
+            &path,
+            &new,
+            sidecar_policy,
+        ) || self.outbound.reuse_matching_inbound_meta(
+            checkout_id,
+            &path,
+            &new,
+            sidecar_policy,
+            fail_on_unreadable,
+        ) {
+            return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+        }
+        let host = self.host_for(checkout_id, &path)?;
+        match fs::symlink_metadata(&host) {
+            Ok(md) if md.file_type().is_file() && md.len() == file_meta.size() => {
+                let (local, relative) = self.checkout_target(checkout_id, &path)?;
+                let (job_id, _claim_id) = self.outbound.track_inbound_meta(
+                    checkout_id,
+                    path,
+                    new,
+                    sidecar_policy,
+                    fail_on_unreadable,
+                );
+                Ok(SlaveStep::ApplyMeta {
+                    job: ApplyMetaJob {
+                        job_id,
+                        root: local,
+                        target_rel: relative,
+                        want_size: file_meta.size(),
+                        want_hash: file_meta.content_hash(),
+                    },
+                    also_send: Vec::new(),
+                })
+            }
+            Ok(md) => {
+                if fail_on_unreadable {
+                    let ft = md.file_type();
+                    if !ft.is_file() && !ft.is_dir() && !ft.is_symlink() {
+                        return Err(self.unreadable_err(checkout_id, &path)?);
+                    }
+                    if ft.is_file() {
+                        if let Err(err) = meta::open_regular_nofollow(&host) {
+                            if err.kind() == io::ErrorKind::PermissionDenied {
+                                return Err(self.unreadable_err(checkout_id, &path)?);
+                            }
+                        }
+                    }
+                }
+                self.apply_new(checkout_id, path, new, sidecar_policy)
+            }
+            Err(err) if meta::is_absent_err(&err) => {
+                self.apply_new(checkout_id, path, new, sidecar_policy)
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                if fail_on_unreadable {
+                    return Err(self.unreadable_err(checkout_id, &path)?);
+                }
+                self.apply_new(checkout_id, path, new, sidecar_policy)
+            }
+            Err(err) => Err(SlaveError::io(&host)(err)),
+        }
+    }
+
     pub(super) fn apply_new(
         &mut self,
         checkout_id: &str,
@@ -1745,6 +2062,14 @@ impl Slave {
                 sidecar_policy,
             )?)),
             EntryKind::File | EntryKind::Symlink => {
+                if self.outbound.reuse_matching_inbound_transfer(
+                    checkout_id,
+                    &path,
+                    &new,
+                    sidecar_policy,
+                ) {
+                    return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+                }
                 let host = self.host_for(checkout_id, &path)?;
                 let skip_live = previous.as_ref().is_some_and(|live| live.kind() != new.kind());
                 let want_hash = new.content_hash();
@@ -1949,7 +2274,7 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
         new: &FileMetadata,
-    ) -> Result<ApplyMetaOutcome, SlaveError> {
+    ) -> Result<SyncMetaOutcome, SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let validated = match apply::PreparedMutation::execute(
             &local,
@@ -1959,18 +2284,39 @@ impl Slave {
             None,
         )? {
             apply::TxOutcome::Ready(validated) => validated,
-            apply::TxOutcome::Diverged(_) => return Ok(ApplyMetaOutcome::FallbackToApplyNew),
+            apply::TxOutcome::Diverged(_) => return Ok(SyncMetaOutcome::FallbackToApplyNew),
         };
+        self.commit_validated_meta(checkout_id, path, new, validated)
+    }
+
+    fn commit_validated_meta(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        new: &FileMetadata,
+        validated: apply::ValidatedMutation,
+    ) -> Result<SyncMetaOutcome, SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
-        let committed = match validated.commit_with(|mutation_id, _obs| {
+        let (committed, missing_ancestors) = match validated.commit_with(|mutation_id, _obs| {
+            let missing_ancestors = self.collect_missing_ancestors(checkout_id, path)?;
+            let mut changes: Vec<index::LeafChange<'_>> =
+                Vec::with_capacity(missing_ancestors.len() + 1);
+            for (dir, found) in &missing_ancestors {
+                changes.push(index::LeafChange {
+                    path: dir,
+                    meta: Some(found),
+                    last_synced: index::LastSynced::AdoptLeaf,
+                });
+            }
+            changes.push(index::LeafChange {
+                path,
+                meta: Some(new),
+                last_synced: index::LastSynced::AdoptLeaf,
+            });
             index::commit_leaves_with_hook(
                 &self.store,
                 &ck,
-                [index::LeafChange {
-                    path,
-                    meta: Some(new),
-                    last_synced: index::LastSynced::AdoptLeaf,
-                }],
+                changes.iter().copied(),
                 |batch| {
                     if let Some(id) = mutation_id {
                         batch.put_committed_mutation(id)?;
@@ -1978,18 +2324,25 @@ impl Slave {
                     Ok(())
                 },
             )
-            .map_err(SlaveError::index)
+            .map_err(SlaveError::index)?;
+            Ok(missing_ancestors)
         }) {
-            Ok(apply::CommitOutcome::Committed(committed, ())) => committed,
+            Ok(apply::CommitOutcome::Committed(committed, missing_ancestors)) => {
+                (committed, missing_ancestors)
+            }
             Ok(apply::CommitOutcome::Diverged) => {
                 self.on_commit_diverged(checkout_id, &[path]);
-                return Ok(ApplyMetaOutcome::CommitDiverged);
+                return Ok(SyncMetaOutcome::CommitDiverged);
             }
             Err(err) => return Err(err.into_error_logged("slave apply_meta")),
         };
+        for (dir, found) in &missing_ancestors {
+            self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
+        }
         self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
         committed.reclaim_with_store(&self.store)?;
-        Ok(ApplyMetaOutcome::Applied)
+        self.status.apply_ok(None);
+        Ok(SyncMetaOutcome::Applied)
     }
 
     pub(super) fn drop_local(
@@ -2404,6 +2757,10 @@ pub(super) fn append_step_messages(step: SlaveStep, extra: Vec<ProtocolMessage>)
         SlaveStep::Signature { job, mut also_send } => {
             also_send.extend(extra);
             SlaveStep::Signature { job, also_send }
+        }
+        SlaveStep::ApplyMeta { job, mut also_send } => {
+            also_send.extend(extra);
+            SlaveStep::ApplyMeta { job, also_send }
         }
         other => other,
     }

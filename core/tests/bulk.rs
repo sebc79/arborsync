@@ -573,7 +573,7 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
 
     // 1. TransferResult(Failed(MissingHash))
     let (id, _) = park_pending(&mut slave, "/src/missing.txt", b"missing");
-    park_pull(&mut slave, "missing.txt", b"missing");
+    park_pull(&mut slave, "missing.txt", b"missing-v2");
     assert_queues(&mut slave, 1, 1);
     slave.send(transfer_failed(id, "src", "/src/missing.txt", TransferFailure::MissingHash));
     assert_queues(&mut slave, 0, 0);
@@ -588,7 +588,7 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
 
     // 3. Rename
     let (_, m_ren) = park_pending(&mut slave, "/src/from.txt", b"from-bytes");
-    park_pull(&mut slave, "from.txt", b"from-bytes");
+    park_pull(&mut slave, "from.txt", b"from-bytes-v2");
     assert_queues(&mut slave, 1, 1);
     slave.send(rename_msg("src", "/src/from.txt", "/src/to.txt", file_node(&m_ren), dir_meta()));
     assert_queues(&mut slave, 0, 0);
@@ -721,4 +721,212 @@ fn master_fulfill_metrics_are_recorded_and_reask_is_protocol_driven() {
     drop(job);
     master.cancel_apply_job(&(ALICE, tid), job_id);
     assert_eq!(master.reask_idle(ALICE, even_later).len(), 1);
+}
+
+#[test]
+fn cold_start_cas_reject_of_identical_bytes_updates_meta_in_place_without_bulk_download() {
+    let sandbox = SyncSandbox::new();
+    let payload = vec![0x42u8; (MIN_DELTA_BASIS as usize) * 4];
+    let central_mtime = MTIME;
+    let local_mtime = MTIME + 3 * 86_400 * 1_000_000_000;
+
+    // Seed identical content on central (central_mtime) and slave (local_mtime), both with clean DBs.
+    let central_root = sandbox.central_root();
+    let central_tree = sandbox.tree(&central_root);
+    central_tree.file("src/big.bin", &payload);
+    central_tree.set_mtime_ns("src/big.bin", central_mtime);
+    central_tree.set_mode("src/big.bin", 0o644);
+    central_tree.file("src/exact.bin", b"exact-match");
+    central_tree.set_mtime_ns("src/exact.bin", central_mtime);
+    central_tree.set_mode("src/exact.bin", 0o644);
+    let mut master = alice_master(&sandbox);
+
+    let local = sandbox.add_checkout("dev-alice", "src");
+    let local_tree = sandbox.tree(&local);
+    local_tree.file("big.bin", &payload);
+    local_tree.set_mtime_ns("big.bin", local_mtime);
+    local_tree.set_mode("big.bin", 0o600);
+    local_tree.file("exact.bin", b"exact-match");
+    local_tree.set_mtime_ns("exact.bin", central_mtime);
+    local_tree.set_mode("exact.bin", 0o644);
+    let mut slave = sandbox.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        test_support::mem_store(),
+        MemoryContent::new(),
+    );
+
+    // Cold-start subscribe + reconcile walk.
+    let sub_ack = match master.handle(ALICE, slave.subscribe()).unwrap() {
+        Reply::Send(msg) => msg,
+        other => panic!("expected SubscribeAck, got {other:?}"),
+    };
+    let mut to_master = slave.send_and_drain(sub_ack);
+    let mut sig_reqs = 0usize;
+    let mut rounds = 0usize;
+    while !to_master.is_empty() {
+        rounds += 1;
+        assert!(rounds < 32, "cold-start reconcile did not settle");
+        let mut to_slave = Vec::new();
+        for msg in to_master.drain(..) {
+            if matches!(msg, ProtocolMessage::SignatureRequest { .. }) {
+                sig_reqs += 1;
+            }
+            match master.handle(ALICE, msg).unwrap() {
+                Reply::Send(m) => to_slave.push(m),
+                Reply::SendMany(ms) => to_slave.extend(ms),
+                Reply::Quiet => {}
+                other => panic!("unexpected master reply during identical cold start: {other:?}"),
+            }
+        }
+        for msg in to_slave {
+            to_master.extend(slave.send_and_drain(msg));
+        }
+    }
+
+    assert_eq!(
+        sig_reqs, 0,
+        "byte-identical cold-start files must update metadata in place without SignatureRequest / bulk download"
+    );
+    let status = slave.take_status(LinkState {
+        connected: true,
+        parked: 0,
+        sending: 0,
+        work_depth: 0,
+    });
+    assert_eq!(status.queues.pending, 0);
+    let big_meta = slave.meta("src", &p("/src/big.bin")).unwrap().unwrap();
+    assert_eq!(big_meta.mtime_ns(), central_mtime);
+    assert_eq!(big_meta.mode() & 0o777, 0o644);
+    assert_eq!(
+        slave.last_synced("src", &p("/src/big.bin")).unwrap(),
+        Some(file_node(&big_meta))
+    );
+    assert_eq!(std::fs::read(local.join("big.bin")).unwrap(), payload);
+}
+
+#[test]
+fn periodic_rescan_dir_list_does_not_evict_or_duplicate_inflight_inbound_transfer() {
+    let sandbox = SyncSandbox::new();
+    let master_diff = vec![0xAAu8; 32 * 1024];
+    let local_diff = vec![0xBBu8; 32 * 1024];
+    let master_only = vec![0xCCu8; 32 * 1024];
+
+    let mut slave = alice_slave(&sandbox);
+    let local = slave.local("src");
+    sandbox.tree(&local).file("diff.bin", &local_diff);
+    let _ = slave.rescan("src").unwrap();
+    let _ = slave.subscribe();
+    let _ = slave.send_and_drain(test_support::subscribe_ack_empty("src", "/src"));
+
+    let diff_meta = file_meta_at(&master_diff, MTIME + 10, 0o100644);
+    let only_meta = file_meta_at(&master_only, MTIME + 10, 0o100644);
+
+    // First DirListResponse starts AnnounceCas for diff.bin and Pull for only.bin.
+    let first_msgs = slave.send_and_drain(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_file("diff.bin", &diff_meta), dir_file("only.bin", &only_meta)],
+        false,
+    ));
+    let announce_id = first_msgs
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::FileAnnounce { transfer_id, path, .. } if path == &p("/src/diff.bin") => Some(*transfer_id),
+            _ => None,
+        })
+        .expect("expected FileAnnounce for diff.bin");
+    assert!(
+        first_msgs.iter().any(|m| matches!(
+            m, ProtocolMessage::DirListRequest { path, .. } if path == &p("/src/only.bin")
+        )),
+        "expected DirListRequest pull for only.bin"
+    );
+
+    // Master rejects diff.bin with winner -> slave opens InboundTransfer(tid_diff).
+    let rej_out = slave.send_and_drain(ProtocolMessage::transfer_rejected(
+        announce_id,
+        "src",
+        p("/src/diff.bin"),
+        Some(diff_meta.clone()),
+    ));
+    let tid_diff = rej_out
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::SignatureRequest { transfer_id, path, .. } if path == &p("/src/diff.bin") => Some(*transfer_id),
+            _ => None,
+        })
+        .expect("expected SignatureRequest for diff.bin");
+
+    // Master answers pull for only.bin with FileAnnounce -> slave opens InboundTransfer(tid_only).
+    let pull_out = slave.send_and_drain(announce("src", "/src/only.bin", only_meta.clone(), None));
+    let tid_only = pull_out
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::SignatureRequest { transfer_id, path, .. } if path == &p("/src/only.bin") => Some(*transfer_id),
+            _ => None,
+        })
+        .expect("expected SignatureRequest for only.bin");
+
+    // Start streaming both bulk transfers (holding ApplyBulkJob active like a slow download).
+    let SlaveApplyPlan::Reconstruct(job_diff) = slave
+        .prepare_apply_bulk(whole_header_id(tid_diff, "src", "/src/diff.bin", &master_diff))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for diff.bin");
+    };
+    let SlaveApplyPlan::Reconstruct(job_only) = slave
+        .prepare_apply_bulk(whole_header_id(tid_only, "src", "/src/only.bin", &master_only))
+        .unwrap()
+    else {
+        panic!("expected Reconstruct for only.bin");
+    };
+
+    // Simulate a periodic 60s rescan + RootReport -> RootAck(false) -> DirListResponse while both downloads are in flight.
+    let rescan_msgs = slave.rescan("src").unwrap();
+    assert!(
+        !rescan_msgs.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })),
+        "rescan must not re-announce files with active inbound transfers: {rescan_msgs:?}"
+    );
+    let second_walk = slave.send_and_drain(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_file("diff.bin", &diff_meta), dir_file("only.bin", &only_meta)],
+        false,
+    ));
+    assert!(
+        second_walk.is_empty(),
+        "overlapping DirListResponse must not re-announce or re-pull active inbound transfers: {second_walk:?}"
+    );
+
+    // Even a duplicate FileAnnounce for the exact same content must NOT evict the active transfer.
+    let dup_ann = slave.send_and_drain(announce("src", "/src/only.bin", only_meta.clone(), None));
+    assert!(
+        !dup_ann.iter().any(|m| matches!(m, ProtocolMessage::SignatureRequest { .. })),
+        "duplicate FileAnnounce for identical content must not start a duplicate download: {dup_ann:?}"
+    );
+
+    // Now finish both originally started bulk jobs: neither may return UnknownTransfer!
+    let mut stage_diff = job_diff.open_stage().unwrap();
+    stage_diff.write_all(&master_diff).unwrap();
+    let out_diff = job_diff.complete_whole(stage_diff);
+    let reply_diff = slave.finish_apply_bulk(out_diff).unwrap();
+    assert!(
+        matches!(&reply_diff, SlaveReply::Send(msgs) if msgs.is_empty()),
+        "original diff.bin transfer was evicted or failed: {reply_diff:?}"
+    );
+
+    let mut stage_only = job_only.open_stage().unwrap();
+    stage_only.write_all(&master_only).unwrap();
+    let out_only = job_only.complete_whole(stage_only);
+    let reply_only = slave.finish_apply_bulk(out_only).unwrap();
+    assert!(
+        matches!(&reply_only, SlaveReply::Send(msgs) if msgs.is_empty()),
+        "original only.bin transfer was evicted or failed: {reply_only:?}"
+    );
+
+    assert_eq!(std::fs::read(local.join("diff.bin")).unwrap(), master_diff);
+    assert_eq!(std::fs::read(local.join("only.bin")).unwrap(), master_only);
 }

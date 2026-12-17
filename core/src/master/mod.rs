@@ -78,7 +78,10 @@ pub enum MasterStep {
         reply: ProtocolMessage,
         trash: PathBuf,
     },
-    FulfillBulk(FulfillJob),
+    FulfillBulk {
+        job: FulfillJob,
+        size: Option<u64>,
+    },
     /// Two-phase uncached verification of `central_root/prefix` before sealing
     /// an active recovery epoch. Must run off the actor and settle via
     /// [`Master::finish_verify_recovery_seal`].
@@ -366,7 +369,7 @@ impl Master {
             MasterStep::ReclaimTrash { reply, .. } => {
                 self.status.outbound(slave.as_deref(), reply);
             }
-            MasterStep::FulfillBulk(_) | MasterStep::VerifyRecoverySeal(_) => {}
+            MasterStep::FulfillBulk { .. } | MasterStep::VerifyRecoverySeal(_) => {}
         }
         Ok(step)
     }
@@ -387,7 +390,7 @@ impl Master {
                 apply::remove_trash(&trash)?;
                 Ok(Reply::Send(reply))
             }
-            MasterStep::FulfillBulk(job) => {
+            MasterStep::FulfillBulk { job, .. } => {
                 let host = job.host.clone();
                 let reply = match job.into_bulk_or_control().map_err(MasterError::io(&host))? {
                     Ok(xfer) => Reply::Bulk(xfer),

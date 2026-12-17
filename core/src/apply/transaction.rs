@@ -3,7 +3,10 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::meta::{self, DirMetadata, FileMetadata, Observation, VerifiedMetadata};
+use crate::hash::ContentHash;
+use crate::meta::{
+    self, DirMetadata, FileMetadata, Observation, RegularFileMetadata, VerifiedMetadata,
+};
 use crate::path::CanonicalPath;
 use crate::storage::{MutationId, RedbStorage};
 
@@ -820,10 +823,14 @@ fn apply_meta_in_place(
             if before.len() != file_meta.size() || actual_hash != file_meta.content_hash() {
                 return Ok(TxOutcome::Diverged(ObservedEntry::Present(observed)));
             }
-            file.set_permissions(Permissions::from_mode(file_meta.mode() & 0o7777))
-                .map_err(at(target))?;
-            filetime::set_file_handle_times(&file, None, Some(file_time(file_meta.mtime_ns())))
-                .map_err(at(target))?;
+            if (before.mode() & 0o7777) != (file_meta.mode() & 0o7777) {
+                file.set_permissions(Permissions::from_mode(file_meta.mode() & 0o7777))
+                    .map_err(at(target))?;
+            }
+            if mtime_ns_from_md(&before) != file_meta.mtime_ns() {
+                filetime::set_file_handle_times(&file, None, Some(file_time(file_meta.mtime_ns())))
+                    .map_err(at(target))?;
+            }
             let post = file.metadata().map_err(at(target))?;
             let installed = TargetIdentity::from_metadata_and_expected(
                 &post,
@@ -916,6 +923,170 @@ fn apply_meta_in_place(
             Ok(TxOutcome::Ready(applied))
         }
     }
+}
+
+/// Regular file opened and hashed off-actor for a two-phase in-place metadata
+/// update. Carries the open file handle and pre-read `fstat` snapshot so the
+/// actor can verify the file did not change before applying metadata and
+/// committing the index.
+#[derive(Debug)]
+pub(crate) struct VerifiedMetaFile {
+    file: fs::File,
+    before: fs::Metadata,
+    before_racy: bool,
+    observed: VerifiedMetadata,
+}
+
+/// Result of off-actor read-only verification for an in-place regular-file
+/// metadata update.
+#[derive(Debug)]
+pub(crate) enum VerifyMetaResult {
+    Matched(Box<VerifiedMetaFile>),
+    Diverged,
+    Unreadable,
+}
+
+/// Phase 1 (off-actor, read-only): open `target_rel` under `root` without
+/// following symlinks, fast-reject on size mismatch without reading bytes,
+/// hash the open descriptor once, and verify the file stayed unchanged across
+/// the read and matches `want_hash`.
+pub(crate) fn verify_regular_file_for_meta(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    want_size: u64,
+    want_hash: ContentHash,
+) -> Result<VerifyMetaResult, ApplyError> {
+    let target = host_in_root(root, target_rel)?;
+    let (mut file, before) = match meta::open_regular_nofollow(&target) {
+        Ok(pair) => pair,
+        Err(err) if meta::is_missing_or_non_regular(&err) => {
+            return Ok(VerifyMetaResult::Diverged);
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(VerifyMetaResult::Unreadable);
+        }
+        Err(err) => return Err(at(&target)(err)),
+    };
+    if before.len() != want_size {
+        return Ok(VerifyMetaResult::Diverged);
+    }
+    let before_racy = meta::is_ctime_racy(before.ctime(), before.ctime_nsec());
+    let (actual_hash, read_len) = hash_open_file_counted(&mut file).map_err(at(&target))?;
+    let after = file.metadata().map_err(at(&target))?;
+    if read_len != before.len()
+        || after.len() != before.len()
+        || after.mtime() != before.mtime()
+        || after.mtime_nsec() != before.mtime_nsec()
+        || after.ctime() != before.ctime()
+        || after.ctime_nsec() != before.ctime_nsec()
+        || after.mode() != before.mode()
+        || after.nlink() != before.nlink()
+    {
+        return Ok(VerifyMetaResult::Diverged);
+    }
+    if actual_hash != want_hash {
+        return Ok(VerifyMetaResult::Diverged);
+    }
+    let observed = VerifiedMetadata::from_disk(FileMetadata::file(
+        before.len(),
+        mtime_ns_from_md(&before),
+        before.mode(),
+        actual_hash,
+    ));
+    Ok(VerifyMetaResult::Matched(Box::new(VerifiedMetaFile {
+        file,
+        before,
+        before_racy,
+        observed,
+    })))
+}
+
+/// Phase 2 (on-actor, no hashing): re-verify `target_rel` still resolves to
+/// the exact inode and unchanged `fstat` snapshot captured in Phase 1, apply
+/// mode/mtime changes in place via the pinned descriptor, and return a
+/// [`ValidatedMutation`] ready for `commit_with`.
+pub(crate) fn apply_verified_file_meta_in_place(
+    root: &Path,
+    target_rel: &CanonicalPath,
+    verified: VerifiedMetaFile,
+    file_meta: RegularFileMetadata,
+) -> Result<TxOutcome<ValidatedMutation>, ApplyError> {
+    let target = host_in_root(root, target_rel)?;
+    let VerifiedMetaFile {
+        file,
+        before,
+        before_racy,
+        observed,
+    } = verified;
+    if before.len() != file_meta.size()
+        || observed.as_meta().content_hash() != file_meta.content_hash()
+    {
+        return Ok(TxOutcome::Diverged(ObservedEntry::Present(observed)));
+    }
+    let live_md = match fs::symlink_metadata(&target) {
+        Ok(md) => md,
+        Err(err) if meta::is_absent_err(&err) => {
+            return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+        }
+        Err(err) => return Err(at(&target)(err)),
+    };
+    if !live_md.file_type().is_file()
+        || (live_md.dev(), live_md.ino()) != (before.dev(), before.ino())
+    {
+        return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+    }
+    let cur = file.metadata().map_err(at(&target))?;
+    if cur.len() != before.len()
+        || cur.mtime() != before.mtime()
+        || cur.mtime_nsec() != before.mtime_nsec()
+        || cur.ctime() != before.ctime()
+        || cur.ctime_nsec() != before.ctime_nsec()
+        || cur.mode() != before.mode()
+        || cur.nlink() != before.nlink()
+    {
+        return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+    }
+    if (before.mode() & 0o7777) != (file_meta.mode() & 0o7777) {
+        file.set_permissions(Permissions::from_mode(file_meta.mode() & 0o7777))
+            .map_err(at(&target))?;
+    }
+    if mtime_ns_from_md(&before) != file_meta.mtime_ns() {
+        filetime::set_file_handle_times(&file, None, Some(file_time(file_meta.mtime_ns())))
+            .map_err(at(&target))?;
+    }
+    let post = file.metadata().map_err(at(&target))?;
+    let installed = TargetIdentity::from_metadata_and_expected_with_racy(
+        &post,
+        Some(ExpectedEntry::Exact(FileMetadata::file(
+            before.len(),
+            mtime_ns_from_md(&post),
+            post.mode(),
+            file_meta.content_hash(),
+        ))),
+        before_racy,
+    )
+    .map_err(at(&target))?;
+    let mut applied = AppliedMutation {
+        displaced: None,
+        postcondition: CommitPostcondition::LeafInstalled {
+            root: root.to_path_buf(),
+            target_rel: target_rel.clone(),
+            installed: installed.clone(),
+        },
+        rollback: RollbackPlan::RestoreMeta {
+            root: root.to_path_buf(),
+            target_rel: target_rel.clone(),
+            target: target.clone(),
+            installed,
+            orig: observed.into_inner(),
+        },
+        check: PostApplyCheck::None,
+    };
+    applied.refresh_installed_identity(&target);
+    applied.validate()
 }
 
 impl PreparedMutation {

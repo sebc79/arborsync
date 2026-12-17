@@ -22,6 +22,7 @@ pub use framing::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use framing::{accept_bulk, read_bulk, write_bulk};
+pub use tcp::TCP_MAX_OUTBOUND_UNI;
 pub use tls::{PeerAllowlist, extract_peer_pubkey};
 
 use crate::config::{MasterTransport, TransportKind};

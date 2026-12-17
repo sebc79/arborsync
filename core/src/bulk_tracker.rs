@@ -698,6 +698,27 @@ impl<K: PendingKeyScope + Eq + Hash + Clone, M> BulkApplyTracker<K, M> {
         self.waiting.get(key)
     }
 
+    pub(crate) fn has_slot(&self, scope: &K::Scope, checkout_id: &str, path: &CanonicalPath) -> bool {
+        self.by_slot
+            .get(scope)
+            .and_then(|checkouts| checkouts.get(checkout_id))
+            .is_some_and(|paths| paths.contains_key(path))
+    }
+
+    pub(crate) fn slot_keys(
+        &self,
+        scope: &K::Scope,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> impl Iterator<Item = &K> {
+        self.by_slot
+            .get(scope)
+            .and_then(|checkouts| checkouts.get(checkout_id))
+            .and_then(|paths| paths.get(path))
+            .into_iter()
+            .flat_map(|keys| keys.iter())
+    }
+
     pub(crate) fn touch_asked_at(&mut self, key: &K, now: Instant) -> Option<&PendingEntry<M>> {
         let entry = self.waiting.get_mut(key)?;
         entry.asked_at = now;

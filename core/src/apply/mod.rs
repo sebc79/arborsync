@@ -50,7 +50,8 @@ pub(crate) use staging::ApplyBulkOutcomeKind;
 
 pub(crate) use transaction::{
     CommitOutcome, CommittedMutation, InstalledObservation, PreparedMutation, PreparedRename,
-    RenameOutcome, TxOutcome, ValidatedMutation,
+    RenameOutcome, TxOutcome, ValidatedMutation, VerifyMetaResult,
+    apply_verified_file_meta_in_place, verify_regular_file_for_meta,
 };
 
 #[derive(Debug, thiserror::Error)]
