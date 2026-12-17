@@ -680,6 +680,191 @@ pub enum SubtreeFallback {
     RequiresReconciliation,
 }
 
+fn validate_subtree_fallback(
+    from: &CanonicalPath,
+    from_basis: FileNode,
+    from_dir_mode: u32,
+    mut source_deletes: Vec<PendingDeleteSpec>,
+) -> Option<Vec<PendingDeleteSpec>> {
+    source_deletes.retain(|entry| from.covers(entry.path()));
+    source_deletes.sort_by(|a, b| {
+        b.path()
+            .depth()
+            .cmp(&a.path().depth())
+            .then_with(|| a.path().cmp(b.path()))
+    });
+    source_deletes.dedup_by(|a, b| a.path() == b.path());
+    let root_entry = source_deletes.last()?;
+    let root_matches = matches!(
+        root_entry.basis(),
+        DurableDeleteBasis::Directory { basis, mode, .. }
+            if basis == from_basis && mode == from_dir_mode
+    );
+    if root_entry.path() != from || !root_matches {
+        return None;
+    }
+    Some(source_deletes)
+}
+
+/// Validated, unpositioned rename specification that cannot carry a
+/// caller-assigned [`JournalPosition`].
+///
+/// Monotonic [`JournalPosition`] allocation and insertion into
+/// `PENDING_OUTBOUND` / `PENDING_OUTBOUND_SEQ` happen inseparably inside
+/// [`RedbWriteBatch::enqueue_pending_rename`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRenameSpec {
+    kind: PendingRenameSpecKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingRenameSpecKind {
+    Leaf {
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        to_payload: ImmutableRenamePayload,
+    },
+    Subtree {
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        from_dir_mode: u32,
+        to_payload: ImmutableRenamePayload,
+        source_deletes: Vec<PendingDeleteSpec>,
+    },
+}
+
+impl PendingRenameSpec {
+    pub fn leaf(
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        to_payload: ImmutableRenamePayload,
+    ) -> Option<Self> {
+        if from == to
+            || from.covers(&to)
+            || to.covers(&from)
+            || to_payload.kind() == EntryKind::Dir
+        {
+            return None;
+        }
+        Some(Self {
+            kind: PendingRenameSpecKind::Leaf {
+                from,
+                to,
+                from_basis,
+                to_payload,
+            },
+        })
+    }
+
+    pub fn subtree(
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        from_dir_mode: u32,
+        to_payload: ImmutableRenamePayload,
+        source_deletes: Vec<PendingDeleteSpec>,
+    ) -> Option<Self> {
+        if from == to
+            || from.covers(&to)
+            || to.covers(&from)
+            || to_payload.kind() != EntryKind::Dir
+        {
+            return None;
+        }
+        let source_deletes =
+            validate_subtree_fallback(&from, from_basis, from_dir_mode, source_deletes)?;
+        Some(Self {
+            kind: PendingRenameSpecKind::Subtree {
+                from,
+                to,
+                from_basis,
+                from_dir_mode,
+                to_payload,
+                source_deletes,
+            },
+        })
+    }
+
+    pub fn from(&self) -> &CanonicalPath {
+        match &self.kind {
+            PendingRenameSpecKind::Leaf { from, .. }
+            | PendingRenameSpecKind::Subtree { from, .. } => from,
+        }
+    }
+
+    pub fn to(&self) -> &CanonicalPath {
+        match &self.kind {
+            PendingRenameSpecKind::Leaf { to, .. } | PendingRenameSpecKind::Subtree { to, .. } => {
+                to
+            }
+        }
+    }
+
+    pub const fn from_basis(&self) -> FileNode {
+        match &self.kind {
+            PendingRenameSpecKind::Leaf { from_basis, .. }
+            | PendingRenameSpecKind::Subtree { from_basis, .. } => *from_basis,
+        }
+    }
+
+    pub const fn from_dir_mode(&self) -> Option<u32> {
+        match &self.kind {
+            PendingRenameSpecKind::Leaf { .. } => None,
+            PendingRenameSpecKind::Subtree { from_dir_mode, .. } => Some(*from_dir_mode),
+        }
+    }
+
+    pub fn to_payload(&self) -> &ImmutableRenamePayload {
+        match &self.kind {
+            PendingRenameSpecKind::Leaf { to_payload, .. }
+            | PendingRenameSpecKind::Subtree { to_payload, .. } => to_payload,
+        }
+    }
+
+    pub const fn is_dir(&self) -> bool {
+        matches!(self.kind, PendingRenameSpecKind::Subtree { .. })
+    }
+
+    pub(crate) fn into_pending_rename(self, pos: JournalPosition) -> PendingRename {
+        match self.kind {
+            PendingRenameSpecKind::Leaf {
+                from,
+                to,
+                from_basis,
+                to_payload,
+            } => PendingRename::Leaf(LeafRename {
+                identity: OperationId::Positioned(pos),
+                position: pos,
+                from,
+                to,
+                from_basis,
+                to_payload,
+            }),
+            PendingRenameSpecKind::Subtree {
+                from,
+                to,
+                from_basis,
+                from_dir_mode,
+                to_payload,
+                source_deletes,
+            } => PendingRename::Subtree(DirectoryRename {
+                identity: OperationId::Positioned(pos),
+                position: pos,
+                from,
+                to,
+                from_basis,
+                from_dir_mode,
+                to_payload,
+                fallback: SubtreeFallback::Complete(source_deletes),
+                retried: false,
+            }),
+        }
+    }
+}
+
 /// Durable pending outbound rename of a non-directory entry (file or symlink).
 ///
 /// Construction enforces disjoint non-overlapping `from` and `to`, and
@@ -853,26 +1038,9 @@ impl DirectoryRename {
             return None;
         }
         let validated_fallback = match fallback {
-            SubtreeFallback::Complete(mut source_deletes) => {
-                source_deletes.retain(|entry| from.covers(entry.path()));
-                source_deletes.sort_by(|a, b| {
-                    b.path()
-                        .depth()
-                        .cmp(&a.path().depth())
-                        .then_with(|| a.path().cmp(b.path()))
-                });
-                source_deletes.dedup_by(|a, b| a.path() == b.path());
-                let root_entry = source_deletes.last()?;
-                let root_matches = matches!(
-                    root_entry.basis(),
-                    DurableDeleteBasis::Directory { basis, mode, .. }
-                        if basis == from_basis && mode == from_dir_mode
-                );
-                if root_entry.path() != &from || !root_matches {
-                    return None;
-                }
-                SubtreeFallback::Complete(source_deletes)
-            }
+            SubtreeFallback::Complete(source_deletes) => SubtreeFallback::Complete(
+                validate_subtree_fallback(&from, from_basis, from_dir_mode, source_deletes)?,
+            ),
             SubtreeFallback::RequiresReconciliation => SubtreeFallback::RequiresReconciliation,
         };
         Some(Self {
@@ -2320,12 +2488,21 @@ impl RedbStorage {
         self.begin_read()?.range_last_synced(ck, prefix)
     }
 
-    pub fn put_pending_outbound(
+    pub fn enqueue_pending_delete(
         &self,
         ck: &CheckoutId,
-        op: &DurableOutboundOp,
-    ) -> Result<(), RedbStoreError> {
-        self.write_batch(|batch| batch.put_pending_outbound(ck, op))
+        path: CanonicalPath,
+        basis: DurableDeleteBasis,
+    ) -> Result<PendingDelete, RedbStoreError> {
+        self.write_batch(|batch| batch.enqueue_pending_delete(ck, path, basis))
+    }
+
+    pub fn enqueue_pending_rename(
+        &self,
+        ck: &CheckoutId,
+        spec: PendingRenameSpec,
+    ) -> Result<PendingRename, RedbStoreError> {
+        self.write_batch(|batch| batch.enqueue_pending_rename(ck, spec))
     }
 
     pub fn get_pending_outbound(
@@ -2926,13 +3103,6 @@ impl RedbStorage {
         ck: &CheckoutId,
     ) -> Result<CheckoutWatermark, RedbStoreError> {
         self.begin_read()?.checkout_op_watermark(ck)
-    }
-
-    pub fn alloc_journal_position(
-        &self,
-        ck: &CheckoutId,
-    ) -> Result<JournalPosition, RedbStoreError> {
-        self.write_batch(|batch| batch.alloc_journal_position(ck))
     }
 
     pub fn put_committed_operation(
@@ -4195,14 +4365,26 @@ impl<'txn> RedbWriteBatch<'txn> {
             .transpose()
     }
 
-    /// Atomically allocate the next monotonic [`JournalPosition`] for `ck` inside
-    /// the active write transaction, lazily initializing a non-zero random
-    /// generation at `next_seq = 1` on first use.
-    pub fn alloc_journal_position(
+    /// Compute the next monotonic [`JournalPosition`] for `ck` without
+    /// advancing `SCHEMA_META[outbound_op_seq]` yet; the counter is advanced
+    /// atomically inside [`Self::put_pending_outbound`] only after all journal
+    /// invariants pass.
+    fn peek_next_journal_position(
         &mut self,
         ck: &CheckoutId,
     ) -> Result<JournalPosition, RedbStoreError> {
-        alloc_journal_position_in_table(self.schema_meta_table()?, ck)
+        let (generation, seq) = match self.outbound_op_seq(ck)? {
+            Some((generation, next_seq)) => (generation, next_seq),
+            None => (JournalPosition::random_generation().get(), 1),
+        };
+        if seq == u64::MAX {
+            return Err(RedbStoreError::Bincode(
+                "outbound operation sequence counter exhausted".into(),
+            ));
+        }
+        JournalPosition::new(generation, seq).ok_or_else(|| {
+            RedbStoreError::Bincode("outbound operation sequence counter has zero component".into())
+        })
     }
 
     fn ensure_outbound_op_seq_past(
@@ -4215,12 +4397,18 @@ impl<'txn> RedbWriteBatch<'txn> {
 
     /// Write `op` into `PENDING_OUTBOUND` and update `PENDING_OUTBOUND_SEQ`
     /// atomically (removing any replaced row's index entries first), deriving
-    /// the storage key exclusively from `op.key_path()`, enforcing active
-    /// checkout generation and uniqueness of both [`JournalPosition`] (`0x00`)
-    /// and [`LegacyOperationId`] (`0x01`) across distinct paths BEFORE mutating
-    /// any table, and advancing `SCHEMA_META[outbound_op_seq]` past
-    /// `op.position().seq_u64()` inside the same write transaction.
-    pub fn put_pending_outbound(
+    /// the storage key exclusively from `op.key_path()`, enforcing:
+    /// - active checkout generation & positioned-ID consistency,
+    /// - strict payload immutability under the same `(path, op_id)` or
+    ///   `(path, position)` (byte-equivalent reinsertion is an idempotent no-op;
+    ///   any payload mutation fails with [`RedbStoreError::JournalInvariant`]),
+    /// - uniqueness of both [`JournalPosition`] (`0x00`) and
+    ///   [`LegacyOperationId`] (`0x01`) across distinct paths, and
+    /// - monotonic insertion (`op.position().seq_u64() >= stored_next_seq`
+    ///   unless byte-equivalent idempotent reinsertion) BEFORE mutating any
+    ///   table, advancing `SCHEMA_META[outbound_op_seq]` past
+    ///   `op.position().seq_u64()` inside the same write transaction.
+    fn put_pending_outbound(
         &mut self,
         ck: &CheckoutId,
         op: &DurableOutboundOp,
@@ -4238,7 +4426,8 @@ impl<'txn> RedbWriteBatch<'txn> {
                 )));
             }
         }
-        if let Some((active_gen, _)) = self.outbound_op_seq(ck)? {
+        let stored_op_seq = self.outbound_op_seq(ck)?;
+        if let Some((active_gen, _)) = stored_op_seq {
             if op.position().generation_u64() != active_gen {
                 return Err(RedbStoreError::JournalInvariant(format!(
                     "operation generation {} does not match active checkout generation {}",
@@ -4262,7 +4451,23 @@ impl<'txn> RedbWriteBatch<'txn> {
             .map(|raw| self.decode_pending_outbound_counted(raw))
             .transpose()?;
 
-        // 3. Unique journal position (`0x00`) and legacy identity (`0x01`)
+        // 3. Strict payload immutability for existing `(ck, path)` rows.
+        if let Some(prev) = old_op.as_ref() {
+            if prev.op_id() == op.op_id() || prev.position() == op.position() {
+                if old_bytes.as_deref() == Some(encoded.as_slice()) {
+                    return Ok(());
+                }
+                return Err(RedbStoreError::JournalInvariant(format!(
+                    "cannot mutate payload of existing journal operation at {} (op_id {:?}, position ({}, {}))",
+                    op.key_path().as_str(),
+                    op.op_id(),
+                    op.position().generation_u64(),
+                    op.position().seq_u64(),
+                )));
+            }
+        }
+
+        // 4. Unique journal position (`0x00`) and legacy identity (`0x01`)
         //    checks BEFORE mutating any table.
         {
             let seq_table = self.pending_outbound_seq_table()?;
@@ -4292,7 +4497,21 @@ impl<'txn> RedbWriteBatch<'txn> {
             }
         }
 
-        // 4. Perform the atomic update.
+        // 5. Monotonic watermark guard: never insert a new operation below
+        //    `SCHEMA_META[outbound_op_seq]` (which could fall at or below an
+        //    already-observable reclamation watermark).
+        if let Some((_, stored_next_seq)) = stored_op_seq {
+            if op.position().seq_u64() < stored_next_seq {
+                return Err(RedbStoreError::JournalInvariant(format!(
+                    "cannot insert journal position ({}, {}) below active next_seq {}",
+                    op.position().generation_u64(),
+                    op.position().seq_u64(),
+                    stored_next_seq,
+                )));
+            }
+        }
+
+        // 6. Perform the atomic update.
         self.pending_outbound_table()?
             .insert(key.as_slice(), encoded.as_slice())?;
         let seq_table = self.pending_outbound_seq_table()?;
@@ -4312,24 +4531,22 @@ impl<'txn> RedbWriteBatch<'txn> {
         path: CanonicalPath,
         basis: DurableDeleteBasis,
     ) -> Result<PendingDelete, RedbStoreError> {
-        let pos = self.alloc_journal_position(ck)?;
+        let pos = self.peek_next_journal_position(ck)?;
         let del = PendingDelete::new(pos, path, basis);
         self.put_pending_outbound(ck, &DurableOutboundOp::Delete(del.clone()))?;
         Ok(del)
     }
 
-    /// Atomically allocate the next monotonic [`JournalPosition`], construct a
-    /// [`PendingRename`] via `build`, and insert it into `PENDING_OUTBOUND` and
-    /// `PENDING_OUTBOUND_SEQ`.
+    /// Atomically allocate the next monotonic [`JournalPosition`], materialize
+    /// `spec` into a [`PendingRename`], and insert it into `PENDING_OUTBOUND`
+    /// and `PENDING_OUTBOUND_SEQ`.
     pub fn enqueue_pending_rename(
         &mut self,
         ck: &CheckoutId,
-        build: impl FnOnce(JournalPosition) -> Option<PendingRename>,
+        spec: PendingRenameSpec,
     ) -> Result<PendingRename, RedbStoreError> {
-        let pos = self.alloc_journal_position(ck)?;
-        let rename = build(pos).ok_or_else(|| {
-            RedbStoreError::JournalInvariant("invalid PendingRename invariants".into())
-        })?;
+        let pos = self.peek_next_journal_position(ck)?;
+        let rename = spec.into_pending_rename(pos);
         self.put_pending_outbound(ck, &DurableOutboundOp::Rename(rename.clone()))?;
         Ok(rename)
     }
@@ -4561,7 +4778,7 @@ impl<'txn> RedbWriteBatch<'txn> {
         {
             return Ok(RetryOutcome::Superseded);
         }
-        let new_pos = self.alloc_journal_position(ck)?;
+        let new_pos = self.peek_next_journal_position(ck)?;
         let Some(retry_op) = existing.retry_with_basis(new_pos, new_basis) else {
             return Ok(RetryOutcome::Superseded);
         };
@@ -4593,7 +4810,7 @@ impl<'txn> RedbWriteBatch<'txn> {
         {
             return Ok(RetryOutcome::Superseded);
         }
-        let new_pos = self.alloc_journal_position(ck)?;
+        let new_pos = self.peek_next_journal_position(ck)?;
         let Some(retry_op) = existing.retry_with_basis(new_pos, new_basis) else {
             return Ok(RetryOutcome::Superseded);
         };
@@ -10476,23 +10693,25 @@ mod prefix_keys {
         assert_eq!(store.outbound_op_seq(&ck).unwrap(), None);
         assert_eq!(store.write_txn_count(), 0);
 
-        // Allocate 3 monotonic positions and store them in PENDING_OUTBOUND.
+        // Enqueue 3 deletes monotonically and store them in PENDING_OUTBOUND.
         let (pos1, pos2, pos3) = store
             .write_batch(|batch| {
-                let pos1 = batch.alloc_journal_position(&ck)?;
-                let pos2 = batch.alloc_journal_position(&ck)?;
-                let pos3 = batch.alloc_journal_position(&ck)?;
-                for (pos, name) in [(pos1, "/src/a"), (pos2, "/src/b"), (pos3, "/src/c")] {
-                    batch.put_pending_outbound(
-                        &ck,
-                        &DurableOutboundOp::Delete(PendingDelete::new(
-                            pos,
-                            p(name),
-                            DurableDeleteBasis::Leaf(file_node(&f1)),
-                        )),
-                    )?;
-                }
-                Ok((pos1, pos2, pos3))
+                let d1 = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/a"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                let d2 = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/b"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                let d3 = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/c"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                Ok((d1.position(), d2.position(), d3.position()))
             })
             .unwrap();
         let generation = pos1.generation_u64();
@@ -10571,44 +10790,41 @@ mod prefix_keys {
         let f2 = meta(2);
         let d = FileMetadata::directory(10, 0o040755);
 
-        let dir_del = DurableOutboundOp::Delete(PendingDelete::new(
-            JournalPosition::new(1, 1).unwrap(),
-            p("/src/d"),
-            DurableDeleteBasis::Directory {
-                basis: file_node(&d),
-                mode: 0o040755,
-                retried: false,
-            },
-        ));
-        let child_a_del = DurableOutboundOp::Delete(PendingDelete::new(
-            JournalPosition::new(1, 2).unwrap(),
-            p("/src/d/a"),
-            DurableDeleteBasis::Leaf(file_node(&f1)),
-        ));
-        let child_b_del = DurableOutboundOp::Delete(PendingDelete::new(
-            JournalPosition::new(1, 3).unwrap(),
-            p("/src/d/b"),
-            DurableDeleteBasis::Leaf(file_node(&f2)),
-        ));
-        let rename_op = DurableOutboundOp::Rename(
-            PendingRename::leaf(
-                JournalPosition::new(1, 4).unwrap(),
-                p("/src/old"),
-                p("/src/new"),
-                file_node(&f1),
-                ImmutableRenamePayload::new(f1.clone()),
-            )
-            .unwrap(),
-        );
-
-        // `put_pending_outbound` derives the key exclusively from `op.key_path()`.
-        store
+        let dir_basis = DurableDeleteBasis::Directory {
+            basis: file_node(&d),
+            mode: 0o040755,
+            retried: false,
+        };
+        let (dir_del, child_a_del, child_b_del, rename_op) = store
             .write_batch(|batch| {
-                batch.put_pending_outbound(&ck, &dir_del)?;
-                batch.put_pending_outbound(&ck, &child_a_del)?;
-                batch.put_pending_outbound(&ck, &child_b_del)?;
-                batch.put_pending_outbound(&ck, &rename_op)?;
-                Ok(())
+                let dir_del = DurableOutboundOp::Delete(batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/d"),
+                    dir_basis,
+                )?);
+                let child_a_del = DurableOutboundOp::Delete(batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/d/a"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?);
+                let child_b_del = DurableOutboundOp::Delete(batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/d/b"),
+                    DurableDeleteBasis::Leaf(file_node(&f2)),
+                )?);
+                let rename_op = DurableOutboundOp::Rename(
+                    batch.enqueue_pending_rename(
+                        &ck,
+                        PendingRenameSpec::leaf(
+                            p("/src/old"),
+                            p("/src/new"),
+                            file_node(&f1),
+                            ImmutableRenamePayload::new(f1.clone()),
+                        )
+                        .unwrap(),
+                    )?,
+                );
+                Ok((dir_del, child_a_del, child_b_del, rename_op))
             })
             .unwrap();
         assert_eq!(
@@ -10685,7 +10901,9 @@ mod prefix_keys {
         );
 
         // Replacing `/src/d` with a file cancels `/src/d` AND the entire `/src/d/**` subtree.
-        store.put_pending_outbound(&ck, &dir_del).unwrap();
+        store
+            .enqueue_pending_delete(&ck, p("/src/d"), dir_basis)
+            .unwrap();
         store
             .write_batch(|batch| batch.cancel_pending_for_replacement(&ck, &p("/src/d"), false))
             .unwrap();
@@ -10947,16 +11165,13 @@ mod prefix_keys {
             .write_batch(|batch| {
                 let mut out = Vec::with_capacity(COUNT);
                 for i in 0..COUNT {
-                    let pos = batch.alloc_journal_position(&ck)?;
                     let path = p(&format!("/src/f{i:04}"));
-                    let del = PendingDelete::new(
-                        pos,
+                    let del = batch.enqueue_pending_delete(
+                        &ck,
                         path.clone(),
                         DurableDeleteBasis::Leaf(file_node(&f1)),
-                    );
-                    let id = del.op_id();
-                    batch.put_pending_outbound(&ck, &DurableOutboundOp::Delete(del))?;
-                    out.push((path, id));
+                    )?;
+                    out.push((path, del.op_id()));
                 }
                 Ok(out)
             })
@@ -11031,40 +11246,40 @@ mod prefix_keys {
         let f1 = meta(1);
         let f2 = meta(2);
 
-        let pos1 = store.alloc_journal_position(&ck).unwrap();
-        let pos2 = store.alloc_journal_position(&ck).unwrap();
-        let pos3 = store.alloc_journal_position(&ck).unwrap();
-        let generation = pos1.generation_u64();
-
-        let del_op = DurableOutboundOp::Delete(PendingDelete::new(
-            pos1,
-            p("/src/del"),
-            DurableDeleteBasis::Leaf(file_node(&f1)),
-        ));
-        let ren_op = DurableOutboundOp::Rename(
-            PendingRename::leaf(
-                pos2,
-                p("/src/old"),
-                p("/src/new"),
-                file_node(&f1),
-                ImmutableRenamePayload::new(f2),
-            )
-            .unwrap(),
-        );
         let legacy_id = OperationId::legacy([0x55; 16]).unwrap();
-        let legacy_del = DurableOutboundOp::Delete(PendingDelete::with_identity(
-            legacy_id,
-            pos3,
-            p("/src/legacy"),
-            DurableDeleteBasis::Leaf(file_node(&f1)),
-        ));
-
-        store
+        let (del_op, ren_op, legacy_del, pos3, generation) = store
             .write_batch(|batch| {
-                batch.put_pending_outbound(&ck, &del_op)?;
-                batch.put_pending_outbound(&ck, &ren_op)?;
+                let del = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/del"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                let ren = batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::leaf(
+                        p("/src/old"),
+                        p("/src/new"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f2),
+                    )
+                    .unwrap(),
+                )?;
+                let pos3 = batch.peek_next_journal_position(&ck)?;
+                let legacy_del = DurableOutboundOp::Delete(PendingDelete::with_identity(
+                    legacy_id,
+                    pos3,
+                    p("/src/legacy"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                ));
                 batch.put_pending_outbound(&ck, &legacy_del)?;
-                Ok(())
+                let generation = del.position().generation_u64();
+                Ok((
+                    DurableOutboundOp::Delete(del),
+                    DurableOutboundOp::Rename(ren),
+                    legacy_del,
+                    pos3,
+                    generation,
+                ))
             })
             .unwrap();
 
@@ -11387,17 +11602,13 @@ mod prefix_keys {
         let f1 = meta(1);
         let f2 = meta(2);
 
-        let pos1 = store.alloc_journal_position(&ck).unwrap();
-        let pos2 = store.alloc_journal_position(&ck).unwrap();
-        let generation = pos1.generation_u64();
-
         // Insert initial row at `/src/a` with `pos1`.
-        let del_a = DurableOutboundOp::Delete(PendingDelete::new(
-            pos1,
-            p("/src/a"),
-            DurableDeleteBasis::Leaf(file_node(&f1)),
-        ));
-        store.put_pending_outbound(&ck, &del_a).unwrap();
+        let del_a_inner = store
+            .enqueue_pending_delete(&ck, p("/src/a"), DurableDeleteBasis::Leaf(file_node(&f1)))
+            .unwrap();
+        let pos1 = del_a_inner.position();
+        let generation = pos1.generation_u64();
+        let del_a = DurableOutboundOp::Delete(del_a_inner);
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
             CheckoutWatermark {
@@ -11415,7 +11626,9 @@ mod prefix_keys {
             p("/src/b"),
             DurableDeleteBasis::Leaf(file_node(&f2)),
         ));
-        let err = store.put_pending_outbound(&ck, &dup_pos_b).unwrap_err();
+        let err = store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &dup_pos_b))
+            .unwrap_err();
         assert!(
             matches!(err, RedbStoreError::JournalInvariant(_)),
             "expected JournalInvariant for duplicate position, got {err:?}"
@@ -11437,21 +11650,26 @@ mod prefix_keys {
         // 2. Duplicate LegacyOperationId across distinct paths MUST fail with
         //    `JournalInvariant` without mutating any table.
         let legacy_id = OperationId::legacy([0xAB; 16]).unwrap();
+        let pos2 = JournalPosition::new(generation, 2).unwrap();
         let legacy_c = DurableOutboundOp::Delete(PendingDelete::with_identity(
             legacy_id,
             pos2,
             p("/src/c"),
             DurableDeleteBasis::Leaf(file_node(&f1)),
         ));
-        store.put_pending_outbound(&ck, &legacy_c).unwrap();
-        let pos3 = store.alloc_journal_position(&ck).unwrap();
+        store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &legacy_c))
+            .unwrap();
+        let pos3 = JournalPosition::new(generation, 3).unwrap();
         let dup_legacy_d = DurableOutboundOp::Delete(PendingDelete::with_identity(
             legacy_id,
             pos3,
             p("/src/d"),
             DurableDeleteBasis::Leaf(file_node(&f2)),
         ));
-        let err = store.put_pending_outbound(&ck, &dup_legacy_d).unwrap_err();
+        let err = store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &dup_legacy_d))
+            .unwrap_err();
         assert!(
             matches!(err, RedbStoreError::JournalInvariant(_)),
             "expected JournalInvariant for duplicate legacy op id, got {err:?}"
@@ -11475,7 +11693,9 @@ mod prefix_keys {
             p("/src/e"),
             DurableDeleteBasis::Leaf(file_node(&f1)),
         ));
-        let err = store.put_pending_outbound(&ck, &wrong_gen_op).unwrap_err();
+        let err = store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &wrong_gen_op))
+            .unwrap_err();
         assert!(
             matches!(err, RedbStoreError::JournalInvariant(_)),
             "expected JournalInvariant for wrong generation, got {err:?}"
@@ -11490,7 +11710,7 @@ mod prefix_keys {
             DurableDeleteBasis::Leaf(file_node(&f1)),
         ));
         let err = store
-            .put_pending_outbound(&ck, &mismatched_pos_op)
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &mismatched_pos_op))
             .unwrap_err();
         assert!(
             matches!(err, RedbStoreError::JournalInvariant(_)),
@@ -11498,14 +11718,14 @@ mod prefix_keys {
         );
         assert_eq!(store.get_pending_outbound(&ck, &p("/src/f")).unwrap(), None);
 
-        // 5. Overwriting the SAME path with its own position or a new position
-        //    in the active generation remains valid.
-        let updated_a = DurableOutboundOp::Delete(PendingDelete::new(
-            pos3,
-            p("/src/a"),
-            DurableDeleteBasis::Leaf(file_node(&f2)),
-        ));
-        store.put_pending_outbound(&ck, &updated_a).unwrap();
+        // 5. Overwriting the SAME path with a fresh monotonic position in the
+        //    active generation remains valid and retires the old position.
+        let updated_a = DurableOutboundOp::Delete(
+            store
+                .enqueue_pending_delete(&ck, p("/src/a"), DurableDeleteBasis::Leaf(file_node(&f2)))
+                .unwrap(),
+        );
+        assert_eq!(updated_a.position(), pos3);
         assert_eq!(
             store.get_pending_outbound(&ck, &p("/src/a")).unwrap(),
             Some(updated_a)
@@ -11518,6 +11738,118 @@ mod prefix_keys {
                 settled_seq: 1,
                 legacy_ops_settled: false,
             }
+        );
+    }
+
+    #[test]
+    fn put_pending_outbound_rejects_payload_mutation_and_below_watermark_insert() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        let f2 = meta(2);
+
+        let del_a = store
+            .enqueue_pending_delete(&ck, p("/src/a"), DurableDeleteBasis::Leaf(file_node(&f1)))
+            .unwrap();
+        let del_b = store
+            .enqueue_pending_delete(&ck, p("/src/b"), DurableDeleteBasis::Leaf(file_node(&f1)))
+            .unwrap();
+        let generation = del_a.position().generation_u64();
+
+        // 1. Byte-equivalent idempotent reinsertion succeeds even though
+        //    `del_a.position().seq_u64() < next_seq`.
+        store
+            .write_batch(|batch| {
+                batch.put_pending_outbound(&ck, &DurableOutboundOp::Delete(del_a.clone()))
+            })
+            .unwrap();
+
+        // 2. Mutating CAS basis under the same `(path, op_id)` or `(path, position)`
+        //    MUST fail with `JournalInvariant` without modifying the stored row.
+        let mutated_same_pos = DurableOutboundOp::Delete(PendingDelete::new(
+            del_a.position(),
+            p("/src/a"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
+        let err = store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &mutated_same_pos))
+            .unwrap_err();
+        assert!(
+            matches!(err, RedbStoreError::JournalInvariant(_)),
+            "expected JournalInvariant for payload mutation under same position/op_id, got {err:?}"
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/a")).unwrap(),
+            Some(DurableOutboundOp::Delete(del_a.clone()))
+        );
+
+        // Also test same legacy op_id with a newer position at the same path.
+        let legacy_id = OperationId::legacy([0xCD; 16]).unwrap();
+        let pos3 = JournalPosition::new(generation, 3).unwrap();
+        let legacy_c = DurableOutboundOp::Delete(PendingDelete::with_identity(
+            legacy_id,
+            pos3,
+            p("/src/c"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &legacy_c))
+            .unwrap();
+        let pos4 = JournalPosition::new(generation, 4).unwrap();
+        let mutated_same_legacy_id = DurableOutboundOp::Delete(PendingDelete::with_identity(
+            legacy_id,
+            pos4,
+            p("/src/c"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
+        let err = store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &mutated_same_legacy_id))
+            .unwrap_err();
+        assert!(
+            matches!(err, RedbStoreError::JournalInvariant(_)),
+            "expected JournalInvariant for payload mutation under same legacy op_id, got {err:?}"
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/c")).unwrap(),
+            Some(legacy_c)
+        );
+
+        // 3. Settle `del_a` (seq=1) so watermark advances to 1 and `next_seq` is 4;
+        //    attempting to insert a new op at `seq = 1 < next_seq` MUST fail with
+        //    `JournalInvariant` so an op can never land below an observable watermark.
+        assert!(
+            store
+                .settle_pending_delete_if_present(&ck, &p("/src/a"), del_a.op_id())
+                .unwrap()
+                .is_settled()
+        );
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            CheckoutWatermark {
+                generation,
+                settled_seq: 1,
+                legacy_ops_settled: false,
+            }
+        );
+        let below_watermark = DurableOutboundOp::Delete(PendingDelete::new(
+            del_a.position(),
+            p("/src/stale"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
+        let err = store
+            .write_batch(|batch| batch.put_pending_outbound(&ck, &below_watermark))
+            .unwrap_err();
+        assert!(
+            matches!(err, RedbStoreError::JournalInvariant(_)),
+            "expected JournalInvariant for below-watermark insert, got {err:?}"
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/stale")).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/b")).unwrap(),
+            Some(DurableOutboundOp::Delete(del_b))
         );
     }
 
@@ -11547,9 +11879,9 @@ mod prefix_keys {
                     p("/src/del_leaf"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),
                 )?;
-                let dir_ren = batch.enqueue_pending_rename(&ck, |pos| {
-                    PendingRename::subtree(
-                        pos,
+                let dir_ren = batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::subtree(
                         p("/src/ren_dir_from"),
                         p("/src/ren_dir_to"),
                         file_node(&d_old),
@@ -11564,16 +11896,18 @@ mod prefix_keys {
                             },
                         )],
                     )
-                })?;
-                let leaf_ren = batch.enqueue_pending_rename(&ck, |pos| {
-                    PendingRename::leaf(
-                        pos,
+                    .unwrap(),
+                )?;
+                let leaf_ren = batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::leaf(
                         p("/src/ren_leaf_from"),
                         p("/src/ren_leaf_to"),
                         file_node(&f1),
                         ImmutableRenamePayload::new(f1.clone()),
                     )
-                })?;
+                    .unwrap(),
+                )?;
                 Ok((dir_del, leaf_del, dir_ren, leaf_ren))
             })
             .unwrap();
@@ -11711,15 +12045,16 @@ mod prefix_keys {
                     p("/src/del"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),
                 )?;
-                let ren = batch.enqueue_pending_rename(&ck, |pos| {
-                    PendingRename::leaf(
-                        pos,
+                let ren = batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::leaf(
                         p("/src/old"),
                         p("/src/new"),
                         file_node(&f1),
                         ImmutableRenamePayload::new(f2.clone()),
                     )
-                })?;
+                    .unwrap(),
+                )?;
                 Ok((del, ren))
             })
             .unwrap();
@@ -11816,9 +12151,9 @@ mod prefix_keys {
                         retried: false,
                     },
                 )?;
-                let dir_ren = batch.enqueue_pending_rename(&ck, |pos| {
-                    PendingRename::subtree(
-                        pos,
+                let dir_ren = batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::subtree(
                         p("/src/old_dir"),
                         p("/src/new_dir"),
                         file_node(&d),
@@ -11833,25 +12168,28 @@ mod prefix_keys {
                             },
                         )],
                     )
-                })?;
-                let coll_a = batch.enqueue_pending_rename(&ck, |pos| {
-                    PendingRename::leaf(
-                        pos,
+                    .unwrap(),
+                )?;
+                let coll_a = batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::leaf(
                         p("/src/coll_a"),
                         p("/src/shared"),
                         file_node(&f1),
                         ImmutableRenamePayload::new(f1.clone()),
                     )
-                })?;
-                let coll_b = batch.enqueue_pending_rename(&ck, |pos| {
-                    PendingRename::leaf(
-                        pos,
+                    .unwrap(),
+                )?;
+                let coll_b = batch.enqueue_pending_rename(
+                    &ck,
+                    PendingRenameSpec::leaf(
                         p("/src/coll_b"),
                         p("/src/shared"),
                         file_node(&f1),
                         ImmutableRenamePayload::new(f1.clone()),
                     )
-                })?;
+                    .unwrap(),
+                )?;
                 Ok((del, dir_ren, coll_a, coll_b))
             })
             .unwrap();
@@ -11961,17 +12299,16 @@ mod prefix_keys {
 
         // Also check delete_checkout removes 0x02 entries cleanly.
         let _ = upgraded
-            .write_batch(|batch| {
-                batch.enqueue_pending_rename(&ck, |pos| {
-                    PendingRename::leaf(
-                        pos,
-                        p("/src/x"),
-                        p("/src/y"),
-                        file_node(&f1),
-                        ImmutableRenamePayload::new(f1.clone()),
-                    )
-                })
-            })
+            .enqueue_pending_rename(
+                &ck,
+                PendingRenameSpec::leaf(
+                    p("/src/x"),
+                    p("/src/y"),
+                    file_node(&f1),
+                    ImmutableRenamePayload::new(f1.clone()),
+                )
+                .unwrap(),
+            )
             .unwrap();
         assert!(upgraded.has_unsettled_journal_cover(&ck, &p("/src/y")).unwrap());
         upgraded.delete_checkout(&ck).unwrap();

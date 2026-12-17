@@ -588,6 +588,84 @@ pub(crate) fn probe_presence_confined(
     probe_presence(root)
 }
 
+/// Return `true` iff every parent component of `relative` beneath `root` is a
+/// real directory and the final component itself is a real directory (via
+/// `symlink_metadata`, never following symlinks).
+///
+/// Any missing, permission-denied, or non-directory component (including
+/// regular files and self-referential symlink loops `d -> d`) returns
+/// `Ok(false)` without ever producing `ELOOP` or `ENOTDIR`.
+pub fn is_live_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<bool> {
+    let rel = relative.as_str().trim_start_matches('/');
+    if rel.is_empty() {
+        return match fs::symlink_metadata(root) {
+            Ok(md) => Ok(md.file_type().is_dir()),
+            Err(err) if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        };
+    }
+    let mut current = root.to_path_buf();
+    let mut parts = rel.split('/').filter(|part| !part.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let is_last = parts.peek().is_none();
+        match fs::symlink_metadata(&current) {
+            Ok(md) => {
+                if !md.file_type().is_dir() {
+                    return Ok(false);
+                }
+                if is_last {
+                    return Ok(true);
+                }
+            }
+            Err(err) if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+/// Fully observe `relative` beneath `root` after validating every parent
+/// component one step at a time via `symlink_metadata`.
+///
+/// If any parent component is absent or not a real directory (regular file,
+/// symlink, self-referential symlink loop `d -> d`, FIFO, etc.), stops
+/// traversal immediately and returns `Ok(Observation::Absent)` without ever
+/// producing `ELOOP` or `ENOTDIR`. If any parent component returns
+/// `PermissionDenied`, returns `Ok(Observation::Unreadable)`. Only when every
+/// parent is a real directory does this delegate to [`observe_path`].
+pub fn observe_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Observation> {
+    let rel = relative.as_str().trim_start_matches('/');
+    if rel.is_empty() {
+        return observe_path(root);
+    }
+    let mut current = root.to_path_buf();
+    let mut parts = rel.split('/').filter(|part| !part.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        if parts.peek().is_none() {
+            return observe_path(&current);
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(md) => {
+                if !md.file_type().is_dir() {
+                    return Ok(Observation::Absent);
+                }
+            }
+            Err(err) if is_absent_err(&err) => return Ok(Observation::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(Observation::Unreadable);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    observe_path(root)
+}
+
 pub(crate) fn still_present(host: &Path) -> io::Result<bool> {
     match probe_presence(host)? {
         PathPresence::Here => Ok(true),
@@ -2116,6 +2194,69 @@ mod tests {
         assert_eq!(
             probe_presence_confined(root, &CanonicalPath::parse("/dir/missing").unwrap()).unwrap(),
             PathPresence::Gone
+        );
+    }
+
+    #[test]
+    fn is_live_dir_confined_and_observe_confined_stop_at_symlink_loops_and_non_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Self-referential symlink loop `d -> d`:
+        //    neither `/d` nor `/d/x` is a live directory; observing `/d` yields
+        //    the symlink itself while `/d/x` yields `Observation::Absent` (ZERO ELOOP).
+        std::os::unix::fs::symlink("d", root.join("d")).unwrap();
+        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap());
+        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap());
+        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap());
+        assert!(matches!(
+            observe_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap(),
+            Observation::Present(meta) if meta.as_meta().is_symlink()
+        ));
+        assert_eq!(
+            observe_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
+            Observation::Absent
+        );
+        assert_eq!(
+            observe_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
+            Observation::Absent
+        );
+
+        // 2. Regular file `f`:
+        //    `/f` is not a directory and `/f/x` returns `false` / `Absent` (ZERO ENOTDIR).
+        fs::write(root.join("f"), b"regular").unwrap();
+        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap());
+        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap());
+        assert!(matches!(
+            observe_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap(),
+            Observation::Present(meta) if meta.as_meta().is_file()
+        ));
+        assert_eq!(
+            observe_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
+            Observation::Absent
+        );
+
+        // 3. Real directory `real/sub` and regular child `real/file`:
+        fs::create_dir_all(root.join("real/sub")).unwrap();
+        fs::write(root.join("real/file"), b"hello").unwrap();
+        assert!(is_live_dir_confined(root, &CanonicalPath::root()).unwrap());
+        assert!(is_live_dir_confined(root, &CanonicalPath::parse("/real").unwrap()).unwrap());
+        assert!(is_live_dir_confined(root, &CanonicalPath::parse("/real/sub").unwrap()).unwrap());
+        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/real/file").unwrap()).unwrap());
+        assert!(
+            !is_live_dir_confined(root, &CanonicalPath::parse("/real/missing").unwrap()).unwrap()
+        );
+        assert!(matches!(
+            observe_confined(root, &CanonicalPath::parse("/real/sub").unwrap()).unwrap(),
+            Observation::Present(meta) if meta.as_meta().is_dir()
+        ));
+        assert!(matches!(
+            observe_confined(root, &CanonicalPath::parse("/real/file").unwrap()).unwrap(),
+            Observation::Present(meta) if meta.as_meta().is_file()
+        ));
+        assert_eq!(
+            observe_confined(root, &CanonicalPath::parse("/real/missing").unwrap()).unwrap(),
+            Observation::Absent
         );
     }
 }

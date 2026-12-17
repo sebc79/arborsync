@@ -1145,7 +1145,9 @@ impl Slave {
                             ck,
                             path: child_path.clone(),
                             clear_unverified_only: local_meta.is_none(),
-                            durable_deletes: Vec::new(),
+                            durable_specs: Vec::new(),
+                            existing_deletes: Vec::new(),
+                            provisional_claim: None,
                         });
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();

@@ -11,7 +11,7 @@ use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central}
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::storage::{
     DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDeleteSpec,
-    PendingRename,
+    PendingRename, PendingRenameSpec,
 };
 
 use super::local::{DeferredIndexOp, PlannedBatch, build_pending_delete_spec};
@@ -323,14 +323,12 @@ impl Slave {
         pending: PendingRename,
         batch: &mut PlannedBatch,
     ) -> Result<(), SlaveError> {
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let (ck, _, central) = self.checkout_info(checkout_id)?;
         let from = pending.from().clone();
         let to = pending.to().clone();
         let is_dir = pending.to_payload().kind() == crate::meta::EntryKind::Dir;
         let is_file = pending.to_payload().kind() == crate::meta::EntryKind::File;
-        let from_rel = strip_central(&central, &from)?;
-        let from_presence = meta::probe_presence_confined(&local, &from_rel)
-            .map_err(SlaveError::io(&canonical_to_host(&local, &from_rel)))?;
+        let from_presence = self.checkout_fs(checkout_id)?.probe_presence(&from)?;
 
         self.emit_pending_rename_into(checkout_id, &pending, batch);
         batch.push_deferred_index(DeferredIndexOp::CertifySubtree {
@@ -346,10 +344,6 @@ impl Slave {
                 self.schedule_rename_rediscovery(checkout_id, [from]);
             }
             PathPresence::Unreadable => {
-                log::warn!(
-                    "keeping {}: permission denied",
-                    canonical_to_host(&local, &from_rel).display()
-                );
                 self.mark_unresolved(checkout_id, &from)?;
             }
             PathPresence::Gone => {}
@@ -371,8 +365,15 @@ impl Slave {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
             return Ok(());
         }
-        let from_host = self.host_for(checkout_id, &from)?;
-        let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
+        let from_presence = self.checkout_fs(checkout_id)?.probe_presence(&from)?;
+        let from_present = match from_presence {
+            PathPresence::Here => true,
+            PathPresence::Gone => false,
+            PathPresence::Unreadable => {
+                self.mark_unresolved(checkout_id, &from)?;
+                true
+            }
+        };
         let from_policy = self.path_policy(checkout_id, &from);
         let to_policy = self.path_policy(checkout_id, &to);
         if from_policy.quarantined
@@ -459,9 +460,8 @@ impl Slave {
 
         let ck = self.checkout(checkout_id)?.id.clone();
         let from_dir_mode = from_prev.is_dir().then(|| from_prev.mode());
-        let position = self.alloc_journal_position(checkout_id)?;
         let to_payload = ImmutableRenamePayload::new(found.clone());
-        let durable_rename = if let Some(mode) = from_dir_mode {
+        let rename_spec = if let Some(mode) = from_dir_mode {
             let mut source_deletes = Vec::new();
             let mut seen = HashSet::new();
             seen.insert(from.clone());
@@ -501,8 +501,7 @@ impl Slave {
                     ));
                 }
             }
-            PendingRename::subtree(
-                position,
+            PendingRenameSpec::subtree(
                 from.clone(),
                 to.clone(),
                 from_basis,
@@ -511,13 +510,18 @@ impl Slave {
                 source_deletes,
             )
         } else {
-            PendingRename::leaf(position, from.clone(), to.clone(), from_basis, to_payload)
+            PendingRenameSpec::leaf(from.clone(), to.clone(), from_basis, to_payload)
         };
-        let Some(durable_rename) = durable_rename else {
+        let Some(rename_spec) = rename_spec else {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
             return Ok(());
         };
-        self.emit_pending_rename_into(checkout_id, &durable_rename, batch);
+        let from_claim = self
+            .outbound
+            .record_staged_subtree(checkout_id, from.clone());
+        let to_claim = self.outbound.record_staged_subtree(checkout_id, to.clone());
+        batch.push_claim(from_claim);
+        batch.push_claim(to_claim);
         batch.push_deferred_index(DeferredIndexOp::Rename {
             checkout_id: checkout_id.into(),
             ck,
@@ -525,7 +529,8 @@ impl Slave {
             to,
             found,
             from_present,
-            durable_rename: Box::new(durable_rename),
+            rename_spec: Some(Box::new(rename_spec)),
+            provisional_claims: vec![from_claim, to_claim],
         });
         Ok(())
     }

@@ -283,6 +283,15 @@ impl Drop for MetaJobGuard {
 pub(super) struct ClaimId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimHandle {
+    Full(ClaimId),
+    DeleteRetryTransfer {
+        claim_id: ClaimId,
+        transfer_id: TransferId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Blocked;
 
 #[derive(Clone, Debug)]
@@ -863,6 +872,43 @@ impl OperationRegistry {
         })
     }
 
+    pub(super) fn rollback_claim_handle(&mut self, handle: ClaimHandle) -> Option<ReleasedWork> {
+        match handle {
+            ClaimHandle::Full(claim_id) => self.release(claim_id),
+            ClaimHandle::DeleteRetryTransfer {
+                claim_id,
+                transfer_id,
+            } => {
+                let (removed_entry, now_empty, checkout_id) = {
+                    let record = self.claims.get_mut(&claim_id)?;
+                    let ClaimOp::Delete { remaining, .. } = &mut record.op else {
+                        return None;
+                    };
+                    let removed = remaining.remove(&transfer_id)?;
+                    (removed, remaining.is_empty(), record.checkout_id.clone())
+                };
+                if self.transfer_to_claim.get(&transfer_id) == Some(&claim_id) {
+                    self.transfer_to_claim.remove(&transfer_id);
+                }
+                if now_empty {
+                    self.release(claim_id)
+                } else {
+                    let (path, op_id, dir_basis) = removed_entry;
+                    let mut remaining = HashMap::with_capacity(1);
+                    remaining.insert(transfer_id, (path.clone(), op_id, dir_basis));
+                    Some(ReleasedWork {
+                        claim_id,
+                        checkout_id,
+                        op: ClaimOp::Delete {
+                            root: path,
+                            remaining,
+                        },
+                    })
+                }
+            }
+        }
+    }
+
     pub(super) fn is_blocked(
         &self,
         checkout_id: &str,
@@ -934,6 +980,20 @@ impl OperationRegistry {
         kind: EntryKind,
     ) -> Result<ClaimId, Blocked> {
         self.acquire_op(checkout_id, ClaimOp::Staged { path, kind })
+    }
+
+    pub(super) fn record_staged_subtree(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+    ) -> ClaimId {
+        self.insert_claim(
+            checkout_id,
+            ClaimOp::Staged {
+                path,
+                kind: EntryKind::File,
+            },
+        )
     }
 
     pub(super) fn record_hashing(
@@ -1106,7 +1166,7 @@ impl OperationRegistry {
         path: CanonicalPath,
         op_id: OperationId,
         dir_basis: DirCasBasis,
-    ) -> ClaimId {
+    ) -> ClaimHandle {
         if let Some(claim_id) = self.find_covering_delete(checkout_id, &path) {
             if let Some(ClaimRecord {
                 op: ClaimOp::Delete { remaining, .. },
@@ -1115,12 +1175,15 @@ impl OperationRegistry {
             {
                 remaining.insert(transfer_id, (path, op_id, Some(dir_basis)));
                 self.index_transfer(transfer_id, claim_id);
-                return claim_id;
+                return ClaimHandle::DeleteRetryTransfer {
+                    claim_id,
+                    transfer_id,
+                };
             }
         }
         let mut remaining = HashMap::with_capacity(1);
         remaining.insert(transfer_id, (path.clone(), op_id, Some(dir_basis)));
-        self.insert_claim(checkout_id, ClaimOp::Delete { root: path, remaining })
+        ClaimHandle::Full(self.insert_claim(checkout_id, ClaimOp::Delete { root: path, remaining }))
     }
 
     fn find_covering_delete(&self, checkout_id: &str, path: &CanonicalPath) -> Option<ClaimId> {
@@ -2702,6 +2765,125 @@ mod tests {
         assert!(!reg.has_dropped_meta_jobs.load(Ordering::Acquire));
         assert!(reg.dropped_meta_jobs.lock().unwrap().is_empty());
         assert!(!reg.needs_pump());
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn rollback_delete_retry_transfer_preserves_sibling_transfers() {
+        let mut reg = OperationRegistry::new();
+        let basis = DirCasBasis {
+            basis: FileNode::from_bytes([1; 32]),
+            mode: 0o040755,
+            retried: false,
+        };
+        let sub_op = OperationId::from_position(
+            crate::protocol::JournalPosition::new(1, 10).unwrap(),
+        );
+        let root_op = OperationId::from_position(
+            crate::protocol::JournalPosition::new(1, 11).unwrap(),
+        );
+        let retry_op = OperationId::from_position(
+            crate::protocol::JournalPosition::new(1, 12).unwrap(),
+        );
+
+        let mut remaining = HashMap::new();
+        remaining.insert(TransferId(10), (p("/src/d/sub"), sub_op, Some(basis.clone())));
+        remaining.insert(TransferId(11), (p("/src/d"), root_op, Some(basis.clone())));
+        let claim_id = reg
+            .record_delete("src", p("/src/d"), remaining)
+            .expect("delete claim");
+        reg.assert_invariants();
+
+        // Settle child `TransferId(10)` (rejected on Master) while parent `TransferId(11)`
+        // stays in-flight on the same covering `ClaimOp::Delete`.
+        assert_eq!(
+            reg.settle_transfer(
+                TransferId(10),
+                "src",
+                &p("/src/d/sub"),
+                &TransferOutcome::Rejected(None),
+            ),
+            Some(SettledOperation::Delete {
+                checkout_id: "src".into(),
+                path: p("/src/d/sub"),
+                op_id: sub_op,
+                dir_basis: Some(basis.clone()),
+            })
+        );
+
+        // Attach a directory-delete retry `TransferId(12)` onto the covering claim.
+        let retry_basis = DirCasBasis {
+            retried: true,
+            ..basis.clone()
+        };
+        let handle = reg.record_delete_dir_retry(
+            TransferId(12),
+            "src",
+            p("/src/d/sub"),
+            retry_op,
+            retry_basis.clone(),
+        );
+        assert_eq!(
+            handle,
+            ClaimHandle::DeleteRetryTransfer {
+                claim_id,
+                transfer_id: TransferId(12),
+            }
+        );
+        reg.assert_invariants();
+
+        // Roll back ONLY the retry transfer: `TransferId(12)` is removed, while sibling
+        // `TransferId(11)` and the covering `/src/d` lock remain intact and settleable!
+        let released = reg
+            .rollback_claim_handle(handle)
+            .expect("retry transfer rolled back");
+        assert_eq!(released.checkout_id, "src");
+        assert!(matches!(
+            released.op,
+            ClaimOp::Delete { ref root, ref remaining }
+                if root == &p("/src/d/sub") && remaining.len() == 1 && remaining.contains_key(&TransferId(12))
+        ));
+        reg.assert_invariants();
+        assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/child")));
+        assert_eq!(
+            reg.settle_transfer(
+                TransferId(12),
+                "src",
+                &p("/src/d/sub"),
+                &TransferOutcome::Accepted(None),
+            ),
+            None,
+            "rolled-back retry transfer must no longer settle"
+        );
+        assert_eq!(
+            reg.settle_transfer(
+                TransferId(11),
+                "src",
+                &p("/src/d"),
+                &TransferOutcome::Accepted(None),
+            ),
+            Some(SettledOperation::Delete {
+                checkout_id: "src".into(),
+                path: p("/src/d"),
+                op_id: root_op,
+                dir_basis: Some(basis),
+            }),
+            "sibling transfer on the covering Delete claim must remain settleable"
+        );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+
+        // Rolling back a standalone `ClaimHandle::Full` retry releases the whole claim.
+        let standalone = reg.record_delete_dir_retry(
+            TransferId(13),
+            "src",
+            p("/src/d"),
+            retry_op,
+            retry_basis,
+        );
+        assert!(matches!(standalone, ClaimHandle::Full(_)));
+        assert!(reg.rollback_claim_handle(standalone).is_some());
         assert!(reg.is_empty());
         reg.assert_invariants();
     }

@@ -18172,8 +18172,13 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
         let store = RedbStorage::open(&db_path).unwrap();
         store
             .write_batch(|batch| {
+                let tmp = p("/src/bulk-settled");
+                let basis = arborsync_core::DurableDeleteBasis::Leaf(
+                    arborsync_core::FileNode::from_bytes([0u8; 32]),
+                );
                 for _ in 2..=total_seq {
-                    let _ = batch.alloc_journal_position(&ck)?;
+                    let del = batch.enqueue_pending_delete(&ck, tmp.clone(), basis)?;
+                    batch.settle_pending_delete(&ck, &tmp, del.op_id())?;
                 }
                 Ok(())
             })

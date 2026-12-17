@@ -24,16 +24,15 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, JournalPosition, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
-    TransferResult,
+    CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{
-    CheckoutId, CheckoutWatermark, DurableOutboundOp, IndexedMeta, JournalSettlement,
-    PendingDelete, RedbStorage, RedbStoreError, RetryOutcome, SubtreeFallback, VerificationPolicy,
-    VerificationReceipt, VerificationScopes,
+    CheckoutId, CheckoutWatermark, IndexedMeta, JournalSettlement, PendingDelete, RedbStorage,
+    RedbStoreError, RetryOutcome, SubtreeFallback, VerificationPolicy, VerificationReceipt,
+    VerificationScopes,
 };
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
@@ -184,7 +183,6 @@ struct Checkout {
     quarantined_prefixes: HashSet<CanonicalPath>,
     no_sidecar_prefixes: HashSet<CanonicalPath>,
     last_reported_convergence: HashMap<(CanonicalPath, EpochId), Option<SubtreeRoot>>,
-    op_seq: Option<(u64, u64)>,
 }
 
 impl Checkout {
@@ -203,13 +201,51 @@ impl Checkout {
             quarantined_prefixes: HashSet::new(),
             no_sidecar_prefixes: HashSet::new(),
             last_reported_convergence: HashMap::new(),
-            op_seq: None,
         }
     }
 
     pub(super) fn clear_source_runtime(&mut self) {
         self.source_state.clear_runtime();
         self.last_reported_convergence.clear();
+    }
+}
+
+/// Checkout-confined filesystem observation handle that accepts only
+/// [`CanonicalPath`] and validates every parent component via
+/// `symlink_metadata`, preventing `ELOOP` / `ENOTDIR` from intermediate
+/// symlinks or non-directory parents.
+pub(super) struct CheckoutFs<'a> {
+    local: &'a Path,
+    central: &'a CanonicalPath,
+}
+
+impl<'a> CheckoutFs<'a> {
+    pub(super) fn new(local: &'a Path, central: &'a CanonicalPath) -> Self {
+        Self { local, central }
+    }
+
+    fn resolve(&self, path: &CanonicalPath) -> Result<(CanonicalPath, PathBuf), SlaveError> {
+        let relative = strip_central(self.central, path)?;
+        let host = canonical_to_host(self.local, &relative);
+        Ok((relative, host))
+    }
+
+    pub(super) fn probe_presence(
+        &self,
+        path: &CanonicalPath,
+    ) -> Result<meta::PathPresence, SlaveError> {
+        let (relative, host) = self.resolve(path)?;
+        meta::probe_presence_confined(self.local, &relative).map_err(SlaveError::io(&host))
+    }
+
+    pub(super) fn is_live_dir(&self, path: &CanonicalPath) -> Result<bool, SlaveError> {
+        let (relative, host) = self.resolve(path)?;
+        meta::is_live_dir_confined(self.local, &relative).map_err(SlaveError::io(&host))
+    }
+
+    pub(super) fn observe(&self, path: &CanonicalPath) -> Result<Observation, SlaveError> {
+        let (relative, host) = self.resolve(path)?;
+        meta::observe_confined(self.local, &relative).map_err(SlaveError::io(&host))
     }
 }
 
@@ -351,38 +387,9 @@ impl Slave {
         TransferId(id)
     }
 
-    pub(super) fn alloc_journal_position(
-        &mut self,
-        checkout_id: &str,
-    ) -> Result<JournalPosition, SlaveError> {
-        let (ck, needs_init) = {
-            let state = self.checkout(checkout_id)?;
-            (state.id.clone(), state.op_seq.is_none())
-        };
-        if needs_init {
-            let persisted = self.store.outbound_op_seq(&ck).map_err(SlaveError::index)?;
-            let state = self.checkout_mut(checkout_id)?;
-            state.op_seq = Some(
-                persisted.unwrap_or_else(|| (JournalPosition::random_generation().get(), 1)),
-            );
-        }
-        let state = self.checkout_mut(checkout_id)?;
-        let (generation, next_seq) = state.op_seq.as_mut().expect("op_seq initialized");
-        let seq = *next_seq;
-        *next_seq = seq.saturating_add(1);
-        Ok(JournalPosition::new(*generation, seq)
-            .expect("op_seq generation and seq must be non-zero"))
-    }
-
-    pub(super) fn sync_checkout_op_seq(&mut self, checkout_id: &str, committed: (u64, u64)) {
-        if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
-            checkout.op_seq = match checkout.op_seq {
-                Some((cur_gen, cur_next)) if cur_gen == committed.0 => {
-                    Some((cur_gen, cur_next.max(committed.1)))
-                }
-                _ => Some(committed),
-            };
-        }
+    pub(super) fn checkout_fs(&self, checkout_id: &str) -> Result<CheckoutFs<'_>, SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        Ok(CheckoutFs::new(&checkout.local, &checkout.central))
     }
 
     #[cfg(test)]
@@ -1873,6 +1880,39 @@ impl Slave {
                 from_dir,
                 ..
             } => {
+                // Complete ALL fallible confined filesystem observations BEFORE
+                // committing any journal retry or settlement.
+                let (from_presence, to_presence, to_is_dir, pre_from_obs) = {
+                    let fs = self.checkout_fs(&checkout_id)?;
+                    let from_p = fs.probe_presence(from)?;
+                    let to_p = fs.probe_presence(to)?;
+                    let to_dir = if target_path == *from && from_dir.is_some() {
+                        fs.is_live_dir(to)?
+                    } else {
+                        false
+                    };
+                    let from_obs = if target_path == *from
+                        && current.is_some()
+                        && from_p == meta::PathPresence::Here
+                    {
+                        Some(fs.observe(from)?)
+                    } else {
+                        None
+                    };
+                    (from_p, to_p, to_dir, from_obs)
+                };
+                if from_presence == meta::PathPresence::Unreadable
+                    || matches!(pre_from_obs, Some(Observation::Unreadable))
+                {
+                    self.mark_unresolved(&checkout_id, from)?;
+                }
+                if to_presence == meta::PathPresence::Unreadable {
+                    self.mark_unresolved(&checkout_id, to)?;
+                }
+                let from_gone = from_presence == meta::PathPresence::Gone;
+                let from_present = !from_gone;
+                let to_present = to_presence != meta::PathPresence::Gone;
+
                 if target_path == *from {
                     if let Some((prev, _to_new)) = from_dir {
                         if let Some(new_basis) = should_retry_dir_mtime_cas(
@@ -1881,33 +1921,14 @@ impl Slave {
                             prev.retried,
                             current.as_ref(),
                         ) {
-                            let from_host = self.host_for(&checkout_id, from)?;
-                            let to_host = self.host_for(&checkout_id, to)?;
-                            let from_gone = meta::probe_presence(&from_host)
-                                .map_err(SlaveError::io(&from_host))?
-                                == meta::PathPresence::Gone;
-                            let to_is_dir = fs::symlink_metadata(&to_host)
-                                .map(|m| m.file_type().is_dir())
-                                .unwrap_or(false);
                             if from_gone && to_is_dir {
                                 let ck = self.checkout(&checkout_id)?.id.clone();
-                                let (retry_outcome, updated_seq) = self
+                                let retry_outcome = self
                                     .store
                                     .write_batch(|tx| {
-                                        let outcome = tx.replace_rejected_rename(
-                                            &ck, from, *op_id, new_basis,
-                                        )?;
-                                        let seq = if matches!(outcome, RetryOutcome::Persisted(_)) {
-                                            tx.outbound_op_seq(&ck)?
-                                        } else {
-                                            None
-                                        };
-                                        Ok((outcome, seq))
+                                        tx.replace_rejected_rename(&ck, from, *op_id, new_basis)
                                     })
                                     .map_err(SlaveError::index)?;
-                                if let Some(seq) = updated_seq {
-                                    self.sync_checkout_op_seq(&checkout_id, seq);
-                                }
                                 if let RetryOutcome::Persisted(retry_op) = retry_outcome {
                                     let retry_id = self.alloc_transfer_id();
                                     let retry_claim = self.outbound.record_rename(
@@ -1932,44 +1953,18 @@ impl Slave {
                                         .plan
                                         .send
                                         .push(retry_op.to_wire_message(retry_id, &checkout_id));
-                                    match self.pump_outbound_batch(None) {
-                                        Ok(pumped) => {
-                                            batch.extend_from(pumped);
-                                            let plan = self.publish_planned_batch(batch)?;
-                                            self.pending_hash.extend(plan.hash);
-                                            let mut out = plan.send;
-                                            if let Some(wm) =
-                                                self.maybe_emit_op_watermark(&checkout_id, false)?
-                                            {
-                                                out.push(wm);
-                                            }
-                                            return Ok(SlaveStep::Reply(Reply::Send(out)));
-                                        }
-                                        Err(err) => {
-                                            self.rollback_planned_batch(batch);
-                                            return Err(err);
-                                        }
-                                    }
+                                    return self.publish_retry_batch(&checkout_id, batch);
                                 }
                             }
                         }
                     }
                 }
                 let ck = self.checkout(&checkout_id)?.id.clone();
-                let from_host = self.host_for(&checkout_id, from)?;
-                let to_host = self.host_for(&checkout_id, to)?;
-                let from_present =
-                    meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
-                let to_present =
-                    meta::still_present(&to_host).map_err(SlaveError::io(&to_host))?;
 
                 if !from_present && !to_present {
                     enum RenameFallbackOutcome {
                         Superseded,
-                        Complete {
-                            deletes: Vec<PendingDelete>,
-                            updated_seq: Option<(u64, u64)>,
-                        },
+                        Complete(Vec<PendingDelete>),
                         RequiresReconciliation,
                     }
                     let outcome = self
@@ -1994,23 +1989,14 @@ impl Slave {
                                 SubtreeFallback::Complete(specs) => {
                                     let mut dels = Vec::with_capacity(specs.len());
                                     for spec in &specs {
-                                        let del_pos = tx.alloc_journal_position(&ck)?;
-                                        let del = PendingDelete::new(
-                                            del_pos,
+                                        let del = tx.enqueue_pending_delete(
+                                            &ck,
                                             spec.path().clone(),
                                             spec.basis(),
-                                        );
-                                        tx.put_pending_outbound(
-                                            &ck,
-                                            &DurableOutboundOp::Delete(del.clone()),
                                         )?;
                                         dels.push(del);
                                     }
-                                    let seq = tx.outbound_op_seq(&ck)?;
-                                    Ok(RenameFallbackOutcome::Complete {
-                                        deletes: dels,
-                                        updated_seq: seq,
-                                    })
+                                    Ok(RenameFallbackOutcome::Complete(dels))
                                 }
                                 SubtreeFallback::RequiresReconciliation => {
                                     Ok(RenameFallbackOutcome::RequiresReconciliation)
@@ -2022,13 +2008,7 @@ impl Slave {
                         RenameFallbackOutcome::Superseded => {
                             return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                         }
-                        RenameFallbackOutcome::Complete {
-                            deletes: fallback_deletes,
-                            updated_seq,
-                        } => {
-                            if let Some(seq) = updated_seq {
-                                self.sync_checkout_op_seq(&checkout_id, seq);
-                            }
+                        RenameFallbackOutcome::Complete(fallback_deletes) => {
                             self.invalidate_hash_prefix(&checkout_id, from);
                             self.invalidate_hash_prefix(&checkout_id, to);
                             self.clear_convergence_cache(&checkout_id);
@@ -2133,10 +2113,7 @@ impl Slave {
                             if target_path == *from {
                                 if current.is_none() && from_present {
                                     preserve_recreated = true;
-                                } else if let Observation::Present(live) =
-                                    meta::observe_path(&from_host)
-                                        .map_err(SlaveError::io(&from_host))?
-                                {
+                                } else if let Some(Observation::Present(live)) = pre_from_obs {
                                     let ck = self.checkout(&checkout_id)?.id.clone();
                                     self.index_ancestors(
                                         &checkout_id,
@@ -2167,6 +2144,11 @@ impl Slave {
             SettledOperation::Delete {
                 op_id, dir_basis, ..
             } => {
+                // Probe target presence BEFORE any retry or journal settlement.
+                let target_presence = self.checkout_fs(&checkout_id)?.probe_presence(&target_path)?;
+                if target_presence == meta::PathPresence::Unreadable {
+                    self.mark_unresolved(&checkout_id, &target_path)?;
+                }
                 if let Some(prev) = dir_basis {
                     if let Some(new_basis) = should_retry_dir_mtime_cas(
                         prev.basis,
@@ -2174,32 +2156,22 @@ impl Slave {
                         prev.retried,
                         current.as_ref(),
                     ) {
-                        let host = self.host_for(&checkout_id, &target_path)?;
-                        if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                        if target_presence == meta::PathPresence::Gone {
                             let ck = self.checkout(&checkout_id)?.id.clone();
-                            let (retry_outcome, updated_seq) = self
+                            let retry_outcome = self
                                 .store
                                 .write_batch(|tx| {
-                                    let outcome = tx.replace_rejected_delete(
+                                    tx.replace_rejected_delete(
                                         &ck,
                                         &target_path,
                                         *op_id,
                                         new_basis,
-                                    )?;
-                                    let seq = if matches!(outcome, RetryOutcome::Persisted(_)) {
-                                        tx.outbound_op_seq(&ck)?
-                                    } else {
-                                        None
-                                    };
-                                    Ok((outcome, seq))
+                                    )
                                 })
                                 .map_err(SlaveError::index)?;
-                            if let Some(seq) = updated_seq {
-                                self.sync_checkout_op_seq(&checkout_id, seq);
-                            }
                             if let RetryOutcome::Persisted(retry_op) = retry_outcome {
                                 let retry_id = self.alloc_transfer_id();
-                                self.outbound.record_delete_dir_retry(
+                                let handle = self.outbound.record_delete_dir_retry(
                                     retry_id,
                                     &checkout_id,
                                     target_path.clone(),
@@ -2210,14 +2182,13 @@ impl Slave {
                                         retried: true,
                                     },
                                 );
-                                let mut msgs = vec![retry_op.to_wire_message(retry_id, &checkout_id)];
-                                msgs.extend(self.pump_outbound_to_pending()?);
-                                if let Some(wm) =
-                                    self.maybe_emit_op_watermark(&checkout_id, false)?
-                                {
-                                    msgs.push(wm);
-                                }
-                                return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                                let mut batch = PlannedBatch::default();
+                                batch.push_claim_handle(handle);
+                                batch
+                                    .plan
+                                    .send
+                                    .push(retry_op.to_wire_message(retry_id, &checkout_id));
+                                return self.publish_retry_batch(&checkout_id, batch);
                             }
                         }
                     }
@@ -2230,11 +2201,13 @@ impl Slave {
                 if !settlement.is_settled() {
                     return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                 }
-                if current.is_none() {
-                    let host = self.host_for(&checkout_id, &target_path)?;
-                    if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                        preserve_recreated = true;
-                    }
+                if current.is_none()
+                    && matches!(
+                        target_presence,
+                        meta::PathPresence::Here | meta::PathPresence::Unreadable
+                    )
+                {
+                    preserve_recreated = true;
                 }
             }
             SettledOperation::Announce { .. } => {}
@@ -2288,6 +2261,35 @@ impl Slave {
             }
         }
         Ok(append_step_messages(step, pumped))
+    }
+
+    fn publish_retry_batch(
+        &mut self,
+        checkout_id: &str,
+        mut batch: PlannedBatch,
+    ) -> Result<SlaveStep, SlaveError> {
+        match self.pump_outbound_batch(None) {
+            Ok(pumped) => {
+                batch.extend_from(pumped);
+                let plan = self.publish_planned_batch(batch)?;
+                self.pending_hash.extend(plan.hash);
+                let mut out = plan.send;
+                match self.maybe_emit_op_watermark(checkout_id, false) {
+                    Ok(Some(wm)) => out.push(wm),
+                    Ok(None) => {}
+                    Err(err) => {
+                        log::warn!(
+                            "emit op watermark for {checkout_id} after retry publish failed: {err}"
+                        );
+                    }
+                }
+                Ok(SlaveStep::Reply(Reply::Send(out)))
+            }
+            Err(err) => {
+                self.rollback_planned_batch(batch);
+                Err(err)
+            }
+        }
     }
 
     fn settle_outbound_failure(
@@ -2649,8 +2651,7 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Observation, SlaveError> {
-        let host = self.host_for(checkout_id, path)?;
-        meta::observe_path(&host).map_err(SlaveError::io(&host))
+        self.checkout_fs(checkout_id)?.observe(path)
     }
 
     pub(super) fn unreadable_err(

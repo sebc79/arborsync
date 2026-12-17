@@ -51,10 +51,10 @@ pub use protocol::{JournalPosition, LegacyOperationId, OperationId};
 pub use storage::{
     CheckoutId, CheckoutWatermark, CommittedOpOutcome, DirectoryRename, DurableDeleteBasis,
     DurableOutboundOp, ImmutableRenamePayload, IndexedMeta, JournalSettlement, LastSyncedRow,
-    LeafRename, MutationId, PendingDelete, PendingDeleteSpec, PendingRename, RedbReadTxn,
-    RedbStorage, RedbWriteBatch, RedbWriteTxn, RenameEvidence, RetryOutcome, SubtreeFallback,
-    UnverifiedClear, UnverifiedClearOp, VerificationBatch, VerificationPolicy, VerificationReceipt,
-    VerificationScopes,
+    LeafRename, MutationId, PendingDelete, PendingDeleteSpec, PendingRename, PendingRenameSpec,
+    RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn, RenameEvidence, RetryOutcome,
+    SubtreeFallback, UnverifiedClear, UnverifiedClearOp, VerificationBatch, VerificationPolicy,
+    VerificationReceipt, VerificationScopes,
 };
 pub use tune::{FulfillAdmission, FulfillCap, Tune, WorkerCount, WorkerCountSpec};
 pub use watch::LocalEvent;
