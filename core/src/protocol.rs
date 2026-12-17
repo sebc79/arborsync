@@ -1,4 +1,4 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroU128};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -194,15 +194,47 @@ impl<'de> Deserialize<'de> for JournalPosition {
     }
 }
 
+/// Validated non-zero historical 128-bit operation identity preserved across
+/// `ASPO` v2 / `ASCO` v1 migrations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LegacyOperationId(NonZeroU128);
+
+impl LegacyOperationId {
+    pub const fn from_bytes(bytes: [u8; 16]) -> Option<Self> {
+        match NonZeroU128::new(u128::from_be_bytes(bytes)) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0.get().to_be_bytes()
+    }
+}
+
+impl Serialize for LegacyOperationId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_bytes().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LegacyOperationId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = <[u8; 16]>::deserialize(deserializer)?;
+        Self::from_bytes(bytes)
+            .ok_or_else(|| serde::de::Error::custom("LegacyOperationId must be non-zero"))
+    }
+}
+
 /// Stable cross-session identity of an immutable durable outbound operation,
 /// decoupled from its local journal reclamation position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperationId {
     /// Fresh identity matching the operation's monotonic [`JournalPosition`].
     Positioned(JournalPosition),
     /// Historical 128-bit random identity preserved verbatim across `ASPO` v2 /
     /// `ASCO` v1 migration (guaranteed non-zero).
-    Legacy([u8; 16]),
+    Legacy(LegacyOperationId),
 }
 
 impl OperationId {
@@ -211,10 +243,9 @@ impl OperationId {
     }
 
     pub const fn legacy(bytes: [u8; 16]) -> Option<Self> {
-        if u128::from_be_bytes(bytes) == 0 {
-            None
-        } else {
-            Some(Self::Legacy(bytes))
+        match LegacyOperationId::from_bytes(bytes) {
+            Some(id) => Some(Self::Legacy(id)),
+            None => None,
         }
     }
 
@@ -228,32 +259,7 @@ impl OperationId {
     pub const fn legacy_bytes(self) -> Option<[u8; 16]> {
         match self {
             Self::Positioned(_) => None,
-            Self::Legacy(bytes) => Some(bytes),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum WireOperationId {
-    Positioned(JournalPosition),
-    Legacy([u8; 16]),
-}
-
-impl Serialize for OperationId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match *self {
-            Self::Positioned(pos) => WireOperationId::Positioned(pos).serialize(serializer),
-            Self::Legacy(bytes) => WireOperationId::Legacy(bytes).serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for OperationId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match WireOperationId::deserialize(deserializer)? {
-            WireOperationId::Positioned(pos) => Ok(Self::Positioned(pos)),
-            WireOperationId::Legacy(bytes) => Self::legacy(bytes)
-                .ok_or_else(|| serde::de::Error::custom("OperationId::Legacy must be non-zero")),
+            Self::Legacy(id) => Some(id.to_bytes()),
         }
     }
 }

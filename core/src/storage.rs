@@ -32,8 +32,9 @@ const META_SCHEMA_VERSION: u16 = 3;
 const SCHEMA_META_VERSION_KEY: &[u8] = b"meta_schema_version";
 /// Record envelope magic prefix for versioned `PENDING_OUTBOUND` rows.
 const PENDING_OUTBOUND_MAGIC: [u8; 4] = *b"ASPO";
-/// Current schema version for persisted `PENDING_OUTBOUND` rows.
-const PENDING_OUTBOUND_SCHEMA_VERSION: u16 = 4;
+/// Current schema version for persisted `PENDING_OUTBOUND` rows (and `0x02`
+/// rename-destination secondary index coverage in `PENDING_OUTBOUND_SEQ`).
+const PENDING_OUTBOUND_SCHEMA_VERSION: u16 = 5;
 /// Key inside [`SCHEMA_META`] storing the completed `pending_outbound` schema version (`u16le`).
 const SCHEMA_PENDING_OUTBOUND_VERSION_KEY: &[u8] = b"pending_outbound_schema_version";
 /// Key prefix inside [`SCHEMA_META`] storing per-checkout `(generation_le[8] || next_seq_le[8])`.
@@ -156,8 +157,10 @@ const UNVERIFIED_HASHES: TableDefinition<&[u8], &[u8]> =
 /// crash/restart/reconnect cannot lose uncommitted outbound CAS intent.
 const PENDING_OUTBOUND: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pending_outbound");
 /// Secondary index over [`PENDING_OUTBOUND`] ordered by `(checkout_id, generation, seq)`
-/// (`0x00` prefix) and tracking unsettled [`OperationId::Legacy`] rows (`0x01` prefix)
-/// so contiguous watermark computation is strictly `O(log N)` with zero row decodes.
+/// (`0x00` prefix), tracking unsettled [`OperationId::Legacy`] rows (`0x01` prefix),
+/// and tracking unsettled [`PendingRename`] destinations (`0x02` prefix) so
+/// contiguous watermark computation and unsettled-journal coverage checks are
+/// strictly `O(log N)` with zero `PENDING_OUTBOUND` row decodes.
 const PENDING_OUTBOUND_SEQ: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("pending_outbound_seq");
 const RECOVERY_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_epochs");
@@ -212,8 +215,55 @@ pub enum RedbStoreError {
     UnsupportedJournalSchema(u16),
     #[error("unsupported committed_operations schema version {0}")]
     UnsupportedCommittedOpsSchema(u16),
+    #[error("pending outbound journal invariant violated: {0}")]
+    JournalInvariant(String),
     #[error("stored hash is not 32 bytes")]
     BadHash,
+}
+
+/// Verified durable watermark state for one checkout's outbound journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckoutWatermark {
+    pub generation: u64,
+    pub settled_seq: u64,
+    pub legacy_ops_settled: bool,
+}
+
+impl CheckoutWatermark {
+    /// Conservative fallback used only when storage cannot be inspected:
+    /// authorizes ZERO positioned reclamation and ZERO legacy reclamation.
+    pub const UNVERIFIED: Self = Self {
+        generation: 0,
+        settled_seq: 0,
+        legacy_ops_settled: false,
+    };
+}
+
+/// Outcome of an atomic exact-ID settlement against `PENDING_OUTBOUND`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalSettlement<T> {
+    /// Matching journal row was found and atomically removed.
+    Settled(T),
+    /// Journal row was absent or held a different operation; the original
+    /// operation has already been superseded.
+    Superseded,
+}
+
+impl<T> JournalSettlement<T> {
+    pub const fn is_settled(&self) -> bool {
+        matches!(self, Self::Settled(_))
+    }
+}
+
+/// Outcome of an atomic directory-CAS retry replacement against `PENDING_OUTBOUND`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RetryOutcome<T> {
+    /// Original operation was absent, mismatched, or already retried;
+    /// caller must NOT transmit a retry.
+    Superseded,
+    /// Original operation was atomically retired and replaced in storage
+    /// with this newly persisted retry operation.
+    Persisted(T),
 }
 
 impl RedbStoreError {
@@ -1932,7 +1982,7 @@ impl RedbStorage {
             };
             let (needs_journal, write_journal) = match stored_journal_version {
                 Some(PENDING_OUTBOUND_SCHEMA_VERSION) => (false, false),
-                Some(1..=3) | None => (
+                Some(1..=4) | None => (
                     !pending_outbound.is_empty()? || !pending_outbound_seq.is_empty()?,
                     true,
                 ),
@@ -1958,7 +2008,7 @@ impl RedbStorage {
             0
         };
         if needs_journal_migration {
-            migrate_pending_outbound_to_v4(&txn)?;
+            migrate_pending_outbound_to_v5(&txn)?;
         }
         if needs_committed_ops_migration {
             migrate_committed_operations_to_v3(&txn)?;
@@ -2311,40 +2361,55 @@ impl RedbStorage {
         self.begin_read()?.has_pending_outbound_covering(ck, path)
     }
 
+    /// True if any unsettled journal entry (`PendingDelete.path`,
+    /// `PendingRename.from`, or `PendingRename.to`) covers `path` (exact match
+    /// or strict ancestor). Performs key-existence lookups only with zero
+    /// `PENDING_OUTBOUND` value decodes and short-circuits in 1 seek when the
+    /// checkout's outbound journal is empty.
+    pub fn has_unsettled_journal_cover(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        self.begin_read()?.has_unsettled_journal_cover(ck, path)
+    }
+
     /// Settle a pending delete at `(ck, path)` if and only if the stored row is
     /// `DurableOutboundOp::Delete(d)` AND `d.op_id() == expected_op_id`.
-    /// Short-circuits with 0 write transactions when absent, when a different op
-    /// kind occupies `(ck, path)`, or when the stored operation has a different ID.
+    /// Short-circuits with 0 write transactions returning
+    /// [`JournalSettlement::Superseded`] when absent, when a different op kind
+    /// occupies `(ck, path)`, or when the stored operation has a different ID.
     pub fn settle_pending_delete_if_present(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
         expected_op_id: OperationId,
-    ) -> Result<(), RedbStoreError> {
+    ) -> Result<JournalSettlement<PendingDelete>, RedbStoreError> {
         if !matches!(
             self.get_pending_outbound(ck, path)?,
             Some(DurableOutboundOp::Delete(ref del)) if del.op_id() == expected_op_id
         ) {
-            return Ok(());
+            return Ok(JournalSettlement::Superseded);
         }
         self.write_batch(|batch| batch.settle_pending_delete(ck, path, expected_op_id))
     }
 
     /// Settle a pending rename at `(ck, from)` if and only if the stored row is
     /// `DurableOutboundOp::Rename(r)` AND `r.op_id() == expected_op_id`.
-    /// Short-circuits with 0 write transactions when absent, when a different op
-    /// kind occupies `(ck, from)`, or when the stored operation has a different ID.
+    /// Short-circuits with 0 write transactions returning
+    /// [`JournalSettlement::Superseded`] when absent, when a different op kind
+    /// occupies `(ck, from)`, or when the stored operation has a different ID.
     pub fn settle_pending_rename_if_present(
         &self,
         ck: &CheckoutId,
         from: &CanonicalPath,
         expected_op_id: OperationId,
-    ) -> Result<(), RedbStoreError> {
+    ) -> Result<JournalSettlement<PendingRename>, RedbStoreError> {
         if !matches!(
             self.get_pending_outbound(ck, from)?,
             Some(DurableOutboundOp::Rename(ref ren)) if ren.op_id() == expected_op_id
         ) {
-            return Ok(());
+            return Ok(JournalSettlement::Superseded);
         }
         self.write_batch(|batch| batch.settle_pending_rename(ck, from, expected_op_id))
     }
@@ -2859,7 +2924,7 @@ impl RedbStorage {
     pub fn checkout_op_watermark(
         &self,
         ck: &CheckoutId,
-    ) -> Result<(u64, u64, bool), RedbStoreError> {
+    ) -> Result<CheckoutWatermark, RedbStoreError> {
         self.begin_read()?.checkout_op_watermark(ck)
     }
 
@@ -3414,6 +3479,25 @@ impl RedbReadTxn {
         Ok(false)
     }
 
+    /// True if any unsettled journal entry (`PendingDelete.path`,
+    /// `PendingRename.from`, or `PendingRename.to`) covers `path` (exact match
+    /// or strict ancestor). Performs key-existence lookups only with zero
+    /// `PENDING_OUTBOUND` value decodes and short-circuits in 1 seek when the
+    /// checkout's outbound journal is empty.
+    pub fn has_unsettled_journal_cover(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        let Some(pending) = self.pending_outbound_table()? else {
+            return Ok(false);
+        };
+        let Some(seq) = self.pending_outbound_seq_table()? else {
+            return self.has_pending_outbound_covering(ck, path);
+        };
+        has_unsettled_journal_cover_in_tables(pending, seq, ck, path)
+    }
+
     pub fn outbound_op_seq(
         &self,
         ck: &CheckoutId,
@@ -3428,13 +3512,13 @@ impl RedbReadTxn {
             .transpose()
     }
 
-    /// Compute `(generation, settled_seq, legacy_ops_settled)` in strictly
-    /// `O(log N)` using the `PENDING_OUTBOUND_SEQ` secondary index, performing
-    /// zero `PENDING_OUTBOUND` row decodes.
+    /// Compute [`CheckoutWatermark`] in strictly `O(log N)` using the
+    /// `PENDING_OUTBOUND_SEQ` secondary index, performing zero
+    /// `PENDING_OUTBOUND` row decodes.
     pub fn checkout_op_watermark(
         &self,
         ck: &CheckoutId,
-    ) -> Result<(u64, u64, bool), RedbStoreError> {
+    ) -> Result<CheckoutWatermark, RedbStoreError> {
         let has_legacy = match self.pending_outbound_seq_table()? {
             Some(seq_table) => {
                 let l_start = pending_outbound_legacy_bound(ck, 0);
@@ -3449,7 +3533,11 @@ impl RedbReadTxn {
         };
         let legacy_ops_settled = !has_legacy;
         let Some((generation, next_seq)) = self.outbound_op_seq(ck)? else {
-            return Ok((0, 0, legacy_ops_settled));
+            return Ok(CheckoutWatermark {
+                generation: 0,
+                settled_seq: 0,
+                legacy_ops_settled,
+            });
         };
         let first_seq = match self.pending_outbound_seq_table()? {
             Some(seq_table) => {
@@ -3480,7 +3568,11 @@ impl RedbReadTxn {
             Some(min_seq) => min_seq.saturating_sub(1),
             None => next_seq.saturating_sub(1),
         };
-        Ok((generation, settled_seq, legacy_ops_settled))
+        Ok(CheckoutWatermark {
+            generation,
+            settled_seq,
+            legacy_ops_settled,
+        })
     }
 
     pub fn get_committed_operation(
@@ -4123,30 +4215,148 @@ impl<'txn> RedbWriteBatch<'txn> {
 
     /// Write `op` into `PENDING_OUTBOUND` and update `PENDING_OUTBOUND_SEQ`
     /// atomically (removing any replaced row's index entries first), deriving
-    /// the storage key exclusively from `op.key_path()`, and advancing
-    /// `SCHEMA_META[outbound_op_seq]` past `op.position().seq_u64()` inside
-    /// the same write transaction.
+    /// the storage key exclusively from `op.key_path()`, enforcing active
+    /// checkout generation and uniqueness of both [`JournalPosition`] (`0x00`)
+    /// and [`LegacyOperationId`] (`0x01`) across distinct paths BEFORE mutating
+    /// any table, and advancing `SCHEMA_META[outbound_op_seq]` past
+    /// `op.position().seq_u64()` inside the same write transaction.
     pub fn put_pending_outbound(
         &mut self,
         ck: &CheckoutId,
         op: &DurableOutboundOp,
     ) -> Result<(), RedbStoreError> {
+        // 1. Active generation check and positioned-ID consistency BEFORE
+        //    mutating any table.
+        if let OperationId::Positioned(id_pos) = op.op_id() {
+            if id_pos != op.position() {
+                return Err(RedbStoreError::JournalInvariant(format!(
+                    "positioned operation id ({}, {}) does not match journal position ({}, {})",
+                    id_pos.generation_u64(),
+                    id_pos.seq_u64(),
+                    op.position().generation_u64(),
+                    op.position().seq_u64(),
+                )));
+            }
+        }
+        if let Some((active_gen, _)) = self.outbound_op_seq(ck)? {
+            if op.position().generation_u64() != active_gen {
+                return Err(RedbStoreError::JournalInvariant(format!(
+                    "operation generation {} does not match active checkout generation {}",
+                    op.position().generation_u64(),
+                    active_gen,
+                )));
+            }
+        }
         let encoded = encode_pending_outbound(op)?;
         let key = storage_key(ck, op.key_path());
+        let path_bytes = op.key_path().as_str().as_bytes();
+
+        // 2. Read existing row at `(ck, op.key_path())` (if any) and decode
+        //    `old_op` BEFORE mutating any table.
         let old_bytes = self
             .pending_outbound_table()?
-            .insert(key.as_slice(), encoded.as_slice())?
+            .get(key.as_slice())?
             .map(|guard| guard.value().to_vec());
         let old_op = old_bytes
             .as_deref()
             .map(|raw| self.decode_pending_outbound_counted(raw))
             .transpose()?;
+
+        // 3. Unique journal position (`0x00`) and legacy identity (`0x01`)
+        //    checks BEFORE mutating any table.
+        {
+            let seq_table = self.pending_outbound_seq_table()?;
+            let skey = pending_outbound_seq_key(ck, op.position());
+            if let Some(existing_path) = seq_table.get(skey.as_slice())? {
+                if existing_path.value() != path_bytes {
+                    let holder = String::from_utf8_lossy(existing_path.value());
+                    return Err(RedbStoreError::JournalInvariant(format!(
+                        "duplicate journal position ({}, {}) already owned by {holder}, cannot assign to {}",
+                        op.position().generation_u64(),
+                        op.position().seq_u64(),
+                        op.key_path().as_str(),
+                    )));
+                }
+            }
+            if let OperationId::Legacy(leg) = op.op_id() {
+                let lkey = pending_outbound_legacy_key(ck, leg.to_bytes());
+                if let Some(existing_path) = seq_table.get(lkey.as_slice())? {
+                    if existing_path.value() != path_bytes {
+                        let holder = String::from_utf8_lossy(existing_path.value());
+                        return Err(RedbStoreError::JournalInvariant(format!(
+                            "duplicate legacy operation id already owned by {holder}, cannot assign to {}",
+                            op.key_path().as_str(),
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 4. Perform the atomic update.
+        self.pending_outbound_table()?
+            .insert(key.as_slice(), encoded.as_slice())?;
         let seq_table = self.pending_outbound_seq_table()?;
         if let Some(prev) = old_op.as_ref() {
             remove_pending_outbound_seq_entries(seq_table, ck, prev)?;
         }
         insert_pending_outbound_seq_entries(seq_table, ck, op)?;
         self.ensure_outbound_op_seq_past(ck, op.position())
+    }
+
+    /// Atomically allocate the next monotonic [`JournalPosition`] and insert a
+    /// [`PendingDelete`] for `(ck, path)` into `PENDING_OUTBOUND` and
+    /// `PENDING_OUTBOUND_SEQ`.
+    pub fn enqueue_pending_delete(
+        &mut self,
+        ck: &CheckoutId,
+        path: CanonicalPath,
+        basis: DurableDeleteBasis,
+    ) -> Result<PendingDelete, RedbStoreError> {
+        let pos = self.alloc_journal_position(ck)?;
+        let del = PendingDelete::new(pos, path, basis);
+        self.put_pending_outbound(ck, &DurableOutboundOp::Delete(del.clone()))?;
+        Ok(del)
+    }
+
+    /// Atomically allocate the next monotonic [`JournalPosition`], construct a
+    /// [`PendingRename`] via `build`, and insert it into `PENDING_OUTBOUND` and
+    /// `PENDING_OUTBOUND_SEQ`.
+    pub fn enqueue_pending_rename(
+        &mut self,
+        ck: &CheckoutId,
+        build: impl FnOnce(JournalPosition) -> Option<PendingRename>,
+    ) -> Result<PendingRename, RedbStoreError> {
+        let pos = self.alloc_journal_position(ck)?;
+        let rename = build(pos).ok_or_else(|| {
+            RedbStoreError::JournalInvariant("invalid PendingRename invariants".into())
+        })?;
+        self.put_pending_outbound(ck, &DurableOutboundOp::Rename(rename.clone()))?;
+        Ok(rename)
+    }
+
+    /// True if any unsettled journal entry (`PendingDelete.path`,
+    /// `PendingRename.from`, or `PendingRename.to`) covers `path` (exact match
+    /// or strict ancestor), performing key-existence lookups only (zero decodes).
+    pub fn has_unsettled_journal_cover(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        if self.pending_outbound.is_none() {
+            self.pending_outbound = Some(self.txn.open_table(PENDING_OUTBOUND)?);
+        }
+        if self.pending_outbound_seq.is_none() {
+            self.pending_outbound_seq = Some(self.txn.open_table(PENDING_OUTBOUND_SEQ)?);
+        }
+        let pending = self
+            .pending_outbound
+            .as_ref()
+            .expect("pending_outbound table opened");
+        let seq = self
+            .pending_outbound_seq
+            .as_ref()
+            .expect("pending_outbound_seq table opened");
+        has_unsettled_journal_cover_in_tables(pending, seq, ck, path)
     }
 
     pub fn get_pending_outbound(
@@ -4278,41 +4488,117 @@ impl<'txn> RedbWriteBatch<'txn> {
     }
 
     /// Remove `(ck, path)` ONLY if it currently holds `DurableOutboundOp::Delete(d)`
-    /// AND `d.op_id() == expected_op_id`.
+    /// AND `d.op_id() == expected_op_id`, returning [`JournalSettlement::Settled`]
+    /// with the removed operation or [`JournalSettlement::Superseded`] when absent
+    /// or mismatched.
     pub fn settle_pending_delete(
         &mut self,
         ck: &CheckoutId,
         path: &CanonicalPath,
         expected_op_id: OperationId,
-    ) -> Result<(), RedbStoreError> {
+    ) -> Result<JournalSettlement<PendingDelete>, RedbStoreError> {
         let Some(op) = self.get_pending_outbound(ck, path)? else {
-            return Ok(());
+            return Ok(JournalSettlement::Superseded);
         };
-        if matches!(op, DurableOutboundOp::Delete(ref del) if del.op_id() == expected_op_id) {
-            let key = storage_key(ck, path);
-            self.pending_outbound_table()?.remove(key.as_slice())?;
-            remove_pending_outbound_seq_entries(self.pending_outbound_seq_table()?, ck, &op)?;
+        if !matches!(&op, DurableOutboundOp::Delete(del) if del.op_id() == expected_op_id) {
+            return Ok(JournalSettlement::Superseded);
         }
-        Ok(())
+        let key = storage_key(ck, path);
+        self.pending_outbound_table()?.remove(key.as_slice())?;
+        remove_pending_outbound_seq_entries(self.pending_outbound_seq_table()?, ck, &op)?;
+        let DurableOutboundOp::Delete(del) = op else {
+            unreachable!()
+        };
+        Ok(JournalSettlement::Settled(del))
     }
 
     /// Remove `(ck, from)` ONLY if it currently holds `DurableOutboundOp::Rename(r)`
-    /// AND `r.op_id() == expected_op_id`.
+    /// AND `r.op_id() == expected_op_id`, returning [`JournalSettlement::Settled`]
+    /// with the removed operation or [`JournalSettlement::Superseded`] when absent
+    /// or mismatched.
     pub fn settle_pending_rename(
         &mut self,
         ck: &CheckoutId,
         from: &CanonicalPath,
         expected_op_id: OperationId,
-    ) -> Result<(), RedbStoreError> {
+    ) -> Result<JournalSettlement<PendingRename>, RedbStoreError> {
         let Some(op) = self.get_pending_outbound(ck, from)? else {
-            return Ok(());
+            return Ok(JournalSettlement::Superseded);
         };
-        if matches!(op, DurableOutboundOp::Rename(ref ren) if ren.op_id() == expected_op_id) {
-            let key = storage_key(ck, from);
-            self.pending_outbound_table()?.remove(key.as_slice())?;
-            remove_pending_outbound_seq_entries(self.pending_outbound_seq_table()?, ck, &op)?;
+        if !matches!(&op, DurableOutboundOp::Rename(ren) if ren.op_id() == expected_op_id) {
+            return Ok(JournalSettlement::Superseded);
         }
-        Ok(())
+        let key = storage_key(ck, from);
+        self.pending_outbound_table()?.remove(key.as_slice())?;
+        remove_pending_outbound_seq_entries(self.pending_outbound_seq_table()?, ck, &op)?;
+        let DurableOutboundOp::Rename(ren) = op else {
+            unreachable!()
+        };
+        Ok(JournalSettlement::Settled(ren))
+    }
+
+    /// Atomically retire a rejected un-retried directory [`PendingDelete`] at
+    /// `(ck, path)` matching `expected_op_id` and replace it in storage with a
+    /// freshly positioned one-shot retry using `new_basis`.
+    ///
+    /// Returns [`RetryOutcome::Superseded`] without mutating storage or
+    /// allocating a position if the row is absent, mismatched, a leaf delete,
+    /// or already retried.
+    pub fn replace_rejected_delete(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        expected_op_id: OperationId,
+        new_basis: FileNode,
+    ) -> Result<RetryOutcome<PendingDelete>, RedbStoreError> {
+        let Some(DurableOutboundOp::Delete(existing)) = self.get_pending_outbound(ck, path)?
+        else {
+            return Ok(RetryOutcome::Superseded);
+        };
+        if existing.op_id() != expected_op_id
+            || !existing.basis().is_dir()
+            || existing.basis().retried()
+        {
+            return Ok(RetryOutcome::Superseded);
+        }
+        let new_pos = self.alloc_journal_position(ck)?;
+        let Some(retry_op) = existing.retry_with_basis(new_pos, new_basis) else {
+            return Ok(RetryOutcome::Superseded);
+        };
+        self.put_pending_outbound(ck, &DurableOutboundOp::Delete(retry_op.clone()))?;
+        Ok(RetryOutcome::Persisted(retry_op))
+    }
+
+    /// Atomically retire a rejected un-retried directory [`PendingRename`] at
+    /// `(ck, from)` matching `expected_op_id` and replace it in storage with a
+    /// freshly positioned one-shot retry using `new_basis`.
+    ///
+    /// Returns [`RetryOutcome::Superseded`] without mutating storage or
+    /// allocating a position if the row is absent, mismatched, a leaf rename,
+    /// or already retried.
+    pub fn replace_rejected_rename(
+        &mut self,
+        ck: &CheckoutId,
+        from: &CanonicalPath,
+        expected_op_id: OperationId,
+        new_basis: FileNode,
+    ) -> Result<RetryOutcome<PendingRename>, RedbStoreError> {
+        let Some(DurableOutboundOp::Rename(existing)) = self.get_pending_outbound(ck, from)?
+        else {
+            return Ok(RetryOutcome::Superseded);
+        };
+        if existing.op_id() != expected_op_id
+            || !matches!(existing, PendingRename::Subtree(_))
+            || existing.retried()
+        {
+            return Ok(RetryOutcome::Superseded);
+        }
+        let new_pos = self.alloc_journal_position(ck)?;
+        let Some(retry_op) = existing.retry_with_basis(new_pos, new_basis) else {
+            return Ok(RetryOutcome::Superseded);
+        };
+        self.put_pending_outbound(ck, &DurableOutboundOp::Rename(retry_op.clone()))?;
+        Ok(RetryOutcome::Persisted(retry_op))
     }
 
     /// Drop everything at or below `prefix` from all per-path index tables.
@@ -4662,6 +4948,112 @@ fn pending_outbound_legacy_key(ck: &CheckoutId, raw: [u8; 16]) -> Vec<u8> {
     key
 }
 
+fn pending_outbound_rename_dest_checkout_bound(ck: &CheckoutId, sep: u8) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + ck.0.len() + 1);
+    key.push(0x02);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(sep);
+    key
+}
+
+fn pending_outbound_rename_dest_path_bound(
+    ck: &CheckoutId,
+    to: &CanonicalPath,
+    sep: u8,
+) -> Vec<u8> {
+    let to_bytes = to.as_str().as_bytes();
+    let mut key = Vec::with_capacity(1 + ck.0.len() + 1 + to_bytes.len() + 1);
+    key.push(0x02);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0x00);
+    key.extend_from_slice(to_bytes);
+    key.push(sep);
+    key
+}
+
+fn pending_outbound_rename_dest_key(
+    ck: &CheckoutId,
+    to: &CanonicalPath,
+    from: &CanonicalPath,
+) -> Vec<u8> {
+    let to_bytes = to.as_str().as_bytes();
+    let from_bytes = from.as_str().as_bytes();
+    let mut key = Vec::with_capacity(1 + ck.0.len() + 1 + to_bytes.len() + 1 + from_bytes.len());
+    key.push(0x02);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0x00);
+    key.extend_from_slice(to_bytes);
+    key.push(0x00);
+    key.extend_from_slice(from_bytes);
+    key
+}
+
+fn has_pending_rename_dest_at<S: ReadableTable<&'static [u8], &'static [u8]>>(
+    seq_table: &S,
+    ck: &CheckoutId,
+    path: &CanonicalPath,
+) -> Result<bool, RedbStoreError> {
+    let start = pending_outbound_rename_dest_path_bound(ck, path, 0);
+    let end = pending_outbound_rename_dest_path_bound(ck, path, 1);
+    Ok(seq_table
+        .range(start.as_slice()..end.as_slice())?
+        .next()
+        .transpose()?
+        .is_some())
+}
+
+fn has_unsettled_journal_cover_in_tables<P, S>(
+    pending: &P,
+    seq: &S,
+    ck: &CheckoutId,
+    path: &CanonicalPath,
+) -> Result<bool, RedbStoreError>
+where
+    P: ReadableTable<&'static [u8], &'static [u8]>,
+    S: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    // Fast-path: if `PENDING_OUTBOUND_SEQ` has no `0x00` entry for `ck`,
+    // the checkout's outbound journal is empty (1 seek, 0 decodes).
+    let s_start = pending_outbound_seq_checkout_bound(ck, 0);
+    let s_end = pending_outbound_seq_checkout_bound(ck, 1);
+    if seq
+        .range(s_start.as_slice()..s_end.as_slice())?
+        .next()
+        .transpose()?
+        .is_none()
+    {
+        return Ok(false);
+    }
+
+    // 1. Check `PENDING_OUTBOUND` for exact `path` or any strict ancestor
+    //    (key existence only, 0 decodes — covers `PendingDelete.path` and
+    //    `PendingRename.from` + subtrees).
+    let key = storage_key(ck, path);
+    if pending.get(key.as_slice())?.is_some() {
+        return Ok(true);
+    }
+    for ancestor in path.ancestors() {
+        let anc_key = storage_key(ck, &ancestor);
+        if pending.get(anc_key.as_slice())?.is_some() {
+            return Ok(true);
+        }
+    }
+
+    // 2. Check `PENDING_OUTBOUND_SEQ` tag `0x02` for exact `path` or any
+    //    strict ancestor (key existence only, 0 decodes — covers
+    //    `PendingRename.to` + subtrees).
+    if has_pending_rename_dest_at(seq, ck, path)? {
+        return Ok(true);
+    }
+    for ancestor in path.ancestors() {
+        if has_pending_rename_dest_at(seq, ck, &ancestor)? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 fn insert_pending_outbound_seq_entries(
     seq_table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     ck: &CheckoutId,
@@ -4670,9 +5062,13 @@ fn insert_pending_outbound_seq_entries(
     let path_bytes = op.key_path().as_str().as_bytes();
     let skey = pending_outbound_seq_key(ck, op.position());
     seq_table.insert(skey.as_slice(), path_bytes)?;
-    if let OperationId::Legacy(raw) = op.op_id() {
-        let lkey = pending_outbound_legacy_key(ck, raw);
+    if let OperationId::Legacy(leg) = op.op_id() {
+        let lkey = pending_outbound_legacy_key(ck, leg.to_bytes());
         seq_table.insert(lkey.as_slice(), path_bytes)?;
+    }
+    if let DurableOutboundOp::Rename(ren) = op {
+        let dkey = pending_outbound_rename_dest_key(ck, ren.to(), ren.from());
+        seq_table.insert(dkey.as_slice(), ren.from().as_str().as_bytes())?;
     }
     Ok(())
 }
@@ -4684,9 +5080,13 @@ fn remove_pending_outbound_seq_entries(
 ) -> Result<(), RedbStoreError> {
     let skey = pending_outbound_seq_key(ck, op.position());
     seq_table.remove(skey.as_slice())?;
-    if let OperationId::Legacy(raw) = op.op_id() {
-        let lkey = pending_outbound_legacy_key(ck, raw);
+    if let OperationId::Legacy(leg) = op.op_id() {
+        let lkey = pending_outbound_legacy_key(ck, leg.to_bytes());
         seq_table.remove(lkey.as_slice())?;
+    }
+    if let DurableOutboundOp::Rename(ren) = op {
+        let dkey = pending_outbound_rename_dest_key(ck, ren.to(), ren.from());
+        seq_table.remove(dkey.as_slice())?;
     }
     Ok(())
 }
@@ -4702,6 +5102,9 @@ fn delete_checkout_pending_outbound_seq(
     let l_start = pending_outbound_legacy_bound(ck, 0);
     let l_end = pending_outbound_legacy_bound(ck, 1);
     seq_table.retain_in(l_start.as_slice()..l_end.as_slice(), |_, _| false)?;
+    let d_start = pending_outbound_rename_dest_checkout_bound(ck, 0);
+    let d_end = pending_outbound_rename_dest_checkout_bound(ck, 1);
+    seq_table.retain_in(d_start.as_slice()..d_end.as_slice(), |_, _| false)?;
     Ok(())
 }
 
@@ -4733,7 +5136,7 @@ fn committed_op_key(slave_id: &str, checkout_id: &str, op_id: OperationId) -> Ve
         OperationId::Positioned(pos) => {
             committed_op_bound(slave_id, checkout_id, pos.generation_u64(), pos.seq_u64())
         }
-        OperationId::Legacy(raw) => committed_op_legacy_bound(slave_id, checkout_id, raw),
+        OperationId::Legacy(leg) => committed_op_legacy_bound(slave_id, checkout_id, leg.to_bytes()),
     }
 }
 
@@ -5556,11 +5959,12 @@ fn build_migrated_dir_rename(
 
 /// Atomically migrate legacy `PENDING_OUTBOUND` rows (`40e65e6` grouped v1,
 /// `f5a0a18`/`0b7ad2b` unversioned individual v1, `e885c19..4a4abad` `ASPO` v2
-/// preserving original 128-bit `OperationId::Legacy` identities, and
-/// `c75a268..36ceab9` `ASPO` v3) into the versioned `ASPO` v4 envelope format
+/// preserving original 128-bit `OperationId::Legacy` identities,
+/// `c75a268..36ceab9` `ASPO` v3, and `c192994..3ad0535` `ASPO` v4 without the
+/// `0x02` rename-destination index) into the versioned `ASPO` v5 envelope format
 /// inside the caller's write transaction, and rebuild `PENDING_OUTBOUND_SEQ`
-/// completely for all v4 rows.
-fn migrate_pending_outbound_to_v4(txn: &redb::WriteTransaction) -> Result<(), RedbStoreError> {
+/// completely (`0x00`, `0x01`, and `0x02`) for all v5 rows.
+fn migrate_pending_outbound_to_v5(txn: &redb::WriteTransaction) -> Result<(), RedbStoreError> {
     let mut pending = txn.open_table(PENDING_OUTBOUND)?;
     let mut pending_seq = txn.open_table(PENDING_OUTBOUND_SEQ)?;
     let meta = txn.open_table(META)?;
@@ -5593,6 +5997,14 @@ fn migrate_pending_outbound_to_v4(txn: &redb::WriteTransaction) -> Result<(), Re
                 PENDING_OUTBOUND_SCHEMA_VERSION => {
                     let op = decode_pending_outbound(&raw_val)?;
                     ensure_outbound_op_seq_past_in_table(&mut schema_meta, &ck, op.position())?;
+                    continue;
+                }
+                4 => {
+                    keys_to_remove.push(raw_key);
+                    let dto: StoredPendingOutboundV4 = decode_bincode(&raw_val[6..])?;
+                    let op = DurableOutboundOp::try_from(dto)?;
+                    ensure_outbound_op_seq_past_in_table(&mut schema_meta, &ck, op.position())?;
+                    rows_to_insert.push((ck, op));
                     continue;
                 }
                 3 => {
@@ -9143,7 +9555,14 @@ mod prefix_keys {
             let (generation, next_seq) = store.outbound_op_seq(&ck).unwrap().expect("op seq seeded");
             assert_ne!(generation, 0);
             assert_eq!(next_seq, 5);
-            assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 0, true));
+            assert_eq!(
+                store.checkout_op_watermark(&ck).unwrap(),
+                CheckoutWatermark {
+                    generation,
+                    settled_seq: 0,
+                    legacy_ops_settled: true,
+                }
+            );
 
             match store.get_pending_outbound(&ck, &p("/src/del_dir")).unwrap() {
                 Some(DurableOutboundOp::Delete(del)) => {
@@ -9718,26 +10137,30 @@ mod prefix_keys {
         // Unsettled legacy ops keep legacy_ops_settled == false!
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 0, false)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 0,
+                legacy_ops_settled: false,
+            }
         );
 
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/gone")).unwrap(),
             Some(DurableOutboundOp::Delete(ref del))
-                if del.op_id() == OperationId::Legacy([0x11; 16])
+                if del.op_id() == OperationId::legacy([0x11; 16]).unwrap()
                     && del.position().generation_u64() == generation
                     && del.basis() == DurableDeleteBasis::Leaf(file_node(&f1))
         ));
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/old_leaf")).unwrap(),
             Some(DurableOutboundOp::Rename(PendingRename::Leaf(ref leaf)))
-                if leaf.op_id() == OperationId::Legacy([0x22; 16])
+                if leaf.op_id() == OperationId::legacy([0x22; 16]).unwrap()
                     && leaf.position().generation_u64() == generation
                     && leaf.to_payload().to_wire_metadata() == f2
         ));
         match store.get_pending_outbound(&ck, &p("/src/old_dir")).unwrap() {
             Some(DurableOutboundOp::Rename(PendingRename::Subtree(sub))) => {
-                assert_eq!(sub.op_id(), OperationId::Legacy([0x33; 16]));
+                assert_eq!(sub.op_id(), OperationId::legacy([0x33; 16]).unwrap());
                 assert_eq!(sub.position().generation_u64(), generation);
                 assert_eq!(sub.to_payload().to_wire_metadata(), d_root);
                 // Also recovered `/src/old_dir/sub` from destination `LAST_SYNCED` + `META`!
@@ -9781,7 +10204,7 @@ mod prefix_keys {
         let db_path = dir.path().join("index.redb");
         drop(RedbStorage::open(&db_path).unwrap());
 
-        for unsupported in [0u16, 5u16, 99u16] {
+        for unsupported in [0u16, 6u16, 99u16] {
             {
                 let db = Database::open(&db_path).unwrap();
                 let txn = db.begin_write().unwrap();
@@ -10042,7 +10465,14 @@ mod prefix_keys {
 
         // Uninitialized checkout returns (0, 0, true) with 0 write txns.
         store.reset_write_txn_count();
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (0, 0, true));
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            CheckoutWatermark {
+                generation: 0,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            }
+        );
         assert_eq!(store.outbound_op_seq(&ck).unwrap(), None);
         assert_eq!(store.write_txn_count(), 0);
 
@@ -10074,7 +10504,11 @@ mod prefix_keys {
         // All 3 pending -> watermark is 0.
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 0, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            }
         );
 
         // Settling op3 out of order does NOT advance watermark past unsettled op1.
@@ -10083,7 +10517,11 @@ mod prefix_keys {
             .unwrap();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 0, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            }
         );
 
         // Settling op1 advances watermark to 1 (op2 still pending).
@@ -10092,7 +10530,11 @@ mod prefix_keys {
             .unwrap();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 1, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 1,
+                legacy_ops_settled: true,
+            }
         );
 
         // Settling op2 advances watermark to 3 (all allocated ops settled).
@@ -10101,13 +10543,24 @@ mod prefix_keys {
             .unwrap();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 3, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 3,
+                legacy_ops_settled: true,
+            }
         );
 
         // delete_checkout cleans up outbound_op_seq cleanly.
         store.delete_checkout(&ck).unwrap();
         assert_eq!(store.outbound_op_seq(&ck).unwrap(), None);
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (0, 0, true));
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            CheckoutWatermark {
+                generation: 0,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            }
+        );
     }
 
     #[test]
@@ -10361,10 +10814,11 @@ mod prefix_keys {
         //    allocates fresh monotonic positions, and reports legacy_ops_settled == false.
         let slave = RedbStorage::open(&slave_db).unwrap();
         assert_eq!(slave.last_open_write_txns(), 1);
-        let (gen_id, settled_0, legacy_settled_0) = slave.checkout_op_watermark(&ck).unwrap();
+        let wm0 = slave.checkout_op_watermark(&ck).unwrap();
+        let gen_id = wm0.generation;
         assert_ne!(gen_id, 0);
-        assert_eq!(settled_0, 0);
-        assert!(!legacy_settled_0);
+        assert_eq!(wm0.settled_seq, 0);
+        assert!(!wm0.legacy_ops_settled);
         assert_eq!(
             slave
                 .get_pending_outbound(&ck, &p("/src/a"))
@@ -10442,17 +10896,18 @@ mod prefix_keys {
         slave
             .settle_pending_delete_if_present(&ck, &p("/src/a"), legacy_id_a)
             .unwrap();
-        let (_, _, legacy_settled_mid) = slave.checkout_op_watermark(&ck).unwrap();
-        assert!(!legacy_settled_mid);
+        let wm_mid = slave.checkout_op_watermark(&ck).unwrap();
+        assert!(!wm_mid.legacy_ops_settled);
 
         // 6. Settle second legacy op on Slave -> legacy_ops_settled flips to true!
         slave
             .settle_pending_delete_if_present(&ck, &p("/src/b"), legacy_id_b)
             .unwrap();
-        let (gen_end, settled_end, legacy_settled_end) = slave.checkout_op_watermark(&ck).unwrap();
+        let wm_end = slave.checkout_op_watermark(&ck).unwrap();
+        let (gen_end, settled_end) = (wm_end.generation, wm_end.settled_seq);
         assert_eq!(gen_end, gen_id);
         assert_eq!(settled_end, 2);
-        assert!(legacy_settled_end);
+        assert!(wm_end.legacy_ops_settled);
 
         // 7. Master reclaims 0x03 legacy rows ONLY once legacy_ops_settled == true,
         //    and subsequent subscribe with nothing to reclaim takes 0 write txns!
@@ -10512,7 +10967,11 @@ mod prefix_keys {
         let before = store.pending_outbound_decode_count();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 0, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            }
         );
         assert_eq!(
             store.pending_outbound_decode_count() - before,
@@ -10527,7 +10986,11 @@ mod prefix_keys {
         let before2 = store.pending_outbound_decode_count();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 1, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 1,
+                legacy_ops_settled: true,
+            }
         );
         assert_eq!(
             store.pending_outbound_decode_count() - before2,
@@ -10547,7 +11010,11 @@ mod prefix_keys {
         let before3 = store.pending_outbound_decode_count();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 500, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 500,
+                legacy_ops_settled: true,
+            }
         );
         assert_eq!(store.pending_outbound_decode_count() - before3, 0);
 
@@ -10654,7 +11121,11 @@ mod prefix_keys {
         );
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 0, false)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 0,
+                legacy_ops_settled: false,
+            }
         );
 
         // Exact matching IDs settle cleanly and advance watermark + legacy_ops_settled.
@@ -10666,14 +11137,22 @@ mod prefix_keys {
             .unwrap();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 2, false)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 2,
+                legacy_ops_settled: false,
+            }
         );
         store
             .settle_pending_delete_if_present(&ck, &p("/src/legacy"), legacy_id)
             .unwrap();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (generation, 3, true)
+            CheckoutWatermark {
+                generation,
+                settled_seq: 3,
+                legacy_ops_settled: true,
+            }
         );
         assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
     }
@@ -10825,7 +11304,14 @@ mod prefix_keys {
 
         // Watermark uses rebuilt PENDING_OUTBOUND_SEQ with 0 decodes: lowest pending is seq=2 -> settled=1.
         let before = store.pending_outbound_decode_count();
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (gen_id, 1, true));
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            CheckoutWatermark {
+                generation: gen_id,
+                settled_seq: 1,
+                legacy_ops_settled: true,
+            }
+        );
         assert_eq!(store.pending_outbound_decode_count() - before, 0);
 
         match store.get_pending_outbound(&ck, &p("/src/del_dir")).unwrap() {
@@ -10892,5 +11378,603 @@ mod prefix_keys {
             err,
             RedbStoreError::UnsupportedCommittedOpsSchema(4)
         ));
+    }
+
+    #[test]
+    fn put_pending_outbound_rejects_duplicate_position_legacy_id_and_wrong_generation() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        let f2 = meta(2);
+
+        let pos1 = store.alloc_journal_position(&ck).unwrap();
+        let pos2 = store.alloc_journal_position(&ck).unwrap();
+        let generation = pos1.generation_u64();
+
+        // Insert initial row at `/src/a` with `pos1`.
+        let del_a = DurableOutboundOp::Delete(PendingDelete::new(
+            pos1,
+            p("/src/a"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        store.put_pending_outbound(&ck, &del_a).unwrap();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            CheckoutWatermark {
+                generation,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            }
+        );
+
+        // 1. Duplicate JournalPosition across distinct paths MUST fail with
+        //    `JournalInvariant` without mutating `PENDING_OUTBOUND` or
+        //    `PENDING_OUTBOUND_SEQ`, keeping the watermark intact.
+        let dup_pos_b = DurableOutboundOp::Delete(PendingDelete::new(
+            pos1,
+            p("/src/b"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
+        let err = store.put_pending_outbound(&ck, &dup_pos_b).unwrap_err();
+        assert!(
+            matches!(err, RedbStoreError::JournalInvariant(_)),
+            "expected JournalInvariant for duplicate position, got {err:?}"
+        );
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/b")).unwrap(), None);
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/a")).unwrap(),
+            Some(del_a.clone())
+        );
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            CheckoutWatermark {
+                generation,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            }
+        );
+
+        // 2. Duplicate LegacyOperationId across distinct paths MUST fail with
+        //    `JournalInvariant` without mutating any table.
+        let legacy_id = OperationId::legacy([0xAB; 16]).unwrap();
+        let legacy_c = DurableOutboundOp::Delete(PendingDelete::with_identity(
+            legacy_id,
+            pos2,
+            p("/src/c"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        store.put_pending_outbound(&ck, &legacy_c).unwrap();
+        let pos3 = store.alloc_journal_position(&ck).unwrap();
+        let dup_legacy_d = DurableOutboundOp::Delete(PendingDelete::with_identity(
+            legacy_id,
+            pos3,
+            p("/src/d"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
+        let err = store.put_pending_outbound(&ck, &dup_legacy_d).unwrap_err();
+        assert!(
+            matches!(err, RedbStoreError::JournalInvariant(_)),
+            "expected JournalInvariant for duplicate legacy op id, got {err:?}"
+        );
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/d")).unwrap(), None);
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/c")).unwrap(),
+            Some(legacy_c.clone())
+        );
+
+        // 3. Wrong generation (not matching active checkout generation) MUST
+        //    fail with `JournalInvariant` without mutating any table.
+        let wrong_gen = if generation == u64::MAX {
+            generation - 1
+        } else {
+            generation + 1
+        };
+        let wrong_gen_pos = JournalPosition::new(wrong_gen, 1).unwrap();
+        let wrong_gen_op = DurableOutboundOp::Delete(PendingDelete::new(
+            wrong_gen_pos,
+            p("/src/e"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        let err = store.put_pending_outbound(&ck, &wrong_gen_op).unwrap_err();
+        assert!(
+            matches!(err, RedbStoreError::JournalInvariant(_)),
+            "expected JournalInvariant for wrong generation, got {err:?}"
+        );
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/e")).unwrap(), None);
+
+        // 4. Positioned op_id mismatching position MUST fail with `JournalInvariant`.
+        let mismatched_pos_op = DurableOutboundOp::Delete(PendingDelete::with_identity(
+            OperationId::Positioned(pos2),
+            pos3,
+            p("/src/f"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        let err = store
+            .put_pending_outbound(&ck, &mismatched_pos_op)
+            .unwrap_err();
+        assert!(
+            matches!(err, RedbStoreError::JournalInvariant(_)),
+            "expected JournalInvariant for mismatched positioned identity, got {err:?}"
+        );
+        assert_eq!(store.get_pending_outbound(&ck, &p("/src/f")).unwrap(), None);
+
+        // 5. Overwriting the SAME path with its own position or a new position
+        //    in the active generation remains valid.
+        let updated_a = DurableOutboundOp::Delete(PendingDelete::new(
+            pos3,
+            p("/src/a"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
+        store.put_pending_outbound(&ck, &updated_a).unwrap();
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/a")).unwrap(),
+            Some(updated_a)
+        );
+        // Old pos1 was retired when `/src/a` moved to pos3, so watermark is now 1 (pos2 is lowest).
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            CheckoutWatermark {
+                generation,
+                settled_seq: 1,
+                legacy_ops_settled: false,
+            }
+        );
+    }
+
+    #[test]
+    fn replace_rejected_delete_and_rename_return_superseded_when_missing_mismatched_or_retried() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        let d_old = FileMetadata::directory(10, 0o040755);
+        let d_new = FileMetadata::directory(20, 0o040755);
+        let new_basis = file_node(&d_new);
+
+        // Enqueue a directory delete, a leaf delete, a directory rename, and a leaf rename.
+        let (dir_del, leaf_del, dir_ren, leaf_ren) = store
+            .write_batch(|batch| {
+                let dir_del = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/del_dir"),
+                    DurableDeleteBasis::Directory {
+                        basis: file_node(&d_old),
+                        mode: 0o040755,
+                        retried: false,
+                    },
+                )?;
+                let leaf_del = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/del_leaf"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                let dir_ren = batch.enqueue_pending_rename(&ck, |pos| {
+                    PendingRename::subtree(
+                        pos,
+                        p("/src/ren_dir_from"),
+                        p("/src/ren_dir_to"),
+                        file_node(&d_old),
+                        0o040755,
+                        ImmutableRenamePayload::new(d_old.clone()),
+                        vec![PendingDeleteSpec::new(
+                            p("/src/ren_dir_from"),
+                            DurableDeleteBasis::Directory {
+                                basis: file_node(&d_old),
+                                mode: 0o040755,
+                                retried: false,
+                            },
+                        )],
+                    )
+                })?;
+                let leaf_ren = batch.enqueue_pending_rename(&ck, |pos| {
+                    PendingRename::leaf(
+                        pos,
+                        p("/src/ren_leaf_from"),
+                        p("/src/ren_leaf_to"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f1.clone()),
+                    )
+                })?;
+                Ok((dir_del, leaf_del, dir_ren, leaf_ren))
+            })
+            .unwrap();
+
+        let wrong_id = OperationId::from_position(
+            JournalPosition::new(dir_del.position().generation_u64(), 999).unwrap(),
+        );
+        let seq_before = store.outbound_op_seq(&ck).unwrap();
+
+        // Missing path, mismatched ID, wrong variant, or leaf ops all return Superseded
+        // WITHOUT bumping outbound_op_seq.
+        store
+            .write_batch(|batch| {
+                assert_eq!(
+                    batch.replace_rejected_delete(&ck, &p("/src/missing"), dir_del.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_delete(&ck, &p("/src/del_dir"), wrong_id, new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_delete(&ck, &p("/src/del_leaf"), leaf_del.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_delete(&ck, &p("/src/ren_dir_from"), dir_ren.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_rename(&ck, &p("/src/missing"), dir_ren.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_rename(&ck, &p("/src/ren_dir_from"), wrong_id, new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_rename(&ck, &p("/src/ren_leaf_from"), leaf_ren.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_rename(&ck, &p("/src/del_dir"), dir_del.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.outbound_op_seq(&ck).unwrap(), seq_before);
+
+        // First retry on directory delete succeeds and persists a fresh monotonic position.
+        let retried_del = store
+            .write_batch(|batch| {
+                batch.replace_rejected_delete(&ck, &p("/src/del_dir"), dir_del.op_id(), new_basis)
+            })
+            .unwrap();
+        let RetryOutcome::Persisted(retried_del) = retried_del else {
+            panic!("expected Persisted retry for directory delete");
+        };
+        assert_ne!(retried_del.op_id(), dir_del.op_id());
+        assert!(retried_del.position() > dir_del.position());
+        assert!(retried_del.basis().retried());
+        assert_eq!(retried_del.basis().basis_node(), new_basis);
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/del_dir")).unwrap(),
+            Some(DurableOutboundOp::Delete(retried_del.clone()))
+        );
+
+        // Second retry (either with old op_id or new op_id) returns Superseded!
+        store
+            .write_batch(|batch| {
+                assert_eq!(
+                    batch.replace_rejected_delete(&ck, &p("/src/del_dir"), dir_del.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_delete(&ck, &p("/src/del_dir"), retried_del.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        // First retry on directory rename succeeds and persists a fresh monotonic position.
+        let retried_ren = store
+            .write_batch(|batch| {
+                batch.replace_rejected_rename(&ck, &p("/src/ren_dir_from"), dir_ren.op_id(), new_basis)
+            })
+            .unwrap();
+        let RetryOutcome::Persisted(retried_ren) = retried_ren else {
+            panic!("expected Persisted retry for directory rename");
+        };
+        assert_ne!(retried_ren.op_id(), dir_ren.op_id());
+        assert!(retried_ren.position() > dir_ren.position());
+        assert!(retried_ren.retried());
+        assert_eq!(retried_ren.from_basis(), new_basis);
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/ren_dir_from")).unwrap(),
+            Some(DurableOutboundOp::Rename(retried_ren.clone()))
+        );
+        // 0x02 destination index still covers `/src/ren_dir_to`.
+        assert!(
+            store
+                .has_unsettled_journal_cover(&ck, &p("/src/ren_dir_to/child"))
+                .unwrap()
+        );
+
+        // Second retry on directory rename returns Superseded!
+        store
+            .write_batch(|batch| {
+                assert_eq!(
+                    batch.replace_rejected_rename(&ck, &p("/src/ren_dir_from"), dir_ren.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                assert_eq!(
+                    batch.replace_rejected_rename(&ck, &p("/src/ren_dir_from"), retried_ren.op_id(), new_basis)?,
+                    RetryOutcome::Superseded
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn settle_pending_delete_and_rename_return_settled_or_superseded() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        let f2 = meta(2);
+
+        let (del, ren) = store
+            .write_batch(|batch| {
+                let del = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/del"),
+                    DurableDeleteBasis::Leaf(file_node(&f1)),
+                )?;
+                let ren = batch.enqueue_pending_rename(&ck, |pos| {
+                    PendingRename::leaf(
+                        pos,
+                        p("/src/old"),
+                        p("/src/new"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f2.clone()),
+                    )
+                })?;
+                Ok((del, ren))
+            })
+            .unwrap();
+
+        let wrong_id = OperationId::from_position(
+            JournalPosition::new(del.position().generation_u64(), 777).unwrap(),
+        );
+
+        // Mismatched / missing / wrong-kind calls return Superseded with 0 write txns on *_if_present.
+        store.reset_write_txn_count();
+        let s1 = store
+            .settle_pending_delete_if_present(&ck, &p("/src/missing"), del.op_id())
+            .unwrap();
+        assert!(!s1.is_settled());
+        assert_eq!(s1, JournalSettlement::Superseded);
+        assert_eq!(
+            store
+                .settle_pending_delete_if_present(&ck, &p("/src/del"), wrong_id)
+                .unwrap(),
+            JournalSettlement::Superseded
+        );
+        assert_eq!(
+            store
+                .settle_pending_delete_if_present(&ck, &p("/src/old"), ren.op_id())
+                .unwrap(),
+            JournalSettlement::Superseded
+        );
+        assert_eq!(
+            store
+                .settle_pending_rename_if_present(&ck, &p("/src/old"), wrong_id)
+                .unwrap(),
+            JournalSettlement::Superseded
+        );
+        assert_eq!(
+            store
+                .settle_pending_rename_if_present(&ck, &p("/src/del"), del.op_id())
+                .unwrap(),
+            JournalSettlement::Superseded
+        );
+        assert_eq!(store.write_txn_count(), 0);
+
+        // Matching delete settles and returns Settled(del); second call returns Superseded.
+        let settled_del = store
+            .settle_pending_delete_if_present(&ck, &p("/src/del"), del.op_id())
+            .unwrap();
+        assert!(settled_del.is_settled());
+        assert_eq!(settled_del, JournalSettlement::Settled(del.clone()));
+        assert_eq!(
+            store
+                .settle_pending_delete_if_present(&ck, &p("/src/del"), del.op_id())
+                .unwrap(),
+            JournalSettlement::Superseded
+        );
+
+        // Matching rename settles inside write_batch and returns Settled(ren); second returns Superseded.
+        let (settled_ren, again_ren) = store
+            .write_batch(|batch| {
+                let first = batch.settle_pending_rename(&ck, &p("/src/old"), ren.op_id())?;
+                let second = batch.settle_pending_rename(&ck, &p("/src/old"), ren.op_id())?;
+                Ok((first, second))
+            })
+            .unwrap();
+        assert!(settled_ren.is_settled());
+        assert_eq!(settled_ren, JournalSettlement::Settled(ren));
+        assert_eq!(again_ren, JournalSettlement::Superseded);
+    }
+
+    #[test]
+    fn has_unsettled_journal_cover_tracks_delete_rename_from_and_rename_to_with_zero_decodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cover.redb");
+        let store = RedbStorage::open(&db_path).unwrap();
+        let ck = CheckoutId::new("ck1");
+        let other_ck = CheckoutId::new("ck2");
+        let f1 = meta(1);
+        let d = FileMetadata::directory(10, 0o040755);
+
+        // Empty journal: fast-path returns false with 0 decodes.
+        let before = store.pending_outbound_decode_count();
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/a")).unwrap());
+        assert_eq!(store.pending_outbound_decode_count() - before, 0);
+
+        // Enqueue a delete on `/src/del_dir`, a dir rename `/src/old_dir -> /src/new_dir`,
+        // and TWO leaf renames sharing the same destination `/src/coll_a -> /src/shared`
+        // and `/src/coll_b -> /src/shared`.
+        let (del, dir_ren, coll_a, coll_b) = store
+            .write_batch(|batch| {
+                let del = batch.enqueue_pending_delete(
+                    &ck,
+                    p("/src/del_dir"),
+                    DurableDeleteBasis::Directory {
+                        basis: file_node(&d),
+                        mode: 0o040755,
+                        retried: false,
+                    },
+                )?;
+                let dir_ren = batch.enqueue_pending_rename(&ck, |pos| {
+                    PendingRename::subtree(
+                        pos,
+                        p("/src/old_dir"),
+                        p("/src/new_dir"),
+                        file_node(&d),
+                        0o040755,
+                        ImmutableRenamePayload::new(d.clone()),
+                        vec![PendingDeleteSpec::new(
+                            p("/src/old_dir"),
+                            DurableDeleteBasis::Directory {
+                                basis: file_node(&d),
+                                mode: 0o040755,
+                                retried: false,
+                            },
+                        )],
+                    )
+                })?;
+                let coll_a = batch.enqueue_pending_rename(&ck, |pos| {
+                    PendingRename::leaf(
+                        pos,
+                        p("/src/coll_a"),
+                        p("/src/shared"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f1.clone()),
+                    )
+                })?;
+                let coll_b = batch.enqueue_pending_rename(&ck, |pos| {
+                    PendingRename::leaf(
+                        pos,
+                        p("/src/coll_b"),
+                        p("/src/shared"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f1.clone()),
+                    )
+                })?;
+                Ok((del, dir_ren, coll_a, coll_b))
+            })
+            .unwrap();
+
+        // Check coverage for delete, rename-from, rename-to, descendants, siblings, and other ck
+        // — all MUST perform ZERO `PENDING_OUTBOUND` value decodes!
+        let before = store.pending_outbound_decode_count();
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/del_dir")).unwrap());
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/del_dir/sub/f")).unwrap());
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/del_dir2")).unwrap());
+
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/old_dir")).unwrap());
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/old_dir/sub/f")).unwrap());
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/old_dir2")).unwrap());
+
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/new_dir")).unwrap());
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/new_dir/sub/f")).unwrap());
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/new_dir2")).unwrap());
+
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/shared")).unwrap());
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/shared2")).unwrap());
+        assert!(!store.has_unsettled_journal_cover(&other_ck, &p("/src/new_dir")).unwrap());
+        assert_eq!(
+            store.pending_outbound_decode_count() - before,
+            0,
+            "has_unsettled_journal_cover must perform 0 PENDING_OUTBOUND decodes"
+        );
+
+        // Settling coll_a leaves coll_b covering `/src/shared`!
+        assert!(
+            store
+                .settle_pending_rename_if_present(&ck, &p("/src/coll_a"), coll_a.op_id())
+                .unwrap()
+                .is_settled()
+        );
+        let before_coll = store.pending_outbound_decode_count();
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/coll_a")).unwrap());
+        assert!(store.has_unsettled_journal_cover(&ck, &p("/src/shared")).unwrap());
+        assert_eq!(store.pending_outbound_decode_count() - before_coll, 0);
+
+        // Settling coll_b removes `/src/shared` cover cleanly.
+        assert!(
+            store
+                .settle_pending_rename_if_present(&ck, &p("/src/coll_b"), coll_b.op_id())
+                .unwrap()
+                .is_settled()
+        );
+        assert!(!store.has_unsettled_journal_cover(&ck, &p("/src/shared")).unwrap());
+
+        // Downgrade DB to ASPO v4 (no `0x02` entries in `PENDING_OUTBOUND_SEQ`) and reopen:
+        // migration v4 -> v5 MUST rebuild `0x02` so rename-destination cover still works!
+        drop(store);
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(SCHEMA_META)
+                .unwrap()
+                .insert(
+                    SCHEMA_PENDING_OUTBOUND_VERSION_KEY,
+                    4u16.to_le_bytes().as_slice(),
+                )
+                .unwrap();
+            // Rewrite existing rows' header byte from v5 -> v4 and strip 0x02 index rows.
+            let mut pending = txn.open_table(PENDING_OUTBOUND).unwrap();
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = pending
+                .iter()
+                .unwrap()
+                .map(|r| {
+                    let (k, v) = r.unwrap();
+                    let mut val = v.value().to_vec();
+                    val[4..6].copy_from_slice(&4u16.to_le_bytes());
+                    (k.value().to_vec(), val)
+                })
+                .collect();
+            for (k, v) in rows {
+                pending.insert(k.as_slice(), v.as_slice()).unwrap();
+            }
+            drop(pending);
+            let mut seq = txn.open_table(PENDING_OUTBOUND_SEQ).unwrap();
+            seq.retain_in::<&[u8], _>(.., |k, _| k.first() != Some(&0x02))
+                .unwrap();
+            drop(seq);
+            txn.commit().unwrap();
+        }
+        let upgraded = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(upgraded.last_open_write_txns(), 1);
+        let before_upg = upgraded.pending_outbound_decode_count();
+        assert!(upgraded.has_unsettled_journal_cover(&ck, &p("/src/new_dir/deep")).unwrap());
+        assert!(upgraded.has_unsettled_journal_cover(&ck, &p("/src/del_dir/x")).unwrap());
+        assert_eq!(upgraded.pending_outbound_decode_count() - before_upg, 0);
+
+        // Settling remaining ops clears cover completely, and delete_checkout cleans 0x02.
+        assert!(
+            upgraded
+                .settle_pending_delete_if_present(&ck, &p("/src/del_dir"), del.op_id())
+                .unwrap()
+                .is_settled()
+        );
+        assert!(
+            upgraded
+                .settle_pending_rename_if_present(&ck, &p("/src/old_dir"), dir_ren.op_id())
+                .unwrap()
+                .is_settled()
+        );
+        assert!(!upgraded.has_unsettled_journal_cover(&ck, &p("/src/new_dir")).unwrap());
+        assert!(!upgraded.has_unsettled_journal_cover(&ck, &p("/src/del_dir")).unwrap());
+
+        // Also check delete_checkout removes 0x02 entries cleanly.
+        let _ = upgraded
+            .write_batch(|batch| {
+                batch.enqueue_pending_rename(&ck, |pos| {
+                    PendingRename::leaf(
+                        pos,
+                        p("/src/x"),
+                        p("/src/y"),
+                        file_node(&f1),
+                        ImmutableRenamePayload::new(f1.clone()),
+                    )
+                })
+            })
+            .unwrap();
+        assert!(upgraded.has_unsettled_journal_cover(&ck, &p("/src/y")).unwrap());
+        upgraded.delete_checkout(&ck).unwrap();
+        assert!(!upgraded.has_unsettled_journal_cover(&ck, &p("/src/y")).unwrap());
     }
 }

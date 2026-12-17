@@ -294,7 +294,7 @@ pub async fn receive_bulk_stream<S: BulkApplyActor>(
 
 pub enum FulfillSent {
     Bulk,
-    Control(ProtocolMessage),
+    Control(Box<ProtocolMessage>),
 }
 
 pub async fn send_prepared_fulfill(
@@ -315,7 +315,7 @@ pub async fn send_prepared_fulfill(
                 .map_err(|err| anyhow::anyhow!("{err:#}"))?;
             Ok(FulfillSent::Bulk)
         }
-        PreparedFulfill::Control(msg) => Ok(FulfillSent::Control(msg)),
+        PreparedFulfill::Control(msg) => Ok(FulfillSent::Control(Box::new(msg))),
     }
 }
 

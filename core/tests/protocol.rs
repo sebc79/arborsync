@@ -3,10 +3,10 @@ use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{CanonicalPath, EntryName};
 use arborsync_core::protocol::{
     BulkEncoding, BulkHeader, CheckoutRef, DirEntry, Envelope, FrameError, JournalPosition,
-    MAX_CONTROL_FRAME, OperationId, PROTOCOL_PREAMBLE, PROTOCOL_VERSION, ProtocolMessage,
-    TransferFailure, TransferId, TransferOutcome, TransferResult, decode_bulk, decode_bulk_header,
-    decode_control, encode_bulk, encode_bulk_chunks, encode_bulk_owned, encode_control,
-    page_dir_list,
+    LegacyOperationId, MAX_CONTROL_FRAME, OperationId, PROTOCOL_PREAMBLE, PROTOCOL_VERSION,
+    ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult, decode_bulk,
+    decode_bulk_header, decode_control, encode_bulk, encode_bulk_chunks, encode_bulk_owned,
+    encode_control, page_dir_list,
 };
 use arborsync_core::test_support::{name, p};
 
@@ -509,6 +509,45 @@ fn v4_golden_frames_and_v2_v3_rejection() {
         matches!(decode_control(&bad_zero_legacy), Err(FrameError::Bincode(_))),
         "all-zero OperationId::Legacy must fail wire deserialization"
     );
+}
+
+#[test]
+fn legacy_operation_id_rejects_zero_and_roundtrips_bytes() {
+    assert_eq!(LegacyOperationId::from_bytes([0u8; 16]), None);
+    assert_eq!(OperationId::legacy([0u8; 16]), None);
+
+    // Direct bincode deserialization of all-zero [u8; 16] into LegacyOperationId MUST fail.
+    let zero_encoded =
+        bincode::serde::encode_to_vec([0u8; 16], bincode::config::standard()).unwrap();
+    let zero_decoded: Result<(LegacyOperationId, usize), _> =
+        bincode::serde::decode_from_slice(&zero_encoded, bincode::config::standard());
+    assert!(zero_decoded.is_err());
+
+    // Non-zero bytes round-trip verbatim (including endianness & single-bit patterns).
+    for sample in [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ],
+    ] {
+        let id = LegacyOperationId::from_bytes(sample).expect("non-zero bytes must succeed");
+        assert_eq!(id.to_bytes(), sample);
+
+        let op_id = OperationId::legacy(sample).expect("OperationId::legacy must succeed");
+        assert_eq!(op_id, OperationId::Legacy(id));
+        assert_eq!(op_id.legacy_bytes(), Some(sample));
+        assert_eq!(op_id.position(), None);
+
+        let wire = bincode::serde::encode_to_vec(id, bincode::config::standard()).unwrap();
+        assert_eq!(wire, sample);
+        let (decoded, consumed): (LegacyOperationId, usize) =
+            bincode::serde::decode_from_slice(&wire, bincode::config::standard()).unwrap();
+        assert_eq!(consumed, 16);
+        assert_eq!(decoded, id);
+        assert_eq!(decoded.to_bytes(), sample);
+    }
 }
 
 #[test]

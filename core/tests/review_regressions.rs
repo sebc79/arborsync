@@ -18046,7 +18046,11 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
             .unwrap();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (orig_gen, 0, true),
+            arborsync_core::CheckoutWatermark {
+                generation: orig_gen,
+                settled_seq: 0,
+                legacy_ops_settled: true,
+            },
             "watermark must stay at 0 while seq=1 is unsettled"
         );
     }
@@ -19485,15 +19489,15 @@ fn watermark_settlement_of_1000_deletes_performs_zero_pending_outbound_decodes()
         let _ = a.send(cas_accept(tid, "src", path.as_str(), None));
         if idx + 1 == N / 2 {
             let wm_before = store.pending_outbound_decode_count();
-            let (gen_id, settled_seq, legacy_settled) = store.checkout_op_watermark(&ck).unwrap();
+            let wm = store.checkout_op_watermark(&ck).unwrap();
             assert_eq!(
                 store.pending_outbound_decode_count() - wm_before,
                 0,
                 "checkout_op_watermark must perform 0 PENDING_OUTBOUND decodes while 500 ops remain"
             );
-            assert_ne!(gen_id, 0);
-            assert!(legacy_settled);
-            assert!(settled_seq < N as u64);
+            assert_ne!(wm.generation, 0);
+            assert!(wm.legacy_ops_settled);
+            assert!(wm.settled_seq < N as u64);
         }
     }
     let total_decodes = store.pending_outbound_decode_count() - before;

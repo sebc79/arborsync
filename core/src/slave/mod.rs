@@ -31,9 +31,9 @@ use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{
-    CheckoutId, DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, IndexedMeta,
-    PendingDelete, PendingDeleteSpec, PendingRename, RedbStorage, RedbStoreError, SubtreeFallback,
-    VerificationPolicy, VerificationReceipt, VerificationScopes,
+    CheckoutId, CheckoutWatermark, DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload,
+    IndexedMeta, PendingDelete, PendingDeleteSpec, PendingRename, RedbStorage, RedbStoreError,
+    SubtreeFallback, VerificationPolicy, VerificationReceipt, VerificationScopes,
 };
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
@@ -293,7 +293,7 @@ pub struct Slave {
     active_hash_gen: HashMap<HashKey, u64>,
     status: StatusLedger,
     subscribed: bool,
-    last_reported_watermark: HashMap<String, (u64, u64, bool)>,
+    last_reported_watermark: HashMap<String, CheckoutWatermark>,
 }
 
 impl Slave {
@@ -754,20 +754,17 @@ impl Slave {
             .iter()
             .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
         {
-            let (op_generation, settled_op_seq, legacy_ops_settled) = self
+            let wm = self
                 .store
                 .checkout_op_watermark(checkout.id())
-                .unwrap_or((0, 0, true));
-            reported.insert(
-                checkout.id().as_str().to_string(),
-                (op_generation, settled_op_seq, legacy_ops_settled),
-            );
+                .unwrap_or(CheckoutWatermark::UNVERIFIED);
+            reported.insert(checkout.id().as_str().to_string(), wm);
             checkouts.push(CheckoutRef {
                 id: checkout.id().as_str().into(),
                 central: checkout.central().clone(),
-                op_generation,
-                settled_op_seq,
-                legacy_ops_settled,
+                op_generation: wm.generation,
+                settled_op_seq: wm.settled_seq,
+                legacy_ops_settled: wm.legacy_ops_settled,
             });
         }
         self.last_reported_watermark = reported;
@@ -786,39 +783,45 @@ impl Slave {
             return Ok(None);
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        let (generation, settled_seq, legacy_ops_settled) = self
+        let wm = self
             .store
             .checkout_op_watermark(&ck)
             .map_err(SlaveError::index)?;
         let prev = self.last_reported_watermark.get(checkout_id).copied();
-        if prev == Some((generation, settled_seq, legacy_ops_settled)) {
+        if prev == Some(wm) {
             return Ok(None);
         }
-        let legacy_just_settled =
-            legacy_ops_settled && matches!(prev, Some((_, _, false)));
-        if !legacy_just_settled && (generation == 0 || settled_seq == 0) {
+        let legacy_just_settled = wm.legacy_ops_settled
+            && matches!(
+                prev,
+                Some(CheckoutWatermark {
+                    legacy_ops_settled: false,
+                    ..
+                })
+            );
+        if !legacy_just_settled && (wm.generation == 0 || wm.settled_seq == 0) {
             return Ok(None);
         }
         let should_emit = force
             || legacy_just_settled
             || match prev {
-                None | Some((0, _, _)) => settled_seq >= OP_WATERMARK_BATCH,
-                Some((pg, ps, _)) => {
-                    pg != generation || settled_seq.saturating_sub(ps) >= OP_WATERMARK_BATCH
+                None | Some(CheckoutWatermark { generation: 0, .. }) => {
+                    wm.settled_seq >= OP_WATERMARK_BATCH
+                }
+                Some(prev) => {
+                    prev.generation != wm.generation
+                        || wm.settled_seq.saturating_sub(prev.settled_seq) >= OP_WATERMARK_BATCH
                 }
             };
         if !should_emit {
             return Ok(None);
         }
-        self.last_reported_watermark.insert(
-            checkout_id.into(),
-            (generation, settled_seq, legacy_ops_settled),
-        );
+        self.last_reported_watermark.insert(checkout_id.into(), wm);
         Ok(Some(ProtocolMessage::OpWatermark {
             checkout_id: checkout_id.into(),
-            generation,
-            settled_seq,
-            legacy_ops_settled,
+            generation: wm.generation,
+            settled_seq: wm.settled_seq,
+            legacy_ops_settled: wm.legacy_ops_settled,
         }))
     }
 
@@ -1738,7 +1741,8 @@ impl Slave {
                         self.store
                             .write_batch(|batch| {
                                 batch.del_last_synced(&ck, &path)?;
-                                batch.settle_pending_delete(&ck, &path, op_id)
+                                batch.settle_pending_delete(&ck, &path, op_id)?;
+                                Ok(())
                             })
                             .map_err(SlaveError::index)?;
                         watermark_checkout = Some(checkout_id);
