@@ -81,7 +81,7 @@ impl Slave {
                 }
                 let key = (id.clone(), path.clone());
                 let host = self.host_for(&id, &path)?;
-                let verified = done.verify_at(&host).map_err(SlaveError::io(&host))?;
+                let verified = done.verify_at(&host);
                 match verified {
                     VerifiedHash::Rediscover => {
                         self.finish_rescan_hash(&id, &path, None);

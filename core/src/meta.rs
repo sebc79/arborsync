@@ -640,7 +640,12 @@ fn symlink_stat_stable(before: &fs::Metadata, after: &fs::Metadata) -> bool {
 }
 
 impl HashSnapshot {
-    fn from_metadata(md: &fs::Metadata, kind: EntryKind, stale: bool) -> Self {
+    fn from_metadata_with_racy(
+        md: &fs::Metadata,
+        kind: EntryKind,
+        ctime_racy: bool,
+        stale: bool,
+    ) -> Self {
         let ctime = (md.ctime(), md.ctime_nsec());
         Self {
             dev: md.dev(),
@@ -651,9 +656,14 @@ impl HashSnapshot {
             mode: md.mode() & PERM_BITS,
             ctime,
             nlink: md.nlink(),
-            ctime_racy: is_ctime_racy(ctime.0, ctime.1),
+            ctime_racy,
             stale,
         }
+    }
+
+    fn from_metadata(md: &fs::Metadata, kind: EntryKind, stale: bool) -> Self {
+        let ctime_racy = is_ctime_racy(md.ctime(), md.ctime_nsec());
+        Self::from_metadata_with_racy(md, kind, ctime_racy, stale)
     }
 
     pub(crate) fn verify_fresh(
@@ -982,6 +992,7 @@ pub(crate) fn collect_for_hash(
         let ft = md.file_type();
 
         if ft.is_symlink() {
+            let before_racy = is_ctime_racy(md.ctime(), md.ctime_nsec());
             let link_mtime_ns = mtime_ns(&md);
             match fs::read_link(host) {
                 Ok(target) => {
@@ -1001,24 +1012,28 @@ pub(crate) fn collect_for_hash(
                         }
                         Err(err) => return Err((err, None)),
                     };
+                    let after_racy =
+                        before_racy || is_ctime_racy(md_after.ctime(), md_after.ctime_nsec());
                     if !symlink_stat_stable(&md, &md_after) {
                         if attempt < MAX_COLLECT_RETRIES {
                             continue;
                         }
                         return Ok((
                             Collected::Present(meta),
-                            Some(HashSnapshot::from_metadata(
+                            Some(HashSnapshot::from_metadata_with_racy(
                                 &md_after,
                                 EntryKind::Symlink,
+                                after_racy,
                                 true,
                             )),
                         ));
                     }
                     return Ok((
                         Collected::Present(meta),
-                        Some(HashSnapshot::from_metadata(
+                        Some(HashSnapshot::from_metadata_with_racy(
                             &md_after,
                             EntryKind::Symlink,
+                            after_racy,
                             false,
                         )),
                     ));
@@ -1028,7 +1043,12 @@ pub(crate) fn collect_for_hash(
                     log::warn!("skipping {}: permission denied", host.display());
                     return Ok((
                         Collected::Skipped,
-                        Some(HashSnapshot::from_metadata(&md, EntryKind::Symlink, false)),
+                        Some(HashSnapshot::from_metadata_with_racy(
+                            &md,
+                            EntryKind::Symlink,
+                            before_racy,
+                            false,
+                        )),
                     ));
                 }
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
@@ -1044,7 +1064,12 @@ pub(crate) fn collect_for_hash(
                 Err(err) => {
                     return Err((
                         err,
-                        Some(HashSnapshot::from_metadata(&md, EntryKind::Symlink, false)),
+                        Some(HashSnapshot::from_metadata_with_racy(
+                            &md,
+                            EntryKind::Symlink,
+                            before_racy,
+                            false,
+                        )),
                     ));
                 }
             }
@@ -1093,15 +1118,17 @@ pub(crate) fn collect_for_hash(
                 ));
             }
         };
+        let before_racy = is_ctime_racy(fmd_before.ctime(), fmd_before.ctime_nsec());
         let content_hash = match hash_open_file(&mut file) {
             Ok(hash) => hash,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok((
                     Collected::Skipped,
-                    Some(HashSnapshot::from_metadata(
+                    Some(HashSnapshot::from_metadata_with_racy(
                         &fmd_before,
                         EntryKind::File,
+                        before_racy,
                         false,
                     )),
                 ));
@@ -1109,9 +1136,10 @@ pub(crate) fn collect_for_hash(
             Err(err) => {
                 return Err((
                     err,
-                    Some(HashSnapshot::from_metadata(
+                    Some(HashSnapshot::from_metadata_with_racy(
                         &fmd_before,
                         EntryKind::File,
+                        before_racy,
                         false,
                     )),
                 ));
@@ -1123,9 +1151,10 @@ pub(crate) fn collect_for_hash(
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok((
                     Collected::Skipped,
-                    Some(HashSnapshot::from_metadata(
+                    Some(HashSnapshot::from_metadata_with_racy(
                         &fmd_before,
                         EntryKind::File,
+                        before_racy,
                         false,
                     )),
                 ));
@@ -1133,9 +1162,10 @@ pub(crate) fn collect_for_hash(
             Err(err) => {
                 return Err((
                     err,
-                    Some(HashSnapshot::from_metadata(
+                    Some(HashSnapshot::from_metadata_with_racy(
                         &fmd_before,
                         EntryKind::File,
+                        before_racy,
                         false,
                     )),
                 ));
@@ -1147,24 +1177,27 @@ pub(crate) fn collect_for_hash(
             fmd_after.mode(),
             content_hash,
         );
+        let after_racy = before_racy || is_ctime_racy(fmd_after.ctime(), fmd_after.ctime_nsec());
         if !regular_stat_stable(&fmd_before, &fmd_after) {
             if attempt < MAX_COLLECT_RETRIES {
                 continue;
             }
             return Ok((
                 Collected::Present(meta),
-                Some(HashSnapshot::from_metadata(
+                Some(HashSnapshot::from_metadata_with_racy(
                     &fmd_after,
                     EntryKind::File,
+                    after_racy,
                     true,
                 )),
             ));
         }
         return Ok((
             Collected::Present(meta),
-            Some(HashSnapshot::from_metadata(
+            Some(HashSnapshot::from_metadata_with_racy(
                 &fmd_after,
                 EntryKind::File,
+                after_racy,
                 false,
             )),
         ));
@@ -1908,5 +1941,63 @@ mod tests {
             + 60;
         assert!(is_ctime_racy(future_sec, 0));
         assert!(!coarse_tick_passed(future_sec, 0));
+    }
+
+    #[test]
+    fn hash_snapshot_from_metadata_with_racy_preserves_preread_racy_after_slow_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = dir.path().join("slow-large.bin");
+        let payload = vec![b'z'; 70 * 1024];
+        fs::write(&large, &payload).unwrap();
+
+        let (mut file, fmd_before) = open_regular_nofollow(&large).unwrap();
+        let before_racy = is_ctime_racy(fmd_before.ctime(), fmd_before.ctime_nsec());
+        assert!(
+            before_racy,
+            "freshly written large file must start in a racy coarse ctime window"
+        );
+        let content_hash = hash_open_file(&mut file).unwrap();
+
+        // Simulate a slow read (> 20ms) that finishes after the coarse tick has passed.
+        std::thread::sleep(Duration::from_millis(30));
+        let fmd_after = file.metadata().unwrap();
+        assert!(
+            coarse_tick_passed(fmd_after.ctime(), fmd_after.ctime_nsec()),
+            "coarse tick must have passed by the time the simulated slow read finishes"
+        );
+
+        let large_meta = FileMetadata::file(
+            fmd_after.len(),
+            mtime_ns(&fmd_after),
+            fmd_after.mode(),
+            content_hash,
+        );
+
+        // Post-read-only classification would misclassify this snapshot as non-racy.
+        let post_only = HashSnapshot::from_metadata(&fmd_after, EntryKind::File, false);
+        assert!(!post_only.ctime_racy);
+
+        // Preserving pre-read racy state via from_metadata_with_racy keeps ctime_racy = true
+        // so commit-time verify_fresh returns false (scheduling one clean off-actor rehash).
+        let snap = HashSnapshot::from_metadata_with_racy(
+            &fmd_after,
+            EntryKind::File,
+            before_racy || is_ctime_racy(fmd_after.ctime(), fmd_after.ctime_nsec()),
+            false,
+        );
+        assert!(snap.ctime_racy);
+        assert!(
+            !snap.verify_fresh(&large, &large_meta).unwrap(),
+            "large file whose read started in a racy coarse tick must trigger off-actor rehash"
+        );
+
+        // Follow-up collect after the coarse tick produces a clean non-racy snapshot.
+        let (Collected::Present(refreshed_meta), Some(refreshed_snap)) =
+            collect_from_path_with_snapshot(&large).unwrap()
+        else {
+            panic!("expected refreshed large file with snapshot");
+        };
+        assert!(!refreshed_snap.ctime_racy);
+        assert!(refreshed_snap.verify_fresh(&large, &refreshed_meta).unwrap());
     }
 }

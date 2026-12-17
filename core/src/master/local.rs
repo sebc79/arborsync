@@ -136,7 +136,7 @@ impl Master {
                 continue;
             }
             let host = canonical_to_host(&self.central_root, &path);
-            match done.verify_at(&host).map_err(MasterError::io(&host))? {
+            match done.verify_at(&host) {
                 VerifiedHash::Rediscover => {
                     if recheck_seen.insert(path.clone()) {
                         recheck.push(path);

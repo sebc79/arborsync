@@ -98,8 +98,10 @@ impl TargetIdentity {
     /// - Regular files and symlinks: checks [`Self::matches_live_stat`] first,
     ///   then falls back to full content/metadata verification via
     ///   [`Self::matches_path_verified`] whenever `ctime` or `nlink` changed,
-    ///   or when a small regular file (`<= COARSE_CTIME_REVERIFY_MAX_LEN`) or
-    ///   symlink had a racy `ctime` at observation/install time.
+    ///   or when a small regular file (`<= COARSE_CTIME_REVERIFY_MAX_LEN`), a
+    ///   delayed large regular file (`> COARSE_CTIME_REVERIFY_MAX_LEN` once
+    ///   [`meta::coarse_tick_passed`] is true), or a symlink had a racy `ctime`
+    ///   at observation/install time.
     pub(super) fn verify_live_for_commit(
         &self,
         path: &Path,
@@ -118,8 +120,18 @@ impl TargetIdentity {
         let racy_small_file = self.kind == EntryKind::File
             && md.len() <= meta::COARSE_CTIME_REVERIFY_MAX_LEN
             && self.ctime_racy;
+        let racy_delayed_large_file = self.kind == EntryKind::File
+            && md.len() > meta::COARSE_CTIME_REVERIFY_MAX_LEN
+            && self.ctime_racy
+            && self
+                .ctime
+                .is_none_or(|c| meta::coarse_tick_passed(c.0, c.1));
         let racy_symlink = self.kind == EntryKind::Symlink && self.ctime_racy;
-        if change_indicator_changed || racy_small_file || racy_symlink {
+        if change_indicator_changed
+            || racy_small_file
+            || racy_delayed_large_file
+            || racy_symlink
+        {
             return self.matches_path_verified(path, None, false);
         }
         Ok(true)
@@ -212,6 +224,8 @@ impl TargetIdentity {
     pub(super) fn of_path_verified(path: &Path) -> io::Result<Self> {
         let md = fs::symlink_metadata(path)?;
         let kind = kind_from_metadata(&md)?;
+        let ctime = (md.ctime(), md.ctime_nsec());
+        let before_racy = meta::is_ctime_racy(ctime.0, ctime.1);
         let expected = if kind == EntryKind::Dir {
             Some(ExpectedEntry::Dir { mode: md.mode() })
         } else {
@@ -222,7 +236,6 @@ impl TargetIdentity {
                 | StableObservation::ConcurrentlyMutated => None,
             }
         };
-        let ctime = (md.ctime(), md.ctime_nsec());
         Ok(Self {
             dev: md.dev(),
             ino: md.ino(),
@@ -230,7 +243,7 @@ impl TargetIdentity {
             expected,
             ctime: Some(ctime),
             nlink: Some(md.nlink()),
-            ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
+            ctime_racy: before_racy,
         })
     }
 
@@ -254,7 +267,7 @@ impl TargetIdentity {
         let ctime = (md.ctime(), md.ctime_nsec());
         self.ctime = Some(ctime);
         self.nlink = Some(md.nlink());
-        self.ctime_racy = meta::is_ctime_racy(ctime.0, ctime.1);
+        self.ctime_racy = self.ctime_racy || meta::is_ctime_racy(ctime.0, ctime.1);
     }
 
     pub(super) fn refresh_after_meta_update(
@@ -281,7 +294,7 @@ impl TargetIdentity {
         let ctime = (md.ctime(), md.ctime_nsec());
         self.ctime = Some(ctime);
         self.nlink = Some(md.nlink());
-        self.ctime_racy = meta::is_ctime_racy(ctime.0, ctime.1);
+        self.ctime_racy = self.ctime_racy || meta::is_ctime_racy(ctime.0, ctime.1);
         Ok(())
     }
 
@@ -1963,6 +1976,77 @@ mod tests {
         assert!(
             !link_id.verify_live_for_commit(&link, &live_link_md).unwrap(),
             "racy-ctime symlink must still detect altered target after delay"
+        );
+    }
+
+    #[test]
+    fn target_identity_racy_ctime_reverifies_delayed_large_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = dir.path().join("large.bin");
+        let original = vec![b'a'; 70 * 1024];
+        fs::write(&large, &original).unwrap();
+
+        let md = fs::symlink_metadata(&large).unwrap();
+        let meta = FileMetadata::file(
+            md.len(),
+            mtime_ns_from_md(&md),
+            md.mode(),
+            meta::hash_bytes(&original),
+        );
+        let id = TargetIdentity::from_metadata_and_expected(
+            &md,
+            Some(ExpectedEntry::from_meta(&meta)),
+        )
+        .unwrap();
+        assert!(
+            id.ctime_racy,
+            "freshly written large file must be marked ctime_racy"
+        );
+        let verified_id = TargetIdentity::of_path_verified(&large).unwrap();
+        assert!(
+            verified_id.ctime_racy,
+            "of_path_verified must capture pre-read ctime_racy"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let live_md = fs::symlink_metadata(&large).unwrap();
+        assert!(
+            meta::coarse_tick_passed(live_md.ctime(), live_md.ctime_nsec()),
+            "coarse ctime tick must have passed after sleep"
+        );
+
+        // Unmodified delayed large file still passes commit verification (no false rollback).
+        assert!(
+            id.verify_live_for_commit(&large, &live_md).unwrap(),
+            "unmodified delayed large file must return Ok(true)"
+        );
+
+        // Refreshing after install/meta update once the coarse tick passed must
+        // preserve ctime_racy monotonicity.
+        let mut refreshed_install = id.clone();
+        refreshed_install.refresh_after_install(&large);
+        assert!(refreshed_install.ctime_racy);
+
+        let mut refreshed_meta = id.clone();
+        refreshed_meta
+            .refresh_after_meta_update(&large, &meta)
+            .unwrap();
+        assert!(refreshed_meta.ctime_racy);
+
+        // Simulate a same-coarse-tick overwrite where (dev, ino, size, mtime,
+        // mode, ctime, nlink) all match live_md while expected content differs.
+        let different = vec![b'b'; 70 * 1024];
+        let diff_meta = FileMetadata::file(
+            live_md.len(),
+            mtime_ns_from_md(&live_md),
+            live_md.mode(),
+            meta::hash_bytes(&different),
+        );
+        let mut mismatched = id;
+        mismatched.expected = Some(ExpectedEntry::from_meta(&diff_meta));
+        assert!(
+            !mismatched.verify_live_for_commit(&large, &live_md).unwrap(),
+            "delayed large file with differing live bytes and matching stat/ctime must return Ok(false)"
         );
     }
 }

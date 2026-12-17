@@ -86,70 +86,73 @@ impl HashNeed {
 }
 
 impl HashDone {
-    pub(crate) fn verify_at(&self, host: &Path) -> io::Result<VerifiedHash> {
+    pub(crate) fn verify_at(&self, host: &Path) -> VerifiedHash {
         match &self.outcome {
             HashOutcome::File(found) => match &self.snapshot {
-                None => Ok(VerifiedHash::Present(found.clone())),
-                Some(snap) => {
-                    if snap.verify_fresh(host, found)? {
-                        Ok(VerifiedHash::Present(found.clone()))
-                    } else {
-                        Ok(VerifiedHash::Rediscover)
-                    }
-                }
+                None => VerifiedHash::Present(found.clone()),
+                Some(snap) => match snap.verify_fresh(host, found) {
+                    Ok(true) => VerifiedHash::Present(found.clone()),
+                    Ok(false) => VerifiedHash::Rediscover,
+                    Err(err) => VerifiedHash::Unresolved {
+                        io_error: Some(err.kind()),
+                    },
+                },
             },
-            HashOutcome::Absent => match meta::probe_presence(host)? {
-                meta::PathPresence::Gone => Ok(VerifiedHash::Absent),
-                meta::PathPresence::Here => Ok(VerifiedHash::Rediscover),
-                meta::PathPresence::Unreadable => Ok(VerifiedHash::Unresolved { io_error: None }),
+            HashOutcome::Absent => match meta::probe_presence(host) {
+                Ok(meta::PathPresence::Gone) => VerifiedHash::Absent,
+                Ok(meta::PathPresence::Here) => VerifiedHash::Rediscover,
+                Ok(meta::PathPresence::Unreadable) => VerifiedHash::Unresolved { io_error: None },
+                Err(err) => VerifiedHash::Unresolved {
+                    io_error: Some(err.kind()),
+                },
             },
             HashOutcome::Skipped => match fs::symlink_metadata(host) {
-                Err(err) if meta::is_absent_err(&err) => Ok(VerifiedHash::Rediscover),
+                Err(err) if meta::is_absent_err(&err) => VerifiedHash::Rediscover,
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    Ok(VerifiedHash::Unresolved { io_error: None })
+                    VerifiedHash::Unresolved { io_error: None }
                 }
-                Err(err) => Err(err),
+                Err(err) => VerifiedHash::Unresolved {
+                    io_error: Some(err.kind()),
+                },
                 Ok(md) => match &self.snapshot {
                     None => {
                         if meta::entry_kind(&md).is_none() {
-                            Ok(VerifiedHash::Unresolved { io_error: None })
+                            VerifiedHash::Unresolved { io_error: None }
                         } else {
-                            Ok(VerifiedHash::Rediscover)
+                            VerifiedHash::Rediscover
                         }
                     }
                     Some(snap) => {
                         if snap.still_same_unreadable_entry(&md) {
-                            Ok(VerifiedHash::Unresolved { io_error: None })
+                            VerifiedHash::Unresolved { io_error: None }
                         } else {
-                            Ok(VerifiedHash::Rediscover)
+                            VerifiedHash::Rediscover
                         }
                     }
                 },
             },
             HashOutcome::Io(kind) => match fs::symlink_metadata(host) {
-                Err(err) if meta::is_absent_err(&err) => Ok(VerifiedHash::Rediscover),
+                Err(err) if meta::is_absent_err(&err) => VerifiedHash::Rediscover,
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    Ok(VerifiedHash::Unresolved {
+                    VerifiedHash::Unresolved {
                         io_error: Some(*kind),
-                    })
-                }
-                Err(err) => Ok(VerifiedHash::Unresolved {
-                    io_error: Some(err.kind()),
-                }),
-                Ok(md) => match &self.snapshot {
-                    Some(snap) if !snap.still_same_failing_entry(&md) => {
-                        Ok(VerifiedHash::Rediscover)
                     }
+                }
+                Err(err) => VerifiedHash::Unresolved {
+                    io_error: Some(err.kind()),
+                },
+                Ok(md) => match &self.snapshot {
+                    Some(snap) if !snap.still_same_failing_entry(&md) => VerifiedHash::Rediscover,
                     None if matches!(
                         meta::entry_kind(&md),
                         Some(meta::EntryKind::Dir | meta::EntryKind::Symlink)
                     ) =>
                     {
-                        Ok(VerifiedHash::Rediscover)
+                        VerifiedHash::Rediscover
                     }
-                    _ => Ok(VerifiedHash::Unresolved {
+                    _ => VerifiedHash::Unresolved {
                         io_error: Some(*kind),
-                    }),
+                    },
                 },
             },
         }
@@ -185,14 +188,14 @@ mod tests {
         assert!(matches!(fifo_done.outcome, HashOutcome::Skipped));
         assert!(fifo_done.snapshot.is_none());
         assert_eq!(
-            fifo_done.verify_at(&fifo).unwrap(),
+            fifo_done.verify_at(&fifo),
             VerifiedHash::Unresolved { io_error: None }
         );
         fs::remove_file(&fifo).unwrap();
         fs::write(&fifo, b"now-regular").unwrap();
-        assert_eq!(fifo_done.verify_at(&fifo).unwrap(), VerifiedHash::Rediscover);
+        assert_eq!(fifo_done.verify_at(&fifo), VerifiedHash::Rediscover);
         fs::remove_file(&fifo).unwrap();
-        assert_eq!(fifo_done.verify_at(&fifo).unwrap(), VerifiedHash::Rediscover);
+        assert_eq!(fifo_done.verify_at(&fifo), VerifiedHash::Rediscover);
 
         // 2. chmod 000 regular file (Skipped with snapshot): skip gracefully
         // when running as root (geteuid() == 0 bypasses DAC permissions).
@@ -208,15 +211,12 @@ mod tests {
                 "chmod 000 regular file must retain lstat snapshot on Skipped"
             );
             assert_eq!(
-                locked_done.verify_at(&locked).unwrap(),
+                locked_done.verify_at(&locked),
                 VerifiedHash::Unresolved { io_error: None }
             );
 
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(
-                locked_done.verify_at(&locked).unwrap(),
-                VerifiedHash::Rediscover
-            );
+            assert_eq!(locked_done.verify_at(&locked), VerifiedHash::Rediscover);
 
             // Re-lock, re-hash, then delete -> Rediscover.
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
@@ -224,10 +224,7 @@ mod tests {
             assert!(matches!(locked_done2.outcome, HashOutcome::Skipped));
             assert!(locked_done2.snapshot.is_some());
             fs::remove_file(&locked).unwrap();
-            assert_eq!(
-                locked_done2.verify_at(&locked).unwrap(),
-                VerifiedHash::Rediscover
-            );
+            assert_eq!(locked_done2.verify_at(&locked), VerifiedHash::Rediscover);
         }
 
         // 3. HashOutcome::Io with snapshot: unchanged -> Unresolved; modified
@@ -244,21 +241,15 @@ mod tests {
             snapshot: io_snap,
         };
         assert_eq!(
-            io_done.verify_at(&io_file).unwrap(),
+            io_done.verify_at(&io_file),
             VerifiedHash::Unresolved {
                 io_error: Some(io::ErrorKind::Interrupted),
             }
         );
         fs::write(&io_file, b"v2-longer").unwrap();
-        assert_eq!(
-            io_done.verify_at(&io_file).unwrap(),
-            VerifiedHash::Rediscover
-        );
+        assert_eq!(io_done.verify_at(&io_file), VerifiedHash::Rediscover);
         fs::remove_file(&io_file).unwrap();
-        assert_eq!(
-            io_done.verify_at(&io_file).unwrap(),
-            VerifiedHash::Rediscover
-        );
+        assert_eq!(io_done.verify_at(&io_file), VerifiedHash::Rediscover);
 
         // 3b. HashOutcome::Io without snapshot (e.g. panicked worker): regular
         // file stays Unresolved so a panicking worker cannot spin, while
@@ -274,7 +265,7 @@ mod tests {
             snapshot: None,
         };
         assert_eq!(
-            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
+            io_nosnap_done.verify_at(&io_nosnap_file),
             VerifiedHash::Unresolved {
                 io_error: Some(io::ErrorKind::Other),
             }
@@ -282,18 +273,18 @@ mod tests {
         fs::remove_file(&io_nosnap_file).unwrap();
         fs::create_dir(&io_nosnap_file).unwrap();
         assert_eq!(
-            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
+            io_nosnap_done.verify_at(&io_nosnap_file),
             VerifiedHash::Rediscover
         );
         fs::remove_dir(&io_nosnap_file).unwrap();
         std::os::unix::fs::symlink("target", &io_nosnap_file).unwrap();
         assert_eq!(
-            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
+            io_nosnap_done.verify_at(&io_nosnap_file),
             VerifiedHash::Rediscover
         );
         fs::remove_file(&io_nosnap_file).unwrap();
         assert_eq!(
-            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
+            io_nosnap_done.verify_at(&io_nosnap_file),
             VerifiedHash::Rediscover
         );
 
@@ -307,7 +298,7 @@ mod tests {
         };
         assert!(dir_meta.is_dir());
         assert_eq!(
-            dir_done.verify_at(&sub).unwrap(),
+            dir_done.verify_at(&sub),
             VerifiedHash::Present(dir_meta.clone())
         );
 
@@ -316,14 +307,14 @@ mod tests {
             0,
         );
         filetime::set_file_mtime(&sub, shifted_mtime).unwrap();
-        assert_eq!(dir_done.verify_at(&sub).unwrap(), VerifiedHash::Rediscover);
+        assert_eq!(dir_done.verify_at(&sub), VerifiedHash::Rediscover);
 
         let dir_done2 = hash_need(&sub).run();
         let HashOutcome::File(ref dir_meta2) = dir_done2.outcome else {
             panic!("expected refreshed dir outcome");
         };
         assert_eq!(
-            dir_done2.verify_at(&sub).unwrap(),
+            dir_done2.verify_at(&sub),
             VerifiedHash::Present(dir_meta2.clone())
         );
         let toggled_mode = if (dir_meta2.mode() & 0o7777) == 0o700 {
@@ -332,17 +323,43 @@ mod tests {
             0o700
         };
         fs::set_permissions(&sub, fs::Permissions::from_mode(toggled_mode)).unwrap();
-        assert_eq!(dir_done2.verify_at(&sub).unwrap(), VerifiedHash::Rediscover);
+        assert_eq!(dir_done2.verify_at(&sub), VerifiedHash::Rediscover);
 
         // 5. HashOutcome::Absent: still gone -> Absent; recreated -> Rediscover.
         let missing = dir.path().join("missing.txt");
         let absent_done = hash_need(&missing).run();
         assert!(matches!(absent_done.outcome, HashOutcome::Absent));
-        assert_eq!(absent_done.verify_at(&missing).unwrap(), VerifiedHash::Absent);
+        assert_eq!(absent_done.verify_at(&missing), VerifiedHash::Absent);
         fs::write(&missing, b"recreated").unwrap();
-        assert_eq!(
-            absent_done.verify_at(&missing).unwrap(),
-            VerifiedHash::Rediscover
-        );
+        assert_eq!(absent_done.verify_at(&missing), VerifiedHash::Rediscover);
+
+        // 6. Symlink loop ancestor (ELOOP): verify_at is infallible and returns
+        // Unresolved { io_error: Some(<ELOOP ErrorKind>) } across all four
+        // HashOutcome variants.
+        let loop_a = dir.path().join("loop_a");
+        let loop_b = dir.path().join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        let looped_entry = loop_a.join("entry");
+        let loop_err = fs::symlink_metadata(&looped_entry).unwrap_err();
+        assert_eq!(loop_err.raw_os_error(), Some(libc::ELOOP));
+        let eloop_kind = io::Error::from_raw_os_error(libc::ELOOP).kind();
+        assert_eq!(loop_err.kind(), eloop_kind);
+        assert_ne!(eloop_kind, io::ErrorKind::Interrupted);
+
+        let expected_loop = VerifiedHash::Unresolved {
+            io_error: Some(eloop_kind),
+        };
+        let regular_for_loop = dir.path().join("reg-for-loop.txt");
+        fs::write(&regular_for_loop, b"body").unwrap();
+        let file_done = hash_need(&regular_for_loop).run();
+        assert!(matches!(file_done.outcome, HashOutcome::File(_)));
+        assert!(file_done.snapshot.is_some());
+
+        assert_eq!(fifo_done.verify_at(&looped_entry), expected_loop);
+        assert_eq!(file_done.verify_at(&looped_entry), expected_loop);
+        assert_eq!(dir_done2.verify_at(&looped_entry), expected_loop);
+        assert_eq!(absent_done.verify_at(&looped_entry), expected_loop);
+        assert_eq!(io_done.verify_at(&looped_entry), expected_loop);
     }
 }
