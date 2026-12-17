@@ -5,7 +5,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use crate::meta::{self, EntryKind, FileMetadata, VerifiedMetadata};
 use crate::path::CanonicalPath;
@@ -22,13 +21,6 @@ use super::filesystem::{
 use super::recovery::{TargetSlotState, is_obstructed_ancestor_io, probe_target_slot};
 use super::{ExpectedEntry, RollbackError, apply_err_into_io};
 
-/// Maximum regular-file size re-verified inside the coarse kernel `ctime`
-/// window when committing immediately after install.
-const COARSE_CTIME_REVERIFY_MAX_LEN: u64 = 64 * 1024;
-/// Guard window covering coarse-resolution kernel `ctime` clocks (e.g. 4ms
-/// Linux `CLOCK_REALTIME_COARSE`) immediately after install.
-const COARSE_CTIME_GUARD_WINDOW: Duration = Duration::from_millis(20);
-
 /// Captured inode + content/metadata identity of a live entry installed or
 /// modified by a mutation. Verified during commit postcondition checking and
 /// rollback (after isolating the entry where possible) so neither replacement
@@ -42,7 +34,7 @@ pub(super) struct TargetIdentity {
     expected: Option<ExpectedEntry>,
     ctime: Option<(i64, i64)>,
     nlink: Option<u64>,
-    captured_at: Option<Instant>,
+    ctime_racy: bool,
 }
 
 impl TargetIdentity {
@@ -59,7 +51,7 @@ impl TargetIdentity {
             expected,
             ctime: None,
             nlink: None,
-            captured_at: None,
+            ctime_racy: true,
         }
     }
 
@@ -106,8 +98,8 @@ impl TargetIdentity {
     /// - Regular files and symlinks: checks [`Self::matches_live_stat`] first,
     ///   then falls back to full content/metadata verification via
     ///   [`Self::matches_path_verified`] whenever `ctime` or `nlink` changed,
-    ///   or when a small regular file is still inside the coarse kernel `ctime`
-    ///   tick window after install.
+    ///   or when a small regular file (`<= COARSE_CTIME_REVERIFY_MAX_LEN`) or
+    ///   symlink had a racy `ctime` at observation/install time.
     pub(super) fn verify_live_for_commit(
         &self,
         path: &Path,
@@ -123,12 +115,11 @@ impl TargetIdentity {
             .ctime
             .is_none_or(|c| c != (md.ctime(), md.ctime_nsec()))
             || self.nlink.is_none_or(|n| n != md.nlink());
-        let within_coarse_window = self.kind == EntryKind::File
-            && md.len() <= COARSE_CTIME_REVERIFY_MAX_LEN
-            && self
-                .captured_at
-                .is_none_or(|t| t.elapsed() < COARSE_CTIME_GUARD_WINDOW);
-        if change_indicator_changed || within_coarse_window {
+        let racy_small_file = self.kind == EntryKind::File
+            && md.len() <= meta::COARSE_CTIME_REVERIFY_MAX_LEN
+            && self.ctime_racy;
+        let racy_symlink = self.kind == EntryKind::Symlink && self.ctime_racy;
+        if change_indicator_changed || racy_small_file || racy_symlink {
             return self.matches_path_verified(path, None, false);
         }
         Ok(true)
@@ -146,14 +137,15 @@ impl TargetIdentity {
         md: &fs::Metadata,
         expected: Option<ExpectedEntry>,
     ) -> io::Result<Self> {
+        let ctime = (md.ctime(), md.ctime_nsec());
         Ok(Self {
             dev: md.dev(),
             ino: md.ino(),
             kind: kind_from_metadata(md)?,
             expected,
-            ctime: Some((md.ctime(), md.ctime_nsec())),
+            ctime: Some(ctime),
             nlink: Some(md.nlink()),
-            captured_at: Some(Instant::now()),
+            ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
         })
     }
 
@@ -165,14 +157,15 @@ impl TargetIdentity {
                 "expected directory for TargetIdentity::of_dir",
             ));
         }
+        let ctime = (md.ctime(), md.ctime_nsec());
         Ok(Self {
             dev: md.dev(),
             ino: md.ino(),
             kind: EntryKind::Dir,
             expected: Some(ExpectedEntry::Dir { mode: md.mode() }),
-            ctime: Some((md.ctime(), md.ctime_nsec())),
+            ctime: Some(ctime),
             nlink: Some(md.nlink()),
-            captured_at: Some(Instant::now()),
+            ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
         })
     }
 
@@ -201,15 +194,16 @@ impl TargetIdentity {
             }
             FileMetadata::Dir(_) => (ExpectedEntry::Dir { mode: md.mode() }, meta.clone()),
         };
+        let ctime = (md.ctime(), md.ctime_nsec());
         Ok((
             Self {
                 dev: md.dev(),
                 ino: md.ino(),
                 kind,
                 expected: Some(expected),
-                ctime: Some((md.ctime(), md.ctime_nsec())),
+                ctime: Some(ctime),
                 nlink: Some(md.nlink()),
-                captured_at: Some(Instant::now()),
+                ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
             },
             actual_meta,
         ))
@@ -228,18 +222,19 @@ impl TargetIdentity {
                 | StableObservation::ConcurrentlyMutated => None,
             }
         };
+        let ctime = (md.ctime(), md.ctime_nsec());
         Ok(Self {
             dev: md.dev(),
             ino: md.ino(),
             kind,
             expected,
-            ctime: Some((md.ctime(), md.ctime_nsec())),
+            ctime: Some(ctime),
             nlink: Some(md.nlink()),
-            captured_at: Some(Instant::now()),
+            ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
         })
     }
 
-    /// Refresh change-indicator fields (`ctime`, `nlink`, `captured_at`) and,
+    /// Refresh change-indicator fields (`ctime`, `nlink`, `ctime_racy`) and,
     /// for directories, the kernel-applied mode right after the final install
     /// step (`rename` / `exchange` / `apply_mode_and_mtime`). Never adopts a
     /// concurrently replaced inode or a leaf whose `lstat` attributes already
@@ -256,9 +251,10 @@ impl TargetIdentity {
         } else if !self.matches_live_stat(&md) {
             return;
         }
-        self.ctime = Some((md.ctime(), md.ctime_nsec()));
+        let ctime = (md.ctime(), md.ctime_nsec());
+        self.ctime = Some(ctime);
         self.nlink = Some(md.nlink());
-        self.captured_at = Some(Instant::now());
+        self.ctime_racy = meta::is_ctime_racy(ctime.0, ctime.1);
     }
 
     pub(super) fn refresh_after_meta_update(
@@ -282,9 +278,10 @@ impl TargetIdentity {
                 ExpectedEntry::Exact(sym.with_mtime(mtime_ns_from_md(&md)).into_file_metadata())
             }
         });
-        self.ctime = Some((md.ctime(), md.ctime_nsec()));
+        let ctime = (md.ctime(), md.ctime_nsec());
+        self.ctime = Some(ctime);
         self.nlink = Some(md.nlink());
-        self.captured_at = Some(Instant::now());
+        self.ctime_racy = meta::is_ctime_racy(ctime.0, ctime.1);
         Ok(())
     }
 
@@ -1885,5 +1882,87 @@ mod tests {
             b"original-keep"
         );
         assert!(!displaced_dir_for(&wipe_root).exists());
+    }
+
+    #[test]
+    fn target_identity_racy_ctime_reverifies_delayed_small_file_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Small regular file with racy ctime at install time: even after a
+        // >25ms delay before commit verification, altered bytes with identical
+        // size/mtime/mode/ctime/nlink must be detected.
+        let file = dir.path().join("small.txt");
+        fs::write(&file, b"old-body").unwrap();
+        let old_md = fs::symlink_metadata(&file).unwrap();
+        let old_meta = FileMetadata::file(
+            old_md.len(),
+            mtime_ns_from_md(&old_md),
+            old_md.mode(),
+            meta::hash_bytes(b"old-body"),
+        );
+        let mut file_id = TargetIdentity::from_metadata_and_expected(
+            &old_md,
+            Some(ExpectedEntry::from_meta(&old_meta)),
+        )
+        .unwrap();
+        assert!(file_id.ctime_racy);
+
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&old_md);
+        let orig_mode = old_md.mode() & 0o7777;
+        fs::write(&file, b"new-body").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(&file, orig_mtime).unwrap();
+        let live_md = fs::symlink_metadata(&file).unwrap();
+        // Simulate same-coarse-tick overwrite leaving ctime unchanged.
+        file_id.ctime = Some((live_md.ctime(), live_md.ctime_nsec()));
+        file_id.ctime_racy = true;
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !file_id.verify_live_for_commit(&file, &live_md).unwrap(),
+            "racy-ctime small file must still detect overwritten bytes after delay"
+        );
+
+        // Restoring original bytes verifies cleanly.
+        fs::write(&file, b"old-body").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(&file, orig_mtime).unwrap();
+        let restored_md = fs::symlink_metadata(&file).unwrap();
+        file_id.ctime = Some((restored_md.ctime(), restored_md.ctime_nsec()));
+        assert!(file_id.verify_live_for_commit(&file, &restored_md).unwrap());
+
+        // 2. Symlink with racy ctime at install time: even after >25ms delay,
+        // altered symlink target with matching stat/ctime must be detected.
+        let link = dir.path().join("sym");
+        std::os::unix::fs::symlink("aaaa", &link).unwrap();
+        let link_md = fs::symlink_metadata(&link).unwrap();
+        let link_meta = FileMetadata::symlink(
+            4,
+            mtime_ns_from_md(&link_md),
+            meta::SYMLINK_MODE,
+            meta::hash_bytes(b"aaaa"),
+        );
+        let mut link_id = TargetIdentity::from_metadata_and_expected(
+            &link_md,
+            Some(ExpectedEntry::from_meta(&link_meta)),
+        )
+        .unwrap();
+        assert!(link_id.ctime_racy);
+
+        let link_mtime = filetime::FileTime::from_last_modification_time(&link_md);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("bbbb", &link).unwrap();
+        filetime::set_symlink_file_times(&link, link_mtime, link_mtime).unwrap();
+        let live_link_md = fs::symlink_metadata(&link).unwrap();
+        // Simulate same-ino / same-coarse-tick symlink replacement.
+        link_id.ino = live_link_md.ino();
+        link_id.ctime = Some((live_link_md.ctime(), live_link_md.ctime_nsec()));
+        link_id.ctime_racy = true;
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !link_id.verify_live_for_commit(&link, &live_link_md).unwrap(),
+            "racy-ctime symlink must still detect altered target after delay"
+        );
     }
 }

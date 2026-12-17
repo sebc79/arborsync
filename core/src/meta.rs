@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -561,12 +561,34 @@ pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
 }
 
 const MAX_COLLECT_RETRIES: usize = 3;
-/// Maximum regular-file size re-verified inside the coarse kernel `ctime`
-/// window when checking [`HashSnapshot`] freshness at commit time.
-const COARSE_CTIME_REVERIFY_MAX_LEN: u64 = 64 * 1024;
+/// Maximum regular-file size re-verified directly at commit time when its
+/// observed `ctime` was still inside the coarse kernel clock window.
+pub(crate) const COARSE_CTIME_REVERIFY_MAX_LEN: u64 = 64 * 1024;
 /// Guard window covering coarse-resolution kernel `ctime` clocks (e.g. 4ms
-/// Linux `CLOCK_REALTIME_COARSE`) immediately after hashing.
-const COARSE_CTIME_GUARD_WINDOW: Duration = Duration::from_millis(20);
+/// Linux `CLOCK_REALTIME_COARSE`) relative to observation/install time.
+pub(crate) const COARSE_CTIME_GUARD_WINDOW: Duration = Duration::from_millis(20);
+
+fn system_time_now_ns() -> Option<i128> {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(dur.as_nanos() as i128)
+}
+
+fn ctime_to_unix_ns(sec: i64, nsec: i64) -> i128 {
+    i128::from(sec) * 1_000_000_000 + i128::from(nsec)
+}
+
+pub(crate) fn is_ctime_racy(sec: i64, nsec: i64) -> bool {
+    let Some(now_ns) = system_time_now_ns() else {
+        return true;
+    };
+    let ctime_ns = ctime_to_unix_ns(sec, nsec);
+    let guard_ns = COARSE_CTIME_GUARD_WINDOW.as_nanos() as i128;
+    now_ns - ctime_ns < guard_ns
+}
+
+pub(crate) fn coarse_tick_passed(sec: i64, nsec: i64) -> bool {
+    !is_ctime_racy(sec, nsec)
+}
 
 /// Kernel `lstat`/`fstat` snapshot captured when an off-actor hash worker reads
 /// a filesystem entry. Verified against live disk at commit time so a delayed
@@ -582,11 +604,11 @@ pub struct HashSnapshot {
     mode: u32,
     ctime: (i64, i64),
     nlink: u64,
-    observed_at: Instant,
+    ctime_racy: bool,
     stale: bool,
 }
 
-fn entry_kind(md: &fs::Metadata) -> Option<EntryKind> {
+pub(crate) fn entry_kind(md: &fs::Metadata) -> Option<EntryKind> {
     let ft = md.file_type();
     if ft.is_file() {
         Some(EntryKind::File)
@@ -619,6 +641,7 @@ fn symlink_stat_stable(before: &fs::Metadata, after: &fs::Metadata) -> bool {
 
 impl HashSnapshot {
     fn from_metadata(md: &fs::Metadata, kind: EntryKind, stale: bool) -> Self {
+        let ctime = (md.ctime(), md.ctime_nsec());
         Self {
             dev: md.dev(),
             ino: md.ino(),
@@ -626,9 +649,9 @@ impl HashSnapshot {
             size: md.len(),
             mtime_ns: mtime_ns(md),
             mode: md.mode() & PERM_BITS,
-            ctime: (md.ctime(), md.ctime_nsec()),
+            ctime,
             nlink: md.nlink(),
-            observed_at: Instant::now(),
+            ctime_racy: is_ctime_racy(ctime.0, ctime.1),
             stale,
         }
     }
@@ -652,14 +675,16 @@ impl HashSnapshot {
             return Ok(false);
         }
         match self.kind {
-            EntryKind::Dir => Ok((md.mode() & PERM_BITS) == self.mode),
+            EntryKind::Dir => {
+                Ok((md.mode() & PERM_BITS) == self.mode && mtime_ns(&md) == self.mtime_ns)
+            }
             EntryKind::Symlink => {
                 if md.len() != self.size || mtime_ns(&md) != self.mtime_ns {
                     return Ok(false);
                 }
                 if (md.ctime(), md.ctime_nsec()) != self.ctime
                     || md.nlink() != self.nlink
-                    || self.observed_at.elapsed() < COARSE_CTIME_GUARD_WINDOW
+                    || self.ctime_racy
                 {
                     return Ok(matches!(
                         collect_from_path_with_snapshot(host)?,
@@ -679,18 +704,42 @@ impl HashSnapshot {
                 if (md.ctime(), md.ctime_nsec()) != self.ctime || md.nlink() != self.nlink {
                     return Ok(false);
                 }
-                if md.len() <= COARSE_CTIME_REVERIFY_MAX_LEN
-                    && self.observed_at.elapsed() < COARSE_CTIME_GUARD_WINDOW
-                {
-                    return Ok(matches!(
-                        collect_from_path_with_snapshot(host)?,
-                        (Collected::Present(ref live), Some(ref snap))
-                            if !snap.stale && live == expected
-                    ));
+                if self.ctime_racy {
+                    if md.len() <= COARSE_CTIME_REVERIFY_MAX_LEN {
+                        return Ok(matches!(
+                            collect_from_path_with_snapshot(host)?,
+                            (Collected::Present(ref live), Some(ref snap))
+                                if !snap.stale && live == expected
+                        ));
+                    }
+                    if coarse_tick_passed(self.ctime.0, self.ctime.1) {
+                        return Ok(false);
+                    }
                 }
                 Ok(true)
             }
         }
+    }
+
+    pub(crate) fn still_same_unreadable_entry(&self, md: &fs::Metadata) -> bool {
+        !self.stale
+            && md.dev() == self.dev
+            && md.ino() == self.ino
+            && entry_kind(md) == Some(self.kind)
+            && (md.mode() & PERM_BITS) == self.mode
+            && (md.ctime(), md.ctime_nsec()) == self.ctime
+    }
+
+    pub(crate) fn still_same_failing_entry(&self, md: &fs::Metadata) -> bool {
+        !self.stale
+            && md.dev() == self.dev
+            && md.ino() == self.ino
+            && entry_kind(md) == Some(self.kind)
+            && md.len() == self.size
+            && mtime_ns(md) == self.mtime_ns
+            && (md.mode() & PERM_BITS) == self.mode
+            && (md.ctime(), md.ctime_nsec()) == self.ctime
+            && md.nlink() == self.nlink
     }
 }
 
@@ -912,9 +961,14 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
 /// on the final attempt, the returned snapshot is marked `stale: true` so
 /// commit-time verification rejects the torn read and schedules an off-actor
 /// retry.
-pub(crate) fn collect_from_path_with_snapshot(
+///
+/// Whenever `lstat` (or `fstat`) succeeded before a `PermissionDenied` skip or
+/// unexpected I/O error, the captured [`HashSnapshot`] is preserved on the
+/// returned `Skipped` / `Err` payload so commit-time freshness checks can
+/// detect whether the unreadable or failing entry subsequently changed.
+pub(crate) fn collect_for_hash(
     host: &Path,
-) -> Result<(Collected, Option<HashSnapshot>), io::Error> {
+) -> Result<(Collected, Option<HashSnapshot>), (io::Error, Option<HashSnapshot>)> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
         let md = match fs::symlink_metadata(host) {
             Ok(md) => md,
@@ -923,7 +977,7 @@ pub(crate) fn collect_from_path_with_snapshot(
                 log::warn!("skipping {}: permission denied", host.display());
                 return Ok((Collected::Skipped, None));
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err((err, None)),
         };
         let ft = md.file_type();
 
@@ -945,7 +999,7 @@ pub(crate) fn collect_from_path_with_snapshot(
                             log::warn!("skipping {}: permission denied", host.display());
                             return Ok((Collected::Skipped, None));
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return Err((err, None)),
                     };
                     if !symlink_stat_stable(&md, &md_after) {
                         if attempt < MAX_COLLECT_RETRIES {
@@ -972,7 +1026,10 @@ pub(crate) fn collect_from_path_with_snapshot(
                 Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     log::warn!("skipping {}: permission denied", host.display());
-                    return Ok((Collected::Skipped, None));
+                    return Ok((
+                        Collected::Skipped,
+                        Some(HashSnapshot::from_metadata(&md, EntryKind::Symlink, false)),
+                    ));
                 }
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
                     if attempt < MAX_COLLECT_RETRIES {
@@ -984,7 +1041,12 @@ pub(crate) fn collect_from_path_with_snapshot(
                     );
                     return Ok((Collected::Skipped, None));
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    return Err((
+                        err,
+                        Some(HashSnapshot::from_metadata(&md, EntryKind::Symlink, false)),
+                    ));
+                }
             }
         }
         if ft.is_dir() {
@@ -1003,7 +1065,10 @@ pub(crate) fn collect_from_path_with_snapshot(
             Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok((Collected::Skipped, None));
+                return Ok((
+                    Collected::Skipped,
+                    Some(HashSnapshot::from_metadata(&md, EntryKind::File, false)),
+                ));
             }
             Err(err)
                 if err.kind() == io::ErrorKind::InvalidInput
@@ -1021,23 +1086,60 @@ pub(crate) fn collect_from_path_with_snapshot(
                 );
                 return Ok((Collected::Skipped, None));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err((
+                    err,
+                    Some(HashSnapshot::from_metadata(&md, EntryKind::File, false)),
+                ));
+            }
         };
         let content_hash = match hash_open_file(&mut file) {
             Ok(hash) => hash,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok((Collected::Skipped, None));
+                return Ok((
+                    Collected::Skipped,
+                    Some(HashSnapshot::from_metadata(
+                        &fmd_before,
+                        EntryKind::File,
+                        false,
+                    )),
+                ));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err((
+                    err,
+                    Some(HashSnapshot::from_metadata(
+                        &fmd_before,
+                        EntryKind::File,
+                        false,
+                    )),
+                ));
+            }
         };
         let fmd_after = match file.metadata() {
             Ok(after) => after,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok((Collected::Skipped, None));
+                return Ok((
+                    Collected::Skipped,
+                    Some(HashSnapshot::from_metadata(
+                        &fmd_before,
+                        EntryKind::File,
+                        false,
+                    )),
+                ));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err((
+                    err,
+                    Some(HashSnapshot::from_metadata(
+                        &fmd_before,
+                        EntryKind::File,
+                        false,
+                    )),
+                ));
+            }
         };
         let meta = FileMetadata::file(
             fmd_after.len(),
@@ -1072,6 +1174,12 @@ pub(crate) fn collect_from_path_with_snapshot(
         host.display()
     );
     Ok((Collected::Skipped, None))
+}
+
+pub(crate) fn collect_from_path_with_snapshot(
+    host: &Path,
+) -> Result<(Collected, Option<HashSnapshot>), io::Error> {
+    collect_for_hash(host).map_err(|(err, _)| err)
 }
 
 pub enum Inspected {
@@ -1644,8 +1752,8 @@ mod tests {
         fs::remove_file(&file).unwrap();
         assert!(!snap.verify_fresh(&file, &old_meta).unwrap());
 
-        // 2. Directory: child creation (mtime/nlink/ctime drift) stays fresh;
-        // mode change or replacement rejects.
+        // 2. Directory: unchanged is fresh; mtime_ns change, mode change, or
+        // replacement all reject.
         let sub = dir.path().join("sub");
         fs::create_dir(&sub).unwrap();
         let (Collected::Present(dir_meta), Some(dir_snap)) =
@@ -1653,18 +1761,31 @@ mod tests {
         else {
             panic!("expected dir with snapshot");
         };
-        fs::write(sub.join("child.txt"), b"hi").unwrap();
-        assert!(
-            dir_snap.verify_fresh(&sub, &dir_meta).unwrap(),
-            "directory child churn must not invalidate dir snapshot"
+        assert!(dir_snap.verify_fresh(&sub, &dir_meta).unwrap());
+
+        let shifted_dir_mtime = filetime::FileTime::from_unix_time(
+            dir_meta.mtime_ns().div_euclid(1_000_000_000) + 10,
+            0,
         );
-        let new_dir_mode = if (dir_meta.mode() & PERM_BITS) == 0o700 {
+        filetime::set_file_mtime(&sub, shifted_dir_mtime).unwrap();
+        assert!(
+            !dir_snap.verify_fresh(&sub, &dir_meta).unwrap(),
+            "directory mtime_ns change must invalidate dir snapshot"
+        );
+
+        let (Collected::Present(dir_meta2), Some(dir_snap2)) =
+            collect_from_path_with_snapshot(&sub).unwrap()
+        else {
+            panic!("expected refreshed dir with snapshot");
+        };
+        assert!(dir_snap2.verify_fresh(&sub, &dir_meta2).unwrap());
+        let new_dir_mode = if (dir_meta2.mode() & PERM_BITS) == 0o700 {
             0o755
         } else {
             0o700
         };
         fs::set_permissions(&sub, fs::Permissions::from_mode(new_dir_mode)).unwrap();
-        assert!(!dir_snap.verify_fresh(&sub, &dir_meta).unwrap());
+        assert!(!dir_snap2.verify_fresh(&sub, &dir_meta2).unwrap());
 
         // 3. Symlink: unchanged is fresh; replaced same-length/same-mtime symlink rejects.
         let link = dir.path().join("sym");
@@ -1683,5 +1804,109 @@ mod tests {
         std::os::unix::fs::symlink("bbbb", &link).unwrap();
         filetime::set_symlink_file_times(&link, link_mtime, link_mtime).unwrap();
         assert!(!link_snap.verify_fresh(&link, &link_meta).unwrap());
+    }
+
+    #[test]
+    fn hash_snapshot_racy_ctime_detects_delayed_small_file_overwrite_and_triggers_large_file_rediscovery()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Small regular file (<= 64 KiB): racy ctime at observation time
+        // MUST still re-verify content even after a delayed delivery (> 20ms).
+        let small = dir.path().join("small.txt");
+        fs::write(&small, b"old-small").unwrap();
+        let (Collected::Present(old_meta), Some(mut small_snap)) =
+            collect_from_path_with_snapshot(&small).unwrap()
+        else {
+            panic!("expected small file with snapshot");
+        };
+        assert!(
+            small_snap.ctime_racy,
+            "freshly written file must be marked ctime_racy"
+        );
+
+        let orig_md = fs::symlink_metadata(&small).unwrap();
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&orig_md);
+        let orig_mode = orig_md.mode() & PERM_BITS;
+
+        // Simulate a same-coarse-tick overwrite that leaves size, mtime, mode,
+        // nlink, and ctime identical to the snapshot captured before the write.
+        fs::write(&small, b"new-small").unwrap();
+        fs::set_permissions(&small, fs::Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(&small, orig_mtime).unwrap();
+        let live_after_overwrite = fs::symlink_metadata(&small).unwrap();
+        small_snap.ctime = (
+            live_after_overwrite.ctime(),
+            live_after_overwrite.ctime_nsec(),
+        );
+        small_snap.ctime_racy = true;
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !small_snap.verify_fresh(&small, &old_meta).unwrap(),
+            "delayed delivery of a racy-ctime small file must still detect altered bytes"
+        );
+
+        // Matching bytes with racy ctime still verify as fresh after delay.
+        fs::write(&small, b"old-small").unwrap();
+        fs::set_permissions(&small, fs::Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(&small, orig_mtime).unwrap();
+        let live_restored = fs::symlink_metadata(&small).unwrap();
+        small_snap.ctime = (live_restored.ctime(), live_restored.ctime_nsec());
+        assert!(
+            small_snap.verify_fresh(&small, &old_meta).unwrap(),
+            "matching bytes on a racy-ctime small file must remain fresh"
+        );
+
+        // 2. Large regular file (> 64 KiB): stays fresh before the coarse tick
+        // passes, triggers one off-actor rediscovery once coarse_tick_passed is
+        // true, and the follow-up snapshot has ctime_racy == false.
+        let large = dir.path().join("large.bin");
+        fs::write(&large, vec![b'x'; 70 * 1024]).unwrap();
+        let (Collected::Present(large_meta), Some(large_snap)) =
+            collect_from_path_with_snapshot(&large).unwrap()
+        else {
+            panic!("expected large file with snapshot");
+        };
+        assert!(
+            large_snap.ctime_racy,
+            "freshly written large file must be marked ctime_racy"
+        );
+        if !coarse_tick_passed(large_snap.ctime.0, large_snap.ctime.1) {
+            assert!(
+                large_snap.verify_fresh(&large, &large_meta).unwrap(),
+                "large racy-ctime file must not rediscover before coarse tick passes"
+            );
+        }
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(coarse_tick_passed(large_snap.ctime.0, large_snap.ctime.1));
+        assert!(
+            !large_snap.verify_fresh(&large, &large_meta).unwrap(),
+            "large racy-ctime file must trigger one rediscovery once coarse tick passes"
+        );
+
+        let (Collected::Present(large_meta2), Some(large_snap2)) =
+            collect_from_path_with_snapshot(&large).unwrap()
+        else {
+            panic!("expected refreshed large file with snapshot");
+        };
+        assert!(
+            !large_snap2.ctime_racy,
+            "follow-up snapshot after coarse tick must not be ctime_racy"
+        );
+        assert!(large_snap2.verify_fresh(&large, &large_meta2).unwrap());
+
+        // 3. Backwards clock skew (ctime in the future): ctime stays racy and
+        // coarse_tick_passed remains false so large files never spin.
+        let future_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 60;
+        assert!(is_ctime_racy(future_sec, 0));
+        assert!(!coarse_tick_passed(future_sec, 0));
     }
 }
