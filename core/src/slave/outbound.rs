@@ -1,15 +1,23 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
-use crate::storage::{CheckoutId, VerificationBatch};
+use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
 use crate::watch::LocalEvent;
 
+use super::local::PlannedBatch;
 use super::operations::{AbortedFulfill, CheckoutLockTrie, LockKind, OperationRegistry};
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DurableCoverage {
+    None,
+    Entry,
+    Subtree,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DirtyMode {
@@ -19,6 +27,11 @@ pub(super) struct DirtyMode {
     /// When true, recursive directory observation propagates forced uncached
     /// rehashing AND vanished indexed descendant discovery down the entire subtree.
     pub(super) force_subtree: bool,
+    /// Tracks whether forced verification obligations for this entry (or its
+    /// entire indexed subtree) have already been durably persisted to
+    /// `UNVERIFIED_HASHES`, eliminating O(K × N) repeated subtree scans across
+    /// intervening outbound pumps while blocked.
+    pub(super) persisted: DurableCoverage,
 }
 
 impl DirtyMode {
@@ -33,6 +46,7 @@ impl DirtyMode {
             skip_unchanged,
             force_rehash,
             force_subtree,
+            persisted: DurableCoverage::None,
         }
     }
 
@@ -43,18 +57,68 @@ impl DirtyMode {
     pub(super) const CHILD_SCAN: Self = Self::new(true, true, false, false);
     pub(super) const SINGLE_ENTRY: Self = Self::new(false, false, false, false);
 
+    pub(super) const fn with_persisted(mut self, coverage: DurableCoverage) -> Self {
+        self.persisted = coverage;
+        self
+    }
+
+    pub(super) const fn needs_persist(self) -> bool {
+        if !self.force_rehash {
+            false
+        } else if self.force_subtree {
+            !matches!(self.persisted, DurableCoverage::Subtree)
+        } else {
+            matches!(self.persisted, DurableCoverage::None)
+        }
+    }
+
+    pub(super) const fn mark_persisted(mut self) -> Self {
+        if self.force_subtree {
+            self.persisted = DurableCoverage::Subtree;
+        } else if self.force_rehash && matches!(self.persisted, DurableCoverage::None) {
+            self.persisted = DurableCoverage::Entry;
+        }
+        self
+    }
+
     pub(super) fn merge(self, other: Self) -> Self {
+        let force_rehash = self.force_rehash || other.force_rehash;
+        let force_subtree = self.force_subtree || other.force_subtree;
+        let persisted = if !force_rehash {
+            DurableCoverage::None
+        } else if self.needs_persist() || other.needs_persist() {
+            // At least one side carries an unpersisted forced mutation; drop
+            // durable coverage so the next blocked check persists it.
+            DurableCoverage::None
+        } else if !self.force_rehash {
+            other.persisted
+        } else if !other.force_rehash {
+            self.persisted
+        } else {
+            match (self.persisted, other.persisted) {
+                (DurableCoverage::Subtree, _) | (_, DurableCoverage::Subtree) => {
+                    DurableCoverage::Subtree
+                }
+                (DurableCoverage::Entry, _) | (_, DurableCoverage::Entry) => DurableCoverage::Entry,
+                (DurableCoverage::None, DurableCoverage::None) => DurableCoverage::None,
+            }
+        };
         Self {
             recurse_dirs: self.recurse_dirs || other.recurse_dirs,
             skip_unchanged: self.skip_unchanged && other.skip_unchanged,
-            force_rehash: self.force_rehash || other.force_rehash,
-            force_subtree: self.force_subtree || other.force_subtree,
+            force_rehash,
+            force_subtree,
+            persisted,
         }
     }
 
     pub(super) const fn child_mode(self) -> Self {
         if self.force_subtree {
-            Self::FORCED_SUBTREE
+            let coverage = match self.persisted {
+                DurableCoverage::Subtree => DurableCoverage::Subtree,
+                DurableCoverage::None | DurableCoverage::Entry => DurableCoverage::None,
+            };
+            Self::FORCED_SUBTREE.with_persisted(coverage)
         } else {
             Self::CHILD_SCAN
         }
@@ -66,6 +130,7 @@ pub(super) struct RenameHint {
     pub(super) checkout_id: String,
     pub(super) from: CanonicalPath,
     pub(super) to: CanonicalPath,
+    pub(super) persisted: bool,
 }
 
 #[derive(Default)]
@@ -76,11 +141,24 @@ pub(super) struct RenameHintQueue {
 
 impl RenameHintQueue {
     pub(super) fn push_back(&mut self, hint: RenameHint) {
-        if self.hints.back() != Some(&hint) {
-            let trie = self.tries.entry(hint.checkout_id.clone()).or_default();
-            trie.insert(&hint.from, LockKind::Subtree, true);
-            trie.insert(&hint.to, LockKind::Subtree, true);
-            self.hints.push_back(hint);
+        if let Some(back) = self.hints.back_mut() {
+            if back.checkout_id == hint.checkout_id && back.from == hint.from && back.to == hint.to
+            {
+                if !hint.persisted {
+                    back.persisted = false;
+                }
+                return;
+            }
+        }
+        let trie = self.tries.entry(hint.checkout_id.clone()).or_default();
+        trie.insert(&hint.from, LockKind::Subtree, true);
+        trie.insert(&hint.to, LockKind::Subtree, true);
+        self.hints.push_back(hint);
+    }
+
+    pub(super) fn mark_all_persisted(&mut self) {
+        for hint in &mut self.hints {
+            hint.persisted = true;
         }
     }
 
@@ -172,11 +250,13 @@ impl OperationRegistry {
         checkout_id: &str,
         from: CanonicalPath,
         to: CanonicalPath,
+        persisted: bool,
     ) {
         self.rename_hints.push_back(RenameHint {
             checkout_id: checkout_id.to_string(),
             from,
             to,
+            persisted,
         });
     }
 
@@ -219,25 +299,99 @@ impl Slave {
         checkout_id: &str,
         events: impl IntoIterator<Item = LocalEvent>,
     ) -> Result<HashPlan, SlaveError> {
-        let _ = self.checkout(checkout_id)?;
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+
+        // Stage 1: Normalize all incoming events (infallible, no disk I/O).
+        let mut dirty: BTreeMap<(usize, CanonicalPath), DirtyMode> = BTreeMap::new();
+        let mut renames: Vec<(CanonicalPath, CanonicalPath)> = Vec::new();
         let mut count = 0usize;
         for event in events {
             match event {
                 LocalEvent::Changed(path) | LocalEvent::Removed(path) => {
-                    self.outbound
-                        .mark_dirty(checkout_id, path, DirtyMode::CHANGED);
+                    let key = (path.depth(), path);
+                    dirty
+                        .entry(key)
+                        .and_modify(|existing| *existing = existing.merge(DirtyMode::CHANGED))
+                        .or_insert(DirtyMode::CHANGED);
                 }
                 LocalEvent::Metadata(path) => {
-                    self.outbound
-                        .mark_dirty(checkout_id, path, DirtyMode::METADATA);
+                    let key = (path.depth(), path);
+                    dirty
+                        .entry(key)
+                        .and_modify(|existing| *existing = existing.merge(DirtyMode::METADATA))
+                        .or_insert(DirtyMode::METADATA);
                 }
                 LocalEvent::Renamed { from, to } => {
-                    self.outbound.push_rename_hint(checkout_id, from, to);
+                    renames.push((from, to));
                 }
             }
             count += 1;
         }
-        let plan = self.pump_outbound()?;
+
+        // Stage 2: Durably record forced verification obligations for every
+        // newly ingested `Changed`/`Removed` indexed cached regular file and
+        // every indexed non-unverified regular file / descendant under
+        // `Renamed` endpoints in ONE read txn + ONE write txn BEFORE any disk
+        // inspection.
+        let mut stage2_marked: HashSet<CanonicalPath> = HashSet::new();
+        let mut unverified = VerificationBatch::default();
+        let has_forced_dirty = dirty.values().any(|mode| mode.force_rehash);
+        if has_forced_dirty || !renames.is_empty() {
+            let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
+            for ((_, path), mode) in &dirty {
+                if mode.force_rehash && central.covers(path) && !is_reserved(&central, path) {
+                    if let IndexedMeta::Cached(meta) = read_txn
+                        .get_indexed_meta(&ck, path)
+                        .map_err(SlaveError::index)?
+                    {
+                        if meta.is_file() && stage2_marked.insert(path.clone()) {
+                            unverified.mark(ck.clone(), path.clone());
+                        }
+                    }
+                }
+            }
+            for (from, to) in &renames {
+                for endpoint in [from, to] {
+                    if central.covers(endpoint) && !is_reserved(&central, endpoint) {
+                        for (desc_path, meta) in read_txn
+                            .range_meta(&ck, endpoint)
+                            .map_err(SlaveError::index)?
+                        {
+                            if meta.is_file()
+                                && central.covers(&desc_path)
+                                && !is_reserved(&central, &desc_path)
+                                && !read_txn
+                                    .is_hash_unverified(&ck, &desc_path)
+                                    .map_err(SlaveError::index)?
+                                && stage2_marked.insert(desc_path.clone())
+                            {
+                                unverified.mark(ck.clone(), desc_path);
+                            }
+                        }
+                    }
+                }
+            }
+            drop(read_txn);
+            unverified
+                .commit_marks(&self.store)
+                .map_err(SlaveError::index)?;
+        }
+
+        for ((_, path), mode) in dirty {
+            let mode = if mode.force_rehash {
+                mode.with_persisted(DurableCoverage::Entry)
+            } else {
+                mode
+            };
+            self.outbound.mark_dirty(checkout_id, path, mode);
+        }
+        for (from, to) in renames {
+            self.outbound.push_rename_hint(checkout_id, from, to, true);
+        }
+
+        // Stage 3: Execute fallible filesystem inspection and outbound planning
+        // under `PlannedBatch` rollback ownership.
+        let plan = self.pump_outbound_with_premarked(checkout_id, &stage2_marked)?;
         for _ in 0..count {
             self.status.local(None);
         }
@@ -323,17 +477,33 @@ impl Slave {
     /// same-window `mv old old.bak; mkdir old` records its Rename claim first
     /// and holds recreated paths until the Rename CAS settles.
     pub(super) fn pump_outbound(&mut self) -> Result<HashPlan, SlaveError> {
-        let mut plan = HashPlan::default();
+        self.pump_outbound_batch(None).map(PlannedBatch::publish)
+    }
+
+    pub(super) fn pump_outbound_with_premarked(
+        &mut self,
+        checkout_id: &str,
+        pre_marked: &HashSet<CanonicalPath>,
+    ) -> Result<HashPlan, SlaveError> {
+        self.pump_outbound_batch(Some((checkout_id, pre_marked)))
+            .map(PlannedBatch::publish)
+    }
+
+    pub(super) fn pump_outbound_batch(
+        &mut self,
+        pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
+    ) -> Result<PlannedBatch, SlaveError> {
+        let mut batch = PlannedBatch::default();
         let res = (|| -> Result<(), SlaveError> {
-            self.drain_rename_hints(&mut plan)?;
-            self.drain_dirty_paths(&mut plan)?;
+            self.drain_rename_hints(pre_marked, &mut batch)?;
+            self.drain_dirty_paths(&mut batch)?;
             Ok(())
         })();
         if let Err(err) = res {
-            self.retire_unpublished_plan(plan);
+            self.rollback_planned_batch(batch);
             return Err(err);
         }
-        Ok(plan)
+        Ok(batch)
     }
 
     fn queue_blocked_forced_unverified(
@@ -378,11 +548,15 @@ impl Slave {
         Ok(())
     }
 
-    fn drain_rename_hints(&mut self, plan: &mut HashPlan) -> Result<(), SlaveError> {
-        let hints = self.outbound.rename_hints.take_all();
+    fn drain_rename_hints(
+        &mut self,
+        pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
+        let mut hints = self.outbound.rename_hints.take_all();
         let mut unverified = VerificationBatch::default();
         let res = (|| -> Result<(), SlaveError> {
-            for hint in hints {
+            while let Some(hint) = hints.pop_front() {
                 if !self.checkouts.contains_key(&hint.checkout_id) {
                     continue;
                 }
@@ -390,35 +564,69 @@ impl Slave {
                     .iter()
                     .any(|p| self.outbound.is_blocked(&hint.checkout_id, p, LockKind::Subtree));
                 if blocked {
-                    self.queue_blocked_forced_unverified(
-                        &hint.checkout_id,
-                        &hint.from,
-                        DirtyMode::FORCED_SUBTREE,
-                        &mut unverified,
-                    )?;
-                    self.queue_blocked_forced_unverified(
-                        &hint.checkout_id,
-                        &hint.to,
-                        DirtyMode::FORCED_SUBTREE,
-                        &mut unverified,
-                    )?;
+                    if !hint.persisted {
+                        self.queue_blocked_forced_unverified(
+                            &hint.checkout_id,
+                            &hint.from,
+                            DirtyMode::FORCED_SUBTREE,
+                            &mut unverified,
+                        )?;
+                        self.queue_blocked_forced_unverified(
+                            &hint.checkout_id,
+                            &hint.to,
+                            DirtyMode::FORCED_SUBTREE,
+                            &mut unverified,
+                        )?;
+                    }
+                    // Push back immediately so later hints in this pass see the
+                    // structural lock conflict and preserve ordering.
                     self.outbound.rename_hints.push_back(hint);
                     continue;
                 }
-                plan.send
-                    .extend(self.dispatch_rename(&hint.checkout_id, hint.from, hint.to)?);
+                self.dispatch_rename_into(
+                    &hint.checkout_id,
+                    hint.from,
+                    hint.to,
+                    pre_marked,
+                    batch,
+                )?;
             }
             unverified
                 .commit_marks(&self.store)
                 .map_err(SlaveError::index)?;
+            self.outbound.rename_hints.mark_all_persisted();
             Ok(())
         })();
-        if res.is_err() && unverified.has_marks() {
-            if let Err(err) = unverified.commit_marks(&self.store) {
-                log::warn!("persist unresolved hashes on drain_rename_hints error: {err}");
+        if let Err(err) = res {
+            for hint in hints {
+                if !hint.persisted && self.checkouts.contains_key(&hint.checkout_id) {
+                    if let Err(q_err) = self.queue_blocked_forced_unverified(
+                        &hint.checkout_id,
+                        &hint.from,
+                        DirtyMode::FORCED_SUBTREE,
+                        &mut unverified,
+                    ) {
+                        log::warn!("queue unprocessed rename hint from on error: {q_err}");
+                    }
+                    if let Err(q_err) = self.queue_blocked_forced_unverified(
+                        &hint.checkout_id,
+                        &hint.to,
+                        DirtyMode::FORCED_SUBTREE,
+                        &mut unverified,
+                    ) {
+                        log::warn!("queue unprocessed rename hint to on error: {q_err}");
+                    }
+                }
+                self.outbound.rename_hints.push_back(hint);
             }
+            if unverified.has_marks() {
+                if let Err(mark_err) = unverified.commit_marks(&self.store) {
+                    log::warn!("persist unresolved hashes on drain_rename_hints error: {mark_err}");
+                }
+            }
+            return Err(err);
         }
-        res
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,7 +640,8 @@ impl Slave {
         inspected: Inspected,
         stage: StageMode<'_>,
         unverified: &mut VerificationBatch,
-    ) -> Result<(HashPlan, bool), SlaveError> {
+        batch: &mut PlannedBatch,
+    ) -> Result<bool, SlaveError> {
         let (staged, lock_staged, released_transient) = match stage {
             StageMode::Locked {
                 staged,
@@ -469,10 +678,10 @@ impl Slave {
                 if recurse {
                     self.mark_existing_children_dirty(checkout_id, &path, mode.child_mode())?;
                 }
-                Ok((HashPlan::default(), recurse))
+                Ok(recurse)
             }
-            Inspected::NeedHash(host) => Ok((
-                self.enqueue_hash(HashNeed {
+            Inspected::NeedHash(host) => {
+                batch.extend_from(self.enqueue_hash(HashNeed {
                     key: HashKey::Checkout {
                         id: checkout_id.into(),
                         path,
@@ -480,36 +689,31 @@ impl Slave {
                     host,
                     previous,
                     generation: 0,
-                }),
-                false,
-            )),
+                }));
+                Ok(false)
+            }
             Inspected::Absent => {
-                let mut send = if !staged.is_empty() {
-                    let (msgs, released) =
-                        self.commit_staged_tracking(std::mem::take(staged))?;
+                if !staged.is_empty() {
+                    let released =
+                        self.commit_staged_tracking(std::mem::take(staged), batch)?;
                     if let Some(flag) = released_transient {
                         *flag |= released;
                     }
-                    msgs
-                } else {
-                    Vec::new()
-                };
-                let (removed_msgs, should_clear) =
-                    self.note_removed_deferring_clear(checkout_id, &path)?;
+                }
+                let should_clear = self.note_removed_into(checkout_id, &path, batch)?;
                 if should_clear {
                     unverified.clear_prefix(ck.clone(), path);
                 }
-                send.extend(removed_msgs);
-                Ok((HashPlan::send(send), false))
+                Ok(false)
             }
             Inspected::Skipped => {
                 unverified.mark(ck.clone(), path);
-                Ok((HashPlan::default(), false))
+                Ok(false)
             }
         }
     }
 
-    fn drain_dirty_paths(&mut self, plan: &mut HashPlan) -> Result<(), SlaveError> {
+    fn drain_dirty_paths(&mut self, batch: &mut PlannedBatch) -> Result<(), SlaveError> {
         loop {
             let mut blocked_dirty = Vec::new();
             let mut staged = Vec::new();
@@ -521,12 +725,14 @@ impl Slave {
                         continue;
                     }
                     if self.is_dirty_blocked(&checkout_id, &path, LockKind::Point) {
-                        self.queue_blocked_forced_unverified(
-                            &checkout_id,
-                            &path,
-                            mode,
-                            &mut unverified,
-                        )?;
+                        if mode.needs_persist() {
+                            self.queue_blocked_forced_unverified(
+                                &checkout_id,
+                                &path,
+                                mode,
+                                &mut unverified,
+                            )?;
+                        }
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
                     }
@@ -550,7 +756,7 @@ impl Slave {
                     if needs_subtree
                         && self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree)
                     {
-                        if !same_stat_forced || mode.force_subtree {
+                        if mode.needs_persist() && (!same_stat_forced || mode.force_subtree) {
                             self.queue_blocked_forced_unverified(
                                 &checkout_id,
                                 &path,
@@ -561,7 +767,7 @@ impl Slave {
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
                     }
-                    let (step, _) = self.apply_inspected_dirty(
+                    self.apply_inspected_dirty(
                         &checkout_id,
                         &ck,
                         path,
@@ -573,17 +779,16 @@ impl Slave {
                             released_transient: &mut released_transient,
                         },
                         &mut unverified,
+                        batch,
                     )?;
-                    plan.append(step);
                 }
                 unverified
                     .commit_marks(&self.store)
                     .map_err(SlaveError::index)?;
                 if !staged.is_empty() {
-                    let (msgs, released) =
-                        self.commit_staged_tracking(std::mem::take(&mut staged))?;
+                    let released =
+                        self.commit_staged_tracking(std::mem::take(&mut staged), batch)?;
                     released_transient |= released;
-                    plan.send.extend(msgs);
                 }
                 unverified
                     .commit_clears(&self.store)
@@ -593,13 +798,26 @@ impl Slave {
             if !staged.is_empty() {
                 self.release_staged(staged);
             }
-            if res.is_err() && unverified.has_marks() {
-                if let Err(err) = unverified.commit_marks(&self.store) {
-                    log::warn!("persist unresolved hashes on drain_dirty_paths error: {err}");
+            let marks_persisted = match &res {
+                Ok(()) => true,
+                Err(_) => {
+                    if unverified.has_marks() {
+                        if let Err(err) = unverified.commit_marks(&self.store) {
+                            log::warn!(
+                                "persist unresolved hashes on drain_dirty_paths error: {err}"
+                            );
+                        }
+                    }
+                    false
                 }
-            }
+            };
             let had_blocked = !blocked_dirty.is_empty();
             for (checkout_id, path, mode) in blocked_dirty {
+                let mode = if marks_persisted {
+                    mode.mark_persisted()
+                } else {
+                    mode
+                };
                 self.outbound.mark_dirty(&checkout_id, path, mode);
             }
             res?;
@@ -734,6 +952,67 @@ mod tests {
             DirtyMode::METADATA.merge(DirtyMode::RECONCILE),
             DirtyMode::RECONCILE
         );
+    }
+
+    #[test]
+    fn dirty_mode_durable_coverage_semantics() {
+        let changed_entry = DirtyMode::CHANGED.with_persisted(DurableCoverage::Entry);
+        let subtree_persisted = DirtyMode::FORCED_SUBTREE.with_persisted(DurableCoverage::Subtree);
+        let subtree_entry = DirtyMode::FORCED_SUBTREE.with_persisted(DurableCoverage::Entry);
+
+        assert!(!DirtyMode::METADATA.needs_persist());
+        assert!(!DirtyMode::RECONCILE.needs_persist());
+        assert!(DirtyMode::CHANGED.needs_persist());
+        assert!(!changed_entry.needs_persist());
+        assert!(DirtyMode::FORCED_SUBTREE.needs_persist());
+        assert!(subtree_entry.needs_persist());
+        assert!(!subtree_persisted.needs_persist());
+
+        assert_eq!(DirtyMode::CHANGED.mark_persisted(), changed_entry);
+        assert_eq!(DirtyMode::FORCED_SUBTREE.mark_persisted(), subtree_persisted);
+        assert_eq!(subtree_entry.mark_persisted(), subtree_persisted);
+        assert_eq!(DirtyMode::RECONCILE.mark_persisted(), DirtyMode::RECONCILE);
+
+        // Fresh unpersisted forced mutation resets persisted coverage in either merge order.
+        assert_eq!(
+            subtree_persisted.merge(DirtyMode::CHANGED),
+            DirtyMode::FORCED_SUBTREE
+        );
+        assert_eq!(
+            DirtyMode::CHANGED.merge(subtree_persisted),
+            DirtyMode::FORCED_SUBTREE
+        );
+        assert_eq!(
+            changed_entry.merge(DirtyMode::CHANGED),
+            DirtyMode::CHANGED
+        );
+        assert_eq!(
+            DirtyMode::CHANGED.merge(changed_entry),
+            DirtyMode::CHANGED
+        );
+
+        // Non-forced merges preserve existing coverage; both-persisted keeps strongest coverage.
+        assert_eq!(
+            subtree_persisted.merge(DirtyMode::METADATA),
+            subtree_persisted
+        );
+        assert_eq!(
+            DirtyMode::METADATA.merge(subtree_persisted),
+            subtree_persisted
+        );
+        assert_eq!(
+            subtree_persisted.merge(changed_entry),
+            subtree_persisted
+        );
+        assert_eq!(
+            changed_entry.merge(subtree_persisted),
+            subtree_persisted
+        );
+
+        // child_mode propagates Subtree coverage, never Entry-only coverage.
+        assert_eq!(subtree_persisted.child_mode(), subtree_persisted);
+        assert_eq!(subtree_entry.child_mode(), DirtyMode::FORCED_SUBTREE);
+        assert_eq!(changed_entry.child_mode(), DirtyMode::CHILD_SCAN);
     }
 
     #[test]
@@ -1328,9 +1607,9 @@ mod tests {
             meta_f.clone(),
             SidecarPolicy::AlwaysIfDiffers,
         );
-        assert!(reg.insert_inbound_pull("src", p("/src/f.txt")));
+        assert!(reg.insert_inbound_pull("src", p("/src/f.txt")).is_some());
         // Duplicate pull on the exact same path is a no-op.
-        assert!(!reg.insert_inbound_pull("src", p("/src/f.txt")));
+        assert!(reg.insert_inbound_pull("src", p("/src/f.txt")).is_none());
         assert_eq!(reg.pending_pull_count(), 1);
         assert_eq!(reg.pending_inbound_count(), 1);
         assert!(reg.has_inbound_for_checkout("src"));
@@ -1469,20 +1748,29 @@ mod tests {
             checkout_id: "src".into(),
             from: p("/src/a"),
             to: p("/src/b"),
+            persisted: true,
         };
         let h2 = RenameHint {
             checkout_id: "src".into(),
             from: p("/src/c"),
             to: p("/src/d"),
+            persisted: true,
         };
         let h3 = RenameHint {
             checkout_id: "bak".into(),
             from: p("/src/a"),
             to: p("/src/b"),
+            persisted: false,
         };
         queue.push_back(h1.clone());
-        // Duplicate back push is ignored and must not double-count in trie.
-        queue.push_back(h1.clone());
+        // Duplicate back push is ignored and must not double-count in trie,
+        // while an unpersisted duplicate clears persisted on the existing back entry.
+        queue.push_back(RenameHint {
+            persisted: false,
+            ..h1.clone()
+        });
+        assert_eq!(queue.hints.len(), 1);
+        assert!(!queue.hints.back().unwrap().persisted);
         queue.push_back(h2.clone());
         queue.push_back(h3);
         assert_eq!(queue.hints.len(), 3);

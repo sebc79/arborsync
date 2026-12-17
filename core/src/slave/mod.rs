@@ -33,8 +33,9 @@ use crate::storage::{CheckoutId, IndexedMeta, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
+use local::PlannedBatch;
 use operations::{ClaimId, DirCasBasis, OperationRegistry, SettledOperation};
-use outbound::DirtyMode;
+use outbound::{DirtyMode, DurableCoverage};
 use recovery::SourceState;
 
 pub use crate::apply::{ApplyError, BulkJobId, RollbackError};
@@ -584,10 +585,12 @@ impl Slave {
     /// checkout's convergence cache so the next pump / root report immediately
     /// reconciles actual disk state.
     pub(super) fn on_commit_diverged(&mut self, checkout_id: &str, paths: &[&CanonicalPath]) {
+        let mut persisted_subtree = false;
         if let Some(checkout) = self.checkouts.get(checkout_id) {
             let ck = checkout.id.clone();
             let mut entries: Vec<(CheckoutId, CanonicalPath)> = Vec::new();
             let mut seen: HashSet<CanonicalPath> = HashSet::new();
+            let mut scan_ok = true;
             for path in paths {
                 if seen.insert((*path).clone()) {
                     entries.push((ck.clone(), (*path).clone()));
@@ -601,6 +604,7 @@ impl Slave {
                         }
                     }
                     Err(err) => {
+                        scan_ok = false;
                         log::warn!(
                             "list descendants for unresolved commit divergence {checkout_id} {}: {err}",
                             path.as_str()
@@ -608,14 +612,22 @@ impl Slave {
                     }
                 }
             }
-            if let Err(err) = self.store.mark_hashes_unverified_multi(entries) {
-                log::warn!("persist unresolved hashes on commit divergence {checkout_id}: {err}");
+            match self.store.mark_hashes_unverified_multi(entries) {
+                Ok(()) => persisted_subtree = scan_ok,
+                Err(err) => {
+                    log::warn!("persist unresolved hashes on commit divergence {checkout_id}: {err}");
+                }
             }
         }
+        let dirty_mode = if persisted_subtree {
+            DirtyMode::FORCED_SUBTREE.with_persisted(DurableCoverage::Subtree)
+        } else {
+            DirtyMode::FORCED_SUBTREE
+        };
         for path in paths {
             self.invalidate_hash_prefix(checkout_id, path);
             self.outbound
-                .mark_dirty(checkout_id, (*path).clone(), DirtyMode::FORCED_SUBTREE);
+                .mark_dirty(checkout_id, (*path).clone(), dirty_mode);
         }
         self.clear_convergence_cache(checkout_id);
     }
@@ -1471,7 +1483,7 @@ impl Slave {
                                 .unwrap_or(false);
                             if from_gone && to_is_dir {
                                 let retry_id = self.alloc_transfer_id();
-                                self.outbound.record_rename(
+                                let retry_claim = self.outbound.record_rename(
                                     retry_id,
                                     &checkout_id,
                                     from.clone(),
@@ -1486,16 +1498,28 @@ impl Slave {
                                         to_new.clone(),
                                     )),
                                 );
-                                let mut msgs = vec![ProtocolMessage::Rename {
+                                let mut batch = PlannedBatch::default();
+                                batch.push_claim(retry_claim);
+                                batch.plan.send.push(ProtocolMessage::Rename {
                                     transfer_id: retry_id,
                                     checkout_id,
                                     from: from.clone(),
                                     to: to.clone(),
                                     from_basis: new_basis,
                                     to_new: to_new.clone(),
-                                }];
-                                msgs.extend(self.pump_outbound_to_pending()?);
-                                return Ok(SlaveStep::Reply(Reply::Send(msgs)));
+                                });
+                                match self.pump_outbound_batch(None) {
+                                    Ok(pumped) => {
+                                        batch.extend_from(pumped);
+                                        let plan = batch.publish();
+                                        self.pending_hash.extend(plan.hash);
+                                        return Ok(SlaveStep::Reply(Reply::Send(plan.send)));
+                                    }
+                                    Err(err) => {
+                                        self.rollback_planned_batch(batch);
+                                        return Err(err);
+                                    }
+                                }
                             }
                         }
                     }

@@ -13688,10 +13688,10 @@ fn forced_subtree_rename_and_unchanged_rehash_batch_redb_transactions() {
                 },
             )
             .unwrap();
-        assert_eq!(
-            store.write_txn_count(),
-            1,
-            "slave note_local(Renamed) must use 1 write txn for atomic rename + 50 markers"
+        assert!(
+            store.write_txn_count() <= 2,
+            "slave note_local(Renamed) must use <= 2 write txns (Stage 2 pre-marks + atomic rename/50 destination markers), got {}",
+            store.write_txn_count()
         );
         let (transfer_id, to_new) = match &msgs[..] {
             [ProtocolMessage::Rename {
@@ -14542,6 +14542,475 @@ fn master_bad_first_before_rename_retains_rename_verification() {
                 .list_unverified_hashes(&CheckoutId::master())
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[test]
+fn slave_unpublished_delete() {
+    use std::os::unix::fs::symlink;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    a.seed_remote_file("src", P, b"old");
+    let local = a.local("src");
+    let x = local.join("x");
+    let orig_mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&x).unwrap());
+    fs::remove_file(&x).unwrap();
+
+    // Symlink loop `z -> z` causes `/src/z/y` (depth 3) to fail AFTER `/src/x`
+    // (depth 2) has already registered a provisional `Delete` claim.
+    symlink("z", local.join("z")).unwrap();
+    let err = a.plan_local_batch(
+        "src",
+        [
+            LocalEvent::Removed(p(P)),
+            LocalEvent::Changed(p("/src/z/y")),
+        ],
+    );
+    assert!(
+        err.is_err(),
+        "batch with trailing ELOOP path must fail: {err:?}"
+    );
+
+    fs::remove_file(local.join("z")).unwrap();
+    fs::write(&x, b"new").unwrap();
+    filetime::set_file_mtime(&x, orig_mtime).unwrap();
+
+    let announced = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    let rescanned = a.rescan("src").unwrap();
+    assert_eq!(
+        a.meta("src", &p(P))
+            .unwrap()
+            .expect("/src/x indexed after rollback + note_local + rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "unpublished Delete claim must roll back so recreated /src/x indexes `new`"
+    );
+    assert!(
+        announced
+            .iter()
+            .chain(rescanned.iter())
+            .any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p(P) && new.content_hash() == hash_bytes(b"new")
+            )),
+        "expected FileAnnounce for /src/x with `new`, got announced={announced:?} rescanned={rescanned:?}"
+    );
+}
+
+#[test]
+fn slave_unpublished_rename() {
+    use std::os::unix::fs::symlink;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    a.seed_remote_file("src", "/src/x", b"old");
+    let local = a.local("src");
+    let x = local.join("x");
+    let y = local.join("y");
+    let orig_mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&x).unwrap());
+    fs::rename(&x, &y).unwrap();
+    fs::write(&y, b"new").unwrap();
+    filetime::set_file_mtime(&y, orig_mtime).unwrap();
+
+    // Symlink loop `z -> z` causes `/src/z/y` to fail AFTER `Renamed(x -> y)`
+    // has already registered a provisional `Rename` claim in `drain_rename_hints`.
+    symlink("z", local.join("z")).unwrap();
+    let err = a.plan_local_batch(
+        "src",
+        [
+            LocalEvent::Renamed {
+                from: p("/src/x"),
+                to: p("/src/y"),
+            },
+            LocalEvent::Changed(p("/src/z/y")),
+        ],
+    );
+    assert!(
+        err.is_err(),
+        "batch with trailing ELOOP path after rename must fail: {err:?}"
+    );
+
+    fs::remove_file(local.join("z")).unwrap();
+    let announced = a.note_local("src", LocalEvent::Changed(p("/src/y"))).unwrap();
+    let rescanned = a.rescan("src").unwrap();
+    assert_eq!(
+        a.meta("src", &p("/src/y"))
+            .unwrap()
+            .expect("/src/y indexed after rollback + note_local + rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "unpublished Rename claim must roll back so /src/y commits same-stat `new`"
+    );
+    assert!(
+        announced
+            .iter()
+            .chain(rescanned.iter())
+            .any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/y") && new.content_hash() == hash_bytes(b"new")
+            )),
+        "expected FileAnnounce for /src/y with `new`, got announced={announced:?} rescanned={rescanned:?}"
+    );
+}
+
+#[test]
+fn slave_unpublished_announce_releases_claim_on_batch_error() {
+    use std::os::unix::fs::symlink;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    a.seed_remote_file("src", "/src/b_absent", b"gone");
+    let local = a.local("src");
+
+    // `/src/a_link` stages a synchronous symlink Announce; `/src/b_absent`
+    // flushes staged rows via `commit_staged_tracking` (promoting `/src/a_link`
+    // to a live `ClaimOp::Announce`); then `/src/z/y` (depth 3) hits ELOOP.
+    symlink("target1", local.join("a_link")).unwrap();
+    fs::remove_file(local.join("b_absent")).unwrap();
+    symlink("z", local.join("z")).unwrap();
+
+    let err = a.plan_local_batch(
+        "src",
+        [
+            LocalEvent::Changed(p("/src/a_link")),
+            LocalEvent::Removed(p("/src/b_absent")),
+            LocalEvent::Changed(p("/src/z/y")),
+        ],
+    );
+    assert!(
+        err.is_err(),
+        "batch with trailing ELOOP after flushed Announce must fail: {err:?}"
+    );
+
+    fs::remove_file(local.join("z")).unwrap();
+    fs::remove_file(local.join("a_link")).unwrap();
+    symlink("target2", local.join("a_link")).unwrap();
+
+    let emitted = a
+        .note_local("src", LocalEvent::Changed(p("/src/a_link")))
+        .unwrap();
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/a_link")
+                    && new.is_symlink()
+                    && new.content_hash() == hash_bytes(b"target2")
+        )),
+        "released Announce claim must allow immediate re-announce of retargeted symlink: {emitted:?}"
+    );
+    let indexed = a
+        .meta("src", &p("/src/a_link"))
+        .unwrap()
+        .expect("/src/a_link indexed");
+    assert!(indexed.is_symlink());
+    assert_eq!(indexed.content_hash(), hash_bytes(b"target2"));
+}
+
+#[test]
+fn slave_bad_first_retains_later_forced_event_and_rename_hints() {
+    use std::os::unix::fs::symlink;
+
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    // Case 1: Leading ELOOP dirty path `/src/a/y` BEFORE same-stat `/src/z/x`
+    // and a `Renamed` hint in the same `plan_local_batch`.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let store = RedbStorage::in_memory().unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        a.seed_remote_file("src", "/src/z/x", b"old");
+        a.seed_remote_file("src", "/src/r1", b"r1v");
+
+        let zx = local.join("z/x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&zx).unwrap());
+        fs::write(&zx, b"new").unwrap();
+        filetime::set_file_mtime(&zx, orig_mtime).unwrap();
+
+        let r1 = local.join("r1");
+        let r2 = local.join("r2");
+        let r_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&r1).unwrap());
+        fs::rename(&r1, &r2).unwrap();
+        fs::write(&r2, b"r2n").unwrap();
+        filetime::set_file_mtime(&r2, r_mtime).unwrap();
+
+        symlink("a", local.join("a")).unwrap();
+        let err = a.plan_local_batch(
+            "src",
+            [
+                LocalEvent::Changed(p("/src/a/y")),
+                LocalEvent::Changed(p("/src/z/x")),
+                LocalEvent::Renamed {
+                    from: p("/src/r1"),
+                    to: p("/src/r2"),
+                },
+            ],
+        );
+        assert!(err.is_err(), "batch with leading ELOOP must fail: {err:?}");
+        assert!(
+            store
+                .is_hash_unverified(&CheckoutId::new("src"), &p("/src/z/x"))
+                .unwrap(),
+            "Stage 2 must durably mark /src/z/x before Stage 3 hits ELOOP on /src/a/y"
+        );
+
+        fs::remove_file(local.join("a")).unwrap();
+        a.rescan("src").unwrap();
+        assert_eq!(
+            a.meta("src", &p("/src/z/x"))
+                .unwrap()
+                .expect("/src/z/x indexed after rescan")
+                .content_hash(),
+            hash_bytes(b"new"),
+            "rescan must commit same-stat `new` content for /src/z/x"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/r2"))
+                .unwrap()
+                .expect("/src/r2 indexed after rescan")
+                .content_hash(),
+            hash_bytes(b"r2n"),
+            "rescan must commit same-stat `r2n` content for /src/r2"
+        );
+    }
+
+    // Case 2: Leading ELOOP `Renamed` hint BEFORE a second valid `Renamed` hint
+    // and same-stat `Changed("/src/z/x")`: `drain_rename_hints` must preserve
+    // the remaining unprocessed rename hint instead of dropping it, and Stage 2
+    // must durably mark `/src/z/x` before `drain_rename_hints` fails.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let store = RedbStorage::in_memory().unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        a.seed_remote_file("src", "/src/z/x", b"old");
+        a.seed_remote_file("src", "/src/r1", b"keep-rename");
+
+        let zx = local.join("z/x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&zx).unwrap());
+        fs::write(&zx, b"new").unwrap();
+        filetime::set_file_mtime(&zx, orig_mtime).unwrap();
+        fs::rename(local.join("r1"), local.join("r2")).unwrap();
+
+        symlink("a", local.join("a")).unwrap();
+        let err = a.plan_local_batch(
+            "src",
+            [
+                LocalEvent::Renamed {
+                    from: p("/src/a/y"),
+                    to: p("/src/a/y2"),
+                },
+                LocalEvent::Renamed {
+                    from: p("/src/r1"),
+                    to: p("/src/r2"),
+                },
+                LocalEvent::Changed(p("/src/z/x")),
+            ],
+        );
+        assert!(
+            err.is_err(),
+            "batch with leading ELOOP rename must fail: {err:?}"
+        );
+        assert!(
+            store
+                .is_hash_unverified(&CheckoutId::new("src"), &p("/src/z/x"))
+                .unwrap(),
+            "Stage 2 must durably mark /src/z/x before leading rename hits ELOOP"
+        );
+
+        fs::remove_file(local.join("a")).unwrap();
+        // Empty local batch pumps preserved queues without adding new events.
+        let pumped = a.note_local_batch("src", std::iter::empty()).unwrap();
+        assert!(
+            pumped.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Rename { from, to, .. }
+                    if from == &p("/src/r1") && to == &p("/src/r2")
+            )),
+            "preserved unprocessed RenameHint must emit Rename on next pump: {pumped:?}"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/z/x"))
+                .unwrap()
+                .expect("/src/z/x indexed after recovery pump")
+                .content_hash(),
+            hash_bytes(b"new"),
+            "preserved /src/z/x forced edit must commit `new`"
+        );
+    }
+}
+
+#[test]
+fn blocked_subtree_rename_and_dirty_do_not_rescan_on_repeated_pumps() {
+    use arborsync_core::storage::RedbStorage;
+
+    const FILE_COUNT: usize = 50;
+    const INTERVENING_PUMPS: usize = 20;
+
+    // Part 1: Blocked dirty subtree `/src/big_moved` behind an in-flight Rename claim.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let store = RedbStorage::in_memory().unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        a.seed_remote_dir("src", "/src/big");
+        for i in 0..FILE_COUNT {
+            let path = format!("/src/big/f{i:02}");
+            let body = format!("file-{i:02}");
+            a.seed_remote_file("src", &path, body.as_bytes());
+        }
+        a.seed_remote_file("src", "/src/other", b"v0");
+
+        fs::rename(local.join("big"), local.join("big_moved")).unwrap();
+        let emitted = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/big"),
+                    to: p("/src/big_moved"),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                &emitted[..],
+                [ProtocolMessage::Rename { from, to, .. }]
+                    if from == &p("/src/big") && to == &p("/src/big_moved")
+            ),
+            "expected in-flight Rename for /src/big -> /src/big_moved, got {emitted:?}"
+        );
+
+        // Reset counters while `/src/big_moved` sits in `outbound.dirty` with
+        // `DurableCoverage::Subtree` behind the unacknowledged `Rename` claim.
+        store.reset_range_meta_calls();
+        store.reset_write_txn_count();
+
+        for i in 0..INTERVENING_PUMPS {
+            let body = format!("edit-{i:02}");
+            fs::write(local.join("other"), body.as_bytes()).unwrap();
+            let msgs = a
+                .note_local("src", LocalEvent::Changed(p("/src/other")))
+                .unwrap();
+            let (tid, node) = match &msgs[..] {
+                [ProtocolMessage::FileAnnounce { transfer_id, path, new, .. }]
+                    if path == &p("/src/other") =>
+                {
+                    (*transfer_id, file_node(new))
+                }
+                other => panic!("expected FileAnnounce for /src/other, got {other:?}"),
+            };
+            a.send(cas_accept(tid, "src", "/src/other", Some(node)));
+        }
+
+        assert_eq!(
+            store.range_meta_calls(),
+            0,
+            "blocked dirty subtree with DurableCoverage::Subtree must perform 0 range_meta scans across {INTERVENING_PUMPS} intervening edits"
+        );
+    }
+
+    // Part 2: Blocked `RenameHint` for a 50-file directory across 20 intervening pumps.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let store = RedbStorage::in_memory().unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        a.seed_remote_dir("src", "/src/dir2");
+        for i in 0..FILE_COUNT {
+            let path = format!("/src/dir2/f{i:02}");
+            let body = format!("dir2-file-{i:02}");
+            a.seed_remote_file("src", &path, body.as_bytes());
+        }
+        a.seed_remote_file("src", "/src/other", b"v0");
+
+        // Hold an in-flight `FileAnnounce` on `/src/dir2/f00` so a subtree
+        // `RenameHint` on `/src/dir2` stays blocked.
+        fs::write(local.join("dir2/f00"), b"dir2-edited").unwrap();
+        let blocker = a
+            .note_local("src", LocalEvent::Changed(p("/src/dir2/f00")))
+            .unwrap();
+        assert!(
+            matches!(
+                &blocker[..],
+                [ProtocolMessage::FileAnnounce { path, .. }] if path == &p("/src/dir2/f00")
+            ),
+            "expected in-flight FileAnnounce on /src/dir2/f00, got {blocker:?}"
+        );
+
+        fs::rename(local.join("dir2"), local.join("dir2_moved")).unwrap();
+
+        // First pump (initial ingestion): Stage 2 persists once (<= 2 range_meta calls).
+        store.reset_range_meta_calls();
+        let plan = a
+            .plan_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/dir2"),
+                    to: p("/src/dir2_moved"),
+                },
+            )
+            .unwrap();
+        assert!(
+            plan.send.is_empty() && plan.hash.is_empty(),
+            "rename of blocked directory must defer as a blocked RenameHint: {plan:?}"
+        );
+        assert!(
+            store.range_meta_calls() <= 2,
+            "initial blocked RenameHint ingestion should scan endpoints at most once, got {}",
+            store.range_meta_calls()
+        );
+
+        // Subsequent 20 intervening edits (40 pumps) must perform ZERO additional range_meta scans.
+        store.reset_range_meta_calls();
+        for i in 0..INTERVENING_PUMPS {
+            let body = format!("other-edit-{i:02}");
+            fs::write(local.join("other"), body.as_bytes()).unwrap();
+            let msgs = a
+                .note_local("src", LocalEvent::Changed(p("/src/other")))
+                .unwrap();
+            let (tid, node) = match &msgs[..] {
+                [ProtocolMessage::FileAnnounce { transfer_id, path, new, .. }]
+                    if path == &p("/src/other") =>
+                {
+                    (*transfer_id, file_node(new))
+                }
+                other => panic!("expected FileAnnounce for /src/other, got {other:?}"),
+            };
+            a.send(cas_accept(tid, "src", "/src/other", Some(node)));
+        }
+
+        assert_eq!(
+            store.range_meta_calls(),
+            0,
+            "persisted blocked RenameHint must perform 0 additional range_meta scans across {INTERVENING_PUMPS} intervening edits"
         );
     }
 }

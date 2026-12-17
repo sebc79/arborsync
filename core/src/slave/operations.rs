@@ -816,12 +816,15 @@ impl OperationRegistry {
         self.acquire_op(checkout_id, ClaimOp::Staged { path, kind })
     }
 
-    pub(super) fn record_hashing(&mut self, checkout_id: &str, path: CanonicalPath) -> bool {
+    pub(super) fn record_hashing(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+    ) -> Option<ClaimId> {
         if self.has_hashing(checkout_id, &path) {
-            return false;
+            return None;
         }
-        self.insert_claim(checkout_id, ClaimOp::Hashing { path });
-        true
+        Some(self.insert_claim(checkout_id, ClaimOp::Hashing { path }))
     }
 
     pub(super) fn has_hashing(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
@@ -969,10 +972,11 @@ impl OperationRegistry {
         checkout_id: &str,
         root: CanonicalPath,
         remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
-    ) {
-        if !remaining.is_empty() {
-            self.insert_claim(checkout_id, ClaimOp::Delete { root, remaining });
+    ) -> Option<ClaimId> {
+        if remaining.is_empty() {
+            return None;
         }
+        Some(self.insert_claim(checkout_id, ClaimOp::Delete { root, remaining }))
     }
 
     pub(super) fn record_delete_dir_retry(
@@ -1308,16 +1312,19 @@ impl OperationRegistry {
         }
     }
 
-    pub(super) fn insert_inbound_pull(&mut self, checkout_id: &str, path: CanonicalPath) -> bool {
+    pub(super) fn insert_inbound_pull(
+        &mut self,
+        checkout_id: &str,
+        path: CanonicalPath,
+    ) -> Option<ClaimId> {
         if self
             .checkouts
             .get(checkout_id)
             .is_some_and(|ck| ck.pull_to_claim.contains_key(&path))
         {
-            return false;
+            return None;
         }
-        self.insert_claim(checkout_id, ClaimOp::InboundPull { path });
-        true
+        Some(self.insert_claim(checkout_id, ClaimOp::InboundPull { path }))
     }
 
     pub(super) fn remove_inbound_pull(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {

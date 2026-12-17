@@ -17,6 +17,7 @@ use crate::protocol::ProtocolMessage;
 use crate::rules::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
 
+use super::local::PlannedBatch;
 use super::operations::LockKind;
 use super::outbound::DirtyMode;
 use super::{RemoveOutcome, Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
@@ -92,7 +93,7 @@ impl Slave {
             .expect("front checked")
             .checkout_id
             .clone();
-        let mut plan = HashPlan::default();
+        let mut batch = PlannedBatch::default();
         let mut first_err: Option<SlaveError> = None;
         for stated in done {
             let outcome = {
@@ -112,7 +113,7 @@ impl Slave {
                 Ok(Some(row)) => {
                     if first_err.is_none() {
                         match self.absorb_walked(&front_id, std::iter::once(row)) {
-                            Ok(part) => plan.append(part),
+                            Ok(part) => batch.extend_from(part),
                             Err(err) => first_err = Some(err),
                         }
                     }
@@ -126,22 +127,23 @@ impl Slave {
             }
         }
         if let Some(err) = first_err {
-            self.retire_unpublished_plan(plan);
+            self.rollback_planned_batch(batch);
             self.abort_rescan(&front_id);
             return Err(err);
         }
         if let Some(walk) = self.crawl.take_finished_rescan() {
             match self.commit_rescan(walk) {
                 Ok(msgs) => {
-                    plan.send.extend(msgs);
+                    batch.plan.send.extend(msgs);
                     self.status.rescan(None);
                 }
                 Err(err) => {
-                    self.retire_unpublished_plan(plan);
+                    self.rollback_planned_batch(batch);
                     return Err(err);
                 }
             }
         }
+        let plan = batch.publish();
         self.pending_hash.extend(plan.hash);
         for msg in &plan.send {
             self.status.outbound(None, msg);
@@ -607,24 +609,24 @@ impl Slave {
                 }
             }
         };
-        let mut plan = match self.absorb_walked(&checkout_id, newly) {
-            Ok(plan) => plan,
+        let mut batch = match self.absorb_walked(&checkout_id, newly) {
+            Ok(batch) => batch,
             Err(err) => {
                 self.abort_rescan(&checkout_id);
                 return Err(err);
             }
         };
         let Some(walk) = self.crawl.take_finished_rescan() else {
-            return Ok(plan);
+            return Ok(batch.publish());
         };
         match self.commit_rescan(walk) {
             Ok(msgs) => {
-                plan.send.extend(msgs);
+                batch.plan.send.extend(msgs);
                 self.status.rescan(None);
-                Ok(plan)
+                Ok(batch.publish())
             }
             Err(err) => {
-                self.retire_unpublished_plan(plan);
+                self.rollback_planned_batch(batch);
                 Err(err)
             }
         }
@@ -634,9 +636,9 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         newly: impl IntoIterator<Item = Walked>,
-    ) -> Result<HashPlan, SlaveError> {
+    ) -> Result<PlannedBatch, SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
-        let mut plan = HashPlan::default();
+        let mut batch = PlannedBatch::default();
         let mut unverified = VerificationBatch::default();
         let res = (|| -> Result<(), SlaveError> {
             for row in newly {
@@ -677,7 +679,7 @@ impl Slave {
                                 previous: current,
                                 generation: 0,
                             };
-                            plan.append(self.enqueue_hash(need));
+                            batch.extend_from(self.enqueue_hash(need));
                             continue;
                         }
                         let current = self.meta(checkout_id, &path)?;
@@ -687,8 +689,12 @@ impl Slave {
                             }
                             continue;
                         }
-                        let (msgs, index_updated) =
-                            self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
+                        let index_updated = self.announce_new_to_index(
+                            checkout_id,
+                            path.clone(),
+                            found.clone(),
+                            &mut batch,
+                        )?;
                         if !index_updated {
                             if found.is_dir() {
                                 unverified.clear_exact(ck.clone(), path.clone());
@@ -703,7 +709,6 @@ impl Slave {
                                 }
                             }
                         }
-                        plan.send.extend(msgs);
                     }
                     Walked::Needs(need) => {
                         if let HashKey::Checkout { id, path } = &need.key {
@@ -722,7 +727,7 @@ impl Slave {
                                 continue;
                             }
                         }
-                        plan.append(self.enqueue_hash(need));
+                        batch.extend_from(self.enqueue_hash(need));
                     }
                     Walked::Skipped(path) => {
                         unverified.mark(ck.clone(), path);
@@ -743,10 +748,10 @@ impl Slave {
                     log::warn!("persist skipped hashes on absorb_walked error: {mark_err}");
                 }
             }
-            self.retire_unpublished_plan(plan);
+            self.rollback_planned_batch(batch);
             return Err(err);
         }
-        Ok(plan)
+        Ok(batch)
     }
 
     fn commit_rescan(&mut self, walk: RescanWalk) -> Result<Vec<ProtocolMessage>, SlaveError> {
@@ -903,29 +908,33 @@ impl Slave {
             (checkout_id, parent, batch, next)
         };
         self.crawl.pop_page_if_empty();
-        let mut plan = HashPlan::default();
+        let mut planned = PlannedBatch::default();
         let res = (|| -> Result<(), SlaveError> {
             for (entry, slave_child, master_child) in batch {
-                plan.append(self.apply_dir_child(
+                self.apply_dir_child(
                     &checkout_id,
                     &parent,
                     &entry,
                     slave_child.as_ref(),
                     master_child.as_ref(),
-                )?);
+                    &mut planned,
+                )?;
             }
             if let Some(next) = next {
-                plan.send.push(next);
+                planned.plan.send.push(next);
             } else if !self.crawl.has_pages() {
-                plan.send.extend(self.maybe_emit_convergence_reports()?);
+                planned
+                    .plan
+                    .send
+                    .extend(self.maybe_emit_convergence_reports()?);
             }
             Ok(())
         })();
         if let Err(err) = res {
-            self.retire_unpublished_plan(plan);
+            self.rollback_planned_batch(planned);
             return Err(err);
         }
-        Ok(plan)
+        Ok(planned.publish())
     }
 
     fn apply_dir_child(
@@ -935,11 +944,12 @@ impl Slave {
         entry: &str,
         slave_child: Option<&DirChild>,
         master_child: Option<&DirChild>,
-    ) -> Result<HashPlan, SlaveError> {
+        batch: &mut PlannedBatch,
+    ) -> Result<(), SlaveError> {
         let child_path = join_central(path, entry)?;
         let central = self.checkout(checkout_id)?.central.clone();
         if is_reserved(&central, &child_path) {
-            return Ok(HashPlan::default());
+            return Ok(());
         }
         let policy = self.path_policy(checkout_id, &child_path);
         if policy.quarantined
@@ -947,17 +957,16 @@ impl Slave {
                 .outbound
                 .has_subtree_rename_or_delete(checkout_id, &child_path)
         {
-            return Ok(HashPlan::default());
+            return Ok(());
         }
         let authority = policy.tree_authority;
         if policy.source_shielded && authority != TreeAuthority::PushSource {
-            return Ok(HashPlan::default());
+            return Ok(());
         }
         let last_synced = self.last_synced(checkout_id, &child_path)?;
         let local_indexed = self.indexed_meta(checkout_id, &child_path)?;
         let local_meta = local_indexed.meta();
         let local_file = local_meta.map(file_node);
-        let mut plan = HashPlan::default();
         match decide_under(
             authority,
             slave_child,
@@ -966,7 +975,10 @@ impl Slave {
             local_file,
         ) {
             WalkAction::Matched => {}
-            WalkAction::Recurse => plan.send.push(dir_list_request(checkout_id, child_path)),
+            WalkAction::Recurse => batch
+                .plan
+                .send
+                .push(dir_list_request(checkout_id, child_path)),
             WalkAction::Pull => {
                 if self.crawl.rescanning(checkout_id)
                     && self.rescan_path_unindexed_or_dirty(
@@ -975,7 +987,7 @@ impl Slave {
                         &local_indexed,
                     )?
                 {
-                    return Ok(plan);
+                    return Ok(());
                 }
                 if authority == TreeAuthority::Restore {
                     self.sidecar_diverged(checkout_id, &child_path)?;
@@ -986,26 +998,36 @@ impl Slave {
                     && master_dir != slave_dir
                     && self.drop_local(checkout_id, &child_path)? == RemoveOutcome::Diverged
                 {
-                    plan.append(self.pump_outbound()?);
-                    return Ok(plan);
+                    batch.extend_from(self.pump_outbound_batch(None)?);
+                    return Ok(());
                 }
                 if master_dir {
                     match self.ensure_local_dir(checkout_id, &child_path)? {
                         EnsuredDir::Ready => {
                             self.clear_convergence_cache(checkout_id);
-                            plan.send.push(dir_list_request(checkout_id, child_path));
+                            batch
+                                .plan
+                                .send
+                                .push(dir_list_request(checkout_id, child_path));
                         }
                         EnsuredDir::Diverged => {
                             // Do NOT request children for a path that diverged from a directory;
                             // ensure_local_dir already marked it dirty for forced re-observation
                             // and cleared the convergence cache.
-                            plan.append(self.pump_outbound()?);
+                            batch.extend_from(self.pump_outbound_batch(None)?);
                         }
                     }
                 } else {
-                    self.outbound
-                        .insert_inbound_pull(checkout_id, child_path.clone());
-                    plan.send.push(dir_list_request(checkout_id, child_path));
+                    if let Some(claim_id) = self
+                        .outbound
+                        .insert_inbound_pull(checkout_id, child_path.clone())
+                    {
+                        batch.push_claim(claim_id);
+                    }
+                    batch
+                        .plan
+                        .send
+                        .push(dir_list_request(checkout_id, child_path));
                 }
             }
             WalkAction::AnnounceCreate | WalkAction::AnnounceCas => {
@@ -1014,14 +1036,17 @@ impl Slave {
                 }
                 let walk_dir = local_meta.is_some_and(FileMetadata::is_dir);
                 if walk_dir {
-                    plan.append(self.dispatch_path(
+                    batch.extend_from(self.dispatch_path(
                         checkout_id,
                         child_path.clone(),
                         DirtyMode::SINGLE_ENTRY,
                     )?);
-                    plan.send.push(dir_list_request(checkout_id, child_path));
+                    batch
+                        .plan
+                        .send
+                        .push(dir_list_request(checkout_id, child_path));
                 } else {
-                    plan.append(self.dispatch_path(
+                    batch.extend_from(self.dispatch_path(
                         checkout_id,
                         child_path,
                         DirtyMode::RECONCILE,
@@ -1030,13 +1055,13 @@ impl Slave {
             }
             WalkAction::DropLocal => {
                 if self.drop_local(checkout_id, &child_path)? == RemoveOutcome::Diverged {
-                    plan.append(self.pump_outbound()?);
+                    batch.extend_from(self.pump_outbound_batch(None)?);
                 }
                 self.clear_convergence_cache(checkout_id);
             }
             WalkAction::AuthoritativePush => {
                 let Some(epoch_id) = policy.active_source_epoch else {
-                    return Ok(plan);
+                    return Ok(());
                 };
                 let host = self.host_for(checkout_id, &child_path)?;
                 match meta::inspect_for_hash(&host, local_indexed.cache_hint())
@@ -1065,13 +1090,15 @@ impl Slave {
                             && !found.is_dir()
                         {
                             let del_id = self.alloc_transfer_id();
-                            self.register_recovery_delete(
+                            if let Some(claim_id) = self.register_recovery_delete(
                                 del_id,
                                 checkout_id,
                                 epoch_id,
                                 child_path.clone(),
-                            );
-                            plan.send.push(ProtocolMessage::RecoveryDelete {
+                            ) {
+                                batch.push_claim(claim_id);
+                            }
+                            batch.plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id: del_id,
                                 checkout_id: checkout_id.into(),
                                 epoch_id,
@@ -1080,15 +1107,17 @@ impl Slave {
                             });
                         }
                         let push_id = self.alloc_transfer_id();
-                        self.register_recovery_push(
+                        if let Some(claim_id) = self.register_recovery_push(
                             push_id,
                             checkout_id,
                             epoch_id,
                             child_path.clone(),
                             file_node(&found),
-                        );
+                        ) {
+                            batch.push_claim(claim_id);
+                        }
                         let is_dir = found.is_dir();
-                        plan.send.push(ProtocolMessage::RecoveryPush {
+                        batch.plan.send.push(ProtocolMessage::RecoveryPush {
                             transfer_id: push_id,
                             checkout_id: checkout_id.into(),
                             epoch_id,
@@ -1096,11 +1125,14 @@ impl Slave {
                             new: found,
                         });
                         if is_dir {
-                            plan.send.push(dir_list_request(checkout_id, child_path));
+                            batch
+                                .plan
+                                .send
+                                .push(dir_list_request(checkout_id, child_path));
                         }
                     }
                     Inspected::NeedHash(host) => {
-                        plan.append(self.enqueue_hash(HashNeed {
+                        batch.extend_from(self.enqueue_hash(HashNeed {
                             key: HashKey::Checkout {
                                 id: checkout_id.into(),
                                 path: child_path,
@@ -1119,13 +1151,15 @@ impl Slave {
                         }
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();
-                            self.register_recovery_delete(
+                            if let Some(claim_id) = self.register_recovery_delete(
                                 transfer_id,
                                 checkout_id,
                                 epoch_id,
                                 child_path.clone(),
-                            );
-                            plan.send.push(ProtocolMessage::RecoveryDelete {
+                            ) {
+                                batch.push_claim(claim_id);
+                            }
+                            batch.plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id,
                                 checkout_id: checkout_id.into(),
                                 epoch_id,
@@ -1141,27 +1175,29 @@ impl Slave {
             }
             WalkAction::AuthoritativeDelete => {
                 let Some(epoch_id) = policy.active_source_epoch else {
-                    return Ok(plan);
+                    return Ok(());
                 };
                 if !policy.can_emit_recovery_delete {
-                    return Ok(plan);
+                    return Ok(());
                 }
                 let host = self.host_for(checkout_id, &child_path)?;
                 if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                    plan.append(self.dispatch_path(
+                    batch.extend_from(self.dispatch_path(
                         checkout_id,
                         child_path,
                         DirtyMode::RECONCILE,
                     )?);
                 } else {
                     let transfer_id = self.alloc_transfer_id();
-                    self.register_recovery_delete(
+                    if let Some(claim_id) = self.register_recovery_delete(
                         transfer_id,
                         checkout_id,
                         epoch_id,
                         child_path.clone(),
-                    );
-                    plan.send.push(ProtocolMessage::RecoveryDelete {
+                    ) {
+                        batch.push_claim(claim_id);
+                    }
+                    batch.plan.send.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,
                         checkout_id: checkout_id.into(),
                         epoch_id,
@@ -1171,7 +1207,7 @@ impl Slave {
                 }
             }
         }
-        Ok(plan)
+        Ok(())
     }
 
     fn rescan_path_unindexed_or_dirty(

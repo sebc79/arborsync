@@ -17,6 +17,7 @@ use crate::recovery::{
 use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
+use super::operations::ClaimId;
 use super::reconcile::EnsuredDir;
 use super::{Checkout, RemoveOutcome, Reply, Slave, SlaveError};
 
@@ -562,15 +563,21 @@ impl Slave {
         epoch_id: EpochId,
         path: CanonicalPath,
         expected_node: FileNode,
-    ) {
+    ) -> Option<ClaimId> {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
             if let Some((_, active)) = checkout.source_state.active_epoch() {
                 debug_assert_eq!(active.id, epoch_id);
                 checkout.last_reported_convergence.clear();
-                self.outbound
-                    .record_recovery_push(id, checkout_id, epoch_id, path, expected_node);
+                return Some(self.outbound.record_recovery_push(
+                    id,
+                    checkout_id,
+                    epoch_id,
+                    path,
+                    expected_node,
+                ));
             }
         }
+        None
     }
 
     pub(super) fn register_recovery_delete(
@@ -579,15 +586,18 @@ impl Slave {
         checkout_id: &str,
         epoch_id: EpochId,
         path: CanonicalPath,
-    ) {
+    ) -> Option<ClaimId> {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
             if let Some((_, active)) = checkout.source_state.active_epoch() {
                 debug_assert_eq!(active.id, epoch_id);
                 checkout.last_reported_convergence.clear();
-                self.outbound
-                    .record_recovery_delete(id, checkout_id, epoch_id, path);
+                return Some(
+                    self.outbound
+                        .record_recovery_delete(id, checkout_id, epoch_id, path),
+                );
             }
         }
+        None
     }
 
     pub(super) fn on_recovery_state(
