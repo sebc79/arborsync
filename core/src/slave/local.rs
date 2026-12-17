@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::crawl::RescanEntry;
-use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
+use crate::hashing::{HashDone, HashKey, HashNeed, HashPlan, VerifiedHash};
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
@@ -58,6 +58,7 @@ impl Slave {
         let mut staged = Vec::new();
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
         let mut dirs_to_scan: Vec<(String, CanonicalPath)> = Vec::new();
+        let mut dirs_to_scan_seen: HashSet<(String, CanonicalPath)> = HashSet::new();
         let res = (|| -> Result<(), SlaveError> {
             for done in dones {
                 if done.generation != 0 {
@@ -79,50 +80,45 @@ impl Slave {
                     continue;
                 }
                 let key = (id.clone(), path.clone());
-                match &done.outcome {
-                    HashOutcome::File(found) => {
+                let host = self.host_for(&id, &path)?;
+                let verified = done.verify_at(&host).map_err(SlaveError::io(&host))?;
+                match verified {
+                    VerifiedHash::Rediscover => {
+                        self.finish_rescan_hash(&id, &path, None);
+                        self.outbound
+                            .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
+                    }
+                    VerifiedHash::Unresolved { io_error } => {
+                        self.finish_rescan_hash(&id, &path, None);
+                        if let Some(kind) = io_error {
+                            log::warn!("hash {}: {kind}", path.as_str());
+                        }
+                    }
+                    VerifiedHash::Present(found) => {
                         if let Some(already) = staged_paths.get(&key) {
                             self.finish_rescan_hash(&id, &path, None);
-                            if already != found {
+                            if already != &found {
                                 self.outbound
                                     .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
+                            } else if found.is_dir() && dirs_to_scan_seen.insert(key) {
+                                dirs_to_scan.push((id, path));
                             }
                             continue;
                         }
-                    }
-                    HashOutcome::Absent => {
-                        if staged_paths.contains_key(&key) {
-                            self.finish_rescan_hash(&id, &path, None);
+                        if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
                             self.outbound
-                                .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
+                                .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
+                            self.finish_rescan_hash(&id, &path, None);
                             continue;
                         }
-                    }
-                    HashOutcome::Skipped | HashOutcome::Io(_) => {}
-                }
-                if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
-                    self.outbound
-                        .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
-                    self.finish_rescan_hash(&id, &path, None);
-                    continue;
-                }
-                match &done.outcome {
-                    HashOutcome::File(found) => {
-                        let host = self.host_for(&id, &path)?;
-                        if !done
-                            .is_fresh_for_file(&host, found)
-                            .map_err(SlaveError::io(&host))?
-                        {
-                            self.finish_rescan_hash(&id, &path, None);
-                            self.outbound
-                                .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
-                            continue;
-                        }
-                        let found = found.clone();
+                        let is_dir = found.is_dir();
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() != done.previous.as_ref() {
                             if current.as_ref() == Some(&found) {
                                 self.finish_rescan_hash(&id, &path, Some((found, current)));
+                                if is_dir && dirs_to_scan_seen.insert(key) {
+                                    dirs_to_scan.push((id, path));
+                                }
                                 continue;
                             }
                             self.finish_rescan_hash(&id, &path, None);
@@ -130,7 +126,6 @@ impl Slave {
                                 .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
                             continue;
                         }
-                        let is_dir = found.is_dir();
                         let staged_row = self.stage_announce(&id, path.clone(), found.clone())?;
                         let expected = match &staged_row {
                             Some(row) if row.update_index => Some(found.clone()),
@@ -143,29 +138,34 @@ impl Slave {
                                 .acquire_staged(&id, row.path.clone(), row.found.kind())
                                 .expect("hashed path already checked unblocked");
                             row.claim_id = Some(claim_id);
-                            staged_paths.insert(key, found);
+                            staged_paths.insert(key.clone(), found);
                             staged.push(row);
                         }
-                        if is_dir {
+                        if is_dir && dirs_to_scan_seen.insert(key) {
                             dirs_to_scan.push((id, path));
                         }
                     }
-                    HashOutcome::Absent => {
+                    VerifiedHash::Absent => {
+                        if staged_paths.contains_key(&key) {
+                            self.finish_rescan_hash(&id, &path, None);
+                            self.outbound
+                                .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
+                            continue;
+                        }
+                        if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
+                            self.outbound
+                                .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
+                            self.finish_rescan_hash(&id, &path, None);
+                            continue;
+                        }
                         self.finish_rescan_hash(&id, &path, None);
-                        let host = self.host_for(&id, &path)?;
-                        let present = meta::still_present(&host).map_err(SlaveError::io(&host))?;
                         let current = self.meta(&id, &path)?;
-                        if !present && current.as_ref() == done.previous.as_ref() {
+                        if current.as_ref() == done.previous.as_ref() {
                             out.extend(self.note_removed(&id, &path)?);
                         } else {
                             self.outbound
                                 .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
                         }
-                    }
-                    HashOutcome::Skipped => self.finish_rescan_hash(&id, &path, None),
-                    HashOutcome::Io(kind) => {
-                        self.finish_rescan_hash(&id, &path, None);
-                        log::warn!("hash {}: {kind}", path.as_str());
                     }
                 }
             }

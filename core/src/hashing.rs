@@ -40,7 +40,6 @@ pub enum HashOutcome {
 
 /// Exhaustive live-disk freshness classification for a completed [`HashDone`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Wired into slave and master actors in Slice 2.
 pub(crate) enum VerifiedHash {
     Present(FileMetadata),
     Absent,
@@ -87,7 +86,6 @@ impl HashNeed {
 }
 
 impl HashDone {
-    #[allow(dead_code)] // Wired into slave and master actors in Slice 2.
     pub(crate) fn verify_at(&self, host: &Path) -> io::Result<VerifiedHash> {
         match &self.outcome {
             HashOutcome::File(found) => match &self.snapshot {
@@ -142,22 +140,19 @@ impl HashDone {
                     Some(snap) if !snap.still_same_failing_entry(&md) => {
                         Ok(VerifiedHash::Rediscover)
                     }
+                    None if matches!(
+                        meta::entry_kind(&md),
+                        Some(meta::EntryKind::Dir | meta::EntryKind::Symlink)
+                    ) =>
+                    {
+                        Ok(VerifiedHash::Rediscover)
+                    }
                     _ => Ok(VerifiedHash::Unresolved {
                         io_error: Some(*kind),
                     }),
                 },
             },
         }
-    }
-
-    pub(crate) fn is_fresh_for_file(
-        &self,
-        host: &Path,
-        found: &FileMetadata,
-    ) -> io::Result<bool> {
-        self.snapshot
-            .as_ref()
-            .map_or(Ok(true), |snapshot| snapshot.verify_fresh(host, found))
     }
 }
 
@@ -262,6 +257,43 @@ mod tests {
         fs::remove_file(&io_file).unwrap();
         assert_eq!(
             io_done.verify_at(&io_file).unwrap(),
+            VerifiedHash::Rediscover
+        );
+
+        // 3b. HashOutcome::Io without snapshot (e.g. panicked worker): regular
+        // file stays Unresolved so a panicking worker cannot spin, while
+        // synchronously inspected dir/symlink replacements or deletion return
+        // Rediscover.
+        let io_nosnap_file = dir.path().join("nosnap");
+        fs::write(&io_nosnap_file, b"reg").unwrap();
+        let io_nosnap_done = HashDone {
+            key: HashKey::Central(CanonicalPath::parse("/nosnap").unwrap()),
+            previous: None,
+            generation: 1,
+            outcome: HashOutcome::Io(io::ErrorKind::Other),
+            snapshot: None,
+        };
+        assert_eq!(
+            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
+            VerifiedHash::Unresolved {
+                io_error: Some(io::ErrorKind::Other),
+            }
+        );
+        fs::remove_file(&io_nosnap_file).unwrap();
+        fs::create_dir(&io_nosnap_file).unwrap();
+        assert_eq!(
+            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
+            VerifiedHash::Rediscover
+        );
+        fs::remove_dir(&io_nosnap_file).unwrap();
+        std::os::unix::fs::symlink("target", &io_nosnap_file).unwrap();
+        assert_eq!(
+            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
+            VerifiedHash::Rediscover
+        );
+        fs::remove_file(&io_nosnap_file).unwrap();
+        assert_eq!(
+            io_nosnap_done.verify_at(&io_nosnap_file).unwrap(),
             VerifiedHash::Rediscover
         );
 

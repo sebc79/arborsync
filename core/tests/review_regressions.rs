@@ -11100,3 +11100,710 @@ fn indexed_dir_rename_rejected_at_to_undoes_and_reconciles_descendants_at_from()
         );
     }
 }
+
+#[test]
+fn skipped_then_replaced() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use arborsync_core::hashing::HashOutcome;
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let job = plan.hash.into_iter().next().unwrap();
+    a.start_hashed(&job.key);
+
+    // Replace with a FIFO before the worker inspects the path -> HashOutcome::Skipped.
+    fs::remove_file(&host_x).unwrap();
+    let c_fifo = CString::new(host_x.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+    let done = job.run();
+    assert!(matches!(done.outcome, HashOutcome::Skipped));
+
+    // Replace the FIFO with a regular file containing `newer` before rescan/commit.
+    fs::remove_file(&host_x).unwrap();
+    fs::write(&host_x, b"newer").unwrap();
+
+    let partial = a.rescan("src").unwrap();
+    assert!(
+        a.crawl_pending(),
+        "rescan must remain pending while held hash owns /src/x"
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "rescan must not emit RootReport while held hash is pending: {partial:?}"
+    );
+
+    let committed = a.commit_hashed_batch([done]).unwrap();
+    assert!(
+        a.crawl_pending(),
+        "Skipped HashDone replaced by regular file must rediscover and keep rescan pending"
+    );
+    assert!(
+        !committed
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "rediscovered Skipped HashDone must not prematurely finish rescan: {committed:?}"
+    );
+
+    let mut emitted = committed;
+    emitted.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"newer"));
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"newer")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for newer regular file: {emitted:?}"
+    );
+    let expected_root = dir_node(&[dir_file("x", &indexed)]);
+    let stale_root = dir_node(&[dir_file("x", &old)]);
+    assert_ne!(expected_root, stale_root);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "emitted RootReport must reflect newer content: {emitted:?}"
+    );
+}
+
+#[test]
+fn master_same_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use arborsync_core::hashing::HashOutcome;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let _ = m.poll(ALICE);
+
+    m.seed_dir(ALICE, "src", P);
+    let old_gone = m.seed_file(ALICE, "src", "/src/x/gone", b"gone");
+    let _ = m.poll(ALICE);
+
+    let md = m.meta(&p(P)).unwrap().expect("/src/x dir indexed");
+    assert!(md.is_dir());
+
+    let root = s.central_root();
+    let host_x = root.join("src/x");
+    fs::rename(&host_x, root.join("src/x-aside")).unwrap();
+    fs::write(&host_x, b"tmp").unwrap();
+
+    let plan = m.plan_local(LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let job = plan.hash.into_iter().next().unwrap();
+    m.start_hashed(&job.key);
+
+    // Replace tmp file with a new directory containing `/src/x/new` and exact
+    // same mode + mtime as the indexed directory `md`.
+    fs::remove_file(&host_x).unwrap();
+    fs::create_dir(&host_x).unwrap();
+    fs::write(host_x.join("new"), b"new").unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(md.mode() & 0o7777)).unwrap();
+    set_mtime_ns(&host_x, md.mtime_ns());
+
+    let done = job.run();
+    assert!(
+        matches!(&done.outcome, HashOutcome::File(found) if found == &md),
+        "expected worker to observe directory matching indexed md, got {:?}",
+        done.outcome
+    );
+
+    let follow = m.commit_hashed(done).unwrap();
+    assert_eq!(
+        follow.hash.len(),
+        1,
+        "matching directory outcome must still schedule descendant scan for /src/x/new"
+    );
+    let mut jobs = follow.hash;
+    while !jobs.is_empty() {
+        let dones: Vec<_> = jobs
+            .into_iter()
+            .map(|n| {
+                m.start_hashed(&n.key);
+                n.run()
+            })
+            .collect();
+        jobs = m.commit_hashed_batch(dones).unwrap().hash;
+    }
+
+    assert_eq!(
+        m.meta(&p("/src/x/gone")).unwrap(),
+        None,
+        "vanished /src/x/gone must be removed from master index"
+    );
+    assert_eq!(
+        m.meta(&p("/src/x/new"))
+            .unwrap()
+            .expect("/src/x/new indexed")
+            .content_hash(),
+        hash_bytes(b"new")
+    );
+    let msgs = m.poll(ALICE);
+    assert!(
+        msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { path, basis, .. }
+                if path == &p("/src/x/gone") && *basis == file_node(&old_gone)
+        )),
+        "expected Delete fanout for /src/x/gone: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/x/new") && new.content_hash() == hash_bytes(b"new")
+        )),
+        "expected FileAnnounce fanout for /src/x/new: {msgs:?}"
+    );
+}
+
+#[test]
+fn dir_mtime() {
+    use arborsync_core::hashing::HashOutcome;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let job = plan.hash.into_iter().next().unwrap();
+    a.start_hashed(&job.key);
+
+    fs::remove_file(&host_x).unwrap();
+    fs::create_dir(&host_x).unwrap();
+    let done = job.run();
+    assert!(matches!(&done.outcome, HashOutcome::File(f) if f.is_dir()));
+
+    filetime::set_file_mtime(&host_x, filetime::FileTime::from_unix_time(123456, 0)).unwrap();
+
+    let partial = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+    );
+
+    let mut emitted = a.commit_hashed_batch([done]).unwrap();
+    emitted.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert!(indexed.is_dir());
+    assert_eq!(indexed.mtime_ns(), 123_456_000_000_000);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.is_dir()
+                    && new.mtime_ns() == 123_456_000_000_000
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce with updated dir mtime 123456s: {emitted:?}"
+    );
+    assert!(
+        !emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.mtime_ns() != 123_456_000_000_000
+        )),
+        "stale dir mtime must never be announced: {emitted:?}"
+    );
+}
+
+#[test]
+fn slave_same_dir_reconciles_descendants_even_when_dir_meta_matches() {
+    use std::os::unix::fs::PermissionsExt;
+    use arborsync_core::hashing::HashOutcome;
+    use arborsync_core::merkle::dir_node;
+
+    // 1. Steady-state (no active rescan): replaced dir matching indexed mode &
+    // mtime still removes vanished `/src/x/gone` and indexes/announces `/src/x/new`.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        a.seed_remote_dir("src", P);
+        let old_gone = a.seed_remote_file("src", "/src/x/gone", b"gone");
+
+        let md = a.meta("src", &p(P)).unwrap().expect("/src/x dir indexed");
+        assert!(md.is_dir());
+
+        let local = a.local("src");
+        let host_x = local.join("x");
+        fs::rename(&host_x, local.join("x-aside")).unwrap();
+        fs::write(&host_x, b"tmp").unwrap();
+
+        let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+        assert_eq!(plan.hash.len(), 1);
+        let job = plan.hash.into_iter().next().unwrap();
+        a.start_hashed(&job.key);
+
+        fs::remove_file(&host_x).unwrap();
+        fs::create_dir(&host_x).unwrap();
+        fs::write(host_x.join("new"), b"new").unwrap();
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(md.mode() & 0o7777)).unwrap();
+        set_mtime_ns(&host_x, md.mtime_ns());
+
+        let done = job.run();
+        assert!(matches!(&done.outcome, HashOutcome::File(found) if found == &md));
+
+        let mut out = a.commit_hashed_batch([done]).unwrap();
+        out.extend(a.drain_hashes().unwrap());
+
+        assert_eq!(a.meta("src", &p("/src/x/gone")).unwrap(), None);
+        assert_eq!(
+            a.meta("src", &p("/src/x/new"))
+                .unwrap()
+                .expect("/src/x/new indexed")
+                .content_hash(),
+            hash_bytes(b"new")
+        );
+        assert!(
+            out.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p("/src/x/gone") && *basis == file_node(&old_gone)
+            )),
+            "expected Delete for /src/x/gone: {out:?}"
+        );
+        assert!(
+            out.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/x/new") && new.content_hash() == hash_bytes(b"new")
+            )),
+            "expected FileAnnounce for /src/x/new: {out:?}"
+        );
+    }
+
+    // 2. During an active rescan: replaced dir matching indexed mode & mtime
+    // still reconciles `/src/x/gone` and `/src/x/new` before emitting RootReport.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        a.seed_remote_dir("src", P);
+        let old_gone = a.seed_remote_file("src", "/src/x/gone", b"gone");
+
+        let md = a.meta("src", &p(P)).unwrap().expect("/src/x dir indexed");
+        assert!(md.is_dir());
+
+        let local = a.local("src");
+        let host_x = local.join("x");
+        fs::rename(&host_x, local.join("x-aside")).unwrap();
+        fs::write(&host_x, b"tmp").unwrap();
+
+        let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+        assert_eq!(plan.hash.len(), 1);
+        let job = plan.hash.into_iter().next().unwrap();
+        a.start_hashed(&job.key);
+
+        fs::remove_file(&host_x).unwrap();
+        fs::create_dir(&host_x).unwrap();
+        fs::write(host_x.join("new"), b"new").unwrap();
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(md.mode() & 0o7777)).unwrap();
+        set_mtime_ns(&host_x, md.mtime_ns());
+
+        // Clean up the renamed-aside directory so only `/src/x` exists under `/src`.
+        fs::remove_dir_all(local.join("x-aside")).unwrap();
+
+        let done = job.run();
+        assert!(matches!(&done.outcome, HashOutcome::File(found) if found == &md));
+
+        let partial = a.rescan("src").unwrap();
+        assert!(a.crawl_pending());
+        assert!(
+            !partial
+                .iter()
+                .any(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+        );
+
+        let mut out = a.commit_hashed_batch([done]).unwrap();
+        out.extend(a.finish_crawl().unwrap());
+        assert!(!a.crawl_pending());
+
+        assert_eq!(a.meta("src", &p("/src/x/gone")).unwrap(), None);
+        let new_meta = a
+            .meta("src", &p("/src/x/new"))
+            .unwrap()
+            .expect("/src/x/new indexed");
+        assert_eq!(new_meta.content_hash(), hash_bytes(b"new"));
+        assert!(
+            out.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p("/src/x/gone") && *basis == file_node(&old_gone)
+            )),
+            "expected Delete for /src/x/gone during rescan: {out:?}"
+        );
+        assert!(
+            out.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/x/new") && new.content_hash() == hash_bytes(b"new")
+            )),
+            "expected FileAnnounce for /src/x/new during rescan: {out:?}"
+        );
+        let expected_root = dir_node(&[dir_child_dir("x", dir_node(&[dir_file("new", &new_meta)]))]);
+        assert!(
+            out.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::RootReport { checkout_id, path, root }
+                    if checkout_id == "src"
+                        && path == &p("/src")
+                        && root.as_bytes() == expected_root.as_bytes()
+            )),
+            "RootReport must reflect /src/x/new without /src/x/gone: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn master_skipped_then_replaced_and_master_dir_mtime() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use arborsync_core::hashing::HashOutcome;
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let _ = m.poll(ALICE);
+    let root = s.central_root();
+
+    // (a) Master skipped_then_replaced: FIFO -> regular file `newer`.
+    let old = m.seed_file(ALICE, "src", P, b"old");
+    let _ = m.poll(ALICE);
+    let host_x = root.join("src/x");
+
+    let job = m
+        .plan_local(LocalEvent::Changed(p(P)))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&job.key);
+
+    fs::remove_file(&host_x).unwrap();
+    let c_fifo = CString::new(host_x.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+    let done = job.run();
+    assert!(matches!(done.outcome, HashOutcome::Skipped));
+
+    fs::remove_file(&host_x).unwrap();
+    fs::write(&host_x, b"newer").unwrap();
+
+    let follow = m.commit_hashed(done).unwrap();
+    assert_eq!(follow.hash.len(), 1);
+    let dones: Vec<_> = follow
+        .hash
+        .into_iter()
+        .map(|n| {
+            m.start_hashed(&n.key);
+            n.run()
+        })
+        .collect();
+    assert!(m.commit_hashed_batch(dones).unwrap().hash.is_empty());
+
+    assert_eq!(
+        m.meta(&p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"newer")
+    );
+    let msgs_x = m.poll(ALICE);
+    assert!(
+        msgs_x.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"newer")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for newer file on Master: {msgs_x:?}"
+    );
+
+    // (b) Master dir_mtime: dir mtime changed after `job.run()` -> commits 123456s.
+    let old_y = m.seed_file(ALICE, "src", "/src/y", b"old2");
+    let _ = m.poll(ALICE);
+    let host_y = root.join("src/y");
+
+    let job_y = m
+        .plan_local(LocalEvent::Changed(p("/src/y")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&job_y.key);
+
+    fs::remove_file(&host_y).unwrap();
+    fs::create_dir(&host_y).unwrap();
+    let done_y = job_y.run();
+    assert!(matches!(&done_y.outcome, HashOutcome::File(f) if f.is_dir()));
+
+    filetime::set_file_mtime(&host_y, filetime::FileTime::from_unix_time(123456, 0)).unwrap();
+
+    let follow_y = m.commit_hashed(done_y).unwrap();
+    assert!(follow_y.hash.is_empty());
+
+    let y_meta = m.meta(&p("/src/y")).unwrap().expect("/src/y indexed");
+    assert!(y_meta.is_dir());
+    assert_eq!(y_meta.mtime_ns(), 123_456_000_000_000);
+    let msgs_y = m.poll(ALICE);
+    assert!(
+        msgs_y.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/y")
+                    && new.is_dir()
+                    && new.mtime_ns() == 123_456_000_000_000
+                    && *basis == Some(file_node(&old_y))
+        )),
+        "expected Dir FileAnnounce with 123456s mtime on Master: {msgs_y:?}"
+    );
+    assert!(
+        !msgs_y.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/y") && new.mtime_ns() != 123_456_000_000_000
+        )),
+        "stale dir mtime must never be fanned out on Master: {msgs_y:?}"
+    );
+}
+
+#[test]
+fn chmod_000_skipped_terminates_rescan_without_loop_then_recovers_on_chmod_644() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use arborsync_core::hashing::HashOutcome;
+    use arborsync_core::merkle::dir_node;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+    let _guard = RestoreMode(host_x.clone());
+
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // 1. Persistently unreadable regular file -> Unresolved -> rescan finishes without looping.
+    let job1 = a
+        .plan_local("src", LocalEvent::Changed(p(P)))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    a.start_hashed(&job1.key);
+    let done1 = job1.run();
+    assert!(matches!(done1.outcome, HashOutcome::Skipped));
+    assert!(done1.snapshot.is_some());
+
+    let _partial1 = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+
+    let mut emitted1 = a.commit_hashed_batch([done1]).unwrap();
+    assert!(
+        a.take_hash_jobs().is_empty(),
+        "persistently chmod 000 file must not enqueue a retry loop"
+    );
+    emitted1.extend(a.finish_crawl().unwrap());
+    assert!(
+        !a.crawl_pending(),
+        "rescan must terminate cleanly on persistently unreadable file"
+    );
+    assert!(
+        emitted1.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, .. }
+                if checkout_id == "src" && path == &p("/src")
+        )),
+        "expected RootReport after rescan termination: {emitted1:?}"
+    );
+
+    // 2. chmod 644 + edit to `newer` before delivering Skipped HashDone -> Rediscover -> commits `newer`.
+    let job2 = a
+        .plan_local("src", LocalEvent::Changed(p(P)))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    a.start_hashed(&job2.key);
+    let done2 = job2.run();
+    assert!(matches!(done2.outcome, HashOutcome::Skipped));
+    assert!(done2.snapshot.is_some());
+
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&host_x, b"newer").unwrap();
+
+    let partial2 = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+    assert!(
+        !partial2
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+    );
+
+    let committed2 = a.commit_hashed_batch([done2]).unwrap();
+    assert!(
+        a.crawl_pending(),
+        "chmod 644 + edit before Skipped delivery must rediscover and keep rescan pending"
+    );
+    let mut emitted2 = committed2;
+    emitted2.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"newer"));
+    assert!(
+        emitted2.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"newer")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for newer content after chmod 644 recovery: {emitted2:?}"
+    );
+    let expected_root = dir_node(&[dir_file("x", &indexed)]);
+    assert!(
+        emitted2.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "expected RootReport reflecting newer content: {emitted2:?}"
+    );
+}
+
+#[test]
+fn delayed_racy_ctime_large_file_triggers_single_rehash_and_commits_fresh() {
+    use arborsync_core::hashing::HashOutcome;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let body = vec![b'a'; 70 * 1024];
+
+    // 1. Inspect explicit pending_hash queue count == 1 after delayed delivery
+    //    past the 20ms coarse-ctime guard, then verify single rehash commits cleanly.
+    let host1 = a.local("src").join("big1");
+    fs::write(&host1, &body).unwrap();
+    let job1 = a
+        .plan_local("src", LocalEvent::Changed(p("/src/big1")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    a.start_hashed(&job1.key);
+    let done1 = job1.run();
+    assert!(matches!(done1.outcome, HashOutcome::File(_)));
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let out1 = a.commit_hashed_batch([done1]).unwrap();
+    assert!(
+        out1.is_empty(),
+        "delayed racy-ctime large file must rediscover rather than commit immediately: {out1:?}"
+    );
+    assert_eq!(a.meta("src", &p("/src/big1")).unwrap(), None);
+
+    let follow_jobs = a.take_hash_jobs();
+    assert_eq!(
+        follow_jobs.len(),
+        1,
+        "delayed racy-ctime large file must enqueue exactly one follow-up forced rehash"
+    );
+    let job1_retry = follow_jobs.into_iter().next().unwrap();
+    a.start_hashed(&job1_retry.key);
+    let done1_retry = job1_retry.run();
+    let out1_retry = a.commit_hashed_batch([done1_retry]).unwrap();
+    assert!(
+        a.take_hash_jobs().is_empty(),
+        "follow-up rehash past coarse tick must commit cleanly with zero further rehashes"
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/big1"))
+            .unwrap()
+            .expect("/src/big1 indexed")
+            .content_hash(),
+        hash_bytes(&body)
+    );
+    assert!(
+        matches!(
+            &out1_retry[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p("/src/big1") && new.content_hash() == hash_bytes(&body)
+        ),
+        "expected single FileAnnounce after follow-up rehash: {out1_retry:?}"
+    );
+
+    // 2. Verify `drain_hashes()` end-to-end commits cleanly on a second 70 KiB file.
+    let host2 = a.local("src").join("big2");
+    fs::write(&host2, &body).unwrap();
+    let job2 = a
+        .plan_local("src", LocalEvent::Changed(p("/src/big2")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    a.start_hashed(&job2.key);
+    let done2 = job2.run();
+    assert!(matches!(done2.outcome, HashOutcome::File(_)));
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let out2 = a.commit_hashed_batch([done2]).unwrap();
+    assert!(out2.is_empty());
+    let drained = a.drain_hashes().unwrap();
+    assert!(a.take_hash_jobs().is_empty());
+    assert_eq!(
+        a.meta("src", &p("/src/big2"))
+            .unwrap()
+            .expect("/src/big2 indexed")
+            .content_hash(),
+        hash_bytes(&body)
+    );
+    assert!(
+        matches!(
+            &drained[..],
+            [ProtocolMessage::FileAnnounce { path, new, .. }]
+                if path == &p("/src/big2") && new.content_hash() == hash_bytes(&body)
+        ),
+        "expected drain_hashes() to commit cleanly in one pass: {drained:?}"
+    );
+}

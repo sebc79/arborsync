@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
+use crate::hashing::{HashDone, HashKey, HashNeed, HashPlan, VerifiedHash};
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Inspected, PathPresence};
@@ -111,6 +111,7 @@ impl Master {
         let mut recheck: Vec<CanonicalPath> = Vec::new();
         let mut recheck_seen: HashSet<CanonicalPath> = HashSet::new();
         let mut dirs_to_scan: Vec<CanonicalPath> = Vec::new();
+        let mut dirs_to_scan_seen: HashSet<CanonicalPath> = HashSet::new();
 
         for done in dones {
             if done.generation != 0 {
@@ -134,21 +135,25 @@ impl Master {
                 }
                 continue;
             }
-            match &done.outcome {
-                HashOutcome::File(found) => {
-                    let host = canonical_to_host(&self.central_root, &path);
-                    if !done
-                        .is_fresh_for_file(&host, found)
-                        .map_err(MasterError::io(&host))?
-                    {
-                        if recheck_seen.insert(path.clone()) {
-                            recheck.push(path);
-                        }
-                        continue;
+            let host = canonical_to_host(&self.central_root, &path);
+            match done.verify_at(&host).map_err(MasterError::io(&host))? {
+                VerifiedHash::Rediscover => {
+                    if recheck_seen.insert(path.clone()) {
+                        recheck.push(path);
                     }
-                    let found = found.clone();
+                }
+                VerifiedHash::Unresolved { io_error } => {
+                    if let Some(kind) = io_error {
+                        log::warn!("hash {}: {kind}", path.as_str());
+                    }
+                }
+                VerifiedHash::Present(found) => {
+                    let is_dir = found.is_dir();
                     let current = self.meta(&path)?;
                     if current.as_ref() == Some(&found) {
+                        if is_dir && dirs_to_scan_seen.insert(path.clone()) {
+                            dirs_to_scan.push(path);
+                        }
                         continue;
                     }
                     if current.as_ref() != done.previous.as_ref() {
@@ -157,7 +162,7 @@ impl Master {
                         }
                         continue;
                     }
-                    if found.is_dir() {
+                    if is_dir && dirs_to_scan_seen.insert(path.clone()) {
                         dirs_to_scan.push(path.clone());
                     }
                     staged_paths.insert(path.clone());
@@ -167,14 +172,12 @@ impl Master {
                         previous: current,
                     });
                 }
-                HashOutcome::Absent => {
+                VerifiedHash::Absent => {
                     if path.as_str() == "/" || path.has_reserved_root_name() {
                         continue;
                     }
                     let current = self.meta(&path)?;
-                    let host = canonical_to_host(&self.central_root, &path);
-                    let present = meta::still_present(&host).map_err(MasterError::io(&host))?;
-                    if present || current.as_ref() != done.previous.as_ref() {
+                    if current.as_ref() != done.previous.as_ref() {
                         if recheck_seen.insert(path.clone()) {
                             recheck.push(path);
                         }
@@ -189,10 +192,6 @@ impl Master {
                         new: None,
                         previous: Some(previous),
                     });
-                }
-                HashOutcome::Skipped => {}
-                HashOutcome::Io(kind) => {
-                    log::warn!("hash {}: {kind}", path.as_str());
                 }
             }
         }
