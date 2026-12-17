@@ -2,20 +2,21 @@ use arborsync_core::hash::{ContentHash, DirNode, FileNode};
 use arborsync_core::meta::FileMetadata;
 use arborsync_core::path::{CanonicalPath, EntryName};
 use arborsync_core::protocol::{
-    BulkEncoding, BulkHeader, CheckoutRef, DirEntry, Envelope, FrameError, MAX_CONTROL_FRAME,
-    OperationId, PROTOCOL_PREAMBLE, PROTOCOL_VERSION, ProtocolMessage, TransferFailure, TransferId,
-    TransferOutcome, TransferResult, decode_bulk, decode_bulk_header, decode_control, encode_bulk,
-    encode_bulk_chunks, encode_bulk_owned, encode_control, page_dir_list,
+    BulkEncoding, BulkHeader, CheckoutRef, DirEntry, Envelope, FrameError, JournalPosition,
+    MAX_CONTROL_FRAME, OperationId, PROTOCOL_PREAMBLE, PROTOCOL_VERSION, ProtocolMessage,
+    TransferFailure, TransferId, TransferOutcome, TransferResult, decode_bulk, decode_bulk_header,
+    decode_control, encode_bulk, encode_bulk_chunks, encode_bulk_owned, encode_control,
+    page_dir_list,
 };
 use arborsync_core::test_support::{name, p};
 
 #[test]
-fn preamble_is_ascii_arborsync_v3() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v3");
+fn preamble_is_ascii_arborsync_v4() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v4");
 }
 
 #[test]
-fn encode_is_length_prefixed_envelope_version_3() {
+fn encode_is_length_prefixed_envelope_version_4() {
     let msg = ProtocolMessage::Disconnect {
         reason: "bye".into(),
     };
@@ -235,7 +236,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_three() {
+fn envelope_version_constant_is_four() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -243,7 +244,7 @@ fn envelope_version_constant_is_three() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 3);
+    assert_eq!(env.version, 4);
 }
 
 #[test]
@@ -284,7 +285,7 @@ fn decode_accepts_a_tight_control_frame() {
 #[test]
 fn decode_rejects_unsupported_envelope_version() {
     let env = Envelope {
-        version: 4,
+        version: 5,
         msg: ProtocolMessage::Disconnect { reason: "x".into() },
     };
     let payload = bincode::serde::encode_to_vec(&env, bincode::config::standard()).unwrap();
@@ -292,26 +293,26 @@ fn decode_rejects_unsupported_envelope_version() {
     frame.extend_from_slice(&payload);
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(4)
+        FrameError::UnsupportedVersion(5)
     );
 }
 
 #[test]
-fn decode_rejects_unknown_v4_variant_as_unsupported_version() {
-    let mut payload = bincode::serde::encode_to_vec(4u16, bincode::config::standard()).unwrap();
+fn decode_rejects_unknown_v5_variant_as_unsupported_version() {
+    let mut payload = bincode::serde::encode_to_vec(5u16, bincode::config::standard()).unwrap();
     payload.extend(bincode::serde::encode_to_vec(25u32, bincode::config::standard()).unwrap());
     let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
 
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(4)
+        FrameError::UnsupportedVersion(5)
     );
 }
 
 #[test]
-fn v3_golden_frames_and_v2_rejection() {
-    // 1. Subscribe with CheckoutRef { id, central, op_generation, settled_op_seq }.
+fn v4_golden_frames_and_v2_v3_rejection() {
+    // 1. Subscribe with CheckoutRef { id, central, op_generation, settled_op_seq, legacy_ops_settled }.
     let subscribe = ProtocolMessage::Subscribe {
         slave_id: "s1".into(),
         checkouts: vec![CheckoutRef {
@@ -319,11 +320,12 @@ fn v3_golden_frames_and_v2_rejection() {
             central: p("/src"),
             op_generation: 7,
             settled_op_seq: 42,
+            legacy_ops_settled: true,
         }],
     };
     let golden_subscribe: &[u8] = &[
-        0, 0, 0, 16, // payload_len = 16
-        3,  // PROTOCOL_VERSION = 3
+        0, 0, 0, 17, // payload_len = 17
+        4,  // PROTOCOL_VERSION = 4
         0,  // ProtocolMessage::Subscribe
         2, b's', b'1', // slave_id
         1,  // checkouts.len() = 1
@@ -331,6 +333,7 @@ fn v3_golden_frames_and_v2_rejection() {
         4, b'/', b's', b'r', b'c', // checkout.central
         7,  // op_generation = 7
         42, // settled_op_seq = 42
+        1,  // legacy_ops_settled = true
     ];
     assert_eq!(encode_control(&subscribe).unwrap(), golden_subscribe);
     assert_eq!(
@@ -338,34 +341,71 @@ fn v3_golden_frames_and_v2_rejection() {
         (subscribe, golden_subscribe.len())
     );
 
-    // 2. Delete with structured monotonic OperationId { generation, seq }.
-    let delete = ProtocolMessage::Delete {
+    // 2a. Delete with Option::Some(OperationId::Positioned(JournalPosition(7, 9))).
+    let delete_pos = ProtocolMessage::Delete {
         transfer_id: TransferId(11),
-        op_id: OperationId::new(7, 9).unwrap(),
+        op_id: Some(OperationId::from_position(
+            JournalPosition::new(7, 9).unwrap(),
+        )),
         checkout_id: "c1".into(),
         path: p("/src/a"),
         basis: FileNode::from_bytes([0x11; 32]),
     };
-    let mut golden_delete = vec![
-        0, 0, 0, 47, // payload_len = 47
-        3,  // PROTOCOL_VERSION = 3
+    let mut golden_delete_pos = vec![
+        0, 0, 0, 49, // payload_len = 49
+        4,  // PROTOCOL_VERSION = 4
         8,  // ProtocolMessage::Delete
         11, // transfer_id = 11
-        7, 9, // op_id = { generation: 7, seq: 9 }
+        1,  // Option::Some
+        0,  // OperationId::Positioned
+        7, 9, // JournalPosition { generation: 7, seq: 9 }
         2, b'c', b'1', // checkout_id
         6, b'/', b's', b'r', b'c', b'/', b'a', // path
     ];
-    golden_delete.extend_from_slice(&[0x11; 32]);
-    assert_eq!(encode_control(&delete).unwrap(), golden_delete);
+    golden_delete_pos.extend_from_slice(&[0x11; 32]);
+    assert_eq!(encode_control(&delete_pos).unwrap(), golden_delete_pos);
     assert_eq!(
-        decode_control(&golden_delete).unwrap(),
-        (delete, golden_delete.len())
+        decode_control(&golden_delete_pos).unwrap(),
+        (delete_pos, golden_delete_pos.len())
     );
 
-    // 3. Rename with structured monotonic OperationId { generation, seq }.
+    // 2b. Delete with Option::Some(OperationId::Legacy([0xAB; 16])).
+    let delete_legacy = ProtocolMessage::Delete {
+        transfer_id: TransferId(11),
+        op_id: Some(OperationId::legacy([0xAB; 16]).unwrap()),
+        checkout_id: "c1".into(),
+        path: p("/src/a"),
+        basis: FileNode::from_bytes([0x11; 32]),
+    };
+    let mut golden_delete_legacy = vec![
+        0, 0, 0, 63, // payload_len = 63
+        4,  // PROTOCOL_VERSION = 4
+        8,  // ProtocolMessage::Delete
+        11, // transfer_id = 11
+        1,  // Option::Some
+        1,  // OperationId::Legacy
+    ];
+    golden_delete_legacy.extend_from_slice(&[0xAB; 16]);
+    golden_delete_legacy.extend_from_slice(&[
+        2, b'c', b'1', // checkout_id
+        6, b'/', b's', b'r', b'c', b'/', b'a', // path
+    ]);
+    golden_delete_legacy.extend_from_slice(&[0x11; 32]);
+    assert_eq!(
+        encode_control(&delete_legacy).unwrap(),
+        golden_delete_legacy
+    );
+    assert_eq!(
+        decode_control(&golden_delete_legacy).unwrap(),
+        (delete_legacy, golden_delete_legacy.len())
+    );
+
+    // 3. Rename with Option::Some(OperationId::Positioned(JournalPosition(7, 10))).
     let rename = ProtocolMessage::Rename {
         transfer_id: TransferId(12),
-        op_id: OperationId::new(7, 10).unwrap(),
+        op_id: Some(OperationId::from_position(
+            JournalPosition::new(7, 10).unwrap(),
+        )),
         checkout_id: "c1".into(),
         from: p("/src/a"),
         to: p("/src/b"),
@@ -373,11 +413,13 @@ fn v3_golden_frames_and_v2_rejection() {
         to_new: FileMetadata::directory(100, 0o040755),
     };
     let mut golden_rename = vec![
-        0, 0, 0, 59, // payload_len = 59
-        3,  // PROTOCOL_VERSION = 3
+        0, 0, 0, 61, // payload_len = 61
+        4,  // PROTOCOL_VERSION = 4
         9,  // ProtocolMessage::Rename
         12, // transfer_id = 12
-        7, 10, // op_id = { generation: 7, seq: 10 }
+        1,  // Option::Some
+        0,  // OperationId::Positioned
+        7, 10, // JournalPosition { generation: 7, seq: 10 }
         2, b'c', b'1', // checkout_id
         6, b'/', b's', b'r', b'c', b'/', b'a', // from
         6, b'/', b's', b'r', b'c', b'/', b'b', // to
@@ -394,19 +436,21 @@ fn v3_golden_frames_and_v2_rejection() {
         (rename, golden_rename.len())
     );
 
-    // 4. OpWatermark.
+    // 4. OpWatermark with legacy_ops_settled.
     let watermark = ProtocolMessage::OpWatermark {
         checkout_id: "c1".into(),
         generation: 7,
         settled_seq: 42,
+        legacy_ops_settled: true,
     };
     let golden_watermark: &[u8] = &[
-        0, 0, 0, 7, // payload_len = 7
-        3, // PROTOCOL_VERSION = 3
+        0, 0, 0, 8, // payload_len = 8
+        4, // PROTOCOL_VERSION = 4
         20, // ProtocolMessage::OpWatermark
         2, b'c', b'1', // checkout_id
         7,  // generation = 7
         42, // settled_seq = 42
+        1,  // legacy_ops_settled = true
     ];
     assert_eq!(encode_control(&watermark).unwrap(), golden_watermark);
     assert_eq!(
@@ -414,7 +458,7 @@ fn v3_golden_frames_and_v2_rejection() {
         (watermark, golden_watermark.len())
     );
 
-    // 5. Protocol v2 frames are rejected explicitly as UnsupportedVersion(2).
+    // 5. Protocol v2 and v3 frames are rejected explicitly as UnsupportedVersion.
     let v2_subscribe_frame: &[u8] = &[
         0, 0, 0, 14, // payload_len = 14
         2,  // legacy PROTOCOL_VERSION = 2
@@ -422,11 +466,48 @@ fn v3_golden_frames_and_v2_rejection() {
         2, b's', b'1', // slave_id
         1,  // checkouts.len() = 1
         2, b'c', b'1', // checkout.id
-        4, b'/', b's', b'r', b'c', // checkout.central (v2 had no op_generation / settled_op_seq)
+        4, b'/', b's', b'r', b'c',
     ];
     assert_eq!(
         decode_control(v2_subscribe_frame).unwrap_err(),
         FrameError::UnsupportedVersion(2)
+    );
+    let v3_subscribe_frame: &[u8] = &[
+        0, 0, 0, 16, // payload_len = 16
+        3,  // legacy PROTOCOL_VERSION = 3
+        0,  // ProtocolMessage::Subscribe
+        2, b's', b'1', // slave_id
+        1,  // checkouts.len() = 1
+        2, b'c', b'1', // checkout.id
+        4, b'/', b's', b'r', b'c', // checkout.central
+        7,  // op_generation
+        42, // settled_op_seq (v3 had no legacy_ops_settled)
+    ];
+    assert_eq!(
+        decode_control(v3_subscribe_frame).unwrap_err(),
+        FrameError::UnsupportedVersion(3)
+    );
+
+    // 6. Malformed zero JournalPosition or all-zero OperationId::Legacy MUST fail deserialization.
+    let mut bad_zero_gen = golden_delete_pos.clone();
+    bad_zero_gen[9] = 0; // generation = 0
+    assert!(
+        matches!(decode_control(&bad_zero_gen), Err(FrameError::Bincode(_))),
+        "zero JournalPosition generation must fail wire deserialization"
+    );
+
+    let mut bad_zero_seq = golden_delete_pos.clone();
+    bad_zero_seq[10] = 0; // seq = 0
+    assert!(
+        matches!(decode_control(&bad_zero_seq), Err(FrameError::Bincode(_))),
+        "zero JournalPosition seq must fail wire deserialization"
+    );
+
+    let mut bad_zero_legacy = golden_delete_legacy.clone();
+    bad_zero_legacy[9..25].fill(0); // Legacy([0; 16])
+    assert!(
+        matches!(decode_control(&bad_zero_legacy), Err(FrameError::Bincode(_))),
+        "all-zero OperationId::Legacy must fail wire deserialization"
     );
 }
 

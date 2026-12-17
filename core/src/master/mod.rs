@@ -161,7 +161,7 @@ impl Fanout {
                 to_new,
             } => ProtocolMessage::Rename {
                 transfer_id: TransferId::NONE,
-                op_id: OperationId::NONE,
+                op_id: None,
                 checkout_id,
                 from: from.clone(),
                 to: to.clone(),
@@ -569,7 +569,7 @@ impl Master {
             } => self.on_delete(
                 peer,
                 transfer_id,
-                OperationId::NONE,
+                None,
                 checkout_id,
                 path,
                 IncomingAuthority::Recovery(epoch_id),
@@ -593,16 +593,25 @@ impl Master {
                 checkout_id,
                 generation,
                 settled_seq,
+                legacy_ops_settled,
             } => {
-                if generation != 0 && settled_seq != 0 {
-                    let checkout = CheckoutName::new(&checkout_id);
-                    if let Ok(session) = self.live_checkout(&peer, &checkout) {
+                let checkout = CheckoutName::new(&checkout_id);
+                if let Ok(session) = self.live_checkout(&peer, &checkout) {
+                    if generation != 0 && settled_seq != 0 {
                         self.store
                             .reclaim_committed_operations(
                                 session.slave.as_str(),
                                 checkout.as_str(),
                                 generation,
                                 settled_seq,
+                            )
+                            .map_err(MasterError::index)?;
+                    }
+                    if legacy_ops_settled {
+                        self.store
+                            .reclaim_legacy_committed_operations(
+                                session.slave.as_str(),
+                                checkout.as_str(),
                             )
                             .map_err(MasterError::index)?;
                     }
@@ -1161,7 +1170,7 @@ impl Master {
         &mut self,
         peer: [u8; 32],
         transfer_id: TransferId,
-        op_id: OperationId,
+        op_id: Option<OperationId>,
         checkout_id: String,
         path: CanonicalPath,
         incoming: IncomingAuthority,
@@ -1195,7 +1204,7 @@ impl Master {
                 ),
             )));
         }
-        if !op_id.is_none() {
+        if let Some(op_id) = op_id {
             if let Some(CommittedOpOutcome::DeleteAccepted { path: rec_path }) = self
                 .store
                 .get_committed_operation(session.slave.as_str(), checkout.as_str(), op_id)
@@ -1528,7 +1537,7 @@ impl Master {
         &mut self,
         validated: apply::ValidatedMutation,
         origin: &Origin,
-        op_id: OperationId,
+        op_id: Option<OperationId>,
         path: &CanonicalPath,
         previous: Option<&FileMetadata>,
         authority: &WriteAuthority,
@@ -1558,7 +1567,7 @@ impl Master {
                         batch.put_committed_mutation(id)?;
                     }
                     if let Origin::Slave { slave, checkout } = origin {
-                        if !op_id.is_none() {
+                        if let Some(op_id) = op_id {
                             batch.put_committed_operation(
                                 slave.as_str(),
                                 checkout.as_str(),
@@ -1627,7 +1636,7 @@ impl Master {
                         key,
                         ProtocolMessage::Delete {
                             transfer_id: TransferId::NONE,
-                            op_id: OperationId::NONE,
+                            op_id: None,
                             checkout_id,
                             path: path.clone(),
                             basis,
@@ -1645,7 +1654,7 @@ impl Master {
                                     key,
                                     ProtocolMessage::Delete {
                                         transfer_id: TransferId::NONE,
-                                        op_id: OperationId::NONE,
+                                        op_id: None,
                                         checkout_id: checkout_id.clone(),
                                         path: entry_path.clone(),
                                         basis: file_node(entry_meta),

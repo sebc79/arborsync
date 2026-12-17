@@ -1362,7 +1362,7 @@ mod tests {
                 ALICE,
                 ProtocolMessage::Delete {
                     transfer_id: TransferId(2),
-                    op_id: arborsync_core::OperationId::NONE,
+                    op_id: None,
                     checkout_id: "src".into(),
                     path: p("/src/big"),
                     basis: file_node(&dir),

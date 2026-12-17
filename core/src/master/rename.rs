@@ -28,7 +28,7 @@ impl Master {
         &mut self,
         peer: [u8; 32],
         transfer_id: TransferId,
-        op_id: OperationId,
+        op_id: Option<OperationId>,
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,
@@ -92,7 +92,7 @@ impl Master {
                 TransferFailure::InvalidRename,
             )));
         }
-        if !op_id.is_none() {
+        if let Some(op_id) = op_id {
             if let Some(CommittedOpOutcome::RenameAccepted {
                 from: rec_from,
                 to: rec_to,
@@ -345,7 +345,7 @@ impl Master {
                                     &key,
                                     ProtocolMessage::Delete {
                                         transfer_id: TransferId::NONE,
-                                        op_id: OperationId::NONE,
+                                        op_id: None,
                                         checkout_id: checkout_id.clone(),
                                         path: entry_path.clone(),
                                         basis: file_node(entry_meta),
@@ -361,7 +361,7 @@ impl Master {
                             &key,
                             ProtocolMessage::Delete {
                                 transfer_id: TransferId::NONE,
-                                op_id: OperationId::NONE,
+                                op_id: None,
                                 checkout_id,
                                 path: from.clone(),
                                 basis: file_node(from_previous),
@@ -409,7 +409,7 @@ impl Master {
         &mut self,
         validated: apply::ValidatedMutation,
         origin: &Origin,
-        op_id: OperationId,
+        op_id: Option<OperationId>,
         from: &CanonicalPath,
         to: &CanonicalPath,
         from_previous: &FileMetadata,
@@ -432,7 +432,7 @@ impl Master {
                         batch.put_committed_mutation(id)?;
                     }
                     if let Origin::Slave { slave, checkout } = origin {
-                        if !op_id.is_none() {
+                        if let Some(op_id) = op_id {
                             batch.put_committed_operation(
                                 slave.as_str(),
                                 checkout.as_str(),

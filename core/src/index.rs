@@ -1685,7 +1685,7 @@ mod tests {
 
     #[test]
     fn pending_outbound_persists_across_reopen_settles_individually_and_clears_on_replacement() {
-        use crate::protocol::OperationId;
+        use crate::protocol::JournalPosition;
         use crate::storage::{
             DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDelete,
             PendingRename,
@@ -1700,47 +1700,37 @@ mod tests {
         let f2 = file(2);
         let d = dir_meta();
 
-        let dir_delete = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 1).unwrap(),
-                p("/src/dir"),
-                DurableDeleteBasis::Directory {
-                    basis: file_node(&d),
-                    mode: 0o040755,
-                },
-            )
-            .unwrap(),
-        );
-        let a_delete = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 2).unwrap(),
-                p("/src/dir/a"),
-                DurableDeleteBasis::Leaf(file_node(&f1)),
-            )
-            .unwrap(),
-        );
-        let sub_delete = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 3).unwrap(),
-                p("/src/dir/sub"),
-                DurableDeleteBasis::Directory {
-                    basis: file_node(&d),
-                    mode: 0o040755,
-                },
-            )
-            .unwrap(),
-        );
-        let deep_delete = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 4).unwrap(),
-                p("/src/dir/sub/deep"),
-                DurableDeleteBasis::Leaf(file_node(&f2)),
-            )
-            .unwrap(),
-        );
+        let dir_delete = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 1).unwrap(),
+            p("/src/dir"),
+            DurableDeleteBasis::Directory {
+                basis: file_node(&d),
+                mode: 0o040755,
+                retried: false,
+            },
+        ));
+        let a_delete = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 2).unwrap(),
+            p("/src/dir/a"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        let sub_delete = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 3).unwrap(),
+            p("/src/dir/sub"),
+            DurableDeleteBasis::Directory {
+                basis: file_node(&d),
+                mode: 0o040755,
+                retried: false,
+            },
+        ));
+        let deep_delete = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 4).unwrap(),
+            p("/src/dir/sub/deep"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
         let rename_op = DurableOutboundOp::Rename(
             PendingRename::leaf(
-                OperationId::new(1, 5).unwrap(),
+                JournalPosition::new(1, 5).unwrap(),
                 p("/src/old"),
                 p("/src/new"),
                 file_node(&f1),
@@ -1788,13 +1778,13 @@ mod tests {
         //    and removes only the settled row without modifying siblings.
         store.reset_write_txn_count();
         store
-            .settle_pending_delete_if_present(&ck1, &p("/src/missing"))
+            .settle_pending_delete_if_present(&ck1, &p("/src/missing"), dir_delete.op_id())
             .unwrap();
         store
-            .settle_pending_delete_if_present(&ck1, &p("/src/old"))
+            .settle_pending_delete_if_present(&ck1, &p("/src/old"), rename_op.op_id())
             .unwrap();
         store
-            .settle_pending_rename_if_present(&ck1, &p("/src/dir/a"))
+            .settle_pending_rename_if_present(&ck1, &p("/src/dir/a"), a_delete.op_id())
             .unwrap();
         store
             .cancel_pending_exact_if_present(&ck1, &p("/src/missing"))
@@ -1802,7 +1792,7 @@ mod tests {
         assert_eq!(store.write_txn_count(), 0);
 
         store
-            .settle_pending_delete_if_present(&ck1, &p("/src/dir/sub/deep"))
+            .settle_pending_delete_if_present(&ck1, &p("/src/dir/sub/deep"), deep_delete.op_id())
             .unwrap();
         assert_eq!(store.write_txn_count(), 1);
         assert_eq!(
@@ -1819,8 +1809,14 @@ mod tests {
                 (p("/src/dir/sub"), sub_delete.clone()),
             ]
         );
-        for path in [p("/src/dir/a"), p("/src/dir/sub"), p("/src/dir")] {
-            store.settle_pending_delete_if_present(&ck1, &path).unwrap();
+        for (path, op_id) in [
+            (p("/src/dir/a"), a_delete.op_id()),
+            (p("/src/dir/sub"), sub_delete.op_id()),
+            (p("/src/dir"), dir_delete.op_id()),
+        ] {
+            store
+                .settle_pending_delete_if_present(&ck1, &path, op_id)
+                .unwrap();
         }
         assert!(
             store
@@ -1832,33 +1828,25 @@ mod tests {
         // 3. Atomic clearing when `index::commit_leaves` writes a new file or dir:
         //    - Replacing `/src/dir` with a File clears `/src/dir` AND descendant pending ops.
         //    - Replacing `/src/keep` with a Dir clears exact `/src/keep`, preserving `/src/keep/child`.
-        let child_delete = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 6).unwrap(),
-                p("/src/dir/child"),
-                DurableDeleteBasis::Leaf(file_node(&f1)),
-            )
-            .unwrap(),
-        );
-        let keep_root_delete = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 7).unwrap(),
-                p("/src/keep"),
-                DurableDeleteBasis::Directory {
-                    basis: file_node(&d),
-                    mode: 0o040755,
-                },
-            )
-            .unwrap(),
-        );
-        let keep_child_delete = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 8).unwrap(),
-                p("/src/keep/child"),
-                DurableDeleteBasis::Leaf(file_node(&f1)),
-            )
-            .unwrap(),
-        );
+        let child_delete = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 6).unwrap(),
+            p("/src/dir/child"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        let keep_root_delete = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 7).unwrap(),
+            p("/src/keep"),
+            DurableDeleteBasis::Directory {
+                basis: file_node(&d),
+                mode: 0o040755,
+                retried: false,
+            },
+        ));
+        let keep_child_delete = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 8).unwrap(),
+            p("/src/keep/child"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
         store
             .write_batch(|batch| {
                 batch.put_pending_outbound(&ck1, &dir_delete)?;

@@ -17,7 +17,7 @@ use crate::merkle::{
 };
 use crate::meta::{EntryKind, FileMetadata, decode_wire_with_raw_mode};
 use crate::path::{CanonicalPath, EntryName, PathScopes, strip_central};
-use crate::protocol::OperationId;
+use crate::protocol::{JournalPosition, OperationId, ProtocolMessage, TransferId};
 use crate::recovery::{
     AppliedEpochRecord, EpochId, MasterRecoveryMark, RecoveryWriteIntent, SealedEpoch,
     SlaveEpochRecord, SourceRecovery,
@@ -33,7 +33,7 @@ const SCHEMA_META_VERSION_KEY: &[u8] = b"meta_schema_version";
 /// Record envelope magic prefix for versioned `PENDING_OUTBOUND` rows.
 const PENDING_OUTBOUND_MAGIC: [u8; 4] = *b"ASPO";
 /// Current schema version for persisted `PENDING_OUTBOUND` rows.
-const PENDING_OUTBOUND_SCHEMA_VERSION: u16 = 3;
+const PENDING_OUTBOUND_SCHEMA_VERSION: u16 = 4;
 /// Key inside [`SCHEMA_META`] storing the completed `pending_outbound` schema version (`u16le`).
 const SCHEMA_PENDING_OUTBOUND_VERSION_KEY: &[u8] = b"pending_outbound_schema_version";
 /// Key prefix inside [`SCHEMA_META`] storing per-checkout `(generation_le[8] || next_seq_le[8])`.
@@ -41,7 +41,9 @@ const SCHEMA_OUTBOUND_OP_SEQ_PREFIX: &[u8] = b"outbound_op_seq\0";
 /// Record envelope magic prefix for versioned `COMMITTED_OPERATIONS` rows.
 const COMMITTED_OP_MAGIC: [u8; 4] = *b"ASCO";
 /// Current schema version for persisted `COMMITTED_OPERATIONS` rows.
-const COMMITTED_OP_SCHEMA_VERSION: u16 = 2;
+const COMMITTED_OPS_SCHEMA_VERSION: u16 = 3;
+/// Key inside [`SCHEMA_META`] storing the completed `committed_operations` schema version (`u16le`).
+const SCHEMA_COMMITTED_OPS_VERSION_KEY: &[u8] = b"committed_ops_schema_version";
 /// Maximum number of `META` rows inspected per batch during v2 -> v3 migration.
 const MIGRATION_BATCH_SIZE: usize = 1024;
 
@@ -153,6 +155,11 @@ const UNVERIFIED_HASHES: TableDefinition<&[u8], &[u8]> =
 /// `(checkout_id, key_path)` (`root` for `Delete`, `from` for `Rename`) so
 /// crash/restart/reconnect cannot lose uncommitted outbound CAS intent.
 const PENDING_OUTBOUND: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pending_outbound");
+/// Secondary index over [`PENDING_OUTBOUND`] ordered by `(checkout_id, generation, seq)`
+/// (`0x00` prefix) and tracking unsettled [`OperationId::Legacy`] rows (`0x01` prefix)
+/// so contiguous watermark computation is strictly `O(log N)` with zero row decodes.
+const PENDING_OUTBOUND_SEQ: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("pending_outbound_seq");
 const RECOVERY_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_epochs");
 const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_epochs");
 const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
@@ -165,7 +172,7 @@ const COMMITTED_MUTATIONS: TableDefinition<&[u8], &[u8]> =
 /// slave-acknowledged contiguous sequence watermarks.
 const COMMITTED_OPERATIONS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("committed_operations");
-const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 14] = [
+const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 15] = [
     SCHEMA_META,
     META,
     DIR_NODES,
@@ -173,6 +180,7 @@ const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 14] =
     LAST_SYNCED,
     UNVERIFIED_HASHES,
     PENDING_OUTBOUND,
+    PENDING_OUTBOUND_SEQ,
     RECOVERY_EPOCHS,
     SLAVE_EPOCHS,
     APPLIED_RECOVERY,
@@ -202,6 +210,8 @@ pub enum RedbStoreError {
     UnsupportedMetaSchema(u16),
     #[error("unsupported pending_outbound journal schema version {0}")]
     UnsupportedJournalSchema(u16),
+    #[error("unsupported committed_operations schema version {0}")]
+    UnsupportedCommittedOpsSchema(u16),
     #[error("stored hash is not 32 bytes")]
     BadHash,
 }
@@ -386,13 +396,44 @@ impl VerificationBatch {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurableDeleteBasis {
     Leaf(FileNode),
-    Directory { basis: FileNode, mode: u32 },
+    Directory {
+        basis: FileNode,
+        mode: u32,
+        retried: bool,
+    },
+}
+
+impl DurableDeleteBasis {
+    pub const fn basis_node(&self) -> FileNode {
+        match self {
+            Self::Leaf(node) => *node,
+            Self::Directory { basis, .. } => *basis,
+        }
+    }
+
+    pub const fn is_dir(&self) -> bool {
+        matches!(self, Self::Directory { .. })
+    }
+
+    pub const fn dir_mode(&self) -> Option<u32> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Directory { mode, .. } => Some(*mode),
+        }
+    }
+
+    pub const fn retried(&self) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Directory { retried, .. } => *retried,
+        }
+    }
 }
 
 /// Source-side fallback delete entry template stored inside a
-/// [`DirectoryRename`] without pre-allocating a monotonic [`OperationId`].
+/// [`DirectoryRename`] without pre-allocating a monotonic [`JournalPosition`].
 ///
-/// An [`OperationId`] is allocated monotonically only if/when the rename is
+/// A [`JournalPosition`] is allocated monotonically only if/when the rename is
 /// degraded into individual `PENDING_OUTBOUND` deletes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PendingDeleteSpec {
@@ -417,36 +458,46 @@ impl PendingDeleteSpec {
 /// Durable pending outbound deletion for a single canonical path.
 ///
 /// Stored in `PENDING_OUTBOUND` individually keyed by `(checkout_id, path)`.
-/// Every instance carries a guaranteed non-zero monotonic [`OperationId`].
+/// Separates immutable wire identity ([`OperationId`]) from local monotonic
+/// journal ordering ([`JournalPosition`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDelete {
-    op_id: OperationId,
+    identity: OperationId,
+    position: JournalPosition,
     path: CanonicalPath,
     basis: DurableDeleteBasis,
 }
 
 impl PendingDelete {
-    pub fn new(
-        op_id: OperationId,
-        path: CanonicalPath,
-        basis: DurableDeleteBasis,
-    ) -> Option<Self> {
-        if op_id.is_none() {
-            return None;
+    pub fn new(position: JournalPosition, path: CanonicalPath, basis: DurableDeleteBasis) -> Self {
+        Self {
+            identity: OperationId::Positioned(position),
+            position,
+            path,
+            basis,
         }
-        Some(Self { op_id, path, basis })
     }
 
-    pub fn with_op_id(
-        op_id: OperationId,
+    pub fn with_identity(
+        identity: OperationId,
+        position: JournalPosition,
         path: CanonicalPath,
         basis: DurableDeleteBasis,
-    ) -> Option<Self> {
-        Self::new(op_id, path, basis)
+    ) -> Self {
+        Self {
+            identity,
+            position,
+            path,
+            basis,
+        }
     }
 
     pub const fn op_id(&self) -> OperationId {
-        self.op_id
+        self.identity
+    }
+
+    pub const fn position(&self) -> JournalPosition {
+        self.position
     }
 
     pub fn path(&self) -> &CanonicalPath {
@@ -455,6 +506,47 @@ impl PendingDelete {
 
     pub const fn basis(&self) -> DurableDeleteBasis {
         self.basis
+    }
+
+    pub fn to_wire_message(
+        &self,
+        transfer_id: TransferId,
+        checkout_id: impl Into<String>,
+    ) -> ProtocolMessage {
+        ProtocolMessage::Delete {
+            transfer_id,
+            op_id: Some(self.identity),
+            checkout_id: checkout_id.into(),
+            path: self.path.clone(),
+            basis: self.basis.basis_node(),
+        }
+    }
+
+    /// Build a one-shot directory mtime-drift retry with a fresh monotonic
+    /// [`JournalPosition`] and updated directory `basis`. Only succeeds when
+    /// `self.basis` is `DurableDeleteBasis::Directory { retried: false, .. }`.
+    pub fn retry_with_basis(
+        &self,
+        new_position: JournalPosition,
+        new_basis: FileNode,
+    ) -> Option<Self> {
+        match self.basis {
+            DurableDeleteBasis::Directory {
+                mode,
+                retried: false,
+                ..
+            } => Some(Self {
+                identity: OperationId::Positioned(new_position),
+                position: new_position,
+                path: self.path.clone(),
+                basis: DurableDeleteBasis::Directory {
+                    basis: new_basis,
+                    mode,
+                    retried: true,
+                },
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -530,7 +622,7 @@ impl RenameEvidence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubtreeFallback {
     /// Complete validated source-side fallback entries (deepest-first, non-empty,
-    /// containing `from` with matching `Directory { basis, mode }`).
+    /// containing `from` with matching `Directory { basis, mode, .. }`).
     Complete(Vec<PendingDeleteSpec>),
     /// Migrated from a historical database that lacked complete metadata for
     /// moved descendants; on rejection with absent destination, defer to full
@@ -540,11 +632,12 @@ pub enum SubtreeFallback {
 
 /// Durable pending outbound rename of a non-directory entry (file or symlink).
 ///
-/// Construction enforces a non-zero `op_id`, disjoint non-overlapping `from`
-/// and `to`, and `to_payload.kind() != EntryKind::Dir`.
+/// Construction enforces disjoint non-overlapping `from` and `to`, and
+/// `to_payload.kind() != EntryKind::Dir`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeafRename {
-    op_id: OperationId,
+    identity: OperationId,
+    position: JournalPosition,
     from: CanonicalPath,
     to: CanonicalPath,
     from_basis: FileNode,
@@ -553,14 +646,31 @@ pub struct LeafRename {
 
 impl LeafRename {
     pub fn new(
-        op_id: OperationId,
+        position: JournalPosition,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
         to_payload: ImmutableRenamePayload,
     ) -> Option<Self> {
-        if op_id.is_none()
-            || from == to
+        Self::with_identity(
+            OperationId::Positioned(position),
+            position,
+            from,
+            to,
+            from_basis,
+            to_payload,
+        )
+    }
+
+    pub fn with_identity(
+        identity: OperationId,
+        position: JournalPosition,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        to_payload: ImmutableRenamePayload,
+    ) -> Option<Self> {
+        if from == to
             || from.covers(&to)
             || to.covers(&from)
             || to_payload.kind() == EntryKind::Dir
@@ -568,7 +678,8 @@ impl LeafRename {
             return None;
         }
         Some(Self {
-            op_id,
+            identity,
+            position,
             from,
             to,
             from_basis,
@@ -577,7 +688,11 @@ impl LeafRename {
     }
 
     pub const fn op_id(&self) -> OperationId {
-        self.op_id
+        self.identity
+    }
+
+    pub const fn position(&self) -> JournalPosition {
+        self.position
     }
 
     pub fn from(&self) -> &CanonicalPath {
@@ -603,104 +718,155 @@ impl LeafRename {
     pub fn evidence(&self) -> RenameEvidence {
         self.to_payload.evidence()
     }
+
+    pub fn to_wire_message(
+        &self,
+        transfer_id: TransferId,
+        checkout_id: impl Into<String>,
+    ) -> ProtocolMessage {
+        ProtocolMessage::Rename {
+            transfer_id,
+            op_id: Some(self.identity),
+            checkout_id: checkout_id.into(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            from_basis: self.from_basis,
+            to_new: self.to_payload.to_wire_metadata(),
+        }
+    }
 }
 
 /// Durable pending outbound rename of a directory subtree.
 ///
-/// Construction enforces a non-zero `op_id`, disjoint non-overlapping `from`
-/// and `to`, `to_payload.kind() == EntryKind::Dir`, and either:
+/// Construction enforces disjoint non-overlapping `from` and `to`,
+/// `to_payload.kind() == EntryKind::Dir`, and either:
 /// - a complete deepest-first [`SubtreeFallback::Complete`] list rooted at
 ///   `from` containing `from` itself with
-///   `DurableDeleteBasis::Directory { basis: from_basis, mode: from_dir_mode }`,
+///   `DurableDeleteBasis::Directory { basis: from_basis, mode: from_dir_mode, .. }`,
 ///   or
 /// - [`SubtreeFallback::RequiresReconciliation`] for historical migrations that
 ///   lacked complete metadata for moved descendants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryRename {
-    op_id: OperationId,
+    identity: OperationId,
+    position: JournalPosition,
     from: CanonicalPath,
     to: CanonicalPath,
     from_basis: FileNode,
     from_dir_mode: u32,
     to_payload: ImmutableRenamePayload,
     fallback: SubtreeFallback,
+    retried: bool,
 }
 
 impl DirectoryRename {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        op_id: OperationId,
+        position: JournalPosition,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
         from_dir_mode: u32,
         to_payload: ImmutableRenamePayload,
-        mut source_deletes: Vec<PendingDeleteSpec>,
+        source_deletes: Vec<PendingDeleteSpec>,
     ) -> Option<Self> {
-        if op_id.is_none()
-            || from == to
+        Self::with_identity_and_retried(
+            OperationId::Positioned(position),
+            position,
+            from,
+            to,
+            from_basis,
+            from_dir_mode,
+            to_payload,
+            SubtreeFallback::Complete(source_deletes),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_identity_and_retried(
+        identity: OperationId,
+        position: JournalPosition,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        from_dir_mode: u32,
+        to_payload: ImmutableRenamePayload,
+        fallback: SubtreeFallback,
+        retried: bool,
+    ) -> Option<Self> {
+        if from == to
             || from.covers(&to)
             || to.covers(&from)
             || to_payload.kind() != EntryKind::Dir
         {
             return None;
         }
-        source_deletes.retain(|entry| from.covers(entry.path()));
-        source_deletes.sort_by(|a, b| {
-            b.path()
-                .depth()
-                .cmp(&a.path().depth())
-                .then_with(|| a.path().cmp(b.path()))
-        });
-        source_deletes.dedup_by(|a, b| a.path() == b.path());
-        let root_entry = source_deletes.last()?;
-        let expected_root_basis = DurableDeleteBasis::Directory {
-            basis: from_basis,
-            mode: from_dir_mode,
+        let validated_fallback = match fallback {
+            SubtreeFallback::Complete(mut source_deletes) => {
+                source_deletes.retain(|entry| from.covers(entry.path()));
+                source_deletes.sort_by(|a, b| {
+                    b.path()
+                        .depth()
+                        .cmp(&a.path().depth())
+                        .then_with(|| a.path().cmp(b.path()))
+                });
+                source_deletes.dedup_by(|a, b| a.path() == b.path());
+                let root_entry = source_deletes.last()?;
+                let root_matches = matches!(
+                    root_entry.basis(),
+                    DurableDeleteBasis::Directory { basis, mode, .. }
+                        if basis == from_basis && mode == from_dir_mode
+                );
+                if root_entry.path() != &from || !root_matches {
+                    return None;
+                }
+                SubtreeFallback::Complete(source_deletes)
+            }
+            SubtreeFallback::RequiresReconciliation => SubtreeFallback::RequiresReconciliation,
         };
-        if root_entry.path() != &from || root_entry.basis() != expected_root_basis {
-            return None;
-        }
         Some(Self {
-            op_id,
+            identity,
+            position,
             from,
             to,
             from_basis,
             from_dir_mode,
             to_payload,
-            fallback: SubtreeFallback::Complete(source_deletes),
+            fallback: validated_fallback,
+            retried,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn migrated_incomplete(
-        op_id: OperationId,
+        identity: OperationId,
+        position: JournalPosition,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
         from_dir_mode: u32,
         to_payload: ImmutableRenamePayload,
     ) -> Option<Self> {
-        if op_id.is_none()
-            || from == to
-            || from.covers(&to)
-            || to.covers(&from)
-            || to_payload.kind() != EntryKind::Dir
-        {
-            return None;
-        }
-        Some(Self {
-            op_id,
+        Self::with_identity_and_retried(
+            identity,
+            position,
             from,
             to,
             from_basis,
             from_dir_mode,
             to_payload,
-            fallback: SubtreeFallback::RequiresReconciliation,
-        })
+            SubtreeFallback::RequiresReconciliation,
+            false,
+        )
     }
 
     pub const fn op_id(&self) -> OperationId {
-        self.op_id
+        self.identity
+    }
+
+    pub const fn position(&self) -> JournalPosition {
+        self.position
     }
 
     pub fn from(&self) -> &CanonicalPath {
@@ -734,6 +900,70 @@ impl DirectoryRename {
     pub fn fallback(&self) -> &SubtreeFallback {
         &self.fallback
     }
+
+    pub const fn retried(&self) -> bool {
+        self.retried
+    }
+
+    pub fn to_wire_message(
+        &self,
+        transfer_id: TransferId,
+        checkout_id: impl Into<String>,
+    ) -> ProtocolMessage {
+        ProtocolMessage::Rename {
+            transfer_id,
+            op_id: Some(self.identity),
+            checkout_id: checkout_id.into(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            from_basis: self.from_basis,
+            to_new: self.to_payload.to_wire_metadata(),
+        }
+    }
+
+    pub fn retry_with_basis(
+        &self,
+        new_position: JournalPosition,
+        new_basis: FileNode,
+    ) -> Option<Self> {
+        if self.retried {
+            return None;
+        }
+        let updated_fallback = match &self.fallback {
+            SubtreeFallback::Complete(entries) => {
+                let updated: Vec<PendingDeleteSpec> = entries
+                    .iter()
+                    .map(|spec| {
+                        if spec.path() == &self.from {
+                            PendingDeleteSpec::new(
+                                self.from.clone(),
+                                DurableDeleteBasis::Directory {
+                                    basis: new_basis,
+                                    mode: self.from_dir_mode,
+                                    retried: false,
+                                },
+                            )
+                        } else {
+                            spec.clone()
+                        }
+                    })
+                    .collect();
+                SubtreeFallback::Complete(updated)
+            }
+            SubtreeFallback::RequiresReconciliation => SubtreeFallback::RequiresReconciliation,
+        };
+        Self::with_identity_and_retried(
+            OperationId::Positioned(new_position),
+            new_position,
+            self.from.clone(),
+            self.to.clone(),
+            new_basis,
+            self.from_dir_mode,
+            self.to_payload.clone(),
+            updated_fallback,
+            true,
+        )
+    }
 }
 
 /// Durable pending outbound rename keyed by `(checkout_id, from)`.
@@ -749,18 +979,30 @@ pub enum PendingRename {
 
 impl PendingRename {
     pub fn leaf(
-        op_id: OperationId,
+        position: JournalPosition,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
         to_payload: ImmutableRenamePayload,
     ) -> Option<Self> {
-        LeafRename::new(op_id, from, to, from_basis, to_payload).map(Self::Leaf)
+        LeafRename::new(position, from, to, from_basis, to_payload).map(Self::Leaf)
+    }
+
+    pub fn leaf_with_identity(
+        identity: OperationId,
+        position: JournalPosition,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        to_payload: ImmutableRenamePayload,
+    ) -> Option<Self> {
+        LeafRename::with_identity(identity, position, from, to, from_basis, to_payload)
+            .map(Self::Leaf)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn subtree(
-        op_id: OperationId,
+        position: JournalPosition,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
@@ -769,7 +1011,7 @@ impl PendingRename {
         source_deletes: Vec<PendingDeleteSpec>,
     ) -> Option<Self> {
         DirectoryRename::new(
-            op_id,
+            position,
             from,
             to,
             from_basis,
@@ -780,8 +1022,34 @@ impl PendingRename {
         .map(Self::Subtree)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn subtree_with_identity(
+        identity: OperationId,
+        position: JournalPosition,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_basis: FileNode,
+        from_dir_mode: u32,
+        to_payload: ImmutableRenamePayload,
+        fallback: SubtreeFallback,
+        retried: bool,
+    ) -> Option<Self> {
+        DirectoryRename::with_identity_and_retried(
+            identity,
+            position,
+            from,
+            to,
+            from_basis,
+            from_dir_mode,
+            to_payload,
+            fallback,
+            retried,
+        )
+        .map(Self::Subtree)
+    }
+
     pub fn subtree_incomplete(
-        op_id: OperationId,
+        position: JournalPosition,
         from: CanonicalPath,
         to: CanonicalPath,
         from_basis: FileNode,
@@ -789,7 +1057,8 @@ impl PendingRename {
         to_payload: ImmutableRenamePayload,
     ) -> Option<Self> {
         DirectoryRename::migrated_incomplete(
-            op_id,
+            OperationId::Positioned(position),
+            position,
             from,
             to,
             from_basis,
@@ -803,6 +1072,20 @@ impl PendingRename {
         match self {
             Self::Leaf(leaf) => leaf.op_id(),
             Self::Subtree(dir) => dir.op_id(),
+        }
+    }
+
+    pub const fn position(&self) -> JournalPosition {
+        match self {
+            Self::Leaf(leaf) => leaf.position(),
+            Self::Subtree(dir) => dir.position(),
+        }
+    }
+
+    pub const fn retried(&self) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Subtree(dir) => dir.retried(),
         }
     }
 
@@ -864,6 +1147,28 @@ impl PendingRename {
             Self::Subtree(dir) => dir.fallback.clone(),
         }
     }
+
+    pub fn to_wire_message(
+        &self,
+        transfer_id: TransferId,
+        checkout_id: impl Into<String>,
+    ) -> ProtocolMessage {
+        match self {
+            Self::Leaf(leaf) => leaf.to_wire_message(transfer_id, checkout_id),
+            Self::Subtree(dir) => dir.to_wire_message(transfer_id, checkout_id),
+        }
+    }
+
+    pub fn retry_with_basis(
+        &self,
+        new_position: JournalPosition,
+        new_basis: FileNode,
+    ) -> Option<Self> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Subtree(dir) => dir.retry_with_basis(new_position, new_basis).map(Self::Subtree),
+        }
+    }
 }
 
 /// Durable representation of an outbound delete or rename whose local index
@@ -879,6 +1184,13 @@ impl DurableOutboundOp {
         match self {
             Self::Delete(delete) => delete.op_id(),
             Self::Rename(rename) => rename.op_id(),
+        }
+    }
+
+    pub const fn position(&self) -> JournalPosition {
+        match self {
+            Self::Delete(delete) => delete.position(),
+            Self::Rename(rename) => rename.position(),
         }
     }
 
@@ -914,35 +1226,34 @@ pub enum CommittedOpOutcome {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredPendingDeleteV3 {
-    op_id: OperationId,
+struct StoredPendingDeleteV4 {
+    identity: OperationId,
+    position: JournalPosition,
     path: CanonicalPath,
     basis: DurableDeleteBasis,
 }
 
-impl From<&PendingDelete> for StoredPendingDeleteV3 {
+impl From<&PendingDelete> for StoredPendingDeleteV4 {
     fn from(value: &PendingDelete) -> Self {
         Self {
-            op_id: value.op_id(),
+            identity: value.op_id(),
+            position: value.position(),
             path: value.path().clone(),
             basis: value.basis(),
         }
     }
 }
 
-impl TryFrom<StoredPendingDeleteV3> for PendingDelete {
-    type Error = RedbStoreError;
-
-    fn try_from(raw: StoredPendingDeleteV3) -> Result<Self, Self::Error> {
-        Self::new(raw.op_id, raw.path, raw.basis).ok_or_else(|| {
-            RedbStoreError::Bincode("invalid stored PendingDelete: op_id must be non-zero".into())
-        })
+impl From<StoredPendingDeleteV4> for PendingDelete {
+    fn from(raw: StoredPendingDeleteV4) -> Self {
+        Self::with_identity(raw.identity, raw.position, raw.path, raw.basis)
     }
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredLeafRenameV3 {
-    op_id: OperationId,
+struct StoredLeafRenameV4 {
+    identity: OperationId,
+    position: JournalPosition,
     from: CanonicalPath,
     to: CanonicalPath,
     from_basis: FileNode,
@@ -950,36 +1261,39 @@ struct StoredLeafRenameV3 {
 }
 
 #[derive(Serialize, Deserialize)]
-enum StoredSubtreeFallbackV3 {
+enum StoredSubtreeFallbackV4 {
     Complete(Vec<PendingDeleteSpec>),
     RequiresReconciliation,
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredDirectoryRenameV3 {
-    op_id: OperationId,
+struct StoredDirectoryRenameV4 {
+    identity: OperationId,
+    position: JournalPosition,
     from: CanonicalPath,
     to: CanonicalPath,
     from_basis: FileNode,
     from_dir_mode: u32,
     to_payload: ImmutableRenamePayload,
-    fallback: StoredSubtreeFallbackV3,
+    fallback: StoredSubtreeFallbackV4,
+    retried: bool,
 }
 
 #[derive(Serialize, Deserialize)]
-enum StoredPendingOutboundV3 {
-    Delete(StoredPendingDeleteV3),
-    LeafRename(StoredLeafRenameV3),
-    DirectoryRename(StoredDirectoryRenameV3),
+enum StoredPendingOutboundV4 {
+    Delete(StoredPendingDeleteV4),
+    LeafRename(StoredLeafRenameV4),
+    DirectoryRename(StoredDirectoryRenameV4),
 }
 
-impl From<&DurableOutboundOp> for StoredPendingOutboundV3 {
+impl From<&DurableOutboundOp> for StoredPendingOutboundV4 {
     fn from(op: &DurableOutboundOp) -> Self {
         match op {
-            DurableOutboundOp::Delete(del) => Self::Delete(StoredPendingDeleteV3::from(del)),
+            DurableOutboundOp::Delete(del) => Self::Delete(StoredPendingDeleteV4::from(del)),
             DurableOutboundOp::Rename(PendingRename::Leaf(leaf)) => {
-                Self::LeafRename(StoredLeafRenameV3 {
-                    op_id: leaf.op_id(),
+                Self::LeafRename(StoredLeafRenameV4 {
+                    identity: leaf.op_id(),
+                    position: leaf.position(),
                     from: leaf.from().clone(),
                     to: leaf.to().clone(),
                     from_basis: leaf.from_basis(),
@@ -987,8 +1301,9 @@ impl From<&DurableOutboundOp> for StoredPendingOutboundV3 {
                 })
             }
             DurableOutboundOp::Rename(PendingRename::Subtree(dir)) => {
-                Self::DirectoryRename(StoredDirectoryRenameV3 {
-                    op_id: dir.op_id(),
+                Self::DirectoryRename(StoredDirectoryRenameV4 {
+                    identity: dir.op_id(),
+                    position: dir.position(),
                     from: dir.from().clone(),
                     to: dir.to().clone(),
                     from_basis: dir.from_basis(),
@@ -996,28 +1311,30 @@ impl From<&DurableOutboundOp> for StoredPendingOutboundV3 {
                     to_payload: dir.to_payload().clone(),
                     fallback: match dir.fallback() {
                         SubtreeFallback::Complete(entries) => {
-                            StoredSubtreeFallbackV3::Complete(entries.clone())
+                            StoredSubtreeFallbackV4::Complete(entries.clone())
                         }
                         SubtreeFallback::RequiresReconciliation => {
-                            StoredSubtreeFallbackV3::RequiresReconciliation
+                            StoredSubtreeFallbackV4::RequiresReconciliation
                         }
                     },
+                    retried: dir.retried(),
                 })
             }
         }
     }
 }
 
-impl TryFrom<StoredPendingOutboundV3> for DurableOutboundOp {
+impl TryFrom<StoredPendingOutboundV4> for DurableOutboundOp {
     type Error = RedbStoreError;
 
-    fn try_from(raw: StoredPendingOutboundV3) -> Result<Self, Self::Error> {
+    fn try_from(raw: StoredPendingOutboundV4) -> Result<Self, Self::Error> {
         match raw {
-            StoredPendingOutboundV3::Delete(del) => {
-                Ok(DurableOutboundOp::Delete(PendingDelete::try_from(del)?))
+            StoredPendingOutboundV4::Delete(del) => {
+                Ok(DurableOutboundOp::Delete(PendingDelete::from(del)))
             }
-            StoredPendingOutboundV3::LeafRename(leaf) => PendingRename::leaf(
-                leaf.op_id,
+            StoredPendingOutboundV4::LeafRename(leaf) => PendingRename::leaf_with_identity(
+                leaf.identity,
+                leaf.position,
                 leaf.from,
                 leaf.to,
                 leaf.from_basis,
@@ -1027,51 +1344,45 @@ impl TryFrom<StoredPendingOutboundV3> for DurableOutboundOp {
             .ok_or_else(|| {
                 RedbStoreError::Bincode("invalid stored LeafRename invariants".into())
             }),
-            StoredPendingOutboundV3::DirectoryRename(dir) => match dir.fallback {
-                StoredSubtreeFallbackV3::Complete(source_deletes) => {
-                    for item in &source_deletes {
-                        if !dir.from.covers(item.path()) {
-                            return Err(RedbStoreError::Bincode(
-                                "invalid stored DirectoryRename: source_delete outside source subtree"
-                                    .into(),
-                            ));
+            StoredPendingOutboundV4::DirectoryRename(dir) => {
+                let fallback = match dir.fallback {
+                    StoredSubtreeFallbackV4::Complete(source_deletes) => {
+                        for item in &source_deletes {
+                            if !dir.from.covers(item.path()) {
+                                return Err(RedbStoreError::Bincode(
+                                    "invalid stored DirectoryRename: source_delete outside source subtree"
+                                        .into(),
+                                ));
+                            }
                         }
+                        SubtreeFallback::Complete(source_deletes)
                     }
-                    PendingRename::subtree(
-                        dir.op_id,
-                        dir.from,
-                        dir.to,
-                        dir.from_basis,
-                        dir.from_dir_mode,
-                        dir.to_payload,
-                        source_deletes,
-                    )
-                    .map(DurableOutboundOp::Rename)
-                    .ok_or_else(|| {
-                        RedbStoreError::Bincode("invalid stored DirectoryRename invariants".into())
-                    })
-                }
-                StoredSubtreeFallbackV3::RequiresReconciliation => {
-                    PendingRename::subtree_incomplete(
-                        dir.op_id,
-                        dir.from,
-                        dir.to,
-                        dir.from_basis,
-                        dir.from_dir_mode,
-                        dir.to_payload,
-                    )
-                    .map(DurableOutboundOp::Rename)
-                    .ok_or_else(|| {
-                        RedbStoreError::Bincode("invalid stored DirectoryRename invariants".into())
-                    })
-                }
-            },
+                    StoredSubtreeFallbackV4::RequiresReconciliation => {
+                        SubtreeFallback::RequiresReconciliation
+                    }
+                };
+                PendingRename::subtree_with_identity(
+                    dir.identity,
+                    dir.position,
+                    dir.from,
+                    dir.to,
+                    dir.from_basis,
+                    dir.from_dir_mode,
+                    dir.to_payload,
+                    fallback,
+                    dir.retried,
+                )
+                .map(DurableOutboundOp::Rename)
+                .ok_or_else(|| {
+                    RedbStoreError::Bincode("invalid stored DirectoryRename invariants".into())
+                })
+            }
         }
     }
 }
 
 fn encode_pending_outbound(op: &DurableOutboundOp) -> Result<Vec<u8>, RedbStoreError> {
-    let dto = StoredPendingOutboundV3::from(op);
+    let dto = StoredPendingOutboundV4::from(op);
     let payload = encode_bincode(&dto)?;
     let mut out = Vec::with_capacity(6 + payload.len());
     out.extend_from_slice(&PENDING_OUTBOUND_MAGIC);
@@ -1090,7 +1401,7 @@ fn decode_pending_outbound(bytes: &[u8]) -> Result<DurableOutboundOp, RedbStoreE
     if version != PENDING_OUTBOUND_SCHEMA_VERSION {
         return Err(RedbStoreError::UnsupportedJournalSchema(version));
     }
-    let dto: StoredPendingOutboundV3 = decode_bincode(&bytes[6..])?;
+    let dto: StoredPendingOutboundV4 = decode_bincode(&bytes[6..])?;
     DurableOutboundOp::try_from(dto)
 }
 
@@ -1105,7 +1416,7 @@ fn encode_committed_op(outcome: &CommittedOpOutcome) -> Result<Vec<u8>, RedbStor
     let payload = encode_bincode(outcome)?;
     let mut out = Vec::with_capacity(6 + payload.len());
     out.extend_from_slice(&COMMITTED_OP_MAGIC);
-    out.extend_from_slice(&COMMITTED_OP_SCHEMA_VERSION.to_le_bytes());
+    out.extend_from_slice(&COMMITTED_OPS_SCHEMA_VERSION.to_le_bytes());
     out.extend_from_slice(&payload);
     Ok(out)
 }
@@ -1118,9 +1429,9 @@ fn decode_committed_op(bytes: &[u8]) -> Result<CommittedOpOutcome, RedbStoreErro
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
     match version {
-        COMMITTED_OP_SCHEMA_VERSION => decode_bincode(&bytes[6..]),
+        COMMITTED_OPS_SCHEMA_VERSION | 2 => decode_bincode(&bytes[6..]),
         1 => Ok(decode_bincode::<StoredCommittedOpV1>(&bytes[6..])?.outcome),
-        other => Err(RedbStoreError::UnsupportedJournalSchema(other)),
+        other => Err(RedbStoreError::UnsupportedCommittedOpsSchema(other)),
     }
 }
 
@@ -1349,6 +1660,8 @@ pub struct RedbStorage {
     write_txn_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     range_meta_calls: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
+    pending_outbound_decode_count: Arc<AtomicUsize>,
 }
 
 impl RedbStorage {
@@ -1367,6 +1680,8 @@ impl RedbStorage {
             write_txn_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             range_meta_calls: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_outbound_decode_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1383,6 +1698,8 @@ impl RedbStorage {
             write_txn_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             range_meta_calls: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_outbound_decode_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1402,6 +1719,8 @@ impl RedbStorage {
             write_txn_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             range_meta_calls: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_outbound_decode_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1445,6 +1764,20 @@ impl RedbStorage {
     #[cfg(any(test, feature = "test-support"))]
     pub fn reset_range_meta_calls(&self) {
         self.range_meta_calls.store(0, Ordering::Relaxed);
+    }
+
+    /// Total number of `PENDING_OUTBOUND` rows decoded via this storage handle
+    /// since creation or the most recent [`Self::reset_pending_outbound_decode_count`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_outbound_decode_count(&self) -> usize {
+        self.pending_outbound_decode_count.load(Ordering::Relaxed)
+    }
+
+    /// Reset the [`Self::pending_outbound_decode_count`] counter to zero.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_pending_outbound_decode_count(&self) {
+        self.pending_outbound_decode_count
+            .store(0, Ordering::Relaxed);
     }
 
     /// Self-healing fallback: if any prior read on this storage handle decoded an
@@ -1499,12 +1832,22 @@ impl RedbStorage {
             .map(|v| decode_schema_version(v.value()))
             .transpose()?;
         if let Some(version) = journal_version {
-            if !matches!(version, 1 | 2 | PENDING_OUTBOUND_SCHEMA_VERSION) {
+            if !matches!(version, 1..=PENDING_OUTBOUND_SCHEMA_VERSION) {
                 return Err(RedbStoreError::UnsupportedJournalSchema(version));
+            }
+        }
+        let committed_ops_version = schema_meta
+            .get(SCHEMA_COMMITTED_OPS_VERSION_KEY)?
+            .map(|v| decode_schema_version(v.value()))
+            .transpose()?;
+        if let Some(version) = committed_ops_version {
+            if !matches!(version, 1..=COMMITTED_OPS_SCHEMA_VERSION) {
+                return Err(RedbStoreError::UnsupportedCommittedOpsSchema(version));
             }
         }
         if meta_version != Some(META_SCHEMA_VERSION)
             || journal_version != Some(PENDING_OUTBOUND_SCHEMA_VERSION)
+            || committed_ops_version != Some(COMMITTED_OPS_SCHEMA_VERSION)
         {
             return Ok(false);
         }
@@ -1531,12 +1874,21 @@ impl RedbStorage {
         for table in ALL_TABLES {
             txn.open_table(table)?;
         }
-        let (needs_meta_migration, write_meta_version, needs_journal_migration, write_journal_version) = {
+        let (
+            needs_meta_migration,
+            write_meta_version,
+            needs_journal_migration,
+            write_journal_version,
+            needs_committed_ops_migration,
+            write_committed_ops_version,
+        ) = {
             let schema_meta = txn.open_table(SCHEMA_META)?;
             let meta = txn.open_table(META)?;
             let dir_nodes = txn.open_table(DIR_NODES)?;
             let mut children = txn.open_table(CHILDREN)?;
             let pending_outbound = txn.open_table(PENDING_OUTBOUND)?;
+            let pending_outbound_seq = txn.open_table(PENDING_OUTBOUND_SEQ)?;
+            let committed_operations = txn.open_table(COMMITTED_OPERATIONS)?;
 
             let stored_meta_version = schema_meta
                 .get(SCHEMA_META_VERSION_KEY)?
@@ -1553,8 +1905,18 @@ impl RedbStorage {
                 .map(|v| decode_schema_version(v.value()))
                 .transpose()?;
             if let Some(version) = stored_journal_version {
-                if !matches!(version, 1 | 2 | PENDING_OUTBOUND_SCHEMA_VERSION) {
+                if !matches!(version, 1..=PENDING_OUTBOUND_SCHEMA_VERSION) {
                     return Err(RedbStoreError::UnsupportedJournalSchema(version));
+                }
+            }
+
+            let stored_committed_ops_version = schema_meta
+                .get(SCHEMA_COMMITTED_OPS_VERSION_KEY)?
+                .map(|v| decode_schema_version(v.value()))
+                .transpose()?;
+            if let Some(version) = stored_committed_ops_version {
+                if !matches!(version, 1..=COMMITTED_OPS_SCHEMA_VERSION) {
+                    return Err(RedbStoreError::UnsupportedCommittedOpsSchema(version));
                 }
             }
 
@@ -1570,10 +1932,25 @@ impl RedbStorage {
             };
             let (needs_journal, write_journal) = match stored_journal_version {
                 Some(PENDING_OUTBOUND_SCHEMA_VERSION) => (false, false),
-                Some(1 | 2) | None => (!pending_outbound.is_empty()?, true),
+                Some(1..=3) | None => (
+                    !pending_outbound.is_empty()? || !pending_outbound_seq.is_empty()?,
+                    true,
+                ),
                 Some(other) => return Err(RedbStoreError::UnsupportedJournalSchema(other)),
             };
-            (needs_meta, write_meta, needs_journal, write_journal)
+            let (needs_committed_ops, write_committed_ops) = match stored_committed_ops_version {
+                Some(COMMITTED_OPS_SCHEMA_VERSION) => (false, false),
+                Some(1 | 2) | None => (!committed_operations.is_empty()?, true),
+                Some(other) => return Err(RedbStoreError::UnsupportedCommittedOpsSchema(other)),
+            };
+            (
+                needs_meta,
+                write_meta,
+                needs_journal,
+                write_journal,
+                needs_committed_ops,
+                write_committed_ops,
+            )
         };
         let rows_scanned = if needs_meta_migration {
             migrate_meta_v2_to_v3(&txn)?
@@ -1581,9 +1958,12 @@ impl RedbStorage {
             0
         };
         if needs_journal_migration {
-            migrate_pending_outbound_to_v3(&txn)?;
+            migrate_pending_outbound_to_v4(&txn)?;
         }
-        if write_meta_version || write_journal_version {
+        if needs_committed_ops_migration {
+            migrate_committed_operations_to_v3(&txn)?;
+        }
+        if write_meta_version || write_journal_version || write_committed_ops_version {
             let mut schema_meta = txn.open_table(SCHEMA_META)?;
             if write_meta_version {
                 schema_meta.insert(
@@ -1597,6 +1977,12 @@ impl RedbStorage {
                     PENDING_OUTBOUND_SCHEMA_VERSION.to_le_bytes().as_slice(),
                 )?;
             }
+            if write_committed_ops_version {
+                schema_meta.insert(
+                    SCHEMA_COMMITTED_OPS_VERSION_KEY,
+                    COMMITTED_OPS_SCHEMA_VERSION.to_le_bytes().as_slice(),
+                )?;
+            }
         }
         txn.commit()?;
         Ok((rows_scanned, 1))
@@ -1608,6 +1994,8 @@ impl RedbStorage {
             Arc::clone(&self.saw_legacy_meta),
             #[cfg(any(test, feature = "test-support"))]
             Arc::clone(&self.range_meta_calls),
+            #[cfg(any(test, feature = "test-support"))]
+            Arc::clone(&self.pending_outbound_decode_count),
         ))
     }
 
@@ -1914,37 +2302,41 @@ impl RedbStorage {
     }
 
     /// Settle a pending delete at `(ck, path)` if and only if the stored row is
-    /// `DurableOutboundOp::Delete(_)`. Short-circuits with 0 write transactions
-    /// when absent or when a different op kind occupies `(ck, path)`.
+    /// `DurableOutboundOp::Delete(d)` AND `d.op_id() == expected_op_id`.
+    /// Short-circuits with 0 write transactions when absent, when a different op
+    /// kind occupies `(ck, path)`, or when the stored operation has a different ID.
     pub fn settle_pending_delete_if_present(
         &self,
         ck: &CheckoutId,
         path: &CanonicalPath,
+        expected_op_id: OperationId,
     ) -> Result<(), RedbStoreError> {
         if !matches!(
             self.get_pending_outbound(ck, path)?,
-            Some(DurableOutboundOp::Delete(_))
+            Some(DurableOutboundOp::Delete(ref del)) if del.op_id() == expected_op_id
         ) {
             return Ok(());
         }
-        self.write_batch(|batch| batch.settle_pending_delete(ck, path))
+        self.write_batch(|batch| batch.settle_pending_delete(ck, path, expected_op_id))
     }
 
     /// Settle a pending rename at `(ck, from)` if and only if the stored row is
-    /// `DurableOutboundOp::Rename(_)`. Short-circuits with 0 write transactions
-    /// when absent or when a different op kind occupies `(ck, from)`.
+    /// `DurableOutboundOp::Rename(r)` AND `r.op_id() == expected_op_id`.
+    /// Short-circuits with 0 write transactions when absent, when a different op
+    /// kind occupies `(ck, from)`, or when the stored operation has a different ID.
     pub fn settle_pending_rename_if_present(
         &self,
         ck: &CheckoutId,
         from: &CanonicalPath,
+        expected_op_id: OperationId,
     ) -> Result<(), RedbStoreError> {
         if !matches!(
             self.get_pending_outbound(ck, from)?,
-            Some(DurableOutboundOp::Rename(_))
+            Some(DurableOutboundOp::Rename(ref ren)) if ren.op_id() == expected_op_id
         ) {
             return Ok(());
         }
-        self.write_batch(|batch| batch.settle_pending_rename(ck, from))
+        self.write_batch(|batch| batch.settle_pending_rename(ck, from, expected_op_id))
     }
 
     /// Remove the exact `(ck, path)` row from `PENDING_OUTBOUND` if present,
@@ -1977,6 +2369,8 @@ impl RedbStorage {
         Ok(RedbWriteTxn {
             txn: self.db.begin_write()?,
             saw_legacy_meta: Arc::clone(&self.saw_legacy_meta),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_outbound_decode_count: Arc::clone(&self.pending_outbound_decode_count),
         })
     }
 
@@ -2032,6 +2426,7 @@ impl RedbStorage {
         ] {
             delete_checkout_table(&txn, table, ck)?;
         }
+        delete_checkout_pending_outbound_seq(&txn, ck)?;
         txn.open_table(SOURCE_RECOVERY)?
             .remove(ck.as_str().as_bytes())?;
         txn.open_table(SCHEMA_META)?
@@ -2454,12 +2849,15 @@ impl RedbStorage {
     pub fn checkout_op_watermark(
         &self,
         ck: &CheckoutId,
-    ) -> Result<(u64, u64), RedbStoreError> {
+    ) -> Result<(u64, u64, bool), RedbStoreError> {
         self.begin_read()?.checkout_op_watermark(ck)
     }
 
-    pub fn alloc_operation_id(&self, ck: &CheckoutId) -> Result<OperationId, RedbStoreError> {
-        self.write_batch(|batch| batch.alloc_operation_id(ck))
+    pub fn alloc_journal_position(
+        &self,
+        ck: &CheckoutId,
+    ) -> Result<JournalPosition, RedbStoreError> {
+        self.write_batch(|batch| batch.alloc_journal_position(ck))
     }
 
     pub fn put_committed_operation(
@@ -2526,32 +2924,55 @@ impl RedbStorage {
         })
     }
 
-    /// Reclaim acknowledged entries (`seq <= settled_seq`) and any abandoned
-    /// generations (`gen != active_generation`) for `(slave_id, checkout_id)`
-    /// on subscribe, short-circuiting with zero write transactions when no
-    /// matching rows exist in `COMMITTED_OPERATIONS`.
+    /// Reclaim all historical `OperationId::Legacy` (`0x03`) rows for
+    /// `(slave_id, checkout_id)` — called ONLY once the slave reports
+    /// `legacy_ops_settled == true`. Short-circuits with 0 write transactions
+    /// when no legacy rows exist.
+    pub fn reclaim_legacy_committed_operations(
+        &self,
+        slave_id: &str,
+        checkout_id: &str,
+    ) -> Result<usize, RedbStoreError> {
+        if !self
+            .begin_read()?
+            .has_legacy_committed_operations(slave_id, checkout_id)?
+        {
+            return Ok(0);
+        }
+        self.write_batch(|batch| batch.reclaim_legacy_committed_operations(slave_id, checkout_id))
+    }
+
+    /// Reclaim acknowledged entries (`seq <= settled_seq`), any abandoned
+    /// generations (`gen != active_generation`), and (only when
+    /// `legacy_ops_settled == true`) historical `0x03` legacy entries for
+    /// `(slave_id, checkout_id)` on subscribe, short-circuiting with zero write
+    /// transactions when no matching rows exist in `COMMITTED_OPERATIONS`.
     pub fn reclaim_operations_for_subscribe(
         &self,
         slave_id: &str,
         checkout_id: &str,
         active_generation: u64,
         settled_seq: u64,
+        legacy_ops_settled: bool,
     ) -> Result<usize, RedbStoreError> {
-        if active_generation == 0 {
+        if active_generation == 0 && !legacy_ops_settled {
             return Ok(0);
         }
         let read = self.begin_read()?;
-        let has_ack = settled_seq != 0
+        let has_ack = active_generation != 0
+            && settled_seq != 0
             && read.has_committed_operations_up_to(
                 slave_id,
                 checkout_id,
                 active_generation,
                 settled_seq,
             )?;
-        let has_stale =
-            read.has_stale_operation_generations(slave_id, checkout_id, active_generation)?;
+        let has_stale = active_generation != 0
+            && read.has_stale_operation_generations(slave_id, checkout_id, active_generation)?;
+        let has_legacy = legacy_ops_settled
+            && read.has_legacy_committed_operations(slave_id, checkout_id)?;
         drop(read);
-        if !has_ack && !has_stale {
+        if !has_ack && !has_stale && !has_legacy {
             return Ok(0);
         }
         self.write_batch(|batch| {
@@ -2570,6 +2991,9 @@ impl RedbStorage {
                     checkout_id,
                     active_generation,
                 )?;
+            }
+            if has_legacy {
+                removed += batch.reclaim_legacy_committed_operations(slave_id, checkout_id)?;
             }
             Ok(removed)
         })
@@ -2626,6 +3050,8 @@ pub struct RedbReadTxn {
     saw_legacy_meta: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-support"))]
     range_meta_calls: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
+    pending_outbound_decode_count: Arc<AtomicUsize>,
     schema_meta: OnceCell<Option<BytesReadTable>>,
     meta: OnceCell<BytesReadTable>,
     dir_nodes: OnceCell<BytesReadTable>,
@@ -2633,6 +3059,7 @@ pub struct RedbReadTxn {
     last_synced: OnceCell<BytesReadTable>,
     unverified_hashes: OnceCell<Option<BytesReadTable>>,
     pending_outbound: OnceCell<Option<BytesReadTable>>,
+    pending_outbound_seq: OnceCell<Option<BytesReadTable>>,
     committed_operations: OnceCell<Option<BytesReadTable>>,
 }
 
@@ -2641,12 +3068,16 @@ impl RedbReadTxn {
         txn: redb::ReadTransaction,
         saw_legacy_meta: Arc<AtomicBool>,
         #[cfg(any(test, feature = "test-support"))] range_meta_calls: Arc<AtomicUsize>,
+        #[cfg(any(test, feature = "test-support"))]
+        pending_outbound_decode_count: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             txn,
             saw_legacy_meta,
             #[cfg(any(test, feature = "test-support"))]
             range_meta_calls,
+            #[cfg(any(test, feature = "test-support"))]
+            pending_outbound_decode_count,
             schema_meta: OnceCell::new(),
             meta: OnceCell::new(),
             dir_nodes: OnceCell::new(),
@@ -2654,8 +3085,19 @@ impl RedbReadTxn {
             last_synced: OnceCell::new(),
             unverified_hashes: OnceCell::new(),
             pending_outbound: OnceCell::new(),
+            pending_outbound_seq: OnceCell::new(),
             committed_operations: OnceCell::new(),
         }
+    }
+
+    fn decode_pending_outbound_counted(
+        &self,
+        bytes: &[u8],
+    ) -> Result<DurableOutboundOp, RedbStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.pending_outbound_decode_count
+            .fetch_add(1, Ordering::Relaxed);
+        decode_pending_outbound(bytes)
     }
 
     fn schema_meta_table(&self) -> Result<Option<&BytesReadTable>, RedbStoreError> {
@@ -2708,6 +3150,18 @@ impl RedbReadTxn {
             Err(err) => return Err(err.into()),
         };
         Ok(self.pending_outbound.get_or_init(|| opened).as_ref())
+    }
+
+    fn pending_outbound_seq_table(&self) -> Result<Option<&BytesReadTable>, RedbStoreError> {
+        if let Some(slot) = self.pending_outbound_seq.get() {
+            return Ok(slot.as_ref());
+        }
+        let opened = match self.txn.open_table(PENDING_OUTBOUND_SEQ) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(self.pending_outbound_seq.get_or_init(|| opened).as_ref())
     }
 
     fn committed_operations_table(&self) -> Result<Option<&BytesReadTable>, RedbStoreError> {
@@ -2878,7 +3332,9 @@ impl RedbReadTxn {
         let Some(table) = self.pending_outbound_table()? else {
             return Ok(None);
         };
-        get_row_from_table(table, ck, path, decode_pending_outbound)
+        get_row_from_table(table, ck, path, |bytes| {
+            self.decode_pending_outbound_counted(bytes)
+        })
     }
 
     pub fn list_pending_outbound(
@@ -2896,7 +3352,7 @@ impl RedbReadTxn {
             let Some(path) = path_from_key(ck, key.value()) else {
                 continue;
             };
-            out.push((path, decode_pending_outbound(value.value())?));
+            out.push((path, self.decode_pending_outbound_counted(value.value())?));
         }
         Ok(out)
     }
@@ -2909,7 +3365,9 @@ impl RedbReadTxn {
         let Some(table) = self.pending_outbound_table()? else {
             return Ok(Vec::new());
         };
-        collect_prefix(table, ck, prefix, decode_pending_outbound)
+        collect_prefix(table, ck, prefix, |bytes| {
+            self.decode_pending_outbound_counted(bytes)
+        })
     }
 
     pub fn has_pending_outbound_under(
@@ -2937,34 +3395,59 @@ impl RedbReadTxn {
             .transpose()
     }
 
+    /// Compute `(generation, settled_seq, legacy_ops_settled)` in strictly
+    /// `O(log N)` using the `PENDING_OUTBOUND_SEQ` secondary index, performing
+    /// zero `PENDING_OUTBOUND` row decodes.
     pub fn checkout_op_watermark(
         &self,
         ck: &CheckoutId,
-    ) -> Result<(u64, u64), RedbStoreError> {
-        let Some((generation, next_seq)) = self.outbound_op_seq(ck)? else {
-            return Ok((0, 0));
+    ) -> Result<(u64, u64, bool), RedbStoreError> {
+        let has_legacy = match self.pending_outbound_seq_table()? {
+            Some(seq_table) => {
+                let l_start = pending_outbound_legacy_bound(ck, 0);
+                let l_end = pending_outbound_legacy_bound(ck, 1);
+                seq_table
+                    .range(l_start.as_slice()..l_end.as_slice())?
+                    .next()
+                    .transpose()?
+                    .is_some()
+            }
+            None => false,
         };
-        let mut min_unsettled_seq: Option<u64> = None;
-        if let Some(table) = self.pending_outbound_table()? {
-            let start = checkout_bound(ck, 0);
-            let end = checkout_bound(ck, 1);
-            for item in table.range(start.as_slice()..end.as_slice())? {
-                let (_, value) = item?;
-                let op = decode_pending_outbound(value.value())?;
-                let op_id = op.op_id();
-                if op_id.generation == generation {
-                    min_unsettled_seq = Some(match min_unsettled_seq {
-                        Some(cur) => cur.min(op_id.seq),
-                        None => op_id.seq,
-                    });
+        let legacy_ops_settled = !has_legacy;
+        let Some((generation, next_seq)) = self.outbound_op_seq(ck)? else {
+            return Ok((0, 0, legacy_ops_settled));
+        };
+        let first_seq = match self.pending_outbound_seq_table()? {
+            Some(seq_table) => {
+                let start = pending_outbound_seq_bound(ck, generation, 0);
+                let end = pending_outbound_seq_bound(ck, generation, u64::MAX);
+                match seq_table
+                    .range(start.as_slice()..=end.as_slice())?
+                    .next()
+                    .transpose()?
+                {
+                    Some((key, _)) => {
+                        let raw = key.value();
+                        if raw.len() < 8 {
+                            return Err(RedbStoreError::Bincode(
+                                "malformed pending_outbound_seq key".into(),
+                            ));
+                        }
+                        Some(u64::from_be_bytes(
+                            raw[raw.len() - 8..].try_into().expect("8 bytes"),
+                        ))
+                    }
+                    None => None,
                 }
             }
-        }
-        let settled_seq = match min_unsettled_seq {
+            None => None,
+        };
+        let settled_seq = match first_seq {
             Some(min_seq) => min_seq.saturating_sub(1),
             None => next_seq.saturating_sub(1),
         };
-        Ok((generation, settled_seq))
+        Ok((generation, settled_seq, legacy_ops_settled))
     }
 
     pub fn get_committed_operation(
@@ -2973,9 +3456,6 @@ impl RedbReadTxn {
         checkout_id: &str,
         op_id: OperationId,
     ) -> Result<Option<CommittedOpOutcome>, RedbStoreError> {
-        if op_id.is_none() {
-            return Ok(None);
-        }
         let Some(table) = self.committed_operations_table()? else {
             return Ok(None);
         };
@@ -3042,6 +3522,23 @@ impl RedbReadTxn {
         Ok(false)
     }
 
+    pub fn has_legacy_committed_operations(
+        &self,
+        slave_id: &str,
+        checkout_id: &str,
+    ) -> Result<bool, RedbStoreError> {
+        let Some(table) = self.committed_operations_table()? else {
+            return Ok(false);
+        };
+        let start = committed_op_legacy_bound(slave_id, checkout_id, [0u8; 16]);
+        let end = committed_op_legacy_bound(slave_id, checkout_id, [0xFFu8; 16]);
+        Ok(table
+            .range(start.as_slice()..=end.as_slice())?
+            .next()
+            .transpose()?
+            .is_some())
+    }
+
     pub fn count_committed_operations(
         &self,
         slave_id: &str,
@@ -3054,6 +3551,12 @@ impl RedbReadTxn {
         let end = committed_op_bound(slave_id, checkout_id, u64::MAX, u64::MAX);
         let mut count = 0usize;
         for row in table.range(start.as_slice()..=end.as_slice())? {
+            let _ = row?;
+            count += 1;
+        }
+        let l_start = committed_op_legacy_bound(slave_id, checkout_id, [0u8; 16]);
+        let l_end = committed_op_legacy_bound(slave_id, checkout_id, [0xFFu8; 16]);
+        for row in table.range(l_start.as_slice()..=l_end.as_slice())? {
             let _ = row?;
             count += 1;
         }
@@ -3076,11 +3579,18 @@ fn open_cached_read_table<'a>(
 pub struct RedbWriteTxn {
     txn: redb::WriteTransaction,
     saw_legacy_meta: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
+    pending_outbound_decode_count: Arc<AtomicUsize>,
 }
 
 impl RedbWriteTxn {
     pub fn batch(&mut self) -> RedbWriteBatch<'_> {
-        RedbWriteBatch::new(&self.txn, &self.saw_legacy_meta)
+        RedbWriteBatch::new(
+            &self.txn,
+            &self.saw_legacy_meta,
+            #[cfg(any(test, feature = "test-support"))]
+            &self.pending_outbound_decode_count,
+        )
     }
 
     pub fn commit(self) -> Result<(), RedbStoreError> {
@@ -3092,6 +3602,8 @@ impl RedbWriteTxn {
 pub struct RedbWriteBatch<'txn> {
     txn: &'txn redb::WriteTransaction,
     saw_legacy_meta: &'txn AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    pending_outbound_decode_count: &'txn AtomicUsize,
     schema_meta: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     meta: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     dir_nodes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
@@ -3099,6 +3611,7 @@ pub struct RedbWriteBatch<'txn> {
     last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     unverified_hashes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     pending_outbound: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    pending_outbound_seq: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_epochs: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_intents: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     committed_mutations: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
@@ -3107,10 +3620,17 @@ pub struct RedbWriteBatch<'txn> {
 }
 
 impl<'txn> RedbWriteBatch<'txn> {
-    fn new(txn: &'txn redb::WriteTransaction, saw_legacy_meta: &'txn AtomicBool) -> Self {
+    fn new(
+        txn: &'txn redb::WriteTransaction,
+        saw_legacy_meta: &'txn AtomicBool,
+        #[cfg(any(test, feature = "test-support"))]
+        pending_outbound_decode_count: &'txn AtomicUsize,
+    ) -> Self {
         Self {
             txn,
             saw_legacy_meta,
+            #[cfg(any(test, feature = "test-support"))]
+            pending_outbound_decode_count,
             schema_meta: None,
             meta: None,
             dir_nodes: None,
@@ -3118,12 +3638,23 @@ impl<'txn> RedbWriteBatch<'txn> {
             last_synced: None,
             unverified_hashes: None,
             pending_outbound: None,
+            pending_outbound_seq: None,
             recovery_epochs: None,
             recovery_intents: None,
             committed_mutations: None,
             committed_operations: None,
             pending_certifications: Vec::new(),
         }
+    }
+
+    fn decode_pending_outbound_counted(
+        &self,
+        bytes: &[u8],
+    ) -> Result<DurableOutboundOp, RedbStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.pending_outbound_decode_count
+            .fetch_add(1, Ordering::Relaxed);
+        decode_pending_outbound(bytes)
     }
 
     fn schema_meta_table(
@@ -3193,6 +3724,18 @@ impl<'txn> RedbWriteBatch<'txn> {
             .pending_outbound
             .as_mut()
             .expect("pending_outbound table opened"))
+    }
+
+    fn pending_outbound_seq_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.pending_outbound_seq.is_none() {
+            self.pending_outbound_seq = Some(self.txn.open_table(PENDING_OUTBOUND_SEQ)?);
+        }
+        Ok(self
+            .pending_outbound_seq
+            .as_mut()
+            .expect("pending_outbound_seq table opened"))
     }
 
     fn recovery_epochs_table(
@@ -3527,35 +4070,50 @@ impl<'txn> RedbWriteBatch<'txn> {
             .transpose()
     }
 
-    /// Atomically allocate the next monotonic [`OperationId`] for `ck` inside
+    /// Atomically allocate the next monotonic [`JournalPosition`] for `ck` inside
     /// the active write transaction, lazily initializing a non-zero random
     /// generation at `next_seq = 1` on first use.
-    pub fn alloc_operation_id(&mut self, ck: &CheckoutId) -> Result<OperationId, RedbStoreError> {
-        alloc_operation_id_in_table(self.schema_meta_table()?, ck)
+    pub fn alloc_journal_position(
+        &mut self,
+        ck: &CheckoutId,
+    ) -> Result<JournalPosition, RedbStoreError> {
+        alloc_journal_position_in_table(self.schema_meta_table()?, ck)
     }
 
     fn ensure_outbound_op_seq_past(
         &mut self,
         ck: &CheckoutId,
-        op_id: OperationId,
+        pos: JournalPosition,
     ) -> Result<(), RedbStoreError> {
-        if op_id.is_none() {
-            return Ok(());
-        }
-        ensure_outbound_op_seq_past_in_table(self.schema_meta_table()?, ck, op_id)
+        ensure_outbound_op_seq_past_in_table(self.schema_meta_table()?, ck, pos)
     }
 
-    /// Write `op` into `PENDING_OUTBOUND`, deriving the storage key exclusively
-    /// from `op.key_path()`, and advancing `SCHEMA_META[outbound_op_seq]` past
-    /// `op.op_id().seq` inside the same write transaction.
+    /// Write `op` into `PENDING_OUTBOUND` and update `PENDING_OUTBOUND_SEQ`
+    /// atomically (removing any replaced row's index entries first), deriving
+    /// the storage key exclusively from `op.key_path()`, and advancing
+    /// `SCHEMA_META[outbound_op_seq]` past `op.position().seq_u64()` inside
+    /// the same write transaction.
     pub fn put_pending_outbound(
         &mut self,
         ck: &CheckoutId,
         op: &DurableOutboundOp,
     ) -> Result<(), RedbStoreError> {
         let encoded = encode_pending_outbound(op)?;
-        put_row(self.pending_outbound_table()?, ck, op.key_path(), &encoded)?;
-        self.ensure_outbound_op_seq_past(ck, op.op_id())
+        let key = storage_key(ck, op.key_path());
+        let old_bytes = self
+            .pending_outbound_table()?
+            .insert(key.as_slice(), encoded.as_slice())?
+            .map(|guard| guard.value().to_vec());
+        let old_op = old_bytes
+            .as_deref()
+            .map(|raw| self.decode_pending_outbound_counted(raw))
+            .transpose()?;
+        let seq_table = self.pending_outbound_seq_table()?;
+        if let Some(prev) = old_op.as_ref() {
+            remove_pending_outbound_seq_entries(seq_table, ck, prev)?;
+        }
+        insert_pending_outbound_seq_entries(seq_table, ck, op)?;
+        self.ensure_outbound_op_seq_past(ck, op.position())
     }
 
     pub fn get_pending_outbound(
@@ -3563,18 +4121,21 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<Option<DurableOutboundOp>, RedbStoreError> {
-        get_row_from_table(
-            self.pending_outbound_table()?,
-            ck,
-            path,
-            decode_pending_outbound,
-        )
+        #[cfg(any(test, feature = "test-support"))]
+        let counter = self.pending_outbound_decode_count;
+        get_row_from_table(self.pending_outbound_table()?, ck, path, |bytes| {
+            #[cfg(any(test, feature = "test-support"))]
+            counter.fetch_add(1, Ordering::Relaxed);
+            decode_pending_outbound(bytes)
+        })
     }
 
     pub fn list_pending_outbound(
         &mut self,
         ck: &CheckoutId,
     ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let counter = self.pending_outbound_decode_count;
         let start = checkout_bound(ck, 0);
         let end = checkout_bound(ck, 1);
         let mut out = Vec::new();
@@ -3586,6 +4147,8 @@ impl<'txn> RedbWriteBatch<'txn> {
             let Some(path) = path_from_key(ck, key.value()) else {
                 continue;
             };
+            #[cfg(any(test, feature = "test-support"))]
+            counter.fetch_add(1, Ordering::Relaxed);
             out.push((path, decode_pending_outbound(value.value())?));
         }
         Ok(out)
@@ -3596,30 +4159,72 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
-        collect_prefix(
-            self.pending_outbound_table()?,
-            ck,
-            prefix,
-            decode_pending_outbound,
-        )
+        #[cfg(any(test, feature = "test-support"))]
+        let counter = self.pending_outbound_decode_count;
+        collect_prefix(self.pending_outbound_table()?, ck, prefix, |bytes| {
+            #[cfg(any(test, feature = "test-support"))]
+            counter.fetch_add(1, Ordering::Relaxed);
+            decode_pending_outbound(bytes)
+        })
     }
 
-    /// Remove ONLY the single row at `(ck, path)`.
+    /// Remove ONLY the single row at `(ck, path)` from `PENDING_OUTBOUND` and
+    /// its corresponding secondary-index entry(ies) from `PENDING_OUTBOUND_SEQ`.
     pub fn cancel_pending_exact(
         &mut self,
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        remove_key(self.pending_outbound_table()?, ck, path)
+        let key = storage_key(ck, path);
+        let removed = self
+            .pending_outbound_table()?
+            .remove(key.as_slice())?
+            .map(|guard| guard.value().to_vec());
+        if let Some(raw) = removed {
+            let op = self.decode_pending_outbound_counted(&raw)?;
+            remove_pending_outbound_seq_entries(self.pending_outbound_seq_table()?, ck, &op)?;
+        }
+        Ok(())
     }
 
-    /// Remove every `PENDING_OUTBOUND` row at or below `(ck, prefix)`.
+    /// Remove every `PENDING_OUTBOUND` row at or below `(ck, prefix)` and its
+    /// corresponding secondary-index entry(ies) from `PENDING_OUTBOUND_SEQ`.
     pub fn cancel_pending_subtree(
         &mut self,
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        delete_interest_prefix(self.pending_outbound_table()?, ck, prefix)
+        let mut removed_raw = Vec::new();
+        {
+            let pending = self.pending_outbound_table()?;
+            if prefix.as_str() != "/" {
+                let exact = storage_key(ck, prefix);
+                if let Some(guard) = pending.remove(exact.as_slice())? {
+                    removed_raw.push(guard.value().to_vec());
+                }
+            }
+            let (start, end) = descendant_range(ck, prefix);
+            let mut has_desc = false;
+            for item in pending.range(start.as_slice()..end.as_slice())? {
+                let (_, val) = item?;
+                removed_raw.push(val.value().to_vec());
+                has_desc = true;
+            }
+            if has_desc {
+                pending.retain_in(start.as_slice()..end.as_slice(), |_, _| false)?;
+            }
+        }
+        if !removed_raw.is_empty() {
+            let mut ops = Vec::with_capacity(removed_raw.len());
+            for raw in &removed_raw {
+                ops.push(self.decode_pending_outbound_counted(raw)?);
+            }
+            let seq_table = self.pending_outbound_seq_table()?;
+            for op in &ops {
+                remove_pending_outbound_seq_entries(seq_table, ck, op)?;
+            }
+        }
+        Ok(())
     }
 
     /// Unified cancellation when `path` is replaced by a live entry:
@@ -3639,30 +4244,34 @@ impl<'txn> RedbWriteBatch<'txn> {
         }
     }
 
-    /// Remove `(ck, path)` ONLY if it currently holds `DurableOutboundOp::Delete(_)`.
+    /// Remove `(ck, path)` ONLY if it currently holds `DurableOutboundOp::Delete(d)`
+    /// AND `d.op_id() == expected_op_id`.
     pub fn settle_pending_delete(
         &mut self,
         ck: &CheckoutId,
         path: &CanonicalPath,
+        expected_op_id: OperationId,
     ) -> Result<(), RedbStoreError> {
         if matches!(
             self.get_pending_outbound(ck, path)?,
-            Some(DurableOutboundOp::Delete(_))
+            Some(DurableOutboundOp::Delete(ref del)) if del.op_id() == expected_op_id
         ) {
             self.cancel_pending_exact(ck, path)?;
         }
         Ok(())
     }
 
-    /// Remove `(ck, from)` ONLY if it currently holds `DurableOutboundOp::Rename(_)`.
+    /// Remove `(ck, from)` ONLY if it currently holds `DurableOutboundOp::Rename(r)`
+    /// AND `r.op_id() == expected_op_id`.
     pub fn settle_pending_rename(
         &mut self,
         ck: &CheckoutId,
         from: &CanonicalPath,
+        expected_op_id: OperationId,
     ) -> Result<(), RedbStoreError> {
         if matches!(
             self.get_pending_outbound(ck, from)?,
-            Some(DurableOutboundOp::Rename(_))
+            Some(DurableOutboundOp::Rename(ref ren)) if ren.op_id() == expected_op_id
         ) {
             self.cancel_pending_exact(ck, from)?;
         }
@@ -3713,9 +4322,6 @@ impl<'txn> RedbWriteBatch<'txn> {
         checkout_id: &str,
         op_id: OperationId,
     ) -> Result<Option<CommittedOpOutcome>, RedbStoreError> {
-        if op_id.is_none() {
-            return Ok(None);
-        }
         let key = committed_op_key(slave_id, checkout_id, op_id);
         self.committed_operations_table()?
             .get(key.as_slice())?
@@ -3730,9 +4336,6 @@ impl<'txn> RedbWriteBatch<'txn> {
         op_id: OperationId,
         outcome: &CommittedOpOutcome,
     ) -> Result<(), RedbStoreError> {
-        if op_id.is_none() {
-            return Ok(());
-        }
         let op_key = committed_op_key(slave_id, checkout_id, op_id);
         let encoded = encode_committed_op(outcome)?;
         self.committed_operations_table()?
@@ -3765,8 +4368,10 @@ impl<'txn> RedbWriteBatch<'txn> {
         Ok(removed)
     }
 
-    /// Reclaim all committed ledger entries for `(slave_id, checkout_id)` from
-    /// abandoned generations (`gen != active_generation`) in `O(log N + K_stale)`.
+    /// Reclaim all positioned (`0x00`) committed ledger entries for
+    /// `(slave_id, checkout_id)` from abandoned generations
+    /// (`gen != active_generation`) in `O(log N + K_stale)`.
+    /// Never touches `0x03` legacy entries.
     pub fn reclaim_stale_operation_generations(
         &mut self,
         slave_id: &str,
@@ -3792,6 +4397,26 @@ impl<'txn> RedbWriteBatch<'txn> {
                 false
             })?;
         }
+        Ok(removed)
+    }
+
+    /// Reclaim all historical `OperationId::Legacy` (`0x03`) rows for
+    /// `(slave_id, checkout_id)` in `O(log N + K_legacy)`.
+    pub fn reclaim_legacy_committed_operations(
+        &mut self,
+        slave_id: &str,
+        checkout_id: &str,
+    ) -> Result<usize, RedbStoreError> {
+        let start = committed_op_legacy_bound(slave_id, checkout_id, [0u8; 16]);
+        let end = committed_op_legacy_bound(slave_id, checkout_id, [0xFFu8; 16]);
+        let mut removed = 0usize;
+        self.committed_operations_table()?.retain_in(
+            start.as_slice()..=end.as_slice(),
+            |_, _| {
+                removed += 1;
+                false
+            },
+        )?;
         Ok(removed)
     }
 
@@ -3913,43 +4538,44 @@ fn decode_outbound_op_seq(bytes: &[u8]) -> Result<(u64, u64), RedbStoreError> {
     Ok((generation, next_seq))
 }
 
-fn alloc_operation_id_in_table(
+fn alloc_journal_position_in_table(
     schema_meta: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     ck: &CheckoutId,
-) -> Result<OperationId, RedbStoreError> {
+) -> Result<JournalPosition, RedbStoreError> {
     let key = outbound_op_seq_key(ck);
     let (generation, seq) = match schema_meta.get(key.as_slice())? {
         Some(guard) => decode_outbound_op_seq(guard.value())?,
-        None => (OperationId::random_generation(), 1),
+        None => (JournalPosition::random_generation().get(), 1),
     };
+    let pos = JournalPosition::new(generation, seq).ok_or_else(|| {
+        RedbStoreError::Bincode("outbound operation sequence counter has zero component".into())
+    })?;
     let next_seq = seq.checked_add(1).ok_or_else(|| {
         RedbStoreError::Bincode("outbound operation sequence counter exhausted".into())
     })?;
     let encoded = encode_outbound_op_seq(generation, next_seq);
     schema_meta.insert(key.as_slice(), encoded.as_slice())?;
-    Ok(OperationId { generation, seq })
+    Ok(pos)
 }
 
 fn ensure_outbound_op_seq_past_in_table(
     schema_meta: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     ck: &CheckoutId,
-    op_id: OperationId,
+    pos: JournalPosition,
 ) -> Result<(), RedbStoreError> {
-    if op_id.is_none() {
-        return Ok(());
-    }
     let key = outbound_op_seq_key(ck);
-    let min_next = op_id.seq.saturating_add(1);
+    let generation = pos.generation_u64();
+    let min_next = pos.seq_u64().saturating_add(1);
     let existing = schema_meta
         .get(key.as_slice())?
         .map(|guard| decode_outbound_op_seq(guard.value()))
         .transpose()?;
     match existing {
         None => {
-            let encoded = encode_outbound_op_seq(op_id.generation, min_next);
+            let encoded = encode_outbound_op_seq(generation, min_next);
             schema_meta.insert(key.as_slice(), encoded.as_slice())?;
         }
-        Some((stored_gen, stored_next)) if stored_gen == op_id.generation => {
+        Some((stored_gen, stored_next)) if stored_gen == generation => {
             if stored_next < min_next {
                 let encoded = encode_outbound_op_seq(stored_gen, min_next);
                 schema_meta.insert(key.as_slice(), encoded.as_slice())?;
@@ -3957,6 +4583,88 @@ fn ensure_outbound_op_seq_past_in_table(
         }
         Some(_) => {}
     }
+    Ok(())
+}
+
+fn pending_outbound_seq_bound(ck: &CheckoutId, generation: u64, seq: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + ck.0.len() + 1 + 16);
+    key.push(0x00);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0x00);
+    key.extend_from_slice(&generation.to_be_bytes());
+    key.extend_from_slice(&seq.to_be_bytes());
+    key
+}
+
+fn pending_outbound_seq_key(ck: &CheckoutId, pos: JournalPosition) -> Vec<u8> {
+    pending_outbound_seq_bound(ck, pos.generation_u64(), pos.seq_u64())
+}
+
+fn pending_outbound_seq_checkout_bound(ck: &CheckoutId, sep: u8) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + ck.0.len() + 1);
+    key.push(0x00);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(sep);
+    key
+}
+
+fn pending_outbound_legacy_bound(ck: &CheckoutId, sep: u8) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + ck.0.len() + 1);
+    key.push(0x01);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(sep);
+    key
+}
+
+fn pending_outbound_legacy_key(ck: &CheckoutId, raw: [u8; 16]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + ck.0.len() + 1 + 16);
+    key.push(0x01);
+    key.extend_from_slice(ck.0.as_bytes());
+    key.push(0x00);
+    key.extend_from_slice(&raw);
+    key
+}
+
+fn insert_pending_outbound_seq_entries(
+    seq_table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+    ck: &CheckoutId,
+    op: &DurableOutboundOp,
+) -> Result<(), RedbStoreError> {
+    let path_bytes = op.key_path().as_str().as_bytes();
+    let skey = pending_outbound_seq_key(ck, op.position());
+    seq_table.insert(skey.as_slice(), path_bytes)?;
+    if let OperationId::Legacy(raw) = op.op_id() {
+        let lkey = pending_outbound_legacy_key(ck, raw);
+        seq_table.insert(lkey.as_slice(), path_bytes)?;
+    }
+    Ok(())
+}
+
+fn remove_pending_outbound_seq_entries(
+    seq_table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+    ck: &CheckoutId,
+    op: &DurableOutboundOp,
+) -> Result<(), RedbStoreError> {
+    let skey = pending_outbound_seq_key(ck, op.position());
+    seq_table.remove(skey.as_slice())?;
+    if let OperationId::Legacy(raw) = op.op_id() {
+        let lkey = pending_outbound_legacy_key(ck, raw);
+        seq_table.remove(lkey.as_slice())?;
+    }
+    Ok(())
+}
+
+fn delete_checkout_pending_outbound_seq(
+    txn: &redb::WriteTransaction,
+    ck: &CheckoutId,
+) -> Result<(), RedbStoreError> {
+    let mut seq_table = txn.open_table(PENDING_OUTBOUND_SEQ)?;
+    let s_start = pending_outbound_seq_checkout_bound(ck, 0);
+    let s_end = pending_outbound_seq_checkout_bound(ck, 1);
+    seq_table.retain_in(s_start.as_slice()..s_end.as_slice(), |_, _| false)?;
+    let l_start = pending_outbound_legacy_bound(ck, 0);
+    let l_end = pending_outbound_legacy_bound(ck, 1);
+    seq_table.retain_in(l_start.as_slice()..l_end.as_slice(), |_, _| false)?;
     Ok(())
 }
 
@@ -3972,8 +4680,24 @@ fn committed_op_bound(slave_id: &str, checkout_id: &str, generation: u64, seq: u
     key
 }
 
+fn committed_op_legacy_bound(slave_id: &str, checkout_id: &str, raw: [u8; 16]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + slave_id.len() + 1 + checkout_id.len() + 1 + 16);
+    key.push(0x03);
+    key.extend_from_slice(slave_id.as_bytes());
+    key.push(0);
+    key.extend_from_slice(checkout_id.as_bytes());
+    key.push(0);
+    key.extend_from_slice(&raw);
+    key
+}
+
 fn committed_op_key(slave_id: &str, checkout_id: &str, op_id: OperationId) -> Vec<u8> {
-    committed_op_bound(slave_id, checkout_id, op_id.generation, op_id.seq)
+    match op_id {
+        OperationId::Positioned(pos) => {
+            committed_op_bound(slave_id, checkout_id, pos.generation_u64(), pos.seq_u64())
+        }
+        OperationId::Legacy(raw) => committed_op_legacy_bound(slave_id, checkout_id, raw),
+    }
 }
 
 fn slave_epoch_key(slave_id: &str, checkout_id: &str, prefix: &CanonicalPath) -> Vec<u8> {
@@ -4540,10 +5264,30 @@ fn migrate_meta_v2_to_v3(txn: &redb::WriteTransaction) -> Result<usize, RedbStor
     Ok(total_scanned)
 }
 
+/// Historical pre-v4 `DurableDeleteBasis` wire layout (without `retried: bool`).
+#[derive(Deserialize)]
+enum LegacyDurableDeleteBasis {
+    Leaf(FileNode),
+    Directory { basis: FileNode, mode: u32 },
+}
+
+impl From<LegacyDurableDeleteBasis> for DurableDeleteBasis {
+    fn from(old: LegacyDurableDeleteBasis) -> Self {
+        match old {
+            LegacyDurableDeleteBasis::Leaf(node) => Self::Leaf(node),
+            LegacyDurableDeleteBasis::Directory { basis, mode } => Self::Directory {
+                basis,
+                mode,
+                retried: false,
+            },
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct LegacyDeleteEntry40e65e6 {
     path: CanonicalPath,
-    basis: DurableDeleteBasis,
+    basis: LegacyDurableDeleteBasis,
 }
 
 #[derive(Deserialize)]
@@ -4564,7 +5308,7 @@ enum LegacyPendingOutboundGrouped {
 #[derive(Deserialize)]
 struct LegacyPendingDeleteV1 {
     path: CanonicalPath,
-    basis: DurableDeleteBasis,
+    basis: LegacyDurableDeleteBasis,
 }
 
 #[derive(Deserialize)]
@@ -4586,7 +5330,7 @@ enum LegacyPendingOutboundIndividualV1 {
 struct LegacyPendingDeleteV2 {
     op_id: [u8; 16],
     path: CanonicalPath,
-    basis: DurableDeleteBasis,
+    basis: LegacyDurableDeleteBasis,
 }
 
 #[derive(Deserialize)]
@@ -4620,6 +5364,52 @@ enum LegacyPendingOutboundV2 {
     DirectoryRename(LegacyDirectoryRenameV2),
 }
 
+#[derive(Deserialize)]
+struct LegacyPendingDeleteSpecV3 {
+    path: CanonicalPath,
+    basis: LegacyDurableDeleteBasis,
+}
+
+#[derive(Deserialize)]
+struct LegacyPendingDeleteV3 {
+    op_id: JournalPosition,
+    path: CanonicalPath,
+    basis: LegacyDurableDeleteBasis,
+}
+
+#[derive(Deserialize)]
+struct LegacyLeafRenameV3 {
+    op_id: JournalPosition,
+    from: CanonicalPath,
+    to: CanonicalPath,
+    from_basis: FileNode,
+    to_payload: ImmutableRenamePayload,
+}
+
+#[derive(Deserialize)]
+enum LegacySubtreeFallbackV3 {
+    Complete(Vec<LegacyPendingDeleteSpecV3>),
+    RequiresReconciliation,
+}
+
+#[derive(Deserialize)]
+struct LegacyDirectoryRenameV3 {
+    op_id: JournalPosition,
+    from: CanonicalPath,
+    to: CanonicalPath,
+    from_basis: FileNode,
+    from_dir_mode: u32,
+    to_payload: ImmutableRenamePayload,
+    fallback: LegacySubtreeFallbackV3,
+}
+
+#[derive(Deserialize)]
+enum LegacyPendingOutboundV3 {
+    Delete(LegacyPendingDeleteV3),
+    LeafRename(LegacyLeafRenameV3),
+    DirectoryRename(LegacyDirectoryRenameV3),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_legacy_dir_source_deletes(
     meta: &redb::Table<'_, &'static [u8], &'static [u8]>,
@@ -4642,6 +5432,7 @@ fn collect_legacy_dir_source_deletes(
         DurableDeleteBasis::Directory {
             basis: from_basis,
             mode,
+            retried: false,
         },
     );
 
@@ -4661,6 +5452,7 @@ fn collect_legacy_dir_source_deletes(
                     DurableDeleteBasis::Directory {
                         basis: row.node,
                         mode: m.mode(),
+                        retried: false,
                     },
                 );
             }
@@ -4689,6 +5481,7 @@ fn collect_legacy_dir_source_deletes(
                     DurableDeleteBasis::Directory {
                         basis: row.node,
                         mode: m.mode(),
+                        retried: false,
                     },
                 );
             }
@@ -4710,7 +5503,8 @@ fn collect_legacy_dir_source_deletes(
 
 #[allow(clippy::too_many_arguments)]
 fn build_migrated_dir_rename(
-    op_id: OperationId,
+    identity: OperationId,
+    position: JournalPosition,
     from: CanonicalPath,
     to: CanonicalPath,
     from_basis: FileNode,
@@ -4718,23 +5512,20 @@ fn build_migrated_dir_rename(
     to_payload: ImmutableRenamePayload,
     fallback: SubtreeFallback,
 ) -> Option<PendingRename> {
-    match fallback {
-        SubtreeFallback::Complete(specs) => {
-            PendingRename::subtree(op_id, from, to, from_basis, mode, to_payload, specs)
-        }
-        SubtreeFallback::RequiresReconciliation => {
-            PendingRename::subtree_incomplete(op_id, from, to, from_basis, mode, to_payload)
-        }
-    }
+    PendingRename::subtree_with_identity(
+        identity, position, from, to, from_basis, mode, to_payload, fallback, false,
+    )
 }
 
 /// Atomically migrate legacy `PENDING_OUTBOUND` rows (`40e65e6` grouped v1,
-/// `f5a0a18`/`0b7ad2b` unversioned individual v1, and `e885c19..4a4abad`
-/// `ASPO` v2) into the versioned `ASPO` v3 envelope format inside the caller's
-/// write transaction, assigning monotonic [`OperationId`]s from
-/// `SCHEMA_META[outbound_op_seq]`.
-fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), RedbStoreError> {
+/// `f5a0a18`/`0b7ad2b` unversioned individual v1, `e885c19..4a4abad` `ASPO` v2
+/// preserving original 128-bit `OperationId::Legacy` identities, and
+/// `c75a268..36ceab9` `ASPO` v3) into the versioned `ASPO` v4 envelope format
+/// inside the caller's write transaction, and rebuild `PENDING_OUTBOUND_SEQ`
+/// completely for all v4 rows.
+fn migrate_pending_outbound_to_v4(txn: &redb::WriteTransaction) -> Result<(), RedbStoreError> {
     let mut pending = txn.open_table(PENDING_OUTBOUND)?;
+    let mut pending_seq = txn.open_table(PENDING_OUTBOUND_SEQ)?;
     let meta = txn.open_table(META)?;
     let last_synced = txn.open_table(LAST_SYNCED)?;
     let mut schema_meta = txn.open_table(SCHEMA_META)?;
@@ -4764,7 +5555,83 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
             match version {
                 PENDING_OUTBOUND_SCHEMA_VERSION => {
                     let op = decode_pending_outbound(&raw_val)?;
-                    ensure_outbound_op_seq_past_in_table(&mut schema_meta, &ck, op.op_id())?;
+                    ensure_outbound_op_seq_past_in_table(&mut schema_meta, &ck, op.position())?;
+                    continue;
+                }
+                3 => {
+                    keys_to_remove.push(raw_key);
+                    let v3: LegacyPendingOutboundV3 = decode_bincode(&raw_val[6..])?;
+                    let migrated = match v3 {
+                        LegacyPendingOutboundV3::Delete(del) => {
+                            ensure_outbound_op_seq_past_in_table(&mut schema_meta, &ck, del.op_id)?;
+                            DurableOutboundOp::Delete(PendingDelete::new(
+                                del.op_id,
+                                del.path,
+                                del.basis.into(),
+                            ))
+                        }
+                        LegacyPendingOutboundV3::LeafRename(leaf) => {
+                            ensure_outbound_op_seq_past_in_table(
+                                &mut schema_meta,
+                                &ck,
+                                leaf.op_id,
+                            )?;
+                            PendingRename::leaf(
+                                leaf.op_id,
+                                leaf.from,
+                                leaf.to,
+                                leaf.from_basis,
+                                leaf.to_payload,
+                            )
+                            .map(DurableOutboundOp::Rename)
+                            .ok_or_else(|| {
+                                RedbStoreError::Bincode(
+                                    "invalid ASPO v3 LeafRename invariants".into(),
+                                )
+                            })?
+                        }
+                        LegacyPendingOutboundV3::DirectoryRename(dir) => {
+                            ensure_outbound_op_seq_past_in_table(&mut schema_meta, &ck, dir.op_id)?;
+                            let fallback = match dir.fallback {
+                                LegacySubtreeFallbackV3::Complete(source_deletes) => {
+                                    let mut specs = Vec::with_capacity(source_deletes.len());
+                                    for item in source_deletes {
+                                        if !dir.from.covers(&item.path) {
+                                            return Err(RedbStoreError::Bincode(
+                                                "invalid ASPO v3 DirectoryRename: source_delete outside source subtree"
+                                                    .into(),
+                                            ));
+                                        }
+                                        specs.push(PendingDeleteSpec::new(
+                                            item.path,
+                                            item.basis.into(),
+                                        ));
+                                    }
+                                    SubtreeFallback::Complete(specs)
+                                }
+                                LegacySubtreeFallbackV3::RequiresReconciliation => {
+                                    SubtreeFallback::RequiresReconciliation
+                                }
+                            };
+                            build_migrated_dir_rename(
+                                OperationId::Positioned(dir.op_id),
+                                dir.op_id,
+                                dir.from,
+                                dir.to,
+                                dir.from_basis,
+                                dir.from_dir_mode,
+                                dir.to_payload,
+                                fallback,
+                            )
+                            .map(DurableOutboundOp::Rename)
+                            .ok_or_else(|| {
+                                RedbStoreError::Bincode(
+                                    "invalid ASPO v3 DirectoryRename invariants".into(),
+                                )
+                            })?
+                        }
+                    };
+                    rows_to_insert.push((ck, migrated));
                     continue;
                 }
                 2 => {
@@ -4772,31 +5639,37 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                     let v2: LegacyPendingOutboundV2 = decode_bincode(&raw_val[6..])?;
                     match v2 {
                         LegacyPendingOutboundV2::Delete(del) => {
-                            if del.op_id == [0u8; 16] {
-                                return Err(RedbStoreError::Bincode(
+                            let legacy_id = OperationId::legacy(del.op_id).ok_or_else(|| {
+                                RedbStoreError::Bincode(
                                     "invalid ASPO v2 PendingDelete: zero op_id".into(),
-                                ));
-                            }
-                            let op_id = alloc_operation_id_in_table(&mut schema_meta, &ck)?;
-                            let migrated = PendingDelete::new(op_id, del.path, del.basis)
-                                .ok_or_else(|| {
-                                    RedbStoreError::Bincode(
-                                        "invalid migrated ASPO v2 PendingDelete".into(),
-                                    )
-                                })?;
+                                )
+                            })?;
+                            let pos = alloc_journal_position_in_table(&mut schema_meta, &ck)?;
+                            let migrated = PendingDelete::with_identity(
+                                legacy_id,
+                                pos,
+                                del.path,
+                                del.basis.into(),
+                            );
                             rows_to_insert.push((ck, DurableOutboundOp::Delete(migrated)));
                         }
                         LegacyPendingOutboundV2::LeafRename(leaf) => {
-                            if leaf.op_id == [0u8; 16] || leaf.evidence.kind() == EntryKind::Dir {
+                            let legacy_id = OperationId::legacy(leaf.op_id).ok_or_else(|| {
+                                RedbStoreError::Bincode(
+                                    "invalid ASPO v2 LeafRename: zero op_id".into(),
+                                )
+                            })?;
+                            if leaf.evidence.kind() == EntryKind::Dir {
                                 return Err(RedbStoreError::Bincode(
                                     "invalid ASPO v2 LeafRename invariants".into(),
                                 ));
                             }
-                            let op_id = alloc_operation_id_in_table(&mut schema_meta, &ck)?;
+                            let pos = alloc_journal_position_in_table(&mut schema_meta, &ck)?;
                             let meta_to = get_row_from_table(&meta, &ck, &leaf.to, decode_meta)?;
                             if let Some(m) = meta_to.filter(|m| leaf.evidence.matches_live(m)) {
-                                let rename = PendingRename::leaf(
-                                    op_id,
+                                let rename = PendingRename::leaf_with_identity(
+                                    legacy_id,
+                                    pos,
                                     leaf.from,
                                     leaf.to,
                                     leaf.from_basis,
@@ -4810,34 +5683,37 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                                 rows_to_insert.push((ck, DurableOutboundOp::Rename(rename)));
                             } else {
                                 let degraded = PendingDelete::new(
-                                    op_id,
+                                    pos,
                                     leaf.from,
                                     DurableDeleteBasis::Leaf(leaf.from_basis),
-                                )
-                                .ok_or_else(|| {
-                                    RedbStoreError::Bincode(
-                                        "invalid degraded ASPO v2 LeafRename".into(),
-                                    )
-                                })?;
+                                );
                                 rows_to_insert.push((ck, DurableOutboundOp::Delete(degraded)));
                             }
                         }
                         LegacyPendingOutboundV2::DirectoryRename(dir) => {
-                            if dir.op_id == [0u8; 16] || dir.evidence.kind() != EntryKind::Dir {
+                            let legacy_id = OperationId::legacy(dir.op_id).ok_or_else(|| {
+                                RedbStoreError::Bincode(
+                                    "invalid ASPO v2 DirectoryRename: zero op_id".into(),
+                                )
+                            })?;
+                            if dir.evidence.kind() != EntryKind::Dir {
                                 return Err(RedbStoreError::Bincode(
                                     "invalid ASPO v2 DirectoryRename invariants".into(),
                                 ));
                             }
                             let mut seed_specs = Vec::with_capacity(dir.source_deletes.len());
                             for item in dir.source_deletes {
-                                if item.op_id == [0u8; 16] || !dir.from.covers(&item.path) {
+                                if OperationId::legacy(item.op_id).is_none()
+                                    || !dir.from.covers(&item.path)
+                                {
                                     return Err(RedbStoreError::Bincode(
                                         "invalid ASPO v2 DirectoryRename source_delete".into(),
                                     ));
                                 }
-                                seed_specs.push(PendingDeleteSpec::new(item.path, item.basis));
+                                seed_specs
+                                    .push(PendingDeleteSpec::new(item.path, item.basis.into()));
                             }
-                            let op_id = alloc_operation_id_in_table(&mut schema_meta, &ck)?;
+                            let pos = alloc_journal_position_in_table(&mut schema_meta, &ck)?;
                             let meta_to = get_row_from_table(&meta, &ck, &dir.to, decode_meta)?;
                             let (to_payload, fallback) = match meta_to.filter(FileMetadata::is_dir)
                             {
@@ -4863,7 +5739,8 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                                 ),
                             };
                             let rename = build_migrated_dir_rename(
-                                op_id,
+                                legacy_id,
+                                pos,
                                 dir.from,
                                 dir.to,
                                 dir.from_basis,
@@ -4897,13 +5774,8 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                     let mut seen = HashSet::with_capacity(entries.len());
                     for entry in entries {
                         if seen.insert(entry.path.clone()) {
-                            let op_id = alloc_operation_id_in_table(&mut schema_meta, &ck)?;
-                            let del = PendingDelete::new(op_id, entry.path, entry.basis)
-                                .ok_or_else(|| {
-                                    RedbStoreError::Bincode(
-                                        "invalid migrated grouped PendingDelete".into(),
-                                    )
-                                })?;
+                            let pos = alloc_journal_position_in_table(&mut schema_meta, &ck)?;
+                            let del = PendingDelete::new(pos, entry.path, entry.basis.into());
                             rows_to_insert.push((ck.clone(), DurableOutboundOp::Delete(del)));
                         }
                     }
@@ -4915,7 +5787,7 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                     from_dir_mode,
                     to_new,
                 } => {
-                    let op_id = alloc_operation_id_in_table(&mut schema_meta, &ck)?;
+                    let pos = alloc_journal_position_in_table(&mut schema_meta, &ck)?;
                     let to_payload = ImmutableRenamePayload::new(to_new);
                     let rename = if to_payload.kind() == EntryKind::Dir {
                         let mode = from_dir_mode.unwrap_or_else(|| to_payload.mode());
@@ -4930,12 +5802,19 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                             &[],
                         )?;
                         build_migrated_dir_rename(
-                            op_id, from, to, from_basis, mode, to_payload, fallback,
+                            OperationId::Positioned(pos),
+                            pos,
+                            from,
+                            to,
+                            from_basis,
+                            mode,
+                            to_payload,
+                            fallback,
                         )
                     } else if from_dir_mode.is_some() {
                         None
                     } else {
-                        PendingRename::leaf(op_id, from, to, from_basis, to_payload)
+                        PendingRename::leaf(pos, from, to, from_basis, to_payload)
                     }
                     .ok_or_else(|| {
                         RedbStoreError::Bincode(
@@ -4952,18 +5831,12 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
             keys_to_remove.push(raw_key);
             match indiv {
                 LegacyPendingOutboundIndividualV1::Delete(del) => {
-                    let op_id = alloc_operation_id_in_table(&mut schema_meta, &ck)?;
-                    let migrated = PendingDelete::new(op_id, del.path, del.basis).ok_or_else(
-                        || {
-                            RedbStoreError::Bincode(
-                                "invalid migrated individual PendingDelete".into(),
-                            )
-                        },
-                    )?;
+                    let pos = alloc_journal_position_in_table(&mut schema_meta, &ck)?;
+                    let migrated = PendingDelete::new(pos, del.path, del.basis.into());
                     rows_to_insert.push((ck, DurableOutboundOp::Delete(migrated)));
                 }
                 LegacyPendingOutboundIndividualV1::Rename(ren) => {
-                    let op_id = alloc_operation_id_in_table(&mut schema_meta, &ck)?;
+                    let pos = alloc_journal_position_in_table(&mut schema_meta, &ck)?;
                     let meta_to = get_row_from_table(&meta, &ck, &ren.to, decode_meta)?;
                     if ren.evidence.kind() == EntryKind::Dir {
                         let mode = ren
@@ -4995,7 +5868,8 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                             ),
                         };
                         let rename = build_migrated_dir_rename(
-                            op_id,
+                            OperationId::Positioned(pos),
+                            pos,
                             ren.from,
                             ren.to,
                             ren.from_basis,
@@ -5016,7 +5890,7 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                         ));
                     } else if let Some(m) = meta_to.filter(|m| ren.evidence.matches_live(m)) {
                         let rename = PendingRename::leaf(
-                            op_id,
+                            pos,
                             ren.from,
                             ren.to,
                             ren.from_basis,
@@ -5031,15 +5905,10 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
                         rows_to_insert.push((ck, DurableOutboundOp::Rename(rename)));
                     } else {
                         let degraded = PendingDelete::new(
-                            op_id,
+                            pos,
                             ren.from,
                             DurableDeleteBasis::Leaf(ren.from_basis),
-                        )
-                        .ok_or_else(|| {
-                            RedbStoreError::Bincode(
-                                "invalid degraded legacy individual pending leaf rename".into(),
-                            )
-                        })?;
+                        );
                         rows_to_insert.push((ck, DurableOutboundOp::Delete(degraded)));
                     }
                 }
@@ -5058,6 +5927,152 @@ fn migrate_pending_outbound_to_v3(txn: &redb::WriteTransaction) -> Result<(), Re
     for (ck, op) in rows_to_insert {
         let encoded = encode_pending_outbound(&op)?;
         put_row(&mut pending, &ck, op.key_path(), &encoded)?;
+    }
+
+    // Rebuild the `PENDING_OUTBOUND_SEQ` secondary index completely from the
+    // authoritative v4 `PENDING_OUTBOUND` rows inside the same write transaction.
+    pending_seq.retain_in::<&[u8], _>(.., |_, _| false)?;
+    for row in pending.iter()? {
+        let (key, value) = row?;
+        let Some((ck, _)) = parse_storage_key(key.value()) else {
+            return Err(RedbStoreError::Bincode(
+                "malformed pending_outbound key while rebuilding secondary index".into(),
+            ));
+        };
+        let op = decode_pending_outbound(value.value())?;
+        ensure_outbound_op_seq_past_in_table(&mut schema_meta, &ck, op.position())?;
+        insert_pending_outbound_seq_entries(&mut pending_seq, &ck, &op)?;
+    }
+
+    Ok(())
+}
+
+/// Atomically migrate historical `COMMITTED_OPERATIONS` rows (`ASCO` v1 random
+/// 128-bit IDs + `0x01`/`0x02` FIFO metadata rows, and `ASCO` v2 positioned
+/// rows) to `ASCO` v3:
+/// - `0x00` `ASCO` v1 rows move to `0x03` (`OperationId::Legacy(raw_16)`) with
+///   `ASCO` v3 payload so they survive generation-based reclamation until the
+///   slave explicitly reports `legacy_ops_settled == true`.
+/// - `0x00` `ASCO` v2 rows stay at `0x00` and are re-encoded as `ASCO` v3 after
+///   validating non-zero [`JournalPosition`].
+/// - `0x01` and `0x02` legacy FIFO metadata rows are removed.
+fn migrate_committed_operations_to_v3(txn: &redb::WriteTransaction) -> Result<(), RedbStoreError> {
+    let mut table = txn.open_table(COMMITTED_OPERATIONS)?;
+
+    let mut raw_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for row in table.iter()? {
+        let (key, value) = row?;
+        raw_rows.push((key.value().to_vec(), value.value().to_vec()));
+    }
+
+    let mut keys_to_remove: Vec<Vec<u8>> = Vec::new();
+    let mut rows_to_insert: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+    for (raw_key, raw_val) in raw_rows {
+        let Some(&tag) = raw_key.first() else {
+            return Err(RedbStoreError::Bincode(
+                "empty committed_operations key during migration".into(),
+            ));
+        };
+        match tag {
+            0x01 | 0x02 => {
+                keys_to_remove.push(raw_key);
+            }
+            0x00 => {
+                if raw_key.len() < 19
+                    || raw_key[raw_key.len() - 17] != 0x00
+                    || !raw_key[1..raw_key.len() - 17].contains(&0x00)
+                {
+                    return Err(RedbStoreError::Bincode(
+                        "malformed committed_operations 0x00 key during migration".into(),
+                    ));
+                }
+                let raw_16: [u8; 16] = raw_key[raw_key.len() - 16..]
+                    .try_into()
+                    .expect("16 bytes");
+                if raw_val.len() < 6 || &raw_val[..4] != COMMITTED_OP_MAGIC.as_slice() {
+                    return Err(RedbStoreError::Bincode(
+                        "committed_operations row is missing ASCO schema header during migration"
+                            .into(),
+                    ));
+                }
+                let version = u16::from_le_bytes([raw_val[4], raw_val[5]]);
+                match version {
+                    1 => {
+                        if OperationId::legacy(raw_16).is_none() {
+                            return Err(RedbStoreError::Bincode(
+                                "invalid ASCO v1 committed_operations row: zero op_id".into(),
+                            ));
+                        }
+                        let v1: StoredCommittedOpV1 = decode_bincode(&raw_val[6..])?;
+                        let mut legacy_key = raw_key.clone();
+                        legacy_key[0] = 0x03;
+                        keys_to_remove.push(raw_key);
+                        rows_to_insert.push((legacy_key, encode_committed_op(&v1.outcome)?));
+                    }
+                    2 => {
+                        if JournalPosition::from_be_bytes(raw_16).is_none() {
+                            return Err(RedbStoreError::Bincode(
+                                "invalid ASCO v2 committed_operations row: zero generation or seq"
+                                    .into(),
+                            ));
+                        }
+                        let outcome: CommittedOpOutcome = decode_bincode(&raw_val[6..])?;
+                        rows_to_insert.push((raw_key, encode_committed_op(&outcome)?));
+                    }
+                    COMMITTED_OPS_SCHEMA_VERSION => {
+                        if JournalPosition::from_be_bytes(raw_16).is_none() {
+                            return Err(RedbStoreError::Bincode(
+                                "invalid ASCO v3 committed_operations row: zero generation or seq"
+                                    .into(),
+                            ));
+                        }
+                        let _: CommittedOpOutcome = decode_bincode(&raw_val[6..])?;
+                    }
+                    other => return Err(RedbStoreError::UnsupportedCommittedOpsSchema(other)),
+                }
+            }
+            0x03 => {
+                if raw_key.len() < 19
+                    || raw_key[raw_key.len() - 17] != 0x00
+                    || !raw_key[1..raw_key.len() - 17].contains(&0x00)
+                {
+                    return Err(RedbStoreError::Bincode(
+                        "malformed committed_operations 0x03 key during migration".into(),
+                    ));
+                }
+                let raw_16: [u8; 16] = raw_key[raw_key.len() - 16..]
+                    .try_into()
+                    .expect("16 bytes");
+                if OperationId::legacy(raw_16).is_none() {
+                    return Err(RedbStoreError::Bincode(
+                        "invalid ASCO v3 legacy committed_operations row: zero op_id".into(),
+                    ));
+                }
+                if raw_val.len() < 6 || &raw_val[..4] != COMMITTED_OP_MAGIC.as_slice() {
+                    return Err(RedbStoreError::Bincode(
+                        "committed_operations 0x03 row is missing ASCO schema header".into(),
+                    ));
+                }
+                let version = u16::from_le_bytes([raw_val[4], raw_val[5]]);
+                if version != COMMITTED_OPS_SCHEMA_VERSION {
+                    return Err(RedbStoreError::UnsupportedCommittedOpsSchema(version));
+                }
+                let _: CommittedOpOutcome = decode_bincode(&raw_val[6..])?;
+            }
+            other => {
+                return Err(RedbStoreError::Bincode(format!(
+                    "unrecognized committed_operations key prefix 0x{other:02x} during migration"
+                )));
+            }
+        }
+    }
+
+    for key in keys_to_remove {
+        table.remove(key.as_slice())?;
+    }
+    for (key, value) in rows_to_insert {
+        table.insert(key.as_slice(), value.as_slice())?;
     }
 
     Ok(())
@@ -7688,7 +8703,8 @@ mod prefix_keys {
         let f1_payload = ImmutableRenamePayload::new(f1.clone());
         let f2_payload = ImmutableRenamePayload::new(f2.clone());
         let dir_payload = ImmutableRenamePayload::new(d.clone());
-        let op = OperationId::new(7, 1).unwrap();
+        let pos = JournalPosition::new(7, 1).unwrap();
+        let op = OperationId::from_position(pos);
 
         assert_eq!(file_ev.kind(), EntryKind::File);
         assert_eq!(file_ev.content_hash(), f1.content_hash());
@@ -7699,54 +8715,18 @@ mod prefix_keys {
         assert_eq!(f1_payload.expected_to_node(), file_node(&f1));
         assert_eq!(f1_payload.evidence(), file_ev);
 
-        // Zero OperationId rejected on PendingDelete, LeafRename, DirectoryRename.
-        assert!(
-            PendingDelete::new(
-                OperationId::NONE,
-                p("/src/a"),
-                DurableDeleteBasis::Leaf(file_node(&f1))
-            )
-            .is_none()
-        );
-        assert!(
-            PendingRename::leaf(
-                OperationId::NONE,
-                p("/src/a"),
-                p("/src/b"),
-                file_node(&f1),
-                f1_payload.clone(),
-            )
-            .is_none()
-        );
+        // Zero JournalPosition and all-zero OperationId::Legacy are unrepresentable.
+        assert!(JournalPosition::new(0, 1).is_none());
+        assert!(JournalPosition::new(1, 0).is_none());
+        assert!(OperationId::legacy([0; 16]).is_none());
+
         let dir_root_spec = PendingDeleteSpec::new(
             p("/src/old_dir"),
             DurableDeleteBasis::Directory {
                 basis: file_node(&d),
                 mode: 0o040755,
+                retried: false,
             },
-        );
-        assert!(
-            PendingRename::subtree(
-                OperationId::NONE,
-                p("/src/old_dir"),
-                p("/src/new_dir"),
-                file_node(&d),
-                0o040755,
-                dir_payload.clone(),
-                vec![dir_root_spec.clone()],
-            )
-            .is_none()
-        );
-        assert!(
-            PendingRename::subtree_incomplete(
-                OperationId::NONE,
-                p("/src/old_dir"),
-                p("/src/new_dir"),
-                file_node(&d),
-                0o040755,
-                dir_payload.clone(),
-            )
-            .is_none()
         );
 
         // Overlapping / equal paths rejected for both Leaf and Subtree, and via stored DTO.
@@ -7757,7 +8737,7 @@ mod prefix_keys {
         ] {
             assert!(
                 PendingRename::leaf(
-                    op,
+                    pos,
                     from.clone(),
                     to.clone(),
                     file_node(&f1),
@@ -7771,11 +8751,12 @@ mod prefix_keys {
                 DurableDeleteBasis::Directory {
                     basis: file_node(&d),
                     mode: 0o040755,
+                    retried: false,
                 },
             );
             assert!(
                 PendingRename::subtree(
-                    op,
+                    pos,
                     from.clone(),
                     to.clone(),
                     file_node(&d),
@@ -7787,9 +8768,10 @@ mod prefix_keys {
                 "expected None for invalid dir rename {from:?} -> {to:?}"
             );
 
-            // Corrupt ASPO v3 envelope with overlapping paths must fail decode.
-            let bad_dto = StoredPendingOutboundV3::LeafRename(StoredLeafRenameV3 {
-                op_id: op,
+            // Corrupt ASPO v4 envelope with overlapping paths must fail decode.
+            let bad_dto = StoredPendingOutboundV4::LeafRename(StoredLeafRenameV4 {
+                identity: op,
+                position: pos,
                 from,
                 to,
                 from_basis: file_node(&f1),
@@ -7805,7 +8787,7 @@ mod prefix_keys {
         // Dir payload rejected in LeafRename; non-Dir payload rejected in DirectoryRename.
         assert!(
             PendingRename::leaf(
-                op,
+                pos,
                 p("/src/old"),
                 p("/src/new"),
                 file_node(&d),
@@ -7815,7 +8797,7 @@ mod prefix_keys {
         );
         assert!(
             PendingRename::subtree(
-                op,
+                pos,
                 p("/src/old_dir"),
                 p("/src/new_dir"),
                 file_node(&f1),
@@ -7826,6 +8808,7 @@ mod prefix_keys {
                     DurableDeleteBasis::Directory {
                         basis: file_node(&f1),
                         mode: 0o040755,
+                        retried: false,
                     }
                 )],
             )
@@ -7833,7 +8816,7 @@ mod prefix_keys {
         );
         assert!(
             PendingRename::subtree_incomplete(
-                op,
+                pos,
                 p("/src/old_dir"),
                 p("/src/new_dir"),
                 file_node(&f1),
@@ -7853,11 +8836,12 @@ mod prefix_keys {
             DurableDeleteBasis::Directory {
                 basis: file_node(&d),
                 mode: 0o040755,
+                retried: false,
             },
         );
         assert!(
             PendingRename::subtree(
-                op,
+                pos,
                 p("/src/old_dir"),
                 p("/src/new_dir"),
                 file_node(&d),
@@ -7870,7 +8854,7 @@ mod prefix_keys {
         );
         assert!(
             PendingRename::subtree(
-                op,
+                pos,
                 p("/src/old_dir"),
                 p("/src/new_dir"),
                 file_node(&d),
@@ -7881,6 +8865,7 @@ mod prefix_keys {
                     DurableDeleteBasis::Directory {
                         basis: file_node(&d),
                         mode: 0o040700,
+                        retried: false,
                     }
                 )],
             )
@@ -7889,7 +8874,7 @@ mod prefix_keys {
         );
         assert!(
             PendingRename::subtree(
-                op,
+                pos,
                 p("/src/old_dir"),
                 p("/src/new_dir"),
                 file_node(&d),
@@ -7904,9 +8889,9 @@ mod prefix_keys {
             "non-directory root basis must be rejected"
         );
 
-        // Valid LeafRename round-trips through ASPO v3 and builds Complete leaf fallback.
+        // Valid LeafRename round-trips through ASPO v4 and builds Complete leaf fallback.
         let file_rename = PendingRename::leaf(
-            op,
+            pos,
             p("/src/old"),
             p("/src/new"),
             file_node(&f1),
@@ -7914,6 +8899,7 @@ mod prefix_keys {
         )
         .unwrap();
         assert_eq!(file_rename.op_id(), op);
+        assert_eq!(file_rename.position(), pos);
         assert_eq!(file_rename.from_dir_mode(), None);
         assert_eq!(file_rename.to_payload(), &f2_payload);
         assert_eq!(file_rename.expected_to_node(), file_node(&f2));
@@ -7932,13 +8918,13 @@ mod prefix_keys {
         );
 
         // Valid DirectoryRename filters unrelated paths, deduplicates, sorts deepest-first,
-        // and round-trips through ASPO v3.
+        // round-trips through ASPO v4, and supports one-shot retry_with_basis.
         let unrelated_spec = PendingDeleteSpec::new(
             p("/src/other/file"),
             DurableDeleteBasis::Leaf(file_node(&f2)),
         );
         let dir_rename = PendingRename::subtree(
-            op,
+            pos,
             p("/src/old_dir"),
             p("/src/new_dir"),
             file_node(&d),
@@ -7955,6 +8941,7 @@ mod prefix_keys {
         .unwrap();
         assert_eq!(dir_rename.from_dir_mode(), Some(0o040755));
         assert_eq!(dir_rename.expected_to_node(), file_node(&d));
+        assert!(!dir_rename.retried());
         let expected_fallback =
             SubtreeFallback::Complete(vec![child_spec, sub_dir_spec, dir_root_spec]);
         assert_eq!(dir_rename.fallback(), expected_fallback);
@@ -7962,12 +8949,20 @@ mod prefix_keys {
             encode_pending_outbound(&DurableOutboundOp::Rename(dir_rename.clone())).unwrap();
         assert_eq!(
             decode_pending_outbound(&encoded_dir).unwrap(),
-            DurableOutboundOp::Rename(dir_rename)
+            DurableOutboundOp::Rename(dir_rename.clone())
         );
+        let retry_pos = JournalPosition::new(7, 2).unwrap();
+        let new_basis = file_node(&FileMetadata::directory(99, 0o040755));
+        let retried = dir_rename.retry_with_basis(retry_pos, new_basis).unwrap();
+        assert!(retried.retried());
+        assert_eq!(retried.position(), retry_pos);
+        assert_eq!(retried.op_id(), OperationId::Positioned(retry_pos));
+        assert_eq!(retried.from_basis(), new_basis);
+        assert!(retried.retry_with_basis(JournalPosition::new(7, 3).unwrap(), new_basis).is_none());
 
-        // Migrated incomplete DirectoryRename round-trips through ASPO v3 as RequiresReconciliation.
+        // Migrated incomplete DirectoryRename round-trips through ASPO v4 as RequiresReconciliation.
         let incomplete_dir = PendingRename::subtree_incomplete(
-            op,
+            pos,
             p("/src/old_dir"),
             p("/src/new_dir"),
             file_node(&d),
@@ -7990,9 +8985,14 @@ mod prefix_keys {
     #[test]
     fn migrate_legacy_grouped_pending_outbound_v1_expands_deletes_and_converts_renames() {
         #[derive(Serialize)]
+        enum LegacyBasis {
+            Leaf(FileNode),
+            Directory { basis: FileNode, mode: u32 },
+        }
+        #[derive(Serialize)]
         struct LegacyEntry {
             path: CanonicalPath,
-            basis: DurableDeleteBasis,
+            basis: LegacyBasis,
         }
         #[derive(Serialize)]
         enum LegacyGrouped {
@@ -8048,11 +9048,11 @@ mod prefix_keys {
                     entries: vec![
                         LegacyEntry {
                             path: p("/src/del_dir/a.txt"),
-                            basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+                            basis: LegacyBasis::Leaf(file_node(&f1)),
                         },
                         LegacyEntry {
                             path: p("/src/del_dir"),
-                            basis: DurableDeleteBasis::Directory {
+                            basis: LegacyBasis::Directory {
                                 basis: file_node(&d),
                                 mode: 0o040755,
                             },
@@ -8106,18 +9106,19 @@ mod prefix_keys {
             let (generation, next_seq) = store.outbound_op_seq(&ck).unwrap().expect("op seq seeded");
             assert_ne!(generation, 0);
             assert_eq!(next_seq, 5);
-            assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 0));
+            assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 0, true));
 
             match store.get_pending_outbound(&ck, &p("/src/del_dir")).unwrap() {
                 Some(DurableOutboundOp::Delete(del)) => {
-                    assert_eq!(del.op_id().generation, generation);
-                    assert_ne!(del.op_id().seq, 0);
+                    assert_eq!(del.position().generation_u64(), generation);
+                    assert_eq!(del.op_id(), OperationId::Positioned(del.position()));
                     assert_eq!(del.path(), &p("/src/del_dir"));
                     assert_eq!(
                         del.basis(),
                         DurableDeleteBasis::Directory {
                             basis: file_node(&d),
                             mode: 0o040755,
+                            retried: false,
                         }
                     );
                 }
@@ -8128,7 +9129,7 @@ mod prefix_keys {
                 .unwrap()
             {
                 Some(DurableOutboundOp::Delete(del)) => {
-                    assert_eq!(del.op_id().generation, generation);
+                    assert_eq!(del.position().generation_u64(), generation);
                     assert_eq!(del.path(), &p("/src/del_dir/a.txt"));
                     assert_eq!(del.basis(), DurableDeleteBasis::Leaf(file_node(&f1)));
                 }
@@ -8139,7 +9140,7 @@ mod prefix_keys {
                 .unwrap()
             {
                 Some(DurableOutboundOp::Rename(PendingRename::Leaf(leaf))) => {
-                    assert_eq!(leaf.op_id().generation, generation);
+                    assert_eq!(leaf.position().generation_u64(), generation);
                     assert_eq!(leaf.from(), &p("/src/old_file"));
                     assert_eq!(leaf.to(), &p("/src/new_file"));
                     assert_eq!(leaf.from_basis(), file_node(&f1));
@@ -8151,7 +9152,7 @@ mod prefix_keys {
             }
             match store.get_pending_outbound(&ck, &p("/src/old_dir")).unwrap() {
                 Some(DurableOutboundOp::Rename(PendingRename::Subtree(sub))) => {
-                    assert_eq!(sub.op_id().generation, generation);
+                    assert_eq!(sub.position().generation_u64(), generation);
                     assert_eq!(sub.from(), &p("/src/old_dir"));
                     assert_eq!(sub.to(), &p("/src/new_dir"));
                     assert_eq!(sub.from_basis(), file_node(&d));
@@ -8170,6 +9171,7 @@ mod prefix_keys {
                                 DurableDeleteBasis::Directory {
                                     basis: file_node(&d),
                                     mode: 0o040755,
+                                    retried: false,
                                 },
                             ),
                         ])
@@ -8179,8 +9181,8 @@ mod prefix_keys {
             }
         }
 
-        // Verify `SCHEMA_META` now records `pending_outbound_schema_version == 3`
-        // and all `PENDING_OUTBOUND` rows start with `ASPO` + u16le(3).
+        // Verify `SCHEMA_META` now records `pending_outbound_schema_version == 4`
+        // and all `PENDING_OUTBOUND` rows start with `ASPO` + u16le(4).
         {
             let db = Database::open(&db_path).unwrap();
             let txn = db.begin_read().unwrap();
@@ -8212,11 +9214,17 @@ mod prefix_keys {
     }
 
     #[test]
-    fn migrate_legacy_unversioned_individual_pending_outbound_upgrades_to_v3() {
+    fn migrate_legacy_unversioned_individual_pending_outbound_upgrades_to_v4() {
+        #[derive(Serialize)]
+        enum LegacyBasis {
+            Leaf(FileNode),
+            #[allow(dead_code)]
+            Directory { basis: FileNode, mode: u32 },
+        }
         #[derive(Serialize)]
         struct LegacyDel {
             path: CanonicalPath,
-            basis: DurableDeleteBasis,
+            basis: LegacyBasis,
         }
         #[derive(Serialize)]
         struct LegacyRen {
@@ -8272,7 +9280,7 @@ mod prefix_keys {
                 let mut pending = txn.open_table(PENDING_OUTBOUND).unwrap();
                 let del = LegacyIndividual::Delete(LegacyDel {
                     path: p("/src/gone"),
-                    basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+                    basis: LegacyBasis::Leaf(file_node(&f1)),
                 });
                 let leaf_ren = LegacyIndividual::Rename(LegacyRen {
                     from: p("/src/old_leaf"),
@@ -8318,19 +9326,17 @@ mod prefix_keys {
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/gone")).unwrap(),
             Some(DurableOutboundOp::Delete(ref del))
-                if !del.op_id().is_none() && del.basis() == DurableDeleteBasis::Leaf(file_node(&f1))
+                if del.basis() == DurableDeleteBasis::Leaf(file_node(&f1))
         ));
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/old_leaf")).unwrap(),
             Some(DurableOutboundOp::Rename(PendingRename::Leaf(ref leaf)))
-                if !leaf.op_id().is_none()
-                    && leaf.to_payload().to_wire_metadata() == f2
+                if leaf.to_payload().to_wire_metadata() == f2
                     && leaf.expected_to_node() == file_node(&f2)
                     && leaf.from_basis() == file_node(&f1)
         ));
         match store.get_pending_outbound(&ck, &p("/src/dir_from")).unwrap() {
             Some(DurableOutboundOp::Rename(PendingRename::Subtree(sub))) => {
-                assert!(!sub.op_id().is_none());
                 assert_eq!(sub.expected_to_node(), file_node(&d));
                 assert_eq!(
                     sub.fallback(),
@@ -8344,6 +9350,7 @@ mod prefix_keys {
                             DurableDeleteBasis::Directory {
                                 basis: file_node(&d),
                                 mode: 0o040755,
+                                retried: false,
                             },
                         ),
                     ])
@@ -8430,7 +9437,6 @@ mod prefix_keys {
         assert_eq!(store.last_open_write_txns(), 1);
         match store.get_pending_outbound(&ck, &p("/src/d")).unwrap() {
             Some(DurableOutboundOp::Rename(PendingRename::Subtree(sub))) => {
-                assert!(!sub.op_id().is_none());
                 assert_eq!(sub.from(), &p("/src/d"));
                 assert_eq!(sub.to(), &p("/src/e"));
                 assert_eq!(sub.to_payload().to_wire_metadata(), root_dir);
@@ -8442,6 +9448,7 @@ mod prefix_keys {
                             DurableDeleteBasis::Directory {
                                 basis: file_node(&sub_dir),
                                 mode: 0o040750,
+                                retried: false,
                             },
                         ),
                         PendingDeleteSpec::new(
@@ -8453,6 +9460,7 @@ mod prefix_keys {
                             DurableDeleteBasis::Directory {
                                 basis: file_node(&root_dir),
                                 mode: 0o040755,
+                                retried: false,
                             },
                         ),
                     ])
@@ -8527,7 +9535,6 @@ mod prefix_keys {
         assert_eq!(store.last_open_write_txns(), 1);
         match store.get_pending_outbound(&ck, &p("/src/d")).unwrap() {
             Some(DurableOutboundOp::Rename(PendingRename::Subtree(sub))) => {
-                assert!(!sub.op_id().is_none());
                 assert_eq!(sub.fallback(), &SubtreeFallback::RequiresReconciliation);
             }
             other => {
@@ -8537,12 +9544,17 @@ mod prefix_keys {
     }
 
     #[test]
-    fn migrate_aspo_v2_pending_outbound_upgrades_to_v3() {
+    fn migrate_aspo_v2_pending_outbound_upgrades_to_v4_preserving_legacy_identity() {
+        #[derive(Serialize)]
+        enum LegacyBasis {
+            Leaf(FileNode),
+            Directory { basis: FileNode, mode: u32 },
+        }
         #[derive(Serialize)]
         struct V2Delete {
             op_id: [u8; 16],
             path: CanonicalPath,
-            basis: DurableDeleteBasis,
+            basis: LegacyBasis,
         }
         #[derive(Serialize)]
         struct V2LeafRename {
@@ -8620,7 +9632,7 @@ mod prefix_keys {
             let v2_del = V2Op::Delete(V2Delete {
                 op_id: [0x11; 16],
                 path: p("/src/gone"),
-                basis: DurableDeleteBasis::Leaf(file_node(&f1)),
+                basis: LegacyBasis::Leaf(file_node(&f1)),
             });
             let v2_leaf = V2Op::LeafRename(V2LeafRename {
                 op_id: [0x22; 16],
@@ -8642,12 +9654,12 @@ mod prefix_keys {
                     V2Delete {
                         op_id: [0x34; 16],
                         path: p("/src/old_dir/f.txt"),
-                        basis: DurableDeleteBasis::Leaf(file_node(&f3)),
+                        basis: LegacyBasis::Leaf(file_node(&f3)),
                     },
                     V2Delete {
                         op_id: [0x35; 16],
                         path: p("/src/old_dir"),
-                        basis: DurableDeleteBasis::Directory {
+                        basis: LegacyBasis::Directory {
                             basis: file_node(&d_root),
                             mode: 0o040755,
                         },
@@ -8666,21 +9678,30 @@ mod prefix_keys {
         let (generation, next_seq) = store.outbound_op_seq(&ck).unwrap().expect("op seq seeded");
         assert_ne!(generation, 0);
         assert_eq!(next_seq, 4);
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 0));
+        // Unsettled legacy ops keep legacy_ops_settled == false!
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 0, false)
+        );
 
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/gone")).unwrap(),
             Some(DurableOutboundOp::Delete(ref del))
-                if del.op_id().generation == generation && del.basis() == DurableDeleteBasis::Leaf(file_node(&f1))
+                if del.op_id() == OperationId::Legacy([0x11; 16])
+                    && del.position().generation_u64() == generation
+                    && del.basis() == DurableDeleteBasis::Leaf(file_node(&f1))
         ));
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/old_leaf")).unwrap(),
             Some(DurableOutboundOp::Rename(PendingRename::Leaf(ref leaf)))
-                if leaf.op_id().generation == generation && leaf.to_payload().to_wire_metadata() == f2
+                if leaf.op_id() == OperationId::Legacy([0x22; 16])
+                    && leaf.position().generation_u64() == generation
+                    && leaf.to_payload().to_wire_metadata() == f2
         ));
         match store.get_pending_outbound(&ck, &p("/src/old_dir")).unwrap() {
             Some(DurableOutboundOp::Rename(PendingRename::Subtree(sub))) => {
-                assert_eq!(sub.op_id().generation, generation);
+                assert_eq!(sub.op_id(), OperationId::Legacy([0x33; 16]));
+                assert_eq!(sub.position().generation_u64(), generation);
                 assert_eq!(sub.to_payload().to_wire_metadata(), d_root);
                 // Also recovered `/src/old_dir/sub` from destination `LAST_SYNCED` + `META`!
                 assert_eq!(
@@ -8695,6 +9716,7 @@ mod prefix_keys {
                             DurableDeleteBasis::Directory {
                                 basis: file_node(&d_sub),
                                 mode: 0o040750,
+                                retried: false,
                             },
                         ),
                         PendingDeleteSpec::new(
@@ -8702,6 +9724,7 @@ mod prefix_keys {
                             DurableDeleteBasis::Directory {
                                 basis: file_node(&d_root),
                                 mode: 0o040755,
+                                retried: false,
                             },
                         ),
                     ])
@@ -8721,7 +9744,7 @@ mod prefix_keys {
         let db_path = dir.path().join("index.redb");
         drop(RedbStorage::open(&db_path).unwrap());
 
-        for unsupported in [0u16, 4u16, 99u16] {
+        for unsupported in [0u16, 5u16, 99u16] {
             {
                 let db = Database::open(&db_path).unwrap();
                 let txn = db.begin_write().unwrap();
@@ -8783,6 +9806,7 @@ mod prefix_keys {
         let gen_future = 99u64;
         let total = 5000u64;
 
+        let op_pos = |g: u64, s: u64| OperationId::from_position(JournalPosition::new(g, s).unwrap());
         let out_del = |i: u64| CommittedOpOutcome::DeleteAccepted {
             path: p(&format!("/src/f{i:05}")),
         };
@@ -8794,23 +9818,13 @@ mod prefix_keys {
 
         {
             let store = RedbStorage::open(&db_path).unwrap();
-            // NONE op_id is a no-op on both write and read.
-            store
-                .put_committed_operation("slave-a", "src", OperationId::NONE, &out_del(0))
-                .unwrap();
-            assert_eq!(
-                store
-                    .get_committed_operation("slave-a", "src", OperationId::NONE)
-                    .unwrap(),
-                None
-            );
 
             // Insert 5000 entries (> 4096!) in `gen_active` plus stale-generation rows
             // and isolated checkout/slave rows in a single batch — ZERO FIFO eviction.
             store
                 .write_batch(|batch| {
                     for seq in 1..=total {
-                        let op_id = OperationId::new(gen_active, seq).unwrap();
+                        let op_id = op_pos(gen_active, seq);
                         if seq == 1 {
                             batch.put_committed_operation(
                                 "slave-a",
@@ -8826,26 +9840,26 @@ mod prefix_keys {
                     batch.put_committed_operation(
                         "slave-a",
                         "src",
-                        OperationId::new(gen_old, 1).unwrap(),
+                        op_pos(gen_old, 1),
                         &out_del(99991),
                     )?;
                     batch.put_committed_operation(
                         "slave-a",
                         "src",
-                        OperationId::new(gen_future, 7).unwrap(),
+                        op_pos(gen_future, 7),
                         &out_del(99992),
                     )?;
                     // Isolated checkout and isolated slave.
                     batch.put_committed_operation(
                         "slave-a",
                         "docs",
-                        OperationId::new(gen_active, 1).unwrap(),
+                        op_pos(gen_active, 1),
                         &out_del(88881),
                     )?;
                     batch.put_committed_operation(
                         "slave-b",
                         "src",
-                        OperationId::new(gen_active, 1).unwrap(),
+                        op_pos(gen_active, 1),
                         &out_del(77771),
                     )?;
                     Ok(())
@@ -8862,17 +9876,13 @@ mod prefix_keys {
         );
         assert_eq!(
             store
-                .get_committed_operation("slave-a", "src", OperationId::new(gen_active, 1).unwrap())
+                .get_committed_operation("slave-a", "src", op_pos(gen_active, 1))
                 .unwrap(),
             Some(out_ren("/src/a", "/src/b", &f1))
         );
         assert_eq!(
             store
-                .get_committed_operation(
-                    "slave-a",
-                    "src",
-                    OperationId::new(gen_active, total).unwrap()
-                )
+                .get_committed_operation("slave-a", "src", op_pos(gen_active, total))
                 .unwrap(),
             Some(out_del(total))
         );
@@ -8904,49 +9914,37 @@ mod prefix_keys {
         assert_eq!(reclaimed, 4500);
         assert_eq!(
             store
-                .get_committed_operation("slave-a", "src", OperationId::new(gen_active, 1).unwrap())
+                .get_committed_operation("slave-a", "src", op_pos(gen_active, 1))
                 .unwrap(),
             None
         );
         assert_eq!(
             store
-                .get_committed_operation(
-                    "slave-a",
-                    "src",
-                    OperationId::new(gen_active, 4500).unwrap()
-                )
+                .get_committed_operation("slave-a", "src", op_pos(gen_active, 4500))
                 .unwrap(),
             None
         );
         assert_eq!(
             store
-                .get_committed_operation(
-                    "slave-a",
-                    "src",
-                    OperationId::new(gen_active, 4501).unwrap()
-                )
+                .get_committed_operation("slave-a", "src", op_pos(gen_active, 4501))
                 .unwrap(),
             Some(out_del(4501))
         );
         assert_eq!(
             store
-                .get_committed_operation(
-                    "slave-a",
-                    "src",
-                    OperationId::new(gen_active, total).unwrap()
-                )
+                .get_committed_operation("slave-a", "src", op_pos(gen_active, total))
                 .unwrap(),
             Some(out_del(total))
         );
         assert_eq!(
             store
-                .get_committed_operation("slave-a", "docs", OperationId::new(gen_active, 1).unwrap())
+                .get_committed_operation("slave-a", "docs", op_pos(gen_active, 1))
                 .unwrap(),
             Some(out_del(88881))
         );
         assert_eq!(
             store
-                .get_committed_operation("slave-b", "src", OperationId::new(gen_active, 1).unwrap())
+                .get_committed_operation("slave-b", "src", op_pos(gen_active, 1))
                 .unwrap(),
             Some(out_del(77771))
         );
@@ -8962,23 +9960,19 @@ mod prefix_keys {
         );
         assert_eq!(
             store
-                .get_committed_operation("slave-a", "src", OperationId::new(gen_old, 1).unwrap())
+                .get_committed_operation("slave-a", "src", op_pos(gen_old, 1))
                 .unwrap(),
             None
         );
         assert_eq!(
             store
-                .get_committed_operation("slave-a", "src", OperationId::new(gen_future, 7).unwrap())
+                .get_committed_operation("slave-a", "src", op_pos(gen_future, 7))
                 .unwrap(),
             None
         );
         assert_eq!(
             store
-                .get_committed_operation(
-                    "slave-a",
-                    "src",
-                    OperationId::new(gen_active, 4501).unwrap()
-                )
+                .get_committed_operation("slave-a", "src", op_pos(gen_active, 4501))
                 .unwrap(),
             Some(out_del(4501))
         );
@@ -9009,55 +10003,74 @@ mod prefix_keys {
         let ck = CheckoutId::new("ck1");
         let f1 = meta(1);
 
-        // Uninitialized checkout returns (0, 0) with 0 write txns.
+        // Uninitialized checkout returns (0, 0, true) with 0 write txns.
         store.reset_write_txn_count();
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (0, 0));
+        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (0, 0, true));
         assert_eq!(store.outbound_op_seq(&ck).unwrap(), None);
         assert_eq!(store.write_txn_count(), 0);
 
-        // Allocate 3 monotonic op IDs and store them in PENDING_OUTBOUND.
-        let (op1, op2, op3) = store
+        // Allocate 3 monotonic positions and store them in PENDING_OUTBOUND.
+        let (pos1, pos2, pos3) = store
             .write_batch(|batch| {
-                let op1 = batch.alloc_operation_id(&ck)?;
-                let op2 = batch.alloc_operation_id(&ck)?;
-                let op3 = batch.alloc_operation_id(&ck)?;
-                for (op, name) in [(op1, "/src/a"), (op2, "/src/b"), (op3, "/src/c")] {
+                let pos1 = batch.alloc_journal_position(&ck)?;
+                let pos2 = batch.alloc_journal_position(&ck)?;
+                let pos3 = batch.alloc_journal_position(&ck)?;
+                for (pos, name) in [(pos1, "/src/a"), (pos2, "/src/b"), (pos3, "/src/c")] {
                     batch.put_pending_outbound(
                         &ck,
-                        &DurableOutboundOp::Delete(
-                            PendingDelete::new(op, p(name), DurableDeleteBasis::Leaf(file_node(&f1)))
-                                .unwrap(),
-                        ),
+                        &DurableOutboundOp::Delete(PendingDelete::new(
+                            pos,
+                            p(name),
+                            DurableDeleteBasis::Leaf(file_node(&f1)),
+                        )),
                     )?;
                 }
-                Ok((op1, op2, op3))
+                Ok((pos1, pos2, pos3))
             })
             .unwrap();
-        let generation = op1.generation;
+        let generation = pos1.generation_u64();
         assert_ne!(generation, 0);
-        assert_eq!(op1, OperationId { generation, seq: 1 });
-        assert_eq!(op2, OperationId { generation, seq: 2 });
-        assert_eq!(op3, OperationId { generation, seq: 3 });
+        assert_eq!(pos1, JournalPosition::new(generation, 1).unwrap());
+        assert_eq!(pos2, JournalPosition::new(generation, 2).unwrap());
+        assert_eq!(pos3, JournalPosition::new(generation, 3).unwrap());
 
         // All 3 pending -> watermark is 0.
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 0));
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 0, true)
+        );
 
         // Settling op3 out of order does NOT advance watermark past unsettled op1.
-        store.settle_pending_delete_if_present(&ck, &p("/src/c")).unwrap();
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 0));
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/c"), OperationId::from_position(pos3))
+            .unwrap();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 0, true)
+        );
 
         // Settling op1 advances watermark to 1 (op2 still pending).
-        store.settle_pending_delete_if_present(&ck, &p("/src/a")).unwrap();
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 1));
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/a"), OperationId::from_position(pos1))
+            .unwrap();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 1, true)
+        );
 
         // Settling op2 advances watermark to 3 (all allocated ops settled).
-        store.settle_pending_delete_if_present(&ck, &p("/src/b")).unwrap();
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (generation, 3));
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/b"), OperationId::from_position(pos2))
+            .unwrap();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 3, true)
+        );
 
         // delete_checkout cleans up outbound_op_seq cleanly.
         store.delete_checkout(&ck).unwrap();
         assert_eq!(store.outbound_op_seq(&ck).unwrap(), None);
-        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (0, 0));
+        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (0, 0, true));
     }
 
     #[test]
@@ -9068,36 +10081,28 @@ mod prefix_keys {
         let f2 = meta(2);
         let d = FileMetadata::directory(10, 0o040755);
 
-        let dir_del = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 1).unwrap(),
-                p("/src/d"),
-                DurableDeleteBasis::Directory {
-                    basis: file_node(&d),
-                    mode: 0o040755,
-                },
-            )
-            .unwrap(),
-        );
-        let child_a_del = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 2).unwrap(),
-                p("/src/d/a"),
-                DurableDeleteBasis::Leaf(file_node(&f1)),
-            )
-            .unwrap(),
-        );
-        let child_b_del = DurableOutboundOp::Delete(
-            PendingDelete::new(
-                OperationId::new(1, 3).unwrap(),
-                p("/src/d/b"),
-                DurableDeleteBasis::Leaf(file_node(&f2)),
-            )
-            .unwrap(),
-        );
+        let dir_del = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 1).unwrap(),
+            p("/src/d"),
+            DurableDeleteBasis::Directory {
+                basis: file_node(&d),
+                mode: 0o040755,
+                retried: false,
+            },
+        ));
+        let child_a_del = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 2).unwrap(),
+            p("/src/d/a"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        let child_b_del = DurableOutboundOp::Delete(PendingDelete::new(
+            JournalPosition::new(1, 3).unwrap(),
+            p("/src/d/b"),
+            DurableDeleteBasis::Leaf(file_node(&f2)),
+        ));
         let rename_op = DurableOutboundOp::Rename(
             PendingRename::leaf(
-                OperationId::new(1, 4).unwrap(),
+                JournalPosition::new(1, 4).unwrap(),
                 p("/src/old"),
                 p("/src/new"),
                 file_node(&f1),
@@ -9136,13 +10141,13 @@ mod prefix_keys {
         // Short-circuit checks: wrong op kind or absent path takes 0 write txns.
         store.reset_write_txn_count();
         store
-            .settle_pending_delete_if_present(&ck, &p("/src/missing"))
+            .settle_pending_delete_if_present(&ck, &p("/src/missing"), dir_del.op_id())
             .unwrap();
         store
-            .settle_pending_delete_if_present(&ck, &p("/src/old"))
+            .settle_pending_delete_if_present(&ck, &p("/src/old"), rename_op.op_id())
             .unwrap();
         store
-            .settle_pending_rename_if_present(&ck, &p("/src/d/a"))
+            .settle_pending_rename_if_present(&ck, &p("/src/d/a"), child_a_del.op_id())
             .unwrap();
         store
             .cancel_pending_exact_if_present(&ck, &p("/src/missing"))
@@ -9163,7 +10168,7 @@ mod prefix_keys {
 
         // Settling `/src/d/a` removes ONLY `/src/d/a` without touching `/src/d` or `/src/d/b`.
         store
-            .settle_pending_delete_if_present(&ck, &p("/src/d/a"))
+            .settle_pending_delete_if_present(&ck, &p("/src/d/a"), child_a_del.op_id())
             .unwrap();
         assert_eq!(store.write_txn_count(), 1);
         assert_eq!(
@@ -9202,9 +10207,653 @@ mod prefix_keys {
         // Unrelated rename still intact; settling rename clears it in 1 write txn.
         store.reset_write_txn_count();
         store
-            .settle_pending_rename_if_present(&ck, &p("/src/old"))
+            .settle_pending_rename_if_present(&ck, &p("/src/old"), rename_op.op_id())
             .unwrap();
         assert_eq!(store.write_txn_count(), 1);
         assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrate_aspo_v2_and_asco_v1_preserve_legacy_identity_and_reclaim_only_when_settled() {
+        #[derive(Serialize)]
+        enum LegacyBasis {
+            Leaf(FileNode),
+            #[allow(dead_code)]
+            Directory { basis: FileNode, mode: u32 },
+        }
+        #[derive(Serialize)]
+        struct V2Delete {
+            op_id: [u8; 16],
+            path: CanonicalPath,
+            basis: LegacyBasis,
+        }
+        #[derive(Serialize)]
+        enum V2Op {
+            Delete(V2Delete),
+        }
+        #[derive(Serialize)]
+        struct AscoV1 {
+            seq: u64,
+            outcome: CommittedOpOutcome,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let slave_db = dir.path().join("slave.redb");
+        let master_db = dir.path().join("master.redb");
+        let ck = CheckoutId::new("src");
+        let f1 = meta(1);
+        let legacy_raw_a = [0xA1u8; 16];
+        let legacy_raw_b = [0xB2u8; 16];
+        let legacy_id_a = OperationId::legacy(legacy_raw_a).unwrap();
+        let legacy_id_b = OperationId::legacy(legacy_raw_b).unwrap();
+
+        // 1. Seed Slave DB with ASPO v2 rows.
+        drop(RedbStorage::open(&slave_db).unwrap());
+        {
+            let db = Database::open(&slave_db).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(SCHEMA_META)
+                .unwrap()
+                .insert(
+                    SCHEMA_PENDING_OUTBOUND_VERSION_KEY,
+                    2u16.to_le_bytes().as_slice(),
+                )
+                .unwrap();
+            let mut pending = txn.open_table(PENDING_OUTBOUND).unwrap();
+            for (raw_id, path_str) in [(legacy_raw_a, "/src/a"), (legacy_raw_b, "/src/b")] {
+                let mut val = Vec::new();
+                val.extend_from_slice(&PENDING_OUTBOUND_MAGIC);
+                val.extend_from_slice(&2u16.to_le_bytes());
+                val.extend_from_slice(
+                    &encode_bincode(&V2Op::Delete(V2Delete {
+                        op_id: raw_id,
+                        path: p(path_str),
+                        basis: LegacyBasis::Leaf(file_node(&f1)),
+                    }))
+                    .unwrap(),
+                );
+                put_row(&mut pending, &ck, &p(path_str), &val).unwrap();
+            }
+            drop(pending);
+            txn.commit().unwrap();
+        }
+
+        // 2. Seed Master DB with ASCO v1 0x00 rows + 0x01/0x02 legacy FIFO metadata rows.
+        drop(RedbStorage::open(&master_db).unwrap());
+        let outcome_a = CommittedOpOutcome::DeleteAccepted { path: p("/src/a") };
+        let outcome_b = CommittedOpOutcome::DeleteAccepted { path: p("/src/b") };
+        {
+            let db = Database::open(&master_db).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(SCHEMA_META)
+                .unwrap()
+                .remove(SCHEMA_COMMITTED_OPS_VERSION_KEY)
+                .unwrap();
+            let mut committed = txn.open_table(COMMITTED_OPERATIONS).unwrap();
+            for (seq, raw_id, outcome) in [
+                (1u64, legacy_raw_a, &outcome_a),
+                (2u64, legacy_raw_b, &outcome_b),
+            ] {
+                let mut key = vec![0x00];
+                key.extend_from_slice(b"dev-alice\0src\0");
+                key.extend_from_slice(&raw_id);
+                let mut val = Vec::new();
+                val.extend_from_slice(&COMMITTED_OP_MAGIC);
+                val.extend_from_slice(&1u16.to_le_bytes());
+                val.extend_from_slice(
+                    &encode_bincode(&AscoV1 {
+                        seq,
+                        outcome: outcome.clone(),
+                    })
+                    .unwrap(),
+                );
+                committed.insert(key.as_slice(), val.as_slice()).unwrap();
+            }
+            // Legacy FIFO index (0x01) and seq counter (0x02) rows must be removed.
+            committed
+                .insert(b"\x01dev-alice\0src\0\0\0\0\0\0\0\0\x01".as_slice(), legacy_raw_a.as_slice())
+                .unwrap();
+            committed
+                .insert(b"\x02dev-alice\0src".as_slice(), 3u64.to_le_bytes().as_slice())
+                .unwrap();
+            drop(committed);
+            txn.commit().unwrap();
+        }
+
+        // 3. Reopen Slave DB: migrates ASPO v2 -> v4 preserving Legacy identities,
+        //    allocates fresh monotonic positions, and reports legacy_ops_settled == false.
+        let slave = RedbStorage::open(&slave_db).unwrap();
+        assert_eq!(slave.last_open_write_txns(), 1);
+        let (gen_id, settled_0, legacy_settled_0) = slave.checkout_op_watermark(&ck).unwrap();
+        assert_ne!(gen_id, 0);
+        assert_eq!(settled_0, 0);
+        assert!(!legacy_settled_0);
+        assert_eq!(
+            slave
+                .get_pending_outbound(&ck, &p("/src/a"))
+                .unwrap()
+                .unwrap()
+                .op_id(),
+            legacy_id_a
+        );
+        assert_eq!(
+            slave
+                .get_pending_outbound(&ck, &p("/src/b"))
+                .unwrap()
+                .unwrap()
+                .op_id(),
+            legacy_id_b
+        );
+
+        // 4. Reopen Master DB: migrates ASCO v1 0x00 -> 0x03 ASCO v3 and drops 0x01/0x02 rows.
+        let master = RedbStorage::open(&master_db).unwrap();
+        assert_eq!(master.last_open_write_txns(), 1);
+        assert_eq!(
+            master
+                .get_committed_operation("dev-alice", "src", legacy_id_a)
+                .unwrap(),
+            Some(outcome_a.clone())
+        );
+        assert_eq!(
+            master
+                .get_committed_operation("dev-alice", "src", legacy_id_b)
+                .unwrap(),
+            Some(outcome_b.clone())
+        );
+        assert_eq!(
+            master.count_committed_operations("dev-alice", "src").unwrap(),
+            2
+        );
+
+        // Verify stale-generation reclamation and watermark reclamation NEVER touch 0x03 legacy rows!
+        let stale_pos = OperationId::from_position(JournalPosition::new(gen_id + 1, 1).unwrap());
+        master
+            .put_committed_operation("dev-alice", "src", stale_pos, &outcome_a)
+            .unwrap();
+        assert_eq!(
+            master
+                .reclaim_stale_operation_generations("dev-alice", "src", gen_id)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            master
+                .reclaim_committed_operations("dev-alice", "src", gen_id, u64::MAX)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            master
+                .reclaim_operations_for_subscribe("dev-alice", "src", gen_id, 100, false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            master
+                .get_committed_operation("dev-alice", "src", legacy_id_a)
+                .unwrap(),
+            Some(outcome_a)
+        );
+        assert_eq!(
+            master
+                .get_committed_operation("dev-alice", "src", legacy_id_b)
+                .unwrap(),
+            Some(outcome_b)
+        );
+
+        // 5. Settle first legacy op on Slave -> legacy_ops_settled MUST still be false.
+        slave
+            .settle_pending_delete_if_present(&ck, &p("/src/a"), legacy_id_a)
+            .unwrap();
+        let (_, _, legacy_settled_mid) = slave.checkout_op_watermark(&ck).unwrap();
+        assert!(!legacy_settled_mid);
+
+        // 6. Settle second legacy op on Slave -> legacy_ops_settled flips to true!
+        slave
+            .settle_pending_delete_if_present(&ck, &p("/src/b"), legacy_id_b)
+            .unwrap();
+        let (gen_end, settled_end, legacy_settled_end) = slave.checkout_op_watermark(&ck).unwrap();
+        assert_eq!(gen_end, gen_id);
+        assert_eq!(settled_end, 2);
+        assert!(legacy_settled_end);
+
+        // 7. Master reclaims 0x03 legacy rows ONLY once legacy_ops_settled == true,
+        //    and subsequent subscribe with nothing to reclaim takes 0 write txns!
+        assert_eq!(
+            master
+                .reclaim_operations_for_subscribe("dev-alice", "src", gen_end, settled_end, true)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            master.count_committed_operations("dev-alice", "src").unwrap(),
+            0
+        );
+        master.reset_write_txn_count();
+        assert_eq!(
+            master
+                .reclaim_operations_for_subscribe("dev-alice", "src", gen_end, settled_end, true)
+                .unwrap(),
+            0
+        );
+        assert_eq!(master.write_txn_count(), 0);
+        drop(master);
+
+        // Reopen Master DB -> 0 write txns (already ASCO v3), and 0x01/0x02 rows are gone.
+        let master_reopened = RedbStorage::open(&master_db).unwrap();
+        assert_eq!(master_reopened.last_open_write_txns(), 0);
+    }
+
+    #[test]
+    fn pending_outbound_seq_watermark_does_zero_pending_outbound_decodes() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        const COUNT: usize = 1_000;
+
+        let ops: Vec<(CanonicalPath, OperationId)> = store
+            .write_batch(|batch| {
+                let mut out = Vec::with_capacity(COUNT);
+                for i in 0..COUNT {
+                    let pos = batch.alloc_journal_position(&ck)?;
+                    let path = p(&format!("/src/f{i:04}"));
+                    let del = PendingDelete::new(
+                        pos,
+                        path.clone(),
+                        DurableDeleteBasis::Leaf(file_node(&f1)),
+                    );
+                    let id = del.op_id();
+                    batch.put_pending_outbound(&ck, &DurableOutboundOp::Delete(del))?;
+                    out.push((path, id));
+                }
+                Ok(out)
+            })
+            .unwrap();
+        let generation = ops[0].1.position().unwrap().generation_u64();
+
+        // Watermark over 1,000 pending rows must perform ZERO PENDING_OUTBOUND decodes.
+        let before = store.pending_outbound_decode_count();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 0, true)
+        );
+        assert_eq!(
+            store.pending_outbound_decode_count() - before,
+            0,
+            "checkout_op_watermark must do 0 PENDING_OUTBOUND decodes"
+        );
+
+        // Settle the lowest op (seq=1); watermark advances to 1 with ZERO decodes during watermark read.
+        store
+            .settle_pending_delete_if_present(&ck, &ops[0].0, ops[0].1)
+            .unwrap();
+        let before2 = store.pending_outbound_decode_count();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 1, true)
+        );
+        assert_eq!(
+            store.pending_outbound_decode_count() - before2,
+            0,
+            "checkout_op_watermark after settlement must do 0 PENDING_OUTBOUND decodes"
+        );
+
+        // Settle seq=2..=500 in one batch; watermark advances to 500 with ZERO decodes during watermark read.
+        store
+            .write_batch(|batch| {
+                for (path, op_id) in &ops[1..500] {
+                    batch.settle_pending_delete(&ck, path, *op_id)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let before3 = store.pending_outbound_decode_count();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 500, true)
+        );
+        assert_eq!(store.pending_outbound_decode_count() - before3, 0);
+
+        // Sanity-check that reading a PENDING_OUTBOUND row DOES increment the counter.
+        let before_get = store.pending_outbound_decode_count();
+        assert!(store.get_pending_outbound(&ck, &ops[500].0).unwrap().is_some());
+        assert_eq!(store.pending_outbound_decode_count() - before_get, 1);
+    }
+
+    #[test]
+    fn exact_id_journal_settlement_rejects_mismatched_operation_id() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        let f2 = meta(2);
+
+        let pos1 = store.alloc_journal_position(&ck).unwrap();
+        let pos2 = store.alloc_journal_position(&ck).unwrap();
+        let pos3 = store.alloc_journal_position(&ck).unwrap();
+        let generation = pos1.generation_u64();
+
+        let del_op = DurableOutboundOp::Delete(PendingDelete::new(
+            pos1,
+            p("/src/del"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+        let ren_op = DurableOutboundOp::Rename(
+            PendingRename::leaf(
+                pos2,
+                p("/src/old"),
+                p("/src/new"),
+                file_node(&f1),
+                ImmutableRenamePayload::new(f2),
+            )
+            .unwrap(),
+        );
+        let legacy_id = OperationId::legacy([0x55; 16]).unwrap();
+        let legacy_del = DurableOutboundOp::Delete(PendingDelete::with_identity(
+            legacy_id,
+            pos3,
+            p("/src/legacy"),
+            DurableDeleteBasis::Leaf(file_node(&f1)),
+        ));
+
+        store
+            .write_batch(|batch| {
+                batch.put_pending_outbound(&ck, &del_op)?;
+                batch.put_pending_outbound(&ck, &ren_op)?;
+                batch.put_pending_outbound(&ck, &legacy_del)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let wrong_pos_id =
+            OperationId::from_position(JournalPosition::new(generation, 999).unwrap());
+        let wrong_legacy_id = OperationId::legacy([0x99; 16]).unwrap();
+
+        // Mismatched IDs on *_if_present take 0 write txns and leave rows intact.
+        store.reset_write_txn_count();
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/del"), wrong_pos_id)
+            .unwrap();
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/del"), ren_op.op_id())
+            .unwrap();
+        store
+            .settle_pending_rename_if_present(&ck, &p("/src/old"), wrong_pos_id)
+            .unwrap();
+        store
+            .settle_pending_rename_if_present(&ck, &p("/src/old"), del_op.op_id())
+            .unwrap();
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/legacy"), wrong_legacy_id)
+            .unwrap();
+        store
+            .settle_pending_delete_if_present(
+                &ck,
+                &p("/src/legacy"),
+                OperationId::from_position(pos3),
+            )
+            .unwrap();
+        assert_eq!(store.write_txn_count(), 0);
+
+        // Mismatched IDs inside a write_batch also leave all rows intact.
+        store
+            .write_batch(|batch| {
+                batch.settle_pending_delete(&ck, &p("/src/del"), wrong_pos_id)?;
+                batch.settle_pending_rename(&ck, &p("/src/old"), wrong_pos_id)?;
+                batch.settle_pending_delete(&ck, &p("/src/legacy"), wrong_legacy_id)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/del")).unwrap(),
+            Some(del_op.clone())
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/old")).unwrap(),
+            Some(ren_op.clone())
+        );
+        assert_eq!(
+            store.get_pending_outbound(&ck, &p("/src/legacy")).unwrap(),
+            Some(legacy_del.clone())
+        );
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 0, false)
+        );
+
+        // Exact matching IDs settle cleanly and advance watermark + legacy_ops_settled.
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/del"), del_op.op_id())
+            .unwrap();
+        store
+            .settle_pending_rename_if_present(&ck, &p("/src/old"), ren_op.op_id())
+            .unwrap();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 2, false)
+        );
+        store
+            .settle_pending_delete_if_present(&ck, &p("/src/legacy"), legacy_id)
+            .unwrap();
+        assert_eq!(
+            store.checkout_op_watermark(&ck).unwrap(),
+            (generation, 3, true)
+        );
+        assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrate_aspo_v3_and_asco_v2_upgrade_cleanly_to_v4_and_v3() {
+        #[derive(Serialize)]
+        #[allow(dead_code)]
+        enum V3Basis {
+            Leaf(FileNode),
+            Directory { basis: FileNode, mode: u32 },
+        }
+        #[derive(Serialize)]
+        struct V3Spec {
+            path: CanonicalPath,
+            basis: V3Basis,
+        }
+        #[derive(Serialize)]
+        struct V3Delete {
+            op_id: (u64, u64),
+            path: CanonicalPath,
+            basis: V3Basis,
+        }
+        #[derive(Serialize)]
+        struct V3LeafRename {
+            op_id: (u64, u64),
+            from: CanonicalPath,
+            to: CanonicalPath,
+            from_basis: FileNode,
+            to_payload: ImmutableRenamePayload,
+        }
+        #[derive(Serialize)]
+        enum V3Fallback {
+            Complete(Vec<V3Spec>),
+            #[allow(dead_code)]
+            RequiresReconciliation,
+        }
+        #[derive(Serialize)]
+        struct V3DirRename {
+            op_id: (u64, u64),
+            from: CanonicalPath,
+            to: CanonicalPath,
+            from_basis: FileNode,
+            from_dir_mode: u32,
+            to_payload: ImmutableRenamePayload,
+            fallback: V3Fallback,
+        }
+        #[derive(Serialize)]
+        enum V3Op {
+            Delete(V3Delete),
+            LeafRename(V3LeafRename),
+            DirectoryRename(V3DirRename),
+        }
+
+        let encode_v3 = |op: &V3Op| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&PENDING_OUTBOUND_MAGIC);
+            out.extend_from_slice(&3u16.to_le_bytes());
+            out.extend_from_slice(&encode_bincode(op).unwrap());
+            out
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("upgrade.redb");
+        let ck = CheckoutId::new("ck1");
+        let f1 = meta(1);
+        let f2 = meta(2);
+        let d = FileMetadata::directory(10, 0o040755);
+        let gen_id = 77u64;
+        let pos1 = JournalPosition::new(gen_id, 1).unwrap();
+        let pos2 = JournalPosition::new(gen_id, 2).unwrap();
+        let pos3 = JournalPosition::new(gen_id, 3).unwrap();
+        let pos4 = JournalPosition::new(gen_id, 4).unwrap();
+        let committed_outcome = CommittedOpOutcome::DeleteAccepted {
+            path: p("/src/already_done"),
+        };
+
+        // Seed a DB downgraded to ASPO v3 + ASCO v2 (with empty PENDING_OUTBOUND_SEQ).
+        drop(RedbStorage::open(&db_path).unwrap());
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut schema = txn.open_table(SCHEMA_META).unwrap();
+                schema
+                    .insert(
+                        SCHEMA_PENDING_OUTBOUND_VERSION_KEY,
+                        3u16.to_le_bytes().as_slice(),
+                    )
+                    .unwrap();
+                schema
+                    .insert(
+                        SCHEMA_COMMITTED_OPS_VERSION_KEY,
+                        2u16.to_le_bytes().as_slice(),
+                    )
+                    .unwrap();
+            }
+            {
+                let mut pending = txn.open_table(PENDING_OUTBOUND).unwrap();
+                let v3_del = V3Op::Delete(V3Delete {
+                    op_id: (gen_id, 2),
+                    path: p("/src/del_dir"),
+                    basis: V3Basis::Directory {
+                        basis: file_node(&d),
+                        mode: 0o040755,
+                    },
+                });
+                let v3_leaf = V3Op::LeafRename(V3LeafRename {
+                    op_id: (gen_id, 3),
+                    from: p("/src/old_f"),
+                    to: p("/src/new_f"),
+                    from_basis: file_node(&f1),
+                    to_payload: ImmutableRenamePayload::new(f2.clone()),
+                });
+                let v3_dir = V3Op::DirectoryRename(V3DirRename {
+                    op_id: (gen_id, 4),
+                    from: p("/src/old_d"),
+                    to: p("/src/new_d"),
+                    from_basis: file_node(&d),
+                    from_dir_mode: 0o040755,
+                    to_payload: ImmutableRenamePayload::new(d.clone()),
+                    fallback: V3Fallback::Complete(vec![V3Spec {
+                        path: p("/src/old_d"),
+                        basis: V3Basis::Directory {
+                            basis: file_node(&d),
+                            mode: 0o040755,
+                        },
+                    }]),
+                });
+                put_row(&mut pending, &ck, &p("/src/del_dir"), &encode_v3(&v3_del)).unwrap();
+                put_row(&mut pending, &ck, &p("/src/old_f"), &encode_v3(&v3_leaf)).unwrap();
+                put_row(&mut pending, &ck, &p("/src/old_d"), &encode_v3(&v3_dir)).unwrap();
+            }
+            {
+                let mut committed = txn.open_table(COMMITTED_OPERATIONS).unwrap();
+                let key = committed_op_bound("slave-a", "ck1", gen_id, 1);
+                let mut val = Vec::new();
+                val.extend_from_slice(&COMMITTED_OP_MAGIC);
+                val.extend_from_slice(&2u16.to_le_bytes());
+                val.extend_from_slice(&encode_bincode(&committed_outcome).unwrap());
+                committed.insert(key.as_slice(), val.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        // Open upgrades ASPO v3 -> v4, rebuilds PENDING_OUTBOUND_SEQ, and upgrades ASCO v2 -> v3.
+        let store = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(store.last_open_write_txns(), 1);
+
+        // Watermark uses rebuilt PENDING_OUTBOUND_SEQ with 0 decodes: lowest pending is seq=2 -> settled=1.
+        let before = store.pending_outbound_decode_count();
+        assert_eq!(store.checkout_op_watermark(&ck).unwrap(), (gen_id, 1, true));
+        assert_eq!(store.pending_outbound_decode_count() - before, 0);
+
+        match store.get_pending_outbound(&ck, &p("/src/del_dir")).unwrap() {
+            Some(DurableOutboundOp::Delete(del)) => {
+                assert_eq!(del.position(), pos2);
+                assert_eq!(del.op_id(), OperationId::Positioned(pos2));
+                assert_eq!(
+                    del.basis(),
+                    DurableDeleteBasis::Directory {
+                        basis: file_node(&d),
+                        mode: 0o040755,
+                        retried: false,
+                    }
+                );
+            }
+            other => panic!("expected upgraded v4 PendingDelete, got {other:?}"),
+        }
+        match store.get_pending_outbound(&ck, &p("/src/old_f")).unwrap() {
+            Some(DurableOutboundOp::Rename(PendingRename::Leaf(leaf))) => {
+                assert_eq!(leaf.position(), pos3);
+                assert_eq!(leaf.op_id(), OperationId::Positioned(pos3));
+            }
+            other => panic!("expected upgraded v4 LeafRename, got {other:?}"),
+        }
+        match store.get_pending_outbound(&ck, &p("/src/old_d")).unwrap() {
+            Some(DurableOutboundOp::Rename(PendingRename::Subtree(sub))) => {
+                assert_eq!(sub.position(), pos4);
+                assert_eq!(sub.op_id(), OperationId::Positioned(pos4));
+                assert!(!sub.retried());
+            }
+            other => panic!("expected upgraded v4 DirectoryRename, got {other:?}"),
+        }
+        assert_eq!(
+            store
+                .get_committed_operation("slave-a", "ck1", OperationId::Positioned(pos1))
+                .unwrap(),
+            Some(committed_outcome)
+        );
+        drop(store);
+
+        // Reopen executes 0 write txns, and on-disk ASCO row is version 3.
+        let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.last_open_write_txns(), 0);
+        drop(reopened);
+
+        // Future committed_ops_schema_version (> 3) fails cleanly with UnsupportedCommittedOpsSchema.
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(SCHEMA_META)
+                .unwrap()
+                .insert(
+                    SCHEMA_COMMITTED_OPS_VERSION_KEY,
+                    4u16.to_le_bytes().as_slice(),
+                )
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let err = match RedbStorage::open(&db_path) {
+            Err(err) => err,
+            Ok(_) => panic!("expected UnsupportedCommittedOpsSchema(4)"),
+        };
+        assert!(matches!(
+            err,
+            RedbStoreError::UnsupportedCommittedOpsSchema(4)
+        ));
     }
 }

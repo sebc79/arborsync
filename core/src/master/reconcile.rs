@@ -73,16 +73,15 @@ impl Master {
         }
         let mut acks = Vec::with_capacity(checkouts.len());
         for checkout in checkouts {
-            if checkout.op_generation != 0 {
-                self.store
-                    .reclaim_operations_for_subscribe(
-                        slave.as_str(),
-                        &checkout.id,
-                        checkout.op_generation,
-                        checkout.settled_op_seq,
-                    )
-                    .map_err(MasterError::index)?;
-            }
+            self.store
+                .reclaim_operations_for_subscribe(
+                    slave.as_str(),
+                    &checkout.id,
+                    checkout.op_generation,
+                    checkout.settled_op_seq,
+                    checkout.legacy_ops_settled,
+                )
+                .map_err(MasterError::index)?;
             acks.push(CheckoutAck {
                 master_root: index::subtree_root(
                     &self.store,

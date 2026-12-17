@@ -14,8 +14,8 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 use super::TransportError;
 
-pub(crate) const ALPN_QUIC: &[u8] = b"arborsync-quic-v3";
-pub(crate) const ALPN_TCP: &[u8] = b"arborsync-tcp-v3";
+pub(crate) const ALPN_QUIC: &[u8] = b"arborsync-quic-v4";
+pub(crate) const ALPN_TCP: &[u8] = b"arborsync-tcp-v4";
 pub(crate) const TLS_SERVER_NAME: &str = "arborsync.internal";
 
 const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];

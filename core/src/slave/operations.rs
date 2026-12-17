@@ -2314,8 +2314,10 @@ mod tests {
 
         // 2. Delete: only Accepted(None) / Rejected(_) / Failed(_) matching remaining[id].path.
         let (del_child, del_dir) = (TransferId(10), TransferId(11));
-        let op_del_child = OperationId::new(1, 0x11).unwrap();
-        let op_del_dir = OperationId::new(1, 0x12).unwrap();
+        let op_del_child =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 0x11).unwrap());
+        let op_del_dir =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 0x12).unwrap());
         reg.record_delete(
             "src",
             p("/src/d"),
@@ -2392,7 +2394,8 @@ mod tests {
 
         // 3. Rename: Accepted(Some(expected_to_node)) ONLY on `to`; Rejected/Failed on `from` or `to`.
         let ren_id = TransferId(20);
-        let op_ren = OperationId::new(1, 0x21).unwrap();
+        let op_ren =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 0x21).unwrap());
         reg.record_rename(
             ren_id,
             op_ren,

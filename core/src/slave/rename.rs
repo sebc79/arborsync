@@ -285,6 +285,7 @@ impl Slave {
         to: CanonicalPath,
         from_basis: FileNode,
         from_dir_mode: Option<u32>,
+        retried: bool,
         to_new: FileMetadata,
         batch: &mut PlannedBatch,
     ) {
@@ -293,7 +294,7 @@ impl Slave {
                 DirCasBasis {
                     basis: from_basis,
                     mode,
-                    retried: false,
+                    retried,
                 },
                 to_new.clone(),
             )
@@ -311,7 +312,7 @@ impl Slave {
         batch.push_claim(claim_id);
         batch.plan.send.push(ProtocolMessage::Rename {
             transfer_id,
-            op_id,
+            op_id: Some(op_id),
             checkout_id: checkout_id.into(),
             from,
             to,
@@ -350,6 +351,7 @@ impl Slave {
             to.clone(),
             pending.from_basis(),
             pending.from_dir_mode(),
+            pending.retried(),
             to_new,
             batch,
         );
@@ -469,7 +471,8 @@ impl Slave {
 
         let ck = self.checkout(checkout_id)?.id.clone();
         let from_dir_mode = from_prev.is_dir().then(|| from_prev.mode());
-        let op_id = self.alloc_op_id(checkout_id)?;
+        let position = self.alloc_journal_position(checkout_id)?;
+        let op_id = OperationId::from_position(position);
         let to_payload = ImmutableRenamePayload::new(found.clone());
         let durable_rename = if let Some(mode) = from_dir_mode {
             let mut source_deletes = Vec::new();
@@ -480,6 +483,7 @@ impl Slave {
                 DurableDeleteBasis::Directory {
                     basis: from_basis,
                     mode,
+                    retried: false,
                 },
             ));
             for (entry_path, entry_meta) in self
@@ -511,7 +515,7 @@ impl Slave {
                 }
             }
             PendingRename::subtree(
-                op_id,
+                position,
                 from.clone(),
                 to.clone(),
                 from_basis,
@@ -520,7 +524,7 @@ impl Slave {
                 source_deletes,
             )
         } else {
-            PendingRename::leaf(op_id, from.clone(), to.clone(), from_basis, to_payload)
+            PendingRename::leaf(position, from.clone(), to.clone(), from_basis, to_payload)
         };
         self.emit_rename_into(
             checkout_id,
@@ -529,6 +533,7 @@ impl Slave {
             to.clone(),
             from_basis,
             from_dir_mode,
+            false,
             found.clone(),
             batch,
         );

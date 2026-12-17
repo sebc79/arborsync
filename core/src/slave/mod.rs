@@ -24,7 +24,7 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    CheckoutRef, JournalPosition, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
     TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
@@ -292,7 +292,7 @@ pub struct Slave {
     active_hash_gen: HashMap<HashKey, u64>,
     status: StatusLedger,
     subscribed: bool,
-    last_reported_watermark: HashMap<String, (u64, u64)>,
+    last_reported_watermark: HashMap<String, (u64, u64, bool)>,
 }
 
 impl Slave {
@@ -350,7 +350,10 @@ impl Slave {
         TransferId(id)
     }
 
-    pub(super) fn alloc_op_id(&mut self, checkout_id: &str) -> Result<OperationId, SlaveError> {
+    pub(super) fn alloc_journal_position(
+        &mut self,
+        checkout_id: &str,
+    ) -> Result<JournalPosition, SlaveError> {
         let (ck, needs_init) = {
             let state = self.checkout(checkout_id)?;
             (state.id.clone(), state.op_seq.is_none())
@@ -358,16 +361,16 @@ impl Slave {
         if needs_init {
             let persisted = self.store.outbound_op_seq(&ck).map_err(SlaveError::index)?;
             let state = self.checkout_mut(checkout_id)?;
-            state.op_seq = Some(persisted.unwrap_or_else(|| (OperationId::random_generation(), 1)));
+            state.op_seq = Some(
+                persisted.unwrap_or_else(|| (JournalPosition::random_generation().get(), 1)),
+            );
         }
         let state = self.checkout_mut(checkout_id)?;
         let (generation, next_seq) = state.op_seq.as_mut().expect("op_seq initialized");
         let seq = *next_seq;
         *next_seq = seq.saturating_add(1);
-        Ok(OperationId {
-            generation: *generation,
-            seq,
-        })
+        Ok(JournalPosition::new(*generation, seq)
+            .expect("op_seq generation and seq must be non-zero"))
     }
 
     pub(super) fn sync_checkout_op_seq(&mut self, checkout_id: &str, committed: (u64, u64)) {
@@ -750,21 +753,20 @@ impl Slave {
             .iter()
             .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
         {
-            let (op_generation, settled_op_seq) = self
+            let (op_generation, settled_op_seq, legacy_ops_settled) = self
                 .store
                 .checkout_op_watermark(checkout.id())
-                .unwrap_or((0, 0));
-            if op_generation != 0 {
-                reported.insert(
-                    checkout.id().as_str().to_string(),
-                    (op_generation, settled_op_seq),
-                );
-            }
+                .unwrap_or((0, 0, true));
+            reported.insert(
+                checkout.id().as_str().to_string(),
+                (op_generation, settled_op_seq, legacy_ops_settled),
+            );
             checkouts.push(CheckoutRef {
                 id: checkout.id().as_str().into(),
                 central: checkout.central().clone(),
                 op_generation,
                 settled_op_seq,
+                legacy_ops_settled,
             });
         }
         self.last_reported_watermark = reported;
@@ -783,33 +785,39 @@ impl Slave {
             return Ok(None);
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        let (generation, settled_seq) = self
+        let (generation, settled_seq, legacy_ops_settled) = self
             .store
             .checkout_op_watermark(&ck)
             .map_err(SlaveError::index)?;
-        if generation == 0 || settled_seq == 0 {
+        let prev = self.last_reported_watermark.get(checkout_id).copied();
+        if prev == Some((generation, settled_seq, legacy_ops_settled)) {
             return Ok(None);
         }
-        let prev = self.last_reported_watermark.get(checkout_id).copied();
-        if prev == Some((generation, settled_seq)) {
+        let legacy_just_settled =
+            legacy_ops_settled && matches!(prev, Some((_, _, false)));
+        if !legacy_just_settled && (generation == 0 || settled_seq == 0) {
             return Ok(None);
         }
         let should_emit = force
+            || legacy_just_settled
             || match prev {
                 None => settled_seq >= OP_WATERMARK_BATCH,
-                Some((pg, ps)) => {
+                Some((pg, ps, _)) => {
                     pg != generation || settled_seq.saturating_sub(ps) >= OP_WATERMARK_BATCH
                 }
             };
         if !should_emit {
             return Ok(None);
         }
-        self.last_reported_watermark
-            .insert(checkout_id.into(), (generation, settled_seq));
+        self.last_reported_watermark.insert(
+            checkout_id.into(),
+            (generation, settled_seq, legacy_ops_settled),
+        );
         Ok(Some(ProtocolMessage::OpWatermark {
             checkout_id: checkout_id.into(),
             generation,
             settled_seq,
+            legacy_ops_settled,
         }))
     }
 
@@ -1689,6 +1697,7 @@ impl Slave {
                     SettledOperation::Inbound { .. } => unreachable!(),
                     SettledOperation::Rename {
                         checkout_id,
+                        op_id,
                         from,
                         to,
                         ..
@@ -1704,7 +1713,7 @@ impl Slave {
                         self.store
                             .write_batch(|batch| {
                                 batch.del_last_synced(&ck, &from)?;
-                                batch.settle_pending_rename(&ck, &from)?;
+                                batch.settle_pending_rename(&ck, &from, op_id)?;
                                 if let Some(accepted) = node {
                                     batch.put_last_synced(&ck, &to, accepted, to_content)?;
                                 }
@@ -1718,14 +1727,17 @@ impl Slave {
                         self.write_accepted_last_synced(&checkout_id, &path, node)?;
                     }
                     SettledOperation::Delete {
-                        checkout_id, path, ..
+                        checkout_id,
+                        op_id,
+                        path,
+                        ..
                     } => {
                         debug_assert!(node.is_none(), "Delete must settle with None");
                         let ck = self.checkout(&checkout_id)?.id.clone();
                         self.store
                             .write_batch(|batch| {
                                 batch.del_last_synced(&ck, &path)?;
-                                batch.settle_pending_delete(&ck, &path)
+                                batch.settle_pending_delete(&ck, &path, op_id)
                             })
                             .map_err(SlaveError::index)?;
                         watermark_checkout = Some(checkout_id);
@@ -1878,7 +1890,7 @@ impl Slave {
                                 batch.push_claim(retry_claim);
                                 batch.plan.send.push(ProtocolMessage::Rename {
                                     transfer_id: retry_id,
-                                    op_id: *op_id,
+                                    op_id: Some(*op_id),
                                     checkout_id,
                                     from: from.clone(),
                                     to: to.clone(),
@@ -1914,13 +1926,15 @@ impl Slave {
                     meta::still_present(&to_host).map_err(SlaveError::io(&to_host))?;
 
                 if !from_present && !to_present {
-                    if let Some(DurableOutboundOp::Rename(pending)) = pending_rename {
+                    if let Some(DurableOutboundOp::Rename(pending)) =
+                        pending_rename.filter(|op| op.op_id() == *op_id)
+                    {
                         match pending.fallback() {
                             SubtreeFallback::Complete(specs) => {
                                 let (fallback_deletes, updated_seq) = self
                                     .store
                                     .write_batch(|tx| {
-                                        tx.settle_pending_rename(&ck, from)?;
+                                        tx.settle_pending_rename(&ck, from, *op_id)?;
                                         index::apply_leaves_in_batch(
                                             tx,
                                             &ck,
@@ -1933,13 +1947,12 @@ impl Slave {
                                         )?;
                                         let mut dels = Vec::with_capacity(specs.len());
                                         for spec in &specs {
-                                            let del_op_id = tx.alloc_operation_id(&ck)?;
+                                            let del_pos = tx.alloc_journal_position(&ck)?;
                                             let del = PendingDelete::new(
-                                                del_op_id,
+                                                del_pos,
                                                 spec.path().clone(),
                                                 spec.basis(),
-                                            )
-                                            .expect("alloc_operation_id returns non-zero OperationId");
+                                            );
                                             tx.put_pending_outbound(
                                                 &ck,
                                                 &DurableOutboundOp::Delete(del.clone()),
@@ -2020,7 +2033,7 @@ impl Slave {
                             SubtreeFallback::RequiresReconciliation => {
                                 self.store
                                     .write_batch(|tx| {
-                                        tx.settle_pending_rename(&ck, from)?;
+                                        tx.settle_pending_rename(&ck, from, *op_id)?;
                                         index::apply_leaves_in_batch(
                                             tx,
                                             &ck,
@@ -2045,12 +2058,12 @@ impl Slave {
                         }
                     } else {
                         self.store
-                            .settle_pending_rename_if_present(&ck, from)
+                            .settle_pending_rename_if_present(&ck, from, *op_id)
                             .map_err(SlaveError::index)?;
                     }
                 } else {
                     self.store
-                        .settle_pending_rename_if_present(&ck, from)
+                        .settle_pending_rename_if_present(&ck, from, *op_id)
                         .map_err(SlaveError::index)?;
                     match self.undo_rename_disk(&checkout_id, from, to) {
                         Ok(true) => {
@@ -2130,7 +2143,7 @@ impl Slave {
                             );
                             let mut msgs = vec![ProtocolMessage::Delete {
                                 transfer_id: retry_id,
-                                op_id: *op_id,
+                                op_id: Some(*op_id),
                                 checkout_id,
                                 path: target_path,
                                 basis: new_basis,
@@ -2142,7 +2155,7 @@ impl Slave {
                 }
                 let ck = self.checkout(&checkout_id)?.id.clone();
                 self.store
-                    .settle_pending_delete_if_present(&ck, &target_path)
+                    .settle_pending_delete_if_present(&ck, &target_path, *op_id)
                     .map_err(SlaveError::index)?;
                 if current.is_none() {
                     let host = self.host_for(&checkout_id, &target_path)?;

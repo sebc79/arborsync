@@ -20,7 +20,7 @@ use crate::path::{
     CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path,
 };
 use crate::protocol::{
-    BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, OperationId, ProtocolMessage,
+    BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage,
     TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, WireRecoveryKind};
@@ -403,6 +403,7 @@ pub fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
                 central: p(central),
                 op_generation: 0,
                 settled_op_seq: 0,
+                legacy_ops_settled: true,
             })
             .collect(),
     }
@@ -833,7 +834,7 @@ pub fn announce(
 pub fn delete_msg(ck: &str, path: &str, basis: FileNode) -> ProtocolMessage {
     ProtocolMessage::Delete {
         transfer_id: TransferId::NONE,
-        op_id: OperationId::NONE,
+        op_id: None,
         checkout_id: ck.into(),
         path: p(path),
         basis,
@@ -849,7 +850,7 @@ pub fn rename_msg(
 ) -> ProtocolMessage {
     ProtocolMessage::Rename {
         transfer_id: TransferId::NONE,
-        op_id: OperationId::NONE,
+        op_id: None,
         checkout_id: ck.into(),
         from: p(from),
         to: p(to),

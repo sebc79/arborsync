@@ -7,7 +7,7 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, PathScopes, canonical_to_host, strip_central};
-use crate::protocol::{OperationId, ProtocolMessage};
+use crate::protocol::{JournalPosition, ProtocolMessage};
 use crate::recovery::EpochId;
 use crate::storage::{
     CheckoutId, DurableDeleteBasis, DurableOutboundOp, PendingDelete, PendingDeleteSpec,
@@ -205,6 +205,7 @@ pub(super) fn build_pending_delete_spec(
         DurableDeleteBasis::Directory {
             basis: basis_node,
             mode: meta.mode(),
+            retried: false,
         }
     } else {
         DurableDeleteBasis::Leaf(basis_node)
@@ -213,14 +214,13 @@ pub(super) fn build_pending_delete_spec(
 }
 
 pub(super) fn build_pending_delete(
-    op_id: OperationId,
+    position: JournalPosition,
     path: CanonicalPath,
     meta: &FileMetadata,
     last_synced: Option<FileNode>,
 ) -> PendingDelete {
     let spec = build_pending_delete_spec(path, meta, last_synced);
-    PendingDelete::new(op_id, spec.path().clone(), spec.basis())
-        .expect("allocated OperationId must be non-zero")
+    PendingDelete::new(position, spec.path().clone(), spec.basis())
 }
 
 pub(super) fn sort_pending_deletes_deepest_first(entries: &mut Vec<PendingDelete>) {
@@ -236,12 +236,16 @@ pub(super) fn sort_pending_deletes_deepest_first(entries: &mut Vec<PendingDelete
 pub(super) fn delete_basis_parts(basis: DurableDeleteBasis) -> (FileNode, Option<DirCasBasis>) {
     match basis {
         DurableDeleteBasis::Leaf(node) => (node, None),
-        DurableDeleteBasis::Directory { basis, mode } => (
+        DurableDeleteBasis::Directory {
+            basis,
+            mode,
+            retried,
+        } => (
             basis,
             Some(DirCasBasis {
                 basis,
                 mode,
-                retried: false,
+                retried,
             }),
         ),
     }
@@ -947,9 +951,9 @@ impl Slave {
                         continue;
                     };
                     if let Some(meta) = indexed.get(path) {
-                        let op_id = tx.alloc_operation_id(&walk.ck)?;
+                        let position = tx.alloc_journal_position(&walk.ck)?;
                         rescan_durable_deletes.push(build_pending_delete(
-                            op_id,
+                            position,
                             path.clone(),
                             meta,
                             Some(row.node),
@@ -1675,18 +1679,12 @@ impl Slave {
             let mut msgs = Vec::with_capacity(entries.len());
             let mut remaining = HashMap::with_capacity(entries.len());
             for entry in entries {
-                let (basis, dir_basis) = delete_basis_parts(entry.basis());
+                let (_, dir_basis) = delete_basis_parts(entry.basis());
                 let transfer_id = self.alloc_transfer_id();
                 let op_id = entry.op_id();
                 let path = entry.path().clone();
-                remaining.insert(transfer_id, (path.clone(), op_id, dir_basis));
-                msgs.push(ProtocolMessage::Delete {
-                    transfer_id,
-                    op_id,
-                    checkout_id: checkout_id.into(),
-                    path,
-                    basis,
-                });
+                remaining.insert(transfer_id, (path, op_id, dir_basis));
+                msgs.push(entry.to_wire_message(transfer_id, checkout_id));
             }
             if let Some(claim_id) = self.outbound.record_delete(checkout_id, root, remaining) {
                 batch.push_claim(claim_id);
@@ -1931,10 +1929,10 @@ impl Slave {
                 continue;
             }
             let last_synced = self.last_synced(checkout_id, &entry_path)?;
-            let op_id = self.alloc_op_id(checkout_id)?;
+            let position = self.alloc_journal_position(checkout_id)?;
             seen.insert(entry_path.clone());
             entries.push(build_pending_delete(
-                op_id,
+                position,
                 entry_path,
                 &entry_meta,
                 last_synced,

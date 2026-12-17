@@ -4513,7 +4513,7 @@ fn cross_checkout_dir_rename_announce_to_fans_out_remapped_descendants_with_upda
             BACKUP,
             ProtocolMessage::Rename {
                 transfer_id: arborsync_core::protocol::TransferId(42),
-                op_id: arborsync_core::OperationId::NONE,
+                op_id: None,
                 checkout_id: "bak".into(),
                 from: p("/outside/tree"),
                 to: p("/src/new_parent/tree"),
@@ -7026,7 +7026,7 @@ fn rename_during_sidecar_divergence() {
     });
     let reply = a.send(ProtocolMessage::Rename {
         transfer_id: TransferId::NONE,
-        op_id: arborsync_core::OperationId::NONE,
+        op_id: None,
         checkout_id: "src".into(),
         from: p("/src/from"),
         to: p("/src/to"),
@@ -7936,7 +7936,7 @@ fn rename_source_recreated_and_dest_chmod_during_sidecar() {
         });
         let mut emitted = a.send(ProtocolMessage::Rename {
             transfer_id: TransferId::NONE,
-            op_id: arborsync_core::OperationId::NONE,
+            op_id: None,
             checkout_id: "src".into(),
             from: p("/src/from"),
             to: p("/src/to"),
@@ -8041,7 +8041,7 @@ fn rename_source_recreated_and_dest_chmod_during_sidecar() {
         });
         let reply = a.send(ProtocolMessage::Rename {
             transfer_id: TransferId::NONE,
-            op_id: arborsync_core::OperationId::NONE,
+            op_id: None,
             checkout_id: "src".into(),
             from: p("/src/from_dir"),
             to: p("/src/to_dir"),
@@ -16612,7 +16612,7 @@ fn replayed_already_accepted_rename_does_not_resurrect_source_file() {
             [msg @ ProtocolMessage::Rename { op_id, from, to, .. }]
                 if from == &p("/src/x") && to == &p("/src/y") =>
             {
-                assert!(!op_id.is_none(), "durable rename must carry non-zero op_id");
+                assert!(op_id.is_some(), "durable rename must carry Some(op_id)");
                 (*op_id, msg.clone())
             }
             other => panic!("expected single Rename message, got {other:?}"),
@@ -16906,7 +16906,7 @@ fn replayed_already_accepted_delete_is_idempotent_on_master() {
         let out = a.note_local("src", LocalEvent::Removed(p("/src/x"))).unwrap();
         let (op_id, del_msg) = match &out[..] {
             [msg @ ProtocolMessage::Delete { op_id, path, .. }] if path == &p("/src/x") => {
-                assert!(!op_id.is_none(), "durable delete must carry non-zero op_id");
+                assert!(op_id.is_some(), "durable delete must carry Some(op_id)");
                 (*op_id, msg.clone())
             }
             other => panic!("expected Delete(/src/x), got {other:?}"),
@@ -17079,7 +17079,7 @@ fn diverged_directory_rename_emits_complete_descendant_first_deletes() {
                     matches!(
                         msg,
                         ProtocolMessage::Rename { op_id, from, to, .. }
-                            if !op_id.is_none() && from == &p("/src/d") && to == &p("/src/e")
+                            if op_id.is_some() && from == &p("/src/d") && to == &p("/src/e")
                     )
                 })
                 .cloned()
@@ -17109,7 +17109,7 @@ fn diverged_directory_rename_emits_complete_descendant_first_deletes() {
                     matches!(
                         msg,
                         ProtocolMessage::Delete { op_id, path, .. }
-                            if !op_id.is_none() && path == &p("/src/e/x")
+                            if op_id.is_some() && path == &p("/src/e/x")
                     )
                 })
                 .unwrap_or_else(|| panic!("expected Delete(/src/e/x) after Rename accept: {follow_up:?}"));
@@ -17119,7 +17119,7 @@ fn diverged_directory_rename_emits_complete_descendant_first_deletes() {
                     matches!(
                         msg,
                         ProtocolMessage::Delete { op_id, path, .. }
-                            if !op_id.is_none() && path == &p("/src/e")
+                            if op_id.is_some() && path == &p("/src/e")
                     )
                 })
                 .unwrap_or_else(|| panic!("expected Delete(/src/e) after Rename accept: {follow_up:?}"));
@@ -17219,7 +17219,7 @@ fn diverged_directory_rename_emits_complete_descendant_first_deletes() {
                     matches!(
                         msg,
                         ProtocolMessage::Rename { op_id, from, to, .. }
-                            if !op_id.is_none() && from == &p("/src/d") && to == &p("/src/e")
+                            if op_id.is_some() && from == &p("/src/d") && to == &p("/src/e")
                     )
                 })
                 .cloned()
@@ -17249,7 +17249,7 @@ fn diverged_directory_rename_emits_complete_descendant_first_deletes() {
                     matches!(
                         msg,
                         ProtocolMessage::Delete { op_id, path, .. }
-                            if !op_id.is_none() && path == &p("/src/d/x")
+                            if op_id.is_some() && path == &p("/src/d/x")
                     )
                 })
                 .unwrap_or_else(|| {
@@ -17261,7 +17261,7 @@ fn diverged_directory_rename_emits_complete_descendant_first_deletes() {
                     matches!(
                         msg,
                         ProtocolMessage::Delete { op_id, path, .. }
-                            if !op_id.is_none() && path == &p("/src/d")
+                            if op_id.is_some() && path == &p("/src/d")
                     )
                 })
                 .unwrap_or_else(|| {
@@ -17317,9 +17317,16 @@ fn legacy_grouped_pending_outbound_reopens_and_replays_cleanly_on_subscribe() {
     use serde::Serialize;
 
     #[derive(Serialize)]
+    #[allow(dead_code)]
+    enum LegacyDeleteBasis40e65e6 {
+        Leaf(FileNode),
+        Directory { basis: FileNode, mode: u32 },
+    }
+
+    #[derive(Serialize)]
     struct LegacyDeleteEntry40e65e6 {
         path: CanonicalPath,
-        basis: DurableDeleteBasis,
+        basis: LegacyDeleteBasis40e65e6,
     }
 
     #[derive(Serialize)]
@@ -17393,11 +17400,11 @@ fn legacy_grouped_pending_outbound_reopens_and_replays_cleanly_on_subscribe() {
                 entries: vec![
                     LegacyDeleteEntry40e65e6 {
                         path: p("/src/d/x"),
-                        basis: DurableDeleteBasis::Leaf(file_node(&child_meta)),
+                        basis: LegacyDeleteBasis40e65e6::Leaf(file_node(&child_meta)),
                     },
                     LegacyDeleteEntry40e65e6 {
                         path: p("/src/d"),
-                        basis: DurableDeleteBasis::Directory {
+                        basis: LegacyDeleteBasis40e65e6::Directory {
                             basis: file_node(&dir_meta),
                             mode: dir_meta.mode(),
                         },
@@ -17419,13 +17426,12 @@ fn legacy_grouped_pending_outbound_reopens_and_replays_cleanly_on_subscribe() {
         let store = RedbStorage::open(&db_path).unwrap();
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/d/x")).unwrap(),
-            Some(DurableOutboundOp::Delete(ref del)) if !del.op_id().is_none()
+            Some(DurableOutboundOp::Delete(_))
         ));
         assert!(matches!(
             store.get_pending_outbound(&ck, &p("/src/d")).unwrap(),
             Some(DurableOutboundOp::Delete(ref del))
-                if !del.op_id().is_none()
-                    && matches!(del.basis(), DurableDeleteBasis::Directory { .. })
+                if matches!(del.basis(), DurableDeleteBasis::Directory { .. })
         ));
 
         let mut a = s.open_slave_with_store(
@@ -17445,7 +17451,7 @@ fn legacy_grouped_pending_outbound_reopens_and_replays_cleanly_on_subscribe() {
                 matches!(
                     msg,
                     ProtocolMessage::Delete { op_id, path, .. }
-                        if !op_id.is_none() && path == &p("/src/d/x")
+                        if op_id.is_some() && path == &p("/src/d/x")
                 )
             })
             .unwrap_or_else(|| panic!("expected replayed Delete(/src/d/x): {reconnect_msgs:?}"));
@@ -17455,7 +17461,7 @@ fn legacy_grouped_pending_outbound_reopens_and_replays_cleanly_on_subscribe() {
                 matches!(
                     msg,
                     ProtocolMessage::Delete { op_id, path, .. }
-                        if !op_id.is_none() && path == &p("/src/d")
+                        if op_id.is_some() && path == &p("/src/d")
                 )
             })
             .unwrap_or_else(|| panic!("expected replayed Delete(/src/d): {reconnect_msgs:?}"));
@@ -17943,7 +17949,7 @@ fn destination_edit_after_lost_rename_ack_preserves_new_content_without_conflict
 fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_advances() {
     use arborsync_core::{
         master::Reply as MasterReply,
-        protocol::OperationId,
+        protocol::{JournalPosition, OperationId},
         storage::{CheckoutId, CommittedOpOutcome, RedbStorage},
     };
 
@@ -17985,8 +17991,10 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
             [msg @ ProtocolMessage::Rename { op_id, from, to, .. }]
                 if from == &p("/src/x") && to == &p("/src/y") =>
             {
-                assert_eq!(op_id.seq, 1, "first durable op must have seq == 1");
-                (*op_id, msg.clone())
+                let id = op_id.expect("durable rename must carry Some(op_id)");
+                let pos = id.position().expect("fresh rename must be Positioned");
+                assert_eq!(pos.seq_u64(), 1, "first durable op must have seq == 1");
+                (id, msg.clone())
             }
             other => panic!("expected Rename(x -> y), got {other:?}"),
         };
@@ -18007,10 +18015,11 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
     // generation while `seq = 1` remains unsettled (`settled_op_seq == 0`).
     const EXTRA_OPS: u64 = 4_100;
     let total_seq = 1 + EXTRA_OPS;
+    let orig_gen = orig_op_id.position().unwrap().generation_u64();
     master_store
         .write_batch(|batch| {
             for seq in 2..=total_seq {
-                let op = OperationId::new(orig_op_id.generation, seq).unwrap();
+                let op = OperationId::from_position(JournalPosition::new(orig_gen, seq).unwrap());
                 batch.put_committed_operation(
                     "dev-alice",
                     "src",
@@ -18030,14 +18039,14 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
         store
             .write_batch(|batch| {
                 for _ in 2..=total_seq {
-                    let _ = batch.alloc_operation_id(&ck)?;
+                    let _ = batch.alloc_journal_position(&ck)?;
                 }
                 Ok(())
             })
             .unwrap();
         assert_eq!(
             store.checkout_op_watermark(&ck).unwrap(),
-            (orig_op_id.generation, 0),
+            (orig_gen, 0, true),
             "watermark must stay at 0 while seq=1 is unsettled"
         );
     }
@@ -18061,8 +18070,9 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
         match &sub_msg {
             ProtocolMessage::Subscribe { checkouts, .. } => {
                 assert_eq!(checkouts.len(), 1);
-                assert_eq!(checkouts[0].op_generation, orig_op_id.generation);
+                assert_eq!(checkouts[0].op_generation, orig_gen);
                 assert_eq!(checkouts[0].settled_op_seq, 0);
+                assert!(checkouts[0].legacy_ops_settled);
             }
             other => panic!("expected Subscribe, got {other:?}"),
         }
@@ -18086,7 +18096,9 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
                 matches!(
                     msg,
                     ProtocolMessage::Rename { op_id, from, to, .. }
-                        if *op_id == orig_op_id && from == &p("/src/x") && to == &p("/src/y")
+                        if *op_id == Some(orig_op_id)
+                            && from == &p("/src/x")
+                            && to == &p("/src/y")
                 )
             })
             .cloned()
@@ -18120,9 +18132,11 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
                         checkout_id,
                         generation,
                         settled_seq,
+                        legacy_ops_settled,
                     } if checkout_id == "src"
-                        && *generation == orig_op_id.generation
+                        && *generation == orig_gen
                         && *settled_seq == total_seq
+                        && *legacy_ops_settled
                 )
             })
             .cloned()
@@ -18146,12 +18160,12 @@ fn committed_operation_survives_over_4096_subsequent_commits_until_watermark_adv
         assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
 
         // Also verify abandoned stale generations are reclaimed on Subscribe.
-        let stale_gen = orig_op_id.generation.wrapping_add(1).max(1);
+        let stale_gen = orig_gen.wrapping_add(1).max(1);
         master_store
             .put_committed_operation(
                 "dev-alice",
                 "src",
-                OperationId::new(stale_gen, 1).unwrap(),
+                OperationId::from_position(JournalPosition::new(stale_gen, 1).unwrap()),
                 &CommittedOpOutcome::DeleteAccepted {
                     path: p("/src/stale"),
                 },
@@ -18198,9 +18212,16 @@ fn migrated_legacy_directory_rename_recovers_destination_descendants_on_rejectio
     use serde::Serialize;
 
     #[derive(Serialize)]
+    #[allow(dead_code)]
+    enum LegacyDeleteBasis40e65e6 {
+        Leaf(FileNode),
+        Directory { basis: FileNode, mode: u32 },
+    }
+
+    #[derive(Serialize)]
     struct LegacyDeleteEntry40e65e6 {
         path: CanonicalPath,
-        basis: DurableDeleteBasis,
+        basis: LegacyDeleteBasis40e65e6,
     }
 
     #[derive(Serialize)]
@@ -18381,7 +18402,7 @@ fn migrated_legacy_directory_rename_recovers_destination_descendants_on_rejectio
                 matches!(
                     msg,
                     ProtocolMessage::Rename { op_id, from, to, .. }
-                        if !op_id.is_none() && from == &p("/src/d") && to == &p("/src/e")
+                        if op_id.is_some() && from == &p("/src/d") && to == &p("/src/e")
                 )
             })
             .cloned()

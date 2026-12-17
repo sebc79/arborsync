@@ -47,7 +47,7 @@ pub use path::{
     CanonicalPath, EntryName, PathError, PathScopes, RESERVED_CONFLICTS, RESERVED_TMP,
     canonical_to_host, is_reserved_root_entry, local_to_canonical, strip_central,
 };
-pub use protocol::OperationId;
+pub use protocol::{JournalPosition, OperationId};
 pub use storage::{
     CheckoutId, CommittedOpOutcome, DirectoryRename, DurableDeleteBasis, DurableOutboundOp,
     ImmutableRenamePayload, IndexedMeta, LastSyncedRow, LeafRename, MutationId, PendingDelete,
