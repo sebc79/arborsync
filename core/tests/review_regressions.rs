@@ -11807,3 +11807,844 @@ fn delayed_racy_ctime_large_file_triggers_single_rehash_and_commits_fresh() {
         "expected drain_hashes() to commit cleanly in one pass: {drained:?}"
     );
 }
+
+#[test]
+fn restored_after_skip() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use arborsync_core::hashing::HashOutcome;
+    use arborsync_core::merkle::dir_node;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+    let _guard = RestoreMode(host_x.clone());
+
+    let orig_mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+    let orig_mode = old.mode() & 0o777;
+
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let job = a
+        .plan_local("src", LocalEvent::Changed(p(P)))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    a.start_hashed(&job.key);
+    let done = job.run();
+    assert!(matches!(done.outcome, HashOutcome::Skipped));
+    assert!(done.snapshot.is_some());
+
+    let _partial = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+
+    let _ = a.commit_hashed(done).unwrap();
+    let _ = a.finish_crawl().unwrap();
+    assert!(
+        !a.crawl_pending(),
+        "rescan must terminate cleanly after Unresolved Skipped completion"
+    );
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"old")
+    );
+
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    let mut emitted = a.note_local("src", LocalEvent::Metadata(p(P))).unwrap();
+    emitted.extend(a.rescan("src").unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"new"));
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis, .. }
+                if checkout_id == "src"
+                    && path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for same-stat `new` after restoring permissions: {emitted:?}"
+    );
+    let expected_root = dir_node(&[dir_file("x", &indexed)]);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "expected RootReport reflecting `new` after restoring permissions: {emitted:?}"
+    );
+}
+
+#[test]
+fn batch_error() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use arborsync_core::hashing::{HashKey, HashOutcome};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let _old_dir = a.seed_remote_dir("src", "/src/dir");
+    let _old_y = a.seed_remote_file("src", "/src/dir/y", b"y");
+    let _old_x = a.seed_remote_file("src", P, b"old");
+
+    let host_dir = a.local("src").join("dir");
+    let host_y = host_dir.join("y");
+    let host_x = a.local("src").join("x");
+    let mtime_y = filetime::FileTime::from_last_modification_time(&fs::metadata(&host_y).unwrap());
+
+    fs::write(&host_x, b"newer").unwrap();
+    let plan = a
+        .plan_local_batch(
+            "src",
+            [
+                LocalEvent::Changed(p("/src/dir/y")),
+                LocalEvent::Changed(p(P)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(plan.hash.len(), 2);
+    let mut job_y = None;
+    let mut job_x = None;
+    for job in plan.hash {
+        match &job.key {
+            HashKey::Checkout { path, .. } if path == &p("/src/dir/y") => job_y = Some(job),
+            HashKey::Checkout { path, .. } if path == &p(P) => job_x = Some(job),
+            other => panic!("unexpected hash job {other:?}"),
+        }
+    }
+    let job_y = job_y.expect("job for /src/dir/y");
+    let job_x = job_x.expect("job for /src/x");
+
+    fs::remove_file(&host_y).unwrap();
+    let c_fifo = CString::new(host_y.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+
+    a.start_hashed(&job_y.key);
+    let done_y = job_y.run();
+    assert!(matches!(done_y.outcome, HashOutcome::Skipped));
+
+    a.start_hashed(&job_x.key);
+    let done_x = job_x.run();
+    assert!(matches!(
+        &done_x.outcome,
+        HashOutcome::File(m) if m.content_hash() == hash_bytes(b"newer")
+    ));
+
+    // Replace `dir` with a self-referential symlink loop (`dir -> dir`) so verifying `/src/dir/y`
+    // hits ELOOP while `/src/x` is a sibling in the same batch.
+    fs::remove_dir_all(&host_dir).unwrap();
+    std::os::unix::fs::symlink("dir", &host_dir).unwrap();
+
+    let _partial = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+
+    let committed = a.commit_hashed_batch([done_y, done_x]).unwrap();
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"newer"),
+        "ELOOP on /src/dir/y must not abandon sibling /src/x in the same batch"
+    );
+    assert!(
+        committed.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { checkout_id, path, new, .. }
+                if checkout_id == "src" && path == &p(P) && new.content_hash() == hash_bytes(b"newer")
+        )),
+        "expected sibling /src/x FileAnnounce: {committed:?}"
+    );
+
+    // Restore `dir` with a same-stat modified `y` (`z`) and confirm rescan terminates cleanly
+    // AND recovers `/src/dir/y` via unresolved_hashes while keeping `/src/x == newer`.
+    fs::remove_file(&host_dir).unwrap();
+    fs::create_dir(&host_dir).unwrap();
+    fs::write(&host_y, b"z").unwrap();
+    filetime::set_file_mtime(&host_y, mtime_y).unwrap();
+
+    let _ = a.finish_crawl().unwrap();
+    let _ = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"newer")
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/dir/y"))
+            .unwrap()
+            .expect("/src/dir/y indexed")
+            .content_hash(),
+        hash_bytes(b"z")
+    );
+}
+
+#[test]
+fn restored_after_skip_rescan_only_without_metadata_event() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use arborsync_core::hashing::HashOutcome;
+    use arborsync_core::merkle::dir_node;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    // 1. Sync rescan (`a.rescan("src")`) without any `LocalEvent::Metadata`.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let old = a.seed_remote_file("src", P, b"old");
+        let host_x = a.local("src").join("x");
+        let _guard = RestoreMode(host_x.clone());
+
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+        let orig_mode = old.mode() & 0o777;
+
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let job = a
+            .plan_local("src", LocalEvent::Changed(p(P)))
+            .unwrap()
+            .hash
+            .into_iter()
+            .next()
+            .unwrap();
+        a.start_hashed(&job.key);
+        let done = job.run();
+        assert!(matches!(done.outcome, HashOutcome::Skipped));
+        let _ = a.commit_hashed(done).unwrap();
+        assert!(!a.crawl_pending());
+
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+        let emitted = a.rescan("src").unwrap();
+        assert!(!a.crawl_pending());
+        let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+        assert_eq!(indexed.content_hash(), hash_bytes(b"new"));
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { checkout_id, path, new, basis, .. }
+                    if checkout_id == "src"
+                        && path == &p(P)
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old))
+            )),
+            "periodic rescan alone must announce recovered same-stat file: {emitted:?}"
+        );
+        let expected_root = dir_node(&[dir_file("x", &indexed)]);
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::RootReport { checkout_id, path, root }
+                    if checkout_id == "src"
+                        && path == &p("/src")
+                        && root.as_bytes() == expected_root.as_bytes()
+            )),
+            "expected RootReport reflecting `new`: {emitted:?}"
+        );
+    }
+
+    // 2. Async daemon rescan (`take_rescan_stats` / `apply_rescan_stats`) without `Metadata`.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let old = a.seed_remote_file("src", P, b"old");
+        let host_x = a.local("src").join("x");
+        let _guard = RestoreMode(host_x.clone());
+
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+        let orig_mode = old.mode() & 0o777;
+
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let job = a
+            .plan_local("src", LocalEvent::Changed(p(P)))
+            .unwrap()
+            .hash
+            .into_iter()
+            .next()
+            .unwrap();
+        a.start_hashed(&job.key);
+        let done = job.run();
+        assert!(matches!(done.outcome, HashOutcome::Skipped));
+        let _ = a.commit_hashed(done).unwrap();
+
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+        a.request_rescan("src").unwrap();
+        let mut emitted = Vec::new();
+        while a.crawl_pending() {
+            if a.rescan_wants_stat() {
+                let stats = a.take_rescan_stats().unwrap();
+                let stated: Vec<_> = stats.into_iter().map(|st| st.inspect()).collect();
+                emitted.extend(a.apply_rescan_stats(stated).unwrap());
+            } else {
+                emitted.extend(a.drain_hashes().unwrap());
+                if a.crawl_pending() && !a.rescan_wants_stat() {
+                    emitted.extend(a.crawl_step().unwrap());
+                }
+            }
+        }
+        let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+        assert_eq!(indexed.content_hash(), hash_bytes(b"new"));
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p(P) && new.content_hash() == hash_bytes(b"new")
+            )),
+            "async rescan must announce recovered same-stat file: {emitted:?}"
+        );
+    }
+}
+
+#[test]
+fn still_unreadable_unresolved_rescan_terminates_without_loop() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use arborsync_core::hashing::HashOutcome;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+    let _guard = RestoreMode(host_x.clone());
+
+    let orig_mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+    let orig_mode = old.mode() & 0o777;
+
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let job = a
+        .plan_local("src", LocalEvent::Changed(p(P)))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    a.start_hashed(&job.key);
+    let done = job.run();
+    assert!(matches!(done.outcome, HashOutcome::Skipped));
+    let _ = a.commit_hashed(done).unwrap();
+
+    // Two consecutive rescans while still `chmod 000` must both terminate cleanly without looping.
+    for pass in 1..=2 {
+        let emitted = a.rescan("src").unwrap();
+        assert!(
+            !a.crawl_pending(),
+            "rescan pass {pass} must terminate cleanly on persistently chmod 000 file"
+        );
+        assert!(
+            a.take_hash_jobs().is_empty(),
+            "rescan pass {pass} must leave no retry loop jobs"
+        );
+        assert!(
+            !emitted
+                .iter()
+                .any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })),
+            "rescan pass {pass} must not emit FileAnnounce for unreadable file: {emitted:?}"
+        );
+        assert_eq!(
+            a.meta("src", &p(P)).unwrap().expect("/src/x indexed").content_hash(),
+            hash_bytes(b"old")
+        );
+    }
+
+    // Restoring permissions allows the next rescan to recover `new`.
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(orig_mode)).unwrap();
+    let recovered = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"new")
+    );
+    assert!(
+        recovered.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"new")
+        )),
+        "expected FileAnnounce once permissions restored: {recovered:?}"
+    );
+}
+
+#[test]
+fn master_restored_after_skip_recovers_on_metadata_and_rescan() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use arborsync_core::hashing::HashOutcome;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    // (a) Recovery via `LocalEvent::Metadata`.
+    let old_x = m.seed_file(ALICE, "src", P, b"old");
+    let _ = m.poll(ALICE);
+    let host_x = s.central_root().join("src/x");
+    let _guard_x = RestoreMode(host_x.clone());
+    let mtime_x = filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+    let mode_x = old_x.mode() & 0o777;
+
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, mtime_x).unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let job_x = m
+        .plan_local(LocalEvent::Changed(p(P)))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&job_x.key);
+    let done_x = job_x.run();
+    assert!(matches!(done_x.outcome, HashOutcome::Skipped));
+    assert!(m.commit_hashed(done_x).unwrap().hash.is_empty());
+
+    // Rescan while still `chmod 000` terminates cleanly without looping or announcing stale bytes.
+    m.rescan().unwrap();
+    let skip_msgs_x = m.poll(ALICE);
+    assert!(
+        !skip_msgs_x.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, .. } | ProtocolMessage::Delete { path, .. }
+                if path == &p(P)
+        )),
+        "unreadable /src/x must not announce or delete during rescan: {skip_msgs_x:?}"
+    );
+    assert_eq!(
+        m.meta(&p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"old")
+    );
+
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(mode_x)).unwrap();
+    m.note_local(LocalEvent::Metadata(p(P))).unwrap();
+    assert_eq!(
+        m.meta(&p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"new")
+    );
+    let msgs_x = m.poll(ALICE);
+    assert!(
+        msgs_x.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old_x))
+        )),
+        "master Metadata after Unresolved must rehash and fan out `new`: {msgs_x:?}"
+    );
+
+    // (b) Recovery via `m.rescan()` alone (no `Metadata` event), after terminating cleanly while chmod 000.
+    let old_y = m.seed_file(ALICE, "src", "/src/y", b"old");
+    let _ = m.poll(ALICE);
+    let host_y = s.central_root().join("src/y");
+    let _guard_y = RestoreMode(host_y.clone());
+    let mtime_y = filetime::FileTime::from_last_modification_time(&fs::metadata(&host_y).unwrap());
+    let mode_y = old_y.mode() & 0o777;
+
+    fs::write(&host_y, b"new").unwrap();
+    filetime::set_file_mtime(&host_y, mtime_y).unwrap();
+    fs::set_permissions(&host_y, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let job_y = m
+        .plan_local(LocalEvent::Changed(p("/src/y")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&job_y.key);
+    let done_y = job_y.run();
+    assert!(matches!(done_y.outcome, HashOutcome::Skipped));
+    assert!(m.commit_hashed(done_y).unwrap().hash.is_empty());
+
+    for pass in 1..=2 {
+        m.rescan().unwrap();
+        let skip_msgs_y = m.poll(ALICE);
+        assert!(
+            !skip_msgs_y.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, .. } | ProtocolMessage::Delete { path, .. }
+                    if path == &p("/src/y")
+            )),
+            "pass {pass}: unreadable /src/y must not announce or delete during rescan: {skip_msgs_y:?}"
+        );
+        assert_eq!(
+            m.meta(&p("/src/y"))
+                .unwrap()
+                .expect("/src/y indexed")
+                .content_hash(),
+            hash_bytes(b"old")
+        );
+    }
+
+    fs::set_permissions(&host_y, fs::Permissions::from_mode(mode_y)).unwrap();
+    m.rescan().unwrap();
+    assert_eq!(
+        m.meta(&p("/src/y"))
+            .unwrap()
+            .expect("/src/y indexed")
+            .content_hash(),
+        hash_bytes(b"new")
+    );
+    let msgs_y = m.poll(ALICE);
+    assert!(
+        msgs_y.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/y")
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old_y))
+        )),
+        "master rescan alone after Unresolved must rehash and fan out `new`: {msgs_y:?}"
+    );
+}
+
+#[test]
+fn master_batch_error_symlink_loop_does_not_abandon_sibling_hash() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use arborsync_core::hashing::{HashKey, HashOutcome};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    let _old_dir = m.seed_dir(ALICE, "src", "/src/dir");
+    let _old_y = m.seed_file(ALICE, "src", "/src/dir/y", b"y");
+    let _old_x = m.seed_file(ALICE, "src", P, b"old");
+    let _ = m.poll(ALICE);
+
+    let host_dir = s.central_root().join("src/dir");
+    let host_y = host_dir.join("y");
+    let host_x = s.central_root().join("src/x");
+    let mtime_y = filetime::FileTime::from_last_modification_time(&fs::metadata(&host_y).unwrap());
+
+    fs::write(&host_x, b"newer").unwrap();
+    let plan = m
+        .plan_local_batch([
+            LocalEvent::Changed(p("/src/dir/y")),
+            LocalEvent::Changed(p(P)),
+        ])
+        .unwrap();
+    assert_eq!(plan.hash.len(), 2);
+    let mut job_y = None;
+    let mut job_x = None;
+    for job in plan.hash {
+        match &job.key {
+            HashKey::Central(path) if path == &p("/src/dir/y") => job_y = Some(job),
+            HashKey::Central(path) if path == &p(P) => job_x = Some(job),
+            other => panic!("unexpected hash job {other:?}"),
+        }
+    }
+    let job_y = job_y.expect("job for /src/dir/y");
+    let job_x = job_x.expect("job for /src/x");
+
+    fs::remove_file(&host_y).unwrap();
+    let c_fifo = CString::new(host_y.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+
+    m.start_hashed(&job_y.key);
+    let done_y = job_y.run();
+    assert!(matches!(done_y.outcome, HashOutcome::Skipped));
+
+    m.start_hashed(&job_x.key);
+    let done_x = job_x.run();
+    assert!(matches!(
+        &done_x.outcome,
+        HashOutcome::File(meta) if meta.content_hash() == hash_bytes(b"newer")
+    ));
+
+    fs::remove_dir_all(&host_dir).unwrap();
+    std::os::unix::fs::symlink("dir", &host_dir).unwrap();
+
+    let follow = m.commit_hashed_batch([done_y, done_x]).unwrap();
+    assert!(follow.hash.is_empty());
+    assert_eq!(
+        m.meta(&p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"newer"),
+        "ELOOP on /src/dir/y must not abandon sibling /src/x on Master"
+    );
+    let msgs = m.poll(ALICE);
+    assert!(
+        msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"newer")
+        )),
+        "expected Master FileAnnounce for sibling /src/x: {msgs:?}"
+    );
+
+    // Restoring `dir` with same-stat modified `y` (`z`) recovers via `rescan()`.
+    fs::remove_file(&host_dir).unwrap();
+    fs::create_dir(&host_dir).unwrap();
+    fs::write(&host_y, b"z").unwrap();
+    filetime::set_file_mtime(&host_y, mtime_y).unwrap();
+
+    m.rescan().unwrap();
+    assert_eq!(
+        m.meta(&p("/src/dir/y"))
+            .unwrap()
+            .expect("/src/dir/y indexed")
+            .content_hash(),
+        hash_bytes(b"z")
+    );
+}
+
+#[test]
+fn skipped_fifo_before_hash_job_marks_unresolved_and_recovers_same_stat_file() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use arborsync_core::merkle::dir_node;
+
+    // 1. Slave: Inspected::Skipped via note_local(Changed) AND Walked::Skipped via rescan().
+    for via_rescan_only in [false, true] {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let old = a.seed_remote_file("src", P, b"old");
+        let host_x = a.local("src").join("x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+        fs::remove_file(&host_x).unwrap();
+        let c_fifo = CString::new(host_x.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+
+        if via_rescan_only {
+            let _ = a.rescan("src").unwrap();
+            assert!(!a.crawl_pending());
+        } else {
+            let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+            assert!(
+                plan.hash.is_empty(),
+                "FIFO must hit Inspected::Skipped directly without creating a HashNeed"
+            );
+            assert!(plan.send.is_empty());
+        }
+
+        fs::remove_file(&host_x).unwrap();
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+        let emitted = a.rescan("src").unwrap();
+        assert!(!a.crawl_pending());
+        let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+        assert_eq!(
+            indexed.content_hash(),
+            hash_bytes(b"new"),
+            "slave (via_rescan_only={via_rescan_only}) must bypass cached hash after direct FIFO skip"
+        );
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p(P)
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old))
+            )),
+            "expected FileAnnounce for recovered file: {emitted:?}"
+        );
+        let expected_root = dir_node(&[dir_file("x", &indexed)]);
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::RootReport { checkout_id, path, root }
+                    if checkout_id == "src"
+                        && path == &p("/src")
+                        && root.as_bytes() == expected_root.as_bytes()
+            )),
+            "expected RootReport reflecting `new`: {emitted:?}"
+        );
+    }
+
+    // 2. Master: Inspected::Skipped via note_local(Changed) AND walk.skipped via rescan().
+    for via_rescan_only in [false, true] {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_alice();
+        let old = m.seed_file(ALICE, "src", P, b"old");
+        let _ = m.poll(ALICE);
+        let host_x = s.central_root().join("src/x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+        fs::remove_file(&host_x).unwrap();
+        let c_fifo = CString::new(host_x.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+
+        if via_rescan_only {
+            m.rescan().unwrap();
+        } else {
+            let plan = m.plan_local(LocalEvent::Changed(p(P))).unwrap();
+            assert!(
+                plan.hash.is_empty(),
+                "FIFO must hit Inspected::Skipped directly on Master without creating a HashNeed"
+            );
+        }
+        let skip_msgs = m.poll(ALICE);
+        assert!(
+            !skip_msgs.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, .. } | ProtocolMessage::Delete { path, .. }
+                    if path == &p(P)
+            )),
+            "FIFO skip (via_rescan_only={via_rescan_only}) must not announce or delete /src/x: {skip_msgs:?}"
+        );
+
+        fs::remove_file(&host_x).unwrap();
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+        m.rescan().unwrap();
+        assert_eq!(
+            m.meta(&p(P)).unwrap().expect("/src/x indexed").content_hash(),
+            hash_bytes(b"new"),
+            "master (via_rescan_only={via_rescan_only}) must bypass cached hash after direct FIFO skip"
+        );
+        let msgs = m.poll(ALICE);
+        assert!(
+            msgs.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p(P)
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old))
+            )),
+            "expected Master FileAnnounce for recovered file: {msgs:?}"
+        );
+    }
+}
+
+#[test]
+fn slave_fatal_batch_error_retires_remaining_hashes_and_marks_unresolved() {
+    use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
+    use arborsync_core::slave::SlaveError;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+    let job_x = a
+        .plan_local("src", LocalEvent::Changed(p(P)))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    a.start_hashed(&job_x.key);
+    let done_x = job_x.run();
+
+    // Start a rescan while `/src/x` holds an active Hashing claim and awaiting_hash slot.
+    let _partial = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+
+    // Prepend a HashDone whose path is outside checkout `src` (`/src`), triggering a fatal
+    // `SlaveError::Path(OutsidePrefix)` before `done_x` is processed.
+    let bad_done = HashDone {
+        key: HashKey::Checkout {
+            id: "src".into(),
+            path: p("/outside/bad"),
+        },
+        previous: None,
+        generation: 0,
+        outcome: HashOutcome::Absent,
+        snapshot: None,
+    };
+    let err = a.commit_hashed_batch([bad_done, done_x]).unwrap_err();
+    assert!(
+        matches!(err, SlaveError::Path(_)),
+        "expected PathError from out-of-prefix HashDone, got {err:?}"
+    );
+
+    // Fatal cleanup must have retired `done_x`'s Hashing claim and awaiting_hash so crawl finishes.
+    let _ = a.finish_crawl().unwrap();
+    assert!(
+        !a.crawl_pending(),
+        "fatal batch error must retire remaining unprocessed hashes without wedging crawl"
+    );
+
+    // Fatal cleanup must also have marked `/src/x` unresolved so the next rescan rehashes
+    // same-stat `new` instead of trusting the stale cached `old` hash.
+    let emitted = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"new")
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for same-stat `new` after fatal batch retirement: {emitted:?}"
+    );
+}

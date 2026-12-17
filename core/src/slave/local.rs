@@ -59,8 +59,11 @@ impl Slave {
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
         let mut dirs_to_scan: Vec<(String, CanonicalPath)> = Vec::new();
         let mut dirs_to_scan_seen: HashSet<(String, CanonicalPath)> = HashSet::new();
+        let mut dones = dones.into_iter();
+        let mut current_in_progress: Option<(String, CanonicalPath)> = None;
+        let mut staged_committed = false;
         let res = (|| -> Result<(), SlaveError> {
-            for done in dones {
+            for done in &mut dones {
                 if done.generation != 0 {
                     if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
                         continue;
@@ -79,6 +82,7 @@ impl Slave {
                     self.finish_rescan_hash(&id, &path, None);
                     continue;
                 }
+                current_in_progress = Some((id.clone(), path.clone()));
                 let key = (id.clone(), path.clone());
                 let host = self.host_for(&id, &path)?;
                 let verified = done.verify_at(&host);
@@ -90,6 +94,7 @@ impl Slave {
                     }
                     VerifiedHash::Unresolved { io_error } => {
                         self.finish_rescan_hash(&id, &path, None);
+                        self.mark_unresolved(&id, &path);
                         if let Some(kind) = io_error {
                             log::warn!("hash {}: {kind}", path.as_str());
                         }
@@ -103,27 +108,36 @@ impl Slave {
                             } else if found.is_dir() && dirs_to_scan_seen.insert(key) {
                                 dirs_to_scan.push((id, path));
                             }
+                            current_in_progress = None;
                             continue;
                         }
                         if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
                             self.outbound
                                 .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
                             self.finish_rescan_hash(&id, &path, None);
+                            current_in_progress = None;
                             continue;
                         }
                         let is_dir = found.is_dir();
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() != done.previous.as_ref() {
                             if current.as_ref() == Some(&found) {
+                                if is_dir {
+                                    self.clear_unresolved(&id, &path);
+                                } else {
+                                    self.clear_unresolved_prefix(&id, &path);
+                                }
                                 self.finish_rescan_hash(&id, &path, Some((found, current)));
                                 if is_dir && dirs_to_scan_seen.insert(key) {
                                     dirs_to_scan.push((id, path));
                                 }
+                                current_in_progress = None;
                                 continue;
                             }
                             self.finish_rescan_hash(&id, &path, None);
                             self.outbound
                                 .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
+                            current_in_progress = None;
                             continue;
                         }
                         let staged_row = self.stage_announce(&id, path.clone(), found.clone())?;
@@ -131,6 +145,13 @@ impl Slave {
                             Some(row) if row.update_index => Some(found.clone()),
                             _ => current,
                         };
+                        if staged_row.is_none() {
+                            if is_dir {
+                                self.clear_unresolved(&id, &path);
+                            } else {
+                                self.clear_unresolved_prefix(&id, &path);
+                            }
+                        }
                         self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
                         if let Some(mut row) = staged_row {
                             let claim_id = self
@@ -150,12 +171,14 @@ impl Slave {
                             self.finish_rescan_hash(&id, &path, None);
                             self.outbound
                                 .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
+                            current_in_progress = None;
                             continue;
                         }
                         if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
                             self.outbound
                                 .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
                             self.finish_rescan_hash(&id, &path, None);
+                            current_in_progress = None;
                             continue;
                         }
                         self.finish_rescan_hash(&id, &path, None);
@@ -168,8 +191,10 @@ impl Slave {
                         }
                     }
                 }
+                current_in_progress = None;
             }
             out.extend(self.commit_staged(std::mem::take(&mut staged))?);
+            staged_committed = true;
             for (id, dir) in dirs_to_scan {
                 self.mark_existing_children_dirty(&id, &dir, DirtyMode::FORCED_SUBTREE)?;
             }
@@ -178,6 +203,51 @@ impl Slave {
         })();
         if !staged.is_empty() {
             self.release_staged(staged);
+        }
+        if res.is_err() {
+            if !staged_committed {
+                for (id, path) in staged_paths.into_keys() {
+                    self.finish_rescan_hash(&id, &path, None);
+                    if self
+                        .checkouts
+                        .get(&id)
+                        .is_some_and(|ck| ck.central.covers(&path))
+                    {
+                        self.mark_unresolved(&id, &path);
+                    }
+                }
+            }
+            if let Some((id, path)) = current_in_progress {
+                self.finish_rescan_hash(&id, &path, None);
+                if self
+                    .checkouts
+                    .get(&id)
+                    .is_some_and(|ck| ck.central.covers(&path))
+                {
+                    self.mark_unresolved(&id, &path);
+                }
+            }
+            for done in dones {
+                if done.generation != 0 {
+                    if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+                        continue;
+                    }
+                    self.active_hash_gen.remove(&done.key);
+                }
+                self.hashing.remove(&done.key);
+                if let HashKey::Checkout { id, path } = done.key {
+                    self.outbound.release_hashing(&id, &path);
+                    self.crawl.clear_awaiting_hash(&id, &path);
+                    self.finish_rescan_hash(&id, &path, None);
+                    if self
+                        .checkouts
+                        .get(&id)
+                        .is_some_and(|ck| ck.central.covers(&path))
+                    {
+                        self.mark_unresolved(&id, &path);
+                    }
+                }
+            }
         }
         res?;
         Ok(out)
@@ -267,7 +337,8 @@ impl Slave {
         }
         let host = self.host_for(checkout_id, &path)?;
         let previous = self.meta(checkout_id, &path)?;
-        let hash_hint = if mode.force_rehash {
+        let force_rehash = mode.force_rehash || self.is_unresolved(checkout_id, &path);
+        let hash_hint = if force_rehash {
             None
         } else {
             previous.as_ref()
@@ -387,6 +458,13 @@ impl Slave {
             self.release_staged(staged);
             return Err(err);
         }
+        for row in &staged {
+            if row.found.is_dir() {
+                self.clear_unresolved(&row.checkout_id, &row.path);
+            } else {
+                self.clear_unresolved_prefix(&row.checkout_id, &row.path);
+            }
+        }
         let mut out = Vec::new();
         let mut released_transient = false;
         for row in staged {
@@ -462,7 +540,9 @@ impl Slave {
         if meta::still_present(&host).map_err(SlaveError::io(&host))? {
             return Ok(Vec::new());
         }
-        self.reconcile_delete(checkout_id, path)
+        let msgs = self.reconcile_delete(checkout_id, path)?;
+        self.clear_unresolved_prefix(checkout_id, path);
+        Ok(msgs)
     }
 
     pub(super) fn reconcile_delete(

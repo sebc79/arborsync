@@ -15,6 +15,7 @@ use super::{Fanout, Master, MasterError};
 pub struct CentralWalk {
     pub ready: BTreeMap<CanonicalPath, FileMetadata>,
     pub needs: Vec<HashNeed>,
+    pub skipped: Vec<CanonicalPath>,
 }
 
 struct StagedLocal {
@@ -112,103 +113,148 @@ impl Master {
         let mut recheck_seen: HashSet<CanonicalPath> = HashSet::new();
         let mut dirs_to_scan: Vec<CanonicalPath> = Vec::new();
         let mut dirs_to_scan_seen: HashSet<CanonicalPath> = HashSet::new();
+        let mut dones = dones.into_iter();
+        let mut current_in_progress: Option<CanonicalPath> = None;
+        let mut staged_committed = false;
 
-        for done in dones {
-            if done.generation != 0 {
-                if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+        let res = (|| -> Result<(), MasterError> {
+            for done in &mut dones {
+                if done.generation != 0 {
+                    if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+                        continue;
+                    }
+                    self.active_hash_gen.remove(&done.key);
+                }
+                self.hashing.remove(&done.key);
+                let HashKey::Central(path) = &done.key else {
+                    continue;
+                };
+                let path = path.clone();
+                self.note_central_change(&path);
+                if self.path_under_active_recovery(&path) {
                     continue;
                 }
-                self.active_hash_gen.remove(&done.key);
-            }
-            self.hashing.remove(&done.key);
-            let HashKey::Central(path) = &done.key else {
-                continue;
-            };
-            let path = path.clone();
-            self.note_central_change(&path);
-            if self.path_under_active_recovery(&path) {
-                continue;
-            }
-            if staged_paths.contains(&path) {
-                if recheck_seen.insert(path.clone()) {
-                    recheck.push(path);
-                }
-                continue;
-            }
-            let host = canonical_to_host(&self.central_root, &path);
-            match done.verify_at(&host) {
-                VerifiedHash::Rediscover => {
+                if staged_paths.contains(&path) {
                     if recheck_seen.insert(path.clone()) {
                         recheck.push(path);
                     }
+                    continue;
                 }
-                VerifiedHash::Unresolved { io_error } => {
-                    if let Some(kind) = io_error {
-                        log::warn!("hash {}: {kind}", path.as_str());
+                current_in_progress = Some(path.clone());
+                let host = canonical_to_host(&self.central_root, &path);
+                match done.verify_at(&host) {
+                    VerifiedHash::Rediscover => {
+                        if recheck_seen.insert(path.clone()) {
+                            recheck.push(path);
+                        }
                     }
-                }
-                VerifiedHash::Present(found) => {
-                    let is_dir = found.is_dir();
-                    let current = self.meta(&path)?;
-                    if current.as_ref() == Some(&found) {
+                    VerifiedHash::Unresolved { io_error } => {
+                        self.mark_unresolved(&path);
+                        if let Some(kind) = io_error {
+                            log::warn!("hash {}: {kind}", path.as_str());
+                        }
+                    }
+                    VerifiedHash::Present(found) => {
+                        let is_dir = found.is_dir();
+                        let current = self.meta(&path)?;
+                        if current.as_ref() == Some(&found) {
+                            if is_dir {
+                                self.clear_unresolved(&path);
+                                if dirs_to_scan_seen.insert(path.clone()) {
+                                    dirs_to_scan.push(path);
+                                }
+                            } else {
+                                self.clear_unresolved_prefix(&path);
+                            }
+                            current_in_progress = None;
+                            continue;
+                        }
+                        if current.as_ref() != done.previous.as_ref() {
+                            if recheck_seen.insert(path.clone()) {
+                                recheck.push(path);
+                            }
+                            current_in_progress = None;
+                            continue;
+                        }
                         if is_dir && dirs_to_scan_seen.insert(path.clone()) {
-                            dirs_to_scan.push(path);
+                            dirs_to_scan.push(path.clone());
                         }
-                        continue;
+                        staged_paths.insert(path.clone());
+                        staged.push(StagedLocal {
+                            path,
+                            new: Some(found),
+                            previous: current,
+                        });
                     }
-                    if current.as_ref() != done.previous.as_ref() {
-                        if recheck_seen.insert(path.clone()) {
-                            recheck.push(path);
+                    VerifiedHash::Absent => {
+                        if path.as_str() == "/" || path.has_reserved_root_name() {
+                            current_in_progress = None;
+                            continue;
                         }
-                        continue;
+                        let current = self.meta(&path)?;
+                        if current.as_ref() != done.previous.as_ref() {
+                            if recheck_seen.insert(path.clone()) {
+                                recheck.push(path);
+                            }
+                            current_in_progress = None;
+                            continue;
+                        }
+                        let Some(previous) = current else {
+                            self.clear_unresolved_prefix(&path);
+                            current_in_progress = None;
+                            continue;
+                        };
+                        staged_paths.insert(path.clone());
+                        staged.push(StagedLocal {
+                            path,
+                            new: None,
+                            previous: Some(previous),
+                        });
                     }
-                    if is_dir && dirs_to_scan_seen.insert(path.clone()) {
-                        dirs_to_scan.push(path.clone());
-                    }
-                    staged_paths.insert(path.clone());
-                    staged.push(StagedLocal {
-                        path,
-                        new: Some(found),
-                        previous: current,
-                    });
                 }
-                VerifiedHash::Absent => {
-                    if path.as_str() == "/" || path.has_reserved_root_name() {
-                        continue;
-                    }
-                    let current = self.meta(&path)?;
-                    if current.as_ref() != done.previous.as_ref() {
-                        if recheck_seen.insert(path.clone()) {
-                            recheck.push(path);
-                        }
-                        continue;
-                    }
-                    let Some(previous) = current else {
-                        continue;
-                    };
-                    staged_paths.insert(path.clone());
-                    staged.push(StagedLocal {
-                        path,
-                        new: None,
-                        previous: Some(previous),
-                    });
-                }
+                current_in_progress = None;
             }
-        }
 
-        self.commit_staged_local(staged)?;
-        for dir in dirs_to_scan {
-            if !recheck_seen.contains(&dir) && !self.path_under_active_recovery(&dir) {
-                plan.append(self.plan_existing_children(&dir, true)?);
+            self.commit_staged_local(staged)?;
+            staged_committed = true;
+            for dir in dirs_to_scan {
+                if !recheck_seen.contains(&dir) && !self.path_under_active_recovery(&dir) {
+                    plan.append(self.plan_existing_children(&dir, true)?);
+                }
+            }
+            for path in recheck {
+                if !self.path_under_active_recovery(&path) {
+                    plan.append(self.note_forced_subtree(path)?);
+                }
+            }
+            plan.hash
+                .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
+            Ok(())
+        })();
+
+        if res.is_err() {
+            if !staged_committed {
+                for path in staged_paths {
+                    self.mark_unresolved(&path);
+                }
+            }
+            if let Some(path) = current_in_progress {
+                self.mark_unresolved(&path);
+            }
+            for done in dones {
+                if done.generation != 0 {
+                    if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+                        continue;
+                    }
+                    self.active_hash_gen.remove(&done.key);
+                }
+                self.hashing.remove(&done.key);
+                if let HashKey::Central(path) = done.key {
+                    self.mark_unresolved(&path);
+                }
             }
         }
-        for path in recheck {
-            if !self.path_under_active_recovery(&path) {
-                plan.append(self.note_forced_subtree(path)?);
-            }
-        }
-        plan.hash
-            .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
+        res?;
         Ok(plan)
     }
 
@@ -317,25 +363,91 @@ impl Master {
     /// written only when a fresh stat still matches it. A file that appeared
     /// or changed while the walk ran is left for the session that wrote it.
     pub fn adopt_survey(&mut self, walk: CentralWalk) -> Result<HashPlan, MasterError> {
+        for path in &walk.skipped {
+            if !self.path_under_active_recovery(path) {
+                self.mark_unresolved(path);
+            }
+        }
         self.apply_survey(&walk)?;
         self.store
             .repair_legacy_meta_if_seen()
             .map_err(MasterError::index)?;
         let mut plan = HashPlan::default();
-        for mut need in walk.needs {
+        let mut walk_needs = walk.needs;
+        let mut need_paths: HashSet<CanonicalPath> = walk_needs
+            .iter()
+            .filter_map(|need| match &need.key {
+                HashKey::Central(path) => Some(path.clone()),
+                HashKey::Checkout { .. } => None,
+            })
+            .collect();
+        for path in self.unresolved_hashes.iter().cloned().collect::<Vec<_>>() {
+            if need_paths.contains(&path)
+                || self.path_under_active_recovery(&path)
+                || path.has_reserved_root_name()
+            {
+                continue;
+            }
+            let host = canonical_to_host(&self.central_root, &path);
+            match meta::inspect_for_hash(&host, None) {
+                Ok(Inspected::NeedHash(host)) => {
+                    let previous = self.meta(&path)?;
+                    need_paths.insert(path.clone());
+                    walk_needs.push(HashNeed {
+                        key: HashKey::Central(path),
+                        host,
+                        previous,
+                        generation: 0,
+                    });
+                }
+                Ok(Inspected::Ready(live)) => {
+                    let is_dir = live.is_dir();
+                    self.note_present(path.clone(), live)?;
+                    if is_dir {
+                        self.clear_unresolved(&path);
+                        plan.append(self.plan_existing_children(&path, true)?);
+                    } else {
+                        self.clear_unresolved_prefix(&path);
+                    }
+                }
+                Ok(Inspected::Absent) => {
+                    self.note_removed(&path)?;
+                    self.clear_unresolved_prefix(&path);
+                }
+                Ok(Inspected::Skipped) => {}
+                Err(err) => {
+                    log::warn!("rescan unresolved {}: {err}", path.as_str());
+                }
+            }
+        }
+        for mut need in walk_needs {
             if let HashKey::Central(path) = &need.key {
                 if self.path_under_active_recovery(path) {
                     continue;
                 }
                 let current = self.meta(path)?;
                 let host = canonical_to_host(&self.central_root, path);
-                match meta::inspect_for_hash(&host, current.as_ref())
-                    .map_err(MasterError::io(&host))?
-                {
-                    Inspected::NeedHash(_) => {
+                let hash_hint = if self.unresolved_hashes.contains(path) {
+                    None
+                } else {
+                    current.as_ref()
+                };
+                match meta::inspect_for_hash(&host, hash_hint) {
+                    Ok(Inspected::NeedHash(_)) => {
                         need.previous = current;
                     }
-                    Inspected::Ready(_) | Inspected::Absent | Inspected::Skipped => continue,
+                    Ok(Inspected::Ready(_)) | Ok(Inspected::Absent) => continue,
+                    Ok(Inspected::Skipped) => {
+                        self.mark_unresolved(path);
+                        continue;
+                    }
+                    Err(err) => {
+                        if self.unresolved_hashes.contains(path) {
+                            log::warn!("rescan unresolved {}: {err}", path.as_str());
+                            continue;
+                        }
+                        return Err(MasterError::io(&host)(err));
+                    }
                 }
             }
             let generation = self.alloc_hash_gen();
@@ -397,6 +509,9 @@ impl Master {
         }
 
         for (path, found) in &walk.ready {
+            if found.is_file() && self.unresolved_hashes.contains(path) {
+                continue;
+            }
             let current = indexed.get(path);
             if current == Some(found) {
                 continue;
@@ -427,7 +542,10 @@ impl Master {
                         previous: current.cloned(),
                     });
                 }
-                Inspected::Ready(_) | Inspected::NeedHash(_) | Inspected::Skipped => {}
+                Inspected::Skipped => {
+                    self.mark_unresolved(path);
+                }
+                Inspected::Ready(_) | Inspected::NeedHash(_) => {}
             }
         }
 
@@ -602,7 +720,11 @@ impl Master {
         }
         let host = canonical_to_host(&self.central_root, &path);
         let previous = self.meta(&path)?;
-        let hash_hint = if force_rehash { None } else { previous.as_ref() };
+        let hash_hint = if force_rehash || self.unresolved_hashes.contains(&path) {
+            None
+        } else {
+            previous.as_ref()
+        };
         let inspected = match meta::inspect_for_hash(&host, hash_hint)
             .map_err(MasterError::io(&host))?
         {
@@ -619,8 +741,15 @@ impl Master {
         };
         match inspected {
             Inspected::Ready(found) => {
-                let walk = found.is_dir() && (recurse_dirs || previous.is_none());
+                let is_dir = found.is_dir();
+                let is_symlink = found.is_symlink();
+                let walk = is_dir && (recurse_dirs || previous.is_none());
                 self.note_present(path.clone(), found)?;
+                if is_dir {
+                    self.clear_unresolved(&path);
+                } else if is_symlink {
+                    self.clear_unresolved_prefix(&path);
+                }
                 if walk {
                     self.plan_existing_children(&path, force_subtree)
                 } else {
@@ -629,9 +758,13 @@ impl Master {
             }
             Inspected::Absent => {
                 self.note_removed(&path)?;
+                self.clear_unresolved_prefix(&path);
                 Ok(HashPlan::default())
             }
-            Inspected::Skipped => Ok(HashPlan::default()),
+            Inspected::Skipped => {
+                self.mark_unresolved(&path);
+                Ok(HashPlan::default())
+            }
             Inspected::NeedHash(host) => Ok(HashPlan {
                 send: Vec::new(),
                 hash: vec![self.enqueue_hash(path, host, previous)],
@@ -667,7 +800,7 @@ impl Master {
                     return Ok(false);
                 }
                 let previous = self.meta(&child)?;
-                let hash_hint = if force_subtree {
+                let hash_hint = if force_subtree || self.unresolved_hashes.contains(&child) {
                     None
                 } else {
                     previous.as_ref()
@@ -691,6 +824,7 @@ impl Master {
                     }
                     Inspected::Ready(found) => {
                         let is_dir = found.is_dir();
+                        let is_symlink = found.is_symlink();
                         if force_subtree {
                             seen_children.insert(child.clone());
                             if is_dir {
@@ -703,6 +837,10 @@ impl Master {
                                 new: Some(found),
                                 previous,
                             });
+                        } else if is_dir {
+                            self.clear_unresolved(&child);
+                        } else if is_symlink {
+                            self.clear_unresolved_prefix(&child);
                         }
                         Ok(is_dir)
                     }
@@ -713,7 +851,14 @@ impl Master {
                         plan.hash.push(self.enqueue_hash(child, host, previous));
                         Ok(false)
                     }
-                    Inspected::Absent | Inspected::Skipped => Ok(false),
+                    Inspected::Absent => {
+                        self.clear_unresolved_prefix(&child);
+                        Ok(false)
+                    }
+                    Inspected::Skipped => {
+                        self.mark_unresolved(&child);
+                        Ok(false)
+                    }
                 }
             },
         )?;
@@ -783,6 +928,7 @@ pub fn recompute_index(store: &RedbStorage) -> Result<bool, RedbStoreError> {
 pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, MasterError> {
     let mut ready = BTreeMap::new();
     let mut needs = Vec::new();
+    let mut skipped = Vec::new();
     let root_path = CanonicalPath::root();
     let ck = CheckoutId::master();
     let read_txn = store.begin_read().map_err(MasterError::index)?;
@@ -799,7 +945,8 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
             previous: root_prev,
             generation: 0,
         }),
-        Inspected::Absent | Inspected::Skipped => {}
+        Inspected::Absent => {}
+        Inspected::Skipped => skipped.push(root_path.clone()),
     }
     crate::crawl::walk_children(
         root,
@@ -831,9 +978,17 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                     });
                     Ok(false)
                 }
-                Inspected::Absent | Inspected::Skipped => Ok(false),
+                Inspected::Absent => Ok(false),
+                Inspected::Skipped => {
+                    skipped.push(child);
+                    Ok(false)
+                }
             }
         },
     )?;
-    Ok(CentralWalk { ready, needs })
+    Ok(CentralWalk {
+        ready,
+        needs,
+        skipped,
+    })
 }

@@ -238,6 +238,7 @@ pub struct Slave {
     pending_hash: Vec<HashNeed>,
     next_hash_gen: u64,
     active_hash_gen: HashMap<HashKey, u64>,
+    unresolved_hashes: HashSet<HashKey>,
     status: StatusLedger,
     subscribed: bool,
 }
@@ -273,6 +274,7 @@ impl Slave {
             pending_hash: Vec::new(),
             next_hash_gen: 1,
             active_hash_gen: HashMap::new(),
+            unresolved_hashes: HashSet::new(),
             status: StatusLedger::default(),
             subscribed: false,
         };
@@ -425,6 +427,78 @@ impl Slave {
         self.hashing.clear();
         self.pending_hash.clear();
         self.crawl.clear_all_awaiting_hashes();
+    }
+
+    pub(super) fn mark_unresolved(&mut self, checkout_id: &str, path: &CanonicalPath) {
+        self.unresolved_hashes.insert(HashKey::Checkout {
+            id: checkout_id.to_string(),
+            path: path.clone(),
+        });
+    }
+
+    pub(super) fn clear_unresolved(&mut self, checkout_id: &str, path: &CanonicalPath) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        self.unresolved_hashes.remove(&HashKey::Checkout {
+            id: checkout_id.to_string(),
+            path: path.clone(),
+        });
+    }
+
+    pub(super) fn clear_unresolved_prefix(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        self.unresolved_hashes.retain(|key| {
+            !matches!(
+                key,
+                HashKey::Checkout { id, path } if id == checkout_id && prefix.covers(path)
+            )
+        });
+    }
+
+    pub(super) fn clear_unresolved_checkout(&mut self, checkout_id: &str) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        self.unresolved_hashes.retain(|key| {
+            !matches!(key, HashKey::Checkout { id, .. } if id == checkout_id)
+        });
+    }
+
+    pub(super) fn remap_unresolved_prefix(
+        &mut self,
+        checkout_id: &str,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+    ) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        let mut remapped = Vec::new();
+        self.unresolved_hashes.retain(|key| match key {
+            HashKey::Checkout { id, path } if id == checkout_id && from.covers(path) => {
+                remapped.push(HashKey::Checkout {
+                    id: id.clone(),
+                    path: index::remap_prefix(from, to, path),
+                });
+                false
+            }
+            HashKey::Checkout { id, path } if id == checkout_id && to.covers(path) => false,
+            _ => true,
+        });
+        self.unresolved_hashes.extend(remapped);
+    }
+
+    pub(super) fn is_unresolved(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
+        if self.unresolved_hashes.is_empty() {
+            return false;
+        }
+        self.unresolved_hashes.contains(&HashKey::Checkout {
+            id: checkout_id.to_string(),
+            path: path.clone(),
+        })
     }
 
     /// Unified handler for [`apply::CommitOutcome::Diverged`] on any slave
@@ -603,8 +677,18 @@ impl Slave {
         let checkout_id = ck.as_str();
         for change in &changes {
             match change.meta {
-                Some(meta) => self.invalidate_hash_for_write(checkout_id, change.path, meta.is_dir()),
-                None => self.invalidate_hash_prefix(checkout_id, change.path),
+                Some(meta) => {
+                    self.invalidate_hash_for_write(checkout_id, change.path, meta.is_dir());
+                    if meta.is_dir() {
+                        self.clear_unresolved(checkout_id, change.path);
+                    } else {
+                        self.clear_unresolved_prefix(checkout_id, change.path);
+                    }
+                }
+                None => {
+                    self.invalidate_hash_prefix(checkout_id, change.path);
+                    self.clear_unresolved_prefix(checkout_id, change.path);
+                }
             }
         }
         Ok(())
@@ -632,6 +716,7 @@ impl Slave {
         let checkout_id = ck.as_str();
         self.invalidate_hash_prefix(checkout_id, from);
         self.invalidate_hash_prefix(checkout_id, to);
+        self.remap_unresolved_prefix(checkout_id, from, to);
         Ok(())
     }
 
@@ -707,6 +792,7 @@ impl Slave {
             self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
             self.invalidate_hash_checkout(id);
+            self.clear_unresolved_checkout(id);
         }
         for (id, checkout) in added {
             self.checkouts.insert(id, checkout);
@@ -935,6 +1021,11 @@ impl Slave {
                         Some(new.content_hash()),
                     )?;
                     self.invalidate_hash_for_write(&checkout_id, &path, new.is_dir());
+                    if new.is_dir() {
+                        self.clear_unresolved(&checkout_id, &path);
+                    } else {
+                        self.clear_unresolved_prefix(&checkout_id, &path);
+                    }
                 }
                 self.clear_convergence_cache(&checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
@@ -1103,6 +1194,7 @@ impl Slave {
             Err(err) => return Err(err.into_error_logged("slave delete")),
         };
         self.invalidate_hash_prefix(&checkout_id, &path);
+        self.clear_unresolved_prefix(&checkout_id, &path);
         committed.reclaim_with_store(&self.store)?;
         self.clear_convergence_cache(&checkout_id);
         Ok(Reply::Send(self.pump_and_report()?))
@@ -1648,8 +1740,14 @@ impl Slave {
         };
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
+            self.clear_unresolved(checkout_id, dir);
         }
         self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
+        if new.is_dir() {
+            self.clear_unresolved(checkout_id, path);
+        } else {
+            self.clear_unresolved_prefix(checkout_id, path);
+        }
         committed.reclaim_with_store(&self.store)?;
         Ok(InstallOutcome::Applied)
     }
@@ -1739,6 +1837,11 @@ impl Slave {
             Err(err) => return Err(err.into_error_logged("slave apply_meta")),
         };
         self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
+        if new.is_dir() {
+            self.clear_unresolved(checkout_id, path);
+        } else {
+            self.clear_unresolved_prefix(checkout_id, path);
+        }
         committed.reclaim_with_store(&self.store)?;
         Ok(ApplyMetaOutcome::Applied)
     }
@@ -1860,6 +1963,7 @@ impl Slave {
             Err(err) => return Err(err.into_error_logged("slave remove")),
         };
         self.invalidate_hash_prefix(checkout_id, path);
+        self.clear_unresolved_prefix(checkout_id, path);
         committed.reclaim_with_store(&self.store)?;
         Ok(RemoveOutcome::Removed)
     }

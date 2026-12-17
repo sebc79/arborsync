@@ -203,6 +203,7 @@ pub struct Master {
     hashing: HashSet<HashKey>,
     next_hash_gen: u64,
     active_hash_gen: HashMap<HashKey, u64>,
+    unresolved_hashes: HashSet<CanonicalPath>,
     status: StatusLedger,
     pending_notifies: HashMap<u64, Arc<Notify>>,
     recovery: recovery::RecoveryTracker,
@@ -230,6 +231,7 @@ impl Master {
             hashing: HashSet::new(),
             next_hash_gen: 1,
             active_hash_gen: HashMap::new(),
+            unresolved_hashes: HashSet::new(),
             status: StatusLedger::default(),
             pending_notifies: HashMap::new(),
             recovery,
@@ -296,6 +298,44 @@ impl Master {
             }
             HashKey::Checkout { .. } => true,
         });
+    }
+
+    pub(super) fn mark_unresolved(&mut self, path: &CanonicalPath) {
+        self.unresolved_hashes.insert(path.clone());
+    }
+
+    pub(super) fn clear_unresolved(&mut self, path: &CanonicalPath) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        self.unresolved_hashes.remove(path);
+    }
+
+    pub(super) fn clear_unresolved_prefix(&mut self, prefix: &CanonicalPath) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        self.unresolved_hashes.retain(|path| !prefix.covers(path));
+    }
+
+    pub(super) fn remap_unresolved_prefix(
+        &mut self,
+        from: &CanonicalPath,
+        to: &CanonicalPath,
+    ) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        let mut remapped = Vec::new();
+        self.unresolved_hashes.retain(|path| {
+            if from.covers(path) {
+                remapped.push(index::remap_prefix(from, to, path));
+                false
+            } else {
+                !to.covers(path)
+            }
+        });
+        self.unresolved_hashes.extend(remapped);
     }
 
     pub fn handle(&mut self, peer: [u8; 32], msg: ProtocolMessage) -> Result<Reply, MasterError> {
@@ -880,6 +920,11 @@ impl Master {
                                 let recovery_ancestors =
                                     self.collect_recovery_ancestors(prefix, &path, &[])?;
                                 self.invalidate_hash_for_write(&path, new.is_dir());
+                                if new.is_dir() {
+                                    self.clear_unresolved(&path);
+                                } else {
+                                    self.clear_unresolved_prefix(&path);
+                                }
                                 self.record_recovery_write(
                                     prefix,
                                     &path,
@@ -1184,6 +1229,7 @@ impl Master {
                             == meta::PathPresence::Gone
                     {
                         self.invalidate_hash_prefix(&path);
+                        self.clear_unresolved_prefix(&path);
                         self.recovery.record_remove(prefix, &path);
                         return Ok(MasterStep::Reply(Reply::Send(
                             ProtocolMessage::transfer_accepted(
@@ -1369,8 +1415,14 @@ impl Master {
 
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(dir, found.is_dir());
+            self.clear_unresolved(dir);
         }
         self.invalidate_hash_for_write(path, new.is_dir());
+        if new.is_dir() {
+            self.clear_unresolved(path);
+        } else {
+            self.clear_unresolved_prefix(path);
+        }
         self.note_central_change(path);
         if let WriteAuthority::Recovery { prefix, .. } = authority {
             if let Some(mark) = updated_mark {
@@ -1431,6 +1483,7 @@ impl Master {
         fanout: &PreparedRemoveFanout,
     ) {
         self.invalidate_hash_prefix(path);
+        self.clear_unresolved_prefix(path);
         self.drop_pending_under(path);
         self.note_central_change(path);
         if let WriteAuthority::Recovery { prefix, .. } = authority {
@@ -1735,8 +1788,18 @@ impl Master {
             .map_err(MasterError::index)?;
         for change in &changes {
             match change.meta {
-                Some(meta) => self.invalidate_hash_for_write(change.path, meta.is_dir()),
-                None => self.invalidate_hash_prefix(change.path),
+                Some(meta) => {
+                    self.invalidate_hash_for_write(change.path, meta.is_dir());
+                    if meta.is_dir() {
+                        self.clear_unresolved(change.path);
+                    } else {
+                        self.clear_unresolved_prefix(change.path);
+                    }
+                }
+                None => {
+                    self.invalidate_hash_prefix(change.path);
+                    self.clear_unresolved_prefix(change.path);
+                }
             }
         }
         Ok(())

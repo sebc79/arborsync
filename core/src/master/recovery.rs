@@ -1687,6 +1687,7 @@ impl Master {
             return Ok(Reply::Send(root_ack(false, actual_root)));
         }
 
+        self.clear_unresolved_prefix(&outcome.prefix);
         self.seal_active_recovery(&outcome.prefix, actual_root)?;
         Ok(Reply::Send(root_ack(true, actual_root)))
     }

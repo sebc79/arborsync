@@ -94,6 +94,7 @@ impl Slave {
                 } else {
                     self.write_last_synced(&checkout_id, &from, None, None)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
+                    self.clear_unresolved_prefix(&checkout_id, &from);
                 }
                 if to_indexed.as_ref() != Some(&to_new) {
                     self.index_ancestors(&checkout_id, &to, index::LastSynced::AdoptLeaf)?;
@@ -106,6 +107,11 @@ impl Slave {
                         Some(to_new.content_hash()),
                     )?;
                     self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
+                    if to_new.is_dir() {
+                        self.clear_unresolved(&checkout_id, &to);
+                    } else {
+                        self.clear_unresolved_prefix(&checkout_id, &to);
+                    }
                 }
                 self.clear_convergence_cache(&checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
@@ -117,6 +123,7 @@ impl Slave {
                 } else {
                     self.write_last_synced(&checkout_id, &from, None, None)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
+                    self.clear_unresolved_prefix(&checkout_id, &from);
                 }
                 self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)
             }
@@ -240,9 +247,16 @@ impl Slave {
         };
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
+            self.clear_unresolved(checkout_id, dir);
         }
         self.invalidate_hash_prefix(checkout_id, from);
         self.invalidate_hash_prefix(checkout_id, to);
+        self.remap_unresolved_prefix(checkout_id, from, to);
+        if to_new.is_dir() {
+            self.clear_unresolved(checkout_id, to);
+        } else {
+            self.clear_unresolved_prefix(checkout_id, to);
+        }
         committed.reclaim_with_store(&self.store)?;
         Ok(ApplyRenameOutcome::Applied)
     }
@@ -281,7 +295,12 @@ impl Slave {
             .last_synced(checkout_id, &from)?
             .unwrap_or_else(|| file_node(&from_prev));
 
-        let found = match meta::collect_for_rescan_status(&host, Some(&from_prev))
+        let hint = if self.is_unresolved(checkout_id, &from) {
+            None
+        } else {
+            Some(&from_prev)
+        };
+        let found = match meta::collect_for_rescan_status(&host, hint)
             .map_err(SlaveError::io(&host))?
         {
             meta::Collected::Present(found) => found,
@@ -289,7 +308,10 @@ impl Slave {
                 self.schedule_rename_rediscovery(checkout_id, [from, to]);
                 return Ok(Vec::new());
             }
-            meta::Collected::Skipped => return Ok(Vec::new()),
+            meta::Collected::Skipped => {
+                self.mark_unresolved(checkout_id, &to);
+                return Ok(Vec::new());
+            }
         };
         let same_content = found.kind() == from_prev.kind() && found.content() == from_prev.content();
         let agreed_matches = match self.last_synced_content(checkout_id, &from)? {
@@ -372,6 +394,9 @@ impl Slave {
         {
             if &entry_path == from {
                 continue;
+            }
+            if self.is_unresolved(checkout_id, &entry_path) {
+                return Ok(false);
             }
             let rel = strip_central(from, &entry_path)?;
             let child_host = canonical_to_host(to_host, &rel);

@@ -66,9 +66,21 @@ impl Slave {
             return Ok(Vec::new());
         };
         let ck = walk.ck.clone();
+        let checkout_id = walk.checkout_id.clone();
+        let unresolved = &self.unresolved_hashes;
         let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-        walk.take_unstated(STEP_BUDGET, |path| read_txn.get_meta(&ck, path))
-            .map_err(into_slave_walk_err)
+        walk.take_unstated(
+            STEP_BUDGET,
+            |path| read_txn.get_meta(&ck, path),
+            |path| {
+                !unresolved.is_empty()
+                    && unresolved.contains(&HashKey::Checkout {
+                        id: checkout_id.clone(),
+                        path: path.clone(),
+                    })
+            },
+        )
+        .map_err(into_slave_walk_err)
     }
 
     pub fn abort_rescan(&mut self, checkout_id: &str) {
@@ -478,8 +490,12 @@ impl Slave {
         if let Some(missing_ancestors) = indexed_ancestors {
             for (dir, meta) in &missing_ancestors {
                 self.invalidate_hash_for_write(checkout_id, dir, meta.is_dir());
+                self.clear_unresolved(checkout_id, dir);
             }
             self.invalidate_hash_for_write(checkout_id, path, true);
+            self.clear_unresolved(checkout_id, path);
+        } else {
+            self.clear_unresolved(checkout_id, path);
         }
         committed.reclaim_with_store(&self.store)?;
         Ok(EnsuredDir::Ready)
@@ -493,6 +509,7 @@ impl Slave {
     ) -> Result<(), SlaveError> {
         let dir_file_meta = dir_meta.into_file_metadata();
         if self.meta(checkout_id, path)?.as_ref() == Some(&dir_file_meta) {
+            self.clear_unresolved(checkout_id, path);
             return Ok(());
         }
         let ck = self.checkout(checkout_id)?.id.clone();
@@ -514,8 +531,10 @@ impl Slave {
         index::commit_leaves(&self.store, &ck, changes).map_err(SlaveError::index)?;
         for (dir, meta) in &missing_ancestors {
             self.invalidate_hash_for_write(checkout_id, dir, meta.is_dir());
+            self.clear_unresolved(checkout_id, dir);
         }
         self.invalidate_hash_for_write(checkout_id, path, true);
+        self.clear_unresolved(checkout_id, path);
         Ok(())
     }
 
@@ -528,8 +547,31 @@ impl Slave {
             .store
             .get_meta(&ck, &central)
             .map_err(SlaveError::index)?;
-        let root =
-            meta::collect_for_rescan(&local, previous.as_ref()).map_err(SlaveError::io(&local))?;
+        let hint = if self.is_unresolved(checkout_id, &central) {
+            None
+        } else {
+            previous.as_ref()
+        };
+        let root = match meta::collect_for_rescan_status(&local, hint)
+            .map_err(SlaveError::io(&local))?
+        {
+            meta::Collected::Present(meta) => {
+                if meta.is_dir() {
+                    self.clear_unresolved(checkout_id, &central);
+                } else {
+                    self.clear_unresolved_prefix(checkout_id, &central);
+                }
+                Some(meta)
+            }
+            meta::Collected::Absent => {
+                self.clear_unresolved_prefix(checkout_id, &central);
+                None
+            }
+            meta::Collected::Skipped => {
+                self.mark_unresolved(checkout_id, &central);
+                None
+            }
+        };
         self.crawl.push_rescan(RescanWalk::begin(
             checkout_id.into(),
             ck,
@@ -559,9 +601,20 @@ impl Slave {
         let ck = walk.ck.clone();
         let checkout_id = walk.checkout_id.clone();
         let newly = {
+            let unresolved = &self.unresolved_hashes;
             let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
             match walk
-                .collect(budget, |path| read_txn.get_meta(&ck, path))
+                .collect(
+                    budget,
+                    |path| read_txn.get_meta(&ck, path),
+                    |path| {
+                        !unresolved.is_empty()
+                            && unresolved.contains(&HashKey::Checkout {
+                                id: checkout_id.clone(),
+                                path: path.clone(),
+                            })
+                    },
+                )
                 .map_err(into_slave_walk_err)
             {
                 Ok(newly) => newly,
@@ -620,6 +673,11 @@ impl Slave {
                     }
                     let (msgs, index_updated) =
                         self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
+                    if found.is_dir() {
+                        self.clear_unresolved(checkout_id, &path);
+                    } else if found.is_symlink() {
+                        self.clear_unresolved_prefix(checkout_id, &path);
+                    }
                     if index_updated {
                         if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
                             if let Some(entry) = walk.found.get_mut(&path) {
@@ -647,6 +705,9 @@ impl Slave {
                         }
                     }
                     plan.append(self.enqueue_hash(need));
+                }
+                Walked::Skipped(path) => {
+                    self.mark_unresolved(checkout_id, &path);
                 }
             }
         }
@@ -703,6 +764,7 @@ impl Slave {
         if !changes.is_empty() {
             self.write_indexes(&walk.ck, changes)?;
         }
+        self.prune_absent_unresolved(&walk.checkout_id, &walk.local, &walk.central, &walk.found);
         self.store
             .repair_legacy_meta_if_seen()
             .map_err(SlaveError::index)?;
@@ -710,6 +772,35 @@ impl Slave {
         let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;
         out.extend(self.on_rescan_committed(&checkout_id)?);
         Ok(out)
+    }
+
+    fn prune_absent_unresolved(
+        &mut self,
+        checkout_id: &str,
+        local: &std::path::Path,
+        central: &CanonicalPath,
+        found: &BTreeMap<CanonicalPath, crate::crawl::RescanEntry>,
+    ) {
+        if self.unresolved_hashes.is_empty() {
+            return;
+        }
+        let outbound = &self.outbound;
+        self.unresolved_hashes.retain(|key| match key {
+            HashKey::Checkout { id, path }
+                if id == checkout_id
+                    && central.covers(path)
+                    && !found.contains_key(path)
+                    && !outbound.has_subtree_rename_or_delete(checkout_id, path)
+                    && !outbound.has_hashing(checkout_id, path) =>
+            {
+                let Ok(relative) = strip_central(central, path) else {
+                    return true;
+                };
+                let host = canonical_to_host(local, &relative);
+                !matches!(meta::still_present(&host), Ok(false))
+            }
+            _ => true,
+        });
     }
 
     fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
@@ -881,7 +972,12 @@ impl Slave {
                     return Ok(plan);
                 };
                 let host = self.host_for(checkout_id, &child_path)?;
-                match meta::inspect_for_hash(&host, local_meta.as_ref())
+                let hash_hint = if self.is_unresolved(checkout_id, &child_path) {
+                    None
+                } else {
+                    local_meta.as_ref()
+                };
+                match meta::inspect_for_hash(&host, hash_hint)
                     .map_err(SlaveError::io(&host))?
                 {
                     Inspected::Ready(found) => {
@@ -898,6 +994,10 @@ impl Slave {
                                 Some(&found),
                                 index::LastSynced::Keep,
                             )?;
+                        } else if found.is_dir() {
+                            self.clear_unresolved(checkout_id, &child_path);
+                        } else if found.is_symlink() {
+                            self.clear_unresolved_prefix(checkout_id, &child_path);
                         }
                         if matches!(master_child, Some(DirChild::Directory { .. }))
                             && !found.is_dir()
@@ -952,6 +1052,8 @@ impl Slave {
                         if local_meta.is_some() {
                             let ck = self.checkout(checkout_id)?.id.clone();
                             self.write_index(&ck, &child_path, None, index::LastSynced::Keep)?;
+                        } else {
+                            self.clear_unresolved_prefix(checkout_id, &child_path);
                         }
                         if master_child.is_some() {
                             let transfer_id = self.alloc_transfer_id();
@@ -970,7 +1072,9 @@ impl Slave {
                             });
                         }
                     }
-                    Inspected::Skipped => {}
+                    Inspected::Skipped => {
+                        self.mark_unresolved(checkout_id, &child_path);
+                    }
                 }
             }
             WalkAction::AuthoritativeDelete => {
@@ -1015,7 +1119,12 @@ impl Slave {
         indexed: Option<&FileMetadata>,
     ) -> Result<bool, SlaveError> {
         let host = self.host_for(checkout_id, path)?;
-        match meta::inspect_for_hash(&host, indexed).map_err(SlaveError::io(&host))? {
+        let hash_hint = if self.is_unresolved(checkout_id, path) {
+            None
+        } else {
+            indexed
+        };
+        match meta::inspect_for_hash(&host, hash_hint).map_err(SlaveError::io(&host))? {
             Inspected::Absent => Ok(false),
             Inspected::NeedHash(_) | Inspected::Skipped => Ok(true),
             Inspected::Ready(live) => Ok(indexed != Some(&live)),

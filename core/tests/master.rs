@@ -35,7 +35,11 @@ fn ready_with(master: &Master, extra: &[(&str, FileMetadata)]) -> CentralWalk {
     for (path, meta) in extra {
         ready.insert(p(path), meta.clone());
     }
-    CentralWalk { ready, needs: Vec::new() }
+    CentralWalk {
+        ready,
+        needs: Vec::new(),
+        skipped: Vec::new(),
+    }
 }
 
 #[test]

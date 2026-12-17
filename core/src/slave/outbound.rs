@@ -353,6 +353,9 @@ impl Slave {
         match inspected {
             Inspected::Ready(found) => {
                 let recurse = found.is_dir() && mode.recurse_dirs;
+                let is_dir = found.is_dir();
+                let is_symlink = found.is_symlink();
+                let mut was_staged = false;
                 if !mode.skip_unchanged || previous.as_ref() != Some(&found) {
                     if let Some(mut row) = self.stage_announce(checkout_id, path.clone(), found)? {
                         if lock_staged {
@@ -363,6 +366,14 @@ impl Slave {
                             row.claim_id = Some(claim_id);
                         }
                         staged.push(row);
+                        was_staged = true;
+                    }
+                }
+                if !was_staged {
+                    if is_dir {
+                        self.clear_unresolved(checkout_id, &path);
+                    } else if is_symlink {
+                        self.clear_unresolved_prefix(checkout_id, &path);
                     }
                 }
                 if recurse {
@@ -396,7 +407,10 @@ impl Slave {
                 send.extend(self.note_removed(checkout_id, &path)?);
                 Ok((HashPlan::send(send), false))
             }
-            Inspected::Skipped => Ok((HashPlan::default(), false)),
+            Inspected::Skipped => {
+                self.mark_unresolved(checkout_id, &path);
+                Ok((HashPlan::default(), false))
+            }
         }
     }
 
@@ -420,7 +434,8 @@ impl Slave {
                     }
                     let host = self.host_for(&checkout_id, &path)?;
                     let previous = self.meta(&checkout_id, &path)?;
-                    let hash_hint = if mode.force_rehash {
+                    let force_rehash = mode.force_rehash || self.is_unresolved(&checkout_id, &path);
+                    let hash_hint = if force_rehash {
                         None
                     } else {
                         previous.as_ref()

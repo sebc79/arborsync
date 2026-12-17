@@ -16,6 +16,7 @@ use crate::storage::CheckoutId;
 pub(crate) enum Walked {
     Ready(CanonicalPath, FileMetadata, Option<FileMetadata>),
     Needs(HashNeed),
+    Skipped(CanonicalPath),
 }
 
 pub(crate) struct RescanEntry {
@@ -63,6 +64,7 @@ pub struct RescanStat {
     rel_child: CanonicalPath,
     host: PathBuf,
     prior: Option<FileMetadata>,
+    force_rehash: bool,
 }
 
 pub struct RescanStated {
@@ -80,7 +82,12 @@ impl RescanStat {
     }
 
     pub fn inspect(self) -> RescanStated {
-        let result = meta::inspect_for_hash(&self.host, self.prior.as_ref());
+        let hint = if self.force_rehash {
+            None
+        } else {
+            self.prior.as_ref()
+        };
+        let result = meta::inspect_for_hash(&self.host, hint);
         RescanStated { stat: self, result }
     }
 }
@@ -285,6 +292,7 @@ impl RescanWalk {
         &mut self,
         budget: usize,
         mut previous: impl FnMut(&CanonicalPath) -> Result<Option<FileMetadata>, E>,
+        mut force_rehash: impl FnMut(&CanonicalPath) -> bool,
     ) -> Result<Vec<RescanStat>, WalkError<E>> {
         if self.inflight_stat > 0 {
             return Ok(Vec::new());
@@ -300,6 +308,7 @@ impl RescanWalk {
                     )
                     .map_err(WalkError::Path)?;
                     let prior = previous(&child).map_err(WalkError::Index)?;
+                    let force_rehash = force_rehash(&child);
                     needs.push(RescanStat {
                         walk_id: self.id,
                         checkout_id: self.checkout_id.clone(),
@@ -307,6 +316,7 @@ impl RescanWalk {
                         rel_child,
                         host: host_child,
                         prior,
+                        force_rehash,
                     });
                     continue;
                 }
@@ -370,7 +380,8 @@ impl RescanWalk {
                     generation: 0,
                 })))
             }
-            Inspected::Absent | Inspected::Skipped => Ok(None),
+            Inspected::Absent => Ok(None),
+            Inspected::Skipped => Ok(Some(Walked::Skipped(stat.child))),
         }
     }
 
@@ -378,11 +389,12 @@ impl RescanWalk {
         &mut self,
         budget: usize,
         mut previous: impl FnMut(&CanonicalPath) -> Result<Option<FileMetadata>, E>,
+        mut force_rehash: impl FnMut(&CanonicalPath) -> bool,
     ) -> Result<Vec<Walked>, WalkError<E>> {
         let mut newly = Vec::new();
         let mut used = 0;
         while used < budget {
-            let needs = self.take_unstated(budget - used, &mut previous)?;
+            let needs = self.take_unstated(budget - used, &mut previous, &mut force_rehash)?;
             if needs.is_empty() {
                 break;
             }

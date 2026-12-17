@@ -285,9 +285,11 @@ impl Master {
 
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(dir, found.is_dir());
+            self.clear_unresolved(dir);
         }
         self.invalidate_hash_prefix(from);
         self.invalidate_hash_prefix(to);
+        self.remap_unresolved_prefix(from, to);
         self.drop_pending_under(from);
         self.drop_pending_under(to);
         self.note_central_change(from);
@@ -474,14 +476,22 @@ impl Master {
             return self.rediscover_rename_paths([to]);
         };
         let host_to = canonical_to_host(&self.central_root, &to);
-        let found = match meta::collect_for_rescan_status(&host_to, Some(&from_previous))
+        let hint = if self.unresolved_hashes.contains(&from) {
+            None
+        } else {
+            Some(&from_previous)
+        };
+        let found = match meta::collect_for_rescan_status(&host_to, hint)
             .map_err(MasterError::io(&host_to))?
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
                 return self.rediscover_rename_paths([from, to]);
             }
-            meta::Collected::Skipped => return Ok(HashPlan::default()),
+            meta::Collected::Skipped => {
+                self.mark_unresolved(&to);
+                return Ok(HashPlan::default());
+            }
         };
         let same_content =
             found.kind() == from_previous.kind() && found.content() == from_previous.content();
@@ -529,6 +539,9 @@ impl Master {
         for (entry_path, indexed_meta) in indexed {
             if &entry_path == from {
                 continue;
+            }
+            if self.unresolved_hashes.contains(&entry_path) {
+                return Ok(false);
             }
             let rel = strip_central(from, &entry_path)?;
             let child_host = canonical_to_host(to_host, &rel);
