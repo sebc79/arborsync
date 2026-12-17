@@ -130,6 +130,11 @@ const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const DIR_NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dir_nodes");
 const CHILDREN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("children");
 const LAST_SYNCED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("last_synced");
+/// `(checkout_id, canonical_path)` keys whose cached regular-file content
+/// hash is suspect/unresolved and MUST NOT be reused by stat-cache lookups
+/// until a verified observation supersedes or deletes the entry.
+const UNVERIFIED_HASHES: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("unverified_hashes");
 const RECOVERY_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_epochs");
 const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_epochs");
 const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
@@ -189,6 +194,51 @@ from_redb!(
     redb::StorageError,
     redb::CommitError,
 );
+
+/// Result of looking up an indexed row together with whether its cached
+/// content hash is safe to reuse for `(size, mtime)` stat-cache hits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexedMeta {
+    /// No indexed row for this path.
+    Absent,
+    /// Indexed row whose cached content hash is safe to reuse when stat
+    /// attributes match.
+    Cached(FileMetadata),
+    /// Indexed row whose cached content hash is invalidated/suspect and
+    /// MUST NOT be reused as a stat-cache hint until superseded by a
+    /// verified observation.
+    NeedsVerification(FileMetadata),
+}
+
+impl IndexedMeta {
+    pub fn meta(&self) -> Option<&FileMetadata> {
+        match self {
+            Self::Absent => None,
+            Self::Cached(meta) | Self::NeedsVerification(meta) => Some(meta),
+        }
+    }
+
+    pub fn into_meta(self) -> Option<FileMetadata> {
+        match self {
+            Self::Absent => None,
+            Self::Cached(meta) | Self::NeedsVerification(meta) => Some(meta),
+        }
+    }
+
+    /// Metadata usable as a cached-hash hint for `meta::inspect_for_hash`
+    /// or `meta::collect_for_rescan_status`. Returns `None` for both
+    /// `Absent` and `NeedsVerification`.
+    pub fn cache_hint(&self) -> Option<&FileMetadata> {
+        match self {
+            Self::Cached(meta) => Some(meta),
+            Self::Absent | Self::NeedsVerification(_) => None,
+        }
+    }
+
+    pub fn needs_verification(&self) -> bool {
+        matches!(self, Self::NeedsVerification(_))
+    }
+}
 
 /// On-disk (or in-memory) storage backed by a single redb database (`spec.md` §13).
 #[derive(Clone)]
@@ -282,6 +332,7 @@ impl RedbStorage {
             DIR_NODES,
             CHILDREN,
             LAST_SYNCED,
+            UNVERIFIED_HASHES,
             RECOVERY_EPOCHS,
             SLAVE_EPOCHS,
             APPLIED_RECOVERY,
@@ -348,6 +399,110 @@ impl RedbStorage {
         path: &CanonicalPath,
     ) -> Result<Option<FileMetadata>, RedbStoreError> {
         self.begin_read()?.get_meta(ck, path)
+    }
+
+    pub fn is_hash_unverified(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        self.begin_read()?.is_hash_unverified(ck, path)
+    }
+
+    pub fn get_indexed_meta(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<IndexedMeta, RedbStoreError> {
+        self.begin_read()?.get_indexed_meta(ck, path)
+    }
+
+    pub fn list_unverified_hashes(
+        &self,
+        ck: &CheckoutId,
+    ) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        self.begin_read()?.list_unverified_hashes(ck)
+    }
+
+    pub fn range_unverified_hashes(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        self.begin_read()?.range_unverified_hashes(ck, prefix)
+    }
+
+    pub fn mark_hash_unverified(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        self.write_batch(|batch| batch.mark_hash_unverified(ck, path))
+    }
+
+    pub fn mark_hashes_unverified<'a>(
+        &self,
+        ck: &CheckoutId,
+        paths: impl IntoIterator<Item = &'a CanonicalPath>,
+    ) -> Result<(), RedbStoreError> {
+        let mut iter = paths.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+        self.write_batch(|batch| {
+            for path in iter {
+                batch.mark_hash_unverified(ck, path)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn mark_hashes_unverified_multi(
+        &self,
+        entries: impl IntoIterator<Item = (CheckoutId, CanonicalPath)>,
+    ) -> Result<(), RedbStoreError> {
+        let mut iter = entries.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+        self.write_batch(|batch| {
+            for (ck, path) in iter {
+                batch.mark_hash_unverified(&ck, &path)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn clear_hash_unverified(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        if !self.is_hash_unverified(ck, path)? {
+            return Ok(());
+        }
+        self.write_batch(|batch| batch.clear_hash_unverified(ck, path))
+    }
+
+    pub fn clear_hash_unverified_prefix(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        if self.range_unverified_hashes(ck, prefix)?.is_empty() {
+            return Ok(());
+        }
+        self.write_batch(|batch| batch.clear_hash_unverified_prefix(ck, prefix))
+    }
+
+    pub fn clear_hash_unverified_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
+        if self.list_unverified_hashes(ck)?.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        delete_checkout_table(&txn, UNVERIFIED_HASHES, ck)?;
+        txn.commit()?;
+        Ok(())
     }
 
     pub fn get_dir_node(
@@ -428,7 +583,14 @@ impl RedbStorage {
 
     pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
-        for table in [META, DIR_NODES, CHILDREN, LAST_SYNCED, APPLIED_RECOVERY] {
+        for table in [
+            META,
+            DIR_NODES,
+            CHILDREN,
+            LAST_SYNCED,
+            UNVERIFIED_HASHES,
+            APPLIED_RECOVERY,
+        ] {
             delete_checkout_table(&txn, table, ck)?;
         }
         txn.open_table(SOURCE_RECOVERY)?
@@ -873,14 +1035,17 @@ impl RedbStorage {
     }
 }
 
+type BytesReadTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
+
 /// Consistent read snapshot backed by a single redb read transaction with cached table handles.
 pub struct RedbReadTxn {
     txn: redb::ReadTransaction,
     saw_legacy_meta: Arc<AtomicBool>,
-    meta: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
-    dir_nodes: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
-    children: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
-    last_synced: OnceCell<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    meta: OnceCell<BytesReadTable>,
+    dir_nodes: OnceCell<BytesReadTable>,
+    children: OnceCell<BytesReadTable>,
+    last_synced: OnceCell<BytesReadTable>,
+    unverified_hashes: OnceCell<Option<BytesReadTable>>,
 }
 
 impl RedbReadTxn {
@@ -892,29 +1057,36 @@ impl RedbReadTxn {
             dir_nodes: OnceCell::new(),
             children: OnceCell::new(),
             last_synced: OnceCell::new(),
+            unverified_hashes: OnceCell::new(),
         }
     }
 
-    fn meta_table(&self) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+    fn meta_table(&self) -> Result<&BytesReadTable, RedbStoreError> {
         open_cached_read_table(&self.txn, &self.meta, META)
     }
 
-    fn dir_nodes_table(
-        &self,
-    ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+    fn dir_nodes_table(&self) -> Result<&BytesReadTable, RedbStoreError> {
         open_cached_read_table(&self.txn, &self.dir_nodes, DIR_NODES)
     }
 
-    fn children_table(
-        &self,
-    ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+    fn children_table(&self) -> Result<&BytesReadTable, RedbStoreError> {
         open_cached_read_table(&self.txn, &self.children, CHILDREN)
     }
 
-    fn last_synced_table(
-        &self,
-    ) -> Result<&redb::ReadOnlyTable<&'static [u8], &'static [u8]>, RedbStoreError> {
+    fn last_synced_table(&self) -> Result<&BytesReadTable, RedbStoreError> {
         open_cached_read_table(&self.txn, &self.last_synced, LAST_SYNCED)
+    }
+
+    fn unverified_hashes_table(&self) -> Result<Option<&BytesReadTable>, RedbStoreError> {
+        if let Some(slot) = self.unverified_hashes.get() {
+            return Ok(slot.as_ref());
+        }
+        let opened = match self.txn.open_table(UNVERIFIED_HASHES) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(self.unverified_hashes.get_or_init(|| opened).as_ref())
     }
 
     pub fn get_meta(
@@ -925,6 +1097,63 @@ impl RedbReadTxn {
         get_row_from_table(self.meta_table()?, ck, path, |bytes| {
             decode_meta_with_flag(bytes, Some(&self.saw_legacy_meta))
         })
+    }
+
+    pub fn is_hash_unverified(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<bool, RedbStoreError> {
+        let Some(table) = self.unverified_hashes_table()? else {
+            return Ok(false);
+        };
+        let key = storage_key(ck, path);
+        Ok(table.get(key.as_slice())?.is_some())
+    }
+
+    pub fn get_indexed_meta(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<IndexedMeta, RedbStoreError> {
+        let Some(meta) = self.get_meta(ck, path)? else {
+            return Ok(IndexedMeta::Absent);
+        };
+        if self.is_hash_unverified(ck, path)? {
+            Ok(IndexedMeta::NeedsVerification(meta))
+        } else {
+            Ok(IndexedMeta::Cached(meta))
+        }
+    }
+
+    pub fn list_unverified_hashes(
+        &self,
+        ck: &CheckoutId,
+    ) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        let Some(table) = self.unverified_hashes_table()? else {
+            return Ok(Vec::new());
+        };
+        let start = checkout_bound(ck, 0);
+        let end = checkout_bound(ck, 1);
+        let mut out = Vec::new();
+        for item in table.range(start.as_slice()..end.as_slice())? {
+            let (key, _) = item?;
+            if let Some(path) = path_from_key(ck, key.value()) {
+                out.push(path);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn range_unverified_hashes(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        let Some(table) = self.unverified_hashes_table()? else {
+            return Ok(Vec::new());
+        };
+        collect_prefix_paths(table, ck, prefix)
     }
 
     pub fn get_dir_node(
@@ -1042,6 +1271,7 @@ pub struct RedbWriteBatch<'txn> {
     dir_nodes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     children: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    unverified_hashes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_epochs: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     recovery_intents: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     committed_mutations: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
@@ -1056,6 +1286,7 @@ impl<'txn> RedbWriteBatch<'txn> {
             dir_nodes: None,
             children: None,
             last_synced: None,
+            unverified_hashes: None,
             recovery_epochs: None,
             recovery_intents: None,
             committed_mutations: None,
@@ -1096,6 +1327,18 @@ impl<'txn> RedbWriteBatch<'txn> {
             self.last_synced = Some(self.txn.open_table(LAST_SYNCED)?);
         }
         Ok(self.last_synced.as_mut().expect("last_synced table opened"))
+    }
+
+    fn unverified_hashes_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.unverified_hashes.is_none() {
+            self.unverified_hashes = Some(self.txn.open_table(UNVERIFIED_HASHES)?);
+        }
+        Ok(self
+            .unverified_hashes
+            .as_mut()
+            .expect("unverified_hashes table opened"))
     }
 
     fn recovery_epochs_table(
@@ -1327,7 +1570,44 @@ impl<'txn> RedbWriteBatch<'txn> {
         delete_interest_prefix(self.last_synced_table()?, ck, prefix)
     }
 
-    /// Drop everything at or below `prefix` from all three tables.
+    pub fn mark_hash_unverified(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        put_row(self.unverified_hashes_table()?, ck, path, b"")
+    }
+
+    pub fn clear_hash_unverified(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        remove_key(self.unverified_hashes_table()?, ck, path)
+    }
+
+    pub fn clear_hash_unverified_prefix(
+        &mut self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<(), RedbStoreError> {
+        delete_interest_prefix(self.unverified_hashes_table()?, ck, prefix)
+    }
+
+    pub fn range_unverified_hashes(
+        &self,
+        ck: &CheckoutId,
+        prefix: &CanonicalPath,
+    ) -> Result<Vec<CanonicalPath>, RedbStoreError> {
+        if let Some(table) = self.unverified_hashes.as_ref() {
+            collect_prefix_paths(table, ck, prefix)
+        } else {
+            let table = self.txn.open_table(UNVERIFIED_HASHES)?;
+            collect_prefix_paths(&table, ck, prefix)
+        }
+    }
+
+    /// Drop everything at or below `prefix` from all per-path index tables.
     pub fn purge_prefix(
         &mut self,
         ck: &CheckoutId,
@@ -1335,10 +1615,11 @@ impl<'txn> RedbWriteBatch<'txn> {
     ) -> Result<(), RedbStoreError> {
         self.del_meta_prefix(ck, prefix)?;
         self.del_dir_prefix(ck, prefix)?;
-        self.del_last_synced_prefix(ck, prefix)
+        self.del_last_synced_prefix(ck, prefix)?;
+        self.clear_hash_unverified_prefix(ck, prefix)
     }
 
-    /// Drop one path from all three tables.
+    /// Drop one path from all per-path index tables.
     pub fn del_entry(
         &mut self,
         ck: &CheckoutId,
@@ -1346,7 +1627,8 @@ impl<'txn> RedbWriteBatch<'txn> {
     ) -> Result<(), RedbStoreError> {
         self.del_meta(ck, path)?;
         self.del_dir_node(ck, path)?;
-        self.del_last_synced(ck, path)
+        self.del_last_synced(ck, path)?;
+        self.clear_hash_unverified(ck, path)
     }
 
     pub fn put_committed_mutation(&mut self, id: MutationId) -> Result<(), RedbStoreError> {
@@ -1619,6 +1901,23 @@ where
     let mut out = Vec::new();
     let mut push = |path, value: &[u8]| {
         out.push((path, decode(value)?));
+        Ok(())
+    };
+    for_each_in_prefix(table, ck, prefix, &mut push)?;
+    Ok(out)
+}
+
+fn collect_prefix_paths<R>(
+    table: &R,
+    ck: &CheckoutId,
+    prefix: &CanonicalPath,
+) -> Result<Vec<CanonicalPath>, RedbStoreError>
+where
+    R: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let mut out = Vec::new();
+    let mut push = |path, _: &[u8]| {
+        out.push(path);
         Ok(())
     };
     for_each_in_prefix(table, ck, prefix, &mut push)?;
@@ -3840,5 +4139,198 @@ mod prefix_keys {
             Ok(_) => panic!("expected UnsupportedMetaSchema(4)"),
         };
         assert!(matches!(err, RedbStoreError::UnsupportedMetaSchema(4)));
+    }
+
+    #[test]
+    fn unverified_hashes_persist_across_reopen_and_drive_indexed_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let ck1 = CheckoutId::new("ck1");
+        let ck2 = CheckoutId::new("ck2");
+        let m1 = meta(1);
+        let m2 = meta(2);
+        let m3 = meta(3);
+        let m_sib = meta(4);
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            assert_eq!(
+                store.get_indexed_meta(&ck1, &p("/src/a.txt")).unwrap(),
+                IndexedMeta::Absent
+            );
+            assert_eq!(IndexedMeta::Absent.meta(), None);
+            assert_eq!(IndexedMeta::Absent.into_meta(), None);
+            assert_eq!(IndexedMeta::Absent.cache_hint(), None);
+            assert!(!IndexedMeta::Absent.needs_verification());
+
+            store
+                .write_batch(|batch| {
+                    batch.put_meta(&ck1, &p("/src/a.txt"), &m1)?;
+                    batch.put_meta(&ck1, &p("/src/sub/b.txt"), &m2)?;
+                    batch.put_meta(&ck1, &p("/src2/c.txt"), &m_sib)?;
+                    batch.put_meta(&ck2, &p("/docs/d.txt"), &m3)?;
+                    Ok(())
+                })
+                .unwrap();
+
+            assert_eq!(
+                store.get_indexed_meta(&ck1, &p("/src/a.txt")).unwrap(),
+                IndexedMeta::Cached(m1.clone())
+            );
+            store.mark_hash_unverified(&ck1, &p("/src/a.txt")).unwrap();
+            store
+                .mark_hashes_unverified(&ck1, [&p("/src/sub/b.txt"), &p("/src2/c.txt")])
+                .unwrap();
+            // Empty iterators are no-ops.
+            store
+                .mark_hashes_unverified(&ck1, std::iter::empty::<&CanonicalPath>())
+                .unwrap();
+            store
+                .mark_hashes_unverified_multi(std::iter::empty::<(CheckoutId, CanonicalPath)>())
+                .unwrap();
+        }
+
+        // Reopen and verify persistence and IndexedMeta semantics.
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            let row = store.get_indexed_meta(&ck1, &p("/src/a.txt")).unwrap();
+            assert_eq!(row, IndexedMeta::NeedsVerification(m1.clone()));
+            assert_eq!(row.meta(), Some(&m1));
+            assert_eq!(row.cache_hint(), None);
+            assert!(row.needs_verification());
+            assert_eq!(row.into_meta(), Some(m1.clone()));
+
+            assert!(store.is_hash_unverified(&ck1, &p("/src/a.txt")).unwrap());
+            assert!(!store.is_hash_unverified(&ck2, &p("/docs/d.txt")).unwrap());
+
+            let listed = store.list_unverified_hashes(&ck1).unwrap();
+            assert_eq!(
+                listed,
+                vec![p("/src/a.txt"), p("/src/sub/b.txt"), p("/src2/c.txt")]
+            );
+            let ranged = store.range_unverified_hashes(&ck1, &p("/src")).unwrap();
+            assert_eq!(ranged, vec![p("/src/a.txt"), p("/src/sub/b.txt")]);
+
+            // Same read txn snapshot methods agree.
+            let snap = store.begin_read().unwrap();
+            assert_eq!(
+                snap.get_indexed_meta(&ck1, &p("/src/a.txt")).unwrap(),
+                IndexedMeta::NeedsVerification(m1.clone())
+            );
+            assert_eq!(
+                snap.list_unverified_hashes(&ck1).unwrap(),
+                vec![p("/src/a.txt"), p("/src/sub/b.txt"), p("/src2/c.txt")]
+            );
+            assert_eq!(
+                snap.range_unverified_hashes(&ck1, &p("/src")).unwrap(),
+                vec![p("/src/a.txt"), p("/src/sub/b.txt")]
+            );
+            drop(snap);
+
+            // Clear single path and verify across reopen.
+            store.clear_hash_unverified(&ck1, &p("/src/a.txt")).unwrap();
+            // Clearing an already-clean path short-circuits cleanly.
+            store.clear_hash_unverified(&ck1, &p("/src/a.txt")).unwrap();
+        }
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            let row = store.get_indexed_meta(&ck1, &p("/src/a.txt")).unwrap();
+            assert_eq!(row, IndexedMeta::Cached(m1.clone()));
+            assert_eq!(row.cache_hint(), Some(&m1));
+            assert!(!row.needs_verification());
+
+            // clear_hash_unverified_prefix clears `/src` subtree without touching `/src2`.
+            store.clear_hash_unverified_prefix(&ck1, &p("/src")).unwrap();
+            assert_eq!(
+                store.list_unverified_hashes(&ck1).unwrap(),
+                vec![p("/src2/c.txt")]
+            );
+            // Prefix with nothing unverified short-circuits cleanly.
+            store.clear_hash_unverified_prefix(&ck1, &p("/src")).unwrap();
+
+            // mark_hashes_unverified_multi marks across multiple checkouts atomically.
+            store
+                .mark_hashes_unverified_multi([
+                    (ck1.clone(), p("/src/a.txt")),
+                    (ck2.clone(), p("/docs/d.txt")),
+                ])
+                .unwrap();
+            assert_eq!(
+                store.list_unverified_hashes(&ck1).unwrap(),
+                vec![p("/src/a.txt"), p("/src2/c.txt")]
+            );
+            assert_eq!(
+                store.list_unverified_hashes(&ck2).unwrap(),
+                vec![p("/docs/d.txt")]
+            );
+
+            // clear_hash_unverified_checkout clears only that checkout.
+            store.clear_hash_unverified_checkout(&ck1).unwrap();
+            assert!(store.list_unverified_hashes(&ck1).unwrap().is_empty());
+            assert_eq!(
+                store.list_unverified_hashes(&ck2).unwrap(),
+                vec![p("/docs/d.txt")]
+            );
+            // Clearing an already-clean checkout short-circuits cleanly.
+            store.clear_hash_unverified_checkout(&ck1).unwrap();
+
+            // delete_checkout also clears UNVERIFIED_HASHES for that checkout.
+            store.delete_checkout(&ck2).unwrap();
+            assert!(store.list_unverified_hashes(&ck2).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn open_existing_without_unverified_hashes_table_treats_it_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let ck = CheckoutId::master();
+        let m1 = meta(7);
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            store
+                .write_batch(|batch| batch.put_meta(&ck, &p("/src/a.txt"), &m1))
+                .unwrap();
+        }
+
+        // Simulate an older DB created before `UNVERIFIED_HASHES` existed.
+        {
+            let db = Database::open(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            assert!(txn.delete_table(UNVERIFIED_HASHES).unwrap());
+            txn.commit().unwrap();
+        }
+
+        let store = RedbStorage::open_existing(&db_path).unwrap();
+        assert!(!store.is_hash_unverified(&ck, &p("/src/a.txt")).unwrap());
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/a.txt")).unwrap(),
+            IndexedMeta::Cached(m1.clone())
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/missing.txt")).unwrap(),
+            IndexedMeta::Absent
+        );
+        assert!(store.list_unverified_hashes(&ck).unwrap().is_empty());
+        assert!(
+            store
+                .range_unverified_hashes(&ck, &p("/src"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Short-circuiting clears must not open a write transaction when nothing is marked.
+        store.clear_hash_unverified(&ck, &p("/src/a.txt")).unwrap();
+        store.clear_hash_unverified_prefix(&ck, &p("/src")).unwrap();
+        store.clear_hash_unverified_checkout(&ck).unwrap();
+        drop(store);
+
+        let tables = list_table_names(&db_path);
+        assert!(
+            !tables.iter().any(|name| name == "unverified_hashes"),
+            "short-circuit clear unexpectedly created unverified_hashes table: {tables:?}"
+        );
     }
 }

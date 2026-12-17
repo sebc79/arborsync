@@ -136,7 +136,7 @@ pub fn rename_subtree_with_hook<T>(
         let purge_to = to != from
             && (batch.get_meta(ck, to)?.is_some()
                 || (to_new.is_dir() && last_synced == LastSynced::AdoptLeaf));
-        let (descendant_meta, descendant_last_synced) = if to_new.is_dir() {
+        let (descendant_meta, descendant_last_synced, descendant_unverified) = if to_new.is_dir() {
             let metas: Vec<(CanonicalPath, FileMetadata)> = batch
                 .range_meta(ck, from)?
                 .into_iter()
@@ -152,9 +152,15 @@ pub fn rename_subtree_with_hook<T>(
                     (old_path, new_path, row)
                 })
                 .collect();
-            (metas, synced)
+            let unverified: Vec<CanonicalPath> = batch
+                .range_unverified_hashes(ck, from)?
+                .into_iter()
+                .filter(|path| path != from)
+                .map(|old_path| remap_prefix(from, to, &old_path))
+                .collect();
+            (metas, synced, unverified)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
 
         let mut changes: Vec<LeafChange<'_>> =
@@ -192,6 +198,13 @@ pub fn rename_subtree_with_hook<T>(
         }
 
         apply_leaves_in_batch(batch, ck, &changes, &[])?;
+
+        if to != from && !purge_to && to_new.is_dir() {
+            batch.clear_hash_unverified_prefix(ck, to)?;
+        }
+        for new_path in &descendant_unverified {
+            batch.mark_hash_unverified(ck, new_path)?;
+        }
 
         if last_synced == LastSynced::Keep {
             for (old_path, _, _) in &descendant_last_synced {
@@ -268,6 +281,11 @@ fn apply_leaf(
                 }
             }
             batch.put_meta(ck, change.path, meta)?;
+            if meta.is_dir() {
+                batch.clear_hash_unverified(ck, change.path)?;
+            } else {
+                batch.clear_hash_unverified_prefix(ck, change.path)?;
+            }
             if change.last_synced == LastSynced::AdoptLeaf {
                 batch.put_last_synced(
                     ck,
@@ -280,6 +298,7 @@ fn apply_leaf(
         None if change.last_synced == LastSynced::Keep => {
             batch.del_meta_prefix(ck, change.path)?;
             batch.del_dir_prefix(ck, change.path)?;
+            batch.clear_hash_unverified_prefix(ck, change.path)?;
         }
         None => batch.purge_prefix(ck, change.path)?,
     }
@@ -1086,5 +1105,189 @@ mod tests {
         rename_subtree(&store, &ck, &to, &from, &file(3), LastSynced::AdoptLeaf).unwrap();
         assert_eq!(store.get_meta(&ck, &from).unwrap(), Some(file(3)));
         assert_eq!(store.get_meta(&ck, &to).unwrap(), None);
+    }
+
+    #[test]
+    fn commit_leaves_clears_unverified_atomically_and_preserves_dir_descendants() {
+        use crate::storage::IndexedMeta;
+
+        let store = mem_store();
+        let ck = CheckoutId::new("src");
+        let d = dir_meta();
+        let m_a = file(1);
+        let m_b = file(2);
+        let m_c = file(3);
+
+        commit_leaves(
+            &store,
+            &ck,
+            [
+                LeafChange { path: &p("/src"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/dir"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/dir/a"), meta: Some(&m_a), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/dir/b"), meta: Some(&m_b), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/dir2"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/dir2/c"), meta: Some(&m_c), last_synced: LastSynced::AdoptLeaf },
+            ],
+        )
+        .unwrap();
+
+        store
+            .mark_hashes_unverified(
+                &ck,
+                [
+                    &p("/src/dir"),
+                    &p("/src/dir/a"),
+                    &p("/src/dir/b"),
+                    &p("/src/dir2/c"),
+                ],
+            )
+            .unwrap();
+
+        // Committing a directory leaf clears `/src/dir` while PRESERVING unverified descendants!
+        let updated_dir = FileMetadata::directory(42, 0o040755);
+        commit_leaf(&store, &ck, &p("/src/dir"), Some(&updated_dir), LastSynced::Keep).unwrap();
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/dir")).unwrap(),
+            IndexedMeta::Cached(updated_dir)
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/dir/a")).unwrap(),
+            IndexedMeta::NeedsVerification(m_a.clone())
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/dir/b")).unwrap(),
+            IndexedMeta::NeedsVerification(m_b.clone())
+        );
+
+        // Hook failure rolls back unverified-marker clearing atomically.
+        let m_a2 = file(11);
+        let err = commit_leaves_with_hook(
+            &store,
+            &ck,
+            [LeafChange {
+                path: &p("/src/dir/a"),
+                meta: Some(&m_a2),
+                last_synced: LastSynced::Keep,
+            }],
+            |_| Err::<(), _>(RedbStoreError::BadHash),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RedbStoreError::BadHash));
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/dir/a")).unwrap(),
+            IndexedMeta::NeedsVerification(m_a)
+        );
+
+        // Committing a file leaf clears `/src/dir/a` atomically without touching `/src/dir/b`.
+        commit_leaf(&store, &ck, &p("/src/dir/a"), Some(&m_a2), LastSynced::AdoptLeaf).unwrap();
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/dir/a")).unwrap(),
+            IndexedMeta::Cached(m_a2)
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/dir/b")).unwrap(),
+            IndexedMeta::NeedsVerification(m_b)
+        );
+
+        // Deleting `/src/dir` (Keep arm) clears `/src/dir` and all unverified descendants,
+        // without touching sibling `/src/dir2/c`.
+        store.mark_hash_unverified(&ck, &p("/src/dir")).unwrap();
+        commit_leaf(&store, &ck, &p("/src/dir"), None, LastSynced::Keep).unwrap();
+        assert!(!store.is_hash_unverified(&ck, &p("/src/dir")).unwrap());
+        assert!(!store.is_hash_unverified(&ck, &p("/src/dir/b")).unwrap());
+        assert_eq!(
+            store.list_unverified_hashes(&ck).unwrap(),
+            vec![p("/src/dir2/c")]
+        );
+
+        // Deleting `/src/dir2` (AdoptLeaf arm via purge_prefix) clears `/src/dir2/c` too.
+        commit_leaf(&store, &ck, &p("/src/dir2"), None, LastSynced::AdoptLeaf).unwrap();
+        assert!(store.list_unverified_hashes(&ck).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_subtree_remaps_unverified_descendants_atomically() {
+        use crate::storage::IndexedMeta;
+
+        let store = mem_store();
+        let ck = CheckoutId::new("src");
+        let d = dir_meta();
+        let mx = file(1);
+        let my = file(2);
+        let mz = file(3);
+
+        commit_leaves(
+            &store,
+            &ck,
+            [
+                LeafChange { path: &p("/src"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/x"), meta: Some(&mx), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/y"), meta: Some(&my), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/sub"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/sub/z"), meta: Some(&mz), last_synced: LastSynced::AdoptLeaf },
+            ],
+        )
+        .unwrap();
+
+        store
+            .mark_hashes_unverified(
+                &ck,
+                [
+                    &p("/src/a"),
+                    &p("/src/a/x"),
+                    &p("/src/a/sub/z"),
+                    &p("/src/b/stale"),
+                ],
+            )
+            .unwrap();
+
+        // Failed hook rolls back unverified remapping atomically.
+        let err = rename_subtree_with_hook(
+            &store,
+            &ck,
+            &p("/src/a"),
+            &p("/src/b"),
+            &d,
+            &[],
+            LastSynced::Keep,
+            |_| Err::<(), _>(RedbStoreError::BadHash),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RedbStoreError::BadHash));
+        assert!(store.is_hash_unverified(&ck, &p("/src/a/x")).unwrap());
+        assert!(!store.is_hash_unverified(&ck, &p("/src/b/x")).unwrap());
+
+        // Rename `/src/a` -> `/src/b`: strict unverified descendants remap under `/src/b`,
+        // `/src/a` itself is cleared, stale `/src/b/stale` is cleared, and `/src/b/y` stays Cached.
+        rename_subtree(&store, &ck, &p("/src/a"), &p("/src/b"), &d, LastSynced::Keep).unwrap();
+
+        assert!(!store.is_hash_unverified(&ck, &p("/src/a")).unwrap());
+        assert!(!store.is_hash_unverified(&ck, &p("/src/a/x")).unwrap());
+        assert!(!store.is_hash_unverified(&ck, &p("/src/a/sub/z")).unwrap());
+        assert!(!store.is_hash_unverified(&ck, &p("/src/b")).unwrap());
+        assert!(!store.is_hash_unverified(&ck, &p("/src/b/stale")).unwrap());
+
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b")).unwrap(),
+            IndexedMeta::Cached(d)
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/x")).unwrap(),
+            IndexedMeta::NeedsVerification(mx)
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/sub/z")).unwrap(),
+            IndexedMeta::NeedsVerification(mz)
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/y")).unwrap(),
+            IndexedMeta::Cached(my)
+        );
+        assert_eq!(
+            store.list_unverified_hashes(&ck).unwrap(),
+            vec![p("/src/b/sub/z"), p("/src/b/x")]
+        );
     }
 }
