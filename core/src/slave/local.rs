@@ -7,11 +7,11 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, VerificationBatch};
 use crate::watch::LocalEvent;
 
 use super::operations::{DirCasBasis, LockKind};
-use super::outbound::{DirtyMode, StageMode, UnverifiedBatch};
+use super::outbound::{DirtyMode, StageMode};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -59,8 +59,7 @@ impl Slave {
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
         let mut dirs_to_scan: Vec<(String, CanonicalPath)> = Vec::new();
         let mut dirs_to_scan_seen: HashSet<(String, CanonicalPath)> = HashSet::new();
-        let mut to_mark_unverified: Vec<(CheckoutId, CanonicalPath)> = Vec::new();
-        let mut to_clear_unverified: Vec<(CheckoutId, CanonicalPath, bool)> = Vec::new();
+        let mut unverified = VerificationBatch::default();
         let mut dones = dones.into_iter();
         let mut current_in_progress: Option<(String, CanonicalPath)> = None;
         let mut staged_committed = false;
@@ -96,9 +95,7 @@ impl Slave {
                     }
                     VerifiedHash::Unresolved { io_error } => {
                         self.finish_rescan_hash(&id, &path, None);
-                        to_clear_unverified
-                            .retain(|(c, p, _)| !(c == &ck_id && p == &path));
-                        to_mark_unverified.push((ck_id, path.clone()));
+                        unverified.mark(ck_id, path.clone());
                         if let Some(kind) = io_error {
                             log::warn!("hash {}: {kind}", path.as_str());
                         }
@@ -126,7 +123,7 @@ impl Slave {
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() != done.previous.as_ref() {
                             if current.as_ref() == Some(&found) {
-                                to_clear_unverified.push((ck_id, path.clone(), !is_dir));
+                                unverified.clear_for_meta(ck_id, path.clone(), is_dir);
                                 self.finish_rescan_hash(&id, &path, Some((found, current)));
                                 if is_dir && dirs_to_scan_seen.insert(key) {
                                     dirs_to_scan.push((id, path));
@@ -146,7 +143,7 @@ impl Slave {
                             _ => current,
                         };
                         if staged_row.is_none() {
-                            to_clear_unverified.push((ck_id, path.clone(), !is_dir));
+                            unverified.clear_for_meta(ck_id, path.clone(), is_dir);
                         }
                         self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
                         if let Some(mut row) = staged_row {
@@ -183,7 +180,7 @@ impl Slave {
                             let (removed_msgs, should_clear) =
                                 self.note_removed_deferring_clear(&id, &path)?;
                             if should_clear {
-                                to_clear_unverified.push((ck_id, path, true));
+                                unverified.clear_prefix(ck_id, path);
                             }
                             out.extend(removed_msgs);
                         } else {
@@ -194,13 +191,13 @@ impl Slave {
                 }
                 current_in_progress = None;
             }
-            self.store
-                .mark_hashes_unverified_multi(std::mem::take(&mut to_mark_unverified))
+            unverified
+                .commit_marks(&self.store)
                 .map_err(SlaveError::index)?;
             out.extend(self.commit_staged(std::mem::take(&mut staged))?);
             staged_committed = true;
-            self.store
-                .clear_hashes_unverified_multi(&to_clear_unverified)
+            unverified
+                .commit_clears(&self.store)
                 .map_err(SlaveError::index)?;
             for (id, dir) in dirs_to_scan {
                 self.mark_existing_children_dirty(&id, &dir, DirtyMode::FORCED_SUBTREE)?;
@@ -212,7 +209,6 @@ impl Slave {
             self.release_staged(staged);
         }
         if res.is_err() {
-            let mut to_mark = to_mark_unverified;
             if !staged_committed {
                 for (id, path) in staged_paths.into_keys() {
                     self.finish_rescan_hash(&id, &path, None);
@@ -221,7 +217,7 @@ impl Slave {
                         .get(&id)
                         .filter(|ck| ck.central.covers(&path))
                     {
-                        to_mark.push((ck.id.clone(), path));
+                        unverified.mark(ck.id.clone(), path);
                     }
                 }
             }
@@ -232,7 +228,7 @@ impl Slave {
                     .get(&id)
                     .filter(|ck| ck.central.covers(&path))
                 {
-                    to_mark.push((ck.id.clone(), path));
+                    unverified.mark(ck.id.clone(), path);
                 }
             }
             for done in dones {
@@ -252,11 +248,11 @@ impl Slave {
                         .get(&id)
                         .filter(|ck| ck.central.covers(&path))
                     {
-                        to_mark.push((ck.id.clone(), path));
+                        unverified.mark(ck.id.clone(), path);
                     }
                 }
             }
-            if let Err(err) = self.store.mark_hashes_unverified_multi(to_mark) {
+            if let Err(err) = unverified.commit_marks(&self.store) {
                 log::warn!("persist unresolved hashes on batch error cleanup: {err}");
             }
         }
@@ -388,9 +384,9 @@ impl Slave {
         let (inspected, same_stat_forced) =
             meta::inspect_for_hash_forced(&host, indexed.meta(), force_rehash)
                 .map_err(SlaveError::io(&host))?;
-        let mut unverified = UnverifiedBatch::default();
+        let mut unverified = VerificationBatch::default();
         if same_stat_forced && !indexed.needs_verification() {
-            unverified.mark.push((ck.clone(), path.clone()));
+            unverified.mark(ck.clone(), path.clone());
         }
         let mut staged = Vec::new();
         let (mut plan, walked) = self.apply_inspected_dirty(
@@ -404,17 +400,21 @@ impl Slave {
             &mut unverified,
         )?;
         let res = (|| -> Result<(), SlaveError> {
-            unverified.flush_marks(&self.store)?;
+            unverified
+                .commit_marks(&self.store)
+                .map_err(SlaveError::index)?;
             plan.send.extend(self.commit_staged(staged)?);
-            unverified.flush_clears(&self.store)?;
+            unverified
+                .commit_clears(&self.store)
+                .map_err(SlaveError::index)?;
             if walked {
                 plan.append(self.pump_outbound()?);
             }
             Ok(())
         })();
         if let Err(err) = res {
-            if !unverified.mark.is_empty() {
-                if let Err(mark_err) = unverified.flush_marks(&self.store) {
+            if unverified.has_marks() {
+                if let Err(mark_err) = unverified.commit_marks(&self.store) {
                     log::warn!("persist unresolved hashes on dispatch_path error: {mark_err}");
                 }
             }
@@ -503,7 +503,7 @@ impl Slave {
         }
         let write_res = (|| -> Result<(), SlaveError> {
             let mut by_ck: HashMap<CheckoutId, Vec<index::LeafChange<'_>>> = HashMap::new();
-            let mut clear_only: Vec<(CheckoutId, CanonicalPath, bool)> = Vec::new();
+            let mut clear_only = VerificationBatch::default();
             for row in &staged {
                 if row.update_index {
                     self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
@@ -513,15 +513,19 @@ impl Slave {
                         last_synced: index::LastSynced::Keep,
                     });
                 } else {
-                    clear_only.push((row.ck.clone(), row.path.clone(), !row.found.is_dir()));
+                    clear_only.clear_for_meta(
+                        row.ck.clone(),
+                        row.path.clone(),
+                        row.found.is_dir(),
+                    );
                 }
             }
             for (ck, changes) in by_ck {
                 self.write_indexes(&ck, changes)?;
                 self.clear_convergence_cache(ck.as_str());
             }
-            self.store
-                .clear_hashes_unverified_multi(&clear_only)
+            clear_only
+                .commit_clears(&self.store)
                 .map_err(SlaveError::index)?;
             Ok(())
         })();

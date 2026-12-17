@@ -5,7 +5,7 @@ use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
-use crate::storage::{CheckoutId, RedbStorage};
+use crate::storage::{CheckoutId, VerificationBatch};
 use crate::watch::LocalEvent;
 
 use super::operations::{AbortedFulfill, CheckoutLockTrie, LockKind, OperationRegistry};
@@ -213,27 +213,6 @@ pub(super) enum StageMode<'a> {
     Direct(&'a mut Vec<StagedAnnounce>),
 }
 
-#[derive(Default)]
-pub(super) struct UnverifiedBatch {
-    pub(super) mark: Vec<(CheckoutId, CanonicalPath)>,
-    pub(super) clear: Vec<(CheckoutId, CanonicalPath, bool)>,
-}
-
-impl UnverifiedBatch {
-    pub(super) fn flush_marks(&mut self, store: &RedbStorage) -> Result<(), SlaveError> {
-        store
-            .mark_hashes_unverified_multi(std::mem::take(&mut self.mark))
-            .map_err(SlaveError::index)
-    }
-
-    pub(super) fn flush_clears(&mut self, store: &RedbStorage) -> Result<(), SlaveError> {
-        let clears = std::mem::take(&mut self.clear);
-        store
-            .clear_hashes_unverified_multi(&clears)
-            .map_err(SlaveError::index)
-    }
-}
-
 impl Slave {
     pub fn plan_local_batch(
         &mut self,
@@ -362,7 +341,7 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
         mode: DirtyMode,
-        unverified: &mut UnverifiedBatch,
+        unverified: &mut VerificationBatch,
     ) -> Result<(), SlaveError> {
         if !mode.force_rehash {
             return Ok(());
@@ -384,7 +363,7 @@ impl Slave {
                         .is_hash_unverified(&ck, &desc_path)
                         .map_err(SlaveError::index)?
                 {
-                    unverified.mark.push((ck.clone(), desc_path));
+                    unverified.mark(ck.clone(), desc_path);
                 }
             }
         } else {
@@ -393,7 +372,7 @@ impl Slave {
                 .get_indexed_meta(&ck, path)
                 .map_err(SlaveError::index)?;
             if indexed.meta().is_some_and(FileMetadata::is_file) && !indexed.needs_verification() {
-                unverified.mark.push((ck, path.clone()));
+                unverified.mark(ck, path.clone());
             }
         }
         Ok(())
@@ -401,7 +380,7 @@ impl Slave {
 
     fn drain_rename_hints(&mut self, plan: &mut HashPlan) -> Result<(), SlaveError> {
         let hints = self.outbound.rename_hints.take_all();
-        let mut unverified = UnverifiedBatch::default();
+        let mut unverified = VerificationBatch::default();
         let res = (|| -> Result<(), SlaveError> {
             for hint in hints {
                 if !self.checkouts.contains_key(&hint.checkout_id) {
@@ -429,11 +408,13 @@ impl Slave {
                 plan.send
                     .extend(self.dispatch_rename(&hint.checkout_id, hint.from, hint.to)?);
             }
-            unverified.flush_marks(&self.store)?;
+            unverified
+                .commit_marks(&self.store)
+                .map_err(SlaveError::index)?;
             Ok(())
         })();
-        if res.is_err() && !unverified.mark.is_empty() {
-            if let Err(err) = unverified.flush_marks(&self.store) {
+        if res.is_err() && unverified.has_marks() {
+            if let Err(err) = unverified.commit_marks(&self.store) {
                 log::warn!("persist unresolved hashes on drain_rename_hints error: {err}");
             }
         }
@@ -450,7 +431,7 @@ impl Slave {
         previous: Option<FileMetadata>,
         inspected: Inspected,
         stage: StageMode<'_>,
-        unverified: &mut UnverifiedBatch,
+        unverified: &mut VerificationBatch,
     ) -> Result<(HashPlan, bool), SlaveError> {
         let (staged, lock_staged, released_transient) = match stage {
             StageMode::Locked {
@@ -480,9 +461,9 @@ impl Slave {
                 }
                 if !was_staged {
                     if is_dir {
-                        unverified.clear.push((ck.clone(), path.clone(), false));
+                        unverified.clear_exact(ck.clone(), path.clone());
                     } else if is_symlink {
-                        unverified.clear.push((ck.clone(), path.clone(), true));
+                        unverified.clear_prefix(ck.clone(), path.clone());
                     }
                 }
                 if recurse {
@@ -516,13 +497,13 @@ impl Slave {
                 let (removed_msgs, should_clear) =
                     self.note_removed_deferring_clear(checkout_id, &path)?;
                 if should_clear {
-                    unverified.clear.push((ck.clone(), path, true));
+                    unverified.clear_prefix(ck.clone(), path);
                 }
                 send.extend(removed_msgs);
                 Ok((HashPlan::send(send), false))
             }
             Inspected::Skipped => {
-                unverified.mark.push((ck.clone(), path));
+                unverified.mark(ck.clone(), path);
                 Ok((HashPlan::default(), false))
             }
         }
@@ -533,7 +514,7 @@ impl Slave {
             let mut blocked_dirty = Vec::new();
             let mut staged = Vec::new();
             let mut released_transient = false;
-            let mut unverified = UnverifiedBatch::default();
+            let mut unverified = VerificationBatch::default();
             let res = (|| -> Result<(), SlaveError> {
                 while let Some((checkout_id, path, mode)) = self.outbound.pop_dirty() {
                     if !self.checkouts.contains_key(&checkout_id) {
@@ -560,7 +541,7 @@ impl Slave {
                         meta::inspect_for_hash_forced(&host, indexed.meta(), force_rehash)
                             .map_err(SlaveError::io(&host))?;
                     if same_stat_forced && !indexed.needs_verification() {
-                        unverified.mark.push((ck.clone(), path.clone()));
+                        unverified.mark(ck.clone(), path.clone());
                     }
                     // Directory announces only need a Point lock so children can pipeline;
                     // files, symlinks, hashes, and deletes require a Subtree lock.
@@ -595,21 +576,25 @@ impl Slave {
                     )?;
                     plan.append(step);
                 }
-                unverified.flush_marks(&self.store)?;
+                unverified
+                    .commit_marks(&self.store)
+                    .map_err(SlaveError::index)?;
                 if !staged.is_empty() {
                     let (msgs, released) =
                         self.commit_staged_tracking(std::mem::take(&mut staged))?;
                     released_transient |= released;
                     plan.send.extend(msgs);
                 }
-                unverified.flush_clears(&self.store)?;
+                unverified
+                    .commit_clears(&self.store)
+                    .map_err(SlaveError::index)?;
                 Ok(())
             })();
             if !staged.is_empty() {
                 self.release_staged(staged);
             }
-            if res.is_err() && !unverified.mark.is_empty() {
-                if let Err(err) = unverified.flush_marks(&self.store) {
+            if res.is_err() && unverified.has_marks() {
+                if let Err(err) = unverified.commit_marks(&self.store) {
                     log::warn!("persist unresolved hashes on drain_dirty_paths error: {err}");
                 }
             }

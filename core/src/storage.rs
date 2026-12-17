@@ -247,6 +247,100 @@ pub enum UnverifiedClear<'a> {
     Prefix(&'a CanonicalPath),
 }
 
+/// Owned clear operation for the persistent `UNVERIFIED_HASHES` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnverifiedClearOp {
+    Exact {
+        ck: CheckoutId,
+        path: CanonicalPath,
+    },
+    Prefix {
+        ck: CheckoutId,
+        prefix: CanonicalPath,
+    },
+}
+
+/// Owned batch of pending `UNVERIFIED_HASHES` mark and clear operations.
+///
+/// Invariant: pending entries are discarded **only** after the `redb` write
+/// transaction returns `Ok(())`. If a commit fails, the batch retains all
+/// uncommitted obligations for error recovery.
+#[derive(Clone, Debug, Default)]
+pub struct VerificationBatch {
+    marks: Vec<(CheckoutId, CanonicalPath)>,
+    clears: Vec<UnverifiedClearOp>,
+}
+
+impl VerificationBatch {
+    pub fn mark(&mut self, ck: CheckoutId, path: CanonicalPath) {
+        if !self.clears.is_empty() {
+            self.clears.retain(|op| match op {
+                UnverifiedClearOp::Exact { ck: c, path: p } => !(c == &ck && p == &path),
+                UnverifiedClearOp::Prefix { ck: c, prefix } => {
+                    !(c == &ck && prefix.covers(&path))
+                }
+            });
+        }
+        self.marks.push((ck, path));
+    }
+
+    pub fn clear_exact(&mut self, ck: CheckoutId, path: CanonicalPath) {
+        self.clears.push(UnverifiedClearOp::Exact { ck, path });
+    }
+
+    pub fn clear_prefix(&mut self, ck: CheckoutId, prefix: CanonicalPath) {
+        self.clears.push(UnverifiedClearOp::Prefix { ck, prefix });
+    }
+
+    pub fn clear_for_meta(&mut self, ck: CheckoutId, path: CanonicalPath, is_dir: bool) {
+        if is_dir {
+            self.clear_exact(ck, path);
+        } else {
+            self.clear_prefix(ck, path);
+        }
+    }
+
+    pub fn has_marks(&self) -> bool {
+        !self.marks.is_empty()
+    }
+
+    pub fn has_clears(&self) -> bool {
+        !self.clears.is_empty()
+    }
+
+    pub fn marks_len(&self) -> usize {
+        self.marks.len()
+    }
+
+    pub fn clears_len(&self) -> usize {
+        self.clears.len()
+    }
+
+    pub fn extend_marks(&mut self, iter: impl IntoIterator<Item = (CheckoutId, CanonicalPath)>) {
+        for (ck, path) in iter {
+            self.mark(ck, path);
+        }
+    }
+
+    pub fn commit_marks(&mut self, store: &RedbStorage) -> Result<(), RedbStoreError> {
+        if self.marks.is_empty() {
+            return Ok(());
+        }
+        store.mark_hashes_unverified_slice(&self.marks)?;
+        self.marks.clear();
+        Ok(())
+    }
+
+    pub fn commit_clears(&mut self, store: &RedbStorage) -> Result<(), RedbStoreError> {
+        if self.clears.is_empty() {
+            return Ok(());
+        }
+        store.clear_hashes_unverified_ops(&self.clears)?;
+        self.clears.clear();
+        Ok(())
+    }
+}
+
 /// On-disk (or in-memory) storage backed by a single redb database (`spec.md` §13).
 #[derive(Clone)]
 pub struct RedbStorage {
@@ -256,6 +350,8 @@ pub struct RedbStorage {
     last_open_migration_rows_scanned: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     write_txn_count: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
+    range_meta_calls: Arc<AtomicUsize>,
 }
 
 impl RedbStorage {
@@ -270,6 +366,8 @@ impl RedbStorage {
             last_open_migration_rows_scanned: Arc::new(AtomicUsize::new(scanned)),
             #[cfg(any(test, feature = "test-support"))]
             write_txn_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            range_meta_calls: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -282,6 +380,8 @@ impl RedbStorage {
             last_open_migration_rows_scanned: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             write_txn_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            range_meta_calls: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -297,6 +397,8 @@ impl RedbStorage {
             last_open_migration_rows_scanned: Arc::new(AtomicUsize::new(scanned)),
             #[cfg(any(test, feature = "test-support"))]
             write_txn_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            range_meta_calls: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -319,6 +421,20 @@ impl RedbStorage {
     #[cfg(any(test, feature = "test-support"))]
     pub fn reset_write_txn_count(&self) {
         self.write_txn_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Total number of `range_meta` scans executed on this storage handle (via
+    /// [`Self::range_meta`] or [`RedbReadTxn::range_meta`]) since creation or
+    /// the most recent [`Self::reset_range_meta_calls`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn range_meta_calls(&self) -> usize {
+        self.range_meta_calls.load(Ordering::Relaxed)
+    }
+
+    /// Reset the [`Self::range_meta_calls`] counter to zero.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_range_meta_calls(&self) {
+        self.range_meta_calls.store(0, Ordering::Relaxed);
     }
 
     /// Self-healing fallback: if any prior read on this storage handle decoded an
@@ -418,6 +534,8 @@ impl RedbStorage {
         Ok(RedbReadTxn::new(
             self.db.begin_read()?,
             Arc::clone(&self.saw_legacy_meta),
+            #[cfg(any(test, feature = "test-support"))]
+            Arc::clone(&self.range_meta_calls),
         ))
     }
 
@@ -479,6 +597,21 @@ impl RedbStorage {
         }
         self.write_batch(|batch| {
             for path in iter {
+                batch.mark_hash_unverified(ck, path)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn mark_hashes_unverified_slice(
+        &self,
+        entries: &[(CheckoutId, CanonicalPath)],
+    ) -> Result<(), RedbStoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.write_batch(|batch| {
+            for (ck, path) in entries {
                 batch.mark_hash_unverified(ck, path)?;
             }
             Ok(())
@@ -568,26 +701,27 @@ impl RedbStorage {
         })
     }
 
-    /// Clear multiple exact or prefix entries in `UNVERIFIED_HASHES` across
-    /// one or more checkouts (`bool` = `is_prefix`).
+    /// Clear multiple typed exact or prefix entries in `UNVERIFIED_HASHES`
+    /// across one or more checkouts.
     /// Checks all targets in a single read transaction and short-circuits with
     /// zero write transactions when none are currently unverified; otherwise
     /// clears all targets in a single write transaction.
-    pub fn clear_hashes_unverified_multi(
+    pub fn clear_hashes_unverified_ops(
         &self,
-        clears: &[(CheckoutId, CanonicalPath, bool)],
+        ops: &[UnverifiedClearOp],
     ) -> Result<(), RedbStoreError> {
-        if clears.is_empty() {
+        if ops.is_empty() {
             return Ok(());
         }
         let has_any = {
             let read = self.begin_read()?;
             let mut found = false;
-            for (ck, path, is_prefix) in clears {
-                let hit = if *is_prefix {
-                    !read.range_unverified_hashes(ck, path)?.is_empty()
-                } else {
-                    read.is_hash_unverified(ck, path)?
+            for op in ops {
+                let hit = match op {
+                    UnverifiedClearOp::Exact { ck, path } => read.is_hash_unverified(ck, path)?,
+                    UnverifiedClearOp::Prefix { ck, prefix } => {
+                        !read.range_unverified_hashes(ck, prefix)?.is_empty()
+                    }
                 };
                 if hit {
                     found = true;
@@ -600,11 +734,12 @@ impl RedbStorage {
             return Ok(());
         }
         self.write_batch(|batch| {
-            for (ck, path, is_prefix) in clears {
-                if *is_prefix {
-                    batch.clear_hash_unverified_prefix(ck, path)?;
-                } else {
-                    batch.clear_hash_unverified(ck, path)?;
+            for op in ops {
+                match op {
+                    UnverifiedClearOp::Exact { ck, path } => batch.clear_hash_unverified(ck, path)?,
+                    UnverifiedClearOp::Prefix { ck, prefix } => {
+                        batch.clear_hash_unverified_prefix(ck, prefix)?;
+                    }
                 }
             }
             Ok(())
@@ -1159,6 +1294,8 @@ type BytesReadTable = redb::ReadOnlyTable<&'static [u8], &'static [u8]>;
 pub struct RedbReadTxn {
     txn: redb::ReadTransaction,
     saw_legacy_meta: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
+    range_meta_calls: Arc<AtomicUsize>,
     meta: OnceCell<BytesReadTable>,
     dir_nodes: OnceCell<BytesReadTable>,
     children: OnceCell<BytesReadTable>,
@@ -1167,10 +1304,16 @@ pub struct RedbReadTxn {
 }
 
 impl RedbReadTxn {
-    fn new(txn: redb::ReadTransaction, saw_legacy_meta: Arc<AtomicBool>) -> Self {
+    fn new(
+        txn: redb::ReadTransaction,
+        saw_legacy_meta: Arc<AtomicBool>,
+        #[cfg(any(test, feature = "test-support"))] range_meta_calls: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             txn,
             saw_legacy_meta,
+            #[cfg(any(test, feature = "test-support"))]
+            range_meta_calls,
             meta: OnceCell::new(),
             dir_nodes: OnceCell::new(),
             children: OnceCell::new(),
@@ -1295,6 +1438,8 @@ impl RedbReadTxn {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, RedbStoreError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.range_meta_calls.fetch_add(1, Ordering::Relaxed);
         collect_prefix(self.meta_table()?, ck, prefix, |bytes| {
             decode_meta_with_flag(bytes, Some(&self.saw_legacy_meta))
         })
@@ -4452,9 +4597,15 @@ mod prefix_keys {
             )
             .unwrap();
         store
-            .clear_hashes_unverified_multi(&[
-                (ck.clone(), p("/src/a.txt"), false),
-                (ck.clone(), p("/src"), true),
+            .clear_hashes_unverified_ops(&[
+                UnverifiedClearOp::Exact {
+                    ck: ck.clone(),
+                    path: p("/src/a.txt"),
+                },
+                UnverifiedClearOp::Prefix {
+                    ck: ck.clone(),
+                    prefix: p("/src"),
+                },
             ])
             .unwrap();
         store.clear_hash_unverified_checkout(&ck).unwrap();
@@ -4469,12 +4620,12 @@ mod prefix_keys {
     }
 
     #[test]
-    fn clear_hashes_unverified_batch_and_multi_short_circuit_and_batch_writes() {
+    fn clear_hashes_unverified_batch_and_ops_short_circuit_and_batch_writes() {
         let store = RedbStorage::in_memory().unwrap();
         let ck1 = CheckoutId::new("ck1");
         let ck2 = CheckoutId::new("ck2");
 
-        // Clean store: empty and non-empty batch/multi calls open ZERO write transactions.
+        // Clean store: empty and non-empty batch/ops calls open ZERO write transactions.
         store.reset_write_txn_count();
         store.clear_hashes_unverified_batch(&ck1, &[]).unwrap();
         store
@@ -4486,11 +4637,17 @@ mod prefix_keys {
                 ],
             )
             .unwrap();
-        store.clear_hashes_unverified_multi(&[]).unwrap();
+        store.clear_hashes_unverified_ops(&[]).unwrap();
         store
-            .clear_hashes_unverified_multi(&[
-                (ck1.clone(), p("/src/a.txt"), false),
-                (ck2.clone(), p("/docs"), true),
+            .clear_hashes_unverified_ops(&[
+                UnverifiedClearOp::Exact {
+                    ck: ck1.clone(),
+                    path: p("/src/a.txt"),
+                },
+                UnverifiedClearOp::Prefix {
+                    ck: ck2.clone(),
+                    prefix: p("/docs"),
+                },
             ])
             .unwrap();
         assert_eq!(store.write_txn_count(), 0);
@@ -4540,20 +4697,28 @@ mod prefix_keys {
 
         // Mark entries across ck1 and ck2, then clear across both in ONE write transaction.
         store
-            .mark_hashes_unverified_multi([
+            .mark_hashes_unverified_slice(&[
                 (ck2.clone(), p("/docs/x.md")),
                 (ck2.clone(), p("/docs/nested/y.md")),
                 (ck2.clone(), p("/other/z.md")),
             ])
             .unwrap();
         store.reset_write_txn_count();
-        store
-            .clear_hashes_unverified_multi(&[
-                (ck1.clone(), p("/src/keep.txt"), false),
-                (ck1.clone(), p("/src2"), true),
-                (ck2.clone(), p("/docs"), true),
-            ])
-            .unwrap();
+        let ops = [
+            UnverifiedClearOp::Exact {
+                ck: ck1.clone(),
+                path: p("/src/keep.txt"),
+            },
+            UnverifiedClearOp::Prefix {
+                ck: ck1.clone(),
+                prefix: p("/src2"),
+            },
+            UnverifiedClearOp::Prefix {
+                ck: ck2.clone(),
+                prefix: p("/docs"),
+            },
+        ];
+        store.clear_hashes_unverified_ops(&ops).unwrap();
         assert_eq!(store.write_txn_count(), 1);
         assert!(store.list_unverified_hashes(&ck1).unwrap().is_empty());
         assert_eq!(
@@ -4563,17 +4728,121 @@ mod prefix_keys {
 
         // Repeating the same multi-checkout clear when already clean opens ZERO write transactions.
         store.reset_write_txn_count();
-        store
-            .clear_hashes_unverified_multi(&[
-                (ck1.clone(), p("/src/keep.txt"), false),
-                (ck1.clone(), p("/src2"), true),
-                (ck2.clone(), p("/docs"), true),
-            ])
-            .unwrap();
+        store.clear_hashes_unverified_ops(&ops).unwrap();
         assert_eq!(store.write_txn_count(), 0);
         assert_eq!(
             store.list_unverified_hashes(&ck2).unwrap(),
             vec![p("/other/z.md")]
         );
+    }
+
+    #[test]
+    fn verification_batch_preserves_uncommitted_ops_and_clears_only_on_success() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck1 = CheckoutId::new("ck1");
+        let ck2 = CheckoutId::new("ck2");
+
+        // Verify range_meta_calls counter tracks both RedbStorage::range_meta and RedbReadTxn::range_meta.
+        store.reset_range_meta_calls();
+        assert_eq!(store.range_meta_calls(), 0);
+        let _ = store.range_meta(&ck1, &p("/src")).unwrap();
+        assert_eq!(store.range_meta_calls(), 1);
+        {
+            let read_txn = store.begin_read().unwrap();
+            let _ = read_txn.range_meta(&ck1, &p("/src")).unwrap();
+        }
+        assert_eq!(store.range_meta_calls(), 2);
+        store.reset_range_meta_calls();
+        assert_eq!(store.range_meta_calls(), 0);
+
+        // 1. Clean store: zero-write short-circuit on empty and clean clears.
+        let mut batch = VerificationBatch::default();
+        assert!(!batch.has_marks());
+        assert!(!batch.has_clears());
+        assert_eq!(batch.marks_len(), 0);
+        assert_eq!(batch.clears_len(), 0);
+
+        store.reset_write_txn_count();
+        batch.commit_marks(&store).unwrap();
+        batch.commit_clears(&store).unwrap();
+        assert_eq!(store.write_txn_count(), 0);
+
+        batch.clear_exact(ck1.clone(), p("/src/clean.txt"));
+        batch.clear_prefix(ck1.clone(), p("/src/clean_dir"));
+        batch.clear_for_meta(ck2.clone(), p("/docs/dir"), true);
+        batch.clear_for_meta(ck2.clone(), p("/docs/file"), false);
+        assert!(batch.has_clears());
+        assert_eq!(batch.clears_len(), 4);
+        batch.commit_clears(&store).unwrap();
+        assert_eq!(store.write_txn_count(), 0);
+        assert!(!batch.has_clears());
+        assert_eq!(batch.clears_len(), 0);
+
+        // 2. Marking cancels conflicting pending exact and prefix clears in the same batch,
+        //    and uncommitted entries stay buffered until commit returns Ok(()).
+        batch.clear_exact(ck1.clone(), p("/src/a.txt"));
+        batch.clear_prefix(ck1.clone(), p("/src/dir"));
+        batch.clear_exact(ck1.clone(), p("/src/unrelated.txt"));
+        batch.mark(ck1.clone(), p("/src/a.txt"));
+        batch.mark(ck1.clone(), p("/src/dir/child.txt"));
+        batch.extend_marks([
+            (ck1.clone(), p("/src/keep.txt")),
+            (ck2.clone(), p("/docs/sub/d.txt")),
+            (ck2.clone(), p("/docs/other.txt")),
+        ]);
+        assert!(batch.has_marks());
+        assert_eq!(batch.marks_len(), 5);
+        // Only the unrelated clear survives after conflicting exact/prefix clears are cancelled.
+        assert!(batch.has_clears());
+        assert_eq!(batch.clears_len(), 1);
+        // Nothing persisted before commit_marks runs.
+        assert!(store.list_unverified_hashes(&ck1).unwrap().is_empty());
+        assert!(store.list_unverified_hashes(&ck2).unwrap().is_empty());
+
+        // Committing marks uses ONE write txn and clears only marks, leaving pending clears intact.
+        store.reset_write_txn_count();
+        batch.commit_marks(&store).unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert!(!batch.has_marks());
+        assert_eq!(batch.marks_len(), 0);
+        assert!(batch.has_clears());
+        assert_eq!(batch.clears_len(), 1);
+        assert_eq!(
+            store.list_unverified_hashes(&ck1).unwrap(),
+            vec![p("/src/a.txt"), p("/src/dir/child.txt"), p("/src/keep.txt")]
+        );
+        assert_eq!(
+            store.list_unverified_hashes(&ck2).unwrap(),
+            vec![p("/docs/other.txt"), p("/docs/sub/d.txt")]
+        );
+
+        // 3. Single-write batch clear with clear_for_meta(is_dir=true -> Exact, is_dir=false -> Prefix).
+        //    First verify clear_for_meta(dir, true) does NOT clear descendants under /docs/sub.
+        batch.clear_for_meta(ck2.clone(), p("/docs"), true);
+        batch.clear_for_meta(ck1.clone(), p("/src/dir"), false);
+        batch.clear_exact(ck1.clone(), p("/src/a.txt"));
+        assert_eq!(batch.clears_len(), 4);
+
+        store.reset_write_txn_count();
+        batch.commit_clears(&store).unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert!(!batch.has_clears());
+        assert_eq!(batch.clears_len(), 0);
+        assert_eq!(
+            store.list_unverified_hashes(&ck1).unwrap(),
+            vec![p("/src/keep.txt")]
+        );
+        // Exact clear on `/docs` must leave `/docs/other.txt` and `/docs/sub/d.txt` marked.
+        assert_eq!(
+            store.list_unverified_hashes(&ck2).unwrap(),
+            vec![p("/docs/other.txt"), p("/docs/sub/d.txt")]
+        );
+
+        // Prefix clear on `/docs` clears both `/docs/other.txt` and `/docs/sub/d.txt` in 1 txn.
+        batch.clear_for_meta(ck2.clone(), p("/docs"), false);
+        store.reset_write_txn_count();
+        batch.commit_clears(&store).unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert!(store.list_unverified_hashes(&ck2).unwrap().is_empty());
     }
 }

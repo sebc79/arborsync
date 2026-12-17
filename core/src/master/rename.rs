@@ -10,9 +10,8 @@ use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, VerificationBatch};
 
-use super::local::MasterUnverifiedBatch;
 use super::roster::{InterestKey, Origin};
 use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
 
@@ -454,7 +453,8 @@ impl Master {
         &mut self,
         from: CanonicalPath,
         to: CanonicalPath,
-        unverified: &mut MasterUnverifiedBatch,
+        pre_marked: &HashSet<CanonicalPath>,
+        unverified: &mut VerificationBatch,
     ) -> Result<HashPlan, MasterError> {
         let from_reserved = from.has_reserved_root_name();
         let to_reserved = to.has_reserved_root_name();
@@ -478,8 +478,13 @@ impl Master {
             }
             return self.rediscover_rename_paths([to], unverified);
         }
+        let from_cache_hint = if pre_marked.contains(&from) {
+            from_indexed.meta()
+        } else {
+            from_indexed.cache_hint()
+        };
         let host_to = canonical_to_host(&self.central_root, &to);
-        let found = match meta::collect_for_rescan_status(&host_to, from_indexed.cache_hint())
+        let found = match meta::collect_for_rescan_status(&host_to, from_cache_hint)
             .map_err(MasterError::io(&host_to))?
         {
             meta::Collected::Present(found) => found,
@@ -487,7 +492,7 @@ impl Master {
                 return self.rediscover_rename_paths([from, to], unverified);
             }
             meta::Collected::Skipped => {
-                unverified.push_mark(to);
+                unverified.mark(CheckoutId::master(), to);
                 return Ok(HashPlan::default());
             }
         };
@@ -495,7 +500,7 @@ impl Master {
         let same_content =
             found.kind() == from_previous.kind() && found.content() == from_previous.content();
         let dir_matches = if from_present && found.is_dir() {
-            found == from_previous && self.dir_index_matches_disk(&from, &host_to)?
+            found == from_previous && self.dir_index_matches_disk(&from, &host_to, pre_marked)?
         } else {
             true
         };
@@ -516,7 +521,7 @@ impl Master {
     fn rediscover_rename_paths(
         &mut self,
         paths: impl IntoIterator<Item = CanonicalPath>,
-        unverified: &mut MasterUnverifiedBatch,
+        unverified: &mut VerificationBatch,
     ) -> Result<HashPlan, MasterError> {
         let mut plan = HashPlan::default();
         for path in paths {
@@ -537,6 +542,7 @@ impl Master {
         &self,
         from: &CanonicalPath,
         to_host: &Path,
+        pre_marked: &HashSet<CanonicalPath>,
     ) -> Result<bool, MasterError> {
         let indexed = self
             .store
@@ -546,7 +552,7 @@ impl Master {
             if &entry_path == from {
                 continue;
             }
-            if self.is_unresolved(&entry_path)? {
+            if !pre_marked.contains(&entry_path) && self.is_unresolved(&entry_path)? {
                 return Ok(false);
             }
             let rel = strip_central(from, &entry_path)?;

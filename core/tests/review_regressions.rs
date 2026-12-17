@@ -13782,10 +13782,10 @@ fn forced_subtree_rename_and_unchanged_rehash_batch_redb_transactions() {
             FILE_COUNT,
             "master plan_local(Renamed) must queue forced rehash for all 50 moved files"
         );
-        assert_eq!(
-            store.write_txn_count(),
-            1,
-            "master plan_local(Renamed) must use 1 write txn (atomic rename + 50 markers + forced rediscovery)"
+        assert!(
+            store.write_txn_count() <= 2,
+            "master plan_local(Renamed) must use <= 2 write txns (Stage 2 pre-marks + atomic rename/50 destination markers), got {}",
+            store.write_txn_count()
         );
 
         let dones: Vec<_> = plan
@@ -14342,6 +14342,206 @@ fn slave_batch_64_same_stat_changed_files_uses_single_marker_transaction() {
                 .unwrap()
                 .content_hash(),
             hash_bytes(body.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn master_bad_first() {
+    use std::os::unix::fs::symlink;
+
+    use arborsync_core::{
+        config::LoadedMaster,
+        master::Master,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let store = RedbStorage::in_memory().unwrap();
+    let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+    let central = s.central_root();
+
+    s.tree(&central).file("src/z/x", b"old");
+    m.note_local(LocalEvent::Changed(p("/src/z/x"))).unwrap();
+    assert_eq!(
+        m.meta(&p("/src/z/x"))
+            .unwrap()
+            .expect("/src/z/x indexed")
+            .content_hash(),
+        hash_bytes(b"old")
+    );
+
+    let f = central.join("src/z/x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+    fs::write(&f, b"new").unwrap();
+    filetime::set_file_mtime(&f, orig_mtime).unwrap();
+
+    // Symlink loop `a -> a` ensures `/src/a/y` (lexicographically BEFORE `/src/z/x`
+    // at the same depth) fails with ELOOP BEFORE Stage 3 inspects `/src/z/x`.
+    symlink("a", central.join("src/a")).unwrap();
+    let err = m.plan_local_batch([
+        LocalEvent::Changed(p("/src/a/y")),
+        LocalEvent::Changed(p("/src/z/x")),
+    ]);
+    assert!(
+        err.is_err(),
+        "batch with leading ELOOP path `/src/a/y` must fail: {err:?}"
+    );
+    assert!(
+        store
+            .is_hash_unverified(&CheckoutId::master(), &p("/src/z/x"))
+            .unwrap(),
+        "Stage 2 must durably mark `/src/z/x` in UNVERIFIED_HASHES before Stage 3 hits ELOOP on `/src/a/y`"
+    );
+
+    fs::remove_file(central.join("src/a")).unwrap();
+    m.rescan().unwrap();
+    assert_eq!(
+        m.meta(&p("/src/z/x"))
+            .unwrap()
+            .expect("/src/z/x indexed after rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "rescan after removing symlink loop must commit same-stat `new` content"
+    );
+    assert!(
+        !store
+            .is_hash_unverified(&CheckoutId::master(), &p("/src/z/x"))
+            .unwrap(),
+        "/src/z/x unverified marker must clear after verified rescan commit"
+    );
+}
+
+#[test]
+fn master_bad_first_before_rename_retains_rename_verification() {
+    use std::os::unix::fs::symlink;
+
+    use arborsync_core::{
+        config::LoadedMaster,
+        master::Master,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    // Case 1: failing `Changed("/src/a/y")` paired with `Renamed { from: "/src/z/x", to: "/src/z/y" }`
+    // with same-stat edit `old -> new` on `/src/z/y`.
+    {
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+        let store = RedbStorage::in_memory().unwrap();
+        let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+        let central = s.central_root();
+
+        s.tree(&central).file("src/z/x", b"old");
+        s.tree(&central).file("src/z/y", b"old");
+        m.note_local(LocalEvent::Changed(p("/src/z"))).unwrap();
+
+        let y = central.join("src/z/y");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&y).unwrap());
+        fs::rename(central.join("src/z/x"), &y).unwrap();
+        fs::write(&y, b"new").unwrap();
+        filetime::set_file_mtime(&y, orig_mtime).unwrap();
+
+        symlink("a", central.join("src/a")).unwrap();
+        let err = m.plan_local_batch([
+            LocalEvent::Changed(p("/src/a/y")),
+            LocalEvent::Renamed {
+                from: p("/src/z/x"),
+                to: p("/src/z/y"),
+            },
+        ]);
+        assert!(
+            err.is_err(),
+            "batch with failing Changed(/src/a/y) must fail: {err:?}"
+        );
+        assert!(
+            store
+                .is_hash_unverified(&CheckoutId::master(), &p("/src/z/y"))
+                .unwrap(),
+            "destination `/src/z/y` must remain durably marked unverified on batch error"
+        );
+
+        fs::remove_file(central.join("src/a")).unwrap();
+        m.rescan().unwrap();
+        assert_eq!(
+            m.meta(&p("/src/z/y"))
+                .unwrap()
+                .expect("/src/z/y indexed after rescan")
+                .content_hash(),
+            hash_bytes(b"new"),
+            "rescan must commit same-stat `new` content at rename destination `/src/z/y`"
+        );
+        assert_eq!(m.meta(&p("/src/z/x")).unwrap(), None);
+        assert!(
+            store
+                .list_unverified_hashes(&CheckoutId::master())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // Case 2: failing leading `Renamed { from: "/src/a/y", to: "/src/a/y2" }` BEFORE
+    // directory `Renamed { from: "/src/z/a", to: "/src/z/b" }` with same-stat edit on
+    // `/src/z/b/file`, so Stage 3 fails before the second rename is ever inspected.
+    {
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+        let store = RedbStorage::in_memory().unwrap();
+        let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+        let central = s.central_root();
+
+        s.tree(&central).file("src/z/a/file", b"old");
+        s.tree(&central).file("src/z/b/file", b"old");
+        m.note_local(LocalEvent::Changed(p("/src/z"))).unwrap();
+
+        let dst_file = central.join("src/z/b/file");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&dst_file).unwrap());
+        fs::remove_dir_all(central.join("src/z/b")).unwrap();
+        fs::rename(central.join("src/z/a"), central.join("src/z/b")).unwrap();
+        fs::write(&dst_file, b"new").unwrap();
+        filetime::set_file_mtime(&dst_file, orig_mtime).unwrap();
+
+        symlink("a", central.join("src/a")).unwrap();
+        let err = m.plan_local_batch([
+            LocalEvent::Renamed {
+                from: p("/src/a/y"),
+                to: p("/src/a/y2"),
+            },
+            LocalEvent::Renamed {
+                from: p("/src/z/a"),
+                to: p("/src/z/b"),
+            },
+        ]);
+        assert!(
+            err.is_err(),
+            "batch with leading ELOOP rename must fail before inspecting second rename: {err:?}"
+        );
+        assert!(
+            store
+                .is_hash_unverified(&CheckoutId::master(), &p("/src/z/b/file"))
+                .unwrap(),
+            "Stage 2 must durably mark `/src/z/b/file` before Stage 3 fails on leading rename"
+        );
+
+        fs::remove_file(central.join("src/a")).unwrap();
+        m.rescan().unwrap();
+        assert_eq!(
+            m.meta(&p("/src/z/b/file"))
+                .unwrap()
+                .expect("/src/z/b/file indexed after rescan")
+                .content_hash(),
+            hash_bytes(b"new"),
+            "rescan must commit same-stat `new` content at `/src/z/b/file`"
+        );
+        assert_eq!(m.meta(&p("/src/z/a")).unwrap(), None);
+        assert!(
+            store
+                .list_unverified_hashes(&CheckoutId::master())
+                .unwrap()
+                .is_empty()
         );
     }
 }

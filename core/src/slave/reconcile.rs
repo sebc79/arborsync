@@ -15,7 +15,7 @@ use crate::path::{
 };
 use crate::protocol::ProtocolMessage;
 use crate::rules::{TreeAuthority, WalkAction, decide_under};
-use crate::storage::{CheckoutId, IndexedMeta, UnverifiedClear};
+use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
 
 use super::operations::LockKind;
 use super::outbound::DirtyMode;
@@ -637,8 +637,7 @@ impl Slave {
     ) -> Result<HashPlan, SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
         let mut plan = HashPlan::default();
-        let mut to_mark: Vec<CanonicalPath> = Vec::new();
-        let mut to_clear: Vec<(CanonicalPath, bool)> = Vec::new();
+        let mut unverified = VerificationBatch::default();
         let res = (|| -> Result<(), SlaveError> {
             for row in newly {
                 match row {
@@ -692,9 +691,9 @@ impl Slave {
                             self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
                         if !index_updated {
                             if found.is_dir() {
-                                to_clear.push((path.clone(), false));
+                                unverified.clear_exact(ck.clone(), path.clone());
                             } else if found.is_symlink() {
-                                to_clear.push((path.clone(), true));
+                                unverified.clear_prefix(ck.clone(), path.clone());
                             }
                         }
                         if index_updated {
@@ -726,32 +725,21 @@ impl Slave {
                         plan.append(self.enqueue_hash(need));
                     }
                     Walked::Skipped(path) => {
-                        to_mark.push(path);
+                        unverified.mark(ck.clone(), path);
                     }
                 }
             }
-            self.store
-                .mark_hashes_unverified(&ck, to_mark.iter())
+            unverified
+                .commit_marks(&self.store)
                 .map_err(SlaveError::index)?;
-            to_mark.clear();
-            let clears: Vec<UnverifiedClear<'_>> = to_clear
-                .iter()
-                .map(|(path, is_prefix)| {
-                    if *is_prefix {
-                        UnverifiedClear::Prefix(path)
-                    } else {
-                        UnverifiedClear::Exact(path)
-                    }
-                })
-                .collect();
-            self.store
-                .clear_hashes_unverified_batch(&ck, &clears)
+            unverified
+                .commit_clears(&self.store)
                 .map_err(SlaveError::index)?;
             Ok(())
         })();
         if let Err(err) = res {
-            if !to_mark.is_empty() {
-                if let Err(mark_err) = self.store.mark_hashes_unverified(&ck, to_mark.iter()) {
+            if unverified.has_marks() {
+                if let Err(mark_err) = unverified.commit_marks(&self.store) {
                     log::warn!("persist skipped hashes on absorb_walked error: {mark_err}");
                 }
             }
