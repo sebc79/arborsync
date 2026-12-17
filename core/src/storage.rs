@@ -2492,6 +2492,14 @@ impl RedbStorage {
         if generation == 0 || settled_seq == 0 {
             return Ok(0);
         }
+        if !self.begin_read()?.has_committed_operations_up_to(
+            slave_id,
+            checkout_id,
+            generation,
+            settled_seq,
+        )? {
+            return Ok(0);
+        }
         self.write_batch(|batch| {
             batch.reclaim_committed_operations(slave_id, checkout_id, generation, settled_seq)
         })
@@ -2506,8 +2514,64 @@ impl RedbStorage {
         if active_generation == 0 {
             return Ok(0);
         }
+        if !self.begin_read()?.has_stale_operation_generations(
+            slave_id,
+            checkout_id,
+            active_generation,
+        )? {
+            return Ok(0);
+        }
         self.write_batch(|batch| {
             batch.reclaim_stale_operation_generations(slave_id, checkout_id, active_generation)
+        })
+    }
+
+    /// Reclaim acknowledged entries (`seq <= settled_seq`) and any abandoned
+    /// generations (`gen != active_generation`) for `(slave_id, checkout_id)`
+    /// on subscribe, short-circuiting with zero write transactions when no
+    /// matching rows exist in `COMMITTED_OPERATIONS`.
+    pub fn reclaim_operations_for_subscribe(
+        &self,
+        slave_id: &str,
+        checkout_id: &str,
+        active_generation: u64,
+        settled_seq: u64,
+    ) -> Result<usize, RedbStoreError> {
+        if active_generation == 0 {
+            return Ok(0);
+        }
+        let read = self.begin_read()?;
+        let has_ack = settled_seq != 0
+            && read.has_committed_operations_up_to(
+                slave_id,
+                checkout_id,
+                active_generation,
+                settled_seq,
+            )?;
+        let has_stale =
+            read.has_stale_operation_generations(slave_id, checkout_id, active_generation)?;
+        drop(read);
+        if !has_ack && !has_stale {
+            return Ok(0);
+        }
+        self.write_batch(|batch| {
+            let mut removed = 0usize;
+            if has_ack {
+                removed += batch.reclaim_committed_operations(
+                    slave_id,
+                    checkout_id,
+                    active_generation,
+                    settled_seq,
+                )?;
+            }
+            if has_stale {
+                removed += batch.reclaim_stale_operation_generations(
+                    slave_id,
+                    checkout_id,
+                    active_generation,
+                )?;
+            }
+            Ok(removed)
         })
     }
 
@@ -2920,6 +2984,62 @@ impl RedbReadTxn {
             .get(key.as_slice())?
             .map(|guard| decode_committed_op(guard.value()))
             .transpose()
+    }
+
+    pub fn has_committed_operations_up_to(
+        &self,
+        slave_id: &str,
+        checkout_id: &str,
+        generation: u64,
+        settled_seq: u64,
+    ) -> Result<bool, RedbStoreError> {
+        if generation == 0 || settled_seq == 0 {
+            return Ok(false);
+        }
+        let Some(table) = self.committed_operations_table()? else {
+            return Ok(false);
+        };
+        let start = committed_op_bound(slave_id, checkout_id, generation, 0);
+        let end = committed_op_bound(slave_id, checkout_id, generation, settled_seq);
+        let mut range = table.range(start.as_slice()..=end.as_slice())?;
+        Ok(range.next().transpose()?.is_some())
+    }
+
+    pub fn has_stale_operation_generations(
+        &self,
+        slave_id: &str,
+        checkout_id: &str,
+        active_generation: u64,
+    ) -> Result<bool, RedbStoreError> {
+        if active_generation == 0 {
+            return Ok(false);
+        }
+        let Some(table) = self.committed_operations_table()? else {
+            return Ok(false);
+        };
+        let lo_start = committed_op_bound(slave_id, checkout_id, 0, 0);
+        let lo_end = committed_op_bound(slave_id, checkout_id, active_generation - 1, u64::MAX);
+        if table
+            .range(lo_start.as_slice()..=lo_end.as_slice())?
+            .next()
+            .transpose()?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if active_generation < u64::MAX {
+            let hi_start = committed_op_bound(slave_id, checkout_id, active_generation + 1, 0);
+            let hi_end = committed_op_bound(slave_id, checkout_id, u64::MAX, u64::MAX);
+            if table
+                .range(hi_start.as_slice()..=hi_end.as_slice())?
+                .next()
+                .transpose()?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn count_committed_operations(
@@ -3449,6 +3569,26 @@ impl<'txn> RedbWriteBatch<'txn> {
             path,
             decode_pending_outbound,
         )
+    }
+
+    pub fn list_pending_outbound(
+        &mut self,
+        ck: &CheckoutId,
+    ) -> Result<Vec<(CanonicalPath, DurableOutboundOp)>, RedbStoreError> {
+        let start = checkout_bound(ck, 0);
+        let end = checkout_bound(ck, 1);
+        let mut out = Vec::new();
+        for item in self
+            .pending_outbound_table()?
+            .range(start.as_slice()..end.as_slice())?
+        {
+            let (key, value) = item?;
+            let Some(path) = path_from_key(ck, key.value()) else {
+                continue;
+            };
+            out.push((path, decode_pending_outbound(value.value())?));
+        }
+        Ok(out)
     }
 
     pub fn range_pending_outbound(

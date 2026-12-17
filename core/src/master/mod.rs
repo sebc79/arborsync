@@ -589,7 +589,26 @@ impl Master {
                 root,
                 rescan_complete,
             ),
-            ProtocolMessage::OpWatermark { .. } => Ok(MasterStep::Reply(Reply::Quiet)),
+            ProtocolMessage::OpWatermark {
+                checkout_id,
+                generation,
+                settled_seq,
+            } => {
+                if generation != 0 && settled_seq != 0 {
+                    let checkout = CheckoutName::new(&checkout_id);
+                    if let Ok(session) = self.live_checkout(&peer, &checkout) {
+                        self.store
+                            .reclaim_committed_operations(
+                                session.slave.as_str(),
+                                checkout.as_str(),
+                                generation,
+                                settled_seq,
+                            )
+                            .map_err(MasterError::index)?;
+                    }
+                }
+                Ok(MasterStep::Reply(Reply::Quiet))
+            }
             other => Ok(MasterStep::Reply(Reply::Send(ProtocolMessage::error(
                 "unsupported",
                 format!("{other:?}"),

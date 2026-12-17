@@ -719,6 +719,11 @@ async fn session(
                     sending: outbound.sending.len(),
                     work_depth,
                 };
+                if let Ok(wms) = slave.call(|s| s.flush_op_watermarks()).await {
+                    if !wms.is_empty() {
+                        outbound.enqueue(wms)?;
+                    }
+                }
                 let _ = emit_slave_status(slave, link).await;
             }
         }

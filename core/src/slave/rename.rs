@@ -10,11 +10,11 @@ use crate::meta::{self, FileMetadata, Observation, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
 use crate::protocol::{OperationId, ProtocolMessage, TransferFailure, TransferId};
 use crate::storage::{
-    DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDelete,
-    PendingDeleteSpec, PendingRename, SubtreeFallback,
+    DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDeleteSpec,
+    PendingRename,
 };
 
-use super::local::{DeferredIndexOp, DeferredJournalOp, PlannedBatch, build_pending_delete_spec};
+use super::local::{DeferredIndexOp, PlannedBatch, build_pending_delete_spec};
 use super::operations::DirCasBasis;
 use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
@@ -285,8 +285,7 @@ impl Slave {
         to: CanonicalPath,
         from_basis: FileNode,
         from_dir_mode: Option<u32>,
-        live_to: FileMetadata,
-        replay_to_node: Option<FileNode>,
+        to_new: FileMetadata,
         batch: &mut PlannedBatch,
     ) {
         let from_dir = from_dir_mode.map(|mode| {
@@ -296,7 +295,7 @@ impl Slave {
                     mode,
                     retried: false,
                 },
-                live_to.clone(),
+                to_new.clone(),
             )
         });
         let transfer_id = self.alloc_transfer_id();
@@ -306,8 +305,7 @@ impl Slave {
             checkout_id,
             from.clone(),
             to.clone(),
-            file_node(&live_to),
-            replay_to_node,
+            file_node(&to_new),
             from_dir,
         );
         batch.push_claim(claim_id);
@@ -318,101 +316,55 @@ impl Slave {
             from,
             to,
             from_basis,
-            to_new: live_to,
+            to_new,
         });
     }
 
-    /// Revalidate a durable [`PendingRename`] against uncached live disk state
-    /// and either:
-    /// - replay it via [`Self::emit_rename_into`] with mandatory transactional
-    ///   destination certification (`DeferredIndexOp::CertifySubtree`),
-    /// - degrade it atomically into a [`PendingDelete`] + `FORCED_SUBTREE` on
-    ///   `to` when `from` is still absent but `to` diverged, or
-    /// - cancel it and force rediscovery of `[from, to]` when `from` reappeared.
+    /// Replay a durable [`PendingRename`] with its exact immutable wire payload
+    /// BEFORE evaluating any local post-rename divergence, so Master
+    /// authoritatively resolves whether `op_id` already committed.
     ///
-    /// Returns `true` iff unblocked dirty rediscovery paths were scheduled.
+    /// Always attaches mandatory post-settlement `FORCED_SUBTREE` rediscovery
+    /// on `to` via [`DeferredIndexOp::CertifySubtree`] (and schedules
+    /// `FORCED_SUBTREE` on `from` if `from` has reappeared on disk, blocked
+    /// behind the `Rename` claim until settlement).
     pub(super) fn replay_pending_rename_into(
         &mut self,
         checkout_id: &str,
         pending: PendingRename,
-        valid_deletes: &mut Vec<PendingDelete>,
         batch: &mut PlannedBatch,
-    ) -> Result<bool, SlaveError> {
+    ) -> Result<(), SlaveError> {
         let (ck, central) = self.checkout_id_central(checkout_id)?;
         let from = pending.from().clone();
         let to = pending.to().clone();
+        let to_new = pending.to_payload().to_wire_metadata();
+        let is_dir = to_new.is_dir();
+        let is_file = to_new.is_file();
         let from_host = self.host_for(checkout_id, &from)?;
-        let to_host = self.host_for(checkout_id, &to)?;
         let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
-        let to_collected =
-            meta::collect_for_rescan_status(&to_host, None).map_err(SlaveError::io(&to_host))?;
 
-        if !from_present {
-            if let meta::Collected::Present(live) = to_collected {
-                if pending.evidence().matches_live(&live) {
-                    let is_file = live.is_file();
-                    let needs_certify = live.is_dir() || is_file;
-                    self.emit_rename_into(
-                        checkout_id,
-                        pending.op_id(),
-                        from,
-                        to.clone(),
-                        pending.from_basis(),
-                        pending.from_dir_mode(),
-                        live,
-                        Some(pending.expected_to_node()),
-                        batch,
-                    );
-                    if needs_certify {
-                        batch.push_deferred_index(DeferredIndexOp::CertifySubtree {
-                            checkout_id: checkout_id.into(),
-                            ck,
-                            path: to,
-                            central,
-                            is_file,
-                        });
-                    }
-                    return Ok(false);
-                }
-            } else if matches!(to_collected, meta::Collected::Skipped) {
-                self.mark_unresolved(checkout_id, &to)?;
-            }
-            batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::CancelExact {
-                ck: ck.clone(),
-                path: from.clone(),
-            }));
-            match pending.fallback() {
-                SubtreeFallback::Complete(specs) => {
-                    for spec in specs {
-                        let op_id = self.alloc_op_id(checkout_id)?;
-                        let del = PendingDelete::new(op_id, spec.path().clone(), spec.basis())
-                            .expect("alloc_op_id returns non-zero OperationId");
-                        batch.push_deferred_index(DeferredIndexOp::Journal(
-                            DeferredJournalOp::Put {
-                                ck: ck.clone(),
-                                op: DurableOutboundOp::Delete(del.clone()),
-                            },
-                        ));
-                        valid_deletes.push(del);
-                    }
-                    self.schedule_rename_rediscovery(checkout_id, [to]);
-                }
-                SubtreeFallback::RequiresReconciliation => {
-                    self.schedule_rename_rediscovery(checkout_id, [from, to]);
-                }
-            }
-            return Ok(true);
-        }
-
-        if matches!(to_collected, meta::Collected::Skipped) {
-            self.mark_unresolved(checkout_id, &to)?;
-        }
-        batch.push_deferred_index(DeferredIndexOp::Journal(DeferredJournalOp::CancelExact {
+        self.emit_rename_into(
+            checkout_id,
+            pending.op_id(),
+            from.clone(),
+            to.clone(),
+            pending.from_basis(),
+            pending.from_dir_mode(),
+            to_new,
+            batch,
+        );
+        batch.push_deferred_index(DeferredIndexOp::CertifySubtree {
+            checkout_id: checkout_id.into(),
             ck,
-            path: from.clone(),
-        }));
-        self.schedule_rename_rediscovery(checkout_id, [from, to]);
-        Ok(true)
+            path: to,
+            central,
+            is_dir,
+            is_file,
+        });
+        if from_present {
+            self.schedule_rename_rediscovery(checkout_id, [from]);
+        }
+        Ok(())
     }
 
     pub(super) fn dispatch_rename_into(
@@ -463,14 +415,7 @@ impl Slave {
                             .outbound
                             .has_subtree_rename_or_delete(checkout_id, pending.to()));
                 if dest_ok {
-                    let mut degraded_deletes = Vec::new();
-                    self.replay_pending_rename_into(
-                        checkout_id,
-                        pending,
-                        &mut degraded_deletes,
-                        batch,
-                    )?;
-                    self.emit_pending_deletes_into(checkout_id, degraded_deletes, batch);
+                    self.replay_pending_rename_into(checkout_id, pending, batch)?;
                     if !same_dest {
                         self.schedule_rename_rediscovery(checkout_id, [to]);
                     }
@@ -585,7 +530,6 @@ impl Slave {
             from_basis,
             from_dir_mode,
             found.clone(),
-            None,
             batch,
         );
         batch.push_deferred_index(DeferredIndexOp::Rename {
@@ -595,7 +539,7 @@ impl Slave {
             to,
             found,
             from_present,
-            durable_rename,
+            durable_rename: durable_rename.map(Box::new),
         });
         Ok(())
     }

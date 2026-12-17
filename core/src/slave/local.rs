@@ -31,10 +31,6 @@ pub(super) enum DeferredJournalOp {
         ck: CheckoutId,
         prefix: CanonicalPath,
     },
-    Put {
-        ck: CheckoutId,
-        op: DurableOutboundOp,
-    },
 }
 
 /// Deferred local `redb` index mutation queued inside a [`PlannedBatch`].
@@ -54,7 +50,7 @@ pub(super) enum DeferredIndexOp {
         to: CanonicalPath,
         found: FileMetadata,
         from_present: bool,
-        durable_rename: Option<PendingRename>,
+        durable_rename: Option<Box<PendingRename>>,
     },
     Delete {
         checkout_id: String,
@@ -69,6 +65,7 @@ pub(super) enum DeferredIndexOp {
         ck: CheckoutId,
         path: CanonicalPath,
         central: CanonicalPath,
+        is_dir: bool,
         is_file: bool,
     },
 }
@@ -248,6 +245,19 @@ pub(super) fn delete_basis_parts(basis: DurableDeleteBasis) -> (FileNode, Option
             }),
         ),
     }
+}
+
+fn pending_rename_dest_scopes(entries: &[(CanonicalPath, DurableOutboundOp)]) -> PathScopes {
+    let mut scopes = PathScopes::default();
+    for (_, op) in entries {
+        if let DurableOutboundOp::Rename(pending) = op {
+            match pending {
+                PendingRename::Subtree(_) => scopes.add_subtree(pending.to().clone()),
+                PendingRename::Leaf(_) => scopes.add_entry(pending.to().clone()),
+            }
+        }
+    }
+    scopes
 }
 
 impl Slave {
@@ -656,6 +666,12 @@ impl Slave {
             let mut extra_publishing: HashSet<&str> = HashSet::new();
             for walk in &batch.finished_rescans {
                 extra_publishing.insert(walk.checkout_id.as_str());
+                let pending_rename_dests = pending_rename_dest_scopes(
+                    &self
+                        .store
+                        .list_pending_outbound(&walk.ck)
+                        .map_err(SlaveError::index)?,
+                );
                 let indexed_paths = self
                     .store
                     .range_meta(&walk.ck, &walk.central)
@@ -666,6 +682,7 @@ impl Slave {
                         || self
                             .outbound
                             .has_subtree_rename_or_delete(&walk.checkout_id, path)
+                        || pending_rename_dests.covers_entry(path)
                     {
                         continue;
                     }
@@ -686,6 +703,7 @@ impl Slave {
                             .outbound
                             .has_subtree_rename_or_delete(&walk.checkout_id, &path)
                         || self.outbound.has_hashing(&walk.checkout_id, &path)
+                        || pending_rename_dests.covers_entry(&path)
                     {
                         continue;
                     }
@@ -846,7 +864,7 @@ impl Slave {
                         if let Some(rename) = durable_rename {
                             tx.put_pending_outbound(
                                 ck,
-                                &DurableOutboundOp::Rename(rename.clone()),
+                                &DurableOutboundOp::Rename((**rename).clone()),
                             )?;
                         }
                         rename_indexed_ancestors.push((
@@ -866,9 +884,6 @@ impl Slave {
                             DeferredJournalOp::CancelSubtree { ck, prefix } => {
                                 tx.cancel_pending_subtree(ck, prefix)?;
                             }
-                            DeferredJournalOp::Put { ck, op } => {
-                                tx.put_pending_outbound(ck, op)?;
-                            }
                         }
                         i += 1;
                     }
@@ -876,19 +891,22 @@ impl Slave {
                         ck,
                         path,
                         central,
+                        is_dir,
                         is_file,
                         ..
                     } => {
-                        let policy = VerificationPolicy::for_root(central.clone());
-                        for (entry_path, meta) in tx.range_meta(ck, path)? {
-                            if meta.is_file() && policy.allows_entry(&entry_path) {
-                                tx.mark_hash_unverified(ck, &entry_path)?;
+                        if *is_dir || *is_file {
+                            let policy = VerificationPolicy::for_root(central.clone());
+                            for (entry_path, meta) in tx.range_meta(ck, path)? {
+                                if meta.is_file() && policy.allows_entry(&entry_path) {
+                                    tx.mark_hash_unverified(ck, &entry_path)?;
+                                }
                             }
+                            if *is_file && policy.allows_entry(path) {
+                                tx.mark_hash_unverified(ck, path)?;
+                            }
+                            tx.certify_subtree(ck.clone(), path.clone(), policy);
                         }
-                        if *is_file && policy.allows_entry(path) {
-                            tx.mark_hash_unverified(ck, path)?;
-                        }
-                        tx.certify_subtree(ck.clone(), path.clone(), policy);
                         i += 1;
                     }
                 }
@@ -897,6 +915,8 @@ impl Slave {
             // 2b. Apply all finished rescans against the post-2a transactional
             // `META` state inside the same write batch.
             for (walk, prep) in batch.finished_rescans.iter().zip(prepared_rescans.iter()) {
+                let pending_rename_dests =
+                    pending_rename_dest_scopes(&tx.list_pending_outbound(&walk.ck)?);
                 let indexed: BTreeMap<CanonicalPath, FileMetadata> = tx
                     .range_meta(&walk.ck, &walk.central)?
                     .into_iter()
@@ -907,6 +927,7 @@ impl Slave {
                         || self
                             .outbound
                             .has_subtree_rename_or_delete(&walk.checkout_id, path)
+                        || pending_rename_dests.covers_entry(path)
                         || !prep.absent_paths.contains(path)
                     {
                         continue;
@@ -980,7 +1001,9 @@ impl Slave {
                     }
                 }
                 for path in &prep.absent_unverified {
-                    tx.clear_hash_unverified(&walk.ck, path)?;
+                    if !pending_rename_dests.covers_entry(path) {
+                        tx.clear_hash_unverified(&walk.ck, path)?;
+                    }
                 }
                 if prep.emit_root_report {
                     let root = index::subtree_root_in_batch(tx, &walk.ck, &walk.central)?;
@@ -1792,12 +1815,7 @@ impl Slave {
                     {
                         continue;
                     }
-                    scheduled_dirty |= self.replay_pending_rename_into(
-                        checkout_id,
-                        pending,
-                        &mut valid_deletes,
-                        batch,
-                    )?;
+                    self.replay_pending_rename_into(checkout_id, pending, batch)?;
                 }
             }
         }

@@ -1330,7 +1330,6 @@ mod tests {
             p("/src/b"),
             expected,
             None,
-            None,
         );
         assert_eq!(state.rename_count(), 1);
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
@@ -1370,7 +1369,6 @@ mod tests {
                 op_id,
                 from: p("/src/a"),
                 to: p("/src/b"),
-                replay_to_node: None,
                 from_dir: None,
             })
         );
@@ -1670,7 +1668,6 @@ mod tests {
                     from: p("/src/old"),
                     to: p("/src/dst"),
                     expected_to_node: ren_node,
-                    replay_to_node: None,
                     from_dir: None,
                 },
             ),
@@ -1690,7 +1687,6 @@ mod tests {
                     from: p("/src/old"),
                     to: p("/src/dst"),
                     expected_to_node: ren_node,
-                    replay_to_node: None,
                     from_dir: None,
                 },
             )

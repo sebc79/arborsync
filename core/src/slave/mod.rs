@@ -31,8 +31,8 @@ use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
 use crate::storage::{
-    CheckoutId, IndexedMeta, RedbStorage, RedbStoreError, VerificationPolicy, VerificationReceipt,
-    VerificationScopes,
+    CheckoutId, DurableOutboundOp, IndexedMeta, PendingDelete, RedbStorage, RedbStoreError,
+    SubtreeFallback, VerificationPolicy, VerificationReceipt, VerificationScopes,
 };
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
@@ -276,6 +276,8 @@ impl LinkState {
     }
 }
 
+const OP_WATERMARK_BATCH: u64 = 64;
+
 pub struct Slave {
     cfg: LoadedSlave,
     store: RedbStorage,
@@ -290,6 +292,7 @@ pub struct Slave {
     active_hash_gen: HashMap<HashKey, u64>,
     status: StatusLedger,
     subscribed: bool,
+    last_reported_watermark: HashMap<String, (u64, u64)>,
 }
 
 impl Slave {
@@ -325,6 +328,7 @@ impl Slave {
             active_hash_gen: HashMap::new(),
             status: StatusLedger::default(),
             subscribed: false,
+            last_reported_watermark: HashMap::new(),
         };
         for id in slave.sorted_checkout_ids() {
             let ck = slave.checkout(&id)?.id.clone();
@@ -718,6 +722,7 @@ impl Slave {
             log::warn!("persist unresolved hashes on session reset: {err}");
         }
         self.subscribed = false;
+        self.last_reported_watermark.clear();
         self.outbound.clear_all();
         self.crawl.clear();
         self.invalidate_all_hashes();
@@ -736,28 +741,87 @@ impl Slave {
         msg
     }
 
-    fn subscribe_message(&self) -> ProtocolMessage {
+    fn subscribe_message(&mut self) -> ProtocolMessage {
+        let mut checkouts = Vec::new();
+        let mut reported = HashMap::new();
+        for checkout in self
+            .cfg
+            .checkouts()
+            .iter()
+            .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
+        {
+            let (op_generation, settled_op_seq) = self
+                .store
+                .checkout_op_watermark(checkout.id())
+                .unwrap_or((0, 0));
+            if op_generation != 0 {
+                reported.insert(
+                    checkout.id().as_str().to_string(),
+                    (op_generation, settled_op_seq),
+                );
+            }
+            checkouts.push(CheckoutRef {
+                id: checkout.id().as_str().into(),
+                central: checkout.central().clone(),
+                op_generation,
+                settled_op_seq,
+            });
+        }
+        self.last_reported_watermark = reported;
         ProtocolMessage::Subscribe {
             slave_id: self.cfg.slave_id().into(),
-            checkouts: self
-                .cfg
-                .checkouts()
-                .iter()
-                .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
-                .map(|checkout| {
-                    let (op_generation, settled_op_seq) = self
-                        .store
-                        .checkout_op_watermark(checkout.id())
-                        .unwrap_or((0, 0));
-                    CheckoutRef {
-                        id: checkout.id().as_str().into(),
-                        central: checkout.central().clone(),
-                        op_generation,
-                        settled_op_seq,
-                    }
-                })
-                .collect(),
+            checkouts,
         }
+    }
+
+    pub(super) fn maybe_emit_op_watermark(
+        &mut self,
+        checkout_id: &str,
+        force: bool,
+    ) -> Result<Option<ProtocolMessage>, SlaveError> {
+        if !self.subscribed {
+            return Ok(None);
+        }
+        let ck = self.checkout(checkout_id)?.id.clone();
+        let (generation, settled_seq) = self
+            .store
+            .checkout_op_watermark(&ck)
+            .map_err(SlaveError::index)?;
+        if generation == 0 || settled_seq == 0 {
+            return Ok(None);
+        }
+        let prev = self.last_reported_watermark.get(checkout_id).copied();
+        if prev == Some((generation, settled_seq)) {
+            return Ok(None);
+        }
+        let should_emit = force
+            || match prev {
+                None => settled_seq >= OP_WATERMARK_BATCH,
+                Some((pg, ps)) => {
+                    pg != generation || settled_seq.saturating_sub(ps) >= OP_WATERMARK_BATCH
+                }
+            };
+        if !should_emit {
+            return Ok(None);
+        }
+        self.last_reported_watermark
+            .insert(checkout_id.into(), (generation, settled_seq));
+        Ok(Some(ProtocolMessage::OpWatermark {
+            checkout_id: checkout_id.into(),
+            generation,
+            settled_seq,
+        }))
+    }
+
+    pub fn flush_op_watermarks(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let mut out = Vec::new();
+        for id in self.sorted_checkout_ids() {
+            if let Some(msg) = self.maybe_emit_op_watermark(&id, true)? {
+                self.status.outbound(None, &msg);
+                out.push(msg);
+            }
+        }
+        Ok(out)
     }
 
     pub fn slave_id(&self) -> &str {
@@ -984,6 +1048,7 @@ impl Slave {
             self.crawl.drop_checkout(id);
             self.invalidate_hash_checkout(id);
             self.clear_unresolved_checkout(id)?;
+            self.last_reported_watermark.remove(id);
         }
         for (id, checkout) in added {
             self.checkouts.insert(id, checkout);
@@ -1618,6 +1683,7 @@ impl Slave {
                 unreachable!("InboundTransfer settles exclusively on TransferOutcome::Failed")
             }
             (settled, TransferOutcome::Accepted(node)) => {
+                let mut watermark_checkout: Option<String> = None;
                 match settled {
                     SettledOperation::Inbound { .. } => unreachable!(),
                     SettledOperation::Rename {
@@ -1644,6 +1710,7 @@ impl Slave {
                                 Ok(())
                             })
                             .map_err(SlaveError::index)?;
+                        watermark_checkout = Some(checkout_id);
                     }
                     SettledOperation::Announce { checkout_id, path } => {
                         debug_assert!(node.is_some(), "Announce must settle with Some(expected_node)");
@@ -1660,6 +1727,7 @@ impl Slave {
                                 batch.settle_pending_delete(&ck, &path)
                             })
                             .map_err(SlaveError::index)?;
+                        watermark_checkout = Some(checkout_id);
                     }
                     SettledOperation::RecoveryPush {
                         checkout_id, path, ..
@@ -1679,7 +1747,13 @@ impl Slave {
                         self.write_accepted_last_synced(&checkout_id, &path, None)?;
                     }
                 }
-                Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
+                let mut out = self.pump_and_report()?;
+                if let Some(ck_id) = watermark_checkout {
+                    if let Some(wm) = self.maybe_emit_op_watermark(&ck_id, false)? {
+                        out.push(wm);
+                    }
+                }
+                Ok(SlaveStep::Reply(Reply::Send(out)))
             }
             (settled, TransferOutcome::Rejected(current)) => {
                 self.settle_outbound_reject(settled, &path, current)
@@ -1753,12 +1827,15 @@ impl Slave {
         }
         let mut preserve_recreated = false;
         let mut undone_reconcile_from: Option<CanonicalPath> = None;
+        let settled_durable = matches!(
+            settled,
+            SettledOperation::Rename { .. } | SettledOperation::Delete { .. }
+        );
         match &settled {
             SettledOperation::Rename {
                 op_id,
                 from,
                 to,
-                replay_to_node,
                 from_dir,
                 ..
             } => {
@@ -1787,7 +1864,6 @@ impl Slave {
                                     from.clone(),
                                     to.clone(),
                                     file_node(to_new),
-                                    *replay_to_node,
                                     Some((
                                         DirCasBasis {
                                             basis: new_basis,
@@ -1825,58 +1901,204 @@ impl Slave {
                     }
                 }
                 let ck = self.checkout(&checkout_id)?.id.clone();
-                self.store
-                    .settle_pending_rename_if_present(&ck, from)
+                let pending_rename = self
+                    .store
+                    .get_pending_outbound(&ck, from)
                     .map_err(SlaveError::index)?;
-                match self.undo_rename_disk(&checkout_id, from, to) {
-                    Ok(true) => {
-                        let moved = self.meta(&checkout_id, to)?;
-                        if moved.as_ref().is_some_and(|m| m.is_dir() || m.is_file())
-                            || from_dir.is_some()
-                        {
-                            undone_reconcile_from = Some(from.clone());
-                        }
-                        let ck = self.checkout(&checkout_id)?.id.clone();
-                        if let Some(moved) = moved {
-                            self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
-                            let _receipt =
-                                self.rename_index(&ck, to, from, &moved, index::LastSynced::Keep)?;
-                        } else {
-                            self.write_index(&ck, to, None, index::LastSynced::Keep)?;
-                        }
-                    }
-                    Ok(false) => {
-                        if target_path == *from {
-                            let host = self.host_for(&checkout_id, from)?;
-                            if current.is_none()
-                                && meta::still_present(&host).map_err(SlaveError::io(&host))?
-                            {
-                                preserve_recreated = true;
-                            } else if let Observation::Present(live) =
-                                meta::observe_path(&host).map_err(SlaveError::io(&host))?
-                            {
-                                let ck = self.checkout(&checkout_id)?.id.clone();
-                                self.index_ancestors(
+                let from_host = self.host_for(&checkout_id, from)?;
+                let to_host = self.host_for(&checkout_id, to)?;
+                let from_present =
+                    meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
+                let to_present =
+                    meta::still_present(&to_host).map_err(SlaveError::io(&to_host))?;
+
+                if !from_present && !to_present {
+                    if let Some(DurableOutboundOp::Rename(pending)) = pending_rename {
+                        match pending.fallback() {
+                            SubtreeFallback::Complete(specs) => {
+                                let (fallback_deletes, updated_seq) = self
+                                    .store
+                                    .write_batch(|tx| {
+                                        tx.settle_pending_rename(&ck, from)?;
+                                        index::apply_leaves_in_batch(
+                                            tx,
+                                            &ck,
+                                            &[index::LeafChange {
+                                                path: to,
+                                                meta: None,
+                                                last_synced: index::LastSynced::AdoptLeaf,
+                                            }],
+                                            &[],
+                                        )?;
+                                        let mut dels = Vec::with_capacity(specs.len());
+                                        for spec in &specs {
+                                            let del_op_id = tx.alloc_operation_id(&ck)?;
+                                            let del = PendingDelete::new(
+                                                del_op_id,
+                                                spec.path().clone(),
+                                                spec.basis(),
+                                            )
+                                            .expect("alloc_operation_id returns non-zero OperationId");
+                                            tx.put_pending_outbound(
+                                                &ck,
+                                                &DurableOutboundOp::Delete(del.clone()),
+                                            )?;
+                                            dels.push(del);
+                                        }
+                                        let seq = tx.outbound_op_seq(&ck)?;
+                                        Ok((dels, seq))
+                                    })
+                                    .map_err(SlaveError::index)?;
+                                if let Some(seq) = updated_seq {
+                                    self.sync_checkout_op_seq(&checkout_id, seq);
+                                }
+                                self.invalidate_hash_prefix(&checkout_id, from);
+                                self.invalidate_hash_prefix(&checkout_id, to);
+                                self.clear_convergence_cache(&checkout_id);
+                                self.outbound.clear_dirty_for_path(&checkout_id, to, false);
+
+                                let mut batch = PlannedBatch::default();
+                                self.emit_pending_deletes_into(
                                     &checkout_id,
-                                    from,
-                                    index::LastSynced::Keep,
-                                )?;
-                                self.write_index(
-                                    &ck,
-                                    from,
-                                    Some(live.as_meta()),
-                                    index::LastSynced::Keep,
-                                )?;
+                                    fallback_deletes,
+                                    &mut batch,
+                                );
+
+                                if target_path == *to {
+                                    if let Some(winner) = current {
+                                        let step = match self.apply_new(
+                                            &checkout_id,
+                                            to.clone(),
+                                            winner,
+                                            SidecarPolicy::AlwaysIfDiffers,
+                                        ) {
+                                            Ok(step) => step,
+                                            Err(err) => {
+                                                self.rollback_planned_batch(batch);
+                                                return Err(err);
+                                            }
+                                        };
+                                        let pumped = match self.pump_outbound_to_pending() {
+                                            Ok(pumped) => pumped,
+                                            Err(err) => {
+                                                self.rollback_planned_batch(batch);
+                                                return Err(err);
+                                            }
+                                        };
+                                        let mut out = batch.plan.send;
+                                        out.extend(pumped);
+                                        if let Some(wm) =
+                                            self.maybe_emit_op_watermark(&checkout_id, false)?
+                                        {
+                                            out.push(wm);
+                                        }
+                                        return Ok(prepend_step_messages(out, step));
+                                    }
+                                }
+
+                                match self.pump_outbound_batch(None) {
+                                    Ok(pumped) => {
+                                        batch.extend_from(pumped);
+                                        batch.check_convergence = true;
+                                        let plan = self.publish_planned_batch(batch)?;
+                                        self.pending_hash.extend(plan.hash);
+                                        let mut out = plan.send;
+                                        if let Some(wm) =
+                                            self.maybe_emit_op_watermark(&checkout_id, false)?
+                                        {
+                                            out.push(wm);
+                                        }
+                                        return Ok(SlaveStep::Reply(Reply::Send(out)));
+                                    }
+                                    Err(err) => {
+                                        self.rollback_planned_batch(batch);
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                            SubtreeFallback::RequiresReconciliation => {
+                                self.store
+                                    .write_batch(|tx| {
+                                        tx.settle_pending_rename(&ck, from)?;
+                                        index::apply_leaves_in_batch(
+                                            tx,
+                                            &ck,
+                                            &[index::LeafChange {
+                                                path: to,
+                                                meta: None,
+                                                last_synced: index::LastSynced::AdoptLeaf,
+                                            }],
+                                            &[],
+                                        )
+                                    })
+                                    .map_err(SlaveError::index)?;
+                                self.invalidate_hash_prefix(&checkout_id, from);
+                                self.invalidate_hash_prefix(&checkout_id, to);
+                                self.clear_convergence_cache(&checkout_id);
+                                self.start_rescan(&checkout_id)?;
+                                self.schedule_rename_rediscovery(
+                                    &checkout_id,
+                                    [from.clone(), to.clone()],
+                                );
                             }
                         }
+                    } else {
+                        self.store
+                            .settle_pending_rename_if_present(&ck, from)
+                            .map_err(SlaveError::index)?;
                     }
-                    Err(_) => {
-                        if target_path != *to {
-                            let _ = self.remove_path_with_policy(
-                                &checkout_id,
-                                to,
-                                SidecarPolicy::AlwaysIfDiffers,
-                            )?;
+                } else {
+                    self.store
+                        .settle_pending_rename_if_present(&ck, from)
+                        .map_err(SlaveError::index)?;
+                    match self.undo_rename_disk(&checkout_id, from, to) {
+                        Ok(true) => {
+                            let moved = self.meta(&checkout_id, to)?;
+                            if moved.as_ref().is_some_and(|m| m.is_dir() || m.is_file())
+                                || from_dir.is_some()
+                            {
+                                undone_reconcile_from = Some(from.clone());
+                            }
+                            let ck = self.checkout(&checkout_id)?.id.clone();
+                            if let Some(moved) = moved {
+                                self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
+                                let _receipt =
+                                    self.rename_index(&ck, to, from, &moved, index::LastSynced::Keep)?;
+                            } else {
+                                self.write_index(&ck, to, None, index::LastSynced::Keep)?;
+                            }
+                        }
+                        Ok(false) => {
+                            if target_path == *from {
+                                if current.is_none() && from_present {
+                                    preserve_recreated = true;
+                                } else if let Observation::Present(live) =
+                                    meta::observe_path(&from_host)
+                                        .map_err(SlaveError::io(&from_host))?
+                                {
+                                    let ck = self.checkout(&checkout_id)?.id.clone();
+                                    self.index_ancestors(
+                                        &checkout_id,
+                                        from,
+                                        index::LastSynced::Keep,
+                                    )?;
+                                    self.write_index(
+                                        &ck,
+                                        from,
+                                        Some(live.as_meta()),
+                                        index::LastSynced::Keep,
+                                    )?;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if target_path != *to {
+                                let _ = self.remove_path_with_policy(
+                                    &checkout_id,
+                                    to,
+                                    SidecarPolicy::AlwaysIfDiffers,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -1939,7 +2161,12 @@ impl Slave {
             self.write_last_synced(&checkout_id, &target_path, None, None)?;
             self.outbound
                 .mark_dirty(&checkout_id, target_path, DirtyMode::FORCED_SUBTREE);
-            let out = self.pump_outbound_to_pending()?;
+            let mut out = self.pump_outbound_to_pending()?;
+            if settled_durable {
+                if let Some(wm) = self.maybe_emit_op_watermark(&checkout_id, false)? {
+                    out.push(wm);
+                }
+            }
             return Ok(SlaveStep::Reply(Reply::Send(out)));
         }
         let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
@@ -1967,7 +2194,12 @@ impl Slave {
                 self.schedule_rename_rediscovery(&checkout_id, [from]);
             }
         }
-        let pumped = self.pump_outbound_to_pending()?;
+        let mut pumped = self.pump_outbound_to_pending()?;
+        if settled_durable {
+            if let Some(wm) = self.maybe_emit_op_watermark(&checkout_id, false)? {
+                pumped.push(wm);
+            }
+        }
         Ok(append_step_messages(step, pumped))
     }
 
@@ -2843,6 +3075,36 @@ pub(super) fn append_step_messages(step: SlaveStep, extra: Vec<ProtocolMessage>)
         SlaveStep::ApplyMeta { job, mut also_send } => {
             also_send.extend(extra);
             SlaveStep::ApplyMeta { job, also_send }
+        }
+        other => other,
+    }
+}
+
+pub(super) fn prepend_step_messages(
+    mut prefix: Vec<ProtocolMessage>,
+    step: SlaveStep,
+) -> SlaveStep {
+    if prefix.is_empty() {
+        return step;
+    }
+    match step {
+        SlaveStep::Reply(Reply::Send(msgs)) => {
+            prefix.extend(msgs);
+            SlaveStep::Reply(Reply::Send(prefix))
+        }
+        SlaveStep::Signature { job, also_send } => {
+            prefix.extend(also_send);
+            SlaveStep::Signature {
+                job,
+                also_send: prefix,
+            }
+        }
+        SlaveStep::ApplyMeta { job, also_send } => {
+            prefix.extend(also_send);
+            SlaveStep::ApplyMeta {
+                job,
+                also_send: prefix,
+            }
         }
         other => other,
     }
