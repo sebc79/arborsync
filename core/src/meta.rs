@@ -3,6 +3,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -560,6 +561,138 @@ pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
 }
 
 const MAX_COLLECT_RETRIES: usize = 3;
+/// Maximum regular-file size re-verified inside the coarse kernel `ctime`
+/// window when checking [`HashSnapshot`] freshness at commit time.
+const COARSE_CTIME_REVERIFY_MAX_LEN: u64 = 64 * 1024;
+/// Guard window covering coarse-resolution kernel `ctime` clocks (e.g. 4ms
+/// Linux `CLOCK_REALTIME_COARSE`) immediately after hashing.
+const COARSE_CTIME_GUARD_WINDOW: Duration = Duration::from_millis(20);
+
+/// Kernel `lstat`/`fstat` snapshot captured when an off-actor hash worker reads
+/// a filesystem entry. Verified against live disk at commit time so a delayed
+/// or torn [`crate::hashing::HashDone`] cannot override a vanished, modified,
+/// or type-replaced entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashSnapshot {
+    dev: u64,
+    ino: u64,
+    kind: EntryKind,
+    size: u64,
+    mtime_ns: i64,
+    mode: u32,
+    ctime: (i64, i64),
+    nlink: u64,
+    observed_at: Instant,
+    stale: bool,
+}
+
+fn entry_kind(md: &fs::Metadata) -> Option<EntryKind> {
+    let ft = md.file_type();
+    if ft.is_file() {
+        Some(EntryKind::File)
+    } else if ft.is_dir() {
+        Some(EntryKind::Dir)
+    } else if ft.is_symlink() {
+        Some(EntryKind::Symlink)
+    } else {
+        None
+    }
+}
+
+fn regular_stat_stable(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.len() == after.len()
+        && mtime_ns(before) == mtime_ns(after)
+        && (before.mode() & PERM_BITS) == (after.mode() & PERM_BITS)
+        && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
+}
+
+fn symlink_stat_stable(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    after.file_type().is_symlink()
+        && before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.len() == after.len()
+        && mtime_ns(before) == mtime_ns(after)
+        && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
+}
+
+impl HashSnapshot {
+    fn from_metadata(md: &fs::Metadata, kind: EntryKind, stale: bool) -> Self {
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            kind,
+            size: md.len(),
+            mtime_ns: mtime_ns(md),
+            mode: md.mode() & PERM_BITS,
+            ctime: (md.ctime(), md.ctime_nsec()),
+            nlink: md.nlink(),
+            observed_at: Instant::now(),
+            stale,
+        }
+    }
+
+    pub(crate) fn verify_fresh(
+        &self,
+        host: &Path,
+        expected: &FileMetadata,
+    ) -> io::Result<bool> {
+        if self.stale {
+            return Ok(false);
+        }
+        let md = match fs::symlink_metadata(host) {
+            Ok(md) => md,
+            Err(err) if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        if md.dev() != self.dev || md.ino() != self.ino || entry_kind(&md) != Some(self.kind) {
+            return Ok(false);
+        }
+        match self.kind {
+            EntryKind::Dir => Ok((md.mode() & PERM_BITS) == self.mode),
+            EntryKind::Symlink => {
+                if md.len() != self.size || mtime_ns(&md) != self.mtime_ns {
+                    return Ok(false);
+                }
+                if (md.ctime(), md.ctime_nsec()) != self.ctime
+                    || md.nlink() != self.nlink
+                    || self.observed_at.elapsed() < COARSE_CTIME_GUARD_WINDOW
+                {
+                    return Ok(matches!(
+                        collect_from_path_with_snapshot(host)?,
+                        (Collected::Present(ref live), Some(ref snap))
+                            if !snap.stale && live == expected
+                    ));
+                }
+                Ok(true)
+            }
+            EntryKind::File => {
+                if md.len() != self.size
+                    || mtime_ns(&md) != self.mtime_ns
+                    || (md.mode() & PERM_BITS) != self.mode
+                {
+                    return Ok(false);
+                }
+                if (md.ctime(), md.ctime_nsec()) != self.ctime || md.nlink() != self.nlink {
+                    return Ok(false);
+                }
+                if md.len() <= COARSE_CTIME_REVERIFY_MAX_LEN
+                    && self.observed_at.elapsed() < COARSE_CTIME_GUARD_WINDOW
+                {
+                    return Ok(matches!(
+                        collect_from_path_with_snapshot(host)?,
+                        (Collected::Present(ref live), Some(ref snap))
+                            if !snap.stale && live == expected
+                    ));
+                }
+                Ok(true)
+            }
+        }
+    }
+}
 
 fn mtime_ns_from_parts(secs: i64, nsecs: i64) -> i64 {
     let total = i128::from(secs) * 1_000_000_000 + i128::from(nsecs);
@@ -770,13 +903,25 @@ pub fn collect_dir_metadata(host: &Path) -> Result<Option<DirMetadata>, io::Erro
 /// Like [`collect_from_path`], but distinguishes genuinely absent (`NotFound`)
 /// paths from `PermissionDenied` and skipped special files.
 pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
+    Ok(collect_from_path_with_snapshot(host)?.0)
+}
+
+/// Collect `host` along with a [`HashSnapshot`] of the exact inode and kernel
+/// metadata read. Regular files and symlinks are checked for stat stability
+/// across the read and retried up to `MAX_COLLECT_RETRIES`; if still unstable
+/// on the final attempt, the returned snapshot is marked `stale: true` so
+/// commit-time verification rejects the torn read and schedules an off-actor
+/// retry.
+pub(crate) fn collect_from_path_with_snapshot(
+    host: &Path,
+) -> Result<(Collected, Option<HashSnapshot>), io::Error> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
         let md = match fs::symlink_metadata(host) {
             Ok(md) => md,
-            Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
+            Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err) => return Err(err),
         };
@@ -787,17 +932,47 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
             match fs::read_link(host) {
                 Ok(target) => {
                     let bytes = target.as_os_str().as_bytes();
-                    return Ok(Collected::Present(FileMetadata::symlink(
+                    let meta = FileMetadata::symlink(
                         bytes.len() as u64,
                         link_mtime_ns,
                         SYMLINK_MODE,
                         hash_bytes(bytes),
-                    )));
+                    );
+                    let md_after = match fs::symlink_metadata(host) {
+                        Ok(after) => after,
+                        Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            log::warn!("skipping {}: permission denied", host.display());
+                            return Ok((Collected::Skipped, None));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if !symlink_stat_stable(&md, &md_after) {
+                        if attempt < MAX_COLLECT_RETRIES {
+                            continue;
+                        }
+                        return Ok((
+                            Collected::Present(meta),
+                            Some(HashSnapshot::from_metadata(
+                                &md_after,
+                                EntryKind::Symlink,
+                                true,
+                            )),
+                        ));
+                    }
+                    return Ok((
+                        Collected::Present(meta),
+                        Some(HashSnapshot::from_metadata(
+                            &md_after,
+                            EntryKind::Symlink,
+                            false,
+                        )),
+                    ));
                 }
-                Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
+                Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     log::warn!("skipping {}: permission denied", host.display());
-                    return Ok(Collected::Skipped);
+                    return Ok((Collected::Skipped, None));
                 }
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
                     if attempt < MAX_COLLECT_RETRIES {
@@ -807,28 +982,28 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
                         "skipping {}: path type changed repeatedly during collect",
                         host.display()
                     );
-                    return Ok(Collected::Skipped);
+                    return Ok((Collected::Skipped, None));
                 }
                 Err(err) => return Err(err),
             }
         }
         if ft.is_dir() {
-            return Ok(Collected::Present(FileMetadata::directory(
-                mtime_ns(&md),
-                md.mode(),
-            )));
+            return Ok((
+                Collected::Present(FileMetadata::directory(mtime_ns(&md), md.mode())),
+                Some(HashSnapshot::from_metadata(&md, EntryKind::Dir, false)),
+            ));
         }
         if !ft.is_file() {
             log::warn!("skipping special file {}", host.display());
-            return Ok(Collected::Skipped);
+            return Ok((Collected::Skipped, None));
         }
 
-        let (mut file, fmd) = match open_regular_nofollow(host) {
+        let (mut file, fmd_before) = match open_regular_nofollow(host) {
             Ok(pair) => pair,
-            Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
+            Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err)
                 if err.kind() == io::ErrorKind::InvalidInput
@@ -844,7 +1019,7 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
                     "skipping {}: path type changed repeatedly during collect",
                     host.display()
                 );
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err) => return Err(err),
         };
@@ -852,22 +1027,51 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
             Ok(hash) => hash,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err) => return Err(err),
         };
-        return Ok(Collected::Present(FileMetadata::file(
-            fmd.len(),
-            mtime_ns(&fmd),
-            fmd.mode(),
+        let fmd_after = match file.metadata() {
+            Ok(after) => after,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                return Ok((Collected::Skipped, None));
+            }
+            Err(err) => return Err(err),
+        };
+        let meta = FileMetadata::file(
+            fmd_after.len(),
+            mtime_ns(&fmd_after),
+            fmd_after.mode(),
             content_hash,
-        )));
+        );
+        if !regular_stat_stable(&fmd_before, &fmd_after) {
+            if attempt < MAX_COLLECT_RETRIES {
+                continue;
+            }
+            return Ok((
+                Collected::Present(meta),
+                Some(HashSnapshot::from_metadata(
+                    &fmd_after,
+                    EntryKind::File,
+                    true,
+                )),
+            ));
+        }
+        return Ok((
+            Collected::Present(meta),
+            Some(HashSnapshot::from_metadata(
+                &fmd_after,
+                EntryKind::File,
+                false,
+            )),
+        ));
     }
     log::warn!(
         "skipping {}: exceeded retry bound during collect",
         host.display()
     );
-    Ok(Collected::Skipped)
+    Ok((Collected::Skipped, None))
 }
 
 pub enum Inspected {
@@ -1402,5 +1606,82 @@ mod tests {
             assert_eq!(&decoded_toml, expected);
             assert_eq!(decoded_toml.mode(), *expected_mode);
         }
+    }
+
+    #[test]
+    fn hash_snapshot_verifies_freshness_for_files_dirs_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Regular file: unchanged is fresh; same-stat overwrite, mode change,
+        // stale flag, and deletion are all rejected.
+        let file = dir.path().join("f.txt");
+        fs::write(&file, b"old").unwrap();
+        let (Collected::Present(old_meta), Some(snap)) =
+            collect_from_path_with_snapshot(&file).unwrap()
+        else {
+            panic!("expected file with snapshot");
+        };
+        assert!(!snap.stale);
+        assert!(snap.verify_fresh(&file, &old_meta).unwrap());
+
+        let mut forced_stale = snap.clone();
+        forced_stale.stale = true;
+        assert!(!forced_stale.verify_fresh(&file, &old_meta).unwrap());
+
+        let orig_md = fs::symlink_metadata(&file).unwrap();
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&orig_md);
+        let orig_mode = orig_md.mode() & PERM_BITS;
+        fs::write(&file, b"new").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(&file, orig_mtime).unwrap();
+        assert!(
+            !snap.verify_fresh(&file, &old_meta).unwrap(),
+            "same-stat overwrite within coarse ctime window must be detected as stale"
+        );
+
+        fs::remove_file(&file).unwrap();
+        assert!(!snap.verify_fresh(&file, &old_meta).unwrap());
+
+        // 2. Directory: child creation (mtime/nlink/ctime drift) stays fresh;
+        // mode change or replacement rejects.
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let (Collected::Present(dir_meta), Some(dir_snap)) =
+            collect_from_path_with_snapshot(&sub).unwrap()
+        else {
+            panic!("expected dir with snapshot");
+        };
+        fs::write(sub.join("child.txt"), b"hi").unwrap();
+        assert!(
+            dir_snap.verify_fresh(&sub, &dir_meta).unwrap(),
+            "directory child churn must not invalidate dir snapshot"
+        );
+        let new_dir_mode = if (dir_meta.mode() & PERM_BITS) == 0o700 {
+            0o755
+        } else {
+            0o700
+        };
+        fs::set_permissions(&sub, fs::Permissions::from_mode(new_dir_mode)).unwrap();
+        assert!(!dir_snap.verify_fresh(&sub, &dir_meta).unwrap());
+
+        // 3. Symlink: unchanged is fresh; replaced same-length/same-mtime symlink rejects.
+        let link = dir.path().join("sym");
+        std::os::unix::fs::symlink("aaaa", &link).unwrap();
+        let (Collected::Present(link_meta), Some(link_snap)) =
+            collect_from_path_with_snapshot(&link).unwrap()
+        else {
+            panic!("expected symlink with snapshot");
+        };
+        assert!(link_snap.verify_fresh(&link, &link_meta).unwrap());
+        let link_mtime = filetime::FileTime::from_unix_time(
+            link_meta.mtime_ns().div_euclid(1_000_000_000),
+            link_meta.mtime_ns().rem_euclid(1_000_000_000) as u32,
+        );
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("bbbb", &link).unwrap();
+        filetime::set_symlink_file_times(&link, link_mtime, link_mtime).unwrap();
+        assert!(!link_snap.verify_fresh(&link, &link_meta).unwrap());
     }
 }

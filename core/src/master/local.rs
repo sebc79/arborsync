@@ -110,6 +110,7 @@ impl Master {
         let mut staged_paths: HashSet<CanonicalPath> = HashSet::new();
         let mut recheck: Vec<CanonicalPath> = Vec::new();
         let mut recheck_seen: HashSet<CanonicalPath> = HashSet::new();
+        let mut dirs_to_scan: Vec<CanonicalPath> = Vec::new();
 
         for done in dones {
             if done.generation != 0 {
@@ -119,9 +120,10 @@ impl Master {
                 self.active_hash_gen.remove(&done.key);
             }
             self.hashing.remove(&done.key);
-            let HashKey::Central(path) = done.key else {
+            let HashKey::Central(path) = &done.key else {
                 continue;
             };
+            let path = path.clone();
             self.note_central_change(&path);
             if self.path_under_active_recovery(&path) {
                 continue;
@@ -132,8 +134,19 @@ impl Master {
                 }
                 continue;
             }
-            match done.outcome {
+            match &done.outcome {
                 HashOutcome::File(found) => {
+                    let host = canonical_to_host(&self.central_root, &path);
+                    if !done
+                        .is_fresh_for_file(&host, found)
+                        .map_err(MasterError::io(&host))?
+                    {
+                        if recheck_seen.insert(path.clone()) {
+                            recheck.push(path);
+                        }
+                        continue;
+                    }
+                    let found = found.clone();
                     let current = self.meta(&path)?;
                     if current.as_ref() == Some(&found) {
                         continue;
@@ -143,6 +156,9 @@ impl Master {
                             recheck.push(path);
                         }
                         continue;
+                    }
+                    if found.is_dir() {
+                        dirs_to_scan.push(path.clone());
                     }
                     staged_paths.insert(path.clone());
                     staged.push(StagedLocal {
@@ -182,11 +198,18 @@ impl Master {
         }
 
         self.commit_staged_local(staged)?;
-        for path in recheck {
-            if !self.path_under_active_recovery(&path) {
-                plan.append(self.note_changed(path)?);
+        for dir in dirs_to_scan {
+            if !recheck_seen.contains(&dir) && !self.path_under_active_recovery(&dir) {
+                plan.append(self.plan_existing_children(&dir, true)?);
             }
         }
+        for path in recheck {
+            if !self.path_under_active_recovery(&path) {
+                plan.append(self.note_forced_subtree(path)?);
+            }
+        }
+        plan.hash
+            .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
         Ok(plan)
     }
 
@@ -559,10 +582,6 @@ impl Master {
                 self.path_under_active_recovery(from) || self.path_under_active_recovery(to)
             }
         }
-    }
-
-    pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
-        self.note_changed_inner(path, true, true, false)
     }
 
     pub(super) fn note_forced_subtree(

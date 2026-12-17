@@ -88,6 +88,7 @@ impl HashPump {
                             previous,
                             generation,
                             outcome: HashOutcome::Io(io::ErrorKind::Other),
+                            snapshot: None,
                         }
                     }
                 }
@@ -175,6 +176,7 @@ mod tests {
                 0o100644,
                 ContentHash::from_bytes([byte; 32]),
             )),
+            snapshot: None,
         }
     }
 

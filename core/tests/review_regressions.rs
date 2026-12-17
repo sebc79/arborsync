@@ -9992,3 +9992,558 @@ fn master_rename_from_unindexed_dir_rehashes_same_stat_and_deletes_vanished_chil
         "Alice must receive Delete for /src/a after vanished dest rename: {vanished_msgs:?}"
     );
 }
+
+#[test]
+fn held_done_vanished() {
+    use arborsync_core::merkle::empty_dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let job = plan.hash.into_iter().next().unwrap();
+    a.start_hashed(&job.key);
+    let done = job.run();
+
+    // Delete `/src/x` AFTER the worker hashed it but BEFORE commit_hashed_batch.
+    fs::remove_file(a.local("src").join("x")).unwrap();
+
+    let partial = a.rescan("src").unwrap();
+    assert!(
+        a.crawl_pending(),
+        "rescan must stay pending while held hash owns /src/x"
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "rescan must not emit RootReport while held hash is pending: {partial:?}"
+    );
+
+    let mut emitted = a.commit_hashed_batch([done]).unwrap();
+    emitted.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap(),
+        None,
+        "stale HashDone must not retain or restore vanished /src/x in index"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete { path, basis, .. }
+                if path == &p(P) && *basis == file_node(&old)
+        )),
+        "vanished /src/x must emit Delete: {emitted:?}"
+    );
+    assert!(
+        !emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p(P)
+        )),
+        "vanished /src/x must not emit FileAnnounce: {emitted:?}"
+    );
+    let empty_root = empty_dir_node();
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == empty_root.as_bytes()
+        )),
+        "emitted RootReport must match empty_dir_node(): {emitted:?}"
+    );
+}
+
+#[test]
+fn held_done_newer() {
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let job = plan.hash.into_iter().next().unwrap();
+    a.start_hashed(&job.key);
+    let done = job.run();
+
+    // Overwrite `/src/x` AFTER the worker hashed `old`.
+    fs::write(a.local("src").join("x"), b"newer").unwrap();
+
+    let partial = a.rescan("src").unwrap();
+    assert!(
+        a.crawl_pending(),
+        "rescan must stay pending while held hash owns /src/x"
+    );
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "rescan must not emit RootReport while held hash is pending: {partial:?}"
+    );
+
+    let committed = a.commit_hashed_batch([done]).unwrap();
+    assert!(
+        a.crawl_pending(),
+        "stale HashDone must enqueue fresh forced hash and keep rescan pending"
+    );
+    assert!(
+        !committed
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. })),
+        "stale HashDone must not prematurely finish rescan: {committed:?}"
+    );
+
+    let mut emitted = committed;
+    emitted.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"newer"));
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"newer")
+                    && *basis == Some(file_node(&old))
+        )),
+        "fresh forced hash must announce newer bytes: {emitted:?}"
+    );
+    let expected_root = dir_node(&[dir_file("x", &indexed)]);
+    let stale_root = dir_node(&[dir_file("x", &old)]);
+    assert_ne!(expected_root, stale_root);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "RootReport must reflect newer bytes (not old): {emitted:?}"
+    );
+}
+
+#[test]
+fn held_done_same_stat_overwrite_rehashes_during_rescan() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host = a.local("src").join("x");
+    let orig_md = fs::symlink_metadata(&host).unwrap();
+    let orig_mtime = filetime::FileTime::from_last_modification_time(&orig_md);
+    let orig_mode = orig_md.mode() & 0o7777;
+
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let job = plan.hash.into_iter().next().unwrap();
+    a.start_hashed(&job.key);
+    let done = job.run();
+
+    // Immediately overwrite with same size (3 bytes), same mode, and same mtime.
+    fs::write(&host, b"new").unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(orig_mode)).unwrap();
+    filetime::set_file_mtime(&host, orig_mtime).unwrap();
+
+    let partial = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+    );
+
+    let committed = a.commit_hashed_batch([done]).unwrap();
+    assert!(
+        a.crawl_pending(),
+        "same-stat overwrite must be detected as stale and keep rescan pending"
+    );
+    assert!(
+        !committed
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+    );
+
+    let mut emitted = committed;
+    emitted.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"new"));
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for same-stat overwrite: {emitted:?}"
+    );
+    let expected_root = dir_node(&[dir_file("x", &indexed)]);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "expected fresh RootReport reflecting same-stat overwrite: {emitted:?}"
+    );
+}
+
+#[test]
+fn held_done_replaced_by_dir_with_children_reconciles_subtree() {
+    use arborsync_core::merkle::dir_node;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    a.seed_remote_file("src", P, b"old");
+
+    // (a) File replaced by dir `/src/x/child` AFTER `job.run()`.
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    let job = plan.hash.into_iter().next().unwrap();
+    a.start_hashed(&job.key);
+    let done = job.run();
+
+    let host_x = a.local("src").join("x");
+    fs::remove_file(&host_x).unwrap();
+    fs::create_dir(&host_x).unwrap();
+    fs::write(host_x.join("child"), b"child-body").unwrap();
+
+    let partial = a.rescan("src").unwrap();
+    assert!(a.crawl_pending());
+    assert!(
+        !partial
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+    );
+
+    let committed = a.commit_hashed_batch([done]).unwrap();
+    assert!(
+        a.crawl_pending(),
+        "replacing file with dir containing child must keep rescan pending until child hashes"
+    );
+    let mut emitted = committed;
+    emitted.extend(a.finish_crawl().unwrap());
+    assert!(!a.crawl_pending());
+
+    let x_meta = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert!(x_meta.is_dir(), "expected /src/x to be indexed as Dir, got {x_meta:?}");
+    let child_meta = a
+        .meta("src", &p("/src/x/child"))
+        .unwrap()
+        .expect("/src/x/child indexed");
+    assert_eq!(child_meta.content_hash(), hash_bytes(b"child-body"));
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.is_dir()
+        )),
+        "expected Dir FileAnnounce for /src/x: {emitted:?}"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/x/child") && new.content_hash() == hash_bytes(b"child-body")
+        )),
+        "expected child FileAnnounce for /src/x/child: {emitted:?}"
+    );
+    let expected_root = dir_node(&[dir_child_dir(
+        "x",
+        dir_node(&[dir_file("child", &child_meta)]),
+    )]);
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, path, root }
+                if checkout_id == "src"
+                    && path == &p("/src")
+                    && root.as_bytes() == expected_root.as_bytes()
+        )),
+        "expected fresh RootReport with /src/x/child: {emitted:?}"
+    );
+
+    // (b) File replaced by dir `/src/y/leaf` BEFORE `job.run()` so `HashDone`
+    // itself observes `Dir` — commit_hashed_batch must still scan its children.
+    a.seed_remote_file("src", "/src/y", b"old-y");
+    let plan_y = a
+        .plan_local("src", LocalEvent::Changed(p("/src/y")))
+        .unwrap();
+    assert_eq!(plan_y.hash.len(), 1);
+    let job_y = plan_y.hash.into_iter().next().unwrap();
+    a.start_hashed(&job_y.key);
+
+    let host_y = a.local("src").join("y");
+    fs::remove_file(&host_y).unwrap();
+    fs::create_dir(&host_y).unwrap();
+    fs::write(host_y.join("leaf"), b"leaf-body").unwrap();
+
+    let done_y = job_y.run();
+    let mut out_y = a.commit_hashed_batch([done_y]).unwrap();
+    out_y.extend(a.finish_crawl().unwrap());
+
+    assert!(
+        a.meta("src", &p("/src/y"))
+            .unwrap()
+            .expect("/src/y indexed")
+            .is_dir()
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/y/leaf"))
+            .unwrap()
+            .expect("/src/y/leaf indexed")
+            .content_hash(),
+        hash_bytes(b"leaf-body")
+    );
+    assert!(
+        out_y.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/y/leaf") && new.content_hash() == hash_bytes(b"leaf-body")
+        )),
+        "expected FileAnnounce for /src/y/leaf: {out_y:?}"
+    );
+}
+
+#[test]
+fn master_held_done_vanished_and_newer_do_not_commit_stale_hash() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let _ = m.poll(ALICE);
+    let root = s.central_root();
+
+    // (a) Vanished after `job.run()`: Master rejects stale HashDone, removes row, fans out Delete.
+    m.seed_file(ALICE, "src", "/src/vanish", b"old");
+    let _ = m.poll(ALICE);
+    let vanish_job = m
+        .plan_local(LocalEvent::Changed(p("/src/vanish")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&vanish_job.key);
+    let vanish_done = vanish_job.run();
+
+    fs::remove_file(root.join("src/vanish")).unwrap();
+    let follow = m.commit_hashed_batch([vanish_done]).unwrap();
+    assert!(follow.hash.is_empty());
+    assert_eq!(m.meta(&p("/src/vanish")).unwrap(), None);
+    let out = m.poll(ALICE);
+    assert!(
+        out.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { path, .. } if path == &p("/src/vanish")
+        )),
+        "expected Delete fan-out for vanished /src/vanish: {out:?}"
+    );
+    assert!(
+        !out.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/vanish")
+        )),
+        "must not announce stale vanished /src/vanish: {out:?}"
+    );
+
+    // (b) Overwritten with newer bytes after `job.run()`: Master rejects stale HashDone and rehashes.
+    m.seed_file(ALICE, "src", "/src/mod", b"old");
+    let _ = m.poll(ALICE);
+    let mod_job = m
+        .plan_local(LocalEvent::Changed(p("/src/mod")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&mod_job.key);
+    let mod_done = mod_job.run();
+
+    fs::write(root.join("src/mod"), b"newer").unwrap();
+    let follow = m.commit_hashed_batch([mod_done]).unwrap();
+    assert_eq!(
+        follow.hash.len(),
+        1,
+        "stale HashDone on Master must enqueue fresh forced hash"
+    );
+    assert!(m.poll(ALICE).is_empty(), "stale HashDone must not fan out");
+
+    let dones: Vec<_> = follow
+        .hash
+        .into_iter()
+        .map(|n| {
+            m.start_hashed(&n.key);
+            n.run()
+        })
+        .collect();
+    assert!(m.commit_hashed_batch(dones).unwrap().hash.is_empty());
+    assert_eq!(
+        m.meta(&p("/src/mod")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"newer")
+    );
+    let out = m.poll(ALICE);
+    assert!(
+        out.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/mod") && new.content_hash() == hash_bytes(b"newer")
+        )),
+        "expected FileAnnounce with newer bytes on Master: {out:?}"
+    );
+
+    // (c) Same-stat overwrite (same size, mode, mtime) after `job.run()` within coarse window.
+    m.seed_file(ALICE, "src", "/src/samestat", b"old");
+    let _ = m.poll(ALICE);
+    let ss_host = root.join("src/samestat");
+    let orig_md = fs::symlink_metadata(&ss_host).unwrap();
+    let orig_mtime = filetime::FileTime::from_last_modification_time(&orig_md);
+    let orig_mode = orig_md.mode() & 0o7777;
+
+    let ss_job = m
+        .plan_local(LocalEvent::Changed(p("/src/samestat")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&ss_job.key);
+    let ss_done = ss_job.run();
+
+    fs::write(&ss_host, b"new").unwrap();
+    fs::set_permissions(&ss_host, fs::Permissions::from_mode(orig_mode)).unwrap();
+    filetime::set_file_mtime(&ss_host, orig_mtime).unwrap();
+
+    let follow = m.commit_hashed_batch([ss_done]).unwrap();
+    assert_eq!(
+        follow.hash.len(),
+        1,
+        "same-stat overwrite on Master must enqueue fresh forced hash"
+    );
+    let dones: Vec<_> = follow
+        .hash
+        .into_iter()
+        .map(|n| {
+            m.start_hashed(&n.key);
+            n.run()
+        })
+        .collect();
+    assert!(m.commit_hashed_batch(dones).unwrap().hash.is_empty());
+    assert_eq!(
+        m.meta(&p("/src/samestat")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"new")
+    );
+    let out = m.poll(ALICE);
+    assert!(
+        out.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/samestat") && new.content_hash() == hash_bytes(b"new")
+        )),
+        "expected FileAnnounce for same-stat overwrite on Master: {out:?}"
+    );
+
+    // (d) Newly created file overwritten before `commit_hashed_batch` must never commit stale `old`.
+    fs::write(root.join("src/fresh"), b"old").unwrap();
+    let fresh_job = m
+        .plan_local(LocalEvent::Changed(p("/src/fresh")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&fresh_job.key);
+    let fresh_done = fresh_job.run();
+    fs::write(root.join("src/fresh"), b"fresh-newer").unwrap();
+
+    let follow = m.commit_hashed_batch([fresh_done]).unwrap();
+    assert_eq!(follow.hash.len(), 1);
+    assert_eq!(
+        m.meta(&p("/src/fresh")).unwrap(),
+        None,
+        "stale HashDone must never commit stale `old` row for new file"
+    );
+    let dones: Vec<_> = follow
+        .hash
+        .into_iter()
+        .map(|n| {
+            m.start_hashed(&n.key);
+            n.run()
+        })
+        .collect();
+    assert!(m.commit_hashed_batch(dones).unwrap().hash.is_empty());
+    assert_eq!(
+        m.meta(&p("/src/fresh")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"fresh-newer")
+    );
+    let out = m.poll(ALICE);
+    assert!(
+        out.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/fresh") && new.content_hash() == hash_bytes(b"fresh-newer")
+        )),
+        "expected fresh-newer announce on Master: {out:?}"
+    );
+    assert!(
+        !out.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/fresh") && new.content_hash() == hash_bytes(b"old")
+        )),
+        "stale `old` must never be announced on Master: {out:?}"
+    );
+
+    // (e) File replaced by dir with child BEFORE `job.run()` must scan children on Master too.
+    m.seed_file(ALICE, "src", "/src/todir", b"old-file");
+    let _ = m.poll(ALICE);
+    let todir_job = m
+        .plan_local(LocalEvent::Changed(p("/src/todir")))
+        .unwrap()
+        .hash
+        .into_iter()
+        .next()
+        .unwrap();
+    m.start_hashed(&todir_job.key);
+    let todir_host = root.join("src/todir");
+    fs::remove_file(&todir_host).unwrap();
+    fs::create_dir(&todir_host).unwrap();
+    fs::write(todir_host.join("child"), b"dir-child").unwrap();
+    let todir_done = todir_job.run();
+
+    let follow = m.commit_hashed_batch([todir_done]).unwrap();
+    assert_eq!(follow.hash.len(), 1);
+    let dones: Vec<_> = follow
+        .hash
+        .into_iter()
+        .map(|n| {
+            m.start_hashed(&n.key);
+            n.run()
+        })
+        .collect();
+    assert!(m.commit_hashed_batch(dones).unwrap().hash.is_empty());
+    assert!(m.meta(&p("/src/todir")).unwrap().unwrap().is_dir());
+    assert_eq!(
+        m.meta(&p("/src/todir/child"))
+            .unwrap()
+            .unwrap()
+            .content_hash(),
+        hash_bytes(b"dir-child")
+    );
+}

@@ -1,7 +1,8 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::meta::{self, FileMetadata};
+pub use crate::meta::HashSnapshot;
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
 
@@ -25,6 +26,7 @@ pub struct HashDone {
     pub previous: Option<FileMetadata>,
     pub generation: u64,
     pub outcome: HashOutcome,
+    pub snapshot: Option<HashSnapshot>,
 }
 
 #[derive(Debug)]
@@ -57,17 +59,30 @@ impl HashPlan {
 
 impl HashNeed {
     pub fn run(self) -> HashDone {
-        let outcome = match meta::collect_from_path_status(&self.host) {
-            Ok(meta::Collected::Present(meta)) => HashOutcome::File(meta),
-            Ok(meta::Collected::Absent) => HashOutcome::Absent,
-            Ok(meta::Collected::Skipped) => HashOutcome::Skipped,
-            Err(err) => HashOutcome::Io(err.kind()),
+        let (outcome, snapshot) = match meta::collect_from_path_with_snapshot(&self.host) {
+            Ok((meta::Collected::Present(meta), snapshot)) => (HashOutcome::File(meta), snapshot),
+            Ok((meta::Collected::Absent, _)) => (HashOutcome::Absent, None),
+            Ok((meta::Collected::Skipped, _)) => (HashOutcome::Skipped, None),
+            Err(err) => (HashOutcome::Io(err.kind()), None),
         };
         HashDone {
             key: self.key,
             previous: self.previous,
             generation: self.generation,
             outcome,
+            snapshot,
         }
+    }
+}
+
+impl HashDone {
+    pub(crate) fn is_fresh_for_file(
+        &self,
+        host: &Path,
+        found: &FileMetadata,
+    ) -> io::Result<bool> {
+        self.snapshot
+            .as_ref()
+            .map_or(Ok(true), |snapshot| snapshot.verify_fresh(host, found))
     }
 }

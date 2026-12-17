@@ -57,6 +57,7 @@ impl Slave {
         let mut out = Vec::new();
         let mut staged = Vec::new();
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
+        let mut dirs_to_scan: Vec<(String, CanonicalPath)> = Vec::new();
         let res = (|| -> Result<(), SlaveError> {
             for done in dones {
                 if done.generation != 0 {
@@ -66,9 +67,11 @@ impl Slave {
                     self.active_hash_gen.remove(&done.key);
                 }
                 self.hashing.remove(&done.key);
-                let HashKey::Checkout { id, path } = done.key else {
+                let HashKey::Checkout { id, path } = &done.key else {
                     continue;
                 };
+                let id = id.clone();
+                let path = path.clone();
                 self.outbound.release_hashing(&id, &path);
                 self.crawl.clear_awaiting_hash(&id, &path);
                 if !self.checkouts.contains_key(&id) {
@@ -81,7 +84,8 @@ impl Slave {
                         if let Some(already) = staged_paths.get(&key) {
                             self.finish_rescan_hash(&id, &path, None);
                             if already != found {
-                                self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
+                                self.outbound
+                                    .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
                             }
                             continue;
                         }
@@ -89,7 +93,8 @@ impl Slave {
                     HashOutcome::Absent => {
                         if staged_paths.contains_key(&key) {
                             self.finish_rescan_hash(&id, &path, None);
-                            self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
+                            self.outbound
+                                .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
                             continue;
                         }
                     }
@@ -97,12 +102,23 @@ impl Slave {
                 }
                 if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
                     self.outbound
-                        .mark_dirty(&id, path.clone(), DirtyMode::CHANGED);
+                        .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
                     self.finish_rescan_hash(&id, &path, None);
                     continue;
                 }
-                match done.outcome {
+                match &done.outcome {
                     HashOutcome::File(found) => {
+                        let host = self.host_for(&id, &path)?;
+                        if !done
+                            .is_fresh_for_file(&host, found)
+                            .map_err(SlaveError::io(&host))?
+                        {
+                            self.finish_rescan_hash(&id, &path, None);
+                            self.outbound
+                                .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
+                            continue;
+                        }
+                        let found = found.clone();
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() != done.previous.as_ref() {
                             if current.as_ref() == Some(&found) {
@@ -110,9 +126,11 @@ impl Slave {
                                 continue;
                             }
                             self.finish_rescan_hash(&id, &path, None);
-                            self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
+                            self.outbound
+                                .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
                             continue;
                         }
+                        let is_dir = found.is_dir();
                         let staged_row = self.stage_announce(&id, path.clone(), found.clone())?;
                         let expected = match &staged_row {
                             Some(row) if row.update_index => Some(found.clone()),
@@ -128,6 +146,9 @@ impl Slave {
                             staged_paths.insert(key, found);
                             staged.push(row);
                         }
+                        if is_dir {
+                            dirs_to_scan.push((id, path));
+                        }
                     }
                     HashOutcome::Absent => {
                         self.finish_rescan_hash(&id, &path, None);
@@ -137,7 +158,8 @@ impl Slave {
                         if !present && current.as_ref() == done.previous.as_ref() {
                             out.extend(self.note_removed(&id, &path)?);
                         } else {
-                            self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
+                            self.outbound
+                                .mark_dirty(&id, path, DirtyMode::FORCED_SUBTREE);
                         }
                     }
                     HashOutcome::Skipped => self.finish_rescan_hash(&id, &path, None),
@@ -148,6 +170,9 @@ impl Slave {
                 }
             }
             out.extend(self.commit_staged(std::mem::take(&mut staged))?);
+            for (id, dir) in dirs_to_scan {
+                self.mark_existing_children_dirty(&id, &dir, DirtyMode::FORCED_SUBTREE)?;
+            }
             out.extend(self.pump_and_report()?);
             Ok(())
         })();
@@ -215,10 +240,15 @@ impl Slave {
             return;
         };
         walk.awaiting_hash.remove(path);
-        if let Some((meta, expected)) = entry {
-            if walk.central.covers(path) {
-                walk.found
-                    .insert(path.clone(), RescanEntry { meta, expected });
+        match entry {
+            Some((meta, expected)) => {
+                if walk.central.covers(path) {
+                    walk.found
+                        .insert(path.clone(), RescanEntry { meta, expected });
+                }
+            }
+            None => {
+                walk.found.remove(path);
             }
         }
     }
