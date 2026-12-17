@@ -13259,3 +13259,560 @@ fn subscribe_ack_and_abort_rescan_preserve_forced_hash_obligations() {
         );
     }
 }
+
+#[test]
+fn crash_after_rename() {
+    use arborsync_core::storage::RedbStorage;
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let db_path = s.slave_db("dev-alice");
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store,
+            MemoryContent::new(),
+        );
+        a.seed_remote_dir("src", "/src/a");
+        a.seed_remote_file("src", "/src/a/y", b"old");
+
+        let y_old = local.join("a/y");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&y_old).unwrap());
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+        let y_new = local.join("b/y");
+        fs::write(&y_new, b"new").unwrap();
+        filetime::set_file_mtime(&y_new, orig_mtime).unwrap();
+
+        let emitted = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        assert!(
+            emitted
+                .iter()
+                .any(|m| matches!(m, ProtocolMessage::Rename { from, to, .. } if from == &p("/src/a") && to == &p("/src/b"))),
+            "expected Rename message before simulated crash: {emitted:?}"
+        );
+        // Simulate abrupt crash: drop `a` WITHOUT calling `reset_session_state()`.
+        drop(a);
+    }
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    let mut b = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store,
+        MemoryContent::new(),
+    );
+    let emitted = b.rescan("src").unwrap();
+    assert_eq!(
+        b.meta("src", &p("/src/b/y"))
+            .unwrap()
+            .expect("/src/b/y indexed after reopen + rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "reopen + rescan must detect same-stat edit inside renamed dir after hard crash"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/b/y") && new.content_hash() == hash_bytes(b"new")
+        )),
+        "expected FileAnnounce for /src/b/y with `new` after reopen + rescan: {emitted:?}"
+    );
+}
+
+#[test]
+fn stale_survey_after_verified() {
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let _ = m.poll(ALICE);
+
+    m.seed_file(ALICE, "src", P, b"old");
+    let _ = m.poll(ALICE);
+
+    let host_x = s.central_root().join("src/x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+    let stale = arborsync_core::master::survey_central(&s.central_root(), &m.storage_handle())
+        .unwrap();
+
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+    m.note_local(LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(
+        m.meta(&p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"new")
+    );
+    let _ = m.poll(ALICE);
+
+    let plan = m.adopt_survey(stale).unwrap();
+    assert_eq!(
+        m.meta(&p(P)).unwrap().expect("/src/x indexed").content_hash(),
+        hash_bytes(b"new"),
+        "stale survey must not overwrite verified `new` hash back to `old`"
+    );
+    let fanned = m.poll(ALICE);
+    assert!(
+        !fanned.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"old")
+        )),
+        "stale survey must not fan out stale `old` announce: {fanned:?}"
+    );
+    assert!(
+        plan.hash.is_empty(),
+        "stale survey after verified commit should not need follow-up hashes: {:?}",
+        plan.hash
+    );
+}
+
+#[test]
+fn crash_after_file_rename_preserves_verification_on_slave_and_master() {
+    use arborsync_core::{
+        config::LoadedMaster,
+        master::Master,
+        storage::RedbStorage,
+    };
+
+    // 1. Slave: regular-file rename a -> b + same-stat edit + hard drop without reset_session_state.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let db_path = s.slave_db("dev-alice");
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            let mut a = s.open_slave_with_store(
+                "dev-alice",
+                &[("src", "/src", &local)],
+                store,
+                MemoryContent::new(),
+            );
+            a.seed_remote_file("src", "/src/a", b"old");
+
+            let f_old = local.join("a");
+            let orig_mtime =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&f_old).unwrap());
+            fs::rename(&f_old, local.join("b")).unwrap();
+            let f_new = local.join("b");
+            fs::write(&f_new, b"new").unwrap();
+            filetime::set_file_mtime(&f_new, orig_mtime).unwrap();
+
+            let emitted = a
+                .note_local(
+                    "src",
+                    LocalEvent::Renamed {
+                        from: p("/src/a"),
+                        to: p("/src/b"),
+                    },
+                )
+                .unwrap();
+            assert!(
+                emitted
+                    .iter()
+                    .any(|m| matches!(m, ProtocolMessage::Rename { from, to, .. } if from == &p("/src/a") && to == &p("/src/b"))),
+                "expected Rename message on slave: {emitted:?}"
+            );
+            drop(a);
+        }
+
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut b = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store,
+            MemoryContent::new(),
+        );
+        let _ = b.rescan("src").unwrap();
+        assert_eq!(
+            b.meta("src", &p("/src/b"))
+                .unwrap()
+                .expect("/src/b indexed on slave")
+                .content_hash(),
+            hash_bytes(b"new"),
+            "slave reopen + rescan must commit `new` after hard crash on file rename"
+        );
+    }
+
+    // 2. Master: regular-file rename a -> b + same-stat edit + hard drop before hashing plan.hash.
+    {
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+        let db_path = s.master_db();
+        let central = s.central_root();
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+            s.tree(&central).file("src/a", b"old");
+            m.note_local(LocalEvent::Changed(p("/src/a"))).unwrap();
+
+            let f_old = central.join("src/a");
+            let orig_mtime =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&f_old).unwrap());
+            fs::rename(&f_old, central.join("src/b")).unwrap();
+            let f_new = central.join("src/b");
+            fs::write(&f_new, b"new").unwrap();
+            filetime::set_file_mtime(&f_new, orig_mtime).unwrap();
+
+            let plan = m
+                .plan_local(LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                })
+                .unwrap();
+            assert_eq!(plan.hash.len(), 1, "master plan_local should queue /src/b");
+            // Simulate hard crash before executing `plan.hash`.
+            drop(m);
+        }
+
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut m2 = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+        m2.rescan().unwrap();
+        assert_eq!(
+            m2.meta(&p("/src/b"))
+                .unwrap()
+                .expect("/src/b indexed on master")
+                .content_hash(),
+            hash_bytes(b"new"),
+            "master reopen + rescan must commit `new` after hard crash on file rename"
+        );
+    }
+}
+
+#[test]
+fn master_crash_after_dir_rename_preserves_descendant_verification() {
+    use arborsync_core::{config::LoadedMaster, master::Master, storage::RedbStorage};
+
+    let s = SyncSandbox::new();
+    let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let db_path = s.master_db();
+    let central = s.central_root();
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+        s.tree(&central).file("src/a/y", b"old");
+        m.note_local(LocalEvent::Changed(p("/src/a"))).unwrap();
+        assert_eq!(
+            m.meta(&p("/src/a/y"))
+                .unwrap()
+                .expect("/src/a/y indexed")
+                .content_hash(),
+            hash_bytes(b"old")
+        );
+
+        let y_old = central.join("src/a/y");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&y_old).unwrap());
+        fs::rename(central.join("src/a"), central.join("src/b")).unwrap();
+        let y_new = central.join("src/b/y");
+        fs::write(&y_new, b"new").unwrap();
+        filetime::set_file_mtime(&y_new, orig_mtime).unwrap();
+
+        let plan = m
+            .plan_local(LocalEvent::Renamed {
+                from: p("/src/a"),
+                to: p("/src/b"),
+            })
+            .unwrap();
+        assert_eq!(plan.hash.len(), 1, "master plan_local should queue /src/b/y");
+        // Simulate abrupt crash before hashing `plan.hash`.
+        drop(m);
+    }
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    let mut m2 = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store).unwrap();
+    m2.rescan().unwrap();
+    assert_eq!(
+        m2.meta(&p("/src/b/y"))
+            .unwrap()
+            .expect("/src/b/y indexed on master after reopen")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "master reopen + rescan must commit descendant `new` after hard crash on dir rename"
+    );
+}
+
+#[test]
+fn stale_survey_does_not_resurrect_deleted_file_or_revert_dir_change() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let _ = m.poll(ALICE);
+    let central = s.central_root();
+
+    // Seed file, directory, and symlink.
+    m.seed_file(ALICE, "src", "/src/del", b"v1");
+    m.seed_dir(ALICE, "src", "/src/d");
+    s.tree(&central);
+    let link_host = central.join("src/link");
+    symlink("t0", &link_host).unwrap();
+    m.note_local(LocalEvent::Changed(p("/src/link"))).unwrap();
+    let _ = m.poll(ALICE);
+
+    // Mutate all three on disk without notifying master yet, then capture a stale survey.
+    let del_host = central.join("src/del");
+    let del_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&del_host).unwrap());
+    fs::set_permissions(&del_host, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let dir_host = central.join("src/d");
+    fs::set_permissions(&dir_host, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&dir_host).unwrap());
+
+    fs::remove_file(&link_host).unwrap();
+    symlink("t1", &link_host).unwrap();
+    let link_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::symlink_metadata(&link_host).unwrap());
+
+    let stale = arborsync_core::master::survey_central(&central, &m.storage_handle()).unwrap();
+    assert!(stale.ready.contains_key(&p("/src/del")));
+    assert!(stale.ready.contains_key(&p("/src/d")));
+    assert!(stale.ready.contains_key(&p("/src/link")));
+
+    // Now advance master's authoritative state:
+    // 1) Delete /src/del (and even recreate it with matching stat/mode to prove
+    //    `current (None) != entry.previous (Some(..))` blocks resurrection!).
+    fs::remove_file(&del_host).unwrap();
+    m.note_local(LocalEvent::Removed(p("/src/del"))).unwrap();
+    assert_eq!(m.meta(&p("/src/del")).unwrap(), None);
+    fs::write(&del_host, b"v1").unwrap();
+    fs::set_permissions(&del_host, fs::Permissions::from_mode(0o600)).unwrap();
+    filetime::set_file_mtime(&del_host, del_mtime).unwrap();
+
+    // 2) Update /src/d to mode 0o750 on master, then put 0o700 + old mtime back on disk
+    //    so live stat matches `stale.found` while index holds 0o750.
+    fs::set_permissions(&dir_host, fs::Permissions::from_mode(0o750)).unwrap();
+    m.note_local(LocalEvent::Metadata(p("/src/d"))).unwrap();
+    assert_eq!(
+        m.meta(&p("/src/d")).unwrap().unwrap().mode() & 0o7777,
+        0o750
+    );
+    fs::set_permissions(&dir_host, fs::Permissions::from_mode(0o700)).unwrap();
+    filetime::set_file_mtime(&dir_host, dir_mtime).unwrap();
+
+    // 3) Update /src/link to "t2" on master, then put "t1" + old mtime back on disk.
+    fs::remove_file(&link_host).unwrap();
+    symlink("t2", &link_host).unwrap();
+    m.note_local(LocalEvent::Changed(p("/src/link"))).unwrap();
+    assert_eq!(
+        m.meta(&p("/src/link")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"t2")
+    );
+    fs::remove_file(&link_host).unwrap();
+    symlink("t1", &link_host).unwrap();
+    filetime::set_symlink_file_times(&link_host, link_mtime, link_mtime).unwrap();
+
+    let _ = m.poll(ALICE);
+
+    // Adopting the stale survey must refuse to resurrect /src/del or revert /src/d or /src/link.
+    let _plan = m.adopt_survey(stale).unwrap();
+    assert_eq!(
+        m.meta(&p("/src/del")).unwrap(),
+        None,
+        "stale survey must not resurrect deleted file"
+    );
+    assert_eq!(
+        m.meta(&p("/src/d")).unwrap().unwrap().mode() & 0o7777,
+        0o750,
+        "stale survey must not revert updated directory mode"
+    );
+    assert_eq!(
+        m.meta(&p("/src/link")).unwrap().unwrap().content_hash(),
+        hash_bytes(b"t2"),
+        "stale survey must not revert updated symlink target"
+    );
+    let fanned = m.poll(ALICE);
+    assert!(
+        fanned.is_empty(),
+        "stale survey must not emit stale announcements: {fanned:?}"
+    );
+}
+
+#[test]
+fn forced_subtree_rename_and_unchanged_rehash_batch_redb_transactions() {
+    use arborsync_core::{
+        config::LoadedMaster,
+        master::Master,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    const FILE_COUNT: usize = 50;
+
+    // 1. Slave: 50 regular files inside /src/dir renamed to /src/dir_moved.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let store = RedbStorage::in_memory().unwrap();
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+
+        a.seed_remote_dir("src", "/src/dir");
+        for i in 0..FILE_COUNT {
+            let path = format!("/src/dir/f{i:02}");
+            let body = format!("payload-{i:02}");
+            a.seed_remote_file("src", &path, body.as_bytes());
+        }
+
+        fs::rename(local.join("dir"), local.join("dir_moved")).unwrap();
+
+        store.reset_write_txn_count();
+        let msgs = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/dir"),
+                    to: p("/src/dir_moved"),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.write_txn_count(),
+            1,
+            "slave note_local(Renamed) must use 1 write txn for atomic rename + 50 markers"
+        );
+        let (transfer_id, to_new) = match &msgs[..] {
+            [ProtocolMessage::Rename {
+                transfer_id,
+                from,
+                to,
+                to_new,
+                ..
+            }] if from == &p("/src/dir") && to == &p("/src/dir_moved") => {
+                (*transfer_id, to_new.clone())
+            }
+            other => panic!("expected single Rename message, got {other:?}"),
+        };
+
+        store.reset_write_txn_count();
+        let ack_out = a.send(cas_accept(
+            transfer_id,
+            "src",
+            "/src/dir_moved",
+            Some(file_node(&to_new)),
+        ));
+        assert!(ack_out.is_empty(), "unchanged rename ack should emit no traffic: {ack_out:?}");
+        let jobs = a.take_hash_jobs();
+        assert_eq!(
+            jobs.len(),
+            FILE_COUNT,
+            "expected forced rediscovery of all 50 moved regular files"
+        );
+        assert!(
+            store.write_txn_count() <= 2,
+            "slave cas_accept + forced rediscovery of 50 files must use <= 2 write txns, got {}",
+            store.write_txn_count()
+        );
+
+        let dones: Vec<_> = jobs
+            .into_iter()
+            .map(|need| {
+                a.start_hashed(&need.key);
+                need.run()
+            })
+            .collect();
+        store.reset_write_txn_count();
+        let post = a.commit_hashed_batch(dones).unwrap();
+        assert!(
+            post.is_empty(),
+            "unchanged rehash batch must emit zero traffic: {post:?}"
+        );
+        assert_eq!(
+            store.write_txn_count(),
+            1,
+            "slave commit_hashed_batch of 50 unchanged files must use 1 write txn"
+        );
+        assert!(
+            store
+                .list_unverified_hashes(&CheckoutId::new("src"))
+                .unwrap()
+                .is_empty(),
+            "all 50 slave unverified markers must be cleared"
+        );
+    }
+
+    // 2. Master: 50 regular files inside /src/dir renamed to /src/dir_moved.
+    {
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+        let store = RedbStorage::in_memory().unwrap();
+        let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+        let central = s.central_root();
+
+        for i in 0..FILE_COUNT {
+            let rel = format!("src/dir/f{i:02}");
+            let body = format!("payload-{i:02}");
+            s.tree(&central).file(&rel, body.as_bytes());
+        }
+        m.note_local(LocalEvent::Changed(p("/src/dir"))).unwrap();
+
+        fs::rename(central.join("src/dir"), central.join("src/dir_moved")).unwrap();
+
+        store.reset_write_txn_count();
+        let plan = m
+            .plan_local(LocalEvent::Renamed {
+                from: p("/src/dir"),
+                to: p("/src/dir_moved"),
+            })
+            .unwrap();
+        assert_eq!(
+            plan.hash.len(),
+            FILE_COUNT,
+            "master plan_local(Renamed) must queue forced rehash for all 50 moved files"
+        );
+        assert_eq!(
+            store.write_txn_count(),
+            1,
+            "master plan_local(Renamed) must use 1 write txn (atomic rename + 50 markers + forced rediscovery)"
+        );
+
+        let dones: Vec<_> = plan
+            .hash
+            .into_iter()
+            .map(|need| {
+                m.start_hashed(&need.key);
+                need.run()
+            })
+            .collect();
+        store.reset_write_txn_count();
+        let next = m.commit_hashed_batch(dones).unwrap();
+        assert!(
+            next.hash.is_empty(),
+            "unchanged master rehash batch must not queue follow-up hashes"
+        );
+        assert_eq!(
+            store.write_txn_count(),
+            1,
+            "master commit_hashed_batch of 50 unchanged files must use 1 write txn"
+        );
+        assert!(
+            store
+                .list_unverified_hashes(&CheckoutId::master())
+                .unwrap()
+                .is_empty(),
+            "all 50 master unverified markers must be cleared"
+        );
+    }
+}

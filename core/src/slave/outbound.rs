@@ -5,6 +5,7 @@ use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
+use crate::storage::{CheckoutId, RedbStorage};
 use crate::watch::LocalEvent;
 
 use super::operations::{AbortedFulfill, CheckoutLockTrie, LockKind, OperationRegistry};
@@ -212,6 +213,27 @@ pub(super) enum StageMode<'a> {
     Direct(&'a mut Vec<StagedAnnounce>),
 }
 
+#[derive(Default)]
+pub(super) struct UnverifiedBatch {
+    pub(super) mark: Vec<(CheckoutId, CanonicalPath)>,
+    pub(super) clear: Vec<(CheckoutId, CanonicalPath, bool)>,
+}
+
+impl UnverifiedBatch {
+    pub(super) fn flush_marks(&mut self, store: &RedbStorage) -> Result<(), SlaveError> {
+        store
+            .mark_hashes_unverified_multi(std::mem::take(&mut self.mark))
+            .map_err(SlaveError::index)
+    }
+
+    pub(super) fn flush_clears(&mut self, store: &RedbStorage) -> Result<(), SlaveError> {
+        let clears = std::mem::take(&mut self.clear);
+        store
+            .clear_hashes_unverified_multi(&clears)
+            .map_err(SlaveError::index)
+    }
+}
+
 impl Slave {
     pub fn plan_local_batch(
         &mut self,
@@ -347,14 +369,17 @@ impl Slave {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_inspected_dirty(
         &mut self,
         checkout_id: &str,
+        ck: &CheckoutId,
         path: CanonicalPath,
         mode: DirtyMode,
         previous: Option<FileMetadata>,
         inspected: Inspected,
         stage: StageMode<'_>,
+        unverified: &mut UnverifiedBatch,
     ) -> Result<(HashPlan, bool), SlaveError> {
         let (staged, lock_staged, released_transient) = match stage {
             StageMode::Locked {
@@ -384,9 +409,9 @@ impl Slave {
                 }
                 if !was_staged {
                     if is_dir {
-                        self.clear_unresolved(checkout_id, &path)?;
+                        unverified.clear.push((ck.clone(), path.clone(), false));
                     } else if is_symlink {
-                        self.clear_unresolved_prefix(checkout_id, &path)?;
+                        unverified.clear.push((ck.clone(), path.clone(), true));
                     }
                 }
                 if recurse {
@@ -417,11 +442,16 @@ impl Slave {
                 } else {
                     Vec::new()
                 };
-                send.extend(self.note_removed(checkout_id, &path)?);
+                let (removed_msgs, should_clear) =
+                    self.note_removed_deferring_clear(checkout_id, &path)?;
+                if should_clear {
+                    unverified.clear.push((ck.clone(), path, true));
+                }
+                send.extend(removed_msgs);
                 Ok((HashPlan::send(send), false))
             }
             Inspected::Skipped => {
-                self.mark_unresolved(checkout_id, &path)?;
+                unverified.mark.push((ck.clone(), path));
                 Ok((HashPlan::default(), false))
             }
         }
@@ -432,6 +462,7 @@ impl Slave {
             let mut blocked_dirty = Vec::new();
             let mut staged = Vec::new();
             let mut released_transient = false;
+            let mut unverified = UnverifiedBatch::default();
             let res = (|| -> Result<(), SlaveError> {
                 while let Some((checkout_id, path, mode)) = self.outbound.pop_dirty() {
                     if !self.checkouts.contains_key(&checkout_id) {
@@ -441,7 +472,7 @@ impl Slave {
                         blocked_dirty.push((checkout_id, path, mode));
                         continue;
                     }
-                    let central = self.checkout(&checkout_id)?.central.clone();
+                    let (ck, central) = self.checkout_id_central(&checkout_id)?;
                     if is_reserved(&central, &path) {
                         continue;
                     }
@@ -452,7 +483,7 @@ impl Slave {
                         meta::inspect_for_hash_forced(&host, indexed.meta(), force_rehash)
                             .map_err(SlaveError::io(&host))?;
                     if same_stat_forced && !indexed.needs_verification() {
-                        self.mark_unresolved(&checkout_id, &path)?;
+                        unverified.mark.push((ck.clone(), path.clone()));
                     }
                     // Directory announces only need a Point lock so children can pipeline;
                     // files, symlinks, hashes, and deletes require a Subtree lock.
@@ -466,6 +497,7 @@ impl Slave {
                     }
                     let (step, _) = self.apply_inspected_dirty(
                         &checkout_id,
+                        &ck,
                         path,
                         mode,
                         indexed.into_meta(),
@@ -474,19 +506,27 @@ impl Slave {
                             staged: &mut staged,
                             released_transient: &mut released_transient,
                         },
+                        &mut unverified,
                     )?;
                     plan.append(step);
                 }
+                unverified.flush_marks(&self.store)?;
                 if !staged.is_empty() {
                     let (msgs, released) =
                         self.commit_staged_tracking(std::mem::take(&mut staged))?;
                     released_transient |= released;
                     plan.send.extend(msgs);
                 }
+                unverified.flush_clears(&self.store)?;
                 Ok(())
             })();
             if !staged.is_empty() {
                 self.release_staged(staged);
+            }
+            if res.is_err() && !unverified.mark.is_empty() {
+                if let Err(err) = unverified.flush_marks(&self.store) {
+                    log::warn!("persist unresolved hashes on drain_dirty_paths error: {err}");
+                }
             }
             let had_blocked = !blocked_dirty.is_empty();
             for (checkout_id, path, mode) in blocked_dirty {

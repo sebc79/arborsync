@@ -15,7 +15,7 @@ use crate::path::{
 };
 use crate::protocol::ProtocolMessage;
 use crate::rules::{TreeAuthority, WalkAction, decide_under};
-use crate::storage::{CheckoutId, IndexedMeta};
+use crate::storage::{CheckoutId, IndexedMeta, UnverifiedClear};
 
 use super::operations::LockKind;
 use super::outbound::DirtyMode;
@@ -618,97 +618,127 @@ impl Slave {
         checkout_id: &str,
         newly: impl IntoIterator<Item = Walked>,
     ) -> Result<HashPlan, SlaveError> {
+        let ck = self.checkout(checkout_id)?.id.clone();
         let mut plan = HashPlan::default();
-        for row in newly {
-            match row {
-                Walked::Ready(path, found, previous) => {
-                    if self.outbound.has_hashing(checkout_id, &path) {
-                        self.crawl.defer_to_hash(checkout_id, &path);
-                        continue;
-                    }
-                    if self
-                        .outbound
-                        .has_subtree_rename_or_delete(checkout_id, &path)
-                    {
-                        self.outbound
-                            .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
-                        if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
-                            walk.found.remove(&path);
-                        }
-                        continue;
-                    }
-                    if found.is_file() && self.is_unresolved(checkout_id, &path)? {
-                        if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
-                            walk.found.remove(&path);
-                        }
-                        if self.outbound.is_blocked(checkout_id, &path, LockKind::Subtree) {
-                            self.outbound
-                                .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+        let mut to_mark: Vec<CanonicalPath> = Vec::new();
+        let mut to_clear: Vec<(CanonicalPath, bool)> = Vec::new();
+        let res = (|| -> Result<(), SlaveError> {
+            for row in newly {
+                match row {
+                    Walked::Ready(path, found, previous) => {
+                        if self.outbound.has_hashing(checkout_id, &path) {
+                            self.crawl.defer_to_hash(checkout_id, &path);
                             continue;
                         }
-                        let host = self.host_for(checkout_id, &path)?;
-                        let current = self.meta(checkout_id, &path)?;
-                        let need = HashNeed {
-                            key: HashKey::Checkout {
-                                id: checkout_id.into(),
-                                path,
-                            },
-                            host,
-                            previous: current,
-                            generation: 0,
-                        };
-                        plan.append(self.enqueue_hash(need));
-                        continue;
-                    }
-                    let current = self.meta(checkout_id, &path)?;
-                    if current != previous {
-                        if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
-                            walk.found.remove(&path);
-                        }
-                        continue;
-                    }
-                    let (msgs, index_updated) =
-                        self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
-                    if !index_updated {
-                        if found.is_dir() {
-                            self.clear_unresolved(checkout_id, &path)?;
-                        } else if found.is_symlink() {
-                            self.clear_unresolved_prefix(checkout_id, &path)?;
-                        }
-                    }
-                    if index_updated {
-                        if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
-                            if let Some(entry) = walk.found.get_mut(&path) {
-                                entry.expected = Some(found);
-                            }
-                        }
-                    }
-                    plan.send.extend(msgs);
-                }
-                Walked::Needs(need) => {
-                    if let HashKey::Checkout { id, path } = &need.key {
-                        if self.outbound.has_hashing(id, path) {
-                            self.crawl.defer_to_hash(id, path);
-                            continue;
-                        }
-                        if self.outbound.has_subtree_rename_or_delete(id, path)
-                            || self.outbound.is_blocked(id, path, LockKind::Subtree)
+                        if self
+                            .outbound
+                            .has_subtree_rename_or_delete(checkout_id, &path)
                         {
                             self.outbound
-                                .mark_dirty(id, path.clone(), DirtyMode::RECONCILE);
+                                .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
                             if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
-                                walk.awaiting_hash.remove(path);
+                                walk.found.remove(&path);
                             }
                             continue;
                         }
+                        if found.is_file() && self.is_unresolved(checkout_id, &path)? {
+                            if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                                walk.found.remove(&path);
+                            }
+                            if self.outbound.is_blocked(checkout_id, &path, LockKind::Subtree) {
+                                self.outbound
+                                    .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                                continue;
+                            }
+                            let host = self.host_for(checkout_id, &path)?;
+                            let current = self.meta(checkout_id, &path)?;
+                            let need = HashNeed {
+                                key: HashKey::Checkout {
+                                    id: checkout_id.into(),
+                                    path,
+                                },
+                                host,
+                                previous: current,
+                                generation: 0,
+                            };
+                            plan.append(self.enqueue_hash(need));
+                            continue;
+                        }
+                        let current = self.meta(checkout_id, &path)?;
+                        if current != previous {
+                            if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                                walk.found.remove(&path);
+                            }
+                            continue;
+                        }
+                        let (msgs, index_updated) =
+                            self.announce_new_to_index(checkout_id, path.clone(), found.clone())?;
+                        if !index_updated {
+                            if found.is_dir() {
+                                to_clear.push((path.clone(), false));
+                            } else if found.is_symlink() {
+                                to_clear.push((path.clone(), true));
+                            }
+                        }
+                        if index_updated {
+                            if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                                if let Some(entry) = walk.found.get_mut(&path) {
+                                    entry.expected = Some(found);
+                                }
+                            }
+                        }
+                        plan.send.extend(msgs);
                     }
-                    plan.append(self.enqueue_hash(need));
-                }
-                Walked::Skipped(path) => {
-                    self.mark_unresolved(checkout_id, &path)?;
+                    Walked::Needs(need) => {
+                        if let HashKey::Checkout { id, path } = &need.key {
+                            if self.outbound.has_hashing(id, path) {
+                                self.crawl.defer_to_hash(id, path);
+                                continue;
+                            }
+                            if self.outbound.has_subtree_rename_or_delete(id, path)
+                                || self.outbound.is_blocked(id, path, LockKind::Subtree)
+                            {
+                                self.outbound
+                                    .mark_dirty(id, path.clone(), DirtyMode::RECONCILE);
+                                if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
+                                    walk.awaiting_hash.remove(path);
+                                }
+                                continue;
+                            }
+                        }
+                        plan.append(self.enqueue_hash(need));
+                    }
+                    Walked::Skipped(path) => {
+                        to_mark.push(path);
+                    }
                 }
             }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if !to_mark.is_empty() {
+                if let Err(mark_err) = self.store.mark_hashes_unverified(&ck, to_mark.iter()) {
+                    log::warn!("persist skipped hashes on absorb_walked error: {mark_err}");
+                }
+            }
+            return Err(err);
         }
+        self.store
+            .mark_hashes_unverified(&ck, to_mark.iter())
+            .map_err(SlaveError::index)?;
+        let clears: Vec<UnverifiedClear<'_>> = to_clear
+            .iter()
+            .map(|(path, is_prefix)| {
+                if *is_prefix {
+                    UnverifiedClear::Prefix(path)
+                } else {
+                    UnverifiedClear::Exact(path)
+                }
+            })
+            .collect();
+        self.store
+            .clear_hashes_unverified_batch(&ck, &clears)
+            .map_err(SlaveError::index)?;
         Ok(plan)
     }
 
