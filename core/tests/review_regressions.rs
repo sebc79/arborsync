@@ -10547,3 +10547,556 @@ fn master_held_done_vanished_and_newer_do_not_commit_stale_hash() {
         hash_bytes(b"dir-child")
     );
 }
+
+#[test]
+fn indexed_slave() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    a.seed_remote_dir("src", "/src/a");
+    let old_y = a.seed_remote_file("src", "/src/a/y", b"old");
+    let old_gone = a.seed_remote_file("src", "/src/a/gone", b"gone");
+
+    let local = a.local("src");
+    let y_md = fs::symlink_metadata(local.join("a/y")).unwrap();
+    let y_mtime = filetime::FileTime::from_last_modification_time(&y_md);
+    let y_mode = y_md.mode() & 0o7777;
+
+    fs::rename(local.join("a"), local.join("b")).unwrap();
+    fs::write(local.join("b/y"), b"new").unwrap();
+    fs::set_permissions(local.join("b/y"), fs::Permissions::from_mode(y_mode)).unwrap();
+    filetime::set_file_mtime(local.join("b/y"), y_mtime).unwrap();
+    fs::remove_file(local.join("b/gone")).unwrap();
+
+    let out = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/a"),
+                to: p("/src/b"),
+            },
+        )
+        .unwrap();
+    let (id, to_node) = match &out[..] {
+        [ProtocolMessage::Rename {
+            transfer_id,
+            checkout_id,
+            from,
+            to,
+            to_new,
+            ..
+        }] if checkout_id == "src" && from == &p("/src/a") && to == &p("/src/b") => {
+            (*transfer_id, file_node(to_new))
+        }
+        other => panic!("expected atomic Rename fast path, got {other:?}"),
+    };
+
+    let follow = a.send_and_drain(cas_accept(id, "src", "/src/b", Some(to_node)));
+    assert_eq!(
+        a.meta("src", &p("/src/b/gone")).unwrap(),
+        None,
+        "vanished /src/b/gone must be removed from index after Rename settles"
+    );
+    assert_eq!(
+        a.meta("src", &p("/src/b/y"))
+            .unwrap()
+            .expect("/src/b/y indexed")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "same-stat edited /src/b/y must be rehashed and updated after Rename settles"
+    );
+    assert!(
+        follow.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete { path, basis, .. }
+                if path == &p("/src/b/gone") && *basis == file_node(&old_gone)
+        )),
+        "expected corrective Delete for /src/b/gone: {follow:?}"
+    );
+    assert!(
+        follow.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/b/y")
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old_y))
+        )),
+        "expected corrective FileAnnounce for /src/b/y: {follow:?}"
+    );
+}
+
+#[test]
+fn indexed_master() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let _ = m.poll(ALICE);
+
+    m.seed_dir(ALICE, "src", "/src/a");
+    let old_y = m.seed_file(ALICE, "src", "/src/a/y", b"old");
+    let old_gone = m.seed_file(ALICE, "src", "/src/a/gone", b"gone");
+    let _ = m.poll(ALICE);
+
+    let root = s.central_root();
+    let y_md = fs::symlink_metadata(root.join("src/a/y")).unwrap();
+    let y_mtime = filetime::FileTime::from_last_modification_time(&y_md);
+    let y_mode = y_md.mode() & 0o7777;
+
+    fs::rename(root.join("src/a"), root.join("src/b")).unwrap();
+    fs::write(root.join("src/b/y"), b"new").unwrap();
+    fs::set_permissions(root.join("src/b/y"), fs::Permissions::from_mode(y_mode)).unwrap();
+    filetime::set_file_mtime(root.join("src/b/y"), y_mtime).unwrap();
+    fs::remove_file(root.join("src/b/gone")).unwrap();
+
+    m.note_local(LocalEvent::Renamed {
+        from: p("/src/a"),
+        to: p("/src/b"),
+    })
+    .unwrap();
+
+    assert_eq!(
+        m.meta(&p("/src/b/gone")).unwrap(),
+        None,
+        "vanished /src/b/gone must be removed from master index"
+    );
+    assert_eq!(
+        m.meta(&p("/src/b/y"))
+            .unwrap()
+            .expect("/src/b/y indexed on master")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "same-stat edited /src/b/y must be updated on master"
+    );
+
+    let msgs = m.poll(ALICE);
+    assert!(
+        msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Rename { from, to, .. }
+                if from == &p("/src/a") && to == &p("/src/b")
+        )),
+        "expected atomic Rename fanout on master: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::Delete { path, basis, .. }
+                if path == &p("/src/b/gone") && *basis == file_node(&old_gone)
+        )),
+        "expected corrective Delete fanout for /src/b/gone: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/b/y")
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old_y))
+        )),
+        "expected corrective FileAnnounce fanout for /src/b/y: {msgs:?}"
+    );
+}
+
+#[test]
+fn indexed_dir_rename_unchanged_descendants_emit_no_extra_messages() {
+    // 1. Slave clean directory rename: emits only Rename; post-accept verification emits 0 messages.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let a_dir = a.seed_remote_dir("src", "/src/a");
+        a.seed_remote_file("src", "/src/a/y", b"old");
+        let sub_dir = a.seed_remote_dir("src", "/src/a/sub");
+        a.seed_remote_file("src", "/src/a/sub/deep", b"deep-bytes");
+
+        let local = a.local("src");
+        // Align parent dir mtimes with their synced index rows after seeding children.
+        s.tree(&local).set_mtime_ns("a/sub", sub_dir.mtime_ns());
+        s.tree(&local).set_mtime_ns("a", a_dir.mtime_ns());
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+        let out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        let (id, to_node) = match &out[..] {
+            [ProtocolMessage::Rename {
+                transfer_id,
+                from,
+                to,
+                to_new,
+                ..
+            }] if from == &p("/src/a") && to == &p("/src/b") => (*transfer_id, file_node(to_new)),
+            other => panic!("expected single Rename on slave, got {other:?}"),
+        };
+
+        let after_accept = a.send_and_drain(cas_accept(id, "src", "/src/b", Some(to_node)));
+        assert!(
+            after_accept.is_empty(),
+            "clean directory rename on slave must emit zero extra messages after accept: {after_accept:?}"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/b/y")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"old")
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/b/sub/deep"))
+                .unwrap()
+                .unwrap()
+                .content_hash(),
+            hash_bytes(b"deep-bytes")
+        );
+    }
+
+    // 2. Master clean directory rename: fanout contains only Rename and zero extra messages.
+    {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_alice();
+        let _ = m.poll(ALICE);
+
+        let a_dir = m.seed_dir(ALICE, "src", "/src/a");
+        m.seed_file(ALICE, "src", "/src/a/y", b"old");
+        let sub_dir = m.seed_dir(ALICE, "src", "/src/a/sub");
+        m.seed_file(ALICE, "src", "/src/a/sub/deep", b"deep-bytes");
+        let _ = m.poll(ALICE);
+
+        let root = s.central_root();
+        // Align parent dir mtimes with their synced index rows after seeding children.
+        s.tree(&root).set_mtime_ns("src/a/sub", sub_dir.mtime_ns());
+        s.tree(&root).set_mtime_ns("src/a", a_dir.mtime_ns());
+        fs::rename(root.join("src/a"), root.join("src/b")).unwrap();
+        m.note_local(LocalEvent::Renamed {
+            from: p("/src/a"),
+            to: p("/src/b"),
+        })
+        .unwrap();
+
+        let msgs = m.poll(ALICE);
+        assert!(
+            matches!(
+                &msgs[..],
+                [ProtocolMessage::Rename { from, to, .. }]
+                    if from == &p("/src/a") && to == &p("/src/b")
+            ),
+            "clean directory rename on master must emit only Rename: {msgs:?}"
+        );
+        assert_eq!(
+            m.meta(&p("/src/b/y")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"old")
+        );
+        assert_eq!(
+            m.meta(&p("/src/b/sub/deep")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"deep-bytes")
+        );
+    }
+}
+
+#[test]
+fn indexed_file_rename_same_stat_edit_is_detected_on_slave_and_master() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // 1. Slave: regular file renamed and overwritten with same size, mode, and mtime.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        a.seed_remote_file("src", "/src/a", b"old");
+
+        let local = a.local("src");
+        let md = fs::symlink_metadata(local.join("a")).unwrap();
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&md);
+        let orig_mode = md.mode() & 0o7777;
+
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+        fs::write(local.join("b"), b"new").unwrap();
+        fs::set_permissions(local.join("b"), fs::Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(local.join("b"), orig_mtime).unwrap();
+
+        let out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        let (id, to_node) = match &out[..] {
+            [ProtocolMessage::Rename {
+                transfer_id,
+                from,
+                to,
+                to_new,
+                ..
+            }] if from == &p("/src/a") && to == &p("/src/b") => (*transfer_id, file_node(to_new)),
+            other => panic!("expected Rename on slave file rename, got {other:?}"),
+        };
+
+        let follow = a.send_and_drain(cas_accept(id, "src", "/src/b", Some(to_node)));
+        assert_eq!(
+            a.meta("src", &p("/src/b")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"new"),
+            "same-stat edit on renamed regular file must update slave index"
+        );
+        assert!(
+            matches!(
+                &follow[..],
+                [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
+                    if path == &p("/src/b")
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(to_node)
+            ),
+            "expected corrective FileAnnounce for renamed regular file on slave: {follow:?}"
+        );
+
+        // Clean regular-file rename emits zero extra messages after accept.
+        a.seed_remote_file("src", "/src/clean_a", b"same");
+        fs::rename(local.join("clean_a"), local.join("clean_b")).unwrap();
+        let clean_out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/clean_a"),
+                    to: p("/src/clean_b"),
+                },
+            )
+            .unwrap();
+        let (clean_id, clean_node) = match &clean_out[..] {
+            [ProtocolMessage::Rename {
+                transfer_id,
+                to_new,
+                ..
+            }] => (*transfer_id, file_node(to_new)),
+            other => panic!("expected Rename for clean file, got {other:?}"),
+        };
+        assert!(
+            a.send_and_drain(cas_accept(clean_id, "src", "/src/clean_b", Some(clean_node)))
+                .is_empty(),
+            "unchanged renamed regular file must emit zero extra messages on slave"
+        );
+    }
+
+    // 2. Master: regular file renamed and overwritten with same size, mode, and mtime.
+    {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_alice();
+        let _ = m.poll(ALICE);
+
+        m.seed_file(ALICE, "src", "/src/a", b"old");
+        let _ = m.poll(ALICE);
+
+        let root = s.central_root();
+        let md = fs::symlink_metadata(root.join("src/a")).unwrap();
+        let orig_mtime = filetime::FileTime::from_last_modification_time(&md);
+        let orig_mode = md.mode() & 0o7777;
+
+        fs::rename(root.join("src/a"), root.join("src/b")).unwrap();
+        fs::write(root.join("src/b"), b"new").unwrap();
+        fs::set_permissions(root.join("src/b"), fs::Permissions::from_mode(orig_mode)).unwrap();
+        filetime::set_file_mtime(root.join("src/b"), orig_mtime).unwrap();
+
+        m.note_local(LocalEvent::Renamed {
+            from: p("/src/a"),
+            to: p("/src/b"),
+        })
+        .unwrap();
+
+        assert_eq!(
+            m.meta(&p("/src/b")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"new"),
+            "same-stat edit on renamed regular file must update master index"
+        );
+        let msgs = m.poll(ALICE);
+        assert!(
+            msgs.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::Rename { from, to, .. }
+                    if from == &p("/src/a") && to == &p("/src/b")
+            )),
+            "expected Rename fanout on master: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/b") && new.content_hash() == hash_bytes(b"new")
+            )),
+            "expected corrective FileAnnounce for renamed regular file on master: {msgs:?}"
+        );
+
+        // Clean regular-file rename on master emits only Rename.
+        m.seed_file(ALICE, "src", "/src/clean_a", b"same");
+        let _ = m.poll(ALICE);
+        fs::rename(root.join("src/clean_a"), root.join("src/clean_b")).unwrap();
+        m.note_local(LocalEvent::Renamed {
+            from: p("/src/clean_a"),
+            to: p("/src/clean_b"),
+        })
+        .unwrap();
+        let clean_msgs = m.poll(ALICE);
+        assert!(
+            matches!(
+                &clean_msgs[..],
+                [ProtocolMessage::Rename { from, to, .. }]
+                    if from == &p("/src/clean_a") && to == &p("/src/clean_b")
+            ),
+            "unchanged renamed regular file must emit only Rename on master: {clean_msgs:?}"
+        );
+    }
+}
+
+#[test]
+fn indexed_dir_rename_rejected_at_to_undoes_and_reconciles_descendants_at_from() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // 1. CasReject at `to` with master winner dir restores `a`, adopts winner at `b`,
+    //    and reconciles modified & vanished descendants moved back under `a`.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        a.seed_remote_dir("src", "/src/a");
+        let old_y = a.seed_remote_file("src", "/src/a/y", b"old");
+        let old_gone = a.seed_remote_file("src", "/src/a/gone", b"gone");
+
+        let local = a.local("src");
+        let y_md = fs::symlink_metadata(local.join("a/y")).unwrap();
+        let y_mtime = filetime::FileTime::from_last_modification_time(&y_md);
+        let y_mode = y_md.mode() & 0o7777;
+
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+        fs::write(local.join("b/y"), b"new").unwrap();
+        fs::set_permissions(local.join("b/y"), fs::Permissions::from_mode(y_mode)).unwrap();
+        filetime::set_file_mtime(local.join("b/y"), y_mtime).unwrap();
+        fs::remove_file(local.join("b/gone")).unwrap();
+
+        let out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        let id = match &out[..] {
+            [ProtocolMessage::Rename { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected Rename, got {other:?}"),
+        };
+
+        let winner_dir = dir_meta_at(MTIME + 1, 0o040755);
+        let follow = a.send_and_drain(cas_reject(id, "src", "/src/b", Some(winner_dir.clone())));
+
+        assert!(local.join("a").is_dir(), "rename undo must restore /src/a");
+        assert!(local.join("b").is_dir(), "winner dir must be installed at /src/b");
+        assert_eq!(fs::read(local.join("a/y")).unwrap(), b"new");
+        assert!(!local.join("a/gone").exists());
+        assert_eq!(a.meta("src", &p("/src/b")).unwrap(), Some(winner_dir));
+        assert_eq!(
+            a.meta("src", &p("/src/a/gone")).unwrap(),
+            None,
+            "vanished /src/a/gone must be removed after rename undo"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/a/y"))
+                .unwrap()
+                .expect("/src/a/y indexed")
+                .content_hash(),
+            hash_bytes(b"new"),
+            "same-stat edited /src/a/y must be updated after rename undo"
+        );
+        assert!(
+            follow.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p("/src/a/gone") && *basis == file_node(&old_gone)
+            )),
+            "expected corrective Delete for restored /src/a/gone: {follow:?}"
+        );
+        assert!(
+            follow.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p("/src/a/y")
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old_y))
+            )),
+            "expected corrective FileAnnounce for restored /src/a/y: {follow:?}"
+        );
+    }
+
+    // 2. CasReject at `from` with a winner dir (different mode so dir-mtime retry does not fire)
+    //    also restores `a` and reconciles modified & vanished descendants under `a`.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        a.seed_remote_dir("src", "/src/a");
+        let old_y = a.seed_remote_file("src", "/src/a/y", b"old");
+        let old_gone = a.seed_remote_file("src", "/src/a/gone", b"gone");
+
+        let local = a.local("src");
+        let y_md = fs::symlink_metadata(local.join("a/y")).unwrap();
+        let y_mtime = filetime::FileTime::from_last_modification_time(&y_md);
+        let y_mode = y_md.mode() & 0o7777;
+
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+        fs::write(local.join("b/y"), b"new").unwrap();
+        fs::set_permissions(local.join("b/y"), fs::Permissions::from_mode(y_mode)).unwrap();
+        filetime::set_file_mtime(local.join("b/y"), y_mtime).unwrap();
+        fs::remove_file(local.join("b/gone")).unwrap();
+
+        let out = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        let id = match &out[..] {
+            [ProtocolMessage::Rename { transfer_id, .. }] => *transfer_id,
+            other => panic!("expected Rename, got {other:?}"),
+        };
+
+        let winner_from_dir = dir_meta_at(MTIME + 2, 0o040700);
+        let follow =
+            a.send_and_drain(cas_reject(id, "src", "/src/a", Some(winner_from_dir.clone())));
+
+        assert!(local.join("a").is_dir());
+        assert!(!local.join("b").exists());
+        assert_eq!(a.meta("src", &p("/src/a")).unwrap(), Some(winner_from_dir));
+        assert_eq!(a.meta("src", &p("/src/a/gone")).unwrap(), None);
+        assert_eq!(
+            a.meta("src", &p("/src/a/y"))
+                .unwrap()
+                .expect("/src/a/y indexed")
+                .content_hash(),
+            hash_bytes(b"new")
+        );
+        assert!(
+            follow.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p("/src/a/gone") && *basis == file_node(&old_gone)
+            )),
+            "expected corrective Delete for /src/a/gone on from-dir reject: {follow:?}"
+        );
+        assert!(
+            follow.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p("/src/a/y")
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old_y))
+            )),
+            "expected corrective FileAnnounce for /src/a/y on from-dir reject: {follow:?}"
+        );
+    }
+}

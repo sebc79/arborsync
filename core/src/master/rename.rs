@@ -494,10 +494,14 @@ impl Master {
             return self.rediscover_rename_paths([from, to]);
         }
         self.commit_local_rename(&Origin::Local, &from, &to, &from_previous, &found)?;
-        if from_present {
-            return self.rediscover_rename_paths([from]);
+        let mut rediscover = Vec::new();
+        if found.is_dir() || found.is_file() {
+            rediscover.push(to);
         }
-        Ok(HashPlan::default())
+        if from_present {
+            rediscover.push(from);
+        }
+        self.rediscover_rename_paths(rediscover)
     }
 
     fn rediscover_rename_paths(

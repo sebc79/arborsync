@@ -188,7 +188,9 @@ impl Slave {
         plan: HashPlan,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         let mut out = plan.send;
-        out.extend(self.drain_hash_jobs(plan.hash)?);
+        let mut jobs = self.take_hash_jobs();
+        jobs.extend(plan.hash);
+        out.extend(self.drain_hash_jobs(jobs)?);
         Ok(out)
     }
 

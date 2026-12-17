@@ -1254,6 +1254,7 @@ impl Slave {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         let mut preserve_recreated = false;
+        let mut undone_reconcile_from: Option<CanonicalPath> = None;
         match &settled {
             SettledOperation::Rename {
                 from,
@@ -1311,6 +1312,11 @@ impl Slave {
                 match self.undo_rename_disk(&checkout_id, from, to) {
                     Ok(true) => {
                         let moved = self.meta(&checkout_id, to)?;
+                        if moved.as_ref().is_some_and(|m| m.is_dir() || m.is_file())
+                            || from_dir.is_some()
+                        {
+                            undone_reconcile_from = Some(from.clone());
+                        }
                         let ck = self.checkout(&checkout_id)?.id.clone();
                         if let Some(moved) = moved {
                             self.index_ancestors(&checkout_id, from, index::LastSynced::Keep)?;
@@ -1404,7 +1410,7 @@ impl Slave {
         if preserve_recreated {
             self.write_last_synced(&checkout_id, &target_path, None, None)?;
             self.outbound
-                .mark_dirty(&checkout_id, target_path, DirtyMode::CHANGED);
+                .mark_dirty(&checkout_id, target_path, DirtyMode::FORCED_SUBTREE);
             let out = self.pump_outbound_to_pending()?;
             return Ok(SlaveStep::Reply(Reply::Send(out)));
         }
@@ -1422,11 +1428,16 @@ impl Slave {
             }
             Some(winner) => self.apply_new(
                 &checkout_id,
-                target_path,
+                target_path.clone(),
                 winner,
                 SidecarPolicy::AlwaysIfDiffers,
             )?,
         };
+        if let Some(from) = undone_reconcile_from {
+            if target_path != from || keep_strict_descendants {
+                self.schedule_rename_rediscovery(&checkout_id, [from]);
+            }
+        }
         let pumped = self.pump_outbound_to_pending()?;
         Ok(append_step_messages(step, pumped))
     }

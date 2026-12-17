@@ -329,6 +329,9 @@ impl Slave {
         if from_present {
             self.schedule_rename_rediscovery(checkout_id, [from.clone()]);
         }
+        if found.is_dir() || found.is_file() {
+            self.schedule_rename_rediscovery(checkout_id, [to.clone()]);
+        }
         Ok(vec![ProtocolMessage::Rename {
             transfer_id,
             checkout_id: checkout_id.into(),
@@ -339,7 +342,7 @@ impl Slave {
         }])
     }
 
-    fn schedule_rename_rediscovery(
+    pub(super) fn schedule_rename_rediscovery(
         &mut self,
         checkout_id: &str,
         paths: impl IntoIterator<Item = CanonicalPath>,
