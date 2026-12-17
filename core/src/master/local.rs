@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashPlan, VerifiedHash};
@@ -28,6 +28,55 @@ struct StagedLocal {
     path: CanonicalPath,
     new: Option<FileMetadata>,
     previous: Option<FileMetadata>,
+}
+
+#[derive(Default)]
+pub(super) struct MasterUnverifiedBatch {
+    pub(super) mark: Vec<CanonicalPath>,
+    pub(super) clear: Vec<(CanonicalPath, bool)>,
+}
+
+impl MasterUnverifiedBatch {
+    pub(super) fn push_mark(&mut self, path: CanonicalPath) {
+        if !self.clear.is_empty() {
+            self.clear.retain(|(p, _)| p != &path);
+        }
+        self.mark.push(path);
+    }
+
+    pub(super) fn push_clear(&mut self, path: CanonicalPath, is_prefix: bool) {
+        self.clear.push((path, is_prefix));
+    }
+
+    pub(super) fn flush_marks(&mut self, store: &RedbStorage) -> Result<(), MasterError> {
+        if self.mark.is_empty() {
+            return Ok(());
+        }
+        let marks = std::mem::take(&mut self.mark);
+        store
+            .mark_hashes_unverified(&CheckoutId::master(), marks.iter())
+            .map_err(MasterError::index)
+    }
+
+    pub(super) fn flush_clears(&mut self, store: &RedbStorage) -> Result<(), MasterError> {
+        if self.clear.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(&mut self.clear);
+        let clears: Vec<UnverifiedClear<'_>> = entries
+            .iter()
+            .map(|(path, is_prefix)| {
+                if *is_prefix {
+                    UnverifiedClear::Prefix(path)
+                } else {
+                    UnverifiedClear::Exact(path)
+                }
+            })
+            .collect();
+        store
+            .clear_hashes_unverified_batch(&CheckoutId::master(), &clears)
+            .map_err(MasterError::index)
+    }
 }
 
 impl Master {
@@ -77,11 +126,32 @@ impl Master {
             }
         }
         let mut plan = HashPlan::default();
-        for (from, to) in renames {
-            plan.append(self.note_renamed(from, to)?);
-        }
-        for ((_, path), (recurse_dirs, force_rehash)) in dirty {
-            plan.append(self.note_changed_inner(path, recurse_dirs, force_rehash, false)?);
+        let mut unverified = MasterUnverifiedBatch::default();
+        let res = (|| -> Result<(), MasterError> {
+            for (from, to) in renames {
+                plan.append(self.note_renamed(from, to, &mut unverified)?);
+            }
+            for ((_, path), (recurse_dirs, force_rehash)) in dirty {
+                plan.append(self.note_changed_inner(
+                    path,
+                    recurse_dirs,
+                    force_rehash,
+                    false,
+                    &mut unverified,
+                )?);
+            }
+            unverified.flush_marks(&self.store)?;
+            unverified.flush_clears(&self.store)?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if let Err(mark_err) = unverified.flush_marks(&self.store) {
+                log::warn!(
+                    "persist master unresolved hashes on plan_local_batch error: {mark_err}"
+                );
+            }
+            self.retire_unpublished_plan(plan);
+            return Err(err);
         }
         plan.hash
             .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
@@ -115,14 +185,16 @@ impl Master {
         let mut plan = HashPlan::default();
         let mut staged: Vec<StagedLocal> = Vec::new();
         let mut staged_paths: HashSet<CanonicalPath> = HashSet::new();
-        let mut recheck: Vec<CanonicalPath> = Vec::new();
+        let mut recheck: VecDeque<CanonicalPath> = VecDeque::new();
         let mut recheck_seen: HashSet<CanonicalPath> = HashSet::new();
         let mut dirs_to_scan: Vec<CanonicalPath> = Vec::new();
         let mut dirs_to_scan_seen: HashSet<CanonicalPath> = HashSet::new();
         let mut to_mark_unverified: Vec<CanonicalPath> = Vec::new();
         let mut to_clear_unverified: Vec<(CanonicalPath, bool)> = Vec::new();
+        let mut followup_unverified = MasterUnverifiedBatch::default();
         let mut dones = dones.into_iter();
         let mut current_in_progress: Option<CanonicalPath> = None;
+        let mut current_recheck: Option<CanonicalPath> = None;
         let mut staged_committed = false;
 
         let res = (|| -> Result<(), MasterError> {
@@ -144,7 +216,7 @@ impl Master {
                 }
                 if staged_paths.contains(&path) {
                     if recheck_seen.insert(path.clone()) {
-                        recheck.push(path);
+                        recheck.push_back(path);
                     }
                     continue;
                 }
@@ -153,7 +225,7 @@ impl Master {
                 match done.verify_at(&host) {
                     VerifiedHash::Rediscover => {
                         if recheck_seen.insert(path.clone()) {
-                            recheck.push(path);
+                            recheck.push_back(path);
                         }
                     }
                     VerifiedHash::Unresolved { io_error } => {
@@ -176,7 +248,7 @@ impl Master {
                         }
                         if current.as_ref() != done.previous.as_ref() {
                             if recheck_seen.insert(path.clone()) {
-                                recheck.push(path);
+                                recheck.push_back(path);
                             }
                             current_in_progress = None;
                             continue;
@@ -199,7 +271,7 @@ impl Master {
                         let current = self.meta(&path)?;
                         if current.as_ref() != done.previous.as_ref() {
                             if recheck_seen.insert(path.clone()) {
-                                recheck.push(path);
+                                recheck.push_back(path);
                             }
                             current_in_progress = None;
                             continue;
@@ -241,27 +313,40 @@ impl Master {
                 .map_err(MasterError::index)?;
             for dir in dirs_to_scan {
                 if !recheck_seen.contains(&dir) && !self.path_under_active_recovery(&dir) {
-                    plan.append(self.plan_existing_children(&dir, true)?);
+                    plan.append(self.plan_existing_children(
+                        &dir,
+                        true,
+                        &mut followup_unverified,
+                    )?);
                 }
             }
-            for path in recheck {
+            while let Some(path) = recheck.pop_front() {
                 if !self.path_under_active_recovery(&path) {
-                    plan.append(self.note_forced_subtree(path)?);
+                    current_recheck = Some(path.clone());
+                    plan.append(self.note_forced_subtree(path, &mut followup_unverified)?);
+                    current_recheck = None;
                 }
             }
+            followup_unverified.flush_marks(&self.store)?;
+            followup_unverified.flush_clears(&self.store)?;
             plan.hash
                 .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
             Ok(())
         })();
 
-        if res.is_err() {
+        if let Err(err) = res {
             let mut to_mark = to_mark_unverified;
+            to_mark.extend(std::mem::take(&mut followup_unverified.mark));
             if !staged_committed {
                 to_mark.extend(staged_paths);
             }
             if let Some(path) = current_in_progress {
                 to_mark.push(path);
             }
+            if let Some(path) = current_recheck {
+                to_mark.push(path);
+            }
+            to_mark.extend(recheck);
             for done in dones {
                 if done.generation != 0 {
                     if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
@@ -274,14 +359,15 @@ impl Master {
                     to_mark.push(path);
                 }
             }
-            if let Err(err) = self
+            if let Err(mark_err) = self
                 .store
                 .mark_hashes_unverified(&CheckoutId::master(), &to_mark)
             {
-                log::warn!("persist master unresolved hashes on batch error cleanup: {err}");
+                log::warn!("persist master unresolved hashes on batch error cleanup: {mark_err}");
             }
+            self.retire_unpublished_plan(plan);
+            return Err(err);
         }
-        res?;
         Ok(plan)
     }
 
@@ -403,71 +489,61 @@ impl Master {
             .repair_legacy_meta_if_seen()
             .map_err(MasterError::index)?;
         let mut plan = HashPlan::default();
-        let mut walk_needs = walk.needs;
-        let mut need_paths: HashSet<CanonicalPath> = walk_needs
-            .iter()
-            .filter_map(|need| match &need.key {
-                HashKey::Central(path) => Some(path.clone()),
-                HashKey::Checkout { .. } => None,
-            })
-            .collect();
-        let unverified = self
-            .store
-            .list_unverified_hashes(&CheckoutId::master())
-            .map_err(MasterError::index)?;
-        let mut to_clear: Vec<(CanonicalPath, bool)> = Vec::new();
-        for path in unverified {
-            if need_paths.contains(&path)
-                || self.path_under_active_recovery(&path)
-                || path.has_reserved_root_name()
-            {
-                continue;
-            }
-            let host = canonical_to_host(&self.central_root, &path);
-            match meta::inspect_for_hash(&host, None) {
-                Ok(Inspected::NeedHash(host)) => {
-                    let previous = self.meta(&path)?;
-                    need_paths.insert(path.clone());
-                    walk_needs.push(HashNeed {
-                        key: HashKey::Central(path),
-                        host,
-                        previous,
-                        generation: 0,
-                    });
+        let mut unverified_batch = MasterUnverifiedBatch::default();
+        let plan_res = (|| -> Result<(), MasterError> {
+            let mut walk_needs = walk.needs;
+            let mut need_paths: HashSet<CanonicalPath> = walk_needs
+                .iter()
+                .filter_map(|need| match &need.key {
+                    HashKey::Central(path) => Some(path.clone()),
+                    HashKey::Checkout { .. } => None,
+                })
+                .collect();
+            let unverified = self
+                .store
+                .list_unverified_hashes(&CheckoutId::master())
+                .map_err(MasterError::index)?;
+            for path in unverified {
+                if need_paths.contains(&path)
+                    || self.path_under_active_recovery(&path)
+                    || path.has_reserved_root_name()
+                {
+                    continue;
                 }
-                Ok(Inspected::Ready(live)) => {
-                    let is_dir = live.is_dir();
-                    self.note_present(path.clone(), live)?;
-                    to_clear.push((path.clone(), !is_dir));
-                    if is_dir {
-                        plan.append(self.plan_existing_children(&path, true)?);
+                let host = canonical_to_host(&self.central_root, &path);
+                match meta::inspect_for_hash(&host, None) {
+                    Ok(Inspected::NeedHash(host)) => {
+                        let previous = self.meta(&path)?;
+                        need_paths.insert(path.clone());
+                        walk_needs.push(HashNeed {
+                            key: HashKey::Central(path),
+                            host,
+                            previous,
+                            generation: 0,
+                        });
+                    }
+                    Ok(Inspected::Ready(live)) => {
+                        let is_dir = live.is_dir();
+                        self.note_present(path.clone(), live)?;
+                        unverified_batch.push_clear(path.clone(), !is_dir);
+                        if is_dir {
+                            plan.append(self.plan_existing_children(
+                                &path,
+                                true,
+                                &mut unverified_batch,
+                            )?);
+                        }
+                    }
+                    Ok(Inspected::Absent) => {
+                        self.note_removed(&path)?;
+                        unverified_batch.push_clear(path, true);
+                    }
+                    Ok(Inspected::Skipped) => {}
+                    Err(err) => {
+                        log::warn!("rescan unresolved {}: {err}", path.as_str());
                     }
                 }
-                Ok(Inspected::Absent) => {
-                    self.note_removed(&path)?;
-                    to_clear.push((path, true));
-                }
-                Ok(Inspected::Skipped) => {}
-                Err(err) => {
-                    log::warn!("rescan unresolved {}: {err}", path.as_str());
-                }
             }
-        }
-        let clears: Vec<UnverifiedClear<'_>> = to_clear
-            .iter()
-            .map(|(path, is_prefix)| {
-                if *is_prefix {
-                    UnverifiedClear::Prefix(path)
-                } else {
-                    UnverifiedClear::Exact(path)
-                }
-            })
-            .collect();
-        self.store
-            .clear_hashes_unverified_batch(&CheckoutId::master(), &clears)
-            .map_err(MasterError::index)?;
-        let mut walk_skipped: Vec<CanonicalPath> = Vec::new();
-        let needs_res = (|| -> Result<(), MasterError> {
             for mut need in walk_needs {
                 if let HashKey::Central(path) = &need.key {
                     if self.path_under_active_recovery(path) {
@@ -481,7 +557,7 @@ impl Master {
                         }
                         Ok(Inspected::Ready(_)) | Ok(Inspected::Absent) => continue,
                         Ok(Inspected::Skipped) => {
-                            walk_skipped.push(path.clone());
+                            unverified_batch.push_mark(path.clone());
                             continue;
                         }
                         Err(err) => {
@@ -499,22 +575,19 @@ impl Master {
                 self.active_hash_gen.insert(need.key.clone(), generation);
                 plan.hash.push(need);
             }
+            unverified_batch.flush_marks(&self.store)?;
+            unverified_batch.flush_clears(&self.store)?;
             Ok(())
         })();
-        if let Err(err) = needs_res {
-            if !walk_skipped.is_empty() {
-                if let Err(mark_err) = self
-                    .store
-                    .mark_hashes_unverified(&CheckoutId::master(), walk_skipped.iter())
-                {
-                    log::warn!("persist master skipped hashes on adopt_survey error: {mark_err}");
-                }
+        if let Err(err) = plan_res {
+            if let Err(mark_err) = unverified_batch.flush_marks(&self.store) {
+                log::warn!("persist master unresolved hashes on adopt_survey error: {mark_err}");
             }
+            self.retire_unpublished_plan(plan);
             return Err(err);
         }
-        self.store
-            .mark_hashes_unverified(&CheckoutId::master(), walk_skipped.iter())
-            .map_err(MasterError::index)?;
+        plan.hash
+            .retain(|need| self.active_hash_gen.get(&need.key) == Some(&need.generation));
         self.status.rescan(None);
         Ok(plan)
     }
@@ -768,11 +841,43 @@ impl Master {
         }
     }
 
+    /// Unwind every `HashNeed` in an unpublished `HashPlan` after a planning
+    /// error: remove its matching generation from `active_hash_gen`, clear
+    /// `hashing`, and persist all retired paths into `UNVERIFIED_HASHES` in a
+    /// single atomic `redb` batch.
+    pub(super) fn retire_unpublished_plan(&mut self, plan: HashPlan) {
+        if plan.hash.is_empty() {
+            return;
+        }
+        let mut to_mark: Vec<CanonicalPath> = Vec::new();
+        for need in plan.hash {
+            if need.generation != 0 {
+                if self.active_hash_gen.get(&need.key) != Some(&need.generation) {
+                    continue;
+                }
+                self.active_hash_gen.remove(&need.key);
+            }
+            self.hashing.remove(&need.key);
+            if let HashKey::Central(path) = need.key {
+                to_mark.push(path);
+            }
+        }
+        if !to_mark.is_empty() {
+            if let Err(err) = self
+                .store
+                .mark_hashes_unverified(&CheckoutId::master(), to_mark.iter())
+            {
+                log::warn!("persist unresolved hashes on unpublished master plan unwind: {err}");
+            }
+        }
+    }
+
     pub(super) fn note_forced_subtree(
         &mut self,
         path: CanonicalPath,
+        unverified: &mut MasterUnverifiedBatch,
     ) -> Result<HashPlan, MasterError> {
-        self.note_changed_inner(path, true, true, true)
+        self.note_changed_inner(path, true, true, true, unverified)
     }
 
     fn note_changed_inner(
@@ -781,6 +886,7 @@ impl Master {
         recurse_dirs: bool,
         force_rehash: bool,
         force_subtree: bool,
+        unverified: &mut MasterUnverifiedBatch,
     ) -> Result<HashPlan, MasterError> {
         if path.has_reserved_root_name() || self.path_under_active_recovery(&path) {
             return Ok(HashPlan::default());
@@ -792,7 +898,7 @@ impl Master {
             meta::inspect_for_hash_forced(&host, indexed.meta(), force)
                 .map_err(MasterError::io(&host))?;
         if same_stat_forced && !indexed.needs_verification() {
-            self.mark_unresolved(&path)?;
+            unverified.push_mark(path.clone());
         }
         let previous = indexed.into_meta();
         let inspected = match raw_inspected {
@@ -814,23 +920,23 @@ impl Master {
                 let walk = is_dir && (recurse_dirs || previous.is_none());
                 self.note_present(path.clone(), found)?;
                 if is_dir {
-                    self.clear_unresolved(&path)?;
+                    unverified.push_clear(path.clone(), false);
                 } else if is_symlink {
-                    self.clear_unresolved_prefix(&path)?;
+                    unverified.push_clear(path.clone(), true);
                 }
                 if walk {
-                    self.plan_existing_children(&path, force_subtree)
+                    self.plan_existing_children(&path, force_subtree, unverified)
                 } else {
                     Ok(HashPlan::default())
                 }
             }
             Inspected::Absent => {
                 self.note_removed(&path)?;
-                self.clear_unresolved_prefix(&path)?;
+                unverified.push_clear(path, true);
                 Ok(HashPlan::default())
             }
             Inspected::Skipped => {
-                self.mark_unresolved(&path)?;
+                unverified.push_mark(path);
                 Ok(HashPlan::default())
             }
             Inspected::NeedHash(host) => Ok(HashPlan {
@@ -844,11 +950,10 @@ impl Master {
         &mut self,
         dir: &CanonicalPath,
         force_subtree: bool,
+        unverified: &mut MasterUnverifiedBatch,
     ) -> Result<HashPlan, MasterError> {
         let mut plan = HashPlan::default();
         let mut staged: Vec<StagedLocal> = Vec::new();
-        let mut to_mark: Vec<CanonicalPath> = Vec::new();
-        let mut to_clear: Vec<(CanonicalPath, bool)> = Vec::new();
         let mut walked_dirs: Vec<CanonicalPath> = if force_subtree {
             vec![dir.clone()]
         } else {
@@ -856,7 +961,7 @@ impl Master {
         };
         let mut seen_children: HashSet<CanonicalPath> = HashSet::new();
         let root = self.central_root.clone();
-        let walk_res = (|| -> Result<(), MasterError> {
+        let res = (|| -> Result<(), MasterError> {
             crate::crawl::walk_children(
                 &root,
                 &CanonicalPath::root(),
@@ -876,7 +981,7 @@ impl Master {
                         meta::inspect_for_hash_forced(&host_child, indexed.meta(), force)
                             .map_err(MasterError::io(&host_child))?;
                     if same_stat_forced && !indexed.needs_verification() {
-                        to_mark.push(child.clone());
+                        unverified.push_mark(child.clone());
                     }
                     let previous = indexed.into_meta();
                     match raw_inspected {
@@ -910,9 +1015,9 @@ impl Master {
                                     previous,
                                 });
                             } else if is_dir {
-                                to_clear.push((child, false));
+                                unverified.push_clear(child, false);
                             } else if is_symlink {
-                                to_clear.push((child, true));
+                                unverified.push_clear(child, true);
                             }
                             Ok(is_dir)
                         }
@@ -924,11 +1029,11 @@ impl Master {
                             Ok(false)
                         }
                         Inspected::Absent => {
-                            to_clear.push((child, true));
+                            unverified.push_clear(child, true);
                             Ok(false)
                         }
                         Inspected::Skipped => {
-                            to_mark.push(child);
+                            unverified.push_mark(child);
                             Ok(false)
                         }
                     }
@@ -963,38 +1068,13 @@ impl Master {
                     }
                 }
             }
+            self.commit_staged_local(staged)?;
             Ok(())
         })();
-        if let Err(err) = walk_res {
-            if !to_mark.is_empty() {
-                if let Err(mark_err) = self
-                    .store
-                    .mark_hashes_unverified(&CheckoutId::master(), to_mark.iter())
-                {
-                    log::warn!(
-                        "persist master unresolved hashes on plan_existing_children error: {mark_err}"
-                    );
-                }
-            }
+        if let Err(err) = res {
+            self.retire_unpublished_plan(plan);
             return Err(err);
         }
-        self.store
-            .mark_hashes_unverified(&CheckoutId::master(), to_mark.iter())
-            .map_err(MasterError::index)?;
-        self.commit_staged_local(staged)?;
-        let clears: Vec<UnverifiedClear<'_>> = to_clear
-            .iter()
-            .map(|(path, is_prefix)| {
-                if *is_prefix {
-                    UnverifiedClear::Prefix(path)
-                } else {
-                    UnverifiedClear::Exact(path)
-                }
-            })
-            .collect();
-        self.store
-            .clear_hashes_unverified_batch(&CheckoutId::master(), &clears)
-            .map_err(MasterError::index)?;
         Ok(plan)
     }
 

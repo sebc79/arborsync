@@ -310,12 +310,6 @@ impl Master {
             .map_err(MasterError::index)
     }
 
-    pub(super) fn mark_unresolved(&self, path: &CanonicalPath) -> Result<(), MasterError> {
-        self.store
-            .mark_hash_unverified(&CheckoutId::master(), path)
-            .map_err(MasterError::index)
-    }
-
     pub(super) fn clear_unresolved(&self, path: &CanonicalPath) -> Result<(), MasterError> {
         self.store
             .clear_hash_unverified(&CheckoutId::master(), path)

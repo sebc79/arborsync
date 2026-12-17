@@ -12,6 +12,7 @@ use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
 use crate::storage::CheckoutId;
 
+use super::local::MasterUnverifiedBatch;
 use super::roster::{InterestKey, Origin};
 use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
 
@@ -453,6 +454,7 @@ impl Master {
         &mut self,
         from: CanonicalPath,
         to: CanonicalPath,
+        unverified: &mut MasterUnverifiedBatch,
     ) -> Result<HashPlan, MasterError> {
         let from_reserved = from.has_reserved_root_name();
         let to_reserved = to.has_reserved_root_name();
@@ -464,7 +466,7 @@ impl Master {
             } else {
                 [Some(from), Some(to)]
             };
-            return self.rediscover_rename_paths(paths.into_iter().flatten());
+            return self.rediscover_rename_paths(paths.into_iter().flatten(), unverified);
         }
         let host_from = canonical_to_host(&self.central_root, &from);
         let from_present =
@@ -472,9 +474,9 @@ impl Master {
         let from_indexed = self.indexed_meta(&from)?;
         if from_indexed.meta().is_none() {
             if from_present {
-                return self.rediscover_rename_paths([to, from]);
+                return self.rediscover_rename_paths([to, from], unverified);
             }
-            return self.rediscover_rename_paths([to]);
+            return self.rediscover_rename_paths([to], unverified);
         }
         let host_to = canonical_to_host(&self.central_root, &to);
         let found = match meta::collect_for_rescan_status(&host_to, from_indexed.cache_hint())
@@ -482,10 +484,10 @@ impl Master {
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
-                return self.rediscover_rename_paths([from, to]);
+                return self.rediscover_rename_paths([from, to], unverified);
             }
             meta::Collected::Skipped => {
-                self.mark_unresolved(&to)?;
+                unverified.push_mark(to);
                 return Ok(HashPlan::default());
             }
         };
@@ -498,7 +500,7 @@ impl Master {
             true
         };
         if !same_content || !dir_matches {
-            return self.rediscover_rename_paths([from, to]);
+            return self.rediscover_rename_paths([from, to], unverified);
         }
         self.commit_local_rename(&Origin::Local, &from, &to, &from_previous, &found)?;
         let mut rediscover = Vec::new();
@@ -508,17 +510,24 @@ impl Master {
         if from_present {
             rediscover.push(from);
         }
-        self.rediscover_rename_paths(rediscover)
+        self.rediscover_rename_paths(rediscover, unverified)
     }
 
     fn rediscover_rename_paths(
         &mut self,
         paths: impl IntoIterator<Item = CanonicalPath>,
+        unverified: &mut MasterUnverifiedBatch,
     ) -> Result<HashPlan, MasterError> {
         let mut plan = HashPlan::default();
         for path in paths {
             if !path.has_reserved_root_name() {
-                plan.append(self.note_forced_subtree(path)?);
+                match self.note_forced_subtree(path, unverified) {
+                    Ok(sub) => plan.append(sub),
+                    Err(err) => {
+                        self.retire_unpublished_plan(plan);
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(plan)

@@ -14109,3 +14109,239 @@ fn crash_behind_blocked_rename_hint_preserves_destination_verification() {
         "expected FileAnnounce for /src/b with `new`: {emitted:?}"
     );
 }
+
+#[test]
+fn master_batch() {
+    use arborsync_core::{
+        config::LoadedMaster,
+        master::Master,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    const FILE_COUNT: usize = 64;
+
+    let s = SyncSandbox::new();
+    let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let store = RedbStorage::in_memory().unwrap();
+    let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+    let central = s.central_root();
+
+    for i in 0..FILE_COUNT {
+        let rel = format!("src/f{i:02}");
+        let body = format!("old-{i:02}");
+        s.tree(&central).file(&rel, body.as_bytes());
+    }
+    m.note_local(LocalEvent::Changed(p("/src"))).unwrap();
+
+    // Perform same-size, same-mtime edits on all 64 files.
+    let mut events = Vec::with_capacity(FILE_COUNT);
+    for i in 0..FILE_COUNT {
+        let f = central.join(format!("src/f{i:02}"));
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+        let body = format!("new-{i:02}");
+        fs::write(&f, body.as_bytes()).unwrap();
+        filetime::set_file_mtime(&f, orig_mtime).unwrap();
+        events.push(LocalEvent::Changed(p(&format!("/src/f{i:02}"))));
+    }
+
+    store.reset_write_txn_count();
+    let plan = m.plan_local_batch(events).unwrap();
+    assert_eq!(
+        plan.hash.len(),
+        FILE_COUNT,
+        "master plan_local_batch must enqueue forced hashes for all 64 same-stat files"
+    );
+    assert!(
+        store.write_txn_count() <= 1,
+        "master plan_local_batch of 64 same-stat changed files must batch UNVERIFIED_HASHES into <= 1 write txn, got {}",
+        store.write_txn_count()
+    );
+    assert_eq!(
+        store
+            .list_unverified_hashes(&CheckoutId::master())
+            .unwrap()
+            .len(),
+        FILE_COUNT,
+        "all 64 same-stat files must be durably marked in UNVERIFIED_HASHES before returning plan"
+    );
+
+    // Committing the hashed batch must update all 64 rows and clear all markers.
+    let dones: Vec<_> = plan
+        .hash
+        .into_iter()
+        .map(|need| {
+            m.start_hashed(&need.key);
+            need.run()
+        })
+        .collect();
+    let next = m.commit_hashed_batch(dones).unwrap();
+    assert!(next.hash.is_empty());
+    assert!(
+        store
+            .list_unverified_hashes(&CheckoutId::master())
+            .unwrap()
+            .is_empty(),
+        "all 64 master unverified markers must be cleared after commit_hashed_batch"
+    );
+    for i in 0..FILE_COUNT {
+        let body = format!("new-{i:02}");
+        assert_eq!(
+            m.meta(&p(&format!("/src/f{i:02}")))
+                .unwrap()
+                .unwrap()
+                .content_hash(),
+            hash_bytes(body.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn master_plan_local_batch_error_unwinds_prior_hash_and_retains_unverified_marker() {
+    use std::os::unix::fs::symlink;
+
+    use arborsync_core::{
+        config::LoadedMaster,
+        master::Master,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let store = RedbStorage::in_memory().unwrap();
+    let mut m = Master::open(LoadedMaster::load(&cfg_path).unwrap(), store.clone()).unwrap();
+    let central = s.central_root();
+
+    s.tree(&central).file("src/x", b"old");
+    m.note_local(LocalEvent::Changed(p(P))).unwrap();
+
+    let f = central.join("src/x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+    fs::write(&f, b"new").unwrap();
+    filetime::set_file_mtime(&f, orig_mtime).unwrap();
+
+    // Symlink loop `z -> z` causes `/src/z/y` to fail mid-batch AFTER `/src/x`
+    // has already been enqueued into the unpublished `HashPlan`.
+    symlink("z", central.join("src/z")).unwrap();
+    let err = m.plan_local_batch([
+        LocalEvent::Changed(p(P)),
+        LocalEvent::Changed(p("/src/z/y")),
+    ]);
+    assert!(
+        err.is_err(),
+        "master batch containing path through symlink loop must fail: {err:?}"
+    );
+    assert!(
+        store
+            .is_hash_unverified(&CheckoutId::master(), &p(P))
+            .unwrap(),
+        "retire_unpublished_plan must retain durable UNVERIFIED_HASHES marker for /src/x"
+    );
+
+    fs::remove_file(central.join("src/z")).unwrap();
+    m.rescan().unwrap();
+    assert_eq!(
+        m.meta(&p(P))
+            .unwrap()
+            .expect("/src/x indexed after recovery rescan")
+            .content_hash(),
+        hash_bytes(b"new"),
+        "master recovery rescan must observe same-stat `new` content after unpublished plan unwind"
+    );
+    assert!(
+        !store
+            .is_hash_unverified(&CheckoutId::master(), &p(P))
+            .unwrap(),
+        "/src/x unverified marker must clear after verified rescan commit"
+    );
+}
+
+#[test]
+fn slave_batch_64_same_stat_changed_files_uses_single_marker_transaction() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    const FILE_COUNT: usize = 64;
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+
+    for i in 0..FILE_COUNT {
+        let path = format!("/src/f{i:02}");
+        let body = format!("old-{i:02}");
+        a.seed_remote_file("src", &path, body.as_bytes());
+    }
+
+    // Perform same-size, same-mtime edits on all 64 files.
+    let mut events = Vec::with_capacity(FILE_COUNT);
+    for i in 0..FILE_COUNT {
+        let f = local.join(format!("f{i:02}"));
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&f).unwrap());
+        let body = format!("new-{i:02}");
+        fs::write(&f, body.as_bytes()).unwrap();
+        filetime::set_file_mtime(&f, orig_mtime).unwrap();
+        events.push(LocalEvent::Changed(p(&format!("/src/f{i:02}"))));
+    }
+
+    store.reset_write_txn_count();
+    let plan = a.plan_local_batch("src", events).unwrap();
+    assert_eq!(
+        plan.hash.len(),
+        FILE_COUNT,
+        "slave plan_local_batch must enqueue forced hashes for all 64 same-stat files"
+    );
+    assert!(
+        store.write_txn_count() <= 1,
+        "slave plan_local_batch of 64 same-stat changed files must batch UNVERIFIED_HASHES into <= 1 write txn, got {}",
+        store.write_txn_count()
+    );
+    assert_eq!(
+        store
+            .list_unverified_hashes(&CheckoutId::new("src"))
+            .unwrap()
+            .len(),
+        FILE_COUNT,
+        "all 64 same-stat files must be durably marked in UNVERIFIED_HASHES before returning plan"
+    );
+
+    // Committing the hashed batch must announce all 64 new contents and clear all markers.
+    let dones: Vec<_> = plan
+        .hash
+        .into_iter()
+        .map(|need| {
+            a.start_hashed(&need.key);
+            need.run()
+        })
+        .collect();
+    let msgs = a.commit_hashed_batch(dones).unwrap();
+    assert_eq!(
+        msgs.len(),
+        FILE_COUNT,
+        "expected 64 FileAnnounce messages after committing 64 changed files"
+    );
+    assert!(
+        store
+            .list_unverified_hashes(&CheckoutId::new("src"))
+            .unwrap()
+            .is_empty(),
+        "all 64 slave unverified markers must be cleared after commit_hashed_batch"
+    );
+    for i in 0..FILE_COUNT {
+        let body = format!("new-{i:02}");
+        assert_eq!(
+            a.meta("src", &p(&format!("/src/f{i:02}")))
+                .unwrap()
+                .unwrap()
+                .content_hash(),
+            hash_bytes(body.as_bytes())
+        );
+    }
+}
