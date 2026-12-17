@@ -11,7 +11,7 @@ use crate::path::{
     strip_central,
 };
 use crate::protocol::ProtocolMessage;
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, IndexedMeta};
 
 pub(crate) enum Walked {
     Ready(CanonicalPath, FileMetadata, Option<FileMetadata>),
@@ -291,8 +291,7 @@ impl RescanWalk {
     pub(crate) fn take_unstated<E>(
         &mut self,
         budget: usize,
-        mut previous: impl FnMut(&CanonicalPath) -> Result<Option<FileMetadata>, E>,
-        mut force_rehash: impl FnMut(&CanonicalPath) -> bool,
+        mut lookup: impl FnMut(&CanonicalPath) -> Result<IndexedMeta, E>,
     ) -> Result<Vec<RescanStat>, WalkError<E>> {
         if self.inflight_stat > 0 {
             return Ok(Vec::new());
@@ -307,8 +306,9 @@ impl RescanWalk {
                         rel_child.as_str().trim_start_matches('/'),
                     )
                     .map_err(WalkError::Path)?;
-                    let prior = previous(&child).map_err(WalkError::Index)?;
-                    let force_rehash = force_rehash(&child);
+                    let indexed = lookup(&child).map_err(WalkError::Index)?;
+                    let force_rehash = indexed.needs_verification();
+                    let prior = indexed.into_meta();
                     needs.push(RescanStat {
                         walk_id: self.id,
                         checkout_id: self.checkout_id.clone(),
@@ -388,13 +388,12 @@ impl RescanWalk {
     pub(crate) fn collect<E>(
         &mut self,
         budget: usize,
-        mut previous: impl FnMut(&CanonicalPath) -> Result<Option<FileMetadata>, E>,
-        mut force_rehash: impl FnMut(&CanonicalPath) -> bool,
+        mut lookup: impl FnMut(&CanonicalPath) -> Result<IndexedMeta, E>,
     ) -> Result<Vec<Walked>, WalkError<E>> {
         let mut newly = Vec::new();
         let mut used = 0;
         while used < budget {
-            let needs = self.take_unstated(budget - used, &mut previous, &mut force_rehash)?;
+            let needs = self.take_unstated(budget - used, &mut lookup)?;
             if needs.is_empty() {
                 break;
             }

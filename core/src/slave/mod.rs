@@ -29,7 +29,7 @@ use crate::protocol::{
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
-use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, IndexedMeta, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
@@ -238,7 +238,6 @@ pub struct Slave {
     pending_hash: Vec<HashNeed>,
     next_hash_gen: u64,
     active_hash_gen: HashMap<HashKey, u64>,
-    unresolved_hashes: HashSet<HashKey>,
     status: StatusLedger,
     subscribed: bool,
 }
@@ -274,7 +273,6 @@ impl Slave {
             pending_hash: Vec::new(),
             next_hash_gen: 1,
             active_hash_gen: HashMap::new(),
-            unresolved_hashes: HashSet::new(),
             status: StatusLedger::default(),
             subscribed: false,
         };
@@ -429,87 +427,191 @@ impl Slave {
         self.crawl.clear_all_awaiting_hashes();
     }
 
-    pub(super) fn mark_unresolved(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        self.unresolved_hashes.insert(HashKey::Checkout {
-            id: checkout_id.to_string(),
-            path: path.clone(),
-        });
-    }
-
-    pub(super) fn clear_unresolved(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        if self.unresolved_hashes.is_empty() {
-            return;
-        }
-        self.unresolved_hashes.remove(&HashKey::Checkout {
-            id: checkout_id.to_string(),
-            path: path.clone(),
-        });
-    }
-
-    pub(super) fn clear_unresolved_prefix(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        if self.unresolved_hashes.is_empty() {
-            return;
-        }
-        self.unresolved_hashes.retain(|key| {
-            !matches!(
-                key,
-                HashKey::Checkout { id, path } if id == checkout_id && prefix.covers(path)
-            )
-        });
-    }
-
-    pub(super) fn clear_unresolved_checkout(&mut self, checkout_id: &str) {
-        if self.unresolved_hashes.is_empty() {
-            return;
-        }
-        self.unresolved_hashes.retain(|key| {
-            !matches!(key, HashKey::Checkout { id, .. } if id == checkout_id)
-        });
-    }
-
-    pub(super) fn remap_unresolved_prefix(
-        &mut self,
+    pub(super) fn indexed_meta(
+        &self,
         checkout_id: &str,
-        from: &CanonicalPath,
-        to: &CanonicalPath,
-    ) {
-        if self.unresolved_hashes.is_empty() {
-            return;
-        }
-        let mut remapped = Vec::new();
-        self.unresolved_hashes.retain(|key| match key {
-            HashKey::Checkout { id, path } if id == checkout_id && from.covers(path) => {
-                remapped.push(HashKey::Checkout {
-                    id: id.clone(),
-                    path: index::remap_prefix(from, to, path),
-                });
-                false
-            }
-            HashKey::Checkout { id, path } if id == checkout_id && to.covers(path) => false,
-            _ => true,
-        });
-        self.unresolved_hashes.extend(remapped);
+        path: &CanonicalPath,
+    ) -> Result<IndexedMeta, SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        self.store
+            .get_indexed_meta(&checkout.id, path)
+            .map_err(SlaveError::index)
     }
 
-    pub(super) fn is_unresolved(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
-        if self.unresolved_hashes.is_empty() {
-            return false;
+    pub(super) fn is_unresolved(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<bool, SlaveError> {
+        let Some(checkout) = self.checkouts.get(checkout_id) else {
+            return Ok(false);
+        };
+        self.store
+            .is_hash_unverified(&checkout.id, path)
+            .map_err(SlaveError::index)
+    }
+
+    pub(super) fn mark_unresolved(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<(), SlaveError> {
+        let Some(checkout) = self.checkouts.get(checkout_id) else {
+            return Ok(());
+        };
+        self.store
+            .mark_hash_unverified(&checkout.id, path)
+            .map_err(SlaveError::index)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn mark_unresolved_best_effort(&self, checkout_id: &str, path: &CanonicalPath) {
+        if let Err(err) = self.mark_unresolved(checkout_id, path) {
+            log::warn!(
+                "persist unresolved hash for {checkout_id} {}: {err}",
+                path.as_str()
+            );
         }
-        self.unresolved_hashes.contains(&HashKey::Checkout {
-            id: checkout_id.to_string(),
-            path: path.clone(),
-        })
+    }
+
+    pub(super) fn clear_unresolved(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<(), SlaveError> {
+        let Some(checkout) = self.checkouts.get(checkout_id) else {
+            return Ok(());
+        };
+        self.store
+            .clear_hash_unverified(&checkout.id, path)
+            .map_err(SlaveError::index)
+    }
+
+    pub(super) fn clear_unresolved_prefix(
+        &self,
+        checkout_id: &str,
+        prefix: &CanonicalPath,
+    ) -> Result<(), SlaveError> {
+        let Some(checkout) = self.checkouts.get(checkout_id) else {
+            return Ok(());
+        };
+        self.store
+            .clear_hash_unverified_prefix(&checkout.id, prefix)
+            .map_err(SlaveError::index)
+    }
+
+    pub(super) fn clear_unresolved_checkout(&self, checkout_id: &str) -> Result<(), SlaveError> {
+        self.store
+            .clear_hash_unverified_checkout(&CheckoutId::new(checkout_id))
+            .map_err(SlaveError::index)
+    }
+
+    /// Persist all in-flight hash jobs and forced dirty-rehash obligations to
+    /// `UNVERIFIED_HASHES` in a single atomic `redb` write transaction before
+    /// discarding session-scoped in-memory queues (session reset, reconnect,
+    /// `SubscribeAck`, rescan abort, or recovery preemption).
+    pub(super) fn persist_in_flight_obligations(
+        &self,
+        filter_checkout: Option<&str>,
+    ) -> Result<(), SlaveError> {
+        let mut seen: HashSet<(CheckoutId, CanonicalPath)> = HashSet::new();
+        let mut entries: Vec<(CheckoutId, CanonicalPath)> = Vec::new();
+        let mut push_if_covered = |id: &str, path: &CanonicalPath| {
+            if filter_checkout.is_some_and(|f| f != id) {
+                return;
+            }
+            let Some(checkout) = self.checkouts.get(id) else {
+                return;
+            };
+            if !checkout.central.covers(path) {
+                return;
+            }
+            let pair = (checkout.id.clone(), path.clone());
+            if seen.insert(pair.clone()) {
+                entries.push(pair);
+            }
+        };
+
+        for key in self
+            .active_hash_gen
+            .keys()
+            .chain(self.hashing.iter())
+            .chain(self.pending_hash.iter().map(|need| &need.key))
+        {
+            if let HashKey::Checkout { id, path } = key {
+                push_if_covered(id, path);
+            }
+        }
+
+        for (id, path, force_subtree) in self.outbound.forced_dirty_paths(filter_checkout) {
+            let Some(checkout) = self.checkouts.get(&id) else {
+                continue;
+            };
+            if checkout.central.covers(&path) {
+                let pair = (checkout.id.clone(), path.clone());
+                if seen.insert(pair.clone()) {
+                    entries.push(pair);
+                }
+            }
+            if force_subtree {
+                for (desc_path, meta) in self
+                    .store
+                    .range_meta(&checkout.id, &path)
+                    .map_err(SlaveError::index)?
+                {
+                    if meta.is_file() && checkout.central.covers(&desc_path) {
+                        let pair = (checkout.id.clone(), desc_path);
+                        if seen.insert(pair.clone()) {
+                            entries.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.store
+            .mark_hashes_unverified_multi(entries)
+            .map_err(SlaveError::index)
     }
 
     /// Unified handler for [`apply::CommitOutcome::Diverged`] on any slave
-    /// checkout mutation: invalidates any in-flight hash jobs under each
-    /// affected path, forces an uncached subtree reconciliation
-    /// (`DirtyMode::FORCED_SUBTREE` -> `force_rehash = true`,
+    /// checkout mutation: persists unverified-hash markers for each affected
+    /// path and its indexed regular-file descendants, invalidates any in-flight
+    /// hash jobs under each affected path, forces an uncached subtree
+    /// reconciliation (`DirtyMode::FORCED_SUBTREE` -> `force_rehash = true`,
     /// `force_subtree = true`, propagating uncached rehashing and vanished
     /// indexed descendant discovery across the entire subtree), and clears the
     /// checkout's convergence cache so the next pump / root report immediately
     /// reconciles actual disk state.
     pub(super) fn on_commit_diverged(&mut self, checkout_id: &str, paths: &[&CanonicalPath]) {
+        if let Some(checkout) = self.checkouts.get(checkout_id) {
+            let ck = checkout.id.clone();
+            let mut entries: Vec<(CheckoutId, CanonicalPath)> = Vec::new();
+            let mut seen: HashSet<CanonicalPath> = HashSet::new();
+            for path in paths {
+                if seen.insert((*path).clone()) {
+                    entries.push((ck.clone(), (*path).clone()));
+                }
+                match self.store.range_meta(&ck, path) {
+                    Ok(rows) => {
+                        for (desc_path, meta) in rows {
+                            if meta.is_file() && seen.insert(desc_path.clone()) {
+                                entries.push((ck.clone(), desc_path));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "list descendants for unresolved commit divergence {checkout_id} {}: {err}",
+                            path.as_str()
+                        );
+                    }
+                }
+            }
+            if let Err(err) = self.store.mark_hashes_unverified_multi(entries) {
+                log::warn!("persist unresolved hashes on commit divergence {checkout_id}: {err}");
+            }
+        }
         for path in paths {
             self.invalidate_hash_prefix(checkout_id, path);
             self.outbound
@@ -532,6 +634,9 @@ impl Slave {
     /// queues, pending bulk/pull/rename state, and unapplied restore epochs) so
     /// disconnecting mid-rescan or mid-hash never wedges a later session.
     pub fn reset_session_state(&mut self) {
+        if let Err(err) = self.persist_in_flight_obligations(None) {
+            log::warn!("persist unresolved hashes on session reset: {err}");
+        }
         self.subscribed = false;
         self.outbound.clear_all();
         self.crawl.clear();
@@ -679,15 +784,9 @@ impl Slave {
             match change.meta {
                 Some(meta) => {
                     self.invalidate_hash_for_write(checkout_id, change.path, meta.is_dir());
-                    if meta.is_dir() {
-                        self.clear_unresolved(checkout_id, change.path);
-                    } else {
-                        self.clear_unresolved_prefix(checkout_id, change.path);
-                    }
                 }
                 None => {
                     self.invalidate_hash_prefix(checkout_id, change.path);
-                    self.clear_unresolved_prefix(checkout_id, change.path);
                 }
             }
         }
@@ -716,7 +815,6 @@ impl Slave {
         let checkout_id = ck.as_str();
         self.invalidate_hash_prefix(checkout_id, from);
         self.invalidate_hash_prefix(checkout_id, to);
-        self.remap_unresolved_prefix(checkout_id, from, to);
         Ok(())
     }
 
@@ -792,7 +890,7 @@ impl Slave {
             self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
             self.invalidate_hash_checkout(id);
-            self.clear_unresolved_checkout(id);
+            self.clear_unresolved_checkout(id)?;
         }
         for (id, checkout) in added {
             self.checkouts.insert(id, checkout);
@@ -1022,9 +1120,9 @@ impl Slave {
                     )?;
                     self.invalidate_hash_for_write(&checkout_id, &path, new.is_dir());
                     if new.is_dir() {
-                        self.clear_unresolved(&checkout_id, &path);
+                        self.clear_unresolved(&checkout_id, &path)?;
                     } else {
-                        self.clear_unresolved_prefix(&checkout_id, &path);
+                        self.clear_unresolved_prefix(&checkout_id, &path)?;
                     }
                 }
                 self.clear_convergence_cache(&checkout_id);
@@ -1168,6 +1266,7 @@ impl Slave {
                 self.store
                     .write_batch(|batch| {
                         batch.del_last_synced(&ck, &path)?;
+                        batch.clear_hash_unverified_prefix(&ck, &path)?;
                         if let Some(id) = mutation_id {
                             batch.put_committed_mutation(id)?;
                         }
@@ -1194,7 +1293,6 @@ impl Slave {
             Err(err) => return Err(err.into_error_logged("slave delete")),
         };
         self.invalidate_hash_prefix(&checkout_id, &path);
-        self.clear_unresolved_prefix(&checkout_id, &path);
         committed.reclaim_with_store(&self.store)?;
         self.clear_convergence_cache(&checkout_id);
         Ok(Reply::Send(self.pump_and_report()?))
@@ -1542,6 +1640,7 @@ impl Slave {
     ) -> Result<SlaveStep, SlaveError> {
         match failure {
             TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
+                self.persist_in_flight_obligations(Some(checkout_id))?;
                 self.outbound.clear_outbound_checkout(checkout_id);
                 self.invalidate_hash_checkout(checkout_id);
                 Ok(SlaveStep::Reply(Reply::Send(Vec::new())))
@@ -1740,14 +1839,8 @@ impl Slave {
         };
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(checkout_id, dir, found.is_dir());
-            self.clear_unresolved(checkout_id, dir);
         }
         self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
-        if new.is_dir() {
-            self.clear_unresolved(checkout_id, path);
-        } else {
-            self.clear_unresolved_prefix(checkout_id, path);
-        }
         committed.reclaim_with_store(&self.store)?;
         Ok(InstallOutcome::Applied)
     }
@@ -1837,11 +1930,6 @@ impl Slave {
             Err(err) => return Err(err.into_error_logged("slave apply_meta")),
         };
         self.invalidate_hash_for_write(checkout_id, path, new.is_dir());
-        if new.is_dir() {
-            self.clear_unresolved(checkout_id, path);
-        } else {
-            self.clear_unresolved_prefix(checkout_id, path);
-        }
         committed.reclaim_with_store(&self.store)?;
         Ok(ApplyMetaOutcome::Applied)
     }
@@ -1963,7 +2051,6 @@ impl Slave {
             Err(err) => return Err(err.into_error_logged("slave remove")),
         };
         self.invalidate_hash_prefix(checkout_id, path);
-        self.clear_unresolved_prefix(checkout_id, path);
         committed.reclaim_with_store(&self.store)?;
         Ok(RemoveOutcome::Removed)
     }

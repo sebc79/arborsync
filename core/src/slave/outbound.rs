@@ -153,6 +153,19 @@ impl OperationRegistry {
         Some((checkout_id, path, mode))
     }
 
+    pub(super) fn forced_dirty_paths(
+        &self,
+        filter_checkout: Option<&str>,
+    ) -> Vec<(String, CanonicalPath, bool)> {
+        self.dirty
+            .iter()
+            .filter(|((ck, _, _), mode)| {
+                mode.force_rehash && filter_checkout.is_none_or(|f| f == ck.as_str())
+            })
+            .map(|((ck, _, path), mode)| (ck.clone(), path.clone(), mode.force_subtree))
+            .collect()
+    }
+
     pub(super) fn push_rename_hint(
         &mut self,
         checkout_id: &str,
@@ -371,9 +384,9 @@ impl Slave {
                 }
                 if !was_staged {
                     if is_dir {
-                        self.clear_unresolved(checkout_id, &path);
+                        self.clear_unresolved(checkout_id, &path)?;
                     } else if is_symlink {
-                        self.clear_unresolved_prefix(checkout_id, &path);
+                        self.clear_unresolved_prefix(checkout_id, &path)?;
                     }
                 }
                 if recurse {
@@ -408,7 +421,7 @@ impl Slave {
                 Ok((HashPlan::send(send), false))
             }
             Inspected::Skipped => {
-                self.mark_unresolved(checkout_id, &path);
+                self.mark_unresolved(checkout_id, &path)?;
                 Ok((HashPlan::default(), false))
             }
         }
@@ -433,15 +446,14 @@ impl Slave {
                         continue;
                     }
                     let host = self.host_for(&checkout_id, &path)?;
-                    let previous = self.meta(&checkout_id, &path)?;
-                    let force_rehash = mode.force_rehash || self.is_unresolved(&checkout_id, &path);
-                    let hash_hint = if force_rehash {
-                        None
-                    } else {
-                        previous.as_ref()
-                    };
-                    let inspected =
-                        meta::inspect_for_hash(&host, hash_hint).map_err(SlaveError::io(&host))?;
+                    let indexed = self.indexed_meta(&checkout_id, &path)?;
+                    let force_rehash = mode.force_rehash || indexed.needs_verification();
+                    let (inspected, same_stat_forced) =
+                        meta::inspect_for_hash_forced(&host, indexed.meta(), force_rehash)
+                            .map_err(SlaveError::io(&host))?;
+                    if same_stat_forced && !indexed.needs_verification() {
+                        self.mark_unresolved(&checkout_id, &path)?;
+                    }
                     // Directory announces only need a Point lock so children can pipeline;
                     // files, symlinks, hashes, and deletes require a Subtree lock.
                     let needs_subtree = !matches!(&inspected, Inspected::Skipped)
@@ -456,7 +468,7 @@ impl Slave {
                         &checkout_id,
                         path,
                         mode,
-                        previous,
+                        indexed.into_meta(),
                         inspected,
                         StageMode::Locked {
                             staged: &mut staged,

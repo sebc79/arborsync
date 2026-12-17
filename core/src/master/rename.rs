@@ -285,11 +285,9 @@ impl Master {
 
         for (dir, found) in &missing_ancestors {
             self.invalidate_hash_for_write(dir, found.is_dir());
-            self.clear_unresolved(dir);
         }
         self.invalidate_hash_prefix(from);
         self.invalidate_hash_prefix(to);
-        self.remap_unresolved_prefix(from, to);
         self.drop_pending_under(from);
         self.drop_pending_under(to);
         self.note_central_change(from);
@@ -469,19 +467,15 @@ impl Master {
         let host_from = canonical_to_host(&self.central_root, &from);
         let from_present =
             meta::still_present(&host_from).map_err(MasterError::io(&host_from))?;
-        let Some(from_previous) = self.meta(&from)? else {
+        let from_indexed = self.indexed_meta(&from)?;
+        if from_indexed.meta().is_none() {
             if from_present {
                 return self.rediscover_rename_paths([to, from]);
             }
             return self.rediscover_rename_paths([to]);
-        };
+        }
         let host_to = canonical_to_host(&self.central_root, &to);
-        let hint = if self.unresolved_hashes.contains(&from) {
-            None
-        } else {
-            Some(&from_previous)
-        };
-        let found = match meta::collect_for_rescan_status(&host_to, hint)
+        let found = match meta::collect_for_rescan_status(&host_to, from_indexed.cache_hint())
             .map_err(MasterError::io(&host_to))?
         {
             meta::Collected::Present(found) => found,
@@ -489,10 +483,11 @@ impl Master {
                 return self.rediscover_rename_paths([from, to]);
             }
             meta::Collected::Skipped => {
-                self.mark_unresolved(&to);
+                self.mark_unresolved(&to)?;
                 return Ok(HashPlan::default());
             }
         };
+        let from_previous = from_indexed.into_meta().expect("checked present");
         let same_content =
             found.kind() == from_previous.kind() && found.content() == from_previous.content();
         let dir_matches = if from_present && found.is_dir() {
@@ -540,7 +535,7 @@ impl Master {
             if &entry_path == from {
                 continue;
             }
-            if self.unresolved_hashes.contains(&entry_path) {
+            if self.is_unresolved(&entry_path)? {
                 return Ok(false);
             }
             let rel = strip_central(from, &entry_path)?;

@@ -12648,3 +12648,614 @@ fn slave_fatal_batch_error_retires_remaining_hashes_and_marks_unresolved() {
         "expected FileAnnounce for same-stat `new` after fatal batch retirement: {emitted:?}"
     );
 }
+
+struct RestoreMode(std::path::PathBuf, u32);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
+#[test]
+fn reopen_preserves_unverified_hash_on_slave() {
+    use std::os::unix::fs::PermissionsExt;
+    use arborsync_core::config::LoadedSlave;
+    use arborsync_core::slave::Slave;
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let s = SyncSandbox::new();
+    let local = s.add_checkout("dev-alice", "src");
+    let cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &local)]);
+    let db_path = s.slave_db("dev-alice");
+
+    let old = {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let cfg = LoadedSlave::load(&cfg_path).unwrap();
+        let mut a = TestSlave::new(Slave::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+        let old = a.seed_remote_file("src", P, b"old");
+        let host_x = local.join("x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+        let _guard = RestoreMode(host_x.clone(), 0o644);
+
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let _ = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+        assert!(
+            store
+                .is_hash_unverified(&CheckoutId::new("src"), &p(P))
+                .unwrap(),
+            "skipped file must persist unverified marker in redb"
+        );
+        assert_eq!(
+            a.meta("src", &p(P)).unwrap().unwrap().content_hash(),
+            hash_bytes(b"old")
+        );
+        drop(a);
+        drop(store);
+        old
+    };
+
+    // Restore permissions while slave is closed, then reopen persistent redb.
+    let host_x = local.join("x");
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    let cfg = LoadedSlave::load(&cfg_path).unwrap();
+    let mut a = TestSlave::new(Slave::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+    assert!(
+        store
+            .is_hash_unverified(&CheckoutId::new("src"), &p(P))
+            .unwrap(),
+        "unverified marker must survive Slave reopen"
+    );
+    let emitted = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"new"),
+        "reopened slave must rehash same-stat `new` instead of reusing cached `old`"
+    );
+    assert!(
+        !store
+            .is_hash_unverified(&CheckoutId::new("src"), &p(P))
+            .unwrap(),
+        "verified rescan commit must clear persisted unverified marker"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for recovered `new` after reopen: {emitted:?}"
+    );
+}
+
+#[test]
+fn reconnect_preserves_in_flight_forced_hash_obligation() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+    let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+    assert_eq!(plan.hash.len(), 1);
+    // Disconnect before the off-actor hash worker delivers HashDone.
+    a.reset_session_state();
+
+    let emitted = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+    assert_eq!(
+        a.meta("src", &p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"new"),
+        "rescan after reconnect must rehash same-stat `new`"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for `new` after reconnect: {emitted:?}"
+    );
+}
+
+#[test]
+fn stale_stat_rechecks_unverified_and_never_emits_old_hash_with_new_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    use arborsync_core::slave::RescanStat;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let old = a.seed_remote_file("src", P, b"old");
+    let host_x = a.local("src").join("x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+    let _guard = RestoreMode(host_x.clone(), 0o644);
+
+    // Same-stat edit on disk, then take off-actor RescanStat BEFORE `/src/x` is marked unverified.
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+    a.request_rescan("src").unwrap();
+    let stats = a.take_rescan_stats().unwrap();
+    assert!(!stats.is_empty());
+
+    // Mark `/src/x` unverified via chmod 000 skip, then make it readable with a DIFFERENT mode 0600.
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+    let _ = a.note_local("src", LocalEvent::Changed(p(P))).unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Off-actor stat runs with the stale pre-invalidation `force_rehash = false` snapshot.
+    let stated: Vec<_> = stats.into_iter().map(RescanStat::inspect).collect();
+    let applied = a.apply_rescan_stats(stated).unwrap();
+    assert!(
+        !applied.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"old")
+        )),
+        "stale RescanStated must NOT emit FileAnnounce with stale `old` hash: {applied:?}"
+    );
+    assert!(
+        a.crawl_pending(),
+        "stale stat recheck must defer rescan to a fresh off-actor hash"
+    );
+
+    let mut all_emitted = applied;
+    all_emitted.extend(a.finish_crawl().unwrap());
+    all_emitted.extend(a.rescan("src").unwrap());
+    assert!(!a.crawl_pending());
+
+    let indexed = a.meta("src", &p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"new"));
+    assert_eq!(indexed.mode() & 0o7777, 0o600);
+    assert!(
+        all_emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && (new.mode() & 0o7777) == 0o600
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce with `new` hash and 0600 mode: {all_emitted:?}"
+    );
+}
+
+#[test]
+fn master_reopen_preserves_unverified_hash() {
+    use std::os::unix::fs::PermissionsExt;
+    use arborsync_core::config::LoadedMaster;
+    use arborsync_core::master::Master;
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let s = SyncSandbox::new();
+    let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let db_path = s.master_db();
+    let host_x = s.central_root().join("src/x");
+    let _guard = RestoreMode(host_x.clone(), 0o644);
+
+    {
+        let store = RedbStorage::open(&db_path).unwrap();
+        let cfg = LoadedMaster::load(&cfg_path).unwrap();
+        let mut m = TestMaster::new(Master::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+        m.sub_alice();
+        let _old = m.seed_file(ALICE, "src", P, b"old");
+        let _ = m.poll(ALICE);
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+        fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+
+        m.note_local(LocalEvent::Changed(p(P))).unwrap();
+        assert!(
+            store
+                .is_hash_unverified(&CheckoutId::master(), &p(P))
+                .unwrap(),
+            "master skip must persist unverified marker in redb"
+        );
+        assert_eq!(
+            m.meta(&p(P)).unwrap().unwrap().content_hash(),
+            hash_bytes(b"old")
+        );
+        drop(m);
+        drop(store);
+    }
+
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let store = RedbStorage::open(&db_path).unwrap();
+    assert!(
+        store
+            .is_hash_unverified(&CheckoutId::master(), &p(P))
+            .unwrap(),
+        "unverified marker must persist across master DB reopen"
+    );
+    let cfg = LoadedMaster::load(&cfg_path).unwrap();
+    let mut m = TestMaster::new(Master::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+    m.rescan().unwrap();
+    assert_eq!(
+        m.meta(&p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"new"),
+        "reopened master must rehash same-stat `new`"
+    );
+    assert!(
+        !store
+            .is_hash_unverified(&CheckoutId::master(), &p(P))
+            .unwrap(),
+        "reopened master rescan must clear unverified marker after committing `new`"
+    );
+}
+
+#[test]
+fn hard_crash_mid_forced_hash_survives_reopen_on_slave_and_master() {
+    use arborsync_core::config::{LoadedMaster, LoadedSlave};
+    use arborsync_core::master::Master;
+    use arborsync_core::slave::Slave;
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    // 1. Slave: same-stat edit -> plan_local(Changed) -> hard drop WITHOUT reset_session_state/skip.
+    {
+        let s = SyncSandbox::new();
+        let local = s.add_checkout("dev-alice", "src");
+        let cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &local)]);
+        let db_path = s.slave_db("dev-alice");
+
+        let old = {
+            let store = RedbStorage::open(&db_path).unwrap();
+            let cfg = LoadedSlave::load(&cfg_path).unwrap();
+            let mut a =
+                TestSlave::new(Slave::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+            let old = a.seed_remote_file("src", P, b"old");
+            let host_x = local.join("x");
+            let orig_mtime =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+            fs::write(&host_x, b"new").unwrap();
+            filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+            let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+            assert_eq!(plan.hash.len(), 1);
+            assert!(
+                store
+                    .is_hash_unverified(&CheckoutId::new("src"), &p(P))
+                    .unwrap(),
+                "same-stat forced inspect must persist unverified marker before worker runs"
+            );
+            // Simulate SIGKILL / power loss: drop immediately without reset_session_state or commit.
+            drop(a);
+            drop(store);
+            old
+        };
+
+        let store = RedbStorage::open(&db_path).unwrap();
+        let cfg = LoadedSlave::load(&cfg_path).unwrap();
+        let mut a = TestSlave::new(Slave::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+        let emitted = a.rescan("src").unwrap();
+        assert_eq!(
+            a.meta("src", &p(P)).unwrap().unwrap().content_hash(),
+            hash_bytes(b"new"),
+            "slave after hard crash mid-forced-hash must commit `new`"
+        );
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p(P)
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old))
+            )),
+            "expected FileAnnounce for `new` after slave hard crash: {emitted:?}"
+        );
+    }
+
+    // 2. Master: same-stat edit -> plan_local(Changed) -> hard drop WITHOUT skip or commit.
+    {
+        let s = SyncSandbox::new();
+        let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+        let db_path = s.master_db();
+        let host_x = s.central_root().join("src/x");
+
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            let cfg = LoadedMaster::load(&cfg_path).unwrap();
+            let mut m =
+                TestMaster::new(Master::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+            m.sub_alice();
+            let _old = m.seed_file(ALICE, "src", P, b"old");
+            let orig_mtime =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+            fs::write(&host_x, b"new").unwrap();
+            filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+            let plan = m.plan_local(LocalEvent::Changed(p(P))).unwrap();
+            assert_eq!(plan.hash.len(), 1);
+            assert!(
+                store
+                    .is_hash_unverified(&CheckoutId::master(), &p(P))
+                    .unwrap(),
+                "master same-stat forced inspect must persist unverified marker before worker runs"
+            );
+            drop(m);
+            drop(store);
+        }
+
+        let store = RedbStorage::open(&db_path).unwrap();
+        let cfg = LoadedMaster::load(&cfg_path).unwrap();
+        let mut m = TestMaster::new(Master::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+        m.rescan().unwrap();
+        assert_eq!(
+            m.meta(&p(P)).unwrap().unwrap().content_hash(),
+            hash_bytes(b"new"),
+            "master after hard crash mid-forced-hash must commit `new`"
+        );
+        assert!(
+            !store
+                .is_hash_unverified(&CheckoutId::master(), &p(P))
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn disconnect_while_forced_dirty_subtree_blocked_by_rename_rehashes_descendants() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    a.seed_remote_dir("src", "/src/a");
+    let old_y = a.seed_remote_file("src", "/src/a/y", b"old");
+
+    let local = a.local("src");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(local.join("a/y")).unwrap());
+
+    // Rename `a -> b` and same-stat overwrite `b/y` to `new` before notifying slave.
+    fs::rename(local.join("a"), local.join("b")).unwrap();
+    fs::write(local.join("b/y"), b"new").unwrap();
+    filetime::set_file_mtime(local.join("b/y"), orig_mtime).unwrap();
+
+    let msgs = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/a"),
+                to: p("/src/b"),
+            },
+        )
+        .unwrap();
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Rename { from, to, .. }
+                if from == &p("/src/a") && to == &p("/src/b")
+        )),
+        "expected Rename fast path, got {msgs:?}"
+    );
+    // Index remapped `/src/a/y` -> `/src/b/y` with cached `old` hash while `/src/b` sits
+    // in `outbound.dirty` with `DirtyMode::FORCED_SUBTREE` behind the in-flight Rename claim.
+    assert_eq!(
+        a.meta("src", &p("/src/b/y"))
+            .unwrap()
+            .unwrap()
+            .content_hash(),
+        hash_bytes(b"old")
+    );
+
+    // Disconnect BEFORE CasAccept arrives for the Rename.
+    a.reset_session_state();
+
+    let emitted = a.rescan("src").unwrap();
+    assert!(!a.crawl_pending());
+    assert_eq!(
+        a.meta("src", &p("/src/b/y"))
+            .unwrap()
+            .unwrap()
+            .content_hash(),
+        hash_bytes(b"new"),
+        "disconnect while FORCED_SUBTREE is blocked behind Rename must persist descendant obligations"
+    );
+    assert!(
+        emitted.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p("/src/b/y")
+                    && new.content_hash() == hash_bytes(b"new")
+                    && *basis == Some(file_node(&old_y))
+        )),
+        "expected FileAnnounce for /src/b/y with `new`: {emitted:?}"
+    );
+}
+
+#[test]
+fn master_stale_survey_does_not_overwrite_newer_invalidation() {
+    use std::os::unix::fs::PermissionsExt;
+    use arborsync_core::config::LoadedMaster;
+    use arborsync_core::master::{Master, survey_central};
+    use arborsync_core::storage::RedbStorage;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let s = SyncSandbox::new();
+    let cfg_path = s.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
+    let store = RedbStorage::in_memory().unwrap();
+    let cfg = LoadedMaster::load(&cfg_path).unwrap();
+    let mut m = TestMaster::new(Master::open(cfg, store.clone()).unwrap(), MemoryContent::new());
+    m.sub_alice();
+    let old = m.seed_file(ALICE, "src", P, b"old");
+    let _ = m.poll(ALICE);
+
+    let host_x = s.central_root().join("src/x");
+    let orig_mtime =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+    let _guard = RestoreMode(host_x.clone(), 0o644);
+
+    // Same-stat edit + mode 0600, then capture off-actor survey BEFORE `/src/x` is invalidated.
+    fs::write(&host_x, b"new").unwrap();
+    filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let stale_walk = survey_central(&s.central_root(), &store).unwrap();
+    let stale_ready = stale_walk
+        .ready
+        .get(&p(P))
+        .expect("stale survey cached /src/x in walk.ready");
+    assert_eq!(stale_ready.content_hash(), hash_bytes(b"old"));
+    assert_eq!(stale_ready.mode() & 0o7777, 0o600);
+
+    // Now invalidate `/src/x` via chmod 000 skip, then restore mode 0600.
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();
+    m.note_local(LocalEvent::Changed(p(P))).unwrap();
+    fs::set_permissions(&host_x, fs::Permissions::from_mode(0o600)).unwrap();
+    let _ = m.poll(ALICE);
+
+    // Adopting the stale survey must NOT commit `old` hash with 0600 mode, and MUST enqueue rehash.
+    let plan = m.adopt_survey(stale_walk).unwrap();
+    let pre_drain = m.poll(ALICE);
+    assert!(
+        !pre_drain.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p(P) && new.content_hash() == hash_bytes(b"old")
+        )),
+        "stale survey must not fan out `old` hash with 0600 mode: {pre_drain:?}"
+    );
+    assert_eq!(
+        m.meta(&p(P)).unwrap().unwrap().content_hash(),
+        hash_bytes(b"old")
+    );
+    assert_eq!(
+        m.meta(&p(P)).unwrap().unwrap().mode() & 0o7777,
+        0o644,
+        "stale survey must not overwrite indexed mode before rehash"
+    );
+    assert!(!plan.hash.is_empty(), "adopt_survey must enqueue rehash");
+
+    for need in plan.hash {
+        m.start_hashed(&need.key);
+        let done = need.run();
+        let next = m.commit_hashed(done).unwrap();
+        assert!(next.hash.is_empty());
+    }
+
+    let indexed = m.meta(&p(P)).unwrap().expect("/src/x indexed");
+    assert_eq!(indexed.content_hash(), hash_bytes(b"new"));
+    assert_eq!(indexed.mode() & 0o7777, 0o600);
+    let post_drain = m.poll(ALICE);
+    assert!(
+        post_drain.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                if path == &p(P)
+                    && new.content_hash() == hash_bytes(b"new")
+                    && (new.mode() & 0o7777) == 0o600
+                    && *basis == Some(file_node(&old))
+        )),
+        "expected FileAnnounce for `new` with 0600 mode: {post_drain:?}"
+    );
+}
+
+#[test]
+fn subscribe_ack_and_abort_rescan_preserve_forced_hash_obligations() {
+    // 1. SubscribeAck while a same-stat forced hash is pending.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let old = a.seed_remote_file("src", P, b"old");
+        let host_x = a.local("src").join("x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+        let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+        assert_eq!(plan.hash.len(), 1);
+
+        let mut emitted = a.send(subscribe_ack_empty("src", "/src"));
+        emitted.extend(a.finish_crawl().unwrap());
+        emitted.extend(a.rescan("src").unwrap());
+        assert!(!a.crawl_pending());
+        assert_eq!(
+            a.meta("src", &p(P)).unwrap().unwrap().content_hash(),
+            hash_bytes(b"new"),
+            "SubscribeAck must preserve forced hash obligation"
+        );
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p(P)
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old))
+            )),
+            "expected FileAnnounce for `new` after SubscribeAck: {emitted:?}"
+        );
+    }
+
+    // 2. abort_rescan while a same-stat forced hash is pending.
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let old = a.seed_remote_file("src", P, b"old");
+        let host_x = a.local("src").join("x");
+        let orig_mtime =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&host_x).unwrap());
+
+        fs::write(&host_x, b"new").unwrap();
+        filetime::set_file_mtime(&host_x, orig_mtime).unwrap();
+
+        a.request_rescan("src").unwrap();
+        let plan = a.plan_local("src", LocalEvent::Changed(p(P))).unwrap();
+        assert_eq!(plan.hash.len(), 1);
+
+        a.abort_rescan("src");
+
+        let emitted = a.rescan("src").unwrap();
+        assert!(!a.crawl_pending());
+        assert_eq!(
+            a.meta("src", &p(P)).unwrap().unwrap().content_hash(),
+            hash_bytes(b"new"),
+            "abort_rescan must preserve forced hash obligation"
+        );
+        assert!(
+            emitted.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p(P)
+                        && new.content_hash() == hash_bytes(b"new")
+                        && *basis == Some(file_node(&old))
+            )),
+            "expected FileAnnounce for `new` after abort_rescan: {emitted:?}"
+        );
+    }
+}

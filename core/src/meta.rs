@@ -1230,12 +1230,28 @@ pub fn inspect_for_hash(
     host: &Path,
     previous: Option<&FileMetadata>,
 ) -> Result<Inspected, io::Error> {
+    inspect_for_hash_forced(host, previous, false).map(|(inspected, _)| inspected)
+}
+
+/// Like [`inspect_for_hash`], with an explicit `force_rehash` flag that
+/// performs at most one `lstat` syscall and returns `(inspected, same_stat_forced)`.
+///
+/// When `force_rehash` is `true` and `host` is a regular file whose `(size, mtime_ns)`
+/// still matches `previous`, returns `(Inspected::NeedHash(_), true)` so callers
+/// know a crash or session reset before hash completion would otherwise allow a
+/// subsequent rescan to reuse `previous`'s stale cached hash unless persisted in
+/// `UNVERIFIED_HASHES`.
+pub(crate) fn inspect_for_hash_forced(
+    host: &Path,
+    previous: Option<&FileMetadata>,
+    force_rehash: bool,
+) -> Result<(Inspected, bool), io::Error> {
     let md = match fs::symlink_metadata(host) {
         Ok(md) => md,
-        Err(err) if is_absent_err(&err) => return Ok(Inspected::Absent),
+        Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.display());
-            return Ok(Inspected::Skipped);
+            return Ok((Inspected::Skipped, false));
         }
         Err(err) => return Err(err),
     };
@@ -1243,48 +1259,55 @@ pub fn inspect_for_hash(
     let file_mtime_ns = mtime_ns(&md);
     let ft = md.file_type();
     if ft.is_dir() {
-        return Ok(Inspected::Ready(FileMetadata::directory(
-            file_mtime_ns,
-            mode,
-        )));
+        return Ok((
+            Inspected::Ready(FileMetadata::directory(file_mtime_ns, mode)),
+            false,
+        ));
     }
     if ft.is_symlink() {
-        return match fs::read_link(host) {
+        let inspected = match fs::read_link(host) {
             Ok(target) => {
                 let bytes = target.as_os_str().as_bytes();
-                Ok(Inspected::Ready(FileMetadata::symlink(
+                Inspected::Ready(FileMetadata::symlink(
                     bytes.len() as u64,
                     file_mtime_ns,
                     SYMLINK_MODE,
                     hash_bytes(bytes),
-                )))
+                ))
             }
-            Err(err) if is_absent_err(&err) => Ok(Inspected::Absent),
+            Err(err) if is_absent_err(&err) => Inspected::Absent,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                Ok(Inspected::Skipped)
+                Inspected::Skipped
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                Ok(match collect_from_path_status(host)? {
+                match collect_from_path_status(host)? {
                     Collected::Present(meta) => Inspected::Ready(meta),
                     Collected::Absent => Inspected::Absent,
                     Collected::Skipped => Inspected::Skipped,
-                })
+                }
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
         };
+        return Ok((inspected, false));
     }
     if !ft.is_file() {
         log::warn!("skipping special file {}", host.display());
-        return Ok(Inspected::Skipped);
+        return Ok((Inspected::Skipped, false));
     }
     let size = md.len();
     if let Some(FileMetadata::File(prev)) = previous {
         if prev.size() == size && prev.mtime_ns() == file_mtime_ns {
-            return Ok(Inspected::Ready(prev.with_mode(mode).into_file_metadata()));
+            if !force_rehash {
+                return Ok((
+                    Inspected::Ready(prev.with_mode(mode).into_file_metadata()),
+                    false,
+                ));
+            }
+            return Ok((Inspected::NeedHash(host.to_path_buf()), true));
         }
     }
-    Ok(Inspected::NeedHash(host.to_path_buf()))
+    Ok((Inspected::NeedHash(host.to_path_buf()), false))
 }
 
 /// Lightweight `lstat`-based observation for recovery survey delta tracking.

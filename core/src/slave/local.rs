@@ -94,7 +94,7 @@ impl Slave {
                     }
                     VerifiedHash::Unresolved { io_error } => {
                         self.finish_rescan_hash(&id, &path, None);
-                        self.mark_unresolved(&id, &path);
+                        self.mark_unresolved(&id, &path)?;
                         if let Some(kind) = io_error {
                             log::warn!("hash {}: {kind}", path.as_str());
                         }
@@ -123,9 +123,9 @@ impl Slave {
                         if current.as_ref() != done.previous.as_ref() {
                             if current.as_ref() == Some(&found) {
                                 if is_dir {
-                                    self.clear_unresolved(&id, &path);
+                                    self.clear_unresolved(&id, &path)?;
                                 } else {
-                                    self.clear_unresolved_prefix(&id, &path);
+                                    self.clear_unresolved_prefix(&id, &path)?;
                                 }
                                 self.finish_rescan_hash(&id, &path, Some((found, current)));
                                 if is_dir && dirs_to_scan_seen.insert(key) {
@@ -147,9 +147,9 @@ impl Slave {
                         };
                         if staged_row.is_none() {
                             if is_dir {
-                                self.clear_unresolved(&id, &path);
+                                self.clear_unresolved(&id, &path)?;
                             } else {
-                                self.clear_unresolved_prefix(&id, &path);
+                                self.clear_unresolved_prefix(&id, &path)?;
                             }
                         }
                         self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
@@ -205,26 +205,27 @@ impl Slave {
             self.release_staged(staged);
         }
         if res.is_err() {
+            let mut to_mark: Vec<(CheckoutId, CanonicalPath)> = Vec::new();
             if !staged_committed {
                 for (id, path) in staged_paths.into_keys() {
                     self.finish_rescan_hash(&id, &path, None);
-                    if self
+                    if let Some(ck) = self
                         .checkouts
                         .get(&id)
-                        .is_some_and(|ck| ck.central.covers(&path))
+                        .filter(|ck| ck.central.covers(&path))
                     {
-                        self.mark_unresolved(&id, &path);
+                        to_mark.push((ck.id.clone(), path));
                     }
                 }
             }
             if let Some((id, path)) = current_in_progress {
                 self.finish_rescan_hash(&id, &path, None);
-                if self
+                if let Some(ck) = self
                     .checkouts
                     .get(&id)
-                    .is_some_and(|ck| ck.central.covers(&path))
+                    .filter(|ck| ck.central.covers(&path))
                 {
-                    self.mark_unresolved(&id, &path);
+                    to_mark.push((ck.id.clone(), path));
                 }
             }
             for done in dones {
@@ -239,14 +240,17 @@ impl Slave {
                     self.outbound.release_hashing(&id, &path);
                     self.crawl.clear_awaiting_hash(&id, &path);
                     self.finish_rescan_hash(&id, &path, None);
-                    if self
+                    if let Some(ck) = self
                         .checkouts
                         .get(&id)
-                        .is_some_and(|ck| ck.central.covers(&path))
+                        .filter(|ck| ck.central.covers(&path))
                     {
-                        self.mark_unresolved(&id, &path);
+                        to_mark.push((ck.id.clone(), path));
                     }
                 }
+            }
+            if let Err(err) = self.store.mark_hashes_unverified_multi(to_mark) {
+                log::warn!("persist unresolved hashes on batch error cleanup: {err}");
             }
         }
         res?;
@@ -336,21 +340,20 @@ impl Slave {
             return Ok(HashPlan::default());
         }
         let host = self.host_for(checkout_id, &path)?;
-        let previous = self.meta(checkout_id, &path)?;
-        let force_rehash = mode.force_rehash || self.is_unresolved(checkout_id, &path);
-        let hash_hint = if force_rehash {
-            None
-        } else {
-            previous.as_ref()
-        };
-        let inspected =
-            meta::inspect_for_hash(&host, hash_hint).map_err(SlaveError::io(&host))?;
+        let indexed = self.indexed_meta(checkout_id, &path)?;
+        let force_rehash = mode.force_rehash || indexed.needs_verification();
+        let (inspected, same_stat_forced) =
+            meta::inspect_for_hash_forced(&host, indexed.meta(), force_rehash)
+                .map_err(SlaveError::io(&host))?;
+        if same_stat_forced && !indexed.needs_verification() {
+            self.mark_unresolved(checkout_id, &path)?;
+        }
         let mut staged = Vec::new();
         let (mut plan, walked) = self.apply_inspected_dirty(
             checkout_id,
             path,
             mode,
-            previous,
+            indexed.into_meta(),
             inspected,
             StageMode::Direct(&mut staged),
         )?;
@@ -458,11 +461,11 @@ impl Slave {
             self.release_staged(staged);
             return Err(err);
         }
-        for row in &staged {
+        for row in staged.iter().filter(|row| !row.update_index) {
             if row.found.is_dir() {
-                self.clear_unresolved(&row.checkout_id, &row.path);
+                self.clear_unresolved(&row.checkout_id, &row.path)?;
             } else {
-                self.clear_unresolved_prefix(&row.checkout_id, &row.path);
+                self.clear_unresolved_prefix(&row.checkout_id, &row.path)?;
             }
         }
         let mut out = Vec::new();
@@ -541,7 +544,7 @@ impl Slave {
             return Ok(Vec::new());
         }
         let msgs = self.reconcile_delete(checkout_id, path)?;
-        self.clear_unresolved_prefix(checkout_id, path);
+        self.clear_unresolved_prefix(checkout_id, path)?;
         Ok(msgs)
     }
 

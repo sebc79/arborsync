@@ -1687,7 +1687,7 @@ impl Master {
             return Ok(Reply::Send(root_ack(false, actual_root)));
         }
 
-        self.clear_unresolved_prefix(&outcome.prefix);
+        self.clear_unresolved_prefix(&outcome.prefix)?;
         self.seal_active_recovery(&outcome.prefix, actual_root)?;
         Ok(Reply::Send(root_ack(true, actual_root)))
     }
@@ -1953,14 +1953,29 @@ impl Master {
     fn survey_prefix_for_recovery(&mut self, prefix: &CanonicalPath) -> Result<(), MasterError> {
         let root_host = canonical_to_host(&self.central_root, prefix);
         let ck = CheckoutId::master();
-        let indexed: BTreeMap<CanonicalPath, FileMetadata> = self
-            .store
-            .range_meta(&ck, prefix)
-            .map_err(MasterError::index)?
-            .into_iter()
-            .collect();
+        let (indexed, unverified): (BTreeMap<CanonicalPath, FileMetadata>, HashSet<CanonicalPath>) = {
+            let read_txn = self.store.begin_read().map_err(MasterError::index)?;
+            let metas = read_txn
+                .range_meta(&ck, prefix)
+                .map_err(MasterError::index)?
+                .into_iter()
+                .collect();
+            let unverified = read_txn
+                .range_unverified_hashes(&ck, prefix)
+                .map_err(MasterError::index)?
+                .into_iter()
+                .collect();
+            (metas, unverified)
+        };
+        let hint_for = |path: &CanonicalPath| {
+            if unverified.contains(path) {
+                None
+            } else {
+                indexed.get(path)
+            }
+        };
         let mut live = BTreeMap::new();
-        if let Some(meta) = collect_path_full(&root_host, indexed.get(prefix))? {
+        if let Some(meta) = collect_path_full(&root_host, hint_for(prefix))? {
             let is_dir = meta.is_dir();
             live.insert(prefix.clone(), meta);
             if is_dir {
@@ -1974,7 +1989,7 @@ impl Master {
                     |p, err| MasterError::io(p)(err),
                     MasterError::from,
                     |child, host_child| {
-                        let Some(meta) = collect_path_full(&host_child, indexed.get(&child))?
+                        let Some(meta) = collect_path_full(&host_child, hint_for(&child))?
                         else {
                             return Ok(false);
                         };

@@ -149,7 +149,7 @@ impl Master {
                         }
                     }
                     VerifiedHash::Unresolved { io_error } => {
-                        self.mark_unresolved(&path);
+                        self.mark_unresolved(&path)?;
                         if let Some(kind) = io_error {
                             log::warn!("hash {}: {kind}", path.as_str());
                         }
@@ -159,12 +159,12 @@ impl Master {
                         let current = self.meta(&path)?;
                         if current.as_ref() == Some(&found) {
                             if is_dir {
-                                self.clear_unresolved(&path);
+                                self.clear_unresolved(&path)?;
                                 if dirs_to_scan_seen.insert(path.clone()) {
                                     dirs_to_scan.push(path);
                                 }
                             } else {
-                                self.clear_unresolved_prefix(&path);
+                                self.clear_unresolved_prefix(&path)?;
                             }
                             current_in_progress = None;
                             continue;
@@ -200,7 +200,7 @@ impl Master {
                             continue;
                         }
                         let Some(previous) = current else {
-                            self.clear_unresolved_prefix(&path);
+                            self.clear_unresolved_prefix(&path)?;
                             current_in_progress = None;
                             continue;
                         };
@@ -233,13 +233,12 @@ impl Master {
         })();
 
         if res.is_err() {
+            let mut to_mark: Vec<CanonicalPath> = Vec::new();
             if !staged_committed {
-                for path in staged_paths {
-                    self.mark_unresolved(&path);
-                }
+                to_mark.extend(staged_paths);
             }
             if let Some(path) = current_in_progress {
-                self.mark_unresolved(&path);
+                to_mark.push(path);
             }
             for done in dones {
                 if done.generation != 0 {
@@ -250,8 +249,14 @@ impl Master {
                 }
                 self.hashing.remove(&done.key);
                 if let HashKey::Central(path) = done.key {
-                    self.mark_unresolved(&path);
+                    to_mark.push(path);
                 }
+            }
+            if let Err(err) = self
+                .store
+                .mark_hashes_unverified(&CheckoutId::master(), &to_mark)
+            {
+                log::warn!("persist master unresolved hashes on batch error cleanup: {err}");
             }
         }
         res?;
@@ -363,11 +368,14 @@ impl Master {
     /// written only when a fresh stat still matches it. A file that appeared
     /// or changed while the walk ran is left for the session that wrote it.
     pub fn adopt_survey(&mut self, walk: CentralWalk) -> Result<HashPlan, MasterError> {
-        for path in &walk.skipped {
-            if !self.path_under_active_recovery(path) {
-                self.mark_unresolved(path);
-            }
-        }
+        let skipped_to_mark: Vec<&CanonicalPath> = walk
+            .skipped
+            .iter()
+            .filter(|path| !self.path_under_active_recovery(path))
+            .collect();
+        self.store
+            .mark_hashes_unverified(&CheckoutId::master(), skipped_to_mark)
+            .map_err(MasterError::index)?;
         self.apply_survey(&walk)?;
         self.store
             .repair_legacy_meta_if_seen()
@@ -381,7 +389,11 @@ impl Master {
                 HashKey::Checkout { .. } => None,
             })
             .collect();
-        for path in self.unresolved_hashes.iter().cloned().collect::<Vec<_>>() {
+        let unverified = self
+            .store
+            .list_unverified_hashes(&CheckoutId::master())
+            .map_err(MasterError::index)?;
+        for path in unverified {
             if need_paths.contains(&path)
                 || self.path_under_active_recovery(&path)
                 || path.has_reserved_root_name()
@@ -404,15 +416,15 @@ impl Master {
                     let is_dir = live.is_dir();
                     self.note_present(path.clone(), live)?;
                     if is_dir {
-                        self.clear_unresolved(&path);
+                        self.clear_unresolved(&path)?;
                         plan.append(self.plan_existing_children(&path, true)?);
                     } else {
-                        self.clear_unresolved_prefix(&path);
+                        self.clear_unresolved_prefix(&path)?;
                     }
                 }
                 Ok(Inspected::Absent) => {
                     self.note_removed(&path)?;
-                    self.clear_unresolved_prefix(&path);
+                    self.clear_unresolved_prefix(&path)?;
                 }
                 Ok(Inspected::Skipped) => {}
                 Err(err) => {
@@ -425,24 +437,19 @@ impl Master {
                 if self.path_under_active_recovery(path) {
                     continue;
                 }
-                let current = self.meta(path)?;
+                let indexed = self.indexed_meta(path)?;
                 let host = canonical_to_host(&self.central_root, path);
-                let hash_hint = if self.unresolved_hashes.contains(path) {
-                    None
-                } else {
-                    current.as_ref()
-                };
-                match meta::inspect_for_hash(&host, hash_hint) {
+                match meta::inspect_for_hash(&host, indexed.cache_hint()) {
                     Ok(Inspected::NeedHash(_)) => {
-                        need.previous = current;
+                        need.previous = indexed.into_meta();
                     }
                     Ok(Inspected::Ready(_)) | Ok(Inspected::Absent) => continue,
                     Ok(Inspected::Skipped) => {
-                        self.mark_unresolved(path);
+                        self.mark_unresolved(path)?;
                         continue;
                     }
                     Err(err) => {
-                        if self.unresolved_hashes.contains(path) {
+                        if indexed.needs_verification() || self.is_unresolved(path)? {
                             log::warn!("rescan unresolved {}: {err}", path.as_str());
                             continue;
                         }
@@ -509,7 +516,7 @@ impl Master {
         }
 
         for (path, found) in &walk.ready {
-            if found.is_file() && self.unresolved_hashes.contains(path) {
+            if found.is_file() && self.is_unresolved(path)? {
                 continue;
             }
             let current = indexed.get(path);
@@ -543,7 +550,7 @@ impl Master {
                     });
                 }
                 Inspected::Skipped => {
-                    self.mark_unresolved(path);
+                    self.mark_unresolved(path)?;
                 }
                 Inspected::Ready(_) | Inspected::NeedHash(_) => {}
             }
@@ -719,15 +726,16 @@ impl Master {
             return Ok(HashPlan::default());
         }
         let host = canonical_to_host(&self.central_root, &path);
-        let previous = self.meta(&path)?;
-        let hash_hint = if force_rehash || self.unresolved_hashes.contains(&path) {
-            None
-        } else {
-            previous.as_ref()
-        };
-        let inspected = match meta::inspect_for_hash(&host, hash_hint)
-            .map_err(MasterError::io(&host))?
-        {
+        let indexed = self.indexed_meta(&path)?;
+        let force = force_rehash || indexed.needs_verification();
+        let (raw_inspected, same_stat_forced) =
+            meta::inspect_for_hash_forced(&host, indexed.meta(), force)
+                .map_err(MasterError::io(&host))?;
+        if same_stat_forced && !indexed.needs_verification() {
+            self.mark_unresolved(&path)?;
+        }
+        let previous = indexed.into_meta();
+        let inspected = match raw_inspected {
             Inspected::Ready(found)
                 if found.is_file()
                     && previous.as_ref() != Some(&found)
@@ -746,9 +754,9 @@ impl Master {
                 let walk = is_dir && (recurse_dirs || previous.is_none());
                 self.note_present(path.clone(), found)?;
                 if is_dir {
-                    self.clear_unresolved(&path);
+                    self.clear_unresolved(&path)?;
                 } else if is_symlink {
-                    self.clear_unresolved_prefix(&path);
+                    self.clear_unresolved_prefix(&path)?;
                 }
                 if walk {
                     self.plan_existing_children(&path, force_subtree)
@@ -758,11 +766,11 @@ impl Master {
             }
             Inspected::Absent => {
                 self.note_removed(&path)?;
-                self.clear_unresolved_prefix(&path);
+                self.clear_unresolved_prefix(&path)?;
                 Ok(HashPlan::default())
             }
             Inspected::Skipped => {
-                self.mark_unresolved(&path);
+                self.mark_unresolved(&path)?;
                 Ok(HashPlan::default())
             }
             Inspected::NeedHash(host) => Ok(HashPlan {
@@ -799,15 +807,16 @@ impl Master {
                 if self.path_under_active_recovery(&child) {
                     return Ok(false);
                 }
-                let previous = self.meta(&child)?;
-                let hash_hint = if force_subtree || self.unresolved_hashes.contains(&child) {
-                    None
-                } else {
-                    previous.as_ref()
-                };
-                match meta::inspect_for_hash(&host_child, hash_hint)
-                    .map_err(MasterError::io(&host_child))?
-                {
+                let indexed = self.indexed_meta(&child)?;
+                let force = force_subtree || indexed.needs_verification();
+                let (raw_inspected, same_stat_forced) =
+                    meta::inspect_for_hash_forced(&host_child, indexed.meta(), force)
+                        .map_err(MasterError::io(&host_child))?;
+                if same_stat_forced && !indexed.needs_verification() {
+                    self.mark_unresolved(&child)?;
+                }
+                let previous = indexed.into_meta();
+                match raw_inspected {
                     Inspected::Ready(found)
                         if found.is_file()
                             && previous.as_ref() != Some(&found)
@@ -838,9 +847,9 @@ impl Master {
                                 previous,
                             });
                         } else if is_dir {
-                            self.clear_unresolved(&child);
+                            self.clear_unresolved(&child)?;
                         } else if is_symlink {
-                            self.clear_unresolved_prefix(&child);
+                            self.clear_unresolved_prefix(&child)?;
                         }
                         Ok(is_dir)
                     }
@@ -852,11 +861,11 @@ impl Master {
                         Ok(false)
                     }
                     Inspected::Absent => {
-                        self.clear_unresolved_prefix(&child);
+                        self.clear_unresolved_prefix(&child)?;
                         Ok(false)
                     }
                     Inspected::Skipped => {
-                        self.mark_unresolved(&child);
+                        self.mark_unresolved(&child)?;
                         Ok(false)
                     }
                 }
@@ -932,17 +941,17 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
     let root_path = CanonicalPath::root();
     let ck = CheckoutId::master();
     let read_txn = store.begin_read().map_err(MasterError::index)?;
-    let root_prev = read_txn
-        .get_meta(&ck, &root_path)
+    let root_indexed = read_txn
+        .get_indexed_meta(&ck, &root_path)
         .map_err(MasterError::index)?;
-    match meta::inspect_for_hash(root, root_prev.as_ref()).map_err(MasterError::io(root))? {
+    match meta::inspect_for_hash(root, root_indexed.cache_hint()).map_err(MasterError::io(root))? {
         Inspected::Ready(found) => {
             ready.insert(root_path.clone(), found);
         }
         Inspected::NeedHash(host) => needs.push(HashNeed {
             key: HashKey::Central(root_path.clone()),
             host,
-            previous: root_prev,
+            previous: root_indexed.into_meta(),
             generation: 0,
         }),
         Inspected::Absent => {}
@@ -958,10 +967,10 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         |p, err| MasterError::io(p)(err),
         MasterError::from,
         |child, host_child| {
-            let previous = read_txn
-                .get_meta(&ck, &child)
+            let indexed = read_txn
+                .get_indexed_meta(&ck, &child)
                 .map_err(MasterError::index)?;
-            match meta::inspect_for_hash(&host_child, previous.as_ref())
+            match meta::inspect_for_hash(&host_child, indexed.cache_hint())
                 .map_err(MasterError::io(&host_child))?
             {
                 Inspected::Ready(found) => {
@@ -973,7 +982,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                     needs.push(HashNeed {
                         key: HashKey::Central(child),
                         host,
-                        previous,
+                        previous: indexed.into_meta(),
                         generation: 0,
                     });
                     Ok(false)
