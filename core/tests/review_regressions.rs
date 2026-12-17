@@ -17254,3 +17254,102 @@ fn legacy_grouped_pending_outbound_reopens_and_replays_cleanly_on_subscribe() {
         assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
     }
 }
+
+/// Round 21 Finding 4: `ApplyMetaJob` and `ApplyMetaOutcome` carry an RAII
+/// `MetaJobGuard` so dropping either before `Slave::finish_apply_meta`
+/// immediately releases its liveness token and allows retries and local edits
+/// without orphaning `CheckoutLockTrie` locks.
+#[test]
+fn dropped_apply_meta_job_and_outcome_immediately_allow_retry_and_unblock_local() {
+    use arborsync_core::slave::{Reply as SlaveReply, SlaveStep};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    // 1. Seed a local file `/src/x` whose bytes match an unbased incoming
+    // FileAnnounce with a newer mtime so `step` yields `SlaveStep::ApplyMeta`.
+    let x_host = a.local("src").join("x");
+    fs::write(&x_host, b"same-bytes").unwrap();
+    set_mtime_ns(&x_host, 1_700_000_000_000_000_000);
+    let incoming_x = announce(
+        "src",
+        "/src/x",
+        file_meta_at(b"same-bytes", 1_700_000_123_000_000_000, 0o100644),
+        None,
+    );
+
+    let SlaveStep::ApplyMeta { job: job1, .. } = a.step(incoming_x.clone()).unwrap() else {
+        panic!("expected SlaveStep::ApplyMeta for byte-matching local file");
+    };
+
+    // While `job1` is live, identical retry is deduplicated and local edits are locked.
+    match a.step(incoming_x.clone()).unwrap() {
+        SlaveStep::Reply(SlaveReply::Send(msgs)) => assert!(msgs.is_empty()),
+        other => panic!("expected deduplicated empty Reply while job1 live, got {other:?}"),
+    }
+    let blocked_local = a.note_local("src", LocalEvent::Changed(p("/src/x"))).unwrap();
+    assert!(
+        blocked_local.is_empty(),
+        "live ApplyMetaJob must hold path lock against concurrent local announce: {blocked_local:?}"
+    );
+
+    // 2. Drop `job1` without calling `run()` or `finish_apply_meta()`.
+    drop(job1);
+
+    // 3. Immediately resend the identical FileAnnounce: MUST produce a fresh
+    // `SlaveStep::ApplyMeta` rather than being swallowed as a duplicate.
+    let SlaveStep::ApplyMeta { job: job2, .. } = a.step(incoming_x.clone()).unwrap() else {
+        panic!("dropped ApplyMetaJob must immediately allow a fresh retry");
+    };
+
+    // 4. Run `job2` into `outcome2` (which transfers `MetaJobGuard`), verify
+    // deduplication still holds while `outcome2` is alive, then drop `outcome2`
+    // without calling `finish_apply_meta()`.
+    let outcome2 = job2.run();
+    match a.step(incoming_x.clone()).unwrap() {
+        SlaveStep::Reply(SlaveReply::Send(msgs)) => assert!(msgs.is_empty()),
+        other => panic!("expected deduplicated empty Reply while outcome2 live, got {other:?}"),
+    }
+    drop(outcome2);
+
+    // 5. Immediately send a local edit on `/src/x`: its `CheckoutLockTrie`
+    // lock must be reaped automatically so the edit emits a FileAnnounce right away.
+    fs::write(&x_host, b"local-edit-after-drop").unwrap();
+    let local_msgs = a.note_local("src", LocalEvent::Changed(p("/src/x"))).unwrap();
+    assert!(
+        local_msgs.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/x")
+                    && new.content_hash() == hash_bytes(b"local-edit-after-drop")
+        )),
+        "dropping ApplyMetaOutcome must reap its lock and unblock local edits immediately: {local_msgs:?}"
+    );
+
+    // 6. Also verify repeating an identical FileAnnounce after dropping an
+    // `ApplyMetaOutcome` spawns a fresh job whose `finish_apply_meta` commits cleanly.
+    let y_host = a.local("src").join("y");
+    fs::write(&y_host, b"y-bytes").unwrap();
+    set_mtime_ns(&y_host, 1_700_000_000_000_000_000);
+    let incoming_y = announce(
+        "src",
+        "/src/y",
+        file_meta_at(b"y-bytes", 1_700_000_555_000_000_000, 0o100644),
+        None,
+    );
+    let SlaveStep::ApplyMeta { job: job_y1, .. } = a.step(incoming_y.clone()).unwrap() else {
+        panic!("expected SlaveStep::ApplyMeta for /src/y");
+    };
+    let outcome_y1 = job_y1.run();
+    drop(outcome_y1);
+
+    let SlaveStep::ApplyMeta { job: job_y2, .. } = a.step(incoming_y).unwrap() else {
+        panic!("dropped ApplyMetaOutcome must immediately allow fresh ApplyMetaJob on retry");
+    };
+    let outcome_y2 = job_y2.run();
+    let settled = a.finish_apply_meta(outcome_y2).unwrap();
+    assert!(matches!(settled, SlaveStep::Reply(SlaveReply::Send(_))));
+    let indexed_y = a.meta("src", &p("/src/y")).unwrap().unwrap();
+    assert_eq!(indexed_y.content_hash(), hash_bytes(b"y-bytes"));
+    assert_eq!(indexed_y.mtime_ns(), 1_700_000_555_000_000_000);
+}

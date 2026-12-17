@@ -37,7 +37,7 @@ use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
 use local::PlannedBatch;
-use operations::{ClaimId, DirCasBasis, OperationRegistry, SettledOperation};
+use operations::{ClaimId, DirCasBasis, MetaJobGuard, OperationRegistry, SettledOperation};
 use outbound::{DirtyMode, PersistedCoverage};
 use recovery::SourceState;
 
@@ -76,6 +76,7 @@ pub struct ApplyMetaJob {
     target_rel: CanonicalPath,
     want_size: u64,
     want_hash: ContentHash,
+    guard: MetaJobGuard,
 }
 
 impl ApplyMetaJob {
@@ -89,6 +90,7 @@ impl ApplyMetaJob {
         ApplyMetaOutcome {
             job_id: self.job_id,
             result,
+            _guard: self.guard,
         }
     }
 }
@@ -99,6 +101,7 @@ impl ApplyMetaJob {
 pub struct ApplyMetaOutcome {
     job_id: u64,
     result: Result<apply::VerifyMetaResult, apply::ApplyError>,
+    _guard: MetaJobGuard,
 }
 
 /// Unified outcome of one inbound control message on [`Slave`].
@@ -763,6 +766,7 @@ impl Slave {
     }
 
     pub fn take_status(&mut self, link: LinkState) -> SlaveStatus {
+        self.outbound.reap_dead_inbound_meta();
         let queues = self.queue_snapshot(&link);
         let mut status = self.status.take_slave(link.connected, queues);
         status.recovery = self.active_recovery_summary();
@@ -1021,6 +1025,21 @@ impl Slave {
         Ok(step)
     }
 
+    /// Reap any `InboundMeta` claims whose off-actor [`ApplyMetaJob`] or
+    /// [`ApplyMetaOutcome`] was dropped before [`Self::finish_apply_meta`],
+    /// freeing their `CheckoutLockTrie` locks and pumping any newly unblocked
+    /// outbound work.
+    pub fn reap_dead_inbound_meta(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        if !self.outbound.reap_dead_inbound_meta() {
+            return Ok(Vec::new());
+        }
+        let msgs = self.pump_and_report()?;
+        for msg in &msgs {
+            self.status.outbound(None, msg);
+        }
+        Ok(msgs)
+    }
+
     /// Complete an off-actor [`ApplyMetaJob`] under the actor, applying
     /// metadata in place if the file still matches or falling back to a bulk
     /// transfer if bytes diverged.
@@ -1037,7 +1056,15 @@ impl Slave {
         &mut self,
         outcome: ApplyMetaOutcome,
     ) -> Result<SlaveStep, SlaveError> {
-        let Some(finished) = self.outbound.finish_inbound_meta(outcome.job_id) else {
+        let ApplyMetaOutcome {
+            job_id,
+            result,
+            _guard,
+        } = outcome;
+        self.outbound.reap_dead_inbound_meta();
+        let finished = self.outbound.finish_inbound_meta(job_id);
+        drop(_guard);
+        let Some(finished) = finished else {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         };
         if !self.checkouts.contains_key(&finished.checkout_id) {
@@ -1046,7 +1073,7 @@ impl Slave {
         if self.is_inbound_blocked(&finished.checkout_id, &finished.path) {
             return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
         }
-        match outcome.result? {
+        match result? {
             apply::VerifyMetaResult::Unreadable => {
                 if finished.fail_on_unreadable
                     && !self.suppress_sidecar(&finished.checkout_id, &finished.path)
@@ -1111,6 +1138,7 @@ impl Slave {
     }
 
     fn step_message_inner(&mut self, msg: ProtocolMessage) -> Result<SlaveStep, SlaveError> {
+        self.outbound.reap_dead_inbound_meta();
         match msg {
             ProtocolMessage::SubscribeAck { .. } => Ok(SlaveStep::Reply(self.on_subscribe_ack()?)),
             ProtocolMessage::RecoveryState { entries } => {
@@ -2009,7 +2037,7 @@ impl Slave {
         match fs::symlink_metadata(&host) {
             Ok(md) if md.file_type().is_file() && md.len() == file_meta.size() => {
                 let (local, relative) = self.checkout_target(checkout_id, &path)?;
-                let (job_id, _claim_id) = self.outbound.track_inbound_meta(
+                let (job_id, _claim_id, guard) = self.outbound.track_inbound_meta(
                     checkout_id,
                     path,
                     new,
@@ -2023,6 +2051,7 @@ impl Slave {
                         target_rel: relative,
                         want_size: file_meta.size(),
                         want_hash: file_meta.content_hash(),
+                        guard,
                     },
                     also_send: Vec::new(),
                 })

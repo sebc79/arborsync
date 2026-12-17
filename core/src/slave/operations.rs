@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::apply::{self, ActiveJobGuard, PendingGen};
@@ -232,13 +234,36 @@ impl CheckoutLockTrie {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct MetaJobGuard {
+    live: Arc<AtomicBool>,
+}
+
+impl MetaJobGuard {
+    pub(super) fn new() -> (Self, Arc<AtomicBool>) {
+        let live = Arc::new(AtomicBool::new(true));
+        (
+            Self {
+                live: Arc::clone(&live),
+            },
+            live,
+        )
+    }
+}
+
+impl Drop for MetaJobGuard {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ClaimId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Blocked;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) enum ClaimOp {
     Hashing {
         path: CanonicalPath,
@@ -289,6 +314,7 @@ pub(super) enum ClaimOp {
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
         fail_on_unreadable: bool,
+        live: Arc<AtomicBool>,
     },
     InboundPull {
         path: CanonicalPath,
@@ -436,8 +462,9 @@ impl ClaimOp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct ReleasedWork {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) claim_id: ClaimId,
     pub(super) checkout_id: String,
     pub(super) op: ClaimOp,
@@ -839,7 +866,15 @@ impl OperationRegistry {
     }
 
     pub(super) fn pending_inbound_count(&self) -> usize {
-        self.pending_bulk.len() + self.meta_count
+        let live_meta = if self.meta_job_to_claim.is_empty() {
+            0
+        } else {
+            self.meta_job_to_claim
+                .values()
+                .filter(|&&id| self.is_meta_claim_live(id))
+                .count()
+        };
+        self.pending_bulk.len() + live_meta
     }
 
     pub(super) fn pending_pull_count(&self) -> usize {
@@ -848,10 +883,13 @@ impl OperationRegistry {
 
     pub(super) fn has_inbound_for_checkout(&self, checkout_id: &str) -> bool {
         self.pending_bulk.has_checkout(&(), checkout_id)
-            || self
-                .checkouts
-                .get(checkout_id)
-                .is_some_and(|ck| !ck.pull_to_claim.is_empty() || !ck.meta_to_claim.is_empty())
+            || self.checkouts.get(checkout_id).is_some_and(|ck| {
+                !ck.pull_to_claim.is_empty()
+                    || ck
+                        .meta_to_claim
+                        .values()
+                        .any(|&id| self.is_meta_claim_live(id))
+            })
     }
 
     pub(super) fn pending_recovery_count(&self, checkout_id: &str) -> usize {
@@ -1184,6 +1222,36 @@ impl OperationRegistry {
         claim_id
     }
 
+    fn is_meta_claim_live(&self, claim_id: ClaimId) -> bool {
+        matches!(
+            self.claims.get(&claim_id).map(|r| &r.op),
+            Some(ClaimOp::InboundMeta { live, .. }) if live.load(Ordering::Acquire)
+        )
+    }
+
+    /// Release any `InboundMeta` claims whose [`super::ApplyMetaJob`] /
+    /// [`super::ApplyMetaOutcome`] was dropped without reaching
+    /// [`super::Slave::finish_apply_meta`], freeing their `CheckoutLockTrie`
+    /// locks and secondary indices immediately.
+    pub(super) fn reap_dead_inbound_meta(&mut self) -> bool {
+        if self.meta_job_to_claim.is_empty() {
+            return false;
+        }
+        let dead: Vec<ClaimId> = self
+            .meta_job_to_claim
+            .values()
+            .copied()
+            .filter(|&claim_id| !self.is_meta_claim_live(claim_id))
+            .collect();
+        if dead.is_empty() {
+            return false;
+        }
+        for claim_id in dead {
+            self.release(claim_id);
+        }
+        true
+    }
+
     pub(super) fn track_inbound_meta(
         &mut self,
         checkout_id: &str,
@@ -1191,13 +1259,14 @@ impl OperationRegistry {
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
         fail_on_unreadable: bool,
-    ) -> (u64, ClaimId) {
+    ) -> (u64, ClaimId, MetaJobGuard) {
         self.drop_inbound_at_path(checkout_id, &path);
         let job_id = self.next_meta_job_id;
         self.next_meta_job_id = self
             .next_meta_job_id
             .checked_add(1)
             .expect("meta job_id overflow");
+        let (guard, live) = MetaJobGuard::new();
         let claim_id = self.insert_claim(
             checkout_id,
             ClaimOp::InboundMeta {
@@ -1206,9 +1275,10 @@ impl OperationRegistry {
                 new,
                 sidecar_policy,
                 fail_on_unreadable,
+                live,
             },
         );
-        (job_id, claim_id)
+        (job_id, claim_id, guard)
     }
 
     pub(super) fn finish_inbound_meta(&mut self, job_id: u64) -> Option<FinishedInboundMeta> {
@@ -1275,6 +1345,10 @@ impl OperationRegistry {
     /// If an off-actor `InboundMeta` verification job is already in flight at
     /// `(checkout_id, path)` for the exact same target [`FileMetadata`], merge
     /// its policies in place without spawning a duplicate file hash.
+    ///
+    /// If the tracked `InboundMeta` job was dropped (its [`MetaJobGuard`]
+    /// flipped `live` to `false`), immediately reap its stale claim and return
+    /// `false` so the caller spawns a fresh job right away.
     pub(super) fn reuse_matching_inbound_meta(
         &mut self,
         checkout_id: &str,
@@ -1290,6 +1364,10 @@ impl OperationRegistry {
         else {
             return false;
         };
+        if !self.is_meta_claim_live(claim_id) {
+            self.release(claim_id);
+            return false;
+        }
         let Some(rec) = self.claims.get_mut(&claim_id) else {
             return false;
         };
@@ -1329,7 +1407,10 @@ impl OperationRegistry {
         let check_path = |p: &CanonicalPath| {
             self.pending_bulk.has_slot(&(), checkout_id, p)
                 || ck.is_some_and(|c| {
-                    c.meta_to_claim.contains_key(p) || c.pull_to_claim.contains_key(p)
+                    c.meta_to_claim
+                        .get(p)
+                        .is_some_and(|&id| self.is_meta_claim_live(id))
+                        || c.pull_to_claim.contains_key(p)
                 })
         };
         if check_path(path) {
@@ -1367,8 +1448,8 @@ impl OperationRegistry {
         }
         if let Some(claim_id) = ck.and_then(|c| c.meta_to_claim.get(path).copied()) {
             if let Some(rec) = self.claims.get(&claim_id) {
-                if let ClaimOp::InboundMeta { new, .. } = &rec.op {
-                    if file_node(new) == *node {
+                if let ClaimOp::InboundMeta { new, live, .. } = &rec.op {
+                    if live.load(Ordering::Acquire) && file_node(new) == *node {
                         return true;
                     }
                 }

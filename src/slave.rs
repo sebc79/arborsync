@@ -675,8 +675,8 @@ async fn session(
                 outbound.push_reply(reply)?;
             }
             Some(result) = bulk_rx.recv() => outbound.on_bulk_done(slave, &conn, result).await?,
-            Some(outcome) = meta_rx.recv() => {
-                outbound.on_meta_done(slave, &conn, outcome).await?;
+            Some(completed) = meta_rx.recv() => {
+                outbound.on_meta_done(slave, &conn, completed).await?;
                 crawl.kick(slave, &mut outbound).await?;
             }
             Some(ctrl_msgs) = ctrl_rx.recv() => {
@@ -998,13 +998,40 @@ struct BulkDone {
     control: Vec<ProtocolMessage>,
 }
 
+struct CompletedMetaJob {
+    outcome: ApplyMetaOutcome,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+fn enqueue_control(
+    urgent_tx: &UnboundedSender<ProtocolMessage>,
+    walk_tx: &UnboundedSender<ProtocolMessage>,
+    msgs: Vec<ProtocolMessage>,
+) -> anyhow::Result<()> {
+    for msg in msgs {
+        let tx = if matches!(
+            msg,
+            ProtocolMessage::SignatureRequest { .. }
+                | ProtocolMessage::TransferResult(_)
+                | ProtocolMessage::EpochReport { .. }
+                | ProtocolMessage::RecoveryRootReport { .. }
+        ) {
+            urgent_tx
+        } else {
+            walk_tx
+        };
+        daemon::send_control(tx, msg)?;
+    }
+    Ok(())
+}
+
 struct Outbound {
     urgent_tx: UnboundedSender<ProtocolMessage>,
     walk_tx: UnboundedSender<ProtocolMessage>,
     parked: ParkedQueue,
     sending: HashMap<AskKey, IsLarge>,
     bulk_tx: UnboundedSender<BulkDone>,
-    meta_tx: UnboundedSender<ApplyMetaOutcome>,
+    meta_tx: UnboundedSender<CompletedMetaJob>,
     meta_sem: Arc<Semaphore>,
     sig_sem: Arc<Semaphore>,
 }
@@ -1014,7 +1041,7 @@ impl Outbound {
         urgent_tx: UnboundedSender<ProtocolMessage>,
         walk_tx: UnboundedSender<ProtocolMessage>,
         bulk_tx: UnboundedSender<BulkDone>,
-        meta_tx: UnboundedSender<ApplyMetaOutcome>,
+        meta_tx: UnboundedSender<CompletedMetaJob>,
         meta_workers: usize,
     ) -> Self {
         Self {
@@ -1049,8 +1076,9 @@ impl Outbound {
         &mut self,
         slave: &SlaveHandle,
         conn: &Connection,
-        outcome: ApplyMetaOutcome,
+        completed: CompletedMetaJob,
     ) -> anyhow::Result<()> {
+        let CompletedMetaJob { outcome, _permit } = completed;
         let (step, admission) = slave
             .call(move |s| {
                 let step = s.finish_apply_meta(outcome)?;
@@ -1059,6 +1087,7 @@ impl Outbound {
                 Ok::<_, SlaveError>((step, admission))
             })
             .await?;
+        drop(_permit);
         self.handle_step(slave, conn, step, admission)
     }
 
@@ -1085,8 +1114,11 @@ impl Outbound {
                 self.enqueue(also_send)?;
                 let sem = Arc::clone(&self.meta_sem);
                 let tx = self.meta_tx.clone();
+                let slave = slave.clone();
+                let urgent_tx = self.urgent_tx.clone();
+                let walk_tx = self.walk_tx.clone();
                 tokio::spawn(async move {
-                    let Ok(_permit) = sem.acquire_owned().await else {
+                    let Ok(permit) = sem.acquire_owned().await else {
                         return;
                     };
                     if tx.is_closed() {
@@ -1094,9 +1126,25 @@ impl Outbound {
                     }
                     match tokio::task::spawn_blocking(move || job.run()).await {
                         Ok(outcome) => {
-                            let _ = tx.send(outcome);
+                            let _ = tx.send(CompletedMetaJob {
+                                outcome,
+                                _permit: permit,
+                            });
                         }
-                        Err(err) => log::warn!("slave apply-meta task join: {err}"),
+                        Err(err) => {
+                            log::warn!("slave apply-meta task join: {err}");
+                            drop(permit);
+                            if !tx.is_closed() {
+                                match slave.call(|s| s.reap_dead_inbound_meta()).await {
+                                    Ok(msgs) => {
+                                        let _ = enqueue_control(&urgent_tx, &walk_tx, msgs);
+                                    }
+                                    Err(reap_err) => {
+                                        log::warn!("slave reap dead apply-meta: {reap_err}");
+                                    }
+                                }
+                            }
+                        }
                     }
                 });
                 Ok(())
@@ -1122,21 +1170,7 @@ impl Outbound {
     }
 
     fn enqueue(&mut self, msgs: Vec<ProtocolMessage>) -> anyhow::Result<()> {
-        for msg in msgs {
-            let tx = if matches!(
-                msg,
-                ProtocolMessage::SignatureRequest { .. }
-                    | ProtocolMessage::TransferResult(_)
-                    | ProtocolMessage::EpochReport { .. }
-                    | ProtocolMessage::RecoveryRootReport { .. }
-            ) {
-                &self.urgent_tx
-            } else {
-                &self.walk_tx
-            };
-            daemon::send_control(tx, msg)?;
-        }
-        Ok(())
+        enqueue_control(&self.urgent_tx, &self.walk_tx, msgs)
     }
 
     fn push_reply(&mut self, reply: Reply) -> anyhow::Result<()> {
@@ -1447,5 +1481,66 @@ mod tests {
         assert_eq!(rx.len(), 2);
         rx.set_offline(true);
         assert_eq!(rx.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn completed_meta_job_holds_semaphore_permit_until_settled() {
+        use arborsync_core::test_support::{
+            MemoryContent, SyncSandbox, alice_slave, announce, file_meta_at, set_mtime_ns,
+        };
+
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let sem = Arc::new(Semaphore::new(2));
+        let (meta_tx, mut meta_rx) = unbounded_channel::<CompletedMetaJob>();
+
+        for (name, body) in [("a.txt", b"alpha-body"), ("b.txt", b"bravo-body")] {
+            let host = a.local("src").join(name);
+            std::fs::write(&host, body).unwrap();
+            set_mtime_ns(&host, 1_700_000_000_000_000_000);
+            let msg = announce(
+                "src",
+                &format!("/src/{name}"),
+                file_meta_at(body, 1_700_000_200_000_000_000, 0o100644),
+                None,
+            );
+            let SlaveStep::ApplyMeta { job, .. } = a.step(msg).unwrap() else {
+                panic!("expected ApplyMeta for {name}");
+            };
+            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let outcome = job.run();
+            meta_tx
+                .send(CompletedMetaJob {
+                    outcome,
+                    _permit: permit,
+                })
+                .unwrap();
+        }
+
+        // Both permits remain held while CompletedMetaJobs sit queued in meta_rx,
+        // bounding open VerifiedMetaFile descriptors to `meta_workers`.
+        assert_eq!(sem.available_permits(), 0);
+        assert!(sem.clone().try_acquire_owned().is_err());
+
+        // Settling the first job keeps its permit held through `finish_apply_meta`
+        // and restores exactly one permit once settled and dropped.
+        let CompletedMetaJob {
+            outcome: outcome1,
+            _permit: permit1,
+        } = meta_rx.recv().await.unwrap();
+        let step = a.finish_apply_meta(outcome1).unwrap();
+        assert!(matches!(step, SlaveStep::Reply(Reply::Send(_))));
+        assert_eq!(sem.available_permits(), 0);
+        drop(permit1);
+        assert_eq!(sem.available_permits(), 1);
+
+        // Dropping the second queued CompletedMetaJob (e.g. on disconnect/error)
+        // releases its permit immediately as well.
+        let second = meta_rx.recv().await.unwrap();
+        drop(second);
+        assert_eq!(sem.available_permits(), 2);
+        let third = sem.clone().try_acquire_owned().unwrap();
+        drop(third);
+        assert_eq!(sem.available_permits(), 2);
     }
 }

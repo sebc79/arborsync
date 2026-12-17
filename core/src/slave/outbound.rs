@@ -406,6 +406,7 @@ impl Slave {
         checkout_id: &str,
         events: impl IntoIterator<Item = LocalEvent>,
     ) -> Result<(PlannedBatch, usize), SlaveError> {
+        self.outbound.reap_dead_inbound_meta();
         let (ck, central) = self.checkout_id_central(checkout_id)?;
 
         // Stage 1: Normalize all incoming events (infallible, no disk I/O).
@@ -615,6 +616,7 @@ impl Slave {
         pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
         batch: &mut PlannedBatch,
     ) -> Result<(), SlaveError> {
+        self.outbound.reap_dead_inbound_meta();
         self.drain_rename_hints(pre_marked, batch)?;
         self.drain_dirty_paths(batch)?;
         Ok(())

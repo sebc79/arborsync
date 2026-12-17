@@ -875,6 +875,7 @@ impl Slave {
         master_child: Option<&DirChild>,
         batch: &mut PlannedBatch,
     ) -> Result<(), SlaveError> {
+        self.outbound.reap_dead_inbound_meta();
         let child_path = join_central(path, entry)?;
         let central = self.checkout(checkout_id)?.central.clone();
         if is_reserved(&central, &child_path) {
