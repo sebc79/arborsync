@@ -39,7 +39,7 @@ use roster::{InterestKey, NotSubscribed, Roster, Session};
 
 pub use crate::apply::{ApplyError, BulkJobId, BulkStage, RollbackError, VerifiedContent};
 pub use crate::transfer::FulfillJob;
-pub use local::{CentralWalk, recompute_index, survey_central};
+pub use local::{CentralWalk, SurveyEntry, recompute_index, survey_central};
 pub use recovery::{
     RecoveryControlError, SealVerifyJob, SealVerifyOutcome, StartRecoveryOutcome,
     StartRecoveryRequest, abort_recovery_offline, offline_recovery_status,

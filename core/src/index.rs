@@ -101,6 +101,21 @@ pub(crate) fn remap_prefix(
     join_central(to, rel.as_str().trim_start_matches('/')).expect("valid remapped path")
 }
 
+/// Controls whether a subtree rename transaction should also mark moved
+/// regular-file destinations in `UNVERIFIED_HASHES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameVerification {
+    /// Only remap existing unverified markers under `from` to `to`
+    /// (used by verified remote protocol renames).
+    PreserveExisting,
+    /// In addition to remapping existing markers, atomically mark `to`
+    /// (when `to_new` is a regular file) or every indexed regular-file
+    /// descendant under `to` (when `to_new` is a directory) in
+    /// `UNVERIFIED_HASHES` inside the same rename transaction (used by
+    /// local renames and local rename undos).
+    MarkDestinationFiles,
+}
+
 /// Atomically remap `from` (and any indexed descendants when `to_new` is a
 /// directory) to `to` in a single write transaction, moving descendant
 /// `last_synced` rows and updating all affected `DIR_NODES` and ancestors.
@@ -112,8 +127,19 @@ pub fn rename_subtree(
     to: &CanonicalPath,
     to_new: &FileMetadata,
     last_synced: LastSynced,
+    verification: RenameVerification,
 ) -> Result<(), RedbStoreError> {
-    rename_subtree_with_hook(store, ck, from, to, to_new, &[], last_synced, |_| Ok(()))
+    rename_subtree_with_hook(
+        store,
+        ck,
+        from,
+        to,
+        to_new,
+        &[],
+        last_synced,
+        verification,
+        |_| Ok(()),
+    )
 }
 
 /// Like [`rename_subtree`], additionally indexing `missing_ancestors` for `to`
@@ -130,6 +156,7 @@ pub fn rename_subtree_with_hook<T>(
     to_new: &FileMetadata,
     missing_ancestors: &[(CanonicalPath, FileMetadata)],
     last_synced: LastSynced,
+    verification: RenameVerification,
     hook: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
 ) -> Result<T, RedbStoreError> {
     store.write_batch(|batch| {
@@ -204,6 +231,17 @@ pub fn rename_subtree_with_hook<T>(
         }
         for new_path in &descendant_unverified {
             batch.mark_hash_unverified(ck, new_path)?;
+        }
+        if verification == RenameVerification::MarkDestinationFiles {
+            if to_new.is_file() {
+                batch.mark_hash_unverified(ck, to)?;
+            } else if to_new.is_dir() {
+                for (new_path, meta) in &descendant_meta {
+                    if meta.is_file() {
+                        batch.mark_hash_unverified(ck, new_path)?;
+                    }
+                }
+            }
         }
 
         if last_synced == LastSynced::Keep {
@@ -1069,6 +1107,7 @@ mod tests {
             &m,
             &missing_ancestors,
             LastSynced::AdoptLeaf,
+            RenameVerification::PreserveExisting,
             |b| {
                 b.put_committed_mutation(bad_mid)?;
                 Err::<(), _>(RedbStoreError::BadHash)
@@ -1090,6 +1129,7 @@ mod tests {
             &m,
             &missing_ancestors,
             LastSynced::AdoptLeaf,
+            RenameVerification::PreserveExisting,
             |b| b.put_committed_mutation(good_mid),
         )
         .unwrap();
@@ -1102,7 +1142,16 @@ mod tests {
         );
 
         // Exercise rename_subtree convenience wrapper as well.
-        rename_subtree(&store, &ck, &to, &from, &file(3), LastSynced::AdoptLeaf).unwrap();
+        rename_subtree(
+            &store,
+            &ck,
+            &to,
+            &from,
+            &file(3),
+            LastSynced::AdoptLeaf,
+            RenameVerification::PreserveExisting,
+        )
+        .unwrap();
         assert_eq!(store.get_meta(&ck, &from).unwrap(), Some(file(3)));
         assert_eq!(store.get_meta(&ck, &to).unwrap(), None);
     }
@@ -1252,6 +1301,7 @@ mod tests {
             &d,
             &[],
             LastSynced::Keep,
+            RenameVerification::PreserveExisting,
             |_| Err::<(), _>(RedbStoreError::BadHash),
         )
         .unwrap_err();
@@ -1261,7 +1311,16 @@ mod tests {
 
         // Rename `/src/a` -> `/src/b`: strict unverified descendants remap under `/src/b`,
         // `/src/a` itself is cleared, stale `/src/b/stale` is cleared, and `/src/b/y` stays Cached.
-        rename_subtree(&store, &ck, &p("/src/a"), &p("/src/b"), &d, LastSynced::Keep).unwrap();
+        rename_subtree(
+            &store,
+            &ck,
+            &p("/src/a"),
+            &p("/src/b"),
+            &d,
+            LastSynced::Keep,
+            RenameVerification::PreserveExisting,
+        )
+        .unwrap();
 
         assert!(!store.is_hash_unverified(&ck, &p("/src/a")).unwrap());
         assert!(!store.is_hash_unverified(&ck, &p("/src/a/x")).unwrap());
@@ -1288,6 +1347,143 @@ mod tests {
         assert_eq!(
             store.list_unverified_hashes(&ck).unwrap(),
             vec![p("/src/b/sub/z"), p("/src/b/x")]
+        );
+    }
+
+    #[test]
+    fn rename_subtree_mark_destination_files_persists_dir_descendants_and_file_target_atomically() {
+        use crate::storage::IndexedMeta;
+
+        let store = mem_store();
+        let ck = CheckoutId::new("src");
+        let d = dir_meta();
+        let mx = file(1);
+        let my = file(2);
+        let mz = file(3);
+        let link = FileMetadata::symlink(4, 0, 0o120777, ContentHash::from_bytes([9; 32]));
+        let single = file(4);
+
+        commit_leaves(
+            &store,
+            &ck,
+            [
+                LeafChange { path: &p("/src"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/x"), meta: Some(&mx), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/y"), meta: Some(&my), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/sub"), meta: Some(&d), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/sub/z"), meta: Some(&mz), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/a/link"), meta: Some(&link), last_synced: LastSynced::AdoptLeaf },
+                LeafChange { path: &p("/src/f1"), meta: Some(&single), last_synced: LastSynced::AdoptLeaf },
+            ],
+        )
+        .unwrap();
+
+        // Directory rename with MarkDestinationFiles marks every regular-file descendant
+        // (and not directories or symlinks) atomically inside ONE single write transaction.
+        store.reset_write_txn_count();
+        rename_subtree(
+            &store,
+            &ck,
+            &p("/src/a"),
+            &p("/src/b"),
+            &d,
+            LastSynced::Keep,
+            RenameVerification::MarkDestinationFiles,
+        )
+        .unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b")).unwrap(),
+            IndexedMeta::Cached(d.clone())
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/sub")).unwrap(),
+            IndexedMeta::Cached(d.clone())
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/link")).unwrap(),
+            IndexedMeta::Cached(link.clone())
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/x")).unwrap(),
+            IndexedMeta::NeedsVerification(mx.clone())
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/y")).unwrap(),
+            IndexedMeta::NeedsVerification(my.clone())
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/b/sub/z")).unwrap(),
+            IndexedMeta::NeedsVerification(mz.clone())
+        );
+        assert_eq!(
+            store.list_unverified_hashes(&ck).unwrap(),
+            vec![p("/src/b/sub/z"), p("/src/b/x"), p("/src/b/y")]
+        );
+
+        // Regular-file rename with MarkDestinationFiles marks `to` atomically in ONE write txn.
+        store.reset_write_txn_count();
+        rename_subtree(
+            &store,
+            &ck,
+            &p("/src/f1"),
+            &p("/src/f2"),
+            &single,
+            LastSynced::Keep,
+            RenameVerification::MarkDestinationFiles,
+        )
+        .unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert!(!store.is_hash_unverified(&ck, &p("/src/f1")).unwrap());
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/f2")).unwrap(),
+            IndexedMeta::NeedsVerification(single.clone())
+        );
+
+        // PreserveExisting on a regular-file rename does NOT mark `to` unverified,
+        // and on a directory rename ONLY remaps previously unverified descendants.
+        store.clear_hash_unverified(&ck, &p("/src/b/y")).unwrap();
+        store.reset_write_txn_count();
+        rename_subtree(
+            &store,
+            &ck,
+            &p("/src/b"),
+            &p("/src/c"),
+            &d,
+            LastSynced::Keep,
+            RenameVerification::PreserveExisting,
+        )
+        .unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/c/x")).unwrap(),
+            IndexedMeta::NeedsVerification(mx)
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/c/sub/z")).unwrap(),
+            IndexedMeta::NeedsVerification(mz)
+        );
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/c/y")).unwrap(),
+            IndexedMeta::Cached(my)
+        );
+
+        store.reset_write_txn_count();
+        rename_subtree(
+            &store,
+            &ck,
+            &p("/src/f2"),
+            &p("/src/f3"),
+            &single,
+            LastSynced::AdoptLeaf,
+            RenameVerification::PreserveExisting,
+        )
+        .unwrap();
+        assert_eq!(store.write_txn_count(), 1);
+        assert_eq!(
+            store.get_indexed_meta(&ck, &p("/src/f3")).unwrap(),
+            IndexedMeta::Cached(single)
         );
     }
 }

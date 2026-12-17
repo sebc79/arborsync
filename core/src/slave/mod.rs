@@ -809,6 +809,7 @@ impl Slave {
             to_new,
             &[],
             last_synced,
+            index::RenameVerification::MarkDestinationFiles,
             |_| Ok(()),
         )
         .map_err(SlaveError::index)?;

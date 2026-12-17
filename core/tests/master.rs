@@ -7,8 +7,8 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::{HashDone, HashKey, HashOutcome};
 use arborsync_core::keys::format_hex_key;
 use arborsync_core::master::{
-    ApplyBulkPlan, CasDecision, CentralWalk, Master, MasterStep, Reply, decide_cas, reclaim_trash,
-    recompute_index, survey_central,
+    ApplyBulkPlan, CasDecision, CentralWalk, Master, MasterStep, Reply, SurveyEntry, decide_cas,
+    reclaim_trash, recompute_index, survey_central,
 };
 use arborsync_core::merkle::{self, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
@@ -31,9 +31,22 @@ fn empty_report(id: &str, central: &str) -> ProtocolMessage {
 
 fn ready_with(master: &Master, extra: &[(&str, FileMetadata)]) -> CentralWalk {
     let mut ready = BTreeMap::new();
-    ready.insert(p("/"), master.meta(&p("/")).unwrap().unwrap());
+    let root = master.meta(&p("/")).unwrap().unwrap();
+    ready.insert(
+        p("/"),
+        SurveyEntry {
+            found: root.clone(),
+            previous: Some(root),
+        },
+    );
     for (path, meta) in extra {
-        ready.insert(p(path), meta.clone());
+        ready.insert(
+            p(path),
+            SurveyEntry {
+                found: meta.clone(),
+                previous: master.meta(&p(path)).unwrap(),
+            },
+        );
     }
     CentralWalk {
         ready,

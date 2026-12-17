@@ -226,6 +226,7 @@ impl Slave {
                 to_new,
                 &missing_ancestors,
                 index::LastSynced::AdoptLeaf,
+                index::RenameVerification::PreserveExisting,
                 |batch| {
                     if let Some(id) = mutation_id {
                         batch.put_committed_mutation(id)?;

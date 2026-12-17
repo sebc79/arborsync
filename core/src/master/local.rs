@@ -12,8 +12,14 @@ use crate::watch::LocalEvent;
 use super::roster::Origin;
 use super::{Fanout, Master, MasterError};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurveyEntry {
+    pub found: FileMetadata,
+    pub previous: Option<FileMetadata>,
+}
+
 pub struct CentralWalk {
-    pub ready: BTreeMap<CanonicalPath, FileMetadata>,
+    pub ready: BTreeMap<CanonicalPath, SurveyEntry>,
     pub needs: Vec<HashNeed>,
     pub skipped: Vec<CanonicalPath>,
 }
@@ -515,12 +521,16 @@ impl Master {
             });
         }
 
-        for (path, found) in &walk.ready {
+        for (path, entry) in &walk.ready {
+            let found = &entry.found;
             if found.is_file() && self.is_unresolved(path)? {
                 continue;
             }
             let current = indexed.get(path);
             if current == Some(found) {
+                continue;
+            }
+            if current != entry.previous.as_ref() {
                 continue;
             }
             if self.path_under_active_recovery(path) {
@@ -620,12 +630,12 @@ impl Master {
                     }
                     Ok(())
                 };
-            if let Some(found) = walk.ready.get(&prefix) {
-                observe_ready(&prefix, found)?;
+            if let Some(entry) = walk.ready.get(&prefix) {
+                observe_ready(&prefix, &entry.found)?;
             }
             prefix.with_strict_descendant_bounds(|lo, hi| -> Result<(), MasterError> {
-                for (path, found) in walk.ready.range::<str, _>((lo, hi)) {
-                    observe_ready(path, found)?;
+                for (path, entry) in walk.ready.range::<str, _>((lo, hi)) {
+                    observe_ready(path, &entry.found)?;
                 }
                 Ok(())
             })?;
@@ -946,7 +956,13 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         .map_err(MasterError::index)?;
     match meta::inspect_for_hash(root, root_indexed.cache_hint()).map_err(MasterError::io(root))? {
         Inspected::Ready(found) => {
-            ready.insert(root_path.clone(), found);
+            ready.insert(
+                root_path.clone(),
+                SurveyEntry {
+                    found,
+                    previous: root_indexed.into_meta(),
+                },
+            );
         }
         Inspected::NeedHash(host) => needs.push(HashNeed {
             key: HashKey::Central(root_path.clone()),
@@ -975,7 +991,13 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
             {
                 Inspected::Ready(found) => {
                     let is_dir = found.is_dir();
-                    ready.insert(child, found);
+                    ready.insert(
+                        child,
+                        SurveyEntry {
+                            found,
+                            previous: indexed.into_meta(),
+                        },
+                    );
                     Ok(is_dir)
                 }
                 Inspected::NeedHash(host) => {

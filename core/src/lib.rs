@@ -49,7 +49,7 @@ pub use path::{
 };
 pub use storage::{
     CheckoutId, IndexedMeta, LastSyncedRow, MutationId, RedbReadTxn, RedbStorage, RedbWriteBatch,
-    RedbWriteTxn,
+    RedbWriteTxn, UnverifiedClear,
 };
 pub use tune::{FulfillAdmission, FulfillCap, Tune, WorkerCount, WorkerCountSpec};
 pub use watch::LocalEvent;

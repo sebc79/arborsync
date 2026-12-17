@@ -13129,8 +13129,8 @@ fn master_stale_survey_does_not_overwrite_newer_invalidation() {
         .ready
         .get(&p(P))
         .expect("stale survey cached /src/x in walk.ready");
-    assert_eq!(stale_ready.content_hash(), hash_bytes(b"old"));
-    assert_eq!(stale_ready.mode() & 0o7777, 0o600);
+    assert_eq!(stale_ready.found.content_hash(), hash_bytes(b"old"));
+    assert_eq!(stale_ready.found.mode() & 0o7777, 0o600);
 
     // Now invalidate `/src/x` via chmod 000 skip, then restore mode 0600.
     fs::set_permissions(&host_x, fs::Permissions::from_mode(0o000)).unwrap();

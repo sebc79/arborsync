@@ -400,6 +400,7 @@ impl Master {
                 to_new,
                 &prepared.missing_ancestors,
                 index::LastSynced::AdoptLeaf,
+                index::RenameVerification::PreserveExisting,
                 |batch| {
                     if let Some(id) = mutation_id {
                         batch.put_committed_mutation(id)?;
@@ -440,6 +441,7 @@ impl Master {
             to_new,
             &prepared.missing_ancestors,
             index::LastSynced::AdoptLeaf,
+            index::RenameVerification::MarkDestinationFiles,
             |_| Ok(()),
         )
         .map_err(MasterError::index)?;
