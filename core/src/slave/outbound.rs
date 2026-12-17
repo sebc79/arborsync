@@ -619,6 +619,7 @@ impl Slave {
         self.outbound.reap_dead_inbound_meta();
         self.drain_rename_hints(pre_marked, batch)?;
         self.drain_dirty_paths(batch)?;
+        self.outbound.clear_needs_pump();
         Ok(())
     }
 

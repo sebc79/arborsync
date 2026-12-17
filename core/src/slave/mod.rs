@@ -91,7 +91,7 @@ impl ApplyMetaJob {
         ApplyMetaOutcome {
             job_id: self.job_id,
             result,
-            _guard: self.guard,
+            guard: self.guard,
         }
     }
 }
@@ -102,7 +102,7 @@ impl ApplyMetaJob {
 pub struct ApplyMetaOutcome {
     job_id: u64,
     result: Result<apply::VerifyMetaResult, apply::ApplyError>,
-    _guard: MetaJobGuard,
+    guard: MetaJobGuard,
 }
 
 /// Unified outcome of one inbound control message on [`Slave`].
@@ -872,7 +872,6 @@ impl Slave {
     }
 
     pub fn take_status(&mut self, link: LinkState) -> SlaveStatus {
-        self.outbound.reap_dead_inbound_meta();
         let queues = self.queue_snapshot(&link);
         let mut status = self.status.take_slave(link.connected, queues);
         status.recovery = self.active_recovery_summary();
@@ -1137,7 +1136,8 @@ impl Slave {
     /// freeing their `CheckoutLockTrie` locks and pumping any newly unblocked
     /// outbound work.
     pub fn reap_dead_inbound_meta(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        if !self.outbound.reap_dead_inbound_meta() {
+        self.outbound.reap_dead_inbound_meta();
+        if !self.outbound.needs_pump() {
             return Ok(Vec::new());
         }
         let msgs = self.pump_and_report()?;
@@ -1166,11 +1166,12 @@ impl Slave {
         let ApplyMetaOutcome {
             job_id,
             result,
-            _guard,
+            mut guard,
         } = outcome;
+        guard.disarm();
         self.outbound.reap_dead_inbound_meta();
         let finished = self.outbound.finish_inbound_meta(job_id);
-        drop(_guard);
+        drop(guard);
         let Some(finished) = finished else {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         };

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::apply::{self, ActiveJobGuard, PendingGen};
@@ -236,24 +236,46 @@ impl CheckoutLockTrie {
 
 #[derive(Debug)]
 pub(super) struct MetaJobGuard {
+    job_id: u64,
     live: Arc<AtomicBool>,
+    dropped_jobs: Arc<Mutex<Vec<u64>>>,
+    has_dropped: Arc<AtomicBool>,
+    disarmed: bool,
 }
 
 impl MetaJobGuard {
-    pub(super) fn new() -> (Self, Arc<AtomicBool>) {
+    pub(super) fn new(
+        job_id: u64,
+        dropped_jobs: Arc<Mutex<Vec<u64>>>,
+        has_dropped: Arc<AtomicBool>,
+    ) -> (Self, Arc<AtomicBool>) {
         let live = Arc::new(AtomicBool::new(true));
         (
             Self {
+                job_id,
                 live: Arc::clone(&live),
+                dropped_jobs,
+                has_dropped,
+                disarmed: false,
             },
             live,
         )
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.disarmed = true;
     }
 }
 
 impl Drop for MetaJobGuard {
     fn drop(&mut self) {
         self.live.store(false, Ordering::Release);
+        if !self.disarmed {
+            if let Ok(mut queue) = self.dropped_jobs.lock() {
+                queue.push(self.job_id);
+                self.has_dropped.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -601,6 +623,9 @@ pub(super) struct OperationRegistry {
     rename_count: usize,
     meta_count: usize,
     pull_count: usize,
+    dropped_meta_jobs: Arc<Mutex<Vec<u64>>>,
+    has_dropped_meta_jobs: Arc<AtomicBool>,
+    needs_pump: bool,
     pub(super) dirty: BTreeMap<(String, usize, CanonicalPath), DirtyMode>,
     pub(super) rename_hints: RenameHintQueue,
 }
@@ -620,6 +645,9 @@ impl OperationRegistry {
             rename_count: 0,
             meta_count: 0,
             pull_count: 0,
+            dropped_meta_jobs: Arc::new(Mutex::new(Vec::new())),
+            has_dropped_meta_jobs: Arc::new(AtomicBool::new(false)),
+            needs_pump: false,
             dirty: BTreeMap::new(),
             rename_hints: RenameHintQueue::default(),
         }
@@ -1227,24 +1255,39 @@ impl OperationRegistry {
     /// Release any `InboundMeta` claims whose [`super::ApplyMetaJob`] /
     /// [`super::ApplyMetaOutcome`] was dropped without reaching
     /// [`super::Slave::finish_apply_meta`], freeing their `CheckoutLockTrie`
-    /// locks and secondary indices immediately.
+    /// locks and secondary indices in O(dropped) time (O(1) lock-free when no
+    /// job has been dropped).
     pub(super) fn reap_dead_inbound_meta(&mut self) -> bool {
-        if self.meta_job_to_claim.is_empty() {
+        if !self.has_dropped_meta_jobs.load(Ordering::Acquire) {
             return false;
         }
-        let dead: Vec<ClaimId> = self
-            .meta_job_to_claim
-            .values()
-            .copied()
-            .filter(|&claim_id| !self.is_meta_claim_live(claim_id))
-            .collect();
-        if dead.is_empty() {
-            return false;
+        let drained = {
+            let Ok(mut queue) = self.dropped_meta_jobs.lock() else {
+                return false;
+            };
+            let items = std::mem::take(&mut *queue);
+            self.has_dropped_meta_jobs.store(false, Ordering::Release);
+            items
+        };
+        let mut reaped = false;
+        for job_id in drained {
+            if let Some(claim_id) = self.meta_job_to_claim.get(&job_id).copied() {
+                if !self.is_meta_claim_live(claim_id) {
+                    self.release(claim_id);
+                    self.needs_pump = true;
+                    reaped = true;
+                }
+            }
         }
-        for claim_id in dead {
-            self.release(claim_id);
-        }
-        true
+        reaped
+    }
+
+    pub(super) fn needs_pump(&self) -> bool {
+        self.needs_pump
+    }
+
+    pub(super) fn clear_needs_pump(&mut self) {
+        self.needs_pump = false;
     }
 
     pub(super) fn track_inbound_meta(
@@ -1261,7 +1304,11 @@ impl OperationRegistry {
             .next_meta_job_id
             .checked_add(1)
             .expect("meta job_id overflow");
-        let (guard, live) = MetaJobGuard::new();
+        let (guard, live) = MetaJobGuard::new(
+            job_id,
+            Arc::clone(&self.dropped_meta_jobs),
+            Arc::clone(&self.has_dropped_meta_jobs),
+        );
         let claim_id = self.insert_claim(
             checkout_id,
             ClaimOp::InboundMeta {
@@ -1361,6 +1408,7 @@ impl OperationRegistry {
         };
         if !self.is_meta_claim_live(claim_id) {
             self.release(claim_id);
+            self.needs_pump = true;
             return false;
         }
         let Some(rec) = self.claims.get_mut(&claim_id) else {
@@ -1846,6 +1894,11 @@ impl OperationRegistry {
         self.pull_count = 0;
         self.dirty.clear();
         self.rename_hints.clear();
+        if let Ok(mut queue) = self.dropped_meta_jobs.lock() {
+            queue.clear();
+            self.has_dropped_meta_jobs.store(false, Ordering::Release);
+        }
+        self.needs_pump = false;
     }
 
     pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) {
@@ -2556,6 +2609,96 @@ mod tests {
                 path: p("/src/in.txt"),
             })
         );
+        assert!(reg.is_empty());
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn meta_job_guard_retirement_queue_disarm_and_needs_pump() {
+        let mut reg = OperationRegistry::new();
+        let meta = FileMetadata::file(4, 1_700_000_000_000, 0o100644, hash_bytes(b"body"));
+
+        // 1. Disarmed guard (normal settlement): zero queue enqueue, needs_pump stays false.
+        let (job1, _cid1, mut guard1) = reg.track_inbound_meta(
+            "src",
+            p("/src/a.txt"),
+            meta.clone(),
+            SidecarPolicy::AlwaysIfDiffers,
+            false,
+        );
+        assert_eq!(reg.pending_inbound_count(), 1);
+        guard1.disarm();
+        assert!(reg.finish_inbound_meta(job1).is_some());
+        drop(guard1);
+        assert!(!reg.has_dropped_meta_jobs.load(Ordering::Acquire));
+        assert!(reg.dropped_meta_jobs.lock().unwrap().is_empty());
+        assert!(!reg.reap_dead_inbound_meta());
+        assert!(!reg.needs_pump());
+        reg.assert_invariants();
+
+        // 2. Armed guard dropped abnormally: enqueues job_id, pending_inbound_count
+        // drops to 0 observationally without mutating claims, reap_dead_inbound_meta
+        // releases claim in O(dropped) and sets needs_pump = true until clear_needs_pump().
+        let (_job2, _cid2, guard2) = reg.track_inbound_meta(
+            "src",
+            p("/src/b.txt"),
+            meta.clone(),
+            SidecarPolicy::AlwaysIfDiffers,
+            false,
+        );
+        assert_eq!(reg.pending_inbound_count(), 1);
+        assert!(reg.is_blocked("src", &p("/src/b.txt"), LockKind::Point));
+        drop(guard2);
+        assert_eq!(reg.pending_inbound_count(), 0);
+        assert!(reg.has_dropped_meta_jobs.load(Ordering::Acquire));
+        assert!(reg.is_blocked("src", &p("/src/b.txt"), LockKind::Point));
+        assert!(reg.reap_dead_inbound_meta());
+        assert!(!reg.has_dropped_meta_jobs.load(Ordering::Acquire));
+        assert!(!reg.is_blocked("src", &p("/src/b.txt"), LockKind::Point));
+        assert!(reg.needs_pump());
+        assert!(!reg.reap_dead_inbound_meta());
+        assert!(reg.needs_pump());
+        reg.clear_needs_pump();
+        assert!(!reg.needs_pump());
+        reg.assert_invariants();
+
+        // 3. reuse_matching_inbound_meta on a dropped claim releases it and sets needs_pump.
+        let (_job3, _cid3, guard3) = reg.track_inbound_meta(
+            "src",
+            p("/src/c.txt"),
+            meta.clone(),
+            SidecarPolicy::AlwaysIfDiffers,
+            false,
+        );
+        drop(guard3);
+        assert!(!reg.reuse_matching_inbound_meta(
+            "src",
+            &p("/src/c.txt"),
+            &meta,
+            SidecarPolicy::AlwaysIfDiffers,
+            false,
+        ));
+        assert!(reg.needs_pump());
+        assert!(!reg.is_blocked("src", &p("/src/c.txt"), LockKind::Point));
+        // Subsequent reap drains the already-released job_id cleanly without losing needs_pump.
+        assert!(!reg.reap_dead_inbound_meta());
+        assert!(reg.needs_pump());
+        reg.clear_needs_pump();
+
+        // 4. clear_all drains queued dropped job IDs and clears needs_pump.
+        let (_job4, _cid4, guard4) = reg.track_inbound_meta(
+            "src",
+            p("/src/d.txt"),
+            meta,
+            SidecarPolicy::AlwaysIfDiffers,
+            false,
+        );
+        drop(guard4);
+        assert!(reg.has_dropped_meta_jobs.load(Ordering::Acquire));
+        reg.clear_all();
+        assert!(!reg.has_dropped_meta_jobs.load(Ordering::Acquire));
+        assert!(reg.dropped_meta_jobs.lock().unwrap().is_empty());
+        assert!(!reg.needs_pump());
         assert!(reg.is_empty());
         reg.assert_invariants();
     }

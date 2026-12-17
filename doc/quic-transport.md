@@ -11,7 +11,7 @@ Normative source: `spec.md` §11 and §12. Implementation lives in `core/src/tra
   - Deterministic self-signed X.509v3 Ed25519 leaf certificates (`CN=arborsync`) synthesized from the 32-byte seed. No intermediates are allowed.
   - Strict SPKI pinning: the slave verifies the master's leaf certificate SPKI against `master_public_keys` (`PinnedServerVerifier`); the master verifies the slave's leaf certificate SPKI against a live-reloadable `PeerAllowlist` (`AllowlistClientVerifier`).
   - TLS 1.3 only (TLS 1.2 is rejected), Ed25519 signatures only, session tickets and resumption disabled (`send_tls13_tickets = 0`, `NoServerSessionStorage`, `Resumption::disabled()`), no 0-RTT, no shared PSK.
-  - **ALPN domain separation:** `arborsync-quic-v2` on QUIC and `arborsync-tcp-v2` on TCP. Cross-transport ALPN mismatches fail handshake verification.
+  - **ALPN domain separation:** `arborsync-quic-v3` on QUIC and `arborsync-tcp-v3` on TCP. Cross-transport ALPN mismatches fail handshake verification.
 
 ## Endpoints
 
@@ -53,7 +53,7 @@ Bulk header uses the same `u32be length || bincode(BulkHeader)` framing (rejecti
 
 ## Control reader and wire encoding
 
-`decode_control` reads `version` first, then `ProtocolMessage`, requiring exact consumption of the length-prefixed payload (`FrameError::TrailingBytes` on extra bytes). Any version other than `2` is `FrameError::UnsupportedVersion`.
+`decode_control` reads `version` first, then `ProtocolMessage`, requiring exact consumption of the length-prefixed payload (`FrameError::TrailingBytes` on extra bytes). Any version other than `3` (`PROTOCOL_VERSION = 3`, protocol label `arborsync-v3`) is `FrameError::UnsupportedVersion`.
 
 Wire frames (`Envelope` and `BulkHeader`) use `bincode::config::standard()`. On-disk `meta` rows carry an explicit `u16le META_SCHEMA_VERSION` prefix (`META_SCHEMA_VERSION = 3` for canonical POSIX modes + consistent derived Merkle rows, with atomic v2 -> v3 migration on `RedbStorage::open`; see `indexing.md`) so wire changes and storage schema stay decoupled.
 
@@ -75,6 +75,7 @@ Exact types: `spec.md` §11 (`core/src/protocol.rs`).
 | bulk `Whole` / `Delta` | sender holding `want_hash` |
 | `RecoveryState` / `EpochCleared` | master (priority control lane) |
 | `EpochReport` / `RecoveryPush` / `RecoveryDelete` / `RecoveryRootReport` | slave (online recovery & epoch fencing) |
+| `OpWatermark` | slave (contiguous durably settled `OperationId` watermark for reclaiming `COMMITTED_OPERATIONS`) |
 | `Error` / `Disconnect` | either |
 
 `Rename` is handled on both sides. Same-window same-checkout rename applies `fs::rename` plus atomic `index::rename_subtree`; unpaired or cross-checkout rename stays Delete plus Create.
@@ -101,7 +102,7 @@ When a session exits (normal close or I/O error), `SessionGuard` drops its table
 ## Security
 
 - Mutual TLS 1.3 authentication (`rustls` + `ring`) with deterministic self-signed X.509v3 Ed25519 certificates and strict leaf SPKI pinning.
-- ALPN domain separation (`arborsync-quic-v2` vs `arborsync-tcp-v2`).
+- ALPN domain separation (`arborsync-quic-v3` vs `arborsync-tcp-v3`).
 - Forward secrecy via TLS 1.3 ephemeral key exchange; session tickets, resumption, and 0-RTT are disabled.
 - Prefix ACL enforced on `Subscribe` and on every slave-originated mutation (`spec.md` §4).
 - No shared cluster secret that makes slaves interchangeable.
@@ -112,7 +113,7 @@ Rotation procedures: `spec.md` §4.
 ## Errors
 
 - Handshake failure, SPKI pin mismatch, ALPN mismatch, or unknown client key: disconnect, log at `warn` without printing secret keys, and count against `AttemptLimiter`.
-- Protocol version other than `2`, frame length over `MAX_CONTROL_FRAME`, bincode error, or trailing bytes inside a frame: disconnect (never attempt to resync a corrupted control stream).
+- Protocol version other than `3`, frame length over `MAX_CONTROL_FRAME`, bincode error, or trailing bytes inside a frame: disconnect (never attempt to resync a corrupted control stream).
 - `TransferResult` (`Failed`) carries structured per-transfer terminal failures (`MissingHash`, `KeepLive`, `DirNotEmpty`, `RecoveryInProgress`, `EpochUnapplied`, etc.) so both sides settle the exact `TransferId` cleanly. `Error` on a still-valid session is recorded in `StatusLedger` and not echoed (`Reply::Quiet` on master, empty reply on slave).
 
 ## Implementation & test surface

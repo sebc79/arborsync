@@ -18447,3 +18447,175 @@ fn migrated_legacy_directory_rename_recovers_destination_descendants_on_rejectio
         assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
     }
 }
+
+/// Round 22 Finding 5: `Slave::take_status()` MUST be strictly observational
+/// and never swallow an unblocked outbound pump after an `ApplyMetaJob` is
+/// dropped; calling `take_status()` after dropping an `ApplyMetaJob` must
+/// report `pending == 0` while leaving `reap_dead_inbound_meta()` able to pump
+/// the previously blocked local edit.
+#[test]
+fn take_status_after_dropped_apply_meta_job_does_not_swallow_unblocked_pump() {
+    use arborsync_core::slave::{LinkState, SlaveStep};
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    // 1. Start an ApplyMetaJob on `/src/x`.
+    let x_host = a.local("src").join("x");
+    fs::write(&x_host, b"same-bytes").unwrap();
+    set_mtime_ns(&x_host, 1_700_000_000_000_000_000);
+    let incoming_x = announce(
+        "src",
+        "/src/x",
+        file_meta_at(b"same-bytes", 1_700_000_123_000_000_000, 0o100644),
+        None,
+    );
+    let SlaveStep::ApplyMeta { job, .. } = a.step(incoming_x).unwrap() else {
+        panic!("expected SlaveStep::ApplyMeta for byte-matching local file");
+    };
+    assert_eq!(a.take_status(LinkState::offline(0)).queues.pending, 1);
+
+    // 2. Queue a local edit blocked by the live InboundMeta claim.
+    fs::write(&x_host, b"local-edit-blocked-by-meta").unwrap();
+    let blocked = a.note_local("src", LocalEvent::Changed(p("/src/x"))).unwrap();
+    assert!(
+        blocked.is_empty(),
+        "live ApplyMetaJob must block local edit: {blocked:?}"
+    );
+
+    // 3. Drop the ApplyMetaJob abnormally.
+    drop(job);
+
+    // 4. Call take_status(): must report pending == 0 observationally without
+    // swallowing the unblocked pump.
+    let status = a.take_status(LinkState::offline(0));
+    assert_eq!(
+        status.queues.pending, 0,
+        "dropped ApplyMetaJob must report pending == 0 in take_status()"
+    );
+
+    // 5. Call reap_dead_inbound_meta() + drain queued hashes: MUST emit FileAnnounce
+    // for the previously blocked local edit!
+    let mut pumped = a.reap_dead_inbound_meta().unwrap();
+    pumped.extend(a.finish_crawl().unwrap());
+    assert!(
+        pumped.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/x")
+                    && new.content_hash() == hash_bytes(b"local-edit-blocked-by-meta")
+        )),
+        "reap_dead_inbound_meta() after take_status() must pump blocked local edit: {pumped:?}"
+    );
+}
+
+/// Round 22 Finding 5 (companion): Even when another actor call (such as an
+/// unrelated `RootAck` step or `reuse_matching_inbound_meta` on a dropped
+/// claim) reaps a dead `InboundMeta` claim before `reap_dead_inbound_meta()`
+/// runs, `OperationRegistry::needs_pump` stays set until
+/// `pump_outbound_batch_into` drains the unblocked dirty path.
+#[test]
+fn intervening_step_after_dropped_apply_meta_job_preserves_needs_pump() {
+    use arborsync_core::{
+        hash::SubtreeRoot,
+        slave::{Reply as SlaveReply, SlaveStep},
+    };
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+
+    // Case A: Intervening unrelated `RootAck { matched: true }` step runs after drop.
+    let x_host = a.local("src").join("x");
+    fs::write(&x_host, b"same-bytes-x").unwrap();
+    set_mtime_ns(&x_host, 1_700_000_000_000_000_000);
+    let incoming_x = announce(
+        "src",
+        "/src/x",
+        file_meta_at(b"same-bytes-x", 1_700_000_123_000_000_000, 0o100644),
+        None,
+    );
+    let SlaveStep::ApplyMeta { job: job_x, .. } = a.step(incoming_x).unwrap() else {
+        panic!("expected SlaveStep::ApplyMeta for /src/x");
+    };
+
+    fs::write(&x_host, b"unblocked-after-root-ack").unwrap();
+    assert!(
+        a.note_local("src", LocalEvent::Changed(p("/src/x")))
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(job_x);
+
+    // Unrelated RootAck runs `step_message_inner`, which calls
+    // `self.outbound.reap_dead_inbound_meta()` without pumping outbound.
+    let ack_step = a
+        .step(ProtocolMessage::RootAck {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            matched: true,
+            master_root: SubtreeRoot::ZERO,
+        })
+        .unwrap();
+    assert!(matches!(ack_step, SlaveStep::Reply(SlaveReply::Send(ref v)) if v.is_empty()));
+
+    // `needs_pump` must still be true so `reap_dead_inbound_meta()` pumps `/src/x`!
+    let mut pumped_x = a.reap_dead_inbound_meta().unwrap();
+    pumped_x.extend(a.finish_crawl().unwrap());
+    assert!(
+        pumped_x.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/x")
+                    && new.content_hash() == hash_bytes(b"unblocked-after-root-ack")
+        )),
+        "reap_dead_inbound_meta() must still pump after intervening RootAck step: {pumped_x:?}"
+    );
+
+    // Case B: Intervening retry on `/src/y` hits `reuse_matching_inbound_meta`
+    // while `/src/y` is dropped and another path `/src/z` is blocked on `/src/y`
+    // (or `/src/y` itself is edited on disk with a different length so retry falls
+    // back to a different step / blocked edit on `/src/y`).
+    let y_host = a.local("src").join("y");
+    fs::write(&y_host, b"same-bytes-y").unwrap();
+    set_mtime_ns(&y_host, 1_700_000_000_000_000_000);
+    let incoming_y = announce(
+        "src",
+        "/src/y",
+        file_meta_at(b"same-bytes-y", 1_700_000_222_000_000_000, 0o100644),
+        None,
+    );
+    let SlaveStep::ApplyMeta { job: job_y, .. } = a.step(incoming_y).unwrap() else {
+        panic!("expected SlaveStep::ApplyMeta for /src/y");
+    };
+    fs::write(&y_host, b"unblocked-after-outcome-drop").unwrap();
+    assert!(
+        a.note_local("src", LocalEvent::Changed(p("/src/y")))
+            .unwrap()
+            .is_empty()
+    );
+    let outcome_y = job_y.run();
+    drop(outcome_y);
+
+    // Another unrelated RootAck reaps `outcome_y` before `reap_dead_inbound_meta()`.
+    let _ = a
+        .step(ProtocolMessage::RootAck {
+            checkout_id: "src".into(),
+            path: p("/src"),
+            matched: true,
+            master_root: SubtreeRoot::ZERO,
+        })
+        .unwrap();
+
+    let mut pumped_y = a.reap_dead_inbound_meta().unwrap();
+    pumped_y.extend(a.finish_crawl().unwrap());
+    assert!(
+        pumped_y.iter().any(|msg| matches!(
+            msg,
+            ProtocolMessage::FileAnnounce { path, new, .. }
+                if path == &p("/src/y")
+                    && new.content_hash() == hash_bytes(b"unblocked-after-outcome-drop")
+        )),
+        "reap_dead_inbound_meta() must pump after dropped ApplyMetaOutcome + intervening RootAck: {pumped_y:?}"
+    );
+}

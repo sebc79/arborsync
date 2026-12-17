@@ -42,7 +42,7 @@ DirNode  = BLAKE3(concat(entries))
 | `(checkout_id, dir path)` in `dir_nodes` | `DirNode` (32 bytes) |
 | `(checkout_id, parent dir, child name)` in `children` | `u8 kind \|\| 32-byte child FileNode/DirNode` |
 | `(checkout_id, path)` in `last_synced` | last agreed `FileNode` (32 bytes) or `FileNode \|\| content_hash` (64 bytes), including directories |
-| `(checkout_id, path)` in `pending_outbound` | normalized individual `DurableOutboundOp` (`PendingDelete` or validated `PendingRename` with `RenameEvidence`), settled in O(log N) per row |
+| `(checkout_id, path)` in `pending_outbound` | normalized individual `ASPO` v3 `DurableOutboundOp` (`PendingDelete` or validated `PendingRename` with monotonic `OperationId`, `ImmutableRenamePayload`, and `SubtreeFallback`), settled in O(log N) per row |
 
 Master uses `checkout_id = ""`. Cache **every** directory node, not a handful of “important” subtrees. The subtree root of a checkout is `dir_nodes[central]` (or the file’s `FileNode` if `central` names a file).
 
