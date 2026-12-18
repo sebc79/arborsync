@@ -41,7 +41,7 @@ pub use keys::{
 };
 pub use meta::{
     CachedMetadata, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata,
-    SymlinkMetadata, VerifiedMetadata,
+    StatFingerprint, SymlinkMetadata, VerifiedMetadata,
 };
 pub use path::{
     CanonicalPath, EntryName, PathError, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
@@ -49,7 +49,7 @@ pub use path::{
     local_to_canonical, normalize_nfc, resolve_disk_spelling, strip_central,
 };
 pub use storage::{
-    CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
+    CheckoutId, LastSyncedRow, MetaRow, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,
 };
 pub use tune::{FulfillAdmission, FulfillCap, Tune, WorkerCount, WorkerCountSpec};
 pub use watch::LocalEvent;

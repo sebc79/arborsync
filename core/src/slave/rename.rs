@@ -191,42 +191,32 @@ impl Slave {
                 strip_central(&checkout.central, to)?,
             )
         };
-        let committed = match apply::mutate_force_rename(
+        let applied = match apply::mutate_force_rename(
             &local,
             &from_rel,
             &to_rel,
             expected_from,
             to_new,
         )? {
-            apply::RenameMutationResult::Applied(committed) => committed,
+            apply::RenameMutationResult::Applied(applied) => applied,
             apply::RenameMutationResult::DivergedFrom(_)
             | apply::RenameMutationResult::DivergedTo(_) => {
                 return Ok(false);
             }
         };
-        if let Some(displaced_to) = committed.displaced() {
-            if let Err(err) = self.preserve_displaced(
+        if let Some(old_to) = applied.old() {
+            self.preserve_displaced(
                 checkout_id,
                 to,
-                displaced_to,
+                old_to,
                 Some(to_new.kind()),
                 to_new.content_hash(),
                 SidecarPolicy::AlwaysIfDiffers,
-            ) {
-                committed.rollback();
-                return Err(err);
-            }
+            )?;
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        let db_res = self
-            .index_ancestors(checkout_id, to, index::LastSynced::AdoptLeaf)
-            .and_then(|()| {
-                self.rename_index(&ck, from, to, to_new, index::LastSynced::AdoptLeaf)
-            });
-        if let Err(err) = db_res {
-            committed.rollback();
-            return Err(err);
-        }
+        self.index_ancestors(checkout_id, to, index::LastSynced::AdoptLeaf)?;
+        self.rename_index(&ck, from, to, to_new, index::LastSynced::AdoptLeaf)?;
         Ok(true)
     }
 

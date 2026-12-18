@@ -131,14 +131,14 @@ impl Master {
         }
 
         let expected_from = apply::ExpectedEntry::from_meta(&from_previous);
-        let committed = match apply::mutate_rename(
+        let _applied = match apply::mutate_rename(
             &self.central_root,
             &from,
             &to,
             expected_from,
             &to_new,
         )? {
-            apply::RenameMutationResult::Applied(committed) => committed,
+            apply::RenameMutationResult::Applied(applied) => applied,
             apply::RenameMutationResult::DivergedFrom(obs) => {
                 return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
                     transfer_id,
@@ -160,13 +160,7 @@ impl Master {
             slave: session.slave,
             checkout,
         };
-        let seq = match self.commit_rename(&origin, &from, &to, &from_previous, &to_new) {
-            Ok(seq) => seq,
-            Err(err) => {
-                committed.rollback();
-                return Err(err);
-            }
-        };
+        let seq = self.commit_rename(&origin, &from, &to, &from_previous, &to_new)?;
         Ok(Reply::Send(ProtocolMessage::transfer_accepted_seq(
             transfer_id,
             checkout_id,

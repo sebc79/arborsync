@@ -1396,15 +1396,20 @@ impl Slave {
                     continue;
                 }
                 let host = self.host_for(&checkout_id, &path)?;
-                let previous = self.meta(&checkout_id, &path)?;
-                let inspected = match meta::inspect_for_hash(&host, previous.as_ref())
-                    .map_err(SlaveError::io(&host))?
+                let prev_row = self.meta_row(&checkout_id, &path)?;
+                let inspected = match meta::inspect_for_hash_with_stat(
+                    &host,
+                    prev_row.as_ref().map(|r| &r.meta),
+                    prev_row.as_ref().and_then(crate::storage::MetaRow::stat_pair),
+                )
+                .map_err(SlaveError::io(&host))?
                 {
                     Inspected::Ready(found) if mode.force_rehash && found.is_file() => {
                         Inspected::NeedHash(host)
                     }
                     other => other,
                 };
+                let previous = prev_row.map(|r| r.meta);
                 // Directory announces only need a Point lock so children can pipeline;
                 // files, symlinks, hashes, and deletes require a Subtree lock.
                 let needs_subtree = !matches!(&inspected, Inspected::Skipped)

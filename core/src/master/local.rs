@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
-use crate::meta::{self, FileMetadata, Inspected, PathPresence};
+use crate::meta::{self, FileMetadata, Inspected, PathPresence, StatFingerprint};
 use crate::path::{CanonicalPath, canonical_to_host};
-use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, MetaRow, RedbStorage, RedbStoreError};
 use crate::watch::LocalEvent;
 
 use super::roster::Origin;
@@ -20,6 +20,7 @@ struct StagedLocal {
     path: CanonicalPath,
     new: Option<FileMetadata>,
     previous: Option<FileMetadata>,
+    stat: Option<StatFingerprint>,
 }
 
 impl Master {
@@ -95,6 +96,7 @@ impl Master {
                         path,
                         new: Some(found),
                         previous: current,
+                        stat: done.stat,
                     });
                 }
                 HashOutcome::Absent => {
@@ -118,6 +120,7 @@ impl Master {
                         path,
                         new: None,
                         previous: Some(previous),
+                        stat: None,
                     });
                 }
                 HashOutcome::Skipped => {}
@@ -184,6 +187,10 @@ impl Master {
                 self.index_ancestors(&row.path)?;
             }
         }
+        let stats: std::collections::HashMap<&CanonicalPath, StatFingerprint> = staged
+            .iter()
+            .filter_map(|row| row.stat.map(|fp| (&row.path, fp)))
+            .collect();
         let changes: Vec<index::LeafChange<'_>> = staged
             .iter()
             .map(|row| index::LeafChange {
@@ -192,7 +199,13 @@ impl Master {
                 last_synced: index::LastSynced::AdoptLeaf,
             })
             .collect();
-        self.write_indexes(changes)?;
+        let root = self.central_root.clone();
+        self.write_indexes_with_stats(changes, |path| {
+            stats.get(path).copied().or_else(|| {
+                let host = canonical_to_host(&root, path);
+                StatFingerprint::from_path(&host).ok().flatten()
+            })
+        })?;
         let seq = self.master_seq()?;
         for row in staged {
             match (row.new, row.previous) {
@@ -242,13 +255,15 @@ impl Master {
         let mut plan = HashPlan::default();
         for mut need in walk.needs {
             if let HashKey::Central(path) = &need.key {
-                let current = self.meta(path)?;
+                let current_row = self.meta_row(path)?;
+                let current_meta = current_row.as_ref().map(|r| &r.meta);
+                let current_stat = current_row.as_ref().and_then(MetaRow::stat_pair);
                 let host = canonical_to_host(&self.central_root, path);
-                match meta::inspect_for_hash(&host, current.as_ref())
+                match meta::inspect_for_hash_with_stat(&host, current_meta, current_stat)
                     .map_err(MasterError::io(&host))?
                 {
                     Inspected::NeedHash(_) => {
-                        need.previous = current;
+                        need.previous = current_row.map(|r| r.meta);
                     }
                     Inspected::Ready(_) | Inspected::Absent | Inspected::Skipped => continue,
                 }
@@ -305,6 +320,7 @@ impl Master {
                 path: path.clone(),
                 new: None,
                 previous: Some(previous.clone()),
+                stat: None,
             });
         }
 
@@ -325,6 +341,7 @@ impl Master {
                                 path: path.clone(),
                                 new: None,
                                 previous: Some(previous.clone()),
+                                stat: None,
                             });
                         }
                     }
@@ -334,6 +351,7 @@ impl Master {
                         path: path.clone(),
                         new: Some(live),
                         previous: current.cloned(),
+                        stat: StatFingerprint::from_path(&host).ok().flatten(),
                     });
                 }
                 Inspected::Ready(_) | Inspected::NeedHash(_) | Inspected::Skipped => {}
@@ -374,10 +392,14 @@ impl Master {
             return Ok(HashPlan::default());
         }
         let host = canonical_to_host(&self.central_root, &path);
-        let previous = self.meta(&path)?;
-        match meta::inspect_for_hash(&host, previous.as_ref()).map_err(MasterError::io(&host))? {
+        let prev_row = self.meta_row(&path)?;
+        let prev_meta = prev_row.as_ref().map(|r| &r.meta);
+        let prev_stat = prev_row.as_ref().and_then(MetaRow::stat_pair);
+        match meta::inspect_for_hash_with_stat(&host, prev_meta, prev_stat)
+            .map_err(MasterError::io(&host))?
+        {
             Inspected::Ready(found) => {
-                let walk = found.is_dir() && (recurse_dirs || previous.is_none());
+                let walk = found.is_dir() && (recurse_dirs || prev_row.is_none());
                 self.note_present(path.clone(), found)?;
                 if walk {
                     self.plan_existing_children(&path)
@@ -392,7 +414,7 @@ impl Master {
             Inspected::Skipped => Ok(HashPlan::default()),
             Inspected::NeedHash(host) => Ok(HashPlan {
                 send: Vec::new(),
-                hash: vec![self.enqueue_hash(path, host, previous)],
+                hash: vec![self.enqueue_hash(path, host, prev_row.map(|r| r.meta))],
             }),
         }
     }
@@ -414,23 +436,28 @@ impl Master {
             |p, err| MasterError::io(p)(err),
             MasterError::from,
             |child, host_child| {
-                let previous = self.meta(&child)?;
-                match meta::inspect_for_hash(&host_child, previous.as_ref())
+                let prev_row = self.meta_row(&child)?;
+                let prev_meta = prev_row.as_ref().map(|r| &r.meta);
+                let prev_stat = prev_row.as_ref().and_then(MetaRow::stat_pair);
+                match meta::inspect_for_hash_with_stat(&host_child, prev_meta, prev_stat)
                     .map_err(MasterError::io(&host_child))?
                 {
                     Inspected::Ready(found) => {
                         let is_dir = found.is_dir();
+                        let previous = prev_row.map(|r| r.meta);
                         if previous.as_ref() != Some(&found) {
                             staged.push(StagedLocal {
                                 path: child,
                                 new: Some(found),
                                 previous,
+                                stat: StatFingerprint::from_path(&host_child).ok().flatten(),
                             });
                         }
                         Ok(is_dir)
                     }
                     Inspected::NeedHash(host) => {
-                        plan.hash.push(self.enqueue_hash(child, host, previous));
+                        plan.hash
+                            .push(self.enqueue_hash(child, host, prev_row.map(|r| r.meta)));
                         Ok(false)
                     }
                     Inspected::Absent | Inspected::Skipped => Ok(false),
@@ -483,16 +510,22 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
     let ck = CheckoutId::master();
     let read_txn = store.begin_read().map_err(MasterError::index)?;
     let root_prev = read_txn
-        .get_meta(&ck, &root_path)
+        .get_meta_row(&ck, &root_path)
         .map_err(MasterError::index)?;
-    match meta::inspect_for_hash(root, root_prev.as_ref()).map_err(MasterError::io(root))? {
+    match meta::inspect_for_hash_with_stat(
+        root,
+        root_prev.as_ref().map(|r| &r.meta),
+        root_prev.as_ref().and_then(MetaRow::stat_pair),
+    )
+    .map_err(MasterError::io(root))?
+    {
         Inspected::Ready(found) => {
             ready.insert(root_path.clone(), found);
         }
         Inspected::NeedHash(host) => needs.push(HashNeed {
             key: HashKey::Central(root_path.clone()),
             host,
-            previous: root_prev,
+            previous: root_prev.map(|r| r.meta),
             generation: 0,
         }),
         Inspected::Absent | Inspected::Skipped => {}
@@ -507,11 +540,15 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         |p, err| MasterError::io(p)(err),
         MasterError::from,
         |child, host_child| {
-            let previous = read_txn
-                .get_meta(&ck, &child)
+            let prev_row = read_txn
+                .get_meta_row(&ck, &child)
                 .map_err(MasterError::index)?;
-            match meta::inspect_for_hash(&host_child, previous.as_ref())
-                .map_err(MasterError::io(&host_child))?
+            match meta::inspect_for_hash_with_stat(
+                &host_child,
+                prev_row.as_ref().map(|r| &r.meta),
+                prev_row.as_ref().and_then(MetaRow::stat_pair),
+            )
+            .map_err(MasterError::io(&host_child))?
             {
                 Inspected::Ready(found) => {
                     let is_dir = found.is_dir();
@@ -522,7 +559,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                     needs.push(HashNeed {
                         key: HashKey::Central(child),
                         host,
-                        previous,
+                        previous: prev_row.map(|r| r.meta),
                         generation: 0,
                     });
                     Ok(false)

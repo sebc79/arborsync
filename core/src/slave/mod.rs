@@ -46,6 +46,7 @@ struct StagedAnnounce {
     ck: CheckoutId,
     path: CanonicalPath,
     found: FileMetadata,
+    stat: Option<meta::StatFingerprint>,
     last_synced: Option<FileNode>,
     last_synced_meta: Option<FileMetadata>,
     base_seq: Option<u64>,
@@ -751,8 +752,29 @@ impl Slave {
         ck: &CheckoutId,
         changes: impl IntoIterator<Item = index::LeafChange<'a>>,
     ) -> Result<(), SlaveError> {
+        let checkout_id = ck.as_str().to_string();
+        let target = self
+            .checkouts
+            .get(&checkout_id)
+            .map(|c| (c.local.clone(), c.central.clone()));
+        self.write_indexes_with_stats(ck, changes, |path| {
+            let (local, central) = target.as_ref()?;
+            let rel = strip_central(central, path).ok()?;
+            let host = resolve_disk_spelling(local, &rel)
+                .unwrap_or_else(|_| canonical_to_host(local, &rel));
+            meta::StatFingerprint::from_path(&host).ok().flatten()
+        })
+    }
+
+    pub(super) fn write_indexes_with_stats<'a>(
+        &mut self,
+        ck: &CheckoutId,
+        changes: impl IntoIterator<Item = index::LeafChange<'a>>,
+        stat_for: impl Fn(&CanonicalPath) -> Option<meta::StatFingerprint>,
+    ) -> Result<(), SlaveError> {
         let changes: Vec<index::LeafChange<'a>> = changes.into_iter().collect();
-        index::commit_leaves(&self.store, ck, changes.iter().copied()).map_err(SlaveError::index)?;
+        index::commit_leaves_with_stats(&self.store, ck, changes.iter().copied(), stat_for)
+            .map_err(SlaveError::index)?;
         let checkout_id = ck.as_str();
         for change in &changes {
             match change.meta {
@@ -1004,6 +1026,17 @@ impl Slave {
         let checkout = self.checkout(checkout_id)?;
         self.store
             .get_meta(&checkout.id, path)
+            .map_err(SlaveError::index)
+    }
+
+    pub fn meta_row(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<Option<crate::storage::MetaRow>, SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        self.store
+            .get_meta_row(&checkout.id, path)
             .map_err(SlaveError::index)
     }
 
@@ -1421,13 +1454,12 @@ impl Slave {
         let last_synced = self.last_synced(&checkout_id, &path)?;
         let last_content = self.last_synced_content(&checkout_id, &path)?;
         let (local, relative) = self.checkout_target(&checkout_id, &path)?;
-        let committed = match apply::mutate(
+        let applied = match apply::mutate(
             &local,
             &relative,
             apply::Mutation::ForceRemove { recursive: true },
-            None,
         ) {
-            Ok(apply::MutationResult::Applied(committed)) => committed,
+            Ok(apply::MutationResult::Applied(applied)) => applied,
             Ok(apply::MutationResult::Diverged(_)) => {
                 unreachable!("recursive ForceRemove never diverges")
             }
@@ -1444,53 +1476,31 @@ impl Slave {
             }
             Err(err) => return Err(err.into()),
         };
-        if let Some(displaced) = committed.displaced() {
-            let preserve_res = (|| -> Result<(), SlaveError> {
-                match displaced.observe().map_err(SlaveError::io(displaced.tmp_path()))? {
-                    Observation::Absent => Ok(()),
-                    Observation::Unreadable => Err(self.unreadable_err(&checkout_id, &path)?),
-                    Observation::Present(verified) => match decide_master_won_delete(
-                        Some(verified.as_meta()),
-                        basis,
-                        last_synced,
-                        last_content,
-                    ) {
-                        DeleteAction::AlreadyGone => Ok(()),
-                        DeleteAction::SidecarThenRemove => {
-                            let sidecar = conflict_sidecar_path(
-                                &local,
-                                &path,
-                                &verified.content_hash(),
-                            );
-                            apply::write_sidecar(
-                                displaced.tmp_path(),
-                                &sidecar,
-                                verified.kind(),
-                            )?;
-                            Ok(())
+        if let Some(old) = applied.old() {
+            match old.observe().map_err(SlaveError::io(old.tmp_path()))? {
+                Observation::Absent => {}
+                Observation::Unreadable => return Err(self.unreadable_err(&checkout_id, &path)?),
+                Observation::Present(verified) => match decide_master_won_delete(
+                    Some(verified.as_meta()),
+                    basis,
+                    last_synced,
+                    last_content,
+                ) {
+                    DeleteAction::AlreadyGone => {}
+                    DeleteAction::SidecarThenRemove => {
+                        let sidecar =
+                            conflict_sidecar_path(&local, &path, &verified.content_hash());
+                        apply::write_sidecar(old.tmp_path(), &sidecar, verified.kind())?;
+                    }
+                    DeleteAction::Remove => {
+                        if verified.is_dir() {
+                            self.sidecar_dir_tree(&checkout_id, &path, old.tmp_path())?;
                         }
-                        DeleteAction::Remove => {
-                            if verified.is_dir() {
-                                self.sidecar_dir_tree(
-                                    &checkout_id,
-                                    &path,
-                                    displaced.tmp_path(),
-                                )?;
-                            }
-                            Ok(())
-                        }
-                    },
-                }
-            })();
-            if let Err(err) = preserve_res {
-                committed.rollback();
-                return Err(err);
+                    }
+                },
             }
             let ck = self.checkout(&checkout_id)?.id.clone();
-            if let Err(err) = self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf) {
-                committed.rollback();
-                return Err(err);
-            }
+            self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf)?;
         } else if indexed.is_some() {
             let ck = self.checkout(&checkout_id)?.id.clone();
             self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf)?;
@@ -1871,38 +1881,29 @@ impl Slave {
             return Ok(());
         }
         let prepared = apply::PreparedEntry::from_source(new.clone(), source);
-        let committed = match apply::mutate(
+        let applied = match apply::mutate(
             &local,
             &relative,
             apply::Mutation::ForceInstall(prepared),
-            None,
         )? {
-            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Applied(applied) => applied,
             apply::MutationResult::Diverged(_) => {
                 unreachable!("ForceInstall with prepared content never diverges")
             }
         };
-        if let Some(displaced) = committed.displaced() {
-            if let Err(err) = self.preserve_displaced(
+        if let Some(old) = applied.old() {
+            self.preserve_displaced(
                 checkout_id,
                 path,
-                displaced,
+                old,
                 Some(new.kind()),
                 new.content_hash(),
                 sidecar_policy,
-            ) {
-                committed.rollback();
-                return Err(err);
-            }
+            )?;
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        let db_res = self
-            .index_ancestors(checkout_id, path, index::LastSynced::AdoptLeaf)
-            .and_then(|()| self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf));
-        if let Err(err) = db_res {
-            committed.rollback();
-            return Err(err);
-        }
+        self.index_ancestors(checkout_id, path, index::LastSynced::AdoptLeaf)?;
+        self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf)?;
         Ok(())
     }
 
@@ -1958,20 +1959,16 @@ impl Slave {
         new: &FileMetadata,
     ) -> Result<bool, SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
-        let committed = match apply::mutate(
+        match apply::mutate(
             &local,
             &relative,
             apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone())),
-            None,
         )? {
-            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Applied(_) => {}
             apply::MutationResult::Diverged(_) => return Ok(false),
-        };
-        let ck = self.checkout(checkout_id)?.id.clone();
-        if let Err(err) = self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf) {
-            committed.rollback();
-            return Err(err);
         }
+        let ck = self.checkout(checkout_id)?.id.clone();
+        self.write_index(&ck, path, Some(new), index::LastSynced::AdoptLeaf)?;
         Ok(true)
     }
 
@@ -1992,13 +1989,12 @@ impl Slave {
     ) -> Result<(), SlaveError> {
         self.clear_pending_under(checkout_id, path);
         let (local, relative) = self.checkout_target(checkout_id, path)?;
-        let committed = match apply::mutate(
+        let applied = match apply::mutate(
             &local,
             &relative,
             apply::Mutation::ForceRemove { recursive: true },
-            None,
         ) {
-            Ok(apply::MutationResult::Applied(committed)) => committed,
+            Ok(apply::MutationResult::Applied(applied)) => applied,
             Ok(apply::MutationResult::Diverged(_)) => {
                 unreachable!("recursive ForceRemove never diverges")
             }
@@ -2010,24 +2006,18 @@ impl Slave {
             }
             Err(err) => return Err(err.into()),
         };
-        if let Some(displaced) = committed.displaced() {
-            if let Err(err) = self.preserve_displaced(
+        if let Some(old) = applied.old() {
+            self.preserve_displaced(
                 checkout_id,
                 path,
-                displaced,
+                old,
                 None,
                 ContentHash::ZERO,
                 policy,
-            ) {
-                committed.rollback();
-                return Err(err);
-            }
+            )?;
         }
         let ck = self.checkout(checkout_id)?.id.clone();
-        if let Err(err) = self.write_index(&ck, path, None, index::LastSynced::AdoptLeaf) {
-            committed.rollback();
-            return Err(err);
-        }
+        self.write_index(&ck, path, None, index::LastSynced::AdoptLeaf)?;
         Ok(())
     }
 
@@ -2035,21 +2025,18 @@ impl Slave {
         &self,
         checkout_id: &str,
         path: &CanonicalPath,
-        displaced: &apply::DisplacedEntry,
+        old: &apply::SwappedOut,
         incoming_kind: Option<EntryKind>,
         incoming_hash: ContentHash,
         policy: SidecarPolicy,
     ) -> Result<(), SlaveError> {
-        let verified = match displaced
-            .observe()
-            .map_err(SlaveError::io(displaced.tmp_path()))?
-        {
+        let verified = match old.observe().map_err(SlaveError::io(old.tmp_path()))? {
             Observation::Absent => return Ok(()),
             Observation::Unreadable => return Err(self.unreadable_err(checkout_id, path)?),
             Observation::Present(meta) => meta,
         };
         if verified.is_dir() {
-            return self.sidecar_dir_tree(checkout_id, path, displaced.tmp_path());
+            return self.sidecar_dir_tree(checkout_id, path, old.tmp_path());
         }
         if incoming_kind == Some(verified.kind()) && verified.content_hash() == incoming_hash {
             return Ok(());
@@ -2063,7 +2050,7 @@ impl Slave {
         }
         let local = &self.checkout(checkout_id)?.local;
         let sidecar = conflict_sidecar_path(local, path, &verified.content_hash());
-        apply::write_sidecar(displaced.tmp_path(), &sidecar, verified.kind())?;
+        apply::write_sidecar(old.tmp_path(), &sidecar, verified.kind())?;
         Ok(())
     }
 
@@ -2074,35 +2061,66 @@ impl Slave {
         host_dir: &Path,
     ) -> Result<(), SlaveError> {
         let local = self.checkout(checkout_id)?.local.clone();
-        crate::crawl::walk_children(
-            host_dir,
-            dir_path,
-            dir_path,
-            false,
-            true,
-            false,
-            |p, err| SlaveError::io(p)(err),
-            SlaveError::from,
-            |child, child_host| {
+        let mut stack: Vec<(Option<CanonicalPath>, PathBuf)> =
+            vec![(Some(dir_path.clone()), host_dir.to_path_buf())];
+        while let Some((canon_dir, cur_host)) = stack.pop() {
+            let rd = match fs::read_dir(&cur_host) {
+                Ok(rd) => rd,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(SlaveError::io(&cur_host)(err)),
+            };
+            for entry in rd {
+                let entry = entry.map_err(SlaveError::io(&cur_host))?;
+                let child_host = entry.path();
+                let raw_name = entry.file_name();
+                let child_canon = canon_dir.as_ref().and_then(|parent| {
+                    raw_name
+                        .to_str()
+                        .and_then(|s| crate::path::join_central(parent, s).ok())
+                });
                 let live = match meta::observe_path(&child_host)
                     .map_err(SlaveError::io(&child_host))?
                 {
-                    Observation::Absent => return Ok(false),
+                    Observation::Absent => continue,
                     Observation::Unreadable => {
-                        return Err(self.unreadable_err(checkout_id, &child)?);
+                        return Err(self.unreadable_err(
+                            checkout_id,
+                            child_canon.as_ref().unwrap_or(dir_path),
+                        )?);
                     }
                     Observation::Present(meta) => meta,
                 };
                 if live.is_dir() {
-                    return Ok(true);
+                    stack.push((child_canon, child_host));
+                    continue;
                 }
-                if self.last_synced_content(checkout_id, &child)? != Some(live.content_hash()) {
-                    let sidecar = conflict_sidecar_path(&local, &child, &live.content_hash());
+                let synced = match &child_canon {
+                    Some(c) => self.last_synced_content(checkout_id, c)? == Some(live.content_hash()),
+                    None => false,
+                };
+                if !synced {
+                    let sidecar_key = child_canon.unwrap_or_else(|| {
+                        let lossy: String = raw_name
+                            .to_string_lossy()
+                            .chars()
+                            .map(|ch| if ch == '/' || ch == '\0' { '_' } else { ch })
+                            .collect();
+                        crate::path::join_central(dir_path, &lossy)
+                            .unwrap_or_else(|_| dir_path.clone())
+                    });
+                    let sidecar = conflict_sidecar_path(&local, &sidecar_key, &live.content_hash());
                     apply::write_sidecar(&child_host, &sidecar, live.kind())?;
                 }
-                Ok(false)
-            },
-        )
+            }
+        }
+        Ok(())
     }
 
     fn write_last_synced(

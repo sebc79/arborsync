@@ -8,34 +8,65 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
-use crate::meta::{EntryKind, FileMetadata};
+use crate::meta::{EntryKind, FileMetadata, StatFingerprint, now_wall_ns};
 use crate::path::{CanonicalPath, EntryName};
 use crate::plan::SavedSyncPlan;
 use crate::protocol::{ChangeEntry, ChangeKind};
 
 /// Layout of a stored `meta` value. Bumped when the row encoding changes.
-const META_SCHEMA_VERSION: u16 = 2;
+/// On mismatch, `RedbStorage::open` drops and recreates the rebuildable cache tables.
+pub const META_SCHEMA_VERSION: u16 = 3;
 
-fn encode_meta(meta: &FileMetadata) -> Result<Vec<u8>, RedbStoreError> {
+/// Stored `META` table payload (schema v3): `FileMetadata` paired with an
+/// optional POSIX [`StatFingerprint`] and the wall-clock timestamp when the
+/// row was observed/written (for git's racy-clean hash-cache check).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaRow {
+    pub meta: FileMetadata,
+    pub stat: Option<StatFingerprint>,
+    pub observed_at_ns: i64,
+}
+
+impl MetaRow {
+    pub fn new(meta: FileMetadata, stat: Option<StatFingerprint>, observed_at_ns: i64) -> Self {
+        Self {
+            meta,
+            stat,
+            observed_at_ns,
+        }
+    }
+
+    pub fn stat_pair(&self) -> Option<(StatFingerprint, i64)> {
+        self.stat.map(|fp| (fp, self.observed_at_ns))
+    }
+}
+
+fn encode_meta_row(row: &MetaRow) -> Result<Vec<u8>, RedbStoreError> {
     let mut out = META_SCHEMA_VERSION.to_le_bytes().to_vec();
     out.extend(
-        bincode::serde::encode_to_vec(meta, bincode::config::standard())
+        bincode::serde::encode_to_vec(row, bincode::config::standard())
             .map_err(|e| RedbStoreError::Bincode(e.to_string()))?,
     );
     Ok(out)
 }
 
-fn decode_meta(bytes: &[u8]) -> Result<FileMetadata, RedbStoreError> {
+fn decode_meta_row(bytes: &[u8]) -> Result<MetaRow, RedbStoreError> {
     let (prefix, body) = bytes
         .split_at_checked(2)
         .ok_or_else(|| RedbStoreError::Bincode("meta row has no schema prefix".into()))?;
     let version = u16::from_le_bytes([prefix[0], prefix[1]]);
     if version != META_SCHEMA_VERSION {
-        return Err(RedbStoreError::UnsupportedMetaSchema(version));
+        return Err(RedbStoreError::Bincode(format!(
+            "meta row schema version {version} != expected {META_SCHEMA_VERSION}"
+        )));
     }
-    let (meta, _) = bincode::serde::decode_from_slice(body, bincode::config::standard())
+    let (row, _) = bincode::serde::decode_from_slice(body, bincode::config::standard())
         .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
-    Ok(meta)
+    Ok(row)
+}
+
+fn decode_meta(bytes: &[u8]) -> Result<FileMetadata, RedbStoreError> {
+    decode_meta_row(bytes).map(|row| row.meta)
 }
 
 /// Master uses the empty string. Slaves pass the checkout’s stable id.
@@ -92,8 +123,6 @@ pub enum RedbStoreError {
     Redb(Box<redb::Error>),
     #[error("bincode: {0}")]
     Bincode(String),
-    #[error("unsupported meta schema version {0}")]
-    UnsupportedMetaSchema(u16),
     #[error("stored hash is not 32 bytes")]
     BadHash,
 }
@@ -156,8 +185,7 @@ impl RedbStorage {
     }
 
     fn ensure_tables(db: &Database) -> Result<(), RedbStoreError> {
-        let txn = db.begin_write()?;
-        for table in [
+        const ALL_TABLES: [TableDefinition<&[u8], &[u8]>; 12] = [
             META,
             DIR_NODES,
             CHILDREN,
@@ -170,8 +198,41 @@ impl RedbStorage {
             SYNCED_SEQ,
             SAVED_PLAN,
             CONTENT_INDEX,
-        ] {
+        ];
+        const CACHE_TABLES: [TableDefinition<&[u8], &[u8]>; 8] = [
+            META,
+            DIR_NODES,
+            CHILDREN,
+            CONTENT_INDEX,
+            LAST_SYNCED,
+            SYNCED_SEQ,
+            SAVED_PLAN,
+            FSEVENTS_CURSORS,
+        ];
+
+        let txn = db.begin_write()?;
+        for table in ALL_TABLES {
             txn.open_table(table)?;
+        }
+        let needs_rebuild = {
+            let meta = txn.open_table(META)?;
+            let expected = META_SCHEMA_VERSION.to_le_bytes();
+            let mut mismatch = false;
+            if let Some(first) = meta.first()? {
+                if first.1.value().get(..2) != Some(expected.as_slice()) {
+                    mismatch = true;
+                }
+            }
+            mismatch
+        };
+        if needs_rebuild {
+            log::warn!(
+                "index meta schema version mismatch (expected v{META_SCHEMA_VERSION}); clearing rebuildable cache tables"
+            );
+            for table in CACHE_TABLES {
+                let _ = txn.delete_table(table)?;
+                txn.open_table(table)?;
+            }
         }
         txn.commit()?;
         Ok(())
@@ -229,6 +290,14 @@ impl RedbStorage {
         path: &CanonicalPath,
     ) -> Result<Option<FileMetadata>, RedbStoreError> {
         self.begin_read()?.get_meta(ck, path)
+    }
+
+    pub fn get_meta_row(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<MetaRow>, RedbStoreError> {
+        self.begin_read()?.get_meta_row(ck, path)
     }
 
     pub fn get_dir_node(
@@ -688,6 +757,14 @@ impl RedbReadTxn {
         get_row_from_table(self.meta_table()?, ck, path, decode_meta)
     }
 
+    pub fn get_meta_row(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<MetaRow>, RedbStoreError> {
+        get_row_from_table(self.meta_table()?, ck, path, decode_meta_row)
+    }
+
     pub fn get_dir_node(
         &self,
         ck: &CheckoutId,
@@ -1022,10 +1099,22 @@ impl<'txn> RedbWriteBatch<'txn> {
         path: &CanonicalPath,
         meta: &FileMetadata,
     ) -> Result<(), RedbStoreError> {
+        self.put_meta_with_stat(ck, path, meta, None, now_wall_ns())
+    }
+
+    pub fn put_meta_with_stat(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        meta: &FileMetadata,
+        stat: Option<StatFingerprint>,
+        observed_at_ns: i64,
+    ) -> Result<(), RedbStoreError> {
         let old_hash = get_row_from_table(self.meta_table()?, ck, path, decode_meta)?
             .and_then(|old| old.content().map(|(_, h)| h));
         let new_hash = meta.content().map(|(_, h)| h);
-        let encoded = encode_meta(meta)?;
+        let row = MetaRow::new(meta.clone(), stat, observed_at_ns);
+        let encoded = encode_meta_row(&row)?;
         put_row(self.meta_table()?, ck, path, &encoded)?;
         if old_hash != new_hash {
             if let Some(old_h) = old_hash {
@@ -1892,5 +1981,68 @@ mod prefix_keys {
         assert_eq!(store.get_fsevents_cursor(&ck).unwrap(), Some(42_000_999));
         store.clear_fsevents_cursor(&ck).unwrap();
         assert_eq!(store.get_fsevents_cursor(&ck).unwrap(), None);
+    }
+
+    #[test]
+    fn outdated_meta_schema_version_clears_and_rebuilds_cache_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.redb");
+        let ck = CheckoutId::new("src");
+        let path = p("/src/a.txt");
+
+        // Seed a database with an outdated v2 META row plus entries in all cache tables.
+        {
+            let store = RedbStorage::open(&db_path).unwrap();
+            store
+                .write_batch(|batch| {
+                    batch.put_meta(&ck, &path, &meta(1))?;
+                    batch.put_dir_node(&ck, &p("/src"), empty_dir_node())?;
+                    batch.put_last_synced_meta(&ck, &path, &meta(1))?;
+                    Ok(())
+                })
+                .unwrap();
+            store.set_synced_seq(&ck, 77).unwrap();
+            store.set_fsevents_cursor(&ck, 999).unwrap();
+
+            // Overwrite the META row with an outdated schema version prefix (v2).
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(META).unwrap();
+                let mut stale = 2u16.to_le_bytes().to_vec();
+                stale.extend_from_slice(b"legacy-v2-bytes");
+                put_row(&mut table, &ck, &path, &stale).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        // Re-opening must NOT fail; it must clear all rebuildable cache tables cleanly.
+        let reopened = RedbStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.get_meta(&ck, &path).unwrap(), None);
+        assert_eq!(reopened.get_dir_node(&ck, &p("/src")).unwrap(), None);
+        assert_eq!(reopened.get_last_synced(&ck, &path).unwrap(), None);
+        assert_eq!(reopened.synced_seq(&ck).unwrap(), 0);
+        assert_eq!(reopened.get_fsevents_cursor(&ck).unwrap(), None);
+        assert!(
+            reopened
+                .find_paths_by_content_hash(&ck, meta(1).content_hash())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Fresh v3 rows with StatFingerprint round-trip cleanly afterward.
+        let fp = StatFingerprint {
+            dev: 7,
+            ino: 123,
+            size: 10,
+            mtime_ns: 500,
+            ctime_ns: 600,
+        };
+        reopened
+            .write_batch(|batch| batch.put_meta_with_stat(&ck, &path, &meta(1), Some(fp), 900))
+            .unwrap();
+        let row = reopened.get_meta_row(&ck, &path).unwrap().unwrap();
+        assert_eq!(row.meta, meta(1));
+        assert_eq!(row.stat, Some(fp));
+        assert_eq!(row.observed_at_ns, 900);
     }
 }

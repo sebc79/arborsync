@@ -11,7 +11,7 @@ use crate::path::{
     strip_central,
 };
 use crate::protocol::ProtocolMessage;
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, MetaRow};
 
 pub(crate) enum Walked {
     Ready(CanonicalPath, FileMetadata, Option<FileMetadata>),
@@ -62,7 +62,7 @@ pub struct RescanStat {
     child: CanonicalPath,
     rel_child: CanonicalPath,
     host: PathBuf,
-    prior: Option<FileMetadata>,
+    prior: Option<MetaRow>,
 }
 
 pub struct RescanStated {
@@ -80,7 +80,9 @@ impl RescanStat {
     }
 
     pub fn inspect(self) -> RescanStated {
-        let result = meta::inspect_for_hash(&self.host, self.prior.as_ref());
+        let prior_meta = self.prior.as_ref().map(|r| &r.meta);
+        let prior_stat = self.prior.as_ref().and_then(MetaRow::stat_pair);
+        let result = meta::inspect_for_hash_with_stat(&self.host, prior_meta, prior_stat);
         RescanStated { stat: self, result }
     }
 }
@@ -260,7 +262,7 @@ impl RescanWalk {
     pub(crate) fn take_unstated<E>(
         &mut self,
         budget: usize,
-        mut previous: impl FnMut(&CanonicalPath) -> Result<Option<FileMetadata>, E>,
+        mut previous: impl FnMut(&CanonicalPath) -> Result<Option<MetaRow>, E>,
     ) -> Result<Vec<RescanStat>, WalkError<E>> {
         if self.inflight_stat > 0 {
             return Ok(Vec::new());
@@ -319,6 +321,7 @@ impl RescanWalk {
             path: stat.host.clone(),
             source,
         })?;
+        let prior_meta = stat.prior.map(|r| r.meta);
         match inspected {
             Inspected::Ready(meta) => {
                 if meta.is_dir() {
@@ -328,10 +331,10 @@ impl RescanWalk {
                     stat.child.clone(),
                     RescanEntry {
                         meta: meta.clone(),
-                        expected: stat.prior.clone(),
+                        expected: prior_meta.clone(),
                     },
                 );
-                Ok(Some(Walked::Ready(stat.child, meta, stat.prior)))
+                Ok(Some(Walked::Ready(stat.child, meta, prior_meta)))
             }
             Inspected::NeedHash(host) => {
                 self.awaiting_hash.insert(stat.child.clone());
@@ -341,7 +344,7 @@ impl RescanWalk {
                         path: stat.child,
                     },
                     host,
-                    previous: stat.prior,
+                    previous: prior_meta,
                     generation: 0,
                 })))
             }
@@ -352,7 +355,7 @@ impl RescanWalk {
     pub(crate) fn collect<E>(
         &mut self,
         budget: usize,
-        mut previous: impl FnMut(&CanonicalPath) -> Result<Option<FileMetadata>, E>,
+        mut previous: impl FnMut(&CanonicalPath) -> Result<Option<MetaRow>, E>,
     ) -> Result<Vec<Walked>, WalkError<E>> {
         let mut newly = Vec::new();
         let mut used = 0;

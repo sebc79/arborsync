@@ -7,7 +7,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
-use crate::storage::CheckoutId;
+use crate::storage::{CheckoutId, MetaRow};
 use crate::watch::LocalEvent;
 
 use super::outbound::{DirtyMode, LockKind, StageMode};
@@ -118,6 +118,7 @@ impl Slave {
                         };
                         self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
                         if let Some(mut row) = staged_row {
+                            row.stat = done.stat;
                             let claim_id = self
                                 .outbound
                                 .acquire_staged(&id, row.path.clone(), row.found.kind())
@@ -232,9 +233,14 @@ impl Slave {
             return Ok(HashPlan::default());
         }
         let host = self.host_for(checkout_id, &path)?;
-        let previous = self.meta(checkout_id, &path)?;
-        let inspected =
-            meta::inspect_for_hash(&host, previous.as_ref()).map_err(SlaveError::io(&host))?;
+        let prev_row = self.meta_row(checkout_id, &path)?;
+        let inspected = meta::inspect_for_hash_with_stat(
+            &host,
+            prev_row.as_ref().map(|r| &r.meta),
+            prev_row.as_ref().and_then(MetaRow::stat_pair),
+        )
+        .map_err(SlaveError::io(&host))?;
+        let previous = prev_row.map(|r| r.meta);
         let mut staged = Vec::new();
         let (mut plan, walked) = self.apply_inspected_dirty(
             checkout_id,
@@ -289,6 +295,7 @@ impl Slave {
             ck,
             path,
             found,
+            stat: None,
             last_synced,
             last_synced_meta,
             base_seq,
@@ -314,6 +321,8 @@ impl Slave {
         }
         let write_res = (|| -> Result<(), SlaveError> {
             let mut by_ck: HashMap<CheckoutId, Vec<index::LeafChange<'_>>> = HashMap::new();
+            let mut stats_by_ck: HashMap<CheckoutId, HashMap<&CanonicalPath, meta::StatFingerprint>> =
+                HashMap::new();
             for row in staged.iter().filter(|row| row.dirty) {
                 self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
                 by_ck.entry(row.ck.clone()).or_default().push(index::LeafChange {
@@ -321,9 +330,28 @@ impl Slave {
                     meta: Some(&row.found),
                     last_synced: index::LastSynced::Keep,
                 });
+                if let Some(fp) = row.stat {
+                    stats_by_ck
+                        .entry(row.ck.clone())
+                        .or_default()
+                        .insert(&row.path, fp);
+                }
             }
             for (ck, changes) in by_ck {
-                self.write_indexes(&ck, changes)?;
+                let stats = stats_by_ck.remove(&ck).unwrap_or_default();
+                let target = self
+                    .checkouts
+                    .get(ck.as_str())
+                    .map(|c| (c.local.clone(), c.central.clone()));
+                self.write_indexes_with_stats(&ck, changes, |path| {
+                    stats.get(path).copied().or_else(|| {
+                        let (local, central) = target.as_ref()?;
+                        let rel = crate::path::strip_central(central, path).ok()?;
+                        let host = crate::path::resolve_disk_spelling(local, &rel)
+                            .unwrap_or_else(|_| crate::path::canonical_to_host(local, &rel));
+                        meta::StatFingerprint::from_path(&host).ok().flatten()
+                    })
+                })?;
             }
             Ok(())
         })();

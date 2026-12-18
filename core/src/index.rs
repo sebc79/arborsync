@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 
 use crate::hash::{DirNode, SubtreeRoot};
 use crate::merkle::{DirChild, dir_node, empty_dir_node, file_node};
-use crate::meta::{EntryKind, FileMetadata};
+use crate::meta::{EntryKind, FileMetadata, StatFingerprint, now_wall_ns};
 use crate::path::{CanonicalPath, EntryName, join_central, strip_central};
 use crate::storage::{
     CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbStoreError, RedbWriteBatch,
@@ -50,26 +50,24 @@ pub fn commit_leaves<'a>(
     ck: &CheckoutId,
     changes: impl IntoIterator<Item = LeafChange<'a>>,
 ) -> Result<(), RedbStoreError> {
+    commit_leaves_with_stats(store, ck, changes, |_| None)
+}
+
+/// Like [`commit_leaves`], storing an optional [`StatFingerprint`] alongside
+/// each written `META` row together with the current observation timestamp.
+pub fn commit_leaves_with_stats<'a>(
+    store: &RedbStorage,
+    ck: &CheckoutId,
+    changes: impl IntoIterator<Item = LeafChange<'a>>,
+    stat_for: impl Fn(&CanonicalPath) -> Option<StatFingerprint>,
+) -> Result<(), RedbStoreError> {
     let changes: Vec<LeafChange<'a>> = changes.into_iter().collect();
     if changes.is_empty() {
         return Ok(());
     }
-    commit_leaves_with_hook(store, ck, changes, |_| Ok(()))
-}
-
-/// Commit leaves and execute `hook` inside ONE single redb write transaction
-/// so index updates and auxiliary bookkeeping (such as recovery write
-/// accounting) commit or roll back atomically together.
-pub fn commit_leaves_with_hook<'a, T>(
-    store: &RedbStorage,
-    ck: &CheckoutId,
-    changes: impl IntoIterator<Item = LeafChange<'a>>,
-    hook: impl FnOnce(&mut RedbWriteBatch<'_>) -> Result<T, RedbStoreError>,
-) -> Result<T, RedbStoreError> {
-    let changes: Vec<LeafChange<'a>> = changes.into_iter().collect();
+    let observed_at_ns = now_wall_ns();
     store.write_batch(|batch| {
-        apply_leaves_in_batch(batch, ck, &changes, &[])?;
-        hook(batch)
+        apply_leaves_in_batch(batch, ck, &changes, &[], &stat_for, observed_at_ns)
     })
 }
 
@@ -147,7 +145,8 @@ pub fn rename_subtree(
             });
         }
 
-        apply_leaves_in_batch(batch, ck, &changes, &[])?;
+        let observed_at_ns = now_wall_ns();
+        apply_leaves_in_batch(batch, ck, &changes, &[], &|_| None, observed_at_ns)?;
 
         if last_synced == LastSynced::Keep {
             for (old_path, _, _) in &descendant_last_synced {
@@ -166,6 +165,8 @@ fn apply_leaves_in_batch<'a>(
     ck: &CheckoutId,
     changes: &[LeafChange<'a>],
     extra_dirty: &[CanonicalPath],
+    stat_for: &impl Fn(&CanonicalPath) -> Option<StatFingerprint>,
+    observed_at_ns: i64,
 ) -> Result<(), RedbStoreError> {
     if changes.is_empty() && extra_dirty.is_empty() {
         return Ok(());
@@ -180,7 +181,7 @@ fn apply_leaves_in_batch<'a>(
     }
 
     for change in changes {
-        apply_leaf(batch, ck, change)?;
+        apply_leaf(batch, ck, change, stat_for(change.path), observed_at_ns)?;
     }
 
     let mut dirty: Vec<CanonicalPath> = dirty.into_iter().collect();
@@ -210,6 +211,8 @@ fn apply_leaf(
     batch: &mut RedbWriteBatch<'_>,
     ck: &CheckoutId,
     change: &LeafChange<'_>,
+    stat: Option<StatFingerprint>,
+    observed_at_ns: i64,
 ) -> Result<(), RedbStoreError> {
     match change.meta {
         Some(meta) => {
@@ -223,7 +226,7 @@ fn apply_leaf(
                     batch.put_last_synced_row(ck, change.path, &row)?;
                 }
             }
-            batch.put_meta(ck, change.path, meta)?;
+            batch.put_meta_with_stat(ck, change.path, meta, stat, observed_at_ns)?;
             if change.last_synced == LastSynced::AdoptLeaf {
                 batch.put_last_synced_meta(ck, change.path, meta)?;
             }
@@ -808,6 +811,8 @@ mod tests {
                         last_synced: LastSynced::AdoptLeaf,
                     }],
                     &[],
+                    &|_| None,
+                    0,
                 )?;
                 Err::<(), _>(RedbStoreError::Bincode("injected mid-batch failure".into()))
             })

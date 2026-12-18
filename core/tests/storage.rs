@@ -340,18 +340,18 @@ fn del_entry_clears_one_path_from_all_three_tables() {
 }
 
 #[test]
-fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
+fn a_meta_row_from_a_different_schema_clears_and_rebuilds_cache_on_open() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("index.redb");
     let ck = CheckoutId::master();
-    {
-        let store = RedbStorage::open(&path).unwrap();
-        store
-            .write_batch(|batch| batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)))
-            .unwrap();
-    }
 
-    for unsupported in [1u16, 3u16] {
+    for unsupported in [1u16, 2u16, 99u16] {
+        {
+            let store = RedbStorage::open(&path).unwrap();
+            store
+                .write_batch(|batch| batch.put_meta(&ck, &p("/src/foo.rs"), &meta(1)))
+                .unwrap();
+        }
         let db = Database::open(&path).unwrap();
         let txn = db.begin_write().unwrap();
         {
@@ -369,11 +369,7 @@ fn a_meta_row_from_a_future_schema_is_refused_not_reinterpreted() {
         drop(db);
 
         let store = RedbStorage::open(&path).unwrap();
-        let err = store.get_meta(&ck, &p("/src/foo.rs")).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("unsupported meta schema version {unsupported}")
-        );
+        assert_eq!(store.get_meta(&ck, &p("/src/foo.rs")).unwrap(), None);
     }
 }
 

@@ -1,7 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use crate::meta::{self, FileMetadata};
+use crate::meta::{self, FileMetadata, StatFingerprint};
 use crate::path::CanonicalPath;
 use crate::protocol::ProtocolMessage;
 
@@ -25,6 +25,7 @@ pub struct HashDone {
     pub previous: Option<FileMetadata>,
     pub generation: u64,
     pub outcome: HashOutcome,
+    pub stat: Option<StatFingerprint>,
 }
 
 #[derive(Debug)]
@@ -57,17 +58,18 @@ impl HashPlan {
 
 impl HashNeed {
     pub fn run(self) -> HashDone {
-        let outcome = match meta::collect_from_path_status(&self.host) {
-            Ok(meta::Collected::Present(meta)) => HashOutcome::File(meta),
-            Ok(meta::Collected::Absent) => HashOutcome::Absent,
-            Ok(meta::Collected::Skipped) => HashOutcome::Skipped,
-            Err(err) => HashOutcome::Io(err.kind()),
+        let (outcome, stat) = match meta::collect_from_path_with_stat(&self.host) {
+            Ok((meta::Collected::Present(meta), stat)) => (HashOutcome::File(meta), stat),
+            Ok((meta::Collected::Absent, _)) => (HashOutcome::Absent, None),
+            Ok((meta::Collected::Skipped, _)) => (HashOutcome::Skipped, None),
+            Err(err) => (HashOutcome::Io(err.kind()), None),
         };
         HashDone {
             key: self.key,
             previous: self.previous,
             generation: self.generation,
             outcome,
+            stat,
         }
     }
 }

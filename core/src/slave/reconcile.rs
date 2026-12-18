@@ -56,7 +56,7 @@ impl Slave {
         };
         let ck = walk.ck.clone();
         let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
-        walk.take_unstated(STEP_BUDGET, |path| read_txn.get_meta(&ck, path))
+        walk.take_unstated(STEP_BUDGET, |path| read_txn.get_meta_row(&ck, path))
             .map_err(into_slave_walk_err)
     }
 
@@ -420,13 +420,12 @@ impl Slave {
 
         // Step 1: Attempt conditional creation via the no-replace mutation layer
         // (never calling raw `fs::create_dir_all`, which follows symlinks).
-        let committed = match apply::mutate(
+        let applied = match apply::mutate(
             &local,
             &relative,
             apply::Mutation::Create(apply::PreparedEntry::Dir(default_dir)),
-            None,
         )? {
-            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Applied(applied) => applied,
             apply::MutationResult::Diverged(obs) => {
                 // Existing real directory on disk: preserve it and its children
                 // untouched, only ensuring its verified DirMetadata is indexed.
@@ -453,15 +452,14 @@ impl Slave {
 
                 // Unexpected non-directory occupant (e.g. unindexed local symlink
                 // pointing to a directory, dangling symlink, or regular file):
-                // replace with a real directory while preserving the displaced
+                // replace with a real directory while preserving the swapped-out
                 // occupant as a conflict sidecar before committing the index.
                 match apply::mutate(
                     &local,
                     &relative,
                     apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(default_dir)),
-                    None,
                 )? {
-                    apply::MutationResult::Applied(committed) => committed,
+                    apply::MutationResult::Applied(applied) => applied,
                     apply::MutationResult::Diverged(_) => {
                         unreachable!("ForceInstall(Dir) never diverges")
                     }
@@ -469,27 +467,20 @@ impl Slave {
             }
         };
 
-        let result = (|| -> Result<(), SlaveError> {
-            if let Some(displaced) = committed.displaced() {
-                self.preserve_displaced(
-                    checkout_id,
-                    path,
-                    displaced,
-                    Some(EntryKind::Dir),
-                    ContentHash::ZERO,
-                    SidecarPolicy::AlwaysIfDiffers,
-                )?;
-            }
-            let dir_meta = meta::collect_dir_metadata(&host)
-                .map_err(SlaveError::io(&host))?
-                .unwrap_or(default_dir);
-            self.index_ensured_dir(checkout_id, path, dir_meta, last_synced)
-        })();
-        if let Err(err) = result {
-            committed.rollback();
-            return Err(err);
+        if let Some(old) = applied.old() {
+            self.preserve_displaced(
+                checkout_id,
+                path,
+                old,
+                Some(EntryKind::Dir),
+                ContentHash::ZERO,
+                SidecarPolicy::AlwaysIfDiffers,
+            )?;
         }
-        Ok(())
+        let dir_meta = meta::collect_dir_metadata(&host)
+            .map_err(SlaveError::io(&host))?
+            .unwrap_or(default_dir);
+        self.index_ensured_dir(checkout_id, path, dir_meta, last_synced)
     }
 
     fn index_ensured_dir(
@@ -550,7 +541,7 @@ impl Slave {
         let newly = {
             let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
             match walk
-                .collect(budget, |path| read_txn.get_meta(&ck, path))
+                .collect(budget, |path| read_txn.get_meta_row(&ck, path))
                 .map_err(into_slave_walk_err)
             {
                 Ok(newly) => newly,
@@ -909,7 +900,14 @@ impl Slave {
         indexed: Option<&FileMetadata>,
     ) -> Result<bool, SlaveError> {
         let host = self.host_for(checkout_id, path)?;
-        match meta::inspect_for_hash(&host, indexed).map_err(SlaveError::io(&host))? {
+        let row = self.meta_row(checkout_id, path)?;
+        match meta::inspect_for_hash_with_stat(
+            &host,
+            indexed.or_else(|| row.as_ref().map(|r| &r.meta)),
+            row.as_ref().and_then(crate::storage::MetaRow::stat_pair),
+        )
+        .map_err(SlaveError::io(&host))?
+        {
             Inspected::Absent => Ok(false),
             Inspected::NeedHash(_) | Inspected::Skipped => Ok(true),
             Inspected::Ready(live) => Ok(indexed != Some(&live)),

@@ -644,6 +644,15 @@ impl Master {
             .map_err(MasterError::index)
     }
 
+    pub fn meta_row(
+        &self,
+        path: &CanonicalPath,
+    ) -> Result<Option<crate::storage::MetaRow>, MasterError> {
+        self.store
+            .get_meta_row(&CheckoutId::master(), path)
+            .map_err(MasterError::index)
+    }
+
     fn dir_has_children(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
         index::dir_has_children(&self.store, &CheckoutId::master(), path)
             .map_err(MasterError::index)
@@ -880,8 +889,8 @@ impl Master {
                     }
                 }
             };
-            let applied = match apply::mutate(&self.central_root, &path, mutation, None)? {
-                apply::MutationResult::Applied(committed) => Some(committed),
+            let applied = match apply::mutate(&self.central_root, &path, mutation)? {
+                apply::MutationResult::Applied(applied) => Some(applied),
                 apply::MutationResult::Diverged(obs) => {
                     if meta_only_update {
                         None
@@ -897,14 +906,8 @@ impl Master {
                     }
                 }
             };
-            if let Some(committed) = applied {
-                let seq = match self.commit_applied_write(&origin, &path, &target) {
-                    Ok(seq) => seq,
-                    Err(err) => {
-                        committed.rollback();
-                        return Err(err);
-                    }
-                };
+            if let Some(_applied) = applied {
+                let seq = self.commit_applied_write(&origin, &path, &target)?;
                 return Ok(MasterStep::Reply(Self::accept_announce_reply(
                     transfer_id,
                     checkout_id,
@@ -950,8 +953,8 @@ impl Master {
             },
             WriteAuthority::Authoritative => apply::Mutation::ForceInstall(prepared),
         };
-        let committed = match apply::mutate(&self.central_root, &path, mutation, None)? {
-            apply::MutationResult::Applied(committed) => committed,
+        let _applied = match apply::mutate(&self.central_root, &path, mutation)? {
+            apply::MutationResult::Applied(applied) => applied,
             apply::MutationResult::Diverged(obs) => {
                 return Ok(MasterStep::Reply(Reply::Send(
                     ProtocolMessage::transfer_rejected(
@@ -963,13 +966,7 @@ impl Master {
                 )));
             }
         };
-        let seq = match self.commit_applied_write(&origin, &path, &target) {
-            Ok(seq) => seq,
-            Err(err) => {
-                committed.rollback();
-                return Err(err);
-            }
-        };
+        let seq = self.commit_applied_write(&origin, &path, &target)?;
         Ok(MasterStep::Reply(Self::accept_announce_reply(
             transfer_id,
             checkout_id,
@@ -1093,8 +1090,8 @@ impl Master {
             },
             WriteAuthority::Authoritative => apply::Mutation::ForceRemove { recursive },
         };
-        let mut committed = match apply::mutate(&self.central_root, &path, mutation, None)? {
-            apply::MutationResult::Applied(committed) => committed,
+        let mut applied = match apply::mutate(&self.central_root, &path, mutation)? {
+            apply::MutationResult::Applied(applied) => applied,
             apply::MutationResult::Diverged(obs) => {
                 return Ok(MasterStep::Reply(Reply::Send(match &authority {
                     WriteAuthority::SteadyCas { .. } => ProtocolMessage::transfer_rejected(
@@ -1112,16 +1109,8 @@ impl Master {
                 })));
             }
         };
-        let seq = match self.commit_applied_remove(&origin, &path, &previous) {
-            Ok(seq) => seq,
-            Err(err) => {
-                committed.rollback();
-                return Err(err);
-            }
-        };
-        let trash = committed
-            .take_displaced()
-            .map(apply::DisplacedEntry::into_trash_path);
+        let seq = self.commit_applied_remove(&origin, &path, &previous)?;
+        let trash = applied.take_old().map(apply::SwappedOut::into_trash_path);
         let accept =
             ProtocolMessage::transfer_accepted_seq(transfer_id, checkout_id, path, None, seq);
         Ok(match trash {
@@ -1395,9 +1384,26 @@ impl Master {
         &mut self,
         changes: impl IntoIterator<Item = index::LeafChange<'a>>,
     ) -> Result<(), MasterError> {
+        let root = self.central_root.clone();
+        self.write_indexes_with_stats(changes, |path| {
+            let host = canonical_to_host(&root, path);
+            meta::StatFingerprint::from_path(&host).ok().flatten()
+        })
+    }
+
+    pub(super) fn write_indexes_with_stats<'a>(
+        &mut self,
+        changes: impl IntoIterator<Item = index::LeafChange<'a>>,
+        stat_for: impl Fn(&CanonicalPath) -> Option<meta::StatFingerprint>,
+    ) -> Result<(), MasterError> {
         let changes: Vec<index::LeafChange<'a>> = changes.into_iter().collect();
-        index::commit_leaves(&self.store, &CheckoutId::master(), changes.iter().copied())
-            .map_err(MasterError::index)?;
+        index::commit_leaves_with_stats(
+            &self.store,
+            &CheckoutId::master(),
+            changes.iter().copied(),
+            stat_for,
+        )
+        .map_err(MasterError::index)?;
         for change in &changes {
             match change.meta {
                 Some(meta) => self.invalidate_hash_for_write(change.path, meta.is_dir()),

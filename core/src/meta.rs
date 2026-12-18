@@ -550,6 +550,59 @@ pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
 
 const MAX_COLLECT_RETRIES: usize = 3;
 
+/// POSIX stat fingerprint paired with an observation timestamp for git's
+/// racy-clean hash-cache rule. Because user tools cannot forge `ctime`, any
+/// same-size, same-mtime rewrite still changes `ctime` and forces a rehash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StatFingerprint {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+impl StatFingerprint {
+    pub fn from_metadata(md: &fs::Metadata) -> Self {
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            size: md.len(),
+            mtime_ns: mtime_ns(md),
+            ctime_ns: ctime_ns(md),
+        }
+    }
+
+    pub fn from_path(host: &Path) -> io::Result<Option<Self>> {
+        match fs::symlink_metadata(host) {
+            Ok(md) => Ok(Some(Self::from_metadata(&md))),
+            Err(err) if is_absent_err(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// True iff `self` matches `current` exactly on `(dev, ino, size, mtime_ns, ctime_ns)`
+    /// AND is not racily clean under git's rule (`current.mtime_ns < observed_at_ns`
+    /// and `current.ctime_ns < observed_at_ns`).
+    pub const fn matches_clean(&self, current: &StatFingerprint, observed_at_ns: i64) -> bool {
+        self.dev == current.dev
+            && self.ino == current.ino
+            && self.size == current.size
+            && self.mtime_ns == current.mtime_ns
+            && self.ctime_ns == current.ctime_ns
+            && current.mtime_ns < observed_at_ns
+            && current.ctime_ns < observed_at_ns
+    }
+}
+
+/// Current wall-clock time in nanoseconds since the Unix epoch.
+pub fn now_wall_ns() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
+        Err(_) => 0,
+    }
+}
+
 fn mtime_ns_from_parts(secs: i64, nsecs: i64) -> i64 {
     let total = i128::from(secs) * 1_000_000_000 + i128::from(nsecs);
     total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
@@ -557,6 +610,10 @@ fn mtime_ns_from_parts(secs: i64, nsecs: i64) -> i64 {
 
 fn mtime_ns(md: &fs::Metadata) -> i64 {
     mtime_ns_from_parts(md.mtime(), md.mtime_nsec())
+}
+
+fn ctime_ns(md: &fs::Metadata) -> i64 {
+    mtime_ns_from_parts(md.ctime(), md.ctime_nsec())
 }
 
 pub(crate) fn is_missing_or_non_regular(err: &io::Error) -> bool {
@@ -759,13 +816,23 @@ pub fn collect_dir_metadata(host: &Path) -> Result<Option<DirMetadata>, io::Erro
 /// Like [`collect_from_path`], but distinguishes genuinely absent (`NotFound`)
 /// paths from `PermissionDenied` and skipped special files.
 pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
+    collect_from_path_with_stat(host).map(|(collected, _)| collected)
+}
+
+/// Like [`collect_from_path_status`], also returning the exact POSIX
+/// [`StatFingerprint`] captured from the opened file descriptor (`fstat`) or
+/// `lstat` so callers can store it alongside the cached hash without a TOCTOU
+/// window.
+pub fn collect_from_path_with_stat(
+    host: &Path,
+) -> Result<(Collected, Option<StatFingerprint>), io::Error> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
         let md = match fs::symlink_metadata(host) {
             Ok(md) => md,
-            Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
+            Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err) => return Err(err),
         };
@@ -773,20 +840,24 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
 
         if ft.is_symlink() {
             let link_mtime_ns = mtime_ns(&md);
+            let fp = StatFingerprint::from_metadata(&md);
             match fs::read_link(host) {
                 Ok(target) => {
                     let bytes = target.as_os_str().as_bytes();
-                    return Ok(Collected::Present(FileMetadata::symlink(
-                        bytes.len() as u64,
-                        link_mtime_ns,
-                        SYMLINK_MODE,
-                        hash_bytes(bytes),
-                    )));
+                    return Ok((
+                        Collected::Present(FileMetadata::symlink(
+                            bytes.len() as u64,
+                            link_mtime_ns,
+                            SYMLINK_MODE,
+                            hash_bytes(bytes),
+                        )),
+                        Some(fp),
+                    ));
                 }
-                Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
+                Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     log::warn!("skipping {}: permission denied", host.display());
-                    return Ok(Collected::Skipped);
+                    return Ok((Collected::Skipped, None));
                 }
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
                     if attempt < MAX_COLLECT_RETRIES {
@@ -796,28 +867,29 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
                         "skipping {}: path type changed repeatedly during collect",
                         host.display()
                     );
-                    return Ok(Collected::Skipped);
+                    return Ok((Collected::Skipped, None));
                 }
                 Err(err) => return Err(err),
             }
         }
         if ft.is_dir() {
-            return Ok(Collected::Present(FileMetadata::directory(
-                mtime_ns(&md),
-                md.mode(),
-            )));
+            let fp = StatFingerprint::from_metadata(&md);
+            return Ok((
+                Collected::Present(FileMetadata::directory(mtime_ns(&md), md.mode())),
+                Some(fp),
+            ));
         }
         if !ft.is_file() {
             log::warn!("skipping special file {}", host.display());
-            return Ok(Collected::Skipped);
+            return Ok((Collected::Skipped, None));
         }
 
         let (mut file, fmd) = match open_regular_nofollow(host) {
             Ok(pair) => pair,
-            Err(err) if is_absent_err(&err) => return Ok(Collected::Absent),
+            Err(err) if is_absent_err(&err) => return Ok((Collected::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err)
                 if err.kind() == io::ErrorKind::InvalidInput
@@ -833,7 +905,7 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
                     "skipping {}: path type changed repeatedly during collect",
                     host.display()
                 );
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err) => return Err(err),
         };
@@ -841,22 +913,26 @@ pub fn collect_from_path_status(host: &Path) -> Result<Collected, io::Error> {
             Ok(hash) => hash,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 log::warn!("skipping {}: permission denied", host.display());
-                return Ok(Collected::Skipped);
+                return Ok((Collected::Skipped, None));
             }
             Err(err) => return Err(err),
         };
-        return Ok(Collected::Present(FileMetadata::file(
-            fmd.len(),
-            mtime_ns(&fmd),
-            fmd.mode(),
-            content_hash,
-        )));
+        let fp = StatFingerprint::from_metadata(&fmd);
+        return Ok((
+            Collected::Present(FileMetadata::file(
+                fmd.len(),
+                mtime_ns(&fmd),
+                fmd.mode(),
+                content_hash,
+            )),
+            Some(fp),
+        ));
     }
     log::warn!(
         "skipping {}: exceeded retry bound during collect",
         host.display()
     );
-    Ok(Collected::Skipped)
+    Ok((Collected::Skipped, None))
 }
 
 pub enum Inspected {
@@ -864,6 +940,73 @@ pub enum Inspected {
     NeedHash(PathBuf),
     Absent,
     Skipped,
+}
+
+/// Stat, directory, and symlink using a stored [`StatFingerprint`] and
+/// observation timestamp under git's racy-clean rule. A regular file reuses
+/// `previous.content_hash()` only when its `(dev, ino, size, mtime_ns, ctime_ns)`
+/// matches `stat` exactly AND neither `mtime_ns` nor `ctime_ns` is at or after
+/// `observed_at_ns`. Otherwise returns [`Inspected::NeedHash`].
+pub fn inspect_for_hash_with_stat(
+    host: &Path,
+    previous: Option<&FileMetadata>,
+    stat: Option<(StatFingerprint, i64)>,
+) -> Result<Inspected, io::Error> {
+    let md = match fs::symlink_metadata(host) {
+        Ok(md) => md,
+        Err(err) if is_absent_err(&err) => return Ok(Inspected::Absent),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            log::warn!("skipping {}: permission denied", host.display());
+            return Ok(Inspected::Skipped);
+        }
+        Err(err) => return Err(err),
+    };
+    let mode = md.mode();
+    let file_mtime_ns = mtime_ns(&md);
+    let ft = md.file_type();
+    if ft.is_dir() {
+        return Ok(Inspected::Ready(FileMetadata::directory(
+            file_mtime_ns,
+            mode,
+        )));
+    }
+    if ft.is_symlink() {
+        return match fs::read_link(host) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_bytes();
+                Ok(Inspected::Ready(FileMetadata::symlink(
+                    bytes.len() as u64,
+                    file_mtime_ns,
+                    SYMLINK_MODE,
+                    hash_bytes(bytes),
+                )))
+            }
+            Err(err) if is_absent_err(&err) => Ok(Inspected::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                Ok(Inspected::Skipped)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                Ok(match collect_from_path_status(host)? {
+                    Collected::Present(meta) => Inspected::Ready(meta),
+                    Collected::Absent => Inspected::Absent,
+                    Collected::Skipped => Inspected::Skipped,
+                })
+            }
+            Err(err) => Err(err),
+        };
+    }
+    if !ft.is_file() {
+        log::warn!("skipping special file {}", host.display());
+        return Ok(Inspected::Skipped);
+    }
+    if let (Some(FileMetadata::File(prev)), Some((prev_fp, observed_at_ns))) = (previous, stat) {
+        let current_fp = StatFingerprint::from_metadata(&md);
+        if prev_fp.matches_clean(&current_fp, observed_at_ns) {
+            return Ok(Inspected::Ready(prev.with_mode(mode).into_file_metadata()));
+        }
+    }
+    Ok(Inspected::NeedHash(host.to_path_buf()))
 }
 
 /// Stat, directory, and symlink. A regular file whose mtime, size, and kind
@@ -1283,5 +1426,83 @@ mod tests {
             assert_eq!(&decoded_toml, expected);
             assert_eq!(decoded_toml.mode(), *expected_mode);
         }
+    }
+
+    #[test]
+    fn stat_fingerprint_catches_same_size_same_mtime_rewrite_and_racy_clean() {
+        let base = StatFingerprint {
+            dev: 1,
+            ino: 42,
+            size: 4,
+            mtime_ns: 1_000,
+            ctime_ns: 1_000,
+        };
+        // Clean match when observed strictly after both mtime and ctime.
+        assert!(base.matches_clean(&base, 1_001));
+        // Racily clean when ctime or mtime >= observed_at_ns -> must force rehash.
+        assert!(!base.matches_clean(&base, 1_000));
+        assert!(!base.matches_clean(&base, 999));
+        // Any ctime change (same size, same mtime) forces rehash.
+        let bumped_ctime = StatFingerprint {
+            ctime_ns: 1_001,
+            ..base
+        };
+        assert!(!base.matches_clean(&bumped_ctime, 2_000));
+
+        // On-disk test: rewrite same-size file and restore exact same mtime.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        fs::write(&path, b"aaaa").unwrap();
+        let (Collected::Present(first_meta), Some(first_fp)) =
+            collect_from_path_with_stat(&path).unwrap()
+        else {
+            panic!("expected file metadata and stat fingerprint");
+        };
+
+        // Clean observation strictly after ctime/mtime skips hashing.
+        let clean_observed_at = first_fp.ctime_ns.max(first_fp.mtime_ns) + 1_000_000_000;
+        assert!(matches!(
+            inspect_for_hash_with_stat(
+                &path,
+                Some(&first_meta),
+                Some((first_fp, clean_observed_at)),
+            )
+            .unwrap(),
+            Inspected::Ready(m) if m.content_hash() == first_meta.content_hash()
+        ));
+
+        // Racy-clean (observed_at_ns == ctime_ns) forces rehash.
+        assert!(matches!(
+            inspect_for_hash_with_stat(
+                &path,
+                Some(&first_meta),
+                Some((first_fp, first_fp.ctime_ns)),
+            )
+            .unwrap(),
+            Inspected::NeedHash(_)
+        ));
+
+        // Same-size, same-mtime rewrite bumps ctime -> forces rehash even with future observed_at.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&path, b"bbbb").unwrap();
+        let ft = filetime::FileTime::from_unix_time(
+            first_meta.mtime_ns().div_euclid(1_000_000_000),
+            first_meta.mtime_ns().rem_euclid(1_000_000_000) as u32,
+        );
+        filetime::set_file_mtime(&path, ft).unwrap();
+        let after_fp = StatFingerprint::from_path(&path).unwrap().unwrap();
+        assert_eq!(after_fp.size, first_fp.size);
+        assert_eq!(after_fp.mtime_ns, first_fp.mtime_ns);
+        assert_ne!(after_fp.ctime_ns, first_fp.ctime_ns);
+
+        assert!(matches!(
+            inspect_for_hash_with_stat(
+                &path,
+                Some(&first_meta),
+                Some((first_fp, after_fp.ctime_ns + 1_000_000_000)),
+            )
+            .unwrap(),
+            Inspected::NeedHash(_)
+        ));
     }
 }
