@@ -1283,6 +1283,37 @@ pub fn plant_slave_displaced_v2(
     entry_path
 }
 
+/// Create a real v2 Slave (`PreserveAsConflict`) displaced directory entry and
+/// durable `.record` in `{root}/.arborsync-tmp/displaced/` for crash-recovery
+/// tests, returning the directory path for the caller to populate.
+pub fn plant_slave_displaced_dir_v2(
+    root: &Path,
+    record_stem: &str,
+    mutation_id: crate::MutationId,
+    entry_name: &str,
+    target_rel: CanonicalPath,
+    canonical_path: CanonicalPath,
+) -> PathBuf {
+    let displaced = root.join(RESERVED_TMP).join("displaced");
+    fs::create_dir_all(&displaced).unwrap();
+    let entry_path = displaced.join(entry_name);
+    fs::create_dir_all(&entry_path).unwrap();
+    crate::apply::write_test_displaced_record_v2(
+        root,
+        record_stem,
+        mutation_id,
+        entry_name,
+        target_rel,
+        None,
+        None,
+        None,
+        None,
+        crate::apply::DisplacedDisposition::PreserveAsConflict { canonical_path },
+    )
+    .unwrap();
+    entry_path
+}
+
 /// Write a real v2 `RollbackCheck` displaced entry (holding an in-place user edit
 /// on the same inode as `staged_meta`) and durable `.record` into
 /// `{root}/.arborsync-tmp/displaced/` for crash-recovery tests.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::hash::ContentHash;
 use crate::meta::{
-    self, DirMetadata, FileMetadata, Observation, RegularFileMetadata, VerifiedMetadata,
+    self, DirMetadata, FileMetadata, RegularFileMetadata, VerifiedMetadata,
 };
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::storage::{MutationId, RedbStorage};
@@ -17,13 +17,13 @@ use super::displacement::{
     move_to_displaced_with_record, try_swap_with_record,
 };
 use super::filesystem::{
-    DirSyncBatch, EnsuredParents, MutationParent, StableObservation, WidenParentGuard,
+    DirSyncBatch, EnsuredParents, MutationParent, StableStatObservation, WidenParentGuard,
     apply_mode_and_mtime_at, apply_mode_and_mtime_fd, chmod_child_nofollow,
     cleanup_empty_parents_at, dir_is_empty_at, dir_is_empty_ignoring_reserved_fd,
     ensure_parents_for_mutation_at, file_time, hash_open_file_counted, is_exists_err,
-    is_not_dir_err, is_not_empty_err, observe_at_once_stable, observe_at_stable,
-    open_parent_for_mutation, rename_noreplace_at_with_dir_widen, restore_entry_meta_at,
-    set_symlink_mtime_at, sync_dir_fd,
+    is_not_dir_err, is_not_empty_err, observe_at_once_stable_with_stat, observe_at_stable,
+    observe_at_stable_with_stat, open_parent_for_mutation, rename_noreplace_at_with_dir_widen,
+    restore_entry_meta_at, set_symlink_mtime_at, sync_dir_fd,
 };
 use super::recovery::{TargetSlotStateAt, is_obstructed_ancestor_io, probe_target_slot_at};
 use super::rollback::{RollbackPlan, TargetIdentity, execute_rollback};
@@ -682,7 +682,15 @@ impl AppliedMutation {
                     }
                 };
                 let (valid, observed_on_diverge) = match obs {
-                    StableObservation::Present(verified) if expected.matches(&verified) => {
+                    StableStatObservation::Present(verified, stat)
+                        if expected.matches_with_identity(
+                            &verified,
+                            Some(meta::FileIdentity {
+                                dev: stat.dev,
+                                ino: stat.ino,
+                            }),
+                        ) =>
+                    {
                         if expected.expects_dir() {
                             match displaced.dir_is_empty() {
                                 Ok(true) => (true, ObservedEntry::Present(verified)),
@@ -700,11 +708,12 @@ impl AppliedMutation {
                             (true, ObservedEntry::Present(verified))
                         }
                     }
-                    StableObservation::Present(verified) => {
+                    StableStatObservation::Present(verified, _) => {
                         (false, ObservedEntry::Present(verified))
                     }
-                    StableObservation::Absent => (false, ObservedEntry::Absent),
-                    StableObservation::Unreadable | StableObservation::ConcurrentlyMutated => {
+                    StableStatObservation::Absent => (false, ObservedEntry::Absent),
+                    StableStatObservation::Unreadable
+                    | StableStatObservation::ConcurrentlyMutated => {
                         (false, ObservedEntry::Unreadable)
                     }
                 };
@@ -794,7 +803,7 @@ fn apply_meta_in_place(
         };
         let verified = VerifiedMetadata::from_disk(FileMetadata::directory(st.mtime_ns(), st.mode()));
         if let Some(exp) = expected {
-            if !exp.matches(&verified) {
+            if !exp.matches_with_identity(&verified, Some(meta::FileIdentity::from_stat(&st))) {
                 return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
             }
         }
@@ -849,16 +858,17 @@ fn apply_meta_in_place(
                 }
                 Err(err) => return Err(at(target)(err)),
             };
-            let obs = observe_at_stable(parent_fd.as_raw_fd(), &leaf, target, 3)
-                .map_err(at(target))?;
-            let Observation::Present(verified) = obs else {
-                return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(obs)));
-            };
-            if !verified.is_dir() {
-                return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
+            if !st.is_dir() {
+                return Ok(TxOutcome::Diverged(observe_for_divergence_at(
+                    parent_fd.as_raw_fd(),
+                    &leaf,
+                    target,
+                )?));
             }
+            let verified =
+                VerifiedMetadata::from_disk(FileMetadata::directory(st.mtime_ns(), st.mode()));
             if let Some(exp) = expected {
-                if !exp.matches(&verified) {
+                if !exp.matches_with_identity(&verified, Some(meta::FileIdentity::from_stat(&st))) {
                     return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
                 }
             }
@@ -927,7 +937,10 @@ fn apply_meta_in_place(
                 actual_hash,
             ));
             if let Some(exp) = expected {
-                if !exp.matches(&observed) {
+                if !exp.matches_with_identity(
+                    &observed,
+                    Some(meta::FileIdentity::from_stat(&before)),
+                ) {
                     return Ok(TxOutcome::Diverged(ObservedEntry::Present(observed)));
                 }
             }
@@ -983,13 +996,25 @@ fn apply_meta_in_place(
                 }
                 Err(err) => return Err(at(target)(err)),
             };
-            let obs = observe_at_stable(parent_fd.as_raw_fd(), &leaf, target, 3)
+            let obs = observe_at_stable_with_stat(parent_fd.as_raw_fd(), &leaf, target, 3)
                 .map_err(at(target))?;
-            let Observation::Present(verified) = obs else {
-                return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(obs)));
+            let (verified, obs_stat) = match obs {
+                StableStatObservation::Present(v, stat) => (v, stat),
+                StableStatObservation::Absent => {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                }
+                StableStatObservation::Unreadable | StableStatObservation::ConcurrentlyMutated => {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+                }
             };
             if let Some(exp) = expected {
-                if !exp.matches(&verified) {
+                if !exp.matches_with_identity(
+                    &verified,
+                    Some(meta::FileIdentity {
+                        dev: obs_stat.dev,
+                        ino: obs_stat.ino,
+                    }),
+                ) {
                     return Ok(TxOutcome::Diverged(ObservedEntry::Present(verified)));
                 }
             }
@@ -1287,12 +1312,26 @@ impl PreparedMutation {
                             return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
                         }
                     };
-                    let pre_obs = observe_at_stable(parent_fd.as_raw_fd(), &leaf, &target, 3)
-                        .map_err(at(&target))?;
-                    let Observation::Present(pre_verified) = pre_obs else {
-                        return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(pre_obs)));
+                    let pre_obs =
+                        observe_at_stable_with_stat(parent_fd.as_raw_fd(), &leaf, &target, 3)
+                            .map_err(at(&target))?;
+                    let (pre_verified, pre_stat) = match pre_obs {
+                        StableStatObservation::Present(v, stat) => (v, stat),
+                        StableStatObservation::Absent => {
+                            return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                        }
+                        StableStatObservation::Unreadable
+                        | StableStatObservation::ConcurrentlyMutated => {
+                            return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+                        }
                     };
-                    if !expected.matches(&pre_verified) {
+                    if !expected.matches_with_identity(
+                        &pre_verified,
+                        Some(meta::FileIdentity {
+                            dev: pre_stat.dev,
+                            ino: pre_stat.ino,
+                        }),
+                    ) {
                         return Ok(TxOutcome::Diverged(ObservedEntry::Present(pre_verified)));
                     }
                     if expected.expects_dir()
@@ -1330,12 +1369,26 @@ impl PreparedMutation {
                         return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
                     }
                 };
-                let pre_obs = observe_at_stable(parent_fd.as_raw_fd(), &leaf, &target, 3)
-                    .map_err(at(&target))?;
-                let Observation::Present(pre_verified) = pre_obs else {
-                    return Ok(TxOutcome::Diverged(ObservedEntry::from_observation(pre_obs)));
+                let pre_obs =
+                    observe_at_stable_with_stat(parent_fd.as_raw_fd(), &leaf, &target, 3)
+                        .map_err(at(&target))?;
+                let (pre_verified, pre_stat) = match pre_obs {
+                    StableStatObservation::Present(v, stat) => (v, stat),
+                    StableStatObservation::Absent => {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                    }
+                    StableStatObservation::Unreadable
+                    | StableStatObservation::ConcurrentlyMutated => {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+                    }
                 };
-                if !expected.matches(&pre_verified) {
+                if !expected.matches_with_identity(
+                    &pre_verified,
+                    Some(meta::FileIdentity {
+                        dev: pre_stat.dev,
+                        ino: pre_stat.ino,
+                    }),
+                ) {
                     return Ok(TxOutcome::Diverged(ObservedEntry::Present(pre_verified)));
                 }
                 PreparedAction::Remove {
@@ -1778,6 +1831,33 @@ fn apply_replace(
         SwapOutcome::Unsupported(staged, staged_id) => {
             // Fallback when OS/filesystem lacks atomic rename exchange.
             if expected.expects_dir() {
+                let live_st = match meta::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                    Ok(st) => st,
+                    Err(err) if meta::is_absent_err(&err) => {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+                    }
+                    Err(err) => return Err(at(&target)(err)),
+                };
+                if !live_st.is_dir() {
+                    return Ok(TxOutcome::Diverged(observe_for_divergence_at(
+                        parent_fd.as_raw_fd(),
+                        &leaf,
+                        &target,
+                    )?));
+                }
+                let live_verified = VerifiedMetadata::from_disk(FileMetadata::directory(
+                    live_st.mtime_ns(),
+                    live_st.mode(),
+                ));
+                if !expected.matches_with_identity(
+                    &live_verified,
+                    Some(meta::FileIdentity::from_stat(&live_st)),
+                ) {
+                    return Ok(TxOutcome::Diverged(ObservedEntry::Present(live_verified)));
+                }
                 if unsafe {
                     libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR)
                 } != 0
@@ -1919,6 +1999,33 @@ fn apply_remove(
     };
     let parent_display = target.parent().unwrap_or_else(|| root.display_root());
     if expected.expects_dir() {
+        let live_st = match meta::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+            Ok(st) => st,
+            Err(err) if meta::is_absent_err(&err) => {
+                return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(TxOutcome::Diverged(ObservedEntry::Unreadable));
+            }
+            Err(err) => return Err(at(&target)(err)),
+        };
+        if !live_st.is_dir() {
+            return Ok(TxOutcome::Diverged(observe_for_divergence_at(
+                parent_fd.as_raw_fd(),
+                &leaf,
+                &target,
+            )?));
+        }
+        let live_verified = VerifiedMetadata::from_disk(FileMetadata::directory(
+            live_st.mtime_ns(),
+            live_st.mode(),
+        ));
+        if !expected.matches_with_identity(
+            &live_verified,
+            Some(meta::FileIdentity::from_stat(&live_st)),
+        ) {
+            return Ok(TxOutcome::Diverged(ObservedEntry::Present(live_verified)));
+        }
         let _widen = WidenParentGuard::widen_fd(parent_fd.as_raw_fd(), parent_display)?;
         if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } == 0
         {
@@ -2597,7 +2704,7 @@ impl AppliedRename {
 
         if let Some(expected) = &self.expected_from {
             if !self.is_dir {
-                let obs = match observe_at_once_stable(
+                let obs = match observe_at_once_stable_with_stat(
                     to_parent_fd.as_raw_fd(),
                     &to_leaf,
                     &self.to_host,
@@ -2615,12 +2722,21 @@ impl AppliedRename {
                     }
                 };
                 let (matched, diverged_obs) = match obs {
-                    StableObservation::Present(v) if expected.matches(&v) => {
+                    StableStatObservation::Present(v, stat)
+                        if expected.matches_with_identity(
+                            &v,
+                            Some(meta::FileIdentity {
+                                dev: stat.dev,
+                                ino: stat.ino,
+                            }),
+                        ) =>
+                    {
                         (true, ObservedEntry::Present(v))
                     }
-                    StableObservation::Present(v) => (false, ObservedEntry::Present(v)),
-                    StableObservation::Absent => (false, ObservedEntry::Absent),
-                    StableObservation::Unreadable | StableObservation::ConcurrentlyMutated => {
+                    StableStatObservation::Present(v, _) => (false, ObservedEntry::Present(v)),
+                    StableStatObservation::Absent => (false, ObservedEntry::Absent),
+                    StableStatObservation::Unreadable
+                    | StableStatObservation::ConcurrentlyMutated => {
                         (false, ObservedEntry::Unreadable)
                     }
                 };
@@ -2628,6 +2744,40 @@ impl AppliedRename {
                     drop(to_parent_fd);
                     self.rollback()?;
                     return Ok(RenameOutcome::DivergedFrom(diverged_obs));
+                }
+            } else if matches!(expected, ExpectedEntry::DirExact { .. }) {
+                let st = match meta::fstatat_nofollow(to_parent_fd.as_raw_fd(), &to_leaf) {
+                    Ok(st) => st,
+                    Err(err) if meta::is_absent_err(&err) => {
+                        drop(to_parent_fd);
+                        self.rollback()?;
+                        return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Absent));
+                    }
+                    Err(err) => {
+                        let path = self.to_host.clone();
+                        drop(to_parent_fd);
+                        if let Err(rb_err) = self.rollback() {
+                            log::error!(
+                                "rollback failed after rename dir stat error ({err}): {rb_err}"
+                            );
+                        }
+                        return Err(at(&path)(err));
+                    }
+                };
+                let effective_mode = self.widened_dir_mode.unwrap_or_else(|| st.mode());
+                let verified = VerifiedMetadata::from_disk(FileMetadata::directory(
+                    st.mtime_ns(),
+                    effective_mode,
+                ));
+                if !st.is_dir()
+                    || !expected.matches_with_identity(
+                        &verified,
+                        Some(meta::FileIdentity::from_stat(&st)),
+                    )
+                {
+                    drop(to_parent_fd);
+                    self.rollback()?;
+                    return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Present(verified)));
                 }
             }
         }
@@ -2758,14 +2908,25 @@ impl PreparedRename {
                     return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Absent));
                 }
             };
-            let pre_obs = observe_at_stable(parent_fd.as_raw_fd(), &leaf, &from_host, 3)
-                .map_err(at(&from_host))?;
-            let Observation::Present(pre_verified) = pre_obs else {
-                return Ok(RenameOutcome::DivergedFrom(ObservedEntry::from_observation(
-                    pre_obs,
-                )));
+            let pre_obs =
+                observe_at_stable_with_stat(parent_fd.as_raw_fd(), &leaf, &from_host, 3)
+                    .map_err(at(&from_host))?;
+            let (pre_verified, pre_stat) = match pre_obs {
+                StableStatObservation::Present(v, stat) => (v, stat),
+                StableStatObservation::Absent => {
+                    return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Absent));
+                }
+                StableStatObservation::Unreadable | StableStatObservation::ConcurrentlyMutated => {
+                    return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Unreadable));
+                }
             };
-            if !expected.matches(&pre_verified) {
+            if !expected.matches_with_identity(
+                &pre_verified,
+                Some(meta::FileIdentity {
+                    dev: pre_stat.dev,
+                    ino: pre_stat.ino,
+                }),
+            ) {
                 return Ok(RenameOutcome::DivergedFrom(ObservedEntry::Present(
                     pre_verified,
                 )));
@@ -4579,6 +4740,186 @@ mod tests {
             assert!(!db_f_called);
             assert!(!from_host.exists());
             assert_eq!(fs::read(&to_host).unwrap(), b"ren-same-999");
+        }
+    }
+
+    #[test]
+    fn dir_exact_rejects_substituted_dir_with_same_mode_across_remove_and_replace() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        // Helper to swap an empty directory at `path` with a brand-new directory
+        // having the exact same permissions (0o755) but a different inode.
+        let swap_same_mode_dir = |dir: &Path, aside: &Path| {
+            let old_md = fs::symlink_metadata(dir).unwrap();
+            fs::rename(dir, aside).unwrap();
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, Permissions::from_mode(old_md.mode() & 0o7777)).unwrap();
+            let new_md = fs::symlink_metadata(dir).unwrap();
+            assert_ne!(
+                (old_md.dev(), old_md.ino()),
+                (new_md.dev(), new_md.ino()),
+                "replacement directory must have a distinct inode"
+            );
+            (old_md, new_md)
+        };
+
+        // 1. Remove: prepare + between-prepare-and-apply substitution both diverge
+        //    and preserve the replacement directory untouched.
+        {
+            let rel = CanonicalPath::parse("/rm_dir").unwrap();
+            let dir = root.join("rm_dir");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+            let orig_md = fs::symlink_metadata(&dir).unwrap();
+            let expected = ExpectedEntry::DirExact {
+                mode: orig_md.mode(),
+                dev: orig_md.dev(),
+                ino: orig_md.ino(),
+            };
+
+            // Prepare while original dir is in place, then swap before apply().
+            let TxOutcome::Ready(prepared) = PreparedMutation::prepare(
+                &target_in(&root, &rel),
+                Mutation::Remove {
+                    expected: expected.clone(),
+                },
+                DisplacedDisposition::DisposableTrash,
+            )
+            .unwrap() else {
+                panic!("expected Ready before swap");
+            };
+            let (_, repl_md) = swap_same_mode_dir(&dir, &base.path().join("rm_aside_1"));
+            assert!(
+                matches!(prepared.apply(None).unwrap(), TxOutcome::Diverged(_)),
+                "Remove(DirExact) must diverge when directory inode changed between prepare and apply"
+            );
+            let live_md = fs::symlink_metadata(&dir).unwrap();
+            assert_eq!((live_md.dev(), live_md.ino()), (repl_md.dev(), repl_md.ino()));
+
+            // Also rejected upfront in prepare().
+            assert!(
+                matches!(
+                    PreparedMutation::prepare(
+                        &target_in(&root, &rel),
+                        Mutation::Remove { expected },
+                        DisplacedDisposition::DisposableTrash,
+                    )
+                    .unwrap(),
+                    TxOutcome::Diverged(_)
+                ),
+                "Remove(DirExact) must diverge in prepare() on substituted directory"
+            );
+
+            // Matching exact identity succeeds.
+            let TxOutcome::Ready(v) = PreparedMutation::execute(
+                &target_in(&root, &rel),
+                Mutation::Remove {
+                    expected: ExpectedEntry::DirExact {
+                        mode: repl_md.mode(),
+                        dev: repl_md.dev(),
+                        ino: repl_md.ino(),
+                    },
+                },
+                DisplacedDisposition::DisposableTrash,
+                None,
+            )
+            .unwrap() else {
+                panic!("Remove(DirExact) with matching identity must succeed");
+            };
+            v.commit_with(|_, _| Ok::<_, ()>(()))
+                .unwrap()
+                .unwrap_committed()
+                .0
+                .reclaim()
+                .unwrap();
+            assert!(!dir.exists());
+        }
+
+        // 2. Replace (Dir -> File): between-prepare-and-apply substitution diverges
+        //    in validate() and rolls the replacement directory back intact.
+        {
+            let rel = CanonicalPath::parse("/rep_dir").unwrap();
+            let dir = root.join("rep_dir");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+            let orig_md = fs::symlink_metadata(&dir).unwrap();
+            let expected = ExpectedEntry::DirExact {
+                mode: orig_md.mode(),
+                dev: orig_md.dev(),
+                ino: orig_md.ino(),
+            };
+            let body = b"replacement-file";
+            let file_meta = RegularFileMetadata::new(
+                body.len() as u64,
+                1_700_000_000_000,
+                0o100644,
+                hash_bytes(body),
+            );
+
+            let TxOutcome::Ready(prepared) = PreparedMutation::prepare(
+                &target_in(&root, &rel),
+                Mutation::Replace {
+                    expected,
+                    new: PreparedEntry::File(FileSource::Bytes(body), file_meta),
+                },
+                DisplacedDisposition::DisposableTrash,
+            )
+            .unwrap() else {
+                panic!("expected Ready before swap");
+            };
+            let (_, repl_md) = swap_same_mode_dir(&dir, &base.path().join("rep_aside_1"));
+            let outcome = match prepared.apply(None).unwrap() {
+                TxOutcome::Ready(applied) => applied.validate().unwrap(),
+                TxOutcome::Diverged(obs) => TxOutcome::Diverged(obs),
+            };
+            assert!(
+                matches!(outcome, TxOutcome::Diverged(_)),
+                "Replace(DirExact -> File) must diverge when directory inode changed between prepare and apply"
+            );
+            let live_md = fs::symlink_metadata(&dir).unwrap();
+            assert!(live_md.is_dir());
+            assert_eq!(
+                (live_md.dev(), live_md.ino()),
+                (repl_md.dev(), repl_md.ino()),
+                "replacement directory must be rolled back untouched"
+            );
+        }
+
+        // 3. Replace (Dir -> Dir metadata update): rejects substituted dir with same mode.
+        {
+            let rel = CanonicalPath::parse("/meta_dir").unwrap();
+            let dir = root.join("meta_dir");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+            let orig_md = fs::symlink_metadata(&dir).unwrap();
+            let expected = ExpectedEntry::DirExact {
+                mode: orig_md.mode(),
+                dev: orig_md.dev(),
+                ino: orig_md.ino(),
+            };
+            let (_, repl_md) = swap_same_mode_dir(&dir, &base.path().join("meta_aside_1"));
+            let new_dir = DirMetadata::new(1_700_000_000_000, 0o040700);
+            assert!(
+                matches!(
+                    PreparedMutation::execute(
+                        &target_in(&root, &rel),
+                        Mutation::Replace {
+                            expected,
+                            new: PreparedEntry::Dir(new_dir),
+                        },
+                        DisplacedDisposition::DisposableTrash,
+                        None,
+                    )
+                    .unwrap(),
+                    TxOutcome::Diverged(_)
+                ),
+                "Replace(DirExact -> Dir) must diverge on substituted directory"
+            );
+            let live_md = fs::symlink_metadata(&dir).unwrap();
+            assert_eq!((live_md.dev(), live_md.ino()), (repl_md.dev(), repl_md.ino()));
+            assert_eq!(live_md.mode() & 0o7777, 0o755);
         }
     }
 }

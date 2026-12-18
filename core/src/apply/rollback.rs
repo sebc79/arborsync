@@ -91,6 +91,9 @@ impl TargetIdentity {
             (EntryKind::Dir, Some(ExpectedEntry::Dir { mode })) => {
                 (st.mode() & 0o7777) == (*mode & 0o7777)
             }
+            (EntryKind::Dir, Some(ExpectedEntry::DirExact { mode, dev, ino })) => {
+                st.dev() == *dev && st.ino() == *ino && (st.mode() & 0o7777) == (*mode & 0o7777)
+            }
             (_, Some(_)) => false,
             (_, None) => true,
         }
@@ -366,7 +369,10 @@ impl TargetIdentity {
                     st.mtime_ns(),
                     effective_mode,
                 ));
-                return Ok(expected.matches(&verified));
+                return Ok(expected.matches_with_identity(
+                    &verified,
+                    Some(meta::FileIdentity::from_stat(&st)),
+                ));
             }
             return Ok(true);
         }
@@ -419,6 +425,9 @@ impl TargetIdentity {
             }
             (EntryKind::Dir, Some(ExpectedEntry::Dir { mode })) => {
                 (md.mode() & 0o7777) == (*mode & 0o7777)
+            }
+            (EntryKind::Dir, Some(ExpectedEntry::DirExact { mode, dev, ino })) => {
+                md.dev() == *dev && md.ino() == *ino && (md.mode() & 0o7777) == (*mode & 0o7777)
             }
             (_, Some(_)) => false,
             (_, None) => true,
@@ -476,7 +485,9 @@ impl TargetIdentity {
     pub(super) fn expected_file_meta(&self) -> Option<FileMetadata> {
         match self.expected.as_ref()? {
             ExpectedEntry::Exact(meta) => Some(meta.clone()),
-            ExpectedEntry::Dir { mode } => Some(FileMetadata::directory(0, *mode)),
+            ExpectedEntry::Dir { mode } | ExpectedEntry::DirExact { mode, .. } => {
+                Some(FileMetadata::directory(0, *mode))
+            }
             ExpectedEntry::ExactNode(_) => None,
         }
     }
@@ -618,7 +629,13 @@ impl TargetIdentity {
                     mtime_ns_from_md(&md),
                     effective_mode,
                 ));
-                return Ok(expected.matches(&verified));
+                return Ok(expected.matches_with_identity(
+                    &verified,
+                    Some(meta::FileIdentity {
+                        dev: md.dev(),
+                        ino: md.ino(),
+                    }),
+                ));
             }
             return Ok(true);
         }

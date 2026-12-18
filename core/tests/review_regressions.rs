@@ -26517,3 +26517,464 @@ fn prepare_root_with_handle_rejects_substituted_root_without_touching_replacemen
     }
 }
 
+/// Round 35 Finding 1 (Critical, E2E):
+/// Substituting a configured checkout pathname with a symlink to an outside
+/// directory while `Slave::open` is running crash recovery MUST fail closed
+/// before activating the replacement (and if the swap completes after open,
+/// any live mutation MUST reject the substituted root), never creating or
+/// modifying any file inside the outside directory.
+#[test]
+fn startup_refuses_substituted_checkout_root_and_does_not_activate_replacement() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP};
+    use arborsync_core::slave::Slave;
+    use arborsync_core::storage::{MutationId, RedbStorage};
+    use arborsync_core::test_support::plant_slave_displaced_dir_v2;
+    use arborsync_core::{FileMetadata, LoadedSlave};
+
+    let s = SyncSandbox::new();
+    let local_src = s.path().join("alice-src");
+    let detached = s.path().join("alice-src-detached");
+    let outside = s.path().join("outside-target");
+    let swap_link = s.path().join("alice-src-symlink-stage");
+    fs::create_dir_all(&local_src).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("sentinel.txt"), b"OUTSIDE_UNTOUCHED").unwrap();
+    symlink(&outside, &swap_link).unwrap();
+
+    // Plant an uncommitted displaced directory with 90 files so startup
+    // conflict rescue runs long enough for the concurrent root swap to land
+    // mid-recovery.
+    let disp_dir = plant_slave_displaced_dir_v2(
+        &local_src,
+        "disp-r35-f1",
+        MutationId::random(),
+        "disp-r35-f1.entry",
+        p("/displaced_dir"),
+        p("/src/displaced_dir"),
+    );
+    for i in 0..90usize {
+        fs::write(
+            disp_dir.join(format!("f{i:03}.txt")),
+            format!("payload-{i:03}"),
+        )
+        .unwrap();
+    }
+
+    let cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &local_src)]);
+    let db_path = s.slave_db("dev-alice");
+    let store = RedbStorage::open(&db_path).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let local_bg = local_src.clone();
+    let detached_bg = detached.clone();
+    let swap_link_bg = swap_link.clone();
+    let conflicts_dir = local_src.join(RESERVED_CONFLICTS);
+
+    let swapper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+            if let Ok(mut rd) = fs::read_dir(&conflicts_dir) {
+                if rd.next().is_some() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        fs::rename(&local_bg, &detached_bg).unwrap();
+        fs::rename(&swap_link_bg, &local_bg).unwrap();
+    });
+
+    let open_res = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store);
+    stop.store(true, Ordering::Release);
+    swapper.join().unwrap();
+
+    match open_res {
+        Err(_) => {
+            // Expected fast path: `verify_configured_matches_handle` rejected
+            // the substituted checkout root before activating `Checkout`.
+        }
+        Ok(mut slave) => {
+            // Even if the swap completed after `Slave::open` finished, the
+            // activated checkout MUST refuse live mutations against the
+            // substituted root.
+            let res = slave.handle(announce(
+                "src",
+                "/src/injected",
+                FileMetadata::directory(1_700_000_000_000, 0o40755),
+                None,
+            ));
+            assert!(
+                res.is_err(),
+                "substituted checkout root must reject inbound mutation"
+            );
+        }
+    }
+
+    // Outside directory must be completely untouched (zero files created or deleted).
+    assert_eq!(
+        fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"OUTSIDE_UNTOUCHED"
+    );
+    assert!(!outside.join("injected").exists());
+    assert!(!outside.join(RESERVED_CONFLICTS).exists());
+    assert!(!outside.join(RESERVED_TMP).exists());
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        1,
+        "outside directory must have zero created or deleted entries"
+    );
+}
+
+/// Round 35 Finding 2 (Critical, E2E):
+/// A file added concurrently inside an uncommitted displaced directory while
+/// `Slave::open` is rescuing its siblings into `.arborsync-conflicts/` MUST
+/// NEVER be silently lost: it is either rescued directly into
+/// `.arborsync-conflicts/` or preserved intact inside `.arborsync-tmp/displaced/`
+/// with its durable `.record` retained so the next `Slave::open` rescues it.
+#[test]
+fn slave_conflict_recovery_preserves_file_added_concurrently_during_displaced_dir_rescue() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP};
+    use arborsync_core::slave::Slave;
+    use arborsync_core::storage::{MutationId, RedbStorage};
+    use arborsync_core::test_support::plant_slave_displaced_dir_v2;
+    use arborsync_core::LoadedSlave;
+
+    const INITIAL_FILES: usize = 120;
+    const LATE_BYTES: &[u8] = b"DO_NOT_LOSE_ME";
+
+    let s = SyncSandbox::new();
+    let local_src = s.path().join("alice-src");
+    fs::create_dir_all(&local_src).unwrap();
+
+    let disp_dir = plant_slave_displaced_dir_v2(
+        &local_src,
+        "disp-r35-f2",
+        MutationId::random(),
+        "disp-r35-f2.entry",
+        p("/dir"),
+        p("/src/dir"),
+    );
+    for i in 0..INITIAL_FILES {
+        fs::write(
+            disp_dir.join(format!("f{i:03}.txt")),
+            format!("orig-payload-{i:03}"),
+        )
+        .unwrap();
+    }
+
+    let cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &local_src)]);
+    let db_path = s.slave_db("dev-alice");
+    let store = RedbStorage::open(&db_path).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let conflicts_dir = local_src.join(RESERVED_CONFLICTS);
+    let late_path = disp_dir.join("late_arrival.txt");
+
+    let writer = std::thread::spawn(move || -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+            if let Ok(mut rd) = fs::read_dir(&conflicts_dir) {
+                if rd.next().is_some() {
+                    return fs::write(&late_path, LATE_BYTES).is_ok();
+                }
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    });
+
+    let _slave1 = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store.clone()).unwrap();
+    stop.store(true, Ordering::Release);
+    let wrote_late = writer.join().unwrap();
+    assert!(
+        wrote_late,
+        "concurrent helper thread must inject late_arrival.txt while displaced dir rescue is active"
+    );
+
+    // All original files must be rescued into `.arborsync-conflicts/`.
+    for i in 0..INITIAL_FILES {
+        let body = format!("orig-payload-{i:03}");
+        let sidecar = conflict_sidecar_path(
+            &local_src,
+            &p(&format!("/src/dir/f{i:03}.txt")),
+            &hash_bytes(body.as_bytes()),
+        );
+        assert_eq!(
+            fs::read(&sidecar).unwrap(),
+            body.as_bytes(),
+            "original displaced file f{i:03}.txt must be rescued"
+        );
+    }
+
+    // The late arrival MUST NOT be lost: either already rescued as a sidecar
+    // or preserved inside `.arborsync-tmp/displaced/` with its `.record` intact.
+    let late_sidecar = conflict_sidecar_path(
+        &local_src,
+        &p("/src/dir/late_arrival.txt"),
+        &hash_bytes(LATE_BYTES),
+    );
+    let late_in_displaced = disp_dir.join("late_arrival.txt");
+    let record_path = local_src
+        .join(RESERVED_TMP)
+        .join("displaced")
+        .join("disp-r35-f2.record");
+
+    if late_sidecar.exists() {
+        assert_eq!(fs::read(&late_sidecar).unwrap(), LATE_BYTES);
+    } else {
+        assert_eq!(
+            fs::read(&late_in_displaced).unwrap(),
+            LATE_BYTES,
+            "unrescued late_arrival.txt must remain intact inside displaced/"
+        );
+        assert!(
+            record_path.exists(),
+            "durable .record must be retained whenever displaced/ retains unrescued files"
+        );
+
+        // Reopening Slave::open must rescue the retained late_arrival.txt and
+        // clean up `.arborsync-tmp/`.
+        let _slave2 = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store).unwrap();
+        assert_eq!(
+            fs::read(&late_sidecar).unwrap(),
+            LATE_BYTES,
+            "second Slave::open must rescue retained late_arrival.txt into .arborsync-conflicts/"
+        );
+        assert!(
+            !local_src.join(RESERVED_TMP).exists(),
+            ".arborsync-tmp must be cleanly removed once all displaced entries are rescued"
+        );
+    }
+}
+
+/// Round 35 Finding 3 (High, E2E):
+/// Restore MUST validate every existing central directory's `(dev, ino)` and
+/// permission bits unconditionally BEFORE deleting any descendants, and MUST
+/// reject an obsolete directory whose mode changed (`0o755 -> 0o700`) or that
+/// was replaced by a different directory inode with identical `0o755` mode,
+/// without deleting children or sealing the epoch.
+#[test]
+fn restore_rejects_obsolete_dir_mode_change_before_deleting_child_and_rejects_substituted_dir() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::RestoreSession;
+    use arborsync_core::storage::RedbStorage;
+
+    // Variant A: obsolete 0o755 directory `/src/old` containing `/src/old/child.txt`
+    // is chmodded to `0o700` after `collect()`. Restore must fail BEFORE deleting
+    // `/src/old/child.txt` and must not seal the epoch.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src/old")).unwrap();
+        fs::set_permissions(central.join("src/old"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(central.join("src/old/child.txt"), b"keep-me").unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.txt"), b"from-source").unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index-a.redb")).unwrap();
+        let prefix = p("/src");
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        fs::set_permissions(central.join("src/old"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("restore must reject obsolete directory whose mode changed 0o755 -> 0o700");
+        let _ = err;
+        assert_eq!(
+            fs::read(central.join("src/old/child.txt")).unwrap(),
+            b"keep-me",
+            "child file inside diverged obsolete directory must NOT be deleted"
+        );
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "diverged restore must NOT seal an epoch"
+        );
+    }
+
+    // Variant B: obsolete empty 0o755 directory `/src/old` is moved aside and
+    // replaced by a brand-new `0o755` directory (different inode, identical mode).
+    // Restore must reject it, leave the replacement directory intact (same new inode),
+    // and not seal the epoch.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src/old")).unwrap();
+        fs::set_permissions(central.join("src/old"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.txt"), b"from-source").unwrap();
+
+        let orig_md = fs::symlink_metadata(central.join("src/old")).unwrap();
+        let store = RedbStorage::open(&tmp.path().join("index-b.redb")).unwrap();
+        let prefix = p("/src");
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        let aside = tmp.path().join("old-aside");
+        fs::rename(central.join("src/old"), &aside).unwrap();
+        fs::create_dir(central.join("src/old")).unwrap();
+        fs::set_permissions(central.join("src/old"), fs::Permissions::from_mode(0o755)).unwrap();
+        let repl_md = fs::symlink_metadata(central.join("src/old")).unwrap();
+        assert_ne!(
+            (orig_md.dev(), orig_md.ino()),
+            (repl_md.dev(), repl_md.ino()),
+            "replacement directory must have a distinct inode"
+        );
+
+        let err = session
+            .execute(&store)
+            .expect_err("restore must reject substituted empty directory even with identical 0o755 mode");
+        let _ = err;
+        let live_md = fs::symlink_metadata(central.join("src/old"))
+            .expect("replacement directory must remain on disk");
+        assert!(live_md.is_dir());
+        assert_eq!(
+            (live_md.dev(), live_md.ino()),
+            (repl_md.dev(), repl_md.ino()),
+            "replacement directory inode must remain untouched"
+        );
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "diverged restore must NOT seal an epoch"
+        );
+    }
+}
+
+/// Round 35 Finding 4 (Medium, E2E):
+/// Startup crash recovery of a wide displaced directory containing 110 sibling
+/// subdirectories (mixing `0o755` writable and `0o555` read-only subdirs, each
+/// holding a file) MUST succeed under a 64-descriptor soft `RLIMIT_NOFILE` cap,
+/// rescuing all 110 files into `.arborsync-conflicts/` and removing `displaced/`.
+#[test]
+fn slave_crash_recovery_of_110_wide_displaced_subdirs_succeeds_under_64_fd_soft_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    use arborsync_core::path::RESERVED_TMP;
+    use arborsync_core::slave::Slave;
+    use arborsync_core::storage::{MutationId, RedbStorage};
+    use arborsync_core::test_support::plant_slave_displaced_dir_v2;
+    use arborsync_core::LoadedSlave;
+
+    const CHILD_ENV: &str = "ARBORSYNC_TEST_SLAVE_110_WIDE_DISPLACED_RLIMIT_64";
+    const SUBDIRS: usize = 110;
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) },
+            0,
+            "getrlimit(RLIMIT_NOFILE) failed"
+        );
+        assert!(
+            rlim.rlim_cur <= 64,
+            "expected child soft RLIMIT_NOFILE <= 64, got {}",
+            rlim.rlim_cur
+        );
+
+        let s = SyncSandbox::new();
+        let local_src = s.path().join("alice-src");
+        fs::create_dir_all(&local_src).unwrap();
+
+        let disp_dir = plant_slave_displaced_dir_v2(
+            &local_src,
+            "disp-r35-f4",
+            MutationId::random(),
+            "disp-r35-f4.entry",
+            p("/wide"),
+            p("/src/wide"),
+        );
+        for i in 0..SUBDIRS {
+            let sub = disp_dir.join(format!("sub_{i:03}"));
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("leaf.txt"), format!("wide-payload-{i:03}")).unwrap();
+            if i % 2 == 1 {
+                fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+            } else {
+                fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let cfg_path = s.write_slave_checkouts("dev-alice", &[("src", "/src", &local_src)]);
+        let store = RedbStorage::open(&s.slave_db("dev-alice")).unwrap();
+        let _slave = Slave::open(LoadedSlave::load(&cfg_path).unwrap(), store).unwrap();
+
+        for i in 0..SUBDIRS {
+            let body = format!("wide-payload-{i:03}");
+            let sidecar = conflict_sidecar_path(
+                &local_src,
+                &p(&format!("/src/wide/sub_{i:03}/leaf.txt")),
+                &hash_bytes(body.as_bytes()),
+            );
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                body.as_bytes(),
+                "file in sibling subdir sub_{i:03} must be rescued under 64-FD limit"
+            );
+        }
+        assert!(
+            !local_src.join(RESERVED_TMP).exists(),
+            ".arborsync-tmp/displaced must be cleanly removed after wide recovery"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "slave_crash_recovery_of_110_wide_displaced_subdirs_succeeds_under_64_fd_soft_limit",
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env(CHILD_ENV, "1");
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut rlim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            rlim.rlim_cur = rlim.rlim_max.min(64);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "110-wide displaced 64-FD child recovery test failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+

@@ -151,40 +151,57 @@ fn require_source_dir(source: &Path) -> Result<(), RestoreError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpectedDirectory {
+    identity: meta::FileIdentity,
+    mode: u32,
+}
+
 /// Verified complete manifest of a restore tree. Private construction ensures
 /// restore planning, pretend, and apply paths can never operate on a partial
 /// walk that silently dropped unreadable directories or files, and requires a
 /// trusted rooted [`meta::RootedFs`] anchored at the pinned [`meta::RootHandle`]
 /// so intermediate symlinks along `prefix` can never be followed before
 /// descriptor-relative confinement begins.
-struct CompleteManifest(BTreeMap<CanonicalPath, FileMetadata>);
+struct CompleteManifest {
+    entries: BTreeMap<CanonicalPath, FileMetadata>,
+    dir_identities: BTreeMap<CanonicalPath, meta::FileIdentity>,
+}
 
 impl CompleteManifest {
+    fn empty() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            dir_identities: BTreeMap::new(),
+        }
+    }
+
     fn collect(
         rooted: meta::RootedFs<'_>,
         prefix: &CanonicalPath,
         allow_missing_prefix: bool,
     ) -> Result<Self, RestoreError> {
-        let mut out = BTreeMap::new();
+        let mut entries = BTreeMap::new();
+        let mut dir_identities = BTreeMap::new();
         let host = rooted.display_path(prefix)?;
-        let root_meta = match rooted.observe_complete(prefix) {
-            Ok(meta::CompleteObservation::Present(v)) => v.into_inner(),
-            Ok(meta::CompleteObservation::Absent) if allow_missing_prefix => {
-                return Ok(Self(out));
+        let (root_meta, root_identity) = match rooted.observe_complete_with_identity(prefix) {
+            Ok((meta::CompleteObservation::Present(v), id)) => (v.into_inner(), id),
+            Ok((meta::CompleteObservation::Absent, _)) if allow_missing_prefix => {
+                return Ok(Self::empty());
             }
-            Ok(meta::CompleteObservation::Absent) => {
+            Ok((meta::CompleteObservation::Absent, _)) => {
                 return Err(io_at(
                     &host,
                     io::Error::new(io::ErrorKind::NotFound, "restore source missing"),
                 ));
             }
-            Ok(meta::CompleteObservation::Unreadable) => {
+            Ok((meta::CompleteObservation::Unreadable, _)) => {
                 return Err(io_at(
                     &host,
                     io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
                 ));
             }
-            Ok(meta::CompleteObservation::Obstructed(anc)) => {
+            Ok((meta::CompleteObservation::Obstructed(anc), _)) => {
                 let anc_host = rooted.display_path(&anc)?;
                 return Err(io_at(
                     &anc_host,
@@ -194,7 +211,7 @@ impl CompleteManifest {
                     ),
                 ));
             }
-            Ok(meta::CompleteObservation::Special) => {
+            Ok((meta::CompleteObservation::Special, _)) => {
                 if !allow_missing_prefix {
                     return Err(RestoreError::SourceNotDirectory(host));
                 }
@@ -210,7 +227,11 @@ impl CompleteManifest {
             Err(meta::RootedFsError::Path(err)) => return Err(RestoreError::from(err)),
         };
         let is_dir = root_meta.is_dir();
-        out.insert(prefix.clone(), root_meta);
+        if is_dir {
+            let id = root_identity.expect("Present directory observation always has FileIdentity");
+            dir_identities.insert(prefix.clone(), id);
+        }
+        entries.insert(prefix.clone(), root_meta);
         if is_dir {
             crate::crawl::walk_children(
                 rooted,
@@ -222,76 +243,102 @@ impl CompleteManifest {
                 RestoreError::from,
                 |child| {
                     let child_host = rooted.display_path(&child)?;
-                    let meta = match rooted.observe_complete(&child) {
-                        Ok(meta::CompleteObservation::Present(v)) => v.into_inner(),
-                        Ok(meta::CompleteObservation::Special) => return Ok(false),
-                        Ok(meta::CompleteObservation::Unreadable) => {
-                            return Err(io_at(
-                                &child_host,
-                                io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    "permission denied",
-                                ),
-                            ));
-                        }
-                        Ok(meta::CompleteObservation::Absent) => {
-                            return Err(io_at(
-                                &child_host,
-                                io::Error::new(
-                                    io::ErrorKind::NotFound,
-                                    "entry vanished during restore manifest collection",
-                                ),
-                            ));
-                        }
-                        Ok(meta::CompleteObservation::Obstructed(anc)) => {
-                            let anc_host = rooted.display_path(&anc)?;
-                            return Err(io_at(
-                                &anc_host,
-                                io::Error::new(
-                                    io::ErrorKind::NotADirectory,
-                                    format!(
-                                        "entry obstructed at {} during restore manifest collection",
-                                        anc.as_str()
+                    let (meta, child_identity) =
+                        match rooted.observe_complete_with_identity(&child) {
+                            Ok((meta::CompleteObservation::Present(v), id)) => {
+                                (v.into_inner(), id)
+                            }
+                            Ok((meta::CompleteObservation::Special, _)) => return Ok(false),
+                            Ok((meta::CompleteObservation::Unreadable, _)) => {
+                                return Err(io_at(
+                                    &child_host,
+                                    io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        "permission denied",
                                     ),
-                                ),
-                            ));
-                        }
-                        Err(meta::RootedFsError::Io { path, source }) => {
-                            return Err(io_at(&path, source));
-                        }
-                        Err(meta::RootedFsError::Path(err)) => return Err(RestoreError::from(err)),
-                    };
+                                ));
+                            }
+                            Ok((meta::CompleteObservation::Absent, _)) => {
+                                return Err(io_at(
+                                    &child_host,
+                                    io::Error::new(
+                                        io::ErrorKind::NotFound,
+                                        "entry vanished during restore manifest collection",
+                                    ),
+                                ));
+                            }
+                            Ok((meta::CompleteObservation::Obstructed(anc), _)) => {
+                                let anc_host = rooted.display_path(&anc)?;
+                                return Err(io_at(
+                                    &anc_host,
+                                    io::Error::new(
+                                        io::ErrorKind::NotADirectory,
+                                        format!(
+                                            "entry obstructed at {} during restore manifest collection",
+                                            anc.as_str()
+                                        ),
+                                    ),
+                                ));
+                            }
+                            Err(meta::RootedFsError::Io { path, source }) => {
+                                return Err(io_at(&path, source));
+                            }
+                            Err(meta::RootedFsError::Path(err)) => {
+                                return Err(RestoreError::from(err));
+                            }
+                        };
                     let descend = meta.is_dir();
-                    out.insert(child, meta);
+                    if descend {
+                        let id = child_identity
+                            .expect("Present directory observation always has FileIdentity");
+                        dir_identities.insert(child.clone(), id);
+                    }
+                    entries.insert(child, meta);
                     Ok(descend)
                 },
             )?;
         }
-        Ok(Self(out))
+        Ok(Self {
+            entries,
+            dir_identities,
+        })
     }
 
     fn entries(&self) -> &BTreeMap<CanonicalPath, FileMetadata> {
-        &self.0
+        &self.entries
     }
 
     fn get(&self, path: &CanonicalPath) -> Option<&FileMetadata> {
-        self.0.get(path)
+        self.entries.get(path)
+    }
+
+    fn dir_identity(&self, path: &CanonicalPath) -> Option<meta::FileIdentity> {
+        self.dir_identities.get(path).copied()
+    }
+
+    fn expected_dir(&self, path: &CanonicalPath) -> Option<ExpectedDirectory> {
+        let dir = self.entries.get(path)?.as_dir()?;
+        let identity = self.dir_identity(path)?;
+        Some(ExpectedDirectory {
+            identity,
+            mode: dir.mode(),
+        })
     }
 
     fn keys(&self) -> std::collections::btree_map::Keys<'_, CanonicalPath, FileMetadata> {
-        self.0.keys()
+        self.entries.keys()
     }
 
     fn iter(&self) -> std::collections::btree_map::Iter<'_, CanonicalPath, FileMetadata> {
-        self.0.iter()
+        self.entries.iter()
     }
 
     fn contains_key(&self, path: &CanonicalPath) -> bool {
-        self.0.contains_key(path)
+        self.entries.contains_key(path)
     }
 
     fn into_entries(self) -> BTreeMap<CanonicalPath, FileMetadata> {
-        self.0
+        self.entries
     }
 }
 
@@ -730,7 +777,7 @@ impl RestoreContext {
             RestoreDestination::Existing(handle) => {
                 CompleteManifest::collect(meta::RootedFs::at_handle(handle), prefix, true)?
             }
-            RestoreDestination::Missing { .. } => CompleteManifest(BTreeMap::new()),
+            RestoreDestination::Missing { .. } => CompleteManifest::empty(),
         };
 
         Ok(Self {
@@ -1046,7 +1093,10 @@ impl<'a> WidenStack<'a> {
         }
     }
 
-    fn widen_dir(&mut self, dir: &CanonicalPath) -> Result<Option<u32>, RestoreError> {
+    fn widen_dir(
+        &mut self,
+        dir: &CanonicalPath,
+    ) -> Result<Option<(meta::FileIdentity, u32)>, RestoreError> {
         while self.pinned_count >= self.max_pinned {
             self.spill_oldest();
         }
@@ -1061,15 +1111,16 @@ impl<'a> WidenStack<'a> {
                 return Err(io_at(&display, err));
             }
         };
+        let identity = meta::FileIdentity::from_stat(&st);
         self.entries.push(WidenEntry::Pinned {
             fd,
             path: dir.clone(),
-            dev: st.dev(),
-            ino: st.ino(),
+            dev: identity.dev,
+            ino: identity.ino,
             orig_mode,
         });
         self.pinned_count += 1;
-        Ok(Some(orig_mode))
+        Ok(Some((identity, orig_mode)))
     }
 
     fn disarm_top(&mut self, expected_path: &CanonicalPath) {
@@ -1186,40 +1237,66 @@ fn widen_prefix_ancestors(
     Ok(())
 }
 
-fn widen_existing_central_dir(
+fn validate_and_prepare_central_dir(
+    central_handle: &meta::RootHandle,
     widen_stack: &mut WidenStack<'_>,
+    path: &CanonicalPath,
+    expected: ExpectedDirectory,
+    need_write: bool,
+) -> Result<(u32, bool), RestoreError> {
+    let central_fs = meta::RootedFs::at_handle(central_handle);
+    let host = central_fs.display_path(path)?;
+    let expected_mode = expected.mode & 0o7777;
+    match central_fs.inspect_target(path)? {
+        meta::TargetState::Present(st)
+            if st.is_dir()
+                && st.dev() == expected.identity.dev
+                && st.ino() == expected.identity.ino
+                && (st.mode() & 0o7777) == expected_mode => {}
+        _ => {
+            return Err(io_at(
+                &host,
+                io::Error::other(format!(
+                    "restore destination directory diverged at {}",
+                    path.as_str()
+                )),
+            ));
+        }
+    }
+    if need_write && (expected_mode & 0o700) != 0o700 {
+        match widen_stack.widen_dir(path)? {
+            Some((widened_id, orig_mode))
+                if widened_id == expected.identity && (orig_mode & 0o7777) == expected_mode =>
+            {
+                Ok(((expected_mode | 0o700) | meta::DIR_TYPE_BIT, true))
+            }
+            _ => Err(io_at(
+                &host,
+                io::Error::other(format!(
+                    "restore destination directory diverged while widening at {}",
+                    path.as_str()
+                )),
+            )),
+        }
+    } else {
+        Ok((expected.mode, false))
+    }
+}
+
+fn inspect_created_dir_identity(
     central_fs: meta::RootedFs<'_>,
     path: &CanonicalPath,
-    existing_dir: meta::DirMetadata,
-) -> Result<(u32, bool), RestoreError> {
-    let expected_mode = existing_dir.mode() & 0o7777;
-    if (expected_mode & 0o700) == 0o700 {
-        return Ok((existing_dir.mode(), false));
-    }
-    match widen_stack.widen_dir(path)? {
-        Some(orig_mode) if (orig_mode & 0o7777) == expected_mode => {
-            Ok((existing_dir.with_mode(expected_mode | 0o700).mode(), true))
-        }
-        Some(orig_mode) => {
-            let host = central_fs.display_path(path)?;
-            Err(io_at(
-                &host,
-                io::Error::other(format!(
-                    "restore destination directory mode diverged at {}: expected {expected_mode:#o}, observed {orig_mode:#o}",
-                    path.as_str()
-                )),
-            ))
-        }
-        None => {
-            let host = central_fs.display_path(path)?;
-            Err(io_at(
-                &host,
-                io::Error::other(format!(
-                    "restore destination directory diverged before widening at {}",
-                    path.as_str()
-                )),
-            ))
-        }
+) -> Result<meta::FileIdentity, RestoreError> {
+    let host = central_fs.display_path(path)?;
+    match central_fs.inspect_target(path)? {
+        meta::TargetState::Present(st) if st.is_dir() => Ok(meta::FileIdentity::from_stat(&st)),
+        _ => Err(io_at(
+            &host,
+            io::Error::other(format!(
+                "newly created restore directory diverged at {}",
+                path.as_str()
+            )),
+        )),
     }
 }
 
@@ -1320,6 +1397,7 @@ enum TraversalFrame {
     FinishSourceDir {
         path: CanonicalPath,
         dir_meta: meta::DirMetadata,
+        dir_identity: meta::FileIdentity,
         current_live_mode: u32,
         widened: bool,
         dir_needs_mutation: bool,
@@ -1330,6 +1408,7 @@ enum TraversalFrame {
     },
     FinishEmptyCentralDir {
         path: CanonicalPath,
+        dir_identity: meta::FileIdentity,
         current_live_mode: u32,
         widened: bool,
         action: EmptyDirFinalAction,
@@ -1410,18 +1489,19 @@ fn apply_disk(
                     || has_direct_child_install
                     || root_tmp_dirty;
 
-                let (current_live_mode, widened) = match central_manifest.get(&path) {
-                    Some(FileMetadata::Dir(existing_dir)) => {
-                        if dir_needs_mutation {
-                            widen_existing_central_dir(
-                                &mut widen_stack,
-                                central_fs,
-                                &path,
-                                *existing_dir,
-                            )?
-                        } else {
-                            (existing_dir.mode(), false)
-                        }
+                let (dir_identity, current_live_mode, widened) = match central_manifest.get(&path) {
+                    Some(FileMetadata::Dir(_)) => {
+                        let expected = central_manifest
+                            .expected_dir(&path)
+                            .expect("existing central directory has recorded FileIdentity");
+                        let (live_mode, widened) = validate_and_prepare_central_dir(
+                            central_handle,
+                            &mut widen_stack,
+                            &path,
+                            expected,
+                            dir_needs_mutation,
+                        )?;
+                        (expected.identity, live_mode, widened)
                     }
                     Some(existing_leaf) => {
                         let writable = dir_meta.with_mode((dir_meta.mode() & 0o7777) | 0o700);
@@ -1434,25 +1514,33 @@ fn apply_disk(
                             },
                             &mut dirty_dirs,
                         )?;
-                        (writable.mode(), false)
+                        let created_id = inspect_created_dir_identity(central_fs, &path)?;
+                        (created_id, writable.mode(), false)
                     }
                     None if path.is_root() => {
                         // `RestoreDestination::Missing::materialize` already created
-                        // the root directory on disk; capture its live mode and widen
-                        // if needed under restrictive umasks.
+                        // the root directory on disk; capture its live identity/mode
+                        // and validate/widen if needed under restrictive umasks.
                         let st = meta::fstat_fd(central_handle.as_raw_fd())
                             .map_err(|err| io_at(central_handle.display_root(), err))?;
-                        let created = meta::DirMetadata::new(st.mtime_ns(), st.mode());
-                        if dir_needs_mutation && (created.mode() & 0o700) != 0o700 {
-                            widen_existing_central_dir(
-                                &mut widen_stack,
-                                central_fs,
-                                &path,
-                                created,
-                            )?
-                        } else {
-                            (created.mode(), false)
+                        if !st.is_dir() {
+                            return Err(io_at(
+                                central_handle.display_root(),
+                                io::Error::from_raw_os_error(libc::ENOTDIR),
+                            ));
                         }
+                        let expected = ExpectedDirectory {
+                            identity: meta::FileIdentity::from_stat(&st),
+                            mode: meta::DirMetadata::new(st.mtime_ns(), st.mode()).mode(),
+                        };
+                        let (live_mode, widened) = validate_and_prepare_central_dir(
+                            central_handle,
+                            &mut widen_stack,
+                            &path,
+                            expected,
+                            dir_needs_mutation,
+                        )?;
+                        (expected.identity, live_mode, widened)
                     }
                     None => {
                         let writable = dir_meta.with_mode((dir_meta.mode() & 0o7777) | 0o700);
@@ -1462,13 +1550,15 @@ fn apply_disk(
                             apply::Mutation::Create(apply::PreparedEntry::Dir(writable)),
                             &mut dirty_dirs,
                         )?;
-                        (writable.mode(), false)
+                        let created_id = inspect_created_dir_identity(central_fs, &path)?;
+                        (created_id, writable.mode(), false)
                     }
                 };
 
                 stack.push(TraversalFrame::FinishSourceDir {
                     path: path.clone(),
                     dir_meta,
+                    dir_identity,
                     current_live_mode,
                     widened,
                     dir_needs_mutation,
@@ -1512,6 +1602,7 @@ fn apply_disk(
             TraversalFrame::FinishSourceDir {
                 path,
                 dir_meta,
+                dir_identity,
                 current_live_mode,
                 widened,
                 dir_needs_mutation,
@@ -1521,8 +1612,10 @@ fn apply_disk(
                         central_fs,
                         &path,
                         apply::Mutation::Replace {
-                            expected: apply::ExpectedEntry::Dir {
+                            expected: apply::ExpectedEntry::DirExact {
                                 mode: current_live_mode,
+                                dev: dir_identity.dev,
+                                ino: dir_identity.ino,
                             },
                             new: apply::PreparedEntry::Dir(dir_meta),
                         },
@@ -1534,16 +1627,20 @@ fn apply_disk(
                 }
             }
             TraversalFrame::EnterEmptyCentralDir { path, action } => {
-                let existing_dir = central_manifest
-                    .get(&path)
-                    .expect("central directory exists in central manifest")
-                    .as_dir()
-                    .expect("EnterEmptyCentralDir only handles central directories");
-                let (current_live_mode, widened) =
-                    widen_existing_central_dir(&mut widen_stack, central_fs, &path, existing_dir)?;
+                let expected = central_manifest
+                    .expected_dir(&path)
+                    .expect("central directory exists in central manifest with FileIdentity");
+                let (current_live_mode, widened) = validate_and_prepare_central_dir(
+                    central_handle,
+                    &mut widen_stack,
+                    &path,
+                    expected,
+                    true,
+                )?;
 
                 stack.push(TraversalFrame::FinishEmptyCentralDir {
                     path: path.clone(),
+                    dir_identity: expected.identity,
                     current_live_mode,
                     widened,
                     action,
@@ -1569,20 +1666,22 @@ fn apply_disk(
             }
             TraversalFrame::FinishEmptyCentralDir {
                 path,
+                dir_identity,
                 current_live_mode,
                 widened,
                 action,
             } => {
+                let expected = apply::ExpectedEntry::DirExact {
+                    mode: current_live_mode,
+                    dev: dir_identity.dev,
+                    ino: dir_identity.ino,
+                };
                 match action {
                     EmptyDirFinalAction::RemoveDir => {
                         execute_conditional(
                             central_fs,
                             &path,
-                            apply::Mutation::Remove {
-                                expected: apply::ExpectedEntry::Dir {
-                                    mode: current_live_mode,
-                                },
-                            },
+                            apply::Mutation::Remove { expected },
                             &mut dirty_dirs,
                         )?;
                     }
@@ -1596,9 +1695,7 @@ fn apply_disk(
                             central_fs,
                             &path,
                             apply::Mutation::Replace {
-                                expected: apply::ExpectedEntry::Dir {
-                                    mode: current_live_mode,
-                                },
+                                expected,
                                 new: entry,
                             },
                             &mut dirty_dirs,
@@ -2585,9 +2682,19 @@ mod tests {
         let handle = meta::RootHandle::open(&central).unwrap();
         {
             let mut stack = WidenStack::new(&handle, 2);
-            for (_, rel) in &dir_paths {
+            for (host, rel) in &dir_paths {
+                let md = fs::symlink_metadata(host).unwrap();
                 let orig = stack.widen_dir(rel).unwrap();
-                assert_eq!(orig, Some(0o555));
+                assert_eq!(
+                    orig,
+                    Some((
+                        meta::FileIdentity {
+                            dev: md.dev(),
+                            ino: md.ino(),
+                        },
+                        0o555,
+                    ))
+                );
                 assert!(
                     stack.pinned_count <= 2,
                     "pinned_count {} exceeded max_pinned 2",

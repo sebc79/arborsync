@@ -2057,21 +2057,40 @@ pub(super) fn observe_at_once_stable(
     )
 }
 
+pub(super) fn observe_at_stable_with_stat(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+    max_retries: usize,
+) -> io::Result<StableStatObservation> {
+    for _ in 0..=max_retries {
+        match observe_at_once_stable_with_stat(parent_fd, leaf, display_path)? {
+            StableStatObservation::Absent => return Ok(StableStatObservation::Absent),
+            StableStatObservation::Unreadable => return Ok(StableStatObservation::Unreadable),
+            StableStatObservation::Present(meta, stat) => {
+                return Ok(StableStatObservation::Present(meta, stat));
+            }
+            StableStatObservation::ConcurrentlyMutated => continue,
+        }
+    }
+    Ok(StableStatObservation::Unreadable)
+}
+
 pub(super) fn observe_at_stable(
     parent_fd: RawFd,
     leaf: &CStr,
     display_path: &Path,
     max_retries: usize,
 ) -> io::Result<Observation> {
-    for _ in 0..=max_retries {
-        match observe_at_once_stable(parent_fd, leaf, display_path)? {
-            StableObservation::Absent => return Ok(Observation::Absent),
-            StableObservation::Unreadable => return Ok(Observation::Unreadable),
-            StableObservation::Present(meta) => return Ok(Observation::Present(meta)),
-            StableObservation::ConcurrentlyMutated => continue,
-        }
-    }
-    Ok(Observation::Unreadable)
+    Ok(
+        match observe_at_stable_with_stat(parent_fd, leaf, display_path, max_retries)? {
+            StableStatObservation::Absent => Observation::Absent,
+            StableStatObservation::Unreadable | StableStatObservation::ConcurrentlyMutated => {
+                Observation::Unreadable
+            }
+            StableStatObservation::Present(meta, _) => Observation::Present(meta),
+        },
+    )
 }
 
 pub(super) fn remove_child_tree_at(

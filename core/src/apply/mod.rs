@@ -125,6 +125,10 @@ pub enum ExpectedEntry {
     /// or removed, so disk validation checks entry kind and permission bits
     /// (plus actual emptiness on destructive removal / type change).
     Dir { mode: u32 },
+    /// Directory pinned to an exact `(dev, ino)` identity and permission bits
+    /// (`mode & 0o7777`). Rejects a directory substituted with a different
+    /// inode even when its permission bits are identical.
+    DirExact { mode: u32, dev: u64, ino: u64 },
 }
 
 impl ExpectedEntry {
@@ -137,7 +141,7 @@ impl ExpectedEntry {
     }
 
     pub fn expects_dir(&self) -> bool {
-        matches!(self, Self::Dir { .. })
+        matches!(self, Self::Dir { .. } | Self::DirExact { .. })
     }
 
     pub fn matches(&self, observed: &VerifiedMetadata) -> bool {
@@ -152,6 +156,24 @@ impl ExpectedEntry {
             Self::Dir { mode } => {
                 observed.is_dir() && (observed.mode() & 0o7777) == (*mode & 0o7777)
             }
+            // `DirExact` requires live `(dev, ino)` verification via
+            // `matches_with_identity`; fail closed if checked without identity.
+            Self::DirExact { .. } => false,
+        }
+    }
+
+    pub(crate) fn matches_with_identity(
+        &self,
+        observed: &VerifiedMetadata,
+        identity: Option<meta::FileIdentity>,
+    ) -> bool {
+        match self {
+            Self::DirExact { mode, dev, ino } => {
+                observed.is_dir()
+                    && (observed.mode() & 0o7777) == (*mode & 0o7777)
+                    && identity == Some(meta::FileIdentity { dev: *dev, ino: *ino })
+            }
+            _ => self.matches(observed),
         }
     }
 }

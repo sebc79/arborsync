@@ -13,8 +13,8 @@ use crate::path::{CanonicalPath, RESERVED_TMP, canonical_to_host, is_reserved_ro
 use crate::storage::MutationId;
 
 use super::filesystem::{
-    MutationParent, StableObservation, WidenParentGuard, chmod_child_nofollow, dir_is_empty_at,
-    is_exists_err, make_child_dir_owner_rwx, observe_at_once_stable, observe_at_stable,
+    MutationParent, StableStatObservation, WidenParentGuard, chmod_child_nofollow, dir_is_empty_at,
+    is_exists_err, make_child_dir_owner_rwx, observe_at_once_stable_with_stat, observe_at_stable,
     open_child_dir_nofollow, open_displaced_dir_fd, open_new_at_nofollow, open_parent_for_mutation,
     open_tmp_dir_fd, read_dir_names_fd, remove_child_tree_at, rename_at_with_dir_widen,
     rename_noreplace_at_with_dir_widen, renameat_fd, sync_dir_fd, unique_tmp_name,
@@ -603,16 +603,24 @@ impl DisplacedEntry {
     }
 
     /// Single-pass verified observation for conditional `Replace`/`Remove`
-    /// validation. Detects concurrent mutation via an external open fd or hard
-    /// link (`nlink > 1`) across the BLAKE3 hash read.
-    pub(super) fn observe_for_validation(&self) -> io::Result<StableObservation> {
-        let obs = observe_at_once_stable(self.dir_fd(), &self.entry_name_c, &self.entry_path)?;
+    /// validation, returning both verified metadata and kernel `StatSnapshot`
+    /// (`dev`, `ino`, etc.). Detects concurrent mutation via an external open
+    /// fd or hard link (`nlink > 1`) across the BLAKE3 hash read.
+    pub(super) fn observe_for_validation(&self) -> io::Result<StableStatObservation> {
+        let obs = observe_at_once_stable_with_stat(self.dir_fd(), &self.entry_name_c, &self.entry_path)?;
         Ok(match obs {
-            StableObservation::Present(meta) => {
+            StableStatObservation::Present(meta, mut stat) => {
                 match self.apply_orig_dir_mode(Observation::Present(meta)) {
-                    Observation::Present(restored) => StableObservation::Present(restored),
-                    Observation::Absent => StableObservation::Absent,
-                    Observation::Unreadable => StableObservation::Unreadable,
+                    Observation::Present(restored) => {
+                        if restored.is_dir() {
+                            if let Some(orig_mode) = self.orig_dir_mode {
+                                stat.mode = orig_mode;
+                            }
+                        }
+                        StableStatObservation::Present(restored, stat)
+                    }
+                    Observation::Absent => StableStatObservation::Absent,
+                    Observation::Unreadable => StableStatObservation::Unreadable,
                 }
             }
             other => other,

@@ -945,13 +945,25 @@ impl<'a> RootedFs<'a> {
         &self,
         path: &CanonicalPath,
     ) -> Result<CompleteObservation, RootedFsError> {
+        self.observe_complete_with_identity(path)
+            .map(|(obs, _)| obs)
+    }
+
+    /// Like [`Self::observe_complete`], additionally returning the exact
+    /// [`FileIdentity`] `(dev, ino)` captured from the same `fstat`/`fstatat`
+    /// snapshot for [`CompleteObservation::Present`].
+    pub fn observe_complete_with_identity(
+        &self,
+        path: &CanonicalPath,
+    ) -> Result<(CompleteObservation, Option<FileIdentity>), RootedFsError> {
         let (relative, host) = self.resolve(path)?;
         let _root_fd = self.ensure_live_root()?;
         match observe_complete_confined_from_fd(self.root, &relative, &host)
             .map_err(|source| RootedFsError::Io { path: host, source })?
         {
-            CompleteObservation::Obstructed(rel_anc) => Ok(CompleteObservation::Obstructed(
-                self.remap_obstructed(rel_anc)?,
+            (CompleteObservation::Obstructed(rel_anc), _) => Ok((
+                CompleteObservation::Obstructed(self.remap_obstructed(rel_anc)?),
+                None,
             )),
             other => Ok(other),
         }
@@ -1108,6 +1120,23 @@ pub(crate) fn is_absent_err(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound
         || err.kind() == io::ErrorKind::NotADirectory
         || err.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+/// Stable POSIX filesystem object identity `(dev, ino)` captured from kernel
+/// `fstat`/`fstatat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl FileIdentity {
+    pub const fn from_stat(st: &EntryStat) -> Self {
+        Self {
+            dev: st.dev(),
+            ino: st.ino(),
+        }
+    }
 }
 
 /// Platform-normalized POSIX `stat` snapshot obtained from `fstatat`, `fstat`,
@@ -1741,16 +1770,21 @@ fn observe_complete_confined_from_fd(
     root: &RootHandle,
     relative: &CanonicalPath,
     display_path: &Path,
-) -> io::Result<CompleteObservation> {
+) -> io::Result<(CompleteObservation, Option<FileIdentity>)> {
     match open_parent_confined_from_fd(root.as_raw_fd(), relative)? {
-        ConfinedParentOutcome::Missing => Ok(CompleteObservation::Absent),
-        ConfinedParentOutcome::Obstructed(rel_anc) => Ok(CompleteObservation::Obstructed(rel_anc)),
-        ConfinedParentOutcome::Unreadable => Ok(CompleteObservation::Unreadable),
+        ConfinedParentOutcome::Missing => Ok((CompleteObservation::Absent, None)),
+        ConfinedParentOutcome::Obstructed(rel_anc) => {
+            Ok((CompleteObservation::Obstructed(rel_anc), None))
+        }
+        ConfinedParentOutcome::Unreadable => Ok((CompleteObservation::Unreadable, None)),
         ConfinedParentOutcome::Root => {
             let st = fstat_fd(root.as_raw_fd())?;
-            Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
-                FileMetadata::directory(st.mtime_ns(), st.mode()),
-            )))
+            Ok((
+                CompleteObservation::Present(VerifiedMetadata::from_disk(
+                    FileMetadata::directory(st.mtime_ns(), st.mode()),
+                )),
+                Some(FileIdentity::from_stat(&st)),
+            ))
         }
         ConfinedParentOutcome::Entry { parent_fd, leaf } => {
             observe_complete_entry_at(parent_fd.as_raw_fd(), &leaf, display_path)
@@ -1762,20 +1796,23 @@ fn observe_complete_entry_at(
     parent_fd: RawFd,
     leaf: &CStr,
     display_path: &Path,
-) -> io::Result<CompleteObservation> {
+) -> io::Result<(CompleteObservation, Option<FileIdentity>)> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
         let st = match fstatat_nofollow(parent_fd, leaf) {
             Ok(st) => st,
-            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+            Err(err) if is_absent_err(&err) => return Ok((CompleteObservation::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
+                return Ok((CompleteObservation::Unreadable, None));
             }
             Err(err) => return Err(err),
         };
         if st.is_dir() {
-            return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
-                FileMetadata::directory(st.mtime_ns(), st.mode()),
-            )));
+            return Ok((
+                CompleteObservation::Present(VerifiedMetadata::from_disk(
+                    FileMetadata::directory(st.mtime_ns(), st.mode()),
+                )),
+                Some(FileIdentity::from_stat(&st)),
+            ));
         }
         if st.is_symlink() {
             let link_mtime_ns = st.mtime_ns();
@@ -1783,9 +1820,11 @@ fn observe_complete_entry_at(
                 Ok(bytes) => {
                     let st_after = match fstatat_nofollow(parent_fd, leaf) {
                         Ok(after) => after,
-                        Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+                        Err(err) if is_absent_err(&err) => {
+                            return Ok((CompleteObservation::Absent, None));
+                        }
                         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                            return Ok(CompleteObservation::Unreadable);
+                            return Ok((CompleteObservation::Unreadable, None));
                         }
                         Err(err) => return Err(err),
                     };
@@ -1803,13 +1842,14 @@ fn observe_complete_entry_at(
                         SYMLINK_MODE,
                         hash_bytes(&bytes),
                     );
-                    return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
-                        meta,
-                    )));
+                    return Ok((
+                        CompleteObservation::Present(VerifiedMetadata::from_disk(meta)),
+                        Some(FileIdentity::from_stat(&st_after)),
+                    ));
                 }
-                Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+                Err(err) if is_absent_err(&err) => return Ok((CompleteObservation::Absent, None)),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    return Ok(CompleteObservation::Unreadable);
+                    return Ok((CompleteObservation::Unreadable, None));
                 }
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
                     if attempt < MAX_COLLECT_RETRIES {
@@ -1824,14 +1864,14 @@ fn observe_complete_entry_at(
         }
         if entry_kind(&st).is_none() {
             log::warn!("skipping special file {}", display_path.display());
-            return Ok(CompleteObservation::Special);
+            return Ok((CompleteObservation::Special, None));
         }
 
         let (mut file, fst_before) = match open_regular_at_nofollow(parent_fd, leaf) {
             Ok(pair) => pair,
-            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+            Err(err) if is_absent_err(&err) => return Ok((CompleteObservation::Absent, None)),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
+                return Ok((CompleteObservation::Unreadable, None));
             }
             Err(err)
                 if err.kind() == io::ErrorKind::InvalidInput
@@ -1852,14 +1892,14 @@ fn observe_complete_entry_at(
         let content_hash = match hash_open_file(&mut file) {
             Ok(hash) => hash,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
+                return Ok((CompleteObservation::Unreadable, None));
             }
             Err(err) => return Err(err),
         };
         let fst_after = match fstat_fd(file.as_raw_fd()) {
             Ok(after) => after,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
+                return Ok((CompleteObservation::Unreadable, None));
             }
             Err(err) => return Err(err),
         };
@@ -1877,9 +1917,10 @@ fn observe_complete_entry_at(
             fst_after.mode(),
             content_hash,
         );
-        return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
-            meta,
-        )));
+        return Ok((
+            CompleteObservation::Present(VerifiedMetadata::from_disk(meta)),
+            Some(FileIdentity::from_stat(&fst_after)),
+        ));
     }
     Err(io::Error::other(
         "exceeded retry bound during complete observation",
