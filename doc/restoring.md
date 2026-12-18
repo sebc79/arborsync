@@ -93,6 +93,7 @@ arborsync restore --config /etc/arborsync/master.toml --source /tmp/good-src --p
 ```
 
 - `--source` is the directory that becomes `--prefix` (`source/foo` → `{prefix}/foo`). Omit `--prefix` to restore `/`.
+- **Fail-closed complete manifests (`CompleteManifest`):** `plan_prefix`, `pretend_lines`, and `restore_prefix` require a private-constructor `CompleteManifest` built through descriptor-relative `RootedFs::read_dir_names` (`DirectoryListing::{Entries(Vec<String>), Missing, Obstructed(CanonicalPath), Unreadable}`) and `RootedFs::observe_complete` (`CompleteObservation::{Present(VerifiedMetadata), Absent, Obstructed(CanonicalPath), Unreadable, Special}`). Any unreadable (e.g. `chmod 000`), obstructed, or vanished directory or file aborts with an error (such as `PermissionDenied`) rather than silently treating an unreadable subtree as empty and computing destructive `RestoreAction::Delete` plans; non-regular special files (FIFOs, sockets, devices) are explicitly classified as `CompleteObservation::Special` and skipped per `spec.md` §6.
 - The command prints the prefix, generation, and copy/replace/delete counts, commits the index in one `commit_leaves_with_dirs` batch, and seals an epoch in `recovery_epochs` so reconnecting slaves are fenced server-side until they converge.
 - If the master is still running, the command fails and tells you to stop the master.
 - If interrupted mid-copy, re-run `arborsync restore` (keeps the same generation) or run `arborsync recover abort --prefix /src` to clear the interrupted mark.
