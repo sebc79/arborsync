@@ -171,7 +171,7 @@ pub fn rename_subtree(
             }
         }
         for (_, new_path, row) in &descendant_last_synced {
-            batch.put_last_synced(ck, new_path, row.node, row.content_hash)?;
+            batch.put_last_synced_row(ck, new_path, row)?;
         }
         Ok(())
     })
@@ -236,17 +236,12 @@ fn apply_leaf(
                 };
                 batch.purge_prefix(ck, change.path)?;
                 if let Some(row) = kept {
-                    batch.put_last_synced(ck, change.path, row.node, row.content_hash)?;
+                    batch.put_last_synced_row(ck, change.path, &row)?;
                 }
             }
             batch.put_meta(ck, change.path, meta)?;
             if change.last_synced == LastSynced::AdoptLeaf {
-                batch.put_last_synced(
-                    ck,
-                    change.path,
-                    file_node(meta),
-                    Some(meta.content_hash()),
-                )?;
+                batch.put_last_synced_meta(ck, change.path, meta)?;
             }
         }
         None if change.last_synced == LastSynced::Keep => {
@@ -449,6 +444,7 @@ fn rows_to_dir_children(
             },
             EntryKind::Dir => DirChild::Directory {
                 name,
+                mode: meta.mode(),
                 node: match computed.get(path) {
                     Some(node) => *node,
                     None => match read {

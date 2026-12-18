@@ -131,7 +131,7 @@ impl MasterError {
     }
 }
 
-pub use crate::rules::{CasDecision, decide_cas};
+pub use crate::rules::{CasDecision, CasMergeDecision, decide_cas, merge_cas};
 
 enum Fanout {
     Announce {
@@ -155,6 +155,7 @@ impl Fanout {
                 path: path.clone(),
                 new: new.clone(),
                 basis: *basis,
+                basis_meta: None,
             },
             Self::Rename {
                 from,
@@ -177,6 +178,7 @@ impl Fanout {
 pub(super) enum WriteAuthority {
     SteadyCas {
         basis: Option<FileNode>,
+        basis_meta: Option<FileMetadata>,
     },
     Recovery {
         epoch_id: EpochId,
@@ -184,9 +186,12 @@ pub(super) enum WriteAuthority {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum IncomingAuthority {
-    SteadyCas(Option<FileNode>),
+    SteadyCas {
+        basis: Option<FileNode>,
+        basis_meta: Option<FileMetadata>,
+    },
     Recovery(EpochId),
 }
 
@@ -194,6 +199,7 @@ struct MasterPendingMeta {
     authority: WriteAuthority,
     origin: Origin,
     previous: Option<FileMetadata>,
+    announced: FileMetadata,
     reply_id: TransferId,
 }
 
@@ -410,13 +416,14 @@ impl Master {
                 path,
                 new,
                 basis,
+                basis_meta,
             } => self.on_announce(
                 peer,
                 transfer_id,
                 checkout_id,
                 path,
                 new,
-                IncomingAuthority::SteadyCas(basis),
+                IncomingAuthority::SteadyCas { basis, basis_meta },
             ),
             ProtocolMessage::Delete {
                 transfer_id,
@@ -428,7 +435,10 @@ impl Master {
                 transfer_id,
                 checkout_id,
                 path,
-                IncomingAuthority::SteadyCas(Some(basis)),
+                IncomingAuthority::SteadyCas {
+                    basis: Some(basis),
+                    basis_meta: None,
+                },
                 false,
             ),
             ProtocolMessage::Rename {
@@ -902,35 +912,56 @@ impl Master {
             slave: session.slave,
             checkout,
         };
+        let announced = new.clone();
+        let mut target = new;
         let mut meta_only_update = false;
         match &authority {
-            WriteAuthority::SteadyCas { basis } => {
-                if let Some(reject) = self.check_cas_replace(
+            WriteAuthority::SteadyCas { basis, basis_meta } => {
+                let (merged, needs_content) = match self.check_cas_merge(
                     transfer_id,
                     &checkout_id,
                     &path,
                     current.as_ref(),
                     *basis,
-                    new.kind(),
+                    basis_meta.as_ref(),
+                    &announced,
                 )? {
-                    return Ok(MasterStep::Reply(Reply::Send(reject)));
+                    Ok(pair) => pair,
+                    Err(reject) => return Ok(MasterStep::Reply(Reply::Send(reject))),
+                };
+                target = merged;
+                if !needs_content && !target.is_dir() {
+                    if current.as_ref() == Some(&target) {
+                        self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
+                        return Ok(MasterStep::Reply(Self::accept_announce_reply(
+                            transfer_id,
+                            checkout_id,
+                            path,
+                            &target,
+                            &announced,
+                        )));
+                    }
+                    let host = canonical_to_host(&self.central_root, &path);
+                    meta_only_update = apply::content_matches(&host, target.content_hash())
+                        .map_err(MasterError::io(&host))?;
                 }
             }
             WriteAuthority::Recovery { .. } => {
-                if current.as_ref() == Some(&new) {
-                    self.invalidate_hash_for_write(&path, new.is_dir());
+                if current.as_ref() == Some(&target) {
+                    self.invalidate_hash_for_write(&path, target.is_dir());
                     return Ok(MasterStep::Reply(Reply::Send(
                         ProtocolMessage::transfer_accepted(
                             transfer_id,
                             checkout_id,
                             path,
-                            Some(file_node(&new)),
+                            Some(file_node(&target)),
                         ),
                     )));
                 }
-                if let Some((size, content_hash)) = new.content() {
+                if let Some((size, content_hash)) = target.content() {
                     if current.as_ref().is_some_and(|live| {
-                        live.kind() == new.kind() && live.content() == Some((size, content_hash))
+                        live.kind() == target.kind()
+                            && live.content() == Some((size, content_hash))
                     }) {
                         let host = canonical_to_host(&self.central_root, &path);
                         meta_only_update = apply::content_matches(&host, content_hash)
@@ -940,18 +971,18 @@ impl Master {
             }
         }
 
-        if meta_only_update || new.is_dir() {
+        if meta_only_update || target.is_dir() {
             self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
             let mutation = if meta_only_update {
-                apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone()))
+                apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(target.clone()))
             } else {
-                let dir_meta = crate::meta::DirMetadata::try_from(new.clone())
+                let dir_meta = crate::meta::DirMetadata::try_from(target.clone())
                     .expect("dir announce has dir metadata");
                 match &authority {
-                    WriteAuthority::SteadyCas { basis: None } => {
+                    WriteAuthority::SteadyCas { basis: None, .. } => {
                         apply::Mutation::Create(apply::PreparedEntry::Dir(dir_meta))
                     }
-                    WriteAuthority::SteadyCas { basis: Some(_) } => apply::Mutation::Replace {
+                    WriteAuthority::SteadyCas { basis: Some(_), .. } => apply::Mutation::Replace {
                         expected: apply::ExpectedEntry::from_meta(
                             current
                                 .as_ref()
@@ -984,32 +1015,30 @@ impl Master {
                 }
             };
             if let Some(committed) = applied {
-                let committed_node = file_node(&new);
                 if let Err(err) = self.commit_applied_write(
                     &origin,
                     &path,
-                    &new,
+                    &target,
                     current.as_ref(),
                     &authority,
                 ) {
                     committed.rollback();
                     return Err(err);
                 }
-                return Ok(MasterStep::Reply(Reply::Send(
-                    ProtocolMessage::transfer_accepted(
-                        transfer_id,
-                        checkout_id,
-                        path,
-                        Some(committed_node),
-                    ),
+                return Ok(MasterStep::Reply(Self::accept_announce_reply(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    &target,
+                    &announced,
                 )));
             }
         }
 
         let host = canonical_to_host(&self.central_root, &path);
-        let skip_live = current.as_ref().is_some_and(|live| live.kind() != new.kind());
-        let want_hash = new.content_hash();
-        let kind = new.kind();
+        let skip_live = current.as_ref().is_some_and(|live| live.kind() != target.kind());
+        let want_hash = target.content_hash();
+        let kind = target.kind();
         self.drop_pending_peer_checkout_path(peer, &checkout_id, &path);
         let pull_id = if !transfer_id.is_none() && self.pending.get(&(peer, transfer_id)).is_none()
         {
@@ -1022,11 +1051,12 @@ impl Master {
             pull_id,
             checkout_id.clone(),
             path.clone(),
-            new,
+            target,
             MasterPendingMeta {
                 authority,
                 origin,
                 previous: current,
+                announced,
                 reply_id: transfer_id,
             },
             Instant::now(),
@@ -1098,7 +1128,7 @@ impl Master {
         }
         let current = self.meta(&path)?;
         let previous = match authority {
-            WriteAuthority::SteadyCas { basis } => {
+            WriteAuthority::SteadyCas { basis, .. } => {
                 if let CasDecision::Reject { current } = decide_cas(current.as_ref(), basis, None) {
                     return Ok(MasterStep::Reply(Reply::Send(
                         ProtocolMessage::transfer_rejected(transfer_id, checkout_id, path, current),
@@ -1366,11 +1396,11 @@ impl Master {
         incoming: IncomingAuthority,
     ) -> Result<WriteAuthority, TransferFailure> {
         match incoming {
-            IncomingAuthority::SteadyCas(basis) => {
+            IncomingAuthority::SteadyCas { basis, basis_meta } => {
                 if let Some(failure) = self.check_steady_write_failure(slave, checkout, &[path]) {
                     return Err(failure);
                 }
-                Ok(WriteAuthority::SteadyCas { basis })
+                Ok(WriteAuthority::SteadyCas { basis, basis_meta })
             }
             IncomingAuthority::Recovery(epoch_id) => {
                 let prefix =
@@ -1388,7 +1418,10 @@ impl Master {
         authority: &WriteAuthority,
     ) -> Result<(), TransferFailure> {
         let incoming = match authority {
-            WriteAuthority::SteadyCas { basis } => IncomingAuthority::SteadyCas(*basis),
+            WriteAuthority::SteadyCas { basis, basis_meta } => IncomingAuthority::SteadyCas {
+                basis: *basis,
+                basis_meta: basis_meta.clone(),
+            },
             WriteAuthority::Recovery { epoch_id, .. } => IncomingAuthority::Recovery(*epoch_id),
         };
         self.authorize_write_failure(slave, checkout, path, incoming)
@@ -1439,28 +1472,66 @@ impl Master {
         Ok((session, checkout))
     }
 
-    fn check_cas_replace(
+    pub(super) fn accept_announce_reply(
+        transfer_id: TransferId,
+        checkout_id: String,
+        path: CanonicalPath,
+        committed: &FileMetadata,
+        announced: &FileMetadata,
+    ) -> Reply {
+        let accepted = ProtocolMessage::transfer_accepted(
+            transfer_id,
+            checkout_id.clone(),
+            path.clone(),
+            Some(file_node(committed)),
+        );
+        if committed != announced {
+            Reply::SendMany(vec![
+                accepted,
+                ProtocolMessage::FileAnnounce {
+                    transfer_id: TransferId::NONE,
+                    checkout_id,
+                    path,
+                    new: committed.clone(),
+                    basis: Some(file_node(announced)),
+                    basis_meta: Some(announced.clone()),
+                },
+            ])
+        } else {
+            Reply::Send(accepted)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_cas_merge(
         &self,
         transfer_id: TransferId,
         checkout_id: &str,
         path: &CanonicalPath,
         current: Option<&FileMetadata>,
         basis: Option<FileNode>,
-        new_kind: EntryKind,
-    ) -> Result<Option<ProtocolMessage>, MasterError> {
-        if let CasDecision::Reject { current } = decide_cas(current, basis, Some(new_kind)) {
-            return Ok(Some(ProtocolMessage::transfer_rejected(
-                transfer_id,
-                checkout_id,
-                path.clone(),
-                current,
-            )));
-        }
+        basis_meta: Option<&FileMetadata>,
+        new: &FileMetadata,
+    ) -> Result<Result<(FileMetadata, bool), ProtocolMessage>, MasterError> {
+        let (merged, needs_content) = match merge_cas(current, basis, basis_meta, new) {
+            CasMergeDecision::Accept {
+                merged,
+                needs_content,
+            } => (merged, needs_content),
+            CasMergeDecision::Reject { current } => {
+                return Ok(Err(ProtocolMessage::transfer_rejected(
+                    transfer_id,
+                    checkout_id,
+                    path.clone(),
+                    current,
+                )));
+            }
+        };
         if current.is_some_and(FileMetadata::is_dir)
-            && new_kind != EntryKind::Dir
+            && !merged.is_dir()
             && self.dir_has_children(path)?
         {
-            return Ok(Some(ProtocolMessage::transfer_rejected(
+            return Ok(Err(ProtocolMessage::transfer_rejected(
                 transfer_id,
                 checkout_id,
                 path.clone(),
@@ -1468,14 +1539,14 @@ impl Master {
             )));
         }
         if self.has_non_dir_ancestor(path)? {
-            return Ok(Some(ProtocolMessage::transfer_rejected(
+            return Ok(Err(ProtocolMessage::transfer_rejected(
                 transfer_id,
                 checkout_id,
                 path.clone(),
                 current.cloned(),
             )));
         }
-        Ok(None)
+        Ok(Ok((merged, needs_content)))
     }
 
     pub(super) fn has_non_dir_ancestor(&self, path: &CanonicalPath) -> Result<bool, MasterError> {
@@ -1586,7 +1657,10 @@ impl Master {
                 origin,
                 path,
                 previous,
-                &WriteAuthority::SteadyCas { basis: None },
+                &WriteAuthority::SteadyCas {
+                    basis: None,
+                    basis_meta: None,
+                },
             ),
             (None, None) => {
                 self.drop_pending_under(path);
@@ -1690,6 +1764,7 @@ mod tests {
         let stale = empty_dir_node();
         let root = dir_node(&[DirChild::Directory {
             name: EntryName::parse("src").unwrap(),
+            mode: 0o040755,
             node: stale,
         }]);
         store

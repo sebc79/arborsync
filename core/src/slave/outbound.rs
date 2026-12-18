@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use crate::hash::{ContentHash, FileNode};
+use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
@@ -74,13 +74,6 @@ fn announce_lock(kind: EntryKind) -> LockKind {
     } else {
         LockKind::Subtree
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DirCasBasis {
-    pub(super) basis: FileNode,
-    pub(super) mode: u32,
-    pub(super) retried: bool,
 }
 
 fn path_segments(path: &CanonicalPath) -> impl Iterator<Item = &str> {
@@ -295,13 +288,12 @@ pub(super) enum ClaimOp {
     },
     Delete {
         root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
+        remaining: HashMap<TransferId, CanonicalPath>,
     },
     Rename {
         id: TransferId,
         from: CanonicalPath,
         to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
     Staged {
         path: CanonicalPath,
@@ -358,7 +350,7 @@ impl LockRequest {
     pub(super) fn delete(
         checkout_id: String,
         root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
+        remaining: HashMap<TransferId, CanonicalPath>,
     ) -> Self {
         Self {
             checkout_id,
@@ -372,7 +364,6 @@ impl LockRequest {
         id: TransferId,
         from: CanonicalPath,
         to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
     ) -> Self {
         Self {
             checkout_id,
@@ -380,12 +371,7 @@ impl LockRequest {
                 (from.clone(), LockKind::Subtree),
                 (to.clone(), LockKind::Subtree),
             ],
-            op: ClaimOp::Rename {
-                id,
-                from,
-                to,
-                from_dir,
-            },
+            op: ClaimOp::Rename { id, from, to },
         }
     }
 
@@ -732,53 +718,6 @@ impl PathLockIndex {
         }
     }
 
-    pub(super) fn record_delete_dir_retry(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        dir_basis: DirCasBasis,
-    ) -> ClaimId {
-        if let Some(claim_id) = self.find_covering_delete(checkout_id, &path) {
-            if let Some(ClaimRecord {
-                op: ClaimOp::Delete { remaining, .. },
-                ..
-            }) = self.claims.get_mut(&claim_id)
-            {
-                remaining.insert(id, (path, Some(dir_basis)));
-                self.transfer_to_claim.insert(id, claim_id);
-                return claim_id;
-            }
-        }
-        let mut remaining = HashMap::with_capacity(1);
-        remaining.insert(id, (path.clone(), Some(dir_basis)));
-        self.acquire_authoritative(LockRequest::delete(
-            checkout_id.to_string(),
-            path,
-            remaining,
-        ))
-    }
-
-    fn find_covering_delete(&self, checkout_id: &str, path: &CanonicalPath) -> Option<ClaimId> {
-        let ck = self.checkouts.get(checkout_id)?;
-        if ck.delete_roots.is_empty() {
-            return None;
-        }
-        if let Some(ids) = ck.delete_roots.get(path) {
-            if let Some(&first) = ids.first() {
-                return Some(first);
-            }
-        }
-        for anc in path.ancestors() {
-            if let Some(ids) = ck.delete_roots.get(&anc) {
-                if let Some(&first) = ids.first() {
-                    return Some(first);
-                }
-            }
-        }
-        None
-    }
-
     pub(super) fn take_outbound_by_transfer_id(&mut self, id: TransferId) -> ResolvedClaim {
         if id.is_none() {
             return ResolvedClaim::None;
@@ -791,7 +730,6 @@ impl PathLockIndex {
             DeleteStep {
                 checkout_id: String,
                 path: CanonicalPath,
-                dir_basis: Option<DirCasBasis>,
                 now_empty: bool,
             },
             Ignore,
@@ -802,12 +740,11 @@ impl PathLockIndex {
                 op: ClaimOp::Delete { remaining, .. },
                 ..
             }) => {
-                if let Some((path, dir_basis)) = remaining.remove(&id) {
+                if let Some(path) = remaining.remove(&id) {
                     self.transfer_to_claim.remove(&id);
                     Action::DeleteStep {
                         checkout_id: checkout_id.clone(),
                         path,
-                        dir_basis,
                         now_empty: remaining.is_empty(),
                     }
                 } else {
@@ -824,17 +761,12 @@ impl PathLockIndex {
             Action::DeleteStep {
                 checkout_id,
                 path,
-                dir_basis,
                 now_empty,
             } => {
                 if now_empty {
                     self.release(claim_id);
                 }
-                ResolvedClaim::Delete {
-                    checkout_id,
-                    path,
-                    dir_basis,
-                }
+                ResolvedClaim::Delete { checkout_id, path }
             }
             Action::Release => match self.release(claim_id) {
                 Some(ReleasedWork {
@@ -844,19 +776,12 @@ impl PathLockIndex {
                 }) => ResolvedClaim::Announce { checkout_id, path },
                 Some(ReleasedWork {
                     checkout_id,
-                    op:
-                        ClaimOp::Rename {
-                            from,
-                            to,
-                            from_dir,
-                            ..
-                        },
+                    op: ClaimOp::Rename { from, to, .. },
                     ..
                 }) => ResolvedClaim::Rename {
                     checkout_id,
                     from,
                     to,
-                    from_dir,
                 },
                 _ => ResolvedClaim::None,
             },
@@ -1145,13 +1070,11 @@ pub(super) enum ResolvedClaim {
     Delete {
         checkout_id: String,
         path: CanonicalPath,
-        dir_basis: Option<DirCasBasis>,
     },
     Rename {
         checkout_id: String,
         from: CanonicalPath,
         to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
 }
 
@@ -1269,7 +1192,7 @@ impl OutboundState {
         &mut self,
         checkout_id: &str,
         root: CanonicalPath,
-        remaining: HashMap<TransferId, (CanonicalPath, Option<DirCasBasis>)>,
+        remaining: HashMap<TransferId, CanonicalPath>,
     ) {
         if !remaining.is_empty() {
             self.locks.acquire_authoritative(LockRequest::delete(
@@ -1280,31 +1203,18 @@ impl OutboundState {
         }
     }
 
-    pub(super) fn record_delete_dir_retry(
-        &mut self,
-        id: TransferId,
-        checkout_id: &str,
-        path: CanonicalPath,
-        dir_basis: DirCasBasis,
-    ) {
-        self.locks
-            .record_delete_dir_retry(id, checkout_id, path, dir_basis);
-    }
-
     pub(super) fn record_rename(
         &mut self,
         id: TransferId,
         checkout_id: &str,
         from: CanonicalPath,
         to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
     ) {
         self.locks.acquire_authoritative(LockRequest::rename(
             checkout_id.to_string(),
             id,
             from,
             to,
-            from_dir,
         ));
     }
 
@@ -1857,7 +1767,7 @@ mod tests {
     fn rename_claim_resolves_on_single_transfer_result() {
         let mut state = OutboundState::new();
         let id = TransferId(7);
-        state.record_rename(id, "src", p("/src/a"), p("/src/b"), None);
+        state.record_rename(id, "src", p("/src/a"), p("/src/b"));
         assert_eq!(state.rename_count(), 1);
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
@@ -1871,7 +1781,6 @@ mod tests {
                 checkout_id: "src".into(),
                 from: p("/src/a"),
                 to: p("/src/b"),
-                from_dir: None,
             }
         );
         assert_eq!(state.rename_count(), 0);
@@ -1887,9 +1796,9 @@ mod tests {
             "src",
             p("/src/d"),
             HashMap::from([
-                (id_a, (p("/src/d/a"), None)),
-                (id_b, (p("/src/d/b"), None)),
-                (id_d, (p("/src/d"), None)),
+                (id_a, p("/src/d/a")),
+                (id_b, p("/src/d/b")),
+                (id_d, p("/src/d")),
             ]),
         );
         assert!(state.is_blocked("src", &p("/src/d/new"), LockKind::Point));
@@ -1899,7 +1808,6 @@ mod tests {
             ResolvedClaim::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/a"),
-                dir_basis: None,
             }
         );
         assert!(
@@ -1912,7 +1820,6 @@ mod tests {
             ResolvedClaim::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/b"),
-                dir_basis: None,
             }
         );
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
@@ -1922,7 +1829,6 @@ mod tests {
             ResolvedClaim::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
-                dir_basis: None,
             }
         );
         assert!(!state.is_blocked("src", &p("/src/d"), LockKind::Point));
@@ -2131,7 +2037,6 @@ mod tests {
                 TransferId(20),
                 p("/src/old"),
                 p("/src/dst"),
-                None,
             )),
             Err(Blocked)
         );
@@ -2146,7 +2051,6 @@ mod tests {
                 TransferId(20),
                 p("/src/old"),
                 p("/src/dst"),
-                None,
             ))
             .expect("rename acquires atomically");
         assert_eq!(index.rename_count(), 1);
@@ -2159,15 +2063,10 @@ mod tests {
         assert_eq!(index.rename_count(), 0);
         assert!(index.is_empty());
 
-        // 3. Multi-TransferId Delete + record_delete_dir_retry attachment and fallback.
-        let basis = DirCasBasis {
-            basis: crate::hash::FileNode::from_bytes([1; 32]),
-            mode: 0o040755,
-            retried: false,
-        };
+        // 3. Multi-TransferId Delete claim.
         let mut rem = HashMap::new();
-        rem.insert(TransferId(30), (p("/src/d/sub"), Some(basis.clone())));
-        rem.insert(TransferId(31), (p("/src/d"), Some(basis.clone())));
+        rem.insert(TransferId(30), p("/src/d/sub"));
+        rem.insert(TransferId(31), p("/src/d"));
         let _del = index
             .acquire(LockRequest::delete("src".into(), p("/src/d"), rem))
             .expect("delete claim");
@@ -2180,45 +2079,14 @@ mod tests {
             ResolvedClaim::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d/sub"),
-                dir_basis: Some(basis.clone()),
             }
         );
-        // Attach retry onto the existing covering /src/d delete claim.
-        let retry_basis = DirCasBasis {
-            retried: true,
-            ..basis.clone()
-        };
-        index.record_delete_dir_retry(TransferId(32), "src", p("/src/d/sub"), retry_basis.clone());
-        index.assert_invariants();
+        assert!(index.conflicts_with("src", &p("/src/d/other"), LockKind::Point));
         assert_eq!(
             index.take_outbound_by_transfer_id(TransferId(31)),
             ResolvedClaim::Delete {
                 checkout_id: "src".into(),
                 path: p("/src/d"),
-                dir_basis: Some(basis.clone()),
-            }
-        );
-        // Still locked while TransferId(32) remains!
-        assert!(index.conflicts_with("src", &p("/src/d/other"), LockKind::Point));
-        assert_eq!(
-            index.take_outbound_by_transfer_id(TransferId(32)),
-            ResolvedClaim::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d/sub"),
-                dir_basis: Some(retry_basis.clone()),
-            }
-        );
-        assert!(index.is_empty());
-
-        // Retry with no covering delete claim creates a fresh Delete claim on that path.
-        index.record_delete_dir_retry(TransferId(33), "src", p("/src/d"), retry_basis.clone());
-        assert!(index.has_structural_cover("src", &p("/src/d/child")));
-        assert_eq!(
-            index.take_outbound_by_transfer_id(TransferId(33)),
-            ResolvedClaim::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d"),
-                dir_basis: Some(retry_basis),
             }
         );
         assert!(index.is_empty());

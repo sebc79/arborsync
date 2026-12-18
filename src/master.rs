@@ -1069,6 +1069,7 @@ mod tests {
                         path: p("/src/hello.txt"),
                         new: old_meta,
                         basis: None,
+                        basis_meta: None,
                     },
                 )
             })
@@ -1106,6 +1107,7 @@ mod tests {
                         path: p("/src/newer.txt"),
                         new: new_meta,
                         basis: None,
+                        basis_meta: None,
                     },
                 )
             })
@@ -1303,6 +1305,7 @@ mod tests {
                     path: p("/src/big"),
                     new: dir.clone(),
                     basis: None,
+                    basis_meta: None,
                 },
             )
             .unwrap();

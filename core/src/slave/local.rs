@@ -10,7 +10,7 @@ use crate::protocol::ProtocolMessage;
 use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
-use super::outbound::{DirCasBasis, DirtyMode, LockKind, StageMode};
+use super::outbound::{DirtyMode, LockKind, StageMode};
 use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -275,6 +275,7 @@ impl Slave {
             return Ok(None);
         }
         let last_synced = self.last_synced(checkout_id, &path)?;
+        let last_synced_meta = self.last_synced_meta(checkout_id, &path)?;
         let is_recovery_push = matches!(
             self.outbound_mode(checkout_id, &path),
             OutboundMode::RecoveryPush(_)
@@ -290,6 +291,7 @@ impl Slave {
             path,
             found,
             last_synced,
+            last_synced_meta,
             dirty,
             claim_id: None,
         }))
@@ -358,6 +360,7 @@ impl Slave {
                         path: row.path,
                         new: row.found,
                         basis: row.last_synced,
+                        basis_meta: row.last_synced_meta,
                     });
                 }
                 OutboundMode::RecoveryPush(epoch_id) => {
@@ -449,13 +452,8 @@ impl Slave {
             let basis = self
                 .last_synced(checkout_id, &entry_path)?
                 .unwrap_or_else(|| file_node(&entry_meta));
-            let dir_basis = entry_meta.is_dir().then_some(DirCasBasis {
-                basis,
-                mode: entry_meta.mode(),
-                retried: false,
-            });
             let transfer_id = self.alloc_transfer_id();
-            remaining.insert(transfer_id, (entry_path.clone(), dir_basis));
+            remaining.insert(transfer_id, entry_path.clone());
             msgs.push(ProtocolMessage::Delete {
                 transfer_id,
                 checkout_id: checkout_id.into(),

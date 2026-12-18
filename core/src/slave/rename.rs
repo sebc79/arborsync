@@ -12,7 +12,7 @@ use crate::path::{
 };
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
-use super::outbound::{DirCasBasis, DirtyMode};
+use super::outbound::DirtyMode;
 use super::recovery::OutboundMode;
 use super::{
     RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, decide_rename, is_reserved,
@@ -129,7 +129,7 @@ impl Slave {
                 if from_indexed.is_some() {
                     self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
                 } else {
-                    self.write_last_synced(&checkout_id, &from, None, None)?;
+                    self.write_last_synced(&checkout_id, &from, None, None, None)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
                 }
                 if to_indexed.as_ref() != Some(&to_new) {
@@ -141,6 +141,7 @@ impl Slave {
                         &to,
                         Some(file_node(&to_new)),
                         Some(to_new.content_hash()),
+                        Some(&to_new),
                     )?;
                     self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
                 }
@@ -152,7 +153,7 @@ impl Slave {
                     let ck = self.checkout(&checkout_id)?.id.clone();
                     self.write_index(&ck, &from, None, index::LastSynced::AdoptLeaf)?;
                 } else {
-                    self.write_last_synced(&checkout_id, &from, None, None)?;
+                    self.write_last_synced(&checkout_id, &from, None, None, None)?;
                     self.invalidate_hash_prefix(&checkout_id, &from);
                 }
                 self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers)
@@ -307,24 +308,9 @@ impl Slave {
         let ck = self.checkout(checkout_id)?.id.clone();
         self.index_ancestors(checkout_id, &to, index::LastSynced::Keep)?;
         self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
-        let from_dir = from_prev.is_dir().then(|| {
-            (
-                DirCasBasis {
-                    basis: from_basis,
-                    mode: from_prev.mode(),
-                    retried: false,
-                },
-                found.clone(),
-            )
-        });
         let transfer_id = self.alloc_transfer_id();
-        self.outbound.record_rename(
-            transfer_id,
-            checkout_id,
-            from.clone(),
-            to.clone(),
-            from_dir,
-        );
+        self.outbound
+            .record_rename(transfer_id, checkout_id, from.clone(), to.clone());
         if from_present {
             self.outbound
                 .mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);

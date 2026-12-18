@@ -151,6 +151,7 @@ impl Master {
                 path,
                 new: meta,
                 basis: None,
+                basis_meta: None,
             }),
             _ => {
                 let base_len = dir_list_fixed_payload_len(&checkout_id, &path, after.as_ref());

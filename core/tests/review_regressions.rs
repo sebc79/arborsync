@@ -1315,6 +1315,7 @@ fn check_mode(mode: u32) {
                 path: p(P),
                 new: file_meta_at(body, MTIME, mode),
                 basis: None,
+                basis_meta: None,
             })
             .unwrap(),
         )
@@ -1371,6 +1372,7 @@ fn raw_non_canonical_wire_announcements_normalize_all_entry_kinds_across_rescan(
             path: p(path),
             new: canonical.clone(),
             basis: None,
+            basis_meta: None,
         })
         .unwrap();
         let canonical_bytes = bincode::serde::encode_to_vec(canonical, cfg).unwrap();

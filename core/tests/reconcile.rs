@@ -33,6 +33,7 @@ fn directory(label: &str, filled: bool) -> DirChild {
     let child = file("inner", 7);
     DirChild::Directory {
         name: name(label),
+        mode: 0o040755,
         node: if filled {
             dir_node(&[child])
         } else {

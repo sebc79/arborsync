@@ -24,6 +24,7 @@ fn ask_alice_for_bytes(master: &mut TestMaster) {
                 path: p("/src/big.bin"),
                 new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
                 basis: None,
+                basis_meta: None,
             },
         )
         .unwrap()
@@ -99,6 +100,7 @@ fn file_announce_cas_accept_is_busy_then_idle() {
                 path: p("/src/hello.txt"),
                 new: FileMetadata::file(hello.len() as u64, MTIME, 0o100644, hash),
                 basis: None,
+                basis_meta: None,
             },
         )
         .unwrap()
@@ -143,6 +145,7 @@ fn stale_basis_file_announce_records_cas_reject() {
                 path: p("/src/hello.txt"),
                 new: previous,
                 basis: None,
+                basis_meta: None,
             },
         )
         .unwrap();
@@ -162,6 +165,7 @@ fn stale_basis_file_announce_records_cas_reject() {
                     0o100644,
                     ContentHash::from_bytes([2; 32]),
                 ))),
+                basis_meta: None,
             },
         )
         .unwrap()
@@ -330,6 +334,7 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
             path: p("/src/big.bin"),
             new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
             basis: None,
+            basis_meta: None,
         })
         .unwrap()
     {

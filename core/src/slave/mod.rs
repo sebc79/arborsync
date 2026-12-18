@@ -28,13 +28,12 @@ use crate::protocol::{
     CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
-use crate::rules::should_retry_dir_mtime_cas;
 use crate::status::{Queues, SlaveStatus, StatusLedger};
-use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
+use crate::storage::{CheckoutId, LastSyncedRow, RedbStorage, RedbStoreError};
 use crate::transfer::{BulkTransfer, SignatureJob};
 use crate::tune::Tune;
 
-use outbound::{ClaimId, DirCasBasis, DirtyMode, OutboundState, ResolvedClaim};
+use outbound::{ClaimId, DirtyMode, OutboundState, ResolvedClaim};
 use recovery::SourceState;
 
 pub use crate::apply::ApplyError;
@@ -48,6 +47,7 @@ struct StagedAnnounce {
     path: CanonicalPath,
     found: FileMetadata,
     last_synced: Option<FileNode>,
+    last_synced_meta: Option<FileMetadata>,
     dirty: bool,
     claim_id: Option<ClaimId>,
 }
@@ -119,8 +119,8 @@ impl SlaveError {
 }
 
 pub use crate::rules::{
-    DeleteAction, RenameAction, ReplicaAction, decide_incoming, decide_master_won_delete,
-    decide_rename,
+    DeleteAction, RenameAction, ReplicaAction, decide_incoming, decide_incoming_with_base,
+    decide_master_won_delete, decide_rename,
 };
 
 struct Checkout {
@@ -746,6 +746,7 @@ impl Slave {
                 path,
                 new,
                 basis,
+                basis_meta: _,
             } => self.on_announce(checkout_id, path, new, basis),
             ProtocolMessage::Delete {
                 transfer_id: _,
@@ -817,6 +818,17 @@ impl Slave {
             .map_err(SlaveError::index)
     }
 
+    pub(super) fn last_synced_meta(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<Option<FileMetadata>, SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        self.store
+            .get_last_synced_meta(&checkout.id, path)
+            .map_err(SlaveError::index)
+    }
+
     fn on_announce(
         &mut self,
         checkout_id: String,
@@ -834,6 +846,7 @@ impl Slave {
         }
         let was_pending_pull = self.remove_pending_pull(&checkout_id, &path);
         let indexed = self.meta(&checkout_id, &path)?;
+        let last_synced_meta = self.last_synced_meta(&checkout_id, &path)?;
         let live_obs = self.observe_live(&checkout_id, &path)?;
         if matches!(live_obs, Observation::Unreadable) && !policy.suppress_sidecar {
             return Err(self.unreadable_err(&checkout_id, &path)?);
@@ -845,7 +858,13 @@ impl Slave {
             basis
         };
         let keep_strict_descendants = new.is_dir();
-        match decide_incoming(current, effective_basis, &new) {
+        match decide_incoming_with_base(
+            current,
+            effective_basis,
+            last_synced_meta.as_ref(),
+            &new,
+            !policy.fenced_follower,
+        ) {
             ReplicaAction::NoopRefresh => {
                 self.drop_pending_checkout_path(&checkout_id, &path);
                 self.outbound
@@ -860,6 +879,7 @@ impl Slave {
                         &path,
                         Some(file_node(&new)),
                         Some(new.content_hash()),
+                        Some(&new),
                     )?;
                     self.invalidate_hash_for_write(&checkout_id, &path, new.is_dir());
                 }
@@ -878,6 +898,12 @@ impl Slave {
                     // fall back to full verified replacement with conflict preservation.
                     self.apply_new(&checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
                 }
+            }
+            ReplicaAction::DeferToLocalContent => {
+                self.outbound
+                    .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                let out = self.pump_outbound_to_pending()?;
+                Ok(SlaveStep::Reply(Reply::Send(out)))
             }
             ReplicaAction::SidecarThenApply => {
                 self.outbound
@@ -977,7 +1003,7 @@ impl Slave {
             let ck = self.checkout(&checkout_id)?.id.clone();
             self.write_index(&ck, &path, None, index::LastSynced::AdoptLeaf)?;
         } else {
-            self.write_last_synced(&checkout_id, &path, None, None)?;
+            self.write_last_synced(&checkout_id, &path, None, None, None)?;
             self.invalidate_hash_prefix(&checkout_id, &path);
         }
         self.clear_convergence_cache(&checkout_id);
@@ -1018,16 +1044,21 @@ impl Slave {
                         checkout_id: claim_ck,
                         from,
                         to,
-                        ..
                     } => {
-                        self.write_last_synced(&claim_ck, &from, None, None)?;
-                        let content = match node {
-                            Some(accepted) => self.meta(&claim_ck, &to)?.and_then(|local| {
-                                (file_node(&local) == accepted).then_some(local.content_hash())
-                            }),
+                        self.write_last_synced(&claim_ck, &from, None, None, None)?;
+                        let matched_local = match node {
+                            Some(accepted) => self
+                                .meta(&claim_ck, &to)?
+                                .filter(|local| file_node(local) == accepted),
                             None => None,
                         };
-                        self.write_last_synced(&claim_ck, &to, node, content)?;
+                        self.write_last_synced(
+                            &claim_ck,
+                            &to,
+                            node,
+                            matched_local.as_ref().map(FileMetadata::content_hash),
+                            matched_local.as_ref(),
+                        )?;
                     }
                     ResolvedClaim::Announce {
                         checkout_id: claim_ck,
@@ -1036,31 +1067,36 @@ impl Slave {
                     | ResolvedClaim::Delete {
                         checkout_id: claim_ck,
                         path: claim_path,
-                        ..
                     } => {
-                        let content = match node {
-                            Some(accepted) => {
-                                self.meta(&claim_ck, &claim_path)?.and_then(|local| {
-                                    (file_node(&local) == accepted)
-                                        .then_some(local.content_hash())
-                                })
-                            }
+                        let matched_local = match node {
+                            Some(accepted) => self
+                                .meta(&claim_ck, &claim_path)?
+                                .filter(|local| file_node(local) == accepted),
                             None => None,
                         };
-                        self.write_last_synced(&claim_ck, &claim_path, node, content)?;
+                        self.write_last_synced(
+                            &claim_ck,
+                            &claim_path,
+                            node,
+                            matched_local.as_ref().map(FileMetadata::content_hash),
+                            matched_local.as_ref(),
+                        )?;
                     }
                     ResolvedClaim::None => {
                         if self.checkouts.contains_key(&checkout_id) {
-                            let content = match node {
-                                Some(accepted) => {
-                                    self.meta(&checkout_id, &path)?.and_then(|local| {
-                                        (file_node(&local) == accepted)
-                                            .then_some(local.content_hash())
-                                    })
-                                }
+                            let matched_local = match node {
+                                Some(accepted) => self
+                                    .meta(&checkout_id, &path)?
+                                    .filter(|local| file_node(local) == accepted),
                                 None => None,
                             };
-                            self.write_last_synced(&checkout_id, &path, node, content)?;
+                            self.write_last_synced(
+                                &checkout_id,
+                                &path,
+                                node,
+                                matched_local.as_ref().map(FileMetadata::content_hash),
+                                matched_local.as_ref(),
+                            )?;
                         }
                     }
                 }
@@ -1075,58 +1111,7 @@ impl Slave {
                 }
                 let mut preserve_recreated = false;
                 match &claim {
-                    ResolvedClaim::Rename {
-                        from,
-                        to,
-                        from_dir,
-                        ..
-                    } => {
-                        if path == *from {
-                            if let Some((prev, to_new)) = from_dir {
-                                if let Some(new_basis) = should_retry_dir_mtime_cas(
-                                    prev.basis,
-                                    prev.mode,
-                                    prev.retried,
-                                    current.as_ref(),
-                                ) {
-                                    let from_host = self.host_for(&checkout_id, from)?;
-                                    let to_host = self.host_for(&checkout_id, to)?;
-                                    let from_gone = meta::probe_presence(&from_host)
-                                        .map_err(SlaveError::io(&from_host))?
-                                        == meta::PathPresence::Gone;
-                                    let to_is_dir = fs::symlink_metadata(&to_host)
-                                        .map(|m| m.file_type().is_dir())
-                                        .unwrap_or(false);
-                                    if from_gone && to_is_dir {
-                                        let retry_id = self.alloc_transfer_id();
-                                        self.outbound.record_rename(
-                                            retry_id,
-                                            &checkout_id,
-                                            from.clone(),
-                                            to.clone(),
-                                            Some((
-                                                DirCasBasis {
-                                                    basis: new_basis,
-                                                    mode: prev.mode,
-                                                    retried: true,
-                                                },
-                                                to_new.clone(),
-                                            )),
-                                        );
-                                        let mut msgs = vec![ProtocolMessage::Rename {
-                                            transfer_id: retry_id,
-                                            checkout_id,
-                                            from: from.clone(),
-                                            to: to.clone(),
-                                            from_basis: new_basis,
-                                            to_new: to_new.clone(),
-                                        }];
-                                        msgs.extend(self.pump_outbound_to_pending()?);
-                                        return Ok(SlaveStep::Reply(Reply::Send(msgs)));
-                                    }
-                                }
-                            }
-                        }
+                    ResolvedClaim::Rename { from, to, .. } => {
                         match self.undo_rename_disk(&checkout_id, from, to) {
                             Ok(true) => {
                                 let moved = self.meta(&checkout_id, to)?;
@@ -1185,38 +1170,7 @@ impl Slave {
                             }
                         }
                     }
-                    ResolvedClaim::Delete { dir_basis, .. } => {
-                        if let Some(prev) = dir_basis {
-                            if let Some(new_basis) = should_retry_dir_mtime_cas(
-                                prev.basis,
-                                prev.mode,
-                                prev.retried,
-                                current.as_ref(),
-                            ) {
-                                let host = self.host_for(&checkout_id, &path)?;
-                                if !meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                                    let retry_id = self.alloc_transfer_id();
-                                    self.outbound.record_delete_dir_retry(
-                                        retry_id,
-                                        &checkout_id,
-                                        path.clone(),
-                                        DirCasBasis {
-                                            basis: new_basis,
-                                            mode: prev.mode,
-                                            retried: true,
-                                        },
-                                    );
-                                    let mut msgs = vec![ProtocolMessage::Delete {
-                                        transfer_id: retry_id,
-                                        checkout_id,
-                                        path,
-                                        basis: new_basis,
-                                    }];
-                                    msgs.extend(self.pump_outbound_to_pending()?);
-                                    return Ok(SlaveStep::Reply(Reply::Send(msgs)));
-                                }
-                            }
-                        }
+                    ResolvedClaim::Delete { .. } => {
                         if current.is_none() {
                             let host = self.host_for(&checkout_id, &path)?;
                             if meta::still_present(&host).map_err(SlaveError::io(&host))? {
@@ -1227,7 +1181,7 @@ impl Slave {
                     ResolvedClaim::Announce { .. } | ResolvedClaim::None => {}
                 }
                 if preserve_recreated {
-                    self.write_last_synced(&checkout_id, &path, None, None)?;
+                    self.write_last_synced(&checkout_id, &path, None, None, None)?;
                     self.outbound
                         .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
                     let out = self.pump_outbound_to_pending()?;
@@ -1493,7 +1447,7 @@ impl Slave {
 
     /// Apply metadata in place only if the pinned disk entry still matches the
     /// expected content hash. Returns `Ok(false)` when disk diverged concurrently.
-    fn apply_meta(
+    pub(super) fn apply_meta(
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
@@ -1677,11 +1631,20 @@ impl Slave {
         path: &CanonicalPath,
         node: Option<FileNode>,
         content_hash: Option<ContentHash>,
+        meta: Option<&FileMetadata>,
     ) -> Result<(), SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
         self.store
             .write_batch(|batch| match node {
-                Some(node) => batch.put_last_synced(&ck, path, node, content_hash),
+                Some(node) => batch.put_last_synced_row(
+                    &ck,
+                    path,
+                    &LastSyncedRow {
+                        node,
+                        content_hash,
+                        meta: meta.cloned(),
+                    },
+                ),
                 None => batch.del_last_synced(&ck, path),
             })
             .map_err(SlaveError::index)

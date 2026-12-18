@@ -780,6 +780,9 @@ pub fn expected_dir_node(mut entries: Vec<(u8, String, [u8; 32])>) -> DirNode {
         let name_bytes = name.as_bytes();
         buf.extend_from_slice(&(name_bytes.len() as u32).to_be_bytes());
         buf.extend_from_slice(name_bytes);
+        if kind == crate::meta::EntryKind::Dir as u8 {
+            buf.extend_from_slice(&0o040755u32.to_be_bytes());
+        }
         buf.extend_from_slice(&hash);
     }
     DirNode::from_bytes(*blake3::hash(&buf).as_bytes())
@@ -838,6 +841,7 @@ pub fn announce(
         path: p(path),
         new,
         basis,
+        basis_meta: None,
     }
 }
 
@@ -1036,6 +1040,7 @@ pub fn dir_file(entry: &str, meta: &FileMetadata) -> DirChild {
 pub fn dir_child_dir(entry: &str, node: DirNode) -> DirChild {
     DirChild::Directory {
         name: name(entry),
+        mode: 0o040755,
         node,
     }
 }

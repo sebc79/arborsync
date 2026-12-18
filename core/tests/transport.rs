@@ -351,6 +351,7 @@ async fn bulk_survives_select_tick_and_control_survives_cancel(kind: TransportKi
         path: p("/src/pico/obj/c/err.txt"),
         new: FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
         basis: None,
+        basis_meta: None,
     };
     let frame = encode_control(&msg).unwrap();
     let at = frame
@@ -551,6 +552,7 @@ async fn receive_bulk_outcome_oversized_and_valid_delta(kind: TransportKind) {
                 path: p("/src/delta.bin"),
                 new: basis_meta.clone(),
                 basis: None,
+                basis_meta: None,
             },
         )
         .unwrap()
@@ -576,6 +578,7 @@ async fn receive_bulk_outcome_oversized_and_valid_delta(kind: TransportKind) {
                 path: p("/src/delta.bin"),
                 new: next_meta,
                 basis: Some(arborsync_core::merkle::file_node(&basis_meta)),
+                basis_meta: Some(basis_meta.clone()),
             },
         )
         .unwrap()

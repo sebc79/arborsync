@@ -1117,7 +1117,7 @@ impl Outbound {
             ).await;
             let (result, control) = match sent {
                 Ok(FulfillSent::Bulk) => (Ok(()), Vec::new()),
-                Ok(FulfillSent::Control(msg)) => (Ok(()), vec![msg]),
+                Ok(FulfillSent::Control(msg)) => (Ok(()), vec![*msg]),
                 Err(err) => (Err(err), Vec::new()),
             };
             let _ = tx.send(BulkDone { result, key, control });

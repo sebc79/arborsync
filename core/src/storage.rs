@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use redb::{Database, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
 
 use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
@@ -246,6 +247,17 @@ impl RedbStorage {
             .begin_read()?
             .get_last_synced_row(ck, path)?
             .and_then(|row| row.content_hash))
+    }
+
+    pub fn get_last_synced_meta(
+        &self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+    ) -> Result<Option<FileMetadata>, RedbStoreError> {
+        Ok(self
+            .begin_read()?
+            .get_last_synced_row(ck, path)?
+            .and_then(|row| row.meta))
     }
 
     pub fn range_meta(
@@ -798,8 +810,8 @@ impl RedbReadTxn {
             let Ok(name) = EntryName::parse(name_str) else {
                 continue;
             };
-            let (kind, node) = decode_child_value(val.value())?;
-            if visit(DirChild::from_wire(kind, name, node))?.is_break() {
+            let (kind, mode, node) = decode_child_value(val.value())?;
+            if visit(DirChild::from_wire(kind, name, mode, node))?.is_break() {
                 return Ok(());
             }
         }
@@ -984,7 +996,7 @@ impl<'txn> RedbWriteBatch<'txn> {
             let children = self.children_table()?;
             return match children.get(ckey.as_slice())? {
                 Some(guard) => {
-                    let (kind, _) = decode_child_value(guard.value())?;
+                    let (kind, _, _) = decode_child_value(guard.value())?;
                     Ok(Some(kind))
                 }
                 None => Ok(None),
@@ -1016,8 +1028,8 @@ impl<'txn> RedbWriteBatch<'txn> {
             let Some(name) = child_name_from_key(ck, dir, key.value()) else {
                 continue;
             };
-            let (kind, node) = decode_child_value(val.value())?;
-            hash_dir_entry_bytes(&mut hasher, kind, name.as_bytes(), &node);
+            let (kind, mode, node) = decode_child_value(val.value())?;
+            hash_dir_entry_bytes(&mut hasher, kind, name.as_bytes(), mode, &node);
         }
         Ok(DirNode::from_bytes(*hasher.finalize().as_bytes()))
     }
@@ -1031,13 +1043,18 @@ impl<'txn> RedbWriteBatch<'txn> {
         let encoded = encode_meta(meta)?;
         put_row(self.meta_table()?, ck, path, &encoded)?;
         if let Some(ckey) = child_key_for_path(ck, path) {
-            let node = match meta.kind() {
-                EntryKind::File | EntryKind::Symlink => *file_node(meta).as_bytes(),
-                EntryKind::Dir => *get_row_from_table(self.dir_nodes_table()?, ck, path, decode_dir_node)?
-                    .unwrap_or_else(empty_dir_node)
-                    .as_bytes(),
+            let (mode, node) = match meta {
+                FileMetadata::File(_) | FileMetadata::Symlink(_) => {
+                    (0u32, *file_node(meta).as_bytes())
+                }
+                FileMetadata::Dir(dir) => (
+                    dir.mode(),
+                    *get_row_from_table(self.dir_nodes_table()?, ck, path, decode_dir_node)?
+                        .unwrap_or_else(empty_dir_node)
+                        .as_bytes(),
+                ),
             };
-            let val = encode_child_value(meta.kind(), &node);
+            let val = encode_child_value(meta.kind(), mode, &node);
             self.children_table()?
                 .insert(ckey.as_slice(), val.as_slice())?;
         }
@@ -1069,13 +1086,18 @@ impl<'txn> RedbWriteBatch<'txn> {
     ) -> Result<(), RedbStoreError> {
         put_row(self.dir_nodes_table()?, ck, path, node.as_bytes())?;
         if let Some(ckey) = child_key_for_path(ck, path) {
-            let children = self.children_table()?;
-            let is_dir_entry = children
-                .get(ckey.as_slice())?
-                .is_some_and(|v| v.value().first() == Some(&u8::from(EntryKind::Dir)));
-            if is_dir_entry {
-                let val = encode_child_value(EntryKind::Dir, node.as_bytes());
-                children.insert(ckey.as_slice(), val.as_slice())?;
+            let existing_mode = {
+                let children = self.children_table()?;
+                children
+                    .get(ckey.as_slice())?
+                    .and_then(|v| decode_child_value(v.value()).ok())
+                    .filter(|(kind, _, _)| *kind == EntryKind::Dir)
+                    .map(|(_, mode, _)| mode)
+            };
+            if let Some(mode) = existing_mode {
+                let val = encode_child_value(EntryKind::Dir, mode, node.as_bytes());
+                self.children_table()?
+                    .insert(ckey.as_slice(), val.as_slice())?;
             }
         }
         Ok(())
@@ -1088,13 +1110,18 @@ impl<'txn> RedbWriteBatch<'txn> {
     ) -> Result<(), RedbStoreError> {
         remove_key(self.dir_nodes_table()?, ck, path)?;
         if let Some(ckey) = child_key_for_path(ck, path) {
-            let children = self.children_table()?;
-            let is_dir_entry = children
-                .get(ckey.as_slice())?
-                .is_some_and(|v| v.value().first() == Some(&u8::from(EntryKind::Dir)));
-            if is_dir_entry {
-                let val = encode_child_value(EntryKind::Dir, empty_dir_node().as_bytes());
-                children.insert(ckey.as_slice(), val.as_slice())?;
+            let existing_mode = {
+                let children = self.children_table()?;
+                children
+                    .get(ckey.as_slice())?
+                    .and_then(|v| decode_child_value(v.value()).ok())
+                    .filter(|(kind, _, _)| *kind == EntryKind::Dir)
+                    .map(|(_, mode, _)| mode)
+            };
+            if let Some(mode) = existing_mode {
+                let val = encode_child_value(EntryKind::Dir, mode, empty_dir_node().as_bytes());
+                self.children_table()?
+                    .insert(ckey.as_slice(), val.as_slice())?;
             }
         }
         Ok(())
@@ -1115,12 +1142,42 @@ impl<'txn> RedbWriteBatch<'txn> {
         file_node: FileNode,
         content_hash: Option<ContentHash>,
     ) -> Result<(), RedbStoreError> {
-        let value = LastSyncedRow {
-            node: file_node,
-            content_hash,
-        }
-        .encode();
-        put_row(self.last_synced_table()?, ck, path, value.as_slice())
+        self.put_last_synced_row(
+            ck,
+            path,
+            &LastSyncedRow {
+                node: file_node,
+                content_hash,
+                meta: None,
+            },
+        )
+    }
+
+    pub fn put_last_synced_meta(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        meta: &FileMetadata,
+    ) -> Result<(), RedbStoreError> {
+        self.put_last_synced_row(
+            ck,
+            path,
+            &LastSyncedRow {
+                node: file_node(meta),
+                content_hash: Some(meta.content_hash()),
+                meta: Some(meta.clone()),
+            },
+        )
+    }
+
+    pub fn put_last_synced_row(
+        &mut self,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        row: &LastSyncedRow,
+    ) -> Result<(), RedbStoreError> {
+        let encoded = row.encode()?;
+        put_row(self.last_synced_table()?, ck, path, &encoded)
     }
 
     pub fn del_last_synced(
@@ -1275,52 +1332,27 @@ fn decode_dir_node(bytes: &[u8]) -> Result<DirNode, RedbStoreError> {
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastSyncedRow {
     pub node: FileNode,
     pub content_hash: Option<ContentHash>,
-}
-
-struct EncodedLastSynced {
-    buf: [u8; 64],
-    len: usize,
-}
-
-impl EncodedLastSynced {
-    fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
+    pub meta: Option<FileMetadata>,
 }
 
 impl LastSyncedRow {
-    fn encode(self) -> EncodedLastSynced {
-        let mut buf = [0u8; 64];
-        buf[..32].copy_from_slice(self.node.as_bytes());
-        let len = match self.content_hash {
-            Some(hash) => {
-                buf[32..64].copy_from_slice(hash.as_bytes());
-                64
-            }
-            None => 32,
-        };
-        EncodedLastSynced { buf, len }
+    fn encode(&self) -> Result<Vec<u8>, RedbStoreError> {
+        bincode::serde::encode_to_vec(self, bincode::config::standard())
+            .map_err(|err| RedbStoreError::Bincode(err.to_string()))
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, RedbStoreError> {
-        let hash = |slice: &[u8]| -> Result<[u8; 32], RedbStoreError> {
-            slice.try_into().map_err(|_| RedbStoreError::BadHash)
-        };
-        match bytes.len() {
-            32 => Ok(Self {
-                node: FileNode::from_bytes(hash(bytes)?),
-                content_hash: None,
-            }),
-            64 => Ok(Self {
-                node: FileNode::from_bytes(hash(&bytes[..32])?),
-                content_hash: Some(ContentHash::from_bytes(hash(&bytes[32..])?)),
-            }),
-            _ => Err(RedbStoreError::BadHash),
+        let (row, consumed): (Self, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+                .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
+        if consumed != bytes.len() {
+            return Err(RedbStoreError::BadHash);
         }
+        Ok(row)
     }
 }
 
@@ -1474,23 +1506,55 @@ fn child_name_from_key<'a>(ck: &CheckoutId, dir: &CanonicalPath, key: &'a [u8]) 
     std::str::from_utf8(&key[prefix_len..]).ok()
 }
 
-fn encode_child_value(kind: EntryKind, node: &[u8; 32]) -> [u8; 33] {
-    let mut buf = [0u8; 33];
-    buf[0] = u8::from(kind);
-    buf[1..33].copy_from_slice(node);
-    buf
+struct EncodedChildValue {
+    buf: [u8; 37],
+    len: usize,
 }
 
-fn decode_child_value(bytes: &[u8]) -> Result<(EntryKind, [u8; 32]), RedbStoreError> {
-    if bytes.len() != 33 {
+impl EncodedChildValue {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+fn encode_child_value(kind: EntryKind, mode: u32, node: &[u8; 32]) -> EncodedChildValue {
+    let mut buf = [0u8; 37];
+    buf[0] = u8::from(kind);
+    let len = if kind == EntryKind::Dir {
+        buf[1..5].copy_from_slice(&mode.to_be_bytes());
+        buf[5..37].copy_from_slice(node);
+        37
+    } else {
+        buf[1..33].copy_from_slice(node);
+        33
+    };
+    EncodedChildValue { buf, len }
+}
+
+fn decode_child_value(bytes: &[u8]) -> Result<(EntryKind, u32, [u8; 32]), RedbStoreError> {
+    if bytes.is_empty() {
         return Err(RedbStoreError::BadHash);
     }
     let kind = EntryKind::try_from(bytes[0])
         .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-    let node: [u8; 32] = bytes[1..33]
-        .try_into()
-        .map_err(|_| RedbStoreError::BadHash)?;
-    Ok((kind, node))
+    if kind == EntryKind::Dir {
+        if bytes.len() != 37 {
+            return Err(RedbStoreError::BadHash);
+        }
+        let mode = u32::from_be_bytes(bytes[1..5].try_into().map_err(|_| RedbStoreError::BadHash)?);
+        let node: [u8; 32] = bytes[5..37]
+            .try_into()
+            .map_err(|_| RedbStoreError::BadHash)?;
+        Ok((kind, mode, node))
+    } else {
+        if bytes.len() != 33 {
+            return Err(RedbStoreError::BadHash);
+        }
+        let node: [u8; 32] = bytes[1..33]
+            .try_into()
+            .map_err(|_| RedbStoreError::BadHash)?;
+        Ok((kind, 0, node))
+    }
 }
 
 fn table_dir_has_children<R>(

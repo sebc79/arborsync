@@ -44,6 +44,7 @@ fn apply_one(master: &mut Master, path: CanonicalPath, body: &[u8]) {
                 path: path.clone(),
                 new: new.clone(),
                 basis: None,
+                basis_meta: None,
             },
         )
         .unwrap()

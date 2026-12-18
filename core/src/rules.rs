@@ -23,6 +23,128 @@ pub enum CasDecision {
     Reject { current: Option<FileMetadata> },
 }
 
+/// Result of the master's pure three-way content/metadata merge CAS check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CasMergeDecision {
+    /// Accept with the merged metadata. `needs_content` is `true` when `merged`
+    /// has different content or kind than `current`, so master must fetch the
+    /// new bytes (for regular files and symlinks).
+    Accept {
+        merged: FileMetadata,
+        needs_content: bool,
+    },
+    /// True conflict (both sides changed content, kind mismatch, or
+    /// create/delete conflict).
+    Reject { current: Option<FileMetadata> },
+}
+
+/// Pure three-way CAS merge executed by master on steady-state `FileAnnounce`.
+///
+/// Treats **content** (`size` + `content_hash`), **mode**, and **mtime** as
+/// separate three-way merge fields against `basis_meta`:
+/// - If master only changed metadata (`mode`/`mtime`) while slave changed
+///   content, slave's content wins and master's changed metadata is preserved.
+/// - If slave only changed metadata while master changed content, master's
+///   content is kept and slave's changed metadata is merged in.
+/// - Only rejects as a conflict when both sides changed content (to different
+///   values), changed kind, or collided on create/delete.
+pub fn merge_cas(
+    current: Option<&FileMetadata>,
+    basis: Option<FileNode>,
+    basis_meta: Option<&FileMetadata>,
+    new: &FileMetadata,
+) -> CasMergeDecision {
+    let reject = || CasMergeDecision::Reject {
+        current: current.cloned(),
+    };
+    match (current, basis) {
+        (None, None) => CasMergeDecision::Accept {
+            merged: new.clone(),
+            needs_content: !new.is_dir(),
+        },
+        (Some(live), Some(b)) => {
+            if file_node(live) == b {
+                let needs_content = !new.is_dir()
+                    && (live.kind() != new.kind() || live.content() != new.content());
+                return CasMergeDecision::Accept {
+                    merged: new.clone(),
+                    needs_content,
+                };
+            }
+            let Some(base) = basis_meta.filter(|m| file_node(m) == b) else {
+                return reject();
+            };
+            if live.kind() != base.kind() || new.kind() != base.kind() {
+                return reject();
+            }
+            match live.kind() {
+                EntryKind::Dir => {
+                    let slave_mode_changed = new.mode() != base.mode();
+                    if !slave_mode_changed || live.mode() == new.mode() {
+                        CasMergeDecision::Accept {
+                            merged: live.clone(),
+                            needs_content: false,
+                        }
+                    } else {
+                        reject()
+                    }
+                }
+                EntryKind::File | EntryKind::Symlink => {
+                    let master_content_changed = live.content() != base.content();
+                    let slave_content_changed = new.content() != base.content();
+                    if master_content_changed
+                        && slave_content_changed
+                        && live.content() != new.content()
+                    {
+                        return reject();
+                    }
+                    let (merged_size, merged_hash, needs_content) =
+                        if slave_content_changed && !master_content_changed {
+                            (new.size(), new.content_hash(), true)
+                        } else {
+                            (live.size(), live.content_hash(), false)
+                        };
+                    let master_mode_changed = live.mode() != base.mode();
+                    let slave_mode_changed = new.mode() != base.mode();
+                    let merged_mode = if slave_mode_changed && !master_mode_changed {
+                        new.mode()
+                    } else {
+                        live.mode()
+                    };
+                    let master_mtime_changed = live.mtime_ns() != base.mtime_ns();
+                    let slave_mtime_changed = new.mtime_ns() != base.mtime_ns();
+                    let merged_mtime = if slave_content_changed && !master_content_changed {
+                        new.mtime_ns()
+                    } else if master_content_changed && !slave_content_changed {
+                        live.mtime_ns()
+                    } else if slave_mtime_changed && !master_mtime_changed {
+                        new.mtime_ns()
+                    } else {
+                        live.mtime_ns()
+                    };
+                    let merged = match live.kind() {
+                        EntryKind::File => {
+                            FileMetadata::file(merged_size, merged_mtime, merged_mode, merged_hash)
+                        }
+                        EntryKind::Symlink => FileMetadata::symlink(
+                            merged_size,
+                            merged_mtime,
+                            crate::meta::SYMLINK_MODE,
+                            merged_hash,
+                        ),
+                        EntryKind::Dir => unreachable!(),
+                    };
+                    CasMergeDecision::Accept {
+                        merged,
+                        needs_content,
+                    }
+                }
+            }
+        }
+        _ => reject(),
+    }
+}
+
 /// Pure CAS check executed by master on steady-state creates, updates,
 /// deletes, and renames. `new_kind` is `None` for a delete.
 pub fn decide_cas(
@@ -57,6 +179,10 @@ pub enum ReplicaAction {
     NoopRefresh,
     SidecarThenApply,
     ApplyMetaOnly,
+    /// Master only changed metadata from `last_synced` while the slave has
+    /// unsynced local content edits. Keep local content and announce so master
+    /// can three-way merge content + metadata without conflict.
+    DeferToLocalContent,
 }
 
 /// Slave action on receiving `Delete` from master.
@@ -83,6 +209,19 @@ pub fn decide_incoming(
     basis: Option<FileNode>,
     new: &FileMetadata,
 ) -> ReplicaAction {
+    decide_incoming_with_base(local, basis, None, new, false)
+}
+
+/// Decide how a slave handles an inbound `FileAnnounce`, additionally checking
+/// `last_synced_meta` so a metadata-only master update does not clobber
+/// unsynced local content edits under steady authority.
+pub fn decide_incoming_with_base(
+    local: Option<&FileMetadata>,
+    basis: Option<FileNode>,
+    last_synced_meta: Option<&FileMetadata>,
+    new: &FileMetadata,
+    allow_defer: bool,
+) -> ReplicaAction {
     let Some(local) = local else {
         return ReplicaAction::Apply;
     };
@@ -90,13 +229,24 @@ pub fn decide_incoming(
     if live == file_node(new) {
         return ReplicaAction::NoopRefresh;
     }
+    if local.kind() == new.kind() && local.content() == new.content() {
+        return ReplicaAction::ApplyMetaOnly;
+    }
     if basis == Some(live) {
         return ReplicaAction::Apply;
     }
-    if local.kind() != new.kind() || local.content_hash() != new.content_hash() {
-        return ReplicaAction::SidecarThenApply;
+    if allow_defer {
+        if let Some(base) = last_synced_meta {
+            if base.kind() == new.kind()
+                && base.kind() == local.kind()
+                && new.content() == base.content()
+                && local.content() != base.content()
+            {
+                return ReplicaAction::DeferToLocalContent;
+            }
+        }
     }
-    ReplicaAction::ApplyMetaOnly
+    ReplicaAction::SidecarThenApply
 }
 
 /// Decide how a slave handles an inbound master-won `Delete`.
@@ -143,34 +293,22 @@ pub fn decide_rename(
     }
 }
 
-/// Decide whether a slave's rejected directory `Delete` or `Rename` (on `from`)
-/// should retry once using master's current directory `FileNode`.
-///
-/// POSIX mutates a directory's `mtime` whenever a child is created, removed, or
-/// renamed inside it, and Merkle reconciliation (`DirListResponse`) does not
-/// transmit directory mtimes. Retrying at most once on an mtime-only drift
-/// prevents zombie empty directories and spurious rename rollbacks while still
-/// letting non-empty dirs, chmods, and type changes win via `CasReject`.
-pub fn should_retry_dir_mtime_cas(
-    sent_basis: FileNode,
-    sent_mode: u32,
-    already_retried: bool,
-    current: Option<&FileMetadata>,
-) -> Option<FileNode> {
-    if already_retried {
-        return None;
-    }
-    let winner = current?;
-    if !winner.is_dir() || winner.mode() != sent_mode {
-        return None;
-    }
-    let winner_node = file_node(winner);
-    (winner_node != sent_basis).then_some(winner_node)
-}
-
 // ---------------------------------------------------------------------------
 // 3. Merkle tree reconciliation walk decisions
 // ---------------------------------------------------------------------------
+
+/// How a reconciliation walk resolves a directory mode mismatch when both
+/// slave and master have a directory at the same path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirModeAction {
+    /// Apply master's directory mode in place.
+    Pull(u32),
+    /// Slave changed the directory mode locally while master stayed at
+    /// `last_synced`: announce the local directory mode via CAS.
+    Announce,
+    /// Authoritative push source pushes its local directory metadata.
+    AuthoritativePush,
+}
 
 /// Action taken for one child name while merging a local directory against a
 /// master `DirListResponse` page.
@@ -178,6 +316,13 @@ pub fn should_retry_dir_mtime_cas(
 pub enum WalkAction {
     Matched,
     Recurse,
+    /// Both sides have a directory at this path, but their modes differ.
+    /// Apply/announce the mode change and optionally recurse if child listings
+    /// also differ.
+    SyncDir {
+        mode: DirModeAction,
+        recurse: bool,
+    },
     Pull,
     AnnounceCreate,
     AnnounceCas,
@@ -212,8 +357,17 @@ pub fn decide_under(
         TreeAuthority::Steady => decide_child(slave, master, last_synced, local_node),
         TreeAuthority::Restore => match (child_key(slave), child_key(master)) {
             (Some(_), None) => WalkAction::DropLocal,
-            (Some((EntryKind::Dir, lh)), Some((EntryKind::Dir, rh))) if lh != rh => {
-                WalkAction::Recurse
+            (Some((EntryKind::Dir, lmode, lh)), Some((EntryKind::Dir, rmode, rh))) => {
+                if lmode != rmode {
+                    WalkAction::SyncDir {
+                        mode: DirModeAction::Pull(rmode),
+                        recurse: lh != rh,
+                    }
+                } else if lh != rh {
+                    WalkAction::Recurse
+                } else {
+                    WalkAction::Matched
+                }
             }
             (Some(l), Some(r)) if l != r => WalkAction::Pull,
             (None, Some(_)) => WalkAction::Pull,
@@ -222,7 +376,16 @@ pub fn decide_under(
         TreeAuthority::PushSource => match (child_key(slave), child_key(master)) {
             (None, None) => WalkAction::Matched,
             (Some(l), Some(r)) if l == r => WalkAction::Matched,
-            (Some((EntryKind::Dir, _)), Some((EntryKind::Dir, _))) => WalkAction::Recurse,
+            (Some((EntryKind::Dir, lmode, lh)), Some((EntryKind::Dir, rmode, rh))) => {
+                if lmode != rmode {
+                    WalkAction::SyncDir {
+                        mode: DirModeAction::AuthoritativePush,
+                        recurse: lh != rh,
+                    }
+                } else {
+                    WalkAction::Recurse
+                }
+            }
             (Some(_), None) | (Some(_), Some(_)) => WalkAction::AuthoritativePush,
             (None, Some(_)) => WalkAction::AuthoritativeDelete,
         },
@@ -239,7 +402,22 @@ pub fn decide_child(
     match (child_key(slave), child_key(master)) {
         (None, None) => WalkAction::Matched,
         (Some(l), Some(r)) if l == r => WalkAction::Matched,
-        (Some((EntryKind::Dir, _)), Some((EntryKind::Dir, _))) => WalkAction::Recurse,
+        (Some((EntryKind::Dir, lmode, lh)), Some((EntryKind::Dir, rmode, rh))) => {
+            if lmode == rmode {
+                WalkAction::Recurse
+            } else {
+                let master_dir_node = file_node(&FileMetadata::directory(0, rmode));
+                let mode = if last_synced == Some(master_dir_node) && local_node != last_synced {
+                    DirModeAction::Announce
+                } else {
+                    DirModeAction::Pull(rmode)
+                };
+                WalkAction::SyncDir {
+                    mode,
+                    recurse: lh != rh,
+                }
+            }
+        }
         (None, Some(_)) => {
             if master_file_node(master).is_some() && master_file_node(master) == last_synced {
                 WalkAction::AnnounceDelete
@@ -262,10 +440,10 @@ pub fn decide_child(
     }
 }
 
-fn child_key(child: Option<&DirChild>) -> Option<(EntryKind, &[u8; 32])> {
+fn child_key(child: Option<&DirChild>) -> Option<(EntryKind, u32, &[u8; 32])> {
     child.map(|c| {
         let (kind, _, hash) = c.parts();
-        (kind, hash)
+        (kind, c.dir_mode().unwrap_or(0), hash)
     })
 }
 
@@ -458,35 +636,62 @@ mod tests {
     }
 
     #[test]
-    fn should_retry_dir_mtime_cas_retries_once_on_mtime_drift_only() {
-        let local_dir = FileMetadata::directory(100, 0o040755);
-        let drifted_dir = FileMetadata::directory(200, 0o040755);
-        let chmod_dir = FileMetadata::directory(200, 0o040700);
-        let file = FileMetadata::file(1, 200, 0o100644, ContentHash::ZERO);
+    fn dir_file_node_ignores_mtime_but_tracks_mode() {
+        let d1 = FileMetadata::directory(100, 0o040755);
+        let d2 = FileMetadata::directory(200, 0o040755);
+        let d3 = FileMetadata::directory(200, 0o040700);
+        assert_eq!(d1, d2);
+        assert_eq!(file_node(&d1), file_node(&d2));
+        assert_ne!(d1, d3);
+        assert_ne!(file_node(&d1), file_node(&d3));
+    }
 
+    #[test]
+    fn merge_cas_merges_content_and_metadata_independently() {
+        let h1 = ContentHash::from_bytes([1; 32]);
+        let h2 = ContentHash::from_bytes([2; 32]);
+        let h3 = ContentHash::from_bytes([3; 32]);
+        let base = FileMetadata::file(2, 100, 0o100644, h1);
+        let basis = Some(file_node(&base));
+
+        // 1. Master chmod + slave content edit -> slave content + master mode + slave mtime.
+        let master_chmod = base.clone().with_mode(0o100600);
+        let slave_edit = FileMetadata::file(11, 200, 0o100644, h2);
         assert_eq!(
-            should_retry_dir_mtime_cas(file_node(&local_dir), 0o040755, false, Some(&drifted_dir)),
-            Some(file_node(&drifted_dir))
+            merge_cas(Some(&master_chmod), basis, Some(&base), &slave_edit),
+            CasMergeDecision::Accept {
+                merged: FileMetadata::file(11, 200, 0o100600, h2),
+                needs_content: true,
+            }
         );
+
+        // 2. Master touch + slave content edit -> slave content + slave mtime.
+        let master_touch = base.clone().with_mtime(999_999);
         assert_eq!(
-            should_retry_dir_mtime_cas(file_node(&local_dir), 0o040755, true, Some(&drifted_dir)),
-            None
+            merge_cas(Some(&master_touch), basis, Some(&base), &slave_edit),
+            CasMergeDecision::Accept {
+                merged: FileMetadata::file(11, 200, 0o100644, h2),
+                needs_content: true,
+            }
         );
+
+        // 3. Master content edit + slave chmod -> master content + slave mode (no bulk needed).
+        let master_edit = FileMetadata::file(5, 300, 0o100644, h3);
+        let slave_chmod = base.clone().with_mode(0o100755);
         assert_eq!(
-            should_retry_dir_mtime_cas(file_node(&drifted_dir), 0o040755, false, Some(&drifted_dir)),
-            None
+            merge_cas(Some(&master_edit), basis, Some(&base), &slave_chmod),
+            CasMergeDecision::Accept {
+                merged: FileMetadata::file(5, 300, 0o100755, h3),
+                needs_content: false,
+            }
         );
+
+        // 4. Both changed content differently -> Reject conflict.
         assert_eq!(
-            should_retry_dir_mtime_cas(file_node(&local_dir), 0o040755, false, Some(&chmod_dir)),
-            None
-        );
-        assert_eq!(
-            should_retry_dir_mtime_cas(file_node(&local_dir), 0o040755, false, Some(&file)),
-            None
-        );
-        assert_eq!(
-            should_retry_dir_mtime_cas(file_node(&local_dir), 0o040755, false, None),
-            None
+            merge_cas(Some(&master_edit), basis, Some(&base), &slave_edit),
+            CasMergeDecision::Reject {
+                current: Some(master_edit),
+            }
         );
     }
 }

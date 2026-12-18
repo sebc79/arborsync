@@ -74,11 +74,23 @@ pub const SYMLINK_MODE: u32 = 0o120777;
 /// Guaranteed directory metadata. Enforces the POSIX `S_IFDIR` file-type bit
 /// (`0o040000`) on construction so directory-only mutations and index writes
 /// cannot accept regular-file or symlink metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Directory identity (`PartialEq`/`Eq`) compares only normalized permission
+/// bits and ignores `mtime_ns`, because POSIX mutates directory mtime on every
+/// child add, remove, or rename.
+#[derive(Clone, Copy, Debug)]
 pub struct DirMetadata {
     mtime_ns: i64,
     mode: u32,
 }
+
+impl PartialEq for DirMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+    }
+}
+
+impl Eq for DirMetadata {}
 
 impl DirMetadata {
     pub const fn new(mtime_ns: i64, mode: u32) -> Self {

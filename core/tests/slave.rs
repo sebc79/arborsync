@@ -81,7 +81,7 @@ fn local_edit_announces_without_moving_last_synced() {
 
     let out = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
     let id = match &out[..] {
-        [ProtocolMessage::FileAnnounce { transfer_id, checkout_id, path, new, basis: None }]
+        [ProtocolMessage::FileAnnounce { transfer_id, checkout_id, path, new, basis: None, .. }]
             if checkout_id == "src" && path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"typed") =>
         {
             *transfer_id
@@ -1178,7 +1178,7 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
     assert_eq!(basis, None);
 
     assert!(slave.note_local("src", LocalEvent::Changed(p("/src/a/b"))).unwrap().is_empty());
-    sandbox.tree(&local).set_mtime_ns("a/b", first_b.mtime_ns() + 5_000_000_000);
+    std::fs::set_permissions(local.join("a/b"), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(slave.note_local("src", LocalEvent::Changed(p("/src/a/b"))).unwrap().is_empty());
 
     let first_b_node = file_node(&first_b);
@@ -1186,7 +1186,7 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
     assert!(matches!(
         &follow[..],
         [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
-            if path == &p("/src/a/b") && *basis == Some(first_b_node) && new.mtime_ns() == first_b.mtime_ns() + 5_000_000_000
+            if path == &p("/src/a/b") && *basis == Some(first_b_node) && (new.mode() & 0o777) == 0o700
     ));
 }
 

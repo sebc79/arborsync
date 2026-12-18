@@ -14,7 +14,7 @@ use crate::path::{
     CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
 };
 use crate::protocol::ProtocolMessage;
-use crate::rules::{TreeAuthority, WalkAction, decide_under};
+use crate::rules::{DirModeAction, TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
 
 use super::outbound::{DirtyMode, LockKind};
@@ -315,9 +315,19 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<(), SlaveError> {
+        self.ensure_local_dir_with_mode(checkout_id, path, 0o040755, index::LastSynced::Keep)
+    }
+
+    pub(super) fn ensure_local_dir_with_mode(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        mode: u32,
+        last_synced: index::LastSynced,
+    ) -> Result<(), SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let host = confine_host(&local, &relative)?;
-        let default_dir = DirMetadata::new(0, 0o040755);
+        let default_dir = DirMetadata::new(0, mode);
 
         // Step 1: Attempt conditional creation via the no-replace mutation layer
         // (never calling raw `fs::create_dir_all`, which follows symlinks).
@@ -332,7 +342,12 @@ impl Slave {
                 // Existing real directory on disk: preserve it and its children
                 // untouched, only ensuring its verified DirMetadata is indexed.
                 if let Some(existing_dir) = obs.as_meta().and_then(FileMetadata::as_dir) {
-                    return self.index_ensured_dir(checkout_id, path, existing_dir);
+                    return self.index_ensured_dir(
+                        checkout_id,
+                        path,
+                        existing_dir,
+                        index::LastSynced::Keep,
+                    );
                 }
                 if matches!(obs, apply::ObservedEntry::NonDirAncestor) {
                     return Err(SlaveError::Io {
@@ -381,7 +396,7 @@ impl Slave {
             let dir_meta = meta::collect_dir_metadata(&host)
                 .map_err(SlaveError::io(&host))?
                 .unwrap_or(default_dir);
-            self.index_ensured_dir(checkout_id, path, dir_meta)
+            self.index_ensured_dir(checkout_id, path, dir_meta, last_synced)
         })();
         if let Err(err) = result {
             committed.rollback();
@@ -395,14 +410,17 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
         dir_meta: DirMetadata,
+        last_synced: index::LastSynced,
     ) -> Result<(), SlaveError> {
         let dir_file_meta = dir_meta.into_file_metadata();
-        if self.meta(checkout_id, path)?.as_ref() == Some(&dir_file_meta) {
+        if last_synced == index::LastSynced::Keep
+            && self.meta(checkout_id, path)?.as_ref() == Some(&dir_file_meta)
+        {
             return Ok(());
         }
         let ck = self.checkout(checkout_id)?.id.clone();
         self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
-        self.write_index(&ck, path, Some(&dir_file_meta), index::LastSynced::Keep)?;
+        self.write_index(&ck, path, Some(&dir_file_meta), last_synced)?;
         Ok(())
     }
 
@@ -691,6 +709,49 @@ impl Slave {
         ) {
             WalkAction::Matched => {}
             WalkAction::Recurse => plan.send.push(dir_list_request(checkout_id, child_path)),
+            WalkAction::SyncDir { mode, recurse } => {
+                match mode {
+                    DirModeAction::Pull(target_mode) => {
+                        if self.crawl.rescanning(checkout_id)
+                            && self.rescan_path_unindexed_or_dirty(
+                                checkout_id,
+                                &child_path,
+                                local_meta.as_ref(),
+                            )?
+                        {
+                            return Ok(plan);
+                        }
+                        let target = FileMetadata::directory(0, target_mode);
+                        self.apply_meta(checkout_id, &child_path, &target)?;
+                        self.clear_convergence_cache(checkout_id);
+                    }
+                    DirModeAction::Announce => {
+                        plan.append(self.dispatch_path(
+                            checkout_id,
+                            child_path.clone(),
+                            DirtyMode::SINGLE_ENTRY,
+                        )?);
+                    }
+                    DirModeAction::AuthoritativePush => {
+                        if let Some(epoch_id) = policy.active_source_epoch {
+                            if let Some(found) = local_meta {
+                                let transfer_id = self.alloc_transfer_id();
+                                self.note_recovery_op_started(checkout_id, transfer_id);
+                                plan.send.push(ProtocolMessage::RecoveryPush {
+                                    transfer_id,
+                                    checkout_id: checkout_id.into(),
+                                    epoch_id,
+                                    path: child_path.clone(),
+                                    new: found,
+                                });
+                            }
+                        }
+                    }
+                }
+                if recurse {
+                    plan.send.push(dir_list_request(checkout_id, child_path));
+                }
+            }
             WalkAction::Pull => {
                 if self.crawl.rescanning(checkout_id)
                     && self.rescan_path_unindexed_or_dirty(
@@ -704,13 +765,19 @@ impl Slave {
                 if authority == TreeAuthority::Restore {
                     self.sidecar_diverged(checkout_id, &child_path)?;
                 }
-                let master_dir = matches!(master_child, Some(DirChild::Directory { .. }));
+                let master_dir_mode = master_child.and_then(DirChild::dir_mode);
+                let master_dir = master_dir_mode.is_some();
                 let slave_dir = matches!(slave_child, Some(DirChild::Directory { .. }));
                 if slave_child.is_some() && master_dir != slave_dir {
                     self.drop_local(checkout_id, &child_path)?;
                 }
-                if master_dir {
-                    self.ensure_local_dir(checkout_id, &child_path)?;
+                if let Some(mode) = master_dir_mode {
+                    self.ensure_local_dir_with_mode(
+                        checkout_id,
+                        &child_path,
+                        mode,
+                        index::LastSynced::AdoptLeaf,
+                    )?;
                     self.clear_convergence_cache(checkout_id);
                 } else {
                     self.insert_pending_pull(checkout_id, child_path.clone());
@@ -756,7 +823,7 @@ impl Slave {
                         } else {
                             let transfer_id = self.alloc_transfer_id();
                             let mut remaining = std::collections::HashMap::with_capacity(1);
-                            remaining.insert(transfer_id, (child_path.clone(), None));
+                            remaining.insert(transfer_id, child_path.clone());
                             self.outbound
                                 .record_delete(checkout_id, child_path.clone(), remaining);
                             plan.send.push(ProtocolMessage::Delete {

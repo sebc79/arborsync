@@ -10,8 +10,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::{name, p};
 
 #[test]
-fn preamble_is_ascii_arborsync_v2() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v2");
+fn preamble_is_ascii_arborsync_v3() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v3");
 }
 
 #[test]
@@ -46,6 +46,7 @@ fn file_announce_round_trips_through_the_frame() {
         path: p("/src/foo.rs"),
         new: FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
         basis: None,
+        basis_meta: None,
     };
     let frame = encode_control(&msg).unwrap();
     let (decoded, _) = decode_control(&frame).unwrap();
@@ -198,6 +199,7 @@ fn dir_list_response_round_trips_each_child_brand() {
             },
             DirEntry::Directory {
                 name: name("nested"),
+                mode: 0o040755,
                 node: DirNode::from_bytes([2; 32]),
             },
             DirEntry::Symlink {
@@ -235,7 +237,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_two() {
+fn envelope_version_constant_is_three() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -243,7 +245,7 @@ fn envelope_version_constant_is_two() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 2);
+    assert_eq!(env.version, 3);
 }
 
 #[test]
@@ -284,7 +286,7 @@ fn decode_accepts_a_tight_control_frame() {
 #[test]
 fn decode_rejects_unsupported_envelope_version() {
     let env = Envelope {
-        version: 3,
+        version: 4,
         msg: ProtocolMessage::Disconnect { reason: "x".into() },
     };
     let payload = bincode::serde::encode_to_vec(&env, bincode::config::standard()).unwrap();
@@ -292,20 +294,20 @@ fn decode_rejects_unsupported_envelope_version() {
     frame.extend_from_slice(&payload);
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(3)
+        FrameError::UnsupportedVersion(4)
     );
 }
 
 #[test]
-fn decode_rejects_unknown_v3_variant_as_unsupported_version() {
-    let mut payload = bincode::serde::encode_to_vec(3u16, bincode::config::standard()).unwrap();
+fn decode_rejects_unknown_v4_variant_as_unsupported_version() {
+    let mut payload = bincode::serde::encode_to_vec(4u16, bincode::config::standard()).unwrap();
     payload.extend(bincode::serde::encode_to_vec(15u32, bincode::config::standard()).unwrap());
     let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
 
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(3)
+        FrameError::UnsupportedVersion(4)
     );
 }
 

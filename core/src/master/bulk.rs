@@ -230,32 +230,57 @@ impl Master {
                     )));
                 }
                 let live = self.meta(&entry.path)?;
-                if let WriteAuthority::SteadyCas { basis } = entry.extra.authority {
-                    if let Some(reject) = self.check_cas_replace(
+                let mut target = entry.new.clone();
+                let mut meta_only = false;
+                if let WriteAuthority::SteadyCas { basis, basis_meta } = &entry.extra.authority {
+                    let (merged, needs_content) = match self.check_cas_merge(
                         reply_id,
                         &entry.checkout_id,
                         &entry.path,
                         live.as_ref(),
-                        basis,
-                        entry.new.kind(),
+                        *basis,
+                        basis_meta.as_ref(),
+                        &entry.extra.announced,
                     )? {
-                        return Ok(Reply::Send(reject));
+                        Ok(pair) => pair,
+                        Err(reject) => return Ok(Reply::Send(reject)),
+                    };
+                    target = merged;
+                    if !needs_content {
+                        if live.as_ref() == Some(&target) {
+                            return Ok(Self::accept_announce_reply(
+                                reply_id,
+                                entry.checkout_id,
+                                entry.path,
+                                &target,
+                                &entry.extra.announced,
+                            ));
+                        }
+                        meta_only = true;
                     }
                 }
-                let prepared = apply::PreparedEntry::from_source(
-                    entry.new.clone(),
-                    apply::LiveSource::Verified(verified),
-                );
-                let mutation = match &entry.extra.authority {
-                    WriteAuthority::SteadyCas { basis: None } => apply::Mutation::Create(prepared),
-                    WriteAuthority::SteadyCas { basis: Some(_) } => apply::Mutation::Replace {
-                        expected: apply::ExpectedEntry::from_meta(
-                            live.as_ref()
-                                .expect("SteadyCas replace has indexed live"),
-                        ),
-                        new: prepared,
-                    },
-                    WriteAuthority::Recovery { .. } => apply::Mutation::ForceInstall(prepared),
+                let mutation = if meta_only {
+                    apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(target.clone()))
+                } else {
+                    let prepared = apply::PreparedEntry::from_source(
+                        target.clone(),
+                        apply::LiveSource::Verified(verified),
+                    );
+                    match &entry.extra.authority {
+                        WriteAuthority::SteadyCas { basis: None, .. } => {
+                            apply::Mutation::Create(prepared)
+                        }
+                        WriteAuthority::SteadyCas { basis: Some(_), .. } => {
+                            apply::Mutation::Replace {
+                                expected: apply::ExpectedEntry::from_meta(
+                                    live.as_ref()
+                                        .expect("SteadyCas replace has indexed live"),
+                                ),
+                                new: prepared,
+                            }
+                        }
+                        WriteAuthority::Recovery { .. } => apply::Mutation::ForceInstall(prepared),
+                    }
                 };
                 let wrote_intent =
                     self.persist_recovery_intent_if_clean(&entry.extra.authority, &entry.path)?;
@@ -278,19 +303,20 @@ impl Master {
                 if let Err(err) = self.commit_applied_write(
                     &entry.extra.origin,
                     &entry.path,
-                    &entry.new,
+                    &target,
                     live.as_ref(),
                     &entry.extra.authority,
                 ) {
                     committed.rollback();
                     return Err(err);
                 }
-                Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+                Ok(Self::accept_announce_reply(
                     reply_id,
                     entry.checkout_id,
                     entry.path,
-                    Some(file_node(&entry.new)),
-                )))
+                    &target,
+                    &entry.extra.announced,
+                ))
             }
             FinishDecision::CheckLive {
                 transfer_id,

@@ -305,6 +305,7 @@ impl Master {
                                         path: entry_path.clone(),
                                         new: entry_meta.clone(),
                                         basis: None,
+                                        basis_meta: None,
                                     },
                                 );
                             }
@@ -318,6 +319,7 @@ impl Master {
                                 path: to.clone(),
                                 new: to_new.clone(),
                                 basis: None,
+                                basis_meta: None,
                             },
                         );
                     }

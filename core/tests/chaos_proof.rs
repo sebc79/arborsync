@@ -653,7 +653,12 @@ impl ChaosCluster {
                 }
                 for (path, m_m) in &m_sub {
                     let s_m = s_sub.get(path).ok_or_else(|| format!("{label} missing {}", path.as_str()))?;
-                    if m_m.is_dir() && s_m.is_dir() { continue; }
+                    if m_m.is_dir() && s_m.is_dir() {
+                        if m_m.mode() != s_m.mode() {
+                            return Err(format!("{label} dir mode mismatch at {}: slave={:o} master={:o}", path.as_str(), s_m.mode(), m_m.mode()));
+                        }
+                        continue;
+                    }
                     if m_m != s_m { return Err(format!("{label} meta mismatch at {}", path.as_str())); }
                     let m_host = canonical_to_host(&self.central_root, path);
                     let s_host = canonical_to_host(local_root, &strip_central(central, path).unwrap());
@@ -901,7 +906,7 @@ fn verify_dir_nodes_match(
                 match cm.kind() {
                     EntryKind::File => DirChild::File { name, node: file_node(cm) },
                     EntryKind::Symlink => DirChild::Symlink { name, node: file_node(cm) },
-                    EntryKind::Dir => DirChild::Directory { name, node: computed.get(cp).copied().unwrap_or_else(empty_dir_node) },
+                    EntryKind::Dir => DirChild::Directory { name, mode: cm.mode(), node: computed.get(cp).copied().unwrap_or_else(empty_dir_node) },
                 }
             })
             .collect();
@@ -1355,7 +1360,6 @@ fn review_probe_offline_slave_restart_delete() {
 }
 
 #[test]
-#[ignore = "fixed in slice 4: separate content/metadata merge and dir mode in merkle"]
 fn review_probe_master_chmod_vs_offline_edit() {
     use std::os::unix::fs::PermissionsExt;
     let mut c = review_cluster();
@@ -1372,10 +1376,19 @@ fn review_probe_master_chmod_vs_offline_edit() {
     c.connect_slave(BOB);
     c.quiesce_and_assert_converged(30);
     c.assert_content_preserved_live(&p("/src/f.txt"), b"bob-edit-v2");
+    assert_eq!(
+        fs::metadata(&host).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "master chmod 0o600 must be preserved alongside bob's content edit"
+    );
+    assert_eq!(
+        fs::metadata(bob_src.join("f.txt")).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "bob must also converge to master's 0o600 mode"
+    );
 }
 
 #[test]
-#[ignore = "fixed in slice 4: separate content/metadata merge and dir mode in merkle"]
 fn review_probe_master_touch_vs_offline_edit() {
     let mut c = review_cluster();
     c.quiesce_and_assert_converged(20);
@@ -1394,7 +1407,6 @@ fn review_probe_master_touch_vs_offline_edit() {
 }
 
 #[test]
-#[ignore = "fixed in slice 4: separate content/metadata merge and dir mode in merkle"]
 fn review_probe_dir_chmod_while_offline() {
     use std::os::unix::fs::PermissionsExt;
     let mut c = review_cluster();

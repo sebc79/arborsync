@@ -254,6 +254,7 @@ fn authoritative_slave_refuses_all_central_mutations_when_armed_and_active() {
             path: p("/src/keep.txt"),
             new: evil_meta.clone(),
             basis: None,
+            basis_meta: None,
         })
         .unwrap();
     assert!(matches!(reply, SlaveReply::Send(ref ms) if ms.is_empty()));
@@ -517,6 +518,7 @@ fn two_key_master_first_token_mismatch_and_non_authoritative_fencing() {
             path: p("/src/sub/x.txt"),
             new: file_meta(b"nope"),
             basis: None,
+            basis_meta: None,
         },
         ProtocolMessage::Delete {
             transfer_id: TransferId::NONE,
@@ -647,6 +649,7 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
                 path: p("/src/doc.txt"),
                 new: file_meta(b"V3-stale-aba"),
                 basis: Some(v1_node),
+                basis_meta: None,
             },
         )
         .unwrap()
@@ -669,6 +672,7 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
                 path: p("/src/doc.txt"),
                 new: file_meta(b"V3-copied-db"),
                 basis: Some(v1_node),
+                basis_meta: None,
             },
         )
         .unwrap()
@@ -716,6 +720,7 @@ fn server_fencing_blocks_aba_stale_slave_vm_rollback_copied_db_and_old_binary() 
                 path: p("/src/doc.txt"),
                 new: file_meta(b"rolled-back-vm"),
                 basis: Some(v1_node),
+                basis_meta: None,
             },
         )
         .unwrap()

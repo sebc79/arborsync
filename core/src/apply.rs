@@ -582,43 +582,27 @@ pub fn stage_delta_file(
 /// Expected on-disk state for a conditional filesystem mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpectedEntry {
-    /// Regular file or symlink: must match kind, size, mtime, permission bits,
-    /// and verified BLAKE3 content hash.
+    /// Entry must match `FileMetadata` (for directories, `DirMetadata::eq`
+    /// compares only normalized mode bits, ignoring POSIX directory mtime).
     Exact(FileMetadata),
     /// Exact match against a [`FileNode`] hash.
     #[allow(dead_code)]
     ExactNode(FileNode),
-    /// Directory: POSIX mutates a directory's mtime whenever children are added
-    /// or removed, so disk validation checks entry kind and permission bits
-    /// (plus actual emptiness on destructive removal / type change).
-    Dir { mode: u32 },
 }
 
 impl ExpectedEntry {
     pub fn from_meta(meta: &FileMetadata) -> Self {
-        if meta.is_dir() {
-            Self::Dir { mode: meta.mode() }
-        } else {
-            Self::Exact(meta.clone())
-        }
+        Self::Exact(meta.clone())
     }
 
     pub fn expects_dir(&self) -> bool {
-        matches!(self, Self::Dir { .. })
+        matches!(self, Self::Exact(meta) if meta.is_dir())
     }
 
     pub fn matches(&self, observed: &VerifiedMetadata) -> bool {
         match self {
-            Self::Exact(want) => match (want, observed.as_meta()) {
-                (FileMetadata::File(w), FileMetadata::File(o)) => w == o,
-                (FileMetadata::Symlink(w), FileMetadata::Symlink(o)) => w == o,
-                (FileMetadata::Dir(w), FileMetadata::Dir(o)) => w.mode() == o.mode(),
-                _ => false,
-            },
+            Self::Exact(want) => want == observed.as_meta(),
             Self::ExactNode(want) => observed.file_node() == *want,
-            Self::Dir { mode } => {
-                observed.is_dir() && (observed.mode() & 0o7777) == (*mode & 0o7777)
-            }
         }
     }
 }

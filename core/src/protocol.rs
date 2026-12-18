@@ -8,9 +8,9 @@ use crate::recovery::{
     CheckoutEpochReport, ClearedEpoch, EpochId, RecoveryClaim, RecoveryEntry,
 };
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v2";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v3";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 pub const MAX_DIR_LIST_PAYLOAD: usize = MAX_CONTROL_FRAME / 4;
@@ -238,6 +238,7 @@ pub enum ProtocolMessage {
         path: CanonicalPath,
         new: FileMetadata,
         basis: Option<FileNode>,
+        basis_meta: Option<FileMetadata>,
     },
     Delete {
         transfer_id: TransferId,
@@ -387,7 +388,8 @@ pub(crate) fn bincode_varint_len(n: usize) -> usize {
 /// Exact encoded byte length of one `DirEntry` (`WireDirChild`) on the wire.
 pub(crate) fn dir_entry_wire_len(entry: &DirEntry) -> usize {
     let name_len = entry.name().as_str().len();
-    bincode_varint_len(name_len) + name_len + 1 + 32
+    let mode = entry.dir_mode().unwrap_or(0) as usize;
+    bincode_varint_len(name_len) + name_len + 1 + 32 + bincode_varint_len(mode)
 }
 
 /// Exact wire payload length of a `DirListResponse` envelope excluding the
@@ -642,6 +644,7 @@ mod tests {
                     },
                     1 => DirEntry::Directory {
                         name: EntryName::parse(&format!("d{i:04}")).unwrap(),
+                        mode: 0o040755,
                         node: DirNode::from_bytes([2; 32]),
                     },
                     _ => DirEntry::Symlink {

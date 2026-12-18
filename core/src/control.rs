@@ -70,7 +70,7 @@ impl PathIndexSnapshot {
         Ok(Self {
             indexed,
             dir_node,
-            last_synced: last_row.map(|row| row.node),
+            last_synced: last_row.as_ref().map(|row| row.node),
             last_content: last_row.and_then(|row| row.content_hash),
         })
     }

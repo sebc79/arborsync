@@ -79,9 +79,16 @@ fn dir_node_distinguishes_a_file_child_from_a_directory_child() {
     }]);
     let as_dir = dir_node(&[DirChild::Directory {
         name: name("x"),
+        mode: 0o040755,
+        node: DirNode::from_bytes(bytes),
+    }]);
+    let as_dir_700 = dir_node(&[DirChild::Directory {
+        name: name("x"),
+        mode: 0o040700,
         node: DirNode::from_bytes(bytes),
     }]);
     assert_ne!(as_file, as_dir);
+    assert_ne!(as_dir, as_dir_700);
     assert_eq!(
         as_dir,
         expected_dir_node(vec![(EntryKind::Dir as u8, "x".into(), bytes)])
