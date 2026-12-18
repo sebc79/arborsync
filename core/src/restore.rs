@@ -92,17 +92,34 @@ fn io_at(path: &Path, source: io::Error) -> RestoreError {
     }
 }
 
-/// Maximum number of pre-staged [`apply::VerifiedContent`] entries allowed to
-/// keep their open file descriptor pinned simultaneously during a restore.
-/// Entries beyond this cap call [`apply::VerifiedContent::release_fd`] so
-/// large restores stay strictly bounded under tight FD limits while still
-/// re-verifying `(dev, ino)` and BLAKE3 via `openat` before publishing.
-const RESTORE_MAX_STAGED_FDS: usize = 8;
+/// Shared file-descriptor budget across restore pre-staging, directory sync
+/// batching, and spillable directory-widening stacks.
+///
+/// Keeping the aggregate cap at 12 descriptors leaves generous headroom under a
+/// 64-descriptor soft `RLIMIT_NOFILE` limit alongside stdio, redb, pinned root
+/// handles, and transient `openat` descriptors.
+#[derive(Clone, Copy, Debug)]
+struct DescriptorBudget {
+    max_prestage_fds: usize,
+    max_sync_fds: usize,
+    max_widen_fds: usize,
+}
 
-/// Maximum number of dirty parent directory descriptors kept open in
-/// [`apply::DirSyncBatch`] during a restore, sharing the same bounded FD
-/// budget as pre-staged files and depth-scoped [`WidenGuard`]s.
-const RESTORE_MAX_SYNC_DIR_FDS: usize = 8;
+impl DescriptorBudget {
+    const RESTORE_DEFAULT: Self = Self {
+        max_prestage_fds: 4,
+        max_sync_fds: 4,
+        max_widen_fds: 4,
+    };
+}
+
+/// Canonical restore equivalence covering ALL synchronized Merkle attributes
+/// (`kind`, `size`, `content_hash`, `mode`, `mtime_ns`). Used identically
+/// across planning (`RestorePlan::build`), live destination verification
+/// (`VerifiedDestinationManifest::verify`), and `already_matched` checks.
+fn restore_entry_matches(actual: &FileMetadata, expected: &FileMetadata) -> bool {
+    actual == expected
+}
 
 /// Compare `source` with the central tree under `prefix`. `source` is that prefix.
 pub fn plan_prefix(
@@ -279,13 +296,16 @@ impl CompleteManifest {
 }
 
 mod verified_manifest {
+    use std::cmp::Ordering;
     use std::collections::BTreeMap;
     use std::io;
 
+    use crate::hash::DirNode;
+    use crate::index;
     use crate::meta::{self, FileMetadata};
     use crate::path::CanonicalPath;
 
-    use super::{CompleteManifest, PlannedLeaf, RestoreError, RestorePlan, io_at};
+    use super::{CompleteManifest, RestoreError, io_at, restore_entry_matches};
 
     /// Complete, descriptor-confined, cryptographically re-verified live
     /// manifest of the restore destination under `prefix`.
@@ -293,136 +313,144 @@ mod verified_manifest {
     /// Private construction guarantees that `commit_manifest` and epoch
     /// sealing can ONLY accept a destination tree whose live entries (both
     /// newly installed and retained) have been freshly hashed and proven to
-    /// match `expected_source` with zero missing, mutated, or unexpected
-    /// entries.
-    pub(super) struct VerifiedDestinationManifest(BTreeMap<CanonicalPath, FileMetadata>);
+    /// match `expected_source` on every synchronized attribute (`kind`,
+    /// `size`, `content_hash`, `mode`, `mtime_ns`) with zero missing,
+    /// mutated, or unexpected entries.
+    pub(super) struct VerifiedDestinationManifest {
+        entries: BTreeMap<CanonicalPath, FileMetadata>,
+        verified_root: DirNode,
+    }
 
     impl VerifiedDestinationManifest {
         pub(super) fn verify(
             central_fs: meta::RootedFs<'_>,
             prefix: &CanonicalPath,
             expected_source: &CompleteManifest,
-            plan: &RestorePlan,
         ) -> Result<Self, RestoreError> {
             central_fs.ensure_live_root()?;
             let live_dest = CompleteManifest::collect(central_fs, prefix, false)?;
 
-            // Reject any unexpected / newly appeared entries in destination.
-            for path in live_dest.keys() {
-                if !expected_source.contains_key(path) {
-                    let host = central_fs.display_path(path)?;
-                    return Err(io_at(
-                        &host,
-                        io::Error::other(
-                            "unexpected entry appeared in restore destination before sealing",
-                        ),
-                    ));
-                }
-            }
-
-            // Explicitly verify every planned obligation:
-            // - Deleted entries must be absent from the destination.
-            // - Installed AND retained entries must exist with matching kind,
-            //   size, and verified BLAKE3 content hash.
-            for (path, leaf) in &plan.planned {
-                match leaf {
-                    PlannedLeaf::Delete => {
-                        if live_dest.contains_key(path) {
-                            let host = central_fs.display_path(path)?;
-                            return Err(io_at(
-                                &host,
-                                io::Error::other(
-                                    "deleted entry still present in restore destination before sealing",
-                                ),
-                            ));
+            // Single ordered lockstep walk over both `BTreeMap`s verifying exact
+            // path membership and canonical metadata/content equivalence.
+            let mut exp_iter = expected_source.iter().peekable();
+            let mut act_iter = live_dest.iter().peekable();
+            loop {
+                match (exp_iter.peek(), act_iter.peek()) {
+                    (None, None) => break,
+                    (None, Some(&(act_path, _))) => {
+                        let host = central_fs.display_path(act_path)?;
+                        return Err(io_at(
+                            &host,
+                            io::Error::other(
+                                "unexpected entry appeared in restore destination before sealing",
+                            ),
+                        ));
+                    }
+                    (Some(&(exp_path, _)), None) => {
+                        let host = central_fs.display_path(exp_path)?;
+                        return Err(io_at(
+                            &host,
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "expected restore destination entry missing before sealing",
+                            ),
+                        ));
+                    }
+                    (Some(&(exp_path, exp_meta)), Some(&(act_path, act_meta))) => {
+                        match exp_path.cmp(act_path) {
+                            Ordering::Greater => {
+                                let host = central_fs.display_path(act_path)?;
+                                return Err(io_at(
+                                    &host,
+                                    io::Error::other(
+                                        "unexpected entry appeared in restore destination before sealing",
+                                    ),
+                                ));
+                            }
+                            Ordering::Less => {
+                                let host = central_fs.display_path(exp_path)?;
+                                return Err(io_at(
+                                    &host,
+                                    io::Error::new(
+                                        io::ErrorKind::NotFound,
+                                        "expected restore destination entry missing before sealing",
+                                    ),
+                                ));
+                            }
+                            Ordering::Equal => {
+                                if !restore_entry_matches(act_meta, exp_meta) {
+                                    let host = central_fs.display_path(exp_path)?;
+                                    return Err(io_at(
+                                        &host,
+                                        io::Error::other(
+                                            "restore destination metadata or content diverged from manifest before sealing",
+                                        ),
+                                    ));
+                                }
+                                exp_iter.next();
+                                act_iter.next();
+                            }
                         }
                     }
-                    PlannedLeaf::Install(expected) | PlannedLeaf::Retain(expected) => {
-                        verify_expected_entry(central_fs, &live_dest, path, expected)?;
-                    }
                 }
             }
 
-            // Verify every retained path explicitly and cross-check full
-            // `expected_source` coverage.
-            for path in &plan.retains {
-                let expected = expected_source
-                    .get(path)
-                    .expect("retained path exists in expected source manifest");
-                verify_expected_entry(central_fs, &live_dest, path, expected)?;
-            }
-            for (path, expected) in expected_source.iter() {
-                verify_expected_entry(central_fs, &live_dest, path, expected)?;
+            let verified_root = index::manifest_dir_node(prefix, live_dest.entries());
+            let expected_root = index::manifest_dir_node(prefix, expected_source.entries());
+            debug_assert_eq!(
+                verified_root, expected_root,
+                "verified live destination manifest must match expected source Merkle root"
+            );
+            if verified_root != expected_root {
+                let host = central_fs.display_path(prefix)?;
+                return Err(io_at(
+                    &host,
+                    io::Error::other(
+                        "restore destination Merkle root diverged from manifest before sealing",
+                    ),
+                ));
             }
 
-            Ok(Self(live_dest.into_entries()))
+            Ok(Self {
+                entries: live_dest.into_entries(),
+                verified_root,
+            })
         }
 
         #[cfg(test)]
-        pub(super) fn from_test_entries(entries: BTreeMap<CanonicalPath, FileMetadata>) -> Self {
-            Self(entries)
+        pub(super) fn from_test_entries(
+            prefix: &CanonicalPath,
+            entries: BTreeMap<CanonicalPath, FileMetadata>,
+        ) -> Self {
+            let verified_root = index::manifest_dir_node(prefix, &entries);
+            Self {
+                entries,
+                verified_root,
+            }
         }
 
-        pub(super) fn entries(&self) -> &BTreeMap<CanonicalPath, FileMetadata> {
-            &self.0
+        pub(super) fn verified_root(&self) -> DirNode {
+            self.verified_root
         }
 
         pub(super) fn contains_key(&self, path: &CanonicalPath) -> bool {
-            self.0.contains_key(path)
+            self.entries.contains_key(path)
         }
 
         pub(super) fn iter(
             &self,
         ) -> std::collections::btree_map::Iter<'_, CanonicalPath, FileMetadata> {
-            self.0.iter()
+            self.entries.iter()
         }
-    }
-
-    fn verify_expected_entry(
-        central_fs: meta::RootedFs<'_>,
-        live_dest: &CompleteManifest,
-        path: &CanonicalPath,
-        expected: &FileMetadata,
-    ) -> Result<(), RestoreError> {
-        let Some(actual) = live_dest.get(path) else {
-            let host = central_fs.display_path(path)?;
-            return Err(io_at(
-                &host,
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "expected restore destination entry missing before sealing",
-                ),
-            ));
-        };
-        let matches = match (expected, actual) {
-            (FileMetadata::File(exp_f), FileMetadata::File(act_f)) => {
-                act_f.size() == exp_f.size() && act_f.content_hash() == exp_f.content_hash()
-            }
-            (FileMetadata::Symlink(exp_s), FileMetadata::Symlink(act_s)) => {
-                act_s.size() == exp_s.size() && act_s.content_hash() == exp_s.content_hash()
-            }
-            (FileMetadata::Dir(_), FileMetadata::Dir(_)) => true,
-            _ => false,
-        };
-        if !matches {
-            let host = central_fs.display_path(path)?;
-            return Err(io_at(
-                &host,
-                io::Error::other(
-                    "restore destination content diverged from manifest before sealing",
-                ),
-            ));
-        }
-        Ok(())
     }
 }
 
 use verified_manifest::VerifiedDestinationManifest;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlannedLeaf {
-    Install(FileMetadata),
-    Retain(FileMetadata),
+    Install,
+    Retain,
     Delete,
 }
 
@@ -432,9 +460,7 @@ enum PlannedLeaf {
 struct RestorePlan {
     changes: Vec<RestoreChange>,
     planned: BTreeMap<CanonicalPath, PlannedLeaf>,
-    deletes: Vec<CanonicalPath>,
     writes: Vec<CanonicalPath>,
-    retains: Vec<CanonicalPath>,
     copied: u64,
     replaced: u64,
     deleted: u64,
@@ -445,8 +471,6 @@ impl RestorePlan {
         let mut changes = Vec::new();
         let mut planned = BTreeMap::new();
         let mut writes = Vec::new();
-        let mut retains = Vec::new();
-        let mut deletes = Vec::new();
         let mut copied = 0u64;
         let mut replaced = 0u64;
         let mut deleted = 0u64;
@@ -460,20 +484,19 @@ impl RestorePlan {
                         action: RestoreAction::Copy,
                     });
                     writes.push(path.clone());
-                    planned.insert(path.clone(), PlannedLeaf::Install(meta.clone()));
+                    planned.insert(path.clone(), PlannedLeaf::Install);
                 }
-                Some(live) if live != meta => {
+                Some(live) if !restore_entry_matches(live, meta) => {
                     replaced += 1;
                     changes.push(RestoreChange {
                         path: path.clone(),
                         action: RestoreAction::Replace,
                     });
                     writes.push(path.clone());
-                    planned.insert(path.clone(), PlannedLeaf::Install(meta.clone()));
+                    planned.insert(path.clone(), PlannedLeaf::Install);
                 }
-                Some(live) => {
-                    retains.push(path.clone());
-                    planned.insert(path.clone(), PlannedLeaf::Retain(live.clone()));
+                Some(_) => {
+                    planned.insert(path.clone(), PlannedLeaf::Retain);
                 }
             }
         }
@@ -485,22 +508,17 @@ impl RestorePlan {
                     path: path.clone(),
                     action: RestoreAction::Delete,
                 });
-                deletes.push(path.clone());
                 planned.insert(path.clone(), PlannedLeaf::Delete);
             }
         }
 
         changes.sort_by(|left, right| left.path.cmp(&right.path));
-        deletes.sort_by(|a, b| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
         writes.sort_by(|a, b| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
-        retains.sort();
 
         Self {
             changes,
             planned,
-            deletes,
             writes,
-            retains,
             copied,
             replaced,
             deleted,
@@ -785,10 +803,8 @@ impl RestoreContext {
                     meta::RootedFs::at_handle(handle),
                     &prefix,
                     &source_manifest,
-                    &plan,
                 )?;
-                let verified_node = index::manifest_dir_node(&prefix, verified.entries());
-                if verified_node != walk_node {
+                if verified.verified_root() != walk_node {
                     return Err(io_at(
                         handle.display_root(),
                         io::Error::other(
@@ -807,6 +823,7 @@ impl RestoreContext {
             }
         }
 
+        let budget = DescriptorBudget::RESTORE_DEFAULT;
         let central_handle = destination.materialize(store)?;
 
         // Pre-materialize and verify ALL required source content into
@@ -839,7 +856,7 @@ impl RestoreContext {
                     &tmp_dir_display,
                     meta,
                 )?;
-                if pre_staged.len() >= RESTORE_MAX_STAGED_FDS {
+                if pre_staged.len() >= budget.max_prestage_fds {
                     verified.release_fd();
                 }
                 pre_staged.insert(path.clone(), verified);
@@ -866,19 +883,30 @@ impl RestoreContext {
             &source_manifest,
             &central_manifest,
             &mut pre_staged,
+            budget,
         )?;
         // Drop any remaining staged state (and shared tmp_dir_fd) before full verification.
         drop(pre_staged);
 
         let central_fs = meta::RootedFs::at_handle(&central_handle);
         let verified_dest =
-            VerifiedDestinationManifest::verify(central_fs, &prefix, &source_manifest, &plan)?;
+            VerifiedDestinationManifest::verify(central_fs, &prefix, &source_manifest)?;
         commit_manifest(store, central_fs, &prefix, &verified_dest)?;
-        let sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), &prefix)?;
+        let expected_sealed_root = Some(verified_dest.verified_root().into());
+        let indexed_sealed_root = index::subtree_root_opt(store, &CheckoutId::master(), &prefix)?;
+        if indexed_sealed_root != expected_sealed_root {
+            let host = central_fs.display_path(&prefix)?;
+            return Err(io_at(
+                &host,
+                io::Error::other(
+                    "committed restore index root diverged from verified destination manifest before sealing",
+                ),
+            ));
+        }
         let sealed = SealedEpoch {
             seq: generation,
             epoch_id,
-            sealed_root,
+            sealed_root: expected_sealed_root,
             sealed_at_unix: unix_now(),
         };
         store.seal_recovery_epoch(&prefix, &sealed, None)?;
@@ -936,51 +964,195 @@ pub fn restore_prefix(
     RestoreContext::collect(central_root, source, prefix)?.execute(store)
 }
 
-struct WidenGuard(Vec<(OwnedFd, u32)>);
+enum WidenEntry {
+    Pinned {
+        fd: OwnedFd,
+        path: CanonicalPath,
+        dev: u64,
+        ino: u64,
+        orig_mode: u32,
+    },
+    Spilled {
+        path: CanonicalPath,
+        dev: u64,
+        ino: u64,
+        orig_mode: u32,
+    },
+}
 
-impl WidenGuard {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn disarm(&mut self) {
-        self.0.clear();
-    }
-
-    fn widen_dir(
-        &mut self,
-        central_handle: &meta::RootHandle,
-        dir: &CanonicalPath,
-    ) -> Result<(), RestoreError> {
-        if let Some((fd, orig_mode)) = apply::widen_dir_in_root(central_handle, dir)? {
-            self.0.push((fd, orig_mode));
+impl WidenEntry {
+    fn path(&self) -> &CanonicalPath {
+        match self {
+            Self::Pinned { path, .. } | Self::Spilled { path, .. } => path,
         }
-        Ok(())
+    }
+
+    fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned { .. })
     }
 }
 
-impl Drop for WidenGuard {
+/// Bounded-FD directory widening stack shared across strict prefix ancestors
+/// and iterative subtree traversal.
+///
+/// Keeps at most `max_pinned` open directory descriptors at any time; older
+/// ancestors spill to inode-pinned `(path, dev, ino, orig_mode)` records and
+/// are reopened descriptor-relatively beneath `central_handle` (verifying
+/// `(dev, ino)` before calling `fchmod`) when unwinding deepest-first.
+struct WidenStack<'a> {
+    central_handle: &'a meta::RootHandle,
+    entries: Vec<WidenEntry>,
+    pinned_count: usize,
+    max_pinned: usize,
+}
+
+impl<'a> WidenStack<'a> {
+    fn new(central_handle: &'a meta::RootHandle, max_pinned: usize) -> Self {
+        Self {
+            central_handle,
+            entries: Vec::new(),
+            pinned_count: 0,
+            max_pinned: max_pinned.max(1),
+        }
+    }
+
+    fn spill_oldest(&mut self) {
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.is_pinned()) {
+            let placeholder = WidenEntry::Spilled {
+                path: CanonicalPath::root(),
+                dev: 0,
+                ino: 0,
+                orig_mode: 0,
+            };
+            let prev = std::mem::replace(slot, placeholder);
+            let WidenEntry::Pinned {
+                fd,
+                path,
+                dev,
+                ino,
+                orig_mode,
+            } = prev
+            else {
+                unreachable!("found Pinned entry");
+            };
+            drop(fd);
+            *slot = WidenEntry::Spilled {
+                path,
+                dev,
+                ino,
+                orig_mode,
+            };
+            self.pinned_count -= 1;
+        }
+    }
+
+    fn widen_dir(&mut self, dir: &CanonicalPath) -> Result<Option<u32>, RestoreError> {
+        while self.pinned_count >= self.max_pinned {
+            self.spill_oldest();
+        }
+        let Some((fd, orig_mode)) = apply::widen_dir_in_root(self.central_handle, dir)? else {
+            return Ok(None);
+        };
+        let display = canonical_to_host(self.central_handle.display_root(), dir);
+        let st = match meta::fstat_fd(fd.as_raw_fd()) {
+            Ok(st) => st,
+            Err(err) => {
+                let _ = apply::fchmod_fd_or_proc(fd.as_raw_fd(), orig_mode);
+                return Err(io_at(&display, err));
+            }
+        };
+        self.entries.push(WidenEntry::Pinned {
+            fd,
+            path: dir.clone(),
+            dev: st.dev(),
+            ino: st.ino(),
+            orig_mode,
+        });
+        self.pinned_count += 1;
+        Ok(Some(orig_mode))
+    }
+
+    fn disarm_top(&mut self, expected_path: &CanonicalPath) {
+        debug_assert!(
+            self.entries
+                .last()
+                .is_some_and(|e| e.path() == expected_path),
+            "widen stack top must match disarmed path {}",
+            expected_path.as_str()
+        );
+        if self
+            .entries
+            .last()
+            .is_some_and(|e| e.path() == expected_path)
+        {
+            if let Some(entry) = self.entries.pop() {
+                if entry.is_pinned() {
+                    self.pinned_count -= 1;
+                }
+            }
+        }
+    }
+
+    fn restore_entry(central_handle: &meta::RootHandle, entry: WidenEntry) {
+        match entry {
+            WidenEntry::Pinned { fd, orig_mode, .. } => {
+                let _ = apply::fchmod_fd_or_proc(fd.as_raw_fd(), orig_mode);
+            }
+            WidenEntry::Spilled {
+                path,
+                dev,
+                ino,
+                orig_mode,
+            } => {
+                if path.is_root() {
+                    if let Ok(st) = meta::fstat_fd(central_handle.as_raw_fd()) {
+                        if st.is_dir() && st.dev() == dev && st.ino() == ino {
+                            let _ =
+                                apply::fchmod_fd_or_proc(central_handle.as_raw_fd(), orig_mode);
+                        }
+                    }
+                    return;
+                }
+                if let Ok(meta::RootedParent::Entry { parent_fd, leaf }) =
+                    central_handle.open_parent_confined(&path)
+                {
+                    if let Ok(fd) = meta::open_dir_traverse_at(parent_fd.as_raw_fd(), &leaf) {
+                        if let Ok(st) = meta::fstat_fd(fd.as_raw_fd()) {
+                            if st.is_dir() && st.dev() == dev && st.ino() == ino {
+                                let _ = apply::fchmod_fd_or_proc(fd.as_raw_fd(), orig_mode);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WidenStack<'_> {
     fn drop(&mut self) {
-        for (fd, orig_mode) in self.0.drain(..).rev() {
-            let _ = apply::fchmod_fd_or_proc(fd.as_raw_fd(), orig_mode);
+        while let Some(entry) = self.entries.pop() {
+            if entry.is_pinned() {
+                self.pinned_count -= 1;
+            }
+            Self::restore_entry(self.central_handle, entry);
         }
     }
 }
 
 fn widen_prefix_ancestors(
-    central_handle: &meta::RootHandle,
+    widen_stack: &mut WidenStack<'_>,
+    central_fs: meta::RootedFs<'_>,
     prefix: &CanonicalPath,
-) -> Result<WidenGuard, RestoreError> {
-    let central_fs = meta::RootedFs::at_handle(central_handle);
+) -> Result<(), RestoreError> {
     let mut ancestors: Vec<CanonicalPath> = prefix.ancestors().collect();
     ancestors.reverse();
-    let mut guard = WidenGuard::new();
     for anc in ancestors {
         let host = central_fs.display_path(&anc)?;
         match central_fs.inspect_target(&anc)? {
             meta::TargetState::Present(st) if st.is_dir() => {
                 if (st.mode() & 0o700) != 0o700 {
-                    guard.widen_dir(central_handle, &anc)?;
+                    widen_stack.widen_dir(&anc)?;
                 }
             }
             meta::TargetState::Missing => break,
@@ -1011,7 +1183,44 @@ fn widen_prefix_ancestors(
             }
         }
     }
-    Ok(guard)
+    Ok(())
+}
+
+fn widen_existing_central_dir(
+    widen_stack: &mut WidenStack<'_>,
+    central_fs: meta::RootedFs<'_>,
+    path: &CanonicalPath,
+    existing_dir: meta::DirMetadata,
+) -> Result<(u32, bool), RestoreError> {
+    let expected_mode = existing_dir.mode() & 0o7777;
+    if (expected_mode & 0o700) == 0o700 {
+        return Ok((existing_dir.mode(), false));
+    }
+    match widen_stack.widen_dir(path)? {
+        Some(orig_mode) if (orig_mode & 0o7777) == expected_mode => {
+            Ok((existing_dir.with_mode(expected_mode | 0o700).mode(), true))
+        }
+        Some(orig_mode) => {
+            let host = central_fs.display_path(path)?;
+            Err(io_at(
+                &host,
+                io::Error::other(format!(
+                    "restore destination directory mode diverged at {}: expected {expected_mode:#o}, observed {orig_mode:#o}",
+                    path.as_str()
+                )),
+            ))
+        }
+        None => {
+            let host = central_fs.display_path(path)?;
+            Err(io_at(
+                &host,
+                io::Error::other(format!(
+                    "restore destination directory diverged before widening at {}",
+                    path.as_str()
+                )),
+            ))
+        }
+    }
 }
 
 fn commit_disposable_reclaim(
@@ -1035,108 +1244,98 @@ fn commit_disposable_reclaim(
     }
 }
 
-struct ApplySubtreeCtx<'a> {
-    central_handle: &'a meta::RootHandle,
-    central_fs: meta::RootedFs<'a>,
-    central_manifest: &'a CompleteManifest,
-    source_manifest: &'a CompleteManifest,
-    plan: &'a RestorePlan,
-    source_children: &'a BTreeMap<CanonicalPath, Vec<CanonicalPath>>,
-    delete_children: &'a BTreeMap<CanonicalPath, Vec<CanonicalPath>>,
-    pre_staged: &'a mut BTreeMap<CanonicalPath, apply::VerifiedContent>,
-    dirty_dirs: &'a mut apply::DirSyncBatch,
+fn execute_conditional(
+    central_fs: meta::RootedFs<'_>,
+    path: &CanonicalPath,
+    mutation: apply::Mutation<'_>,
+    dirty_dirs: &mut apply::DirSyncBatch,
+) -> Result<(), RestoreError> {
+    let target = central_fs.target(path)?;
+    match apply::PreparedMutation::execute(
+        &target,
+        mutation,
+        apply::DisplacedDisposition::DisposableTrash,
+        Some(dirty_dirs),
+    )? {
+        apply::TxOutcome::Ready(validated) => {
+            commit_disposable_reclaim(validated, central_fs.root(), path)
+        }
+        apply::TxOutcome::Diverged(obs) => {
+            let host = central_fs.display_path(path)?;
+            Err(io_at(
+                &host,
+                io::Error::other(format!(
+                    "restore destination diverged at {}: {obs:?}",
+                    path.as_str()
+                )),
+            ))
+        }
+    }
 }
 
-fn apply_dir_subtree(
-    ctx: &mut ApplySubtreeCtx<'_>,
+fn prepared_leaf_entry(
+    meta: &FileMetadata,
+    verified: Option<apply::VerifiedContent>,
+) -> apply::PreparedEntry<'static> {
+    match *meta {
+        FileMetadata::File(file_meta) => {
+            let verified = verified.expect("regular file write must be pre-staged");
+            apply::PreparedEntry::File(apply::FileSource::Verified(verified), file_meta)
+        }
+        FileMetadata::Symlink(sym_meta) => {
+            let verified = verified.expect("symlink write must be pre-staged");
+            apply::PreparedEntry::Symlink(apply::SymlinkSource::Verified(verified), sym_meta)
+        }
+        FileMetadata::Dir(_) => unreachable!("prepared_leaf_entry only accepts files or symlinks"),
+    }
+}
+
+fn install_leaf_conditional(
+    central_fs: meta::RootedFs<'_>,
     path: &CanonicalPath,
+    source_meta: &FileMetadata,
+    central_expected: Option<&FileMetadata>,
+    verified: Option<apply::VerifiedContent>,
+    dirty_dirs: &mut apply::DirSyncBatch,
 ) -> Result<(), RestoreError> {
-    let meta = ctx
-        .source_manifest
-        .get(path)
-        .expect("subtree path exists in source manifest");
-    let Some(dir_meta) = meta.as_dir() else {
-        if matches!(ctx.plan.planned.get(path), Some(PlannedLeaf::Install(_))) {
-            let verified = ctx.pre_staged.remove(path);
-            install(ctx.central_fs, path, meta, verified, ctx.dirty_dirs)?;
-        }
-        return Ok(());
+    let entry = prepared_leaf_entry(source_meta, verified);
+    let mutation = match central_expected {
+        None => apply::Mutation::Create(entry),
+        Some(expected_meta) => apply::Mutation::Replace {
+            expected: apply::ExpectedEntry::Exact(expected_meta.clone()),
+            new: entry,
+        },
     };
+    execute_conditional(central_fs, path, mutation, dirty_dirs)
+}
 
-    let direct_deletes = ctx
-        .delete_children
-        .get(path)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let direct_sources = ctx
-        .source_children
-        .get(path)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let path_needs_install = matches!(ctx.plan.planned.get(path), Some(PlannedLeaf::Install(_)));
-    let has_direct_child_install = direct_sources
-        .iter()
-        .any(|c| matches!(ctx.plan.planned.get(c), Some(PlannedLeaf::Install(_))));
-    let dir_needs_mutation =
-        path_needs_install || !direct_deletes.is_empty() || has_direct_child_install;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyDirFinalAction {
+    RemoveDir,
+    ReplaceWithLeaf,
+}
 
-    let mut local_widen = WidenGuard::new();
-    if let Some(FileMetadata::Dir(existing_dir)) = ctx.central_manifest.get(path) {
-        if dir_needs_mutation && (existing_dir.mode() & 0o700) != 0o700 {
-            local_widen.widen_dir(ctx.central_handle, path)?;
-        }
-    } else {
-        let writable = dir_meta.with_mode((dir_meta.mode() & 0o7777) | 0o700);
-        let target = ctx.central_fs.target(path)?;
-        if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-            &target,
-            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(writable)),
-            apply::DisplacedDisposition::DisposableTrash,
-            Some(ctx.dirty_dirs),
-        )? {
-            commit_disposable_reclaim(validated, ctx.central_fs.root(), path)?;
-        }
-    }
-
-    for del_child in direct_deletes {
-        let target = ctx.central_fs.target(del_child)?;
-        if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-            &target,
-            apply::Mutation::ForceRemove { recursive: true },
-            apply::DisplacedDisposition::DisposableTrash,
-            Some(ctx.dirty_dirs),
-        )? {
-            commit_disposable_reclaim(validated, ctx.central_fs.root(), del_child)?;
-        }
-    }
-
-    for child in direct_sources {
-        let child_meta = ctx
-            .source_manifest
-            .get(child)
-            .expect("source child exists in source manifest");
-        if child_meta.is_dir() {
-            apply_dir_subtree(ctx, child)?;
-        } else if matches!(ctx.plan.planned.get(child), Some(PlannedLeaf::Install(_))) {
-            let verified = ctx.pre_staged.remove(child);
-            install(ctx.central_fs, child, child_meta, verified, ctx.dirty_dirs)?;
-        }
-    }
-
-    if dir_needs_mutation {
-        let target = ctx.central_fs.target(path)?;
-        if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-            &target,
-            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(dir_meta)),
-            apply::DisplacedDisposition::DisposableTrash,
-            Some(ctx.dirty_dirs),
-        )? {
-            commit_disposable_reclaim(validated, ctx.central_fs.root(), path)?;
-        }
-        local_widen.disarm();
-    }
-    drop(local_widen);
-    Ok(())
+enum TraversalFrame {
+    EnterSourceDir(CanonicalPath),
+    FinishSourceDir {
+        path: CanonicalPath,
+        dir_meta: meta::DirMetadata,
+        current_live_mode: u32,
+        widened: bool,
+        dir_needs_mutation: bool,
+    },
+    EnterEmptyCentralDir {
+        path: CanonicalPath,
+        action: EmptyDirFinalAction,
+    },
+    FinishEmptyCentralDir {
+        path: CanonicalPath,
+        current_live_mode: u32,
+        widened: bool,
+        action: EmptyDirFinalAction,
+    },
+    RemoveCentralLeaf(CanonicalPath),
+    InstallSourceLeaf(CanonicalPath),
 }
 
 fn apply_disk(
@@ -1146,10 +1345,12 @@ fn apply_disk(
     source_manifest: &CompleteManifest,
     central_manifest: &CompleteManifest,
     pre_staged: &mut BTreeMap<CanonicalPath, apply::VerifiedContent>,
+    budget: DescriptorBudget,
 ) -> Result<(), RestoreError> {
-    let ancestor_widen_guard = widen_prefix_ancestors(central_handle, prefix)?;
     let central_fs = meta::RootedFs::at_handle(central_handle);
-    let mut dirty_dirs = apply::DirSyncBatch::with_max_fds(RESTORE_MAX_SYNC_DIR_FDS);
+    let mut widen_stack = WidenStack::new(central_handle, budget.max_widen_fds);
+    widen_prefix_ancestors(&mut widen_stack, central_fs, prefix)?;
+    let mut dirty_dirs = apply::DirSyncBatch::with_max_fds(budget.max_sync_fds);
 
     let mut source_children: BTreeMap<CanonicalPath, Vec<CanonicalPath>> = BTreeMap::new();
     for path in source_manifest.keys() {
@@ -1161,88 +1362,285 @@ fn apply_disk(
         }
     }
 
-    let mut delete_children: BTreeMap<CanonicalPath, Vec<CanonicalPath>> = BTreeMap::new();
-    for path in &plan.deletes {
+    let mut central_children: BTreeMap<CanonicalPath, Vec<CanonicalPath>> = BTreeMap::new();
+    for path in central_manifest.keys() {
+        if path == prefix {
+            continue;
+        }
         if let Some(parent) = path.parent() {
-            if source_manifest
-                .get(&parent)
-                .is_some_and(FileMetadata::is_dir)
-            {
-                delete_children.entry(parent).or_default().push(path.clone());
+            central_children
+                .entry(parent)
+                .or_default()
+                .push(path.clone());
+        }
+    }
+
+    let mut stack = vec![TraversalFrame::EnterSourceDir(prefix.clone())];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            TraversalFrame::EnterSourceDir(path) => {
+                let meta = source_manifest
+                    .get(&path)
+                    .expect("source directory path exists in source manifest");
+                let dir_meta = meta
+                    .as_dir()
+                    .expect("EnterSourceDir only handles directory entries");
+
+                let direct_sources = source_children
+                    .get(&path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let direct_deletes: Vec<&CanonicalPath> = central_children
+                    .get(&path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|c| !source_manifest.contains_key(c))
+                    .collect();
+                let path_needs_install =
+                    matches!(plan.planned.get(&path), Some(PlannedLeaf::Install));
+                let has_direct_child_install = direct_sources
+                    .iter()
+                    .any(|c| matches!(plan.planned.get(c), Some(PlannedLeaf::Install)));
+                // Restoring at `/` may create `.arborsync-tmp/` inside `/`
+                // during pre-staging or mutation staging, mutating `/`'s mtime.
+                let root_tmp_dirty = path.is_root() && !plan.changes.is_empty();
+                let dir_needs_mutation = path_needs_install
+                    || !direct_deletes.is_empty()
+                    || has_direct_child_install
+                    || root_tmp_dirty;
+
+                let (current_live_mode, widened) = match central_manifest.get(&path) {
+                    Some(FileMetadata::Dir(existing_dir)) => {
+                        if dir_needs_mutation {
+                            widen_existing_central_dir(
+                                &mut widen_stack,
+                                central_fs,
+                                &path,
+                                *existing_dir,
+                            )?
+                        } else {
+                            (existing_dir.mode(), false)
+                        }
+                    }
+                    Some(existing_leaf) => {
+                        let writable = dir_meta.with_mode((dir_meta.mode() & 0o7777) | 0o700);
+                        execute_conditional(
+                            central_fs,
+                            &path,
+                            apply::Mutation::Replace {
+                                expected: apply::ExpectedEntry::Exact(existing_leaf.clone()),
+                                new: apply::PreparedEntry::Dir(writable),
+                            },
+                            &mut dirty_dirs,
+                        )?;
+                        (writable.mode(), false)
+                    }
+                    None if path.is_root() => {
+                        // `RestoreDestination::Missing::materialize` already created
+                        // the root directory on disk; capture its live mode and widen
+                        // if needed under restrictive umasks.
+                        let st = meta::fstat_fd(central_handle.as_raw_fd())
+                            .map_err(|err| io_at(central_handle.display_root(), err))?;
+                        let created = meta::DirMetadata::new(st.mtime_ns(), st.mode());
+                        if dir_needs_mutation && (created.mode() & 0o700) != 0o700 {
+                            widen_existing_central_dir(
+                                &mut widen_stack,
+                                central_fs,
+                                &path,
+                                created,
+                            )?
+                        } else {
+                            (created.mode(), false)
+                        }
+                    }
+                    None => {
+                        let writable = dir_meta.with_mode((dir_meta.mode() & 0o7777) | 0o700);
+                        execute_conditional(
+                            central_fs,
+                            &path,
+                            apply::Mutation::Create(apply::PreparedEntry::Dir(writable)),
+                            &mut dirty_dirs,
+                        )?;
+                        (writable.mode(), false)
+                    }
+                };
+
+                stack.push(TraversalFrame::FinishSourceDir {
+                    path: path.clone(),
+                    dir_meta,
+                    current_live_mode,
+                    widened,
+                    dir_needs_mutation,
+                });
+
+                // Push `direct_sources` first (reversed) so `direct_deletes`
+                // pop and execute first, followed by `direct_sources` in
+                // lexicographical order.
+                for child in direct_sources.iter().rev() {
+                    let child_meta = source_manifest
+                        .get(child)
+                        .expect("source child exists in source manifest");
+                    if child_meta.is_dir() {
+                        stack.push(TraversalFrame::EnterSourceDir(child.clone()));
+                    } else if matches!(plan.planned.get(child), Some(PlannedLeaf::Install)) {
+                        if matches!(central_manifest.get(child), Some(FileMetadata::Dir(_))) {
+                            stack.push(TraversalFrame::EnterEmptyCentralDir {
+                                path: child.clone(),
+                                action: EmptyDirFinalAction::ReplaceWithLeaf,
+                            });
+                        } else {
+                            stack.push(TraversalFrame::InstallSourceLeaf(child.clone()));
+                        }
+                    }
+                }
+
+                for del_child in direct_deletes.into_iter().rev() {
+                    let del_meta = central_manifest
+                        .get(del_child)
+                        .expect("deleted central child exists in central manifest");
+                    if del_meta.is_dir() {
+                        stack.push(TraversalFrame::EnterEmptyCentralDir {
+                            path: del_child.clone(),
+                            action: EmptyDirFinalAction::RemoveDir,
+                        });
+                    } else {
+                        stack.push(TraversalFrame::RemoveCentralLeaf(del_child.clone()));
+                    }
+                }
+            }
+            TraversalFrame::FinishSourceDir {
+                path,
+                dir_meta,
+                current_live_mode,
+                widened,
+                dir_needs_mutation,
+            } => {
+                if dir_needs_mutation {
+                    execute_conditional(
+                        central_fs,
+                        &path,
+                        apply::Mutation::Replace {
+                            expected: apply::ExpectedEntry::Dir {
+                                mode: current_live_mode,
+                            },
+                            new: apply::PreparedEntry::Dir(dir_meta),
+                        },
+                        &mut dirty_dirs,
+                    )?;
+                    if widened {
+                        widen_stack.disarm_top(&path);
+                    }
+                }
+            }
+            TraversalFrame::EnterEmptyCentralDir { path, action } => {
+                let existing_dir = central_manifest
+                    .get(&path)
+                    .expect("central directory exists in central manifest")
+                    .as_dir()
+                    .expect("EnterEmptyCentralDir only handles central directories");
+                let (current_live_mode, widened) =
+                    widen_existing_central_dir(&mut widen_stack, central_fs, &path, existing_dir)?;
+
+                stack.push(TraversalFrame::FinishEmptyCentralDir {
+                    path: path.clone(),
+                    current_live_mode,
+                    widened,
+                    action,
+                });
+
+                let children = central_children
+                    .get(&path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for child in children.iter().rev() {
+                    let child_meta = central_manifest
+                        .get(child)
+                        .expect("central descendant exists in central manifest");
+                    if child_meta.is_dir() {
+                        stack.push(TraversalFrame::EnterEmptyCentralDir {
+                            path: child.clone(),
+                            action: EmptyDirFinalAction::RemoveDir,
+                        });
+                    } else {
+                        stack.push(TraversalFrame::RemoveCentralLeaf(child.clone()));
+                    }
+                }
+            }
+            TraversalFrame::FinishEmptyCentralDir {
+                path,
+                current_live_mode,
+                widened,
+                action,
+            } => {
+                match action {
+                    EmptyDirFinalAction::RemoveDir => {
+                        execute_conditional(
+                            central_fs,
+                            &path,
+                            apply::Mutation::Remove {
+                                expected: apply::ExpectedEntry::Dir {
+                                    mode: current_live_mode,
+                                },
+                            },
+                            &mut dirty_dirs,
+                        )?;
+                    }
+                    EmptyDirFinalAction::ReplaceWithLeaf => {
+                        let source_meta = source_manifest
+                            .get(&path)
+                            .expect("dir-to-leaf replacement exists in source manifest");
+                        let verified = pre_staged.remove(&path);
+                        let entry = prepared_leaf_entry(source_meta, verified);
+                        execute_conditional(
+                            central_fs,
+                            &path,
+                            apply::Mutation::Replace {
+                                expected: apply::ExpectedEntry::Dir {
+                                    mode: current_live_mode,
+                                },
+                                new: entry,
+                            },
+                            &mut dirty_dirs,
+                        )?;
+                    }
+                }
+                if widened {
+                    widen_stack.disarm_top(&path);
+                }
+            }
+            TraversalFrame::RemoveCentralLeaf(path) => {
+                let central_meta = central_manifest
+                    .get(&path)
+                    .expect("deleted central leaf exists in central manifest");
+                execute_conditional(
+                    central_fs,
+                    &path,
+                    apply::Mutation::Remove {
+                        expected: apply::ExpectedEntry::Exact(central_meta.clone()),
+                    },
+                    &mut dirty_dirs,
+                )?;
+            }
+            TraversalFrame::InstallSourceLeaf(path) => {
+                let source_meta = source_manifest
+                    .get(&path)
+                    .expect("installed source leaf exists in source manifest");
+                let verified = pre_staged.remove(&path);
+                install_leaf_conditional(
+                    central_fs,
+                    &path,
+                    source_meta,
+                    central_manifest.get(&path),
+                    verified,
+                    &mut dirty_dirs,
+                )?;
             }
         }
     }
-    for children in delete_children.values_mut() {
-        children.sort();
-    }
 
-    let mut ctx = ApplySubtreeCtx {
-        central_handle,
-        central_fs,
-        central_manifest,
-        source_manifest,
-        plan,
-        source_children: &source_children,
-        delete_children: &delete_children,
-        pre_staged,
-        dirty_dirs: &mut dirty_dirs,
-    };
-    apply_dir_subtree(&mut ctx, prefix)?;
     dirty_dirs.sync_all()?;
-    drop(ancestor_widen_guard);
-    Ok(())
-}
-
-fn install(
-    central_fs: meta::RootedFs<'_>,
-    path: &CanonicalPath,
-    meta: &FileMetadata,
-    verified: Option<apply::VerifiedContent>,
-    dirty_dirs: &mut apply::DirSyncBatch,
-) -> Result<(), RestoreError> {
-    let central_root = central_fs.root();
-    let target = central_fs.target(path)?;
-    match *meta {
-        FileMetadata::Dir(dir) => {
-            let writable = dir.with_mode((dir.mode() & 0o7777) | 0o700);
-            if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-                &target,
-                apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(writable)),
-                apply::DisplacedDisposition::DisposableTrash,
-                Some(dirty_dirs),
-            )? {
-                commit_disposable_reclaim(validated, central_root, path)?;
-            }
-        }
-        FileMetadata::File(file_meta) => {
-            let verified = verified.expect("regular file write must be pre-staged");
-            if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-                &target,
-                apply::Mutation::ForceInstall(apply::PreparedEntry::File(
-                    apply::FileSource::Verified(verified),
-                    file_meta,
-                )),
-                apply::DisplacedDisposition::DisposableTrash,
-                Some(dirty_dirs),
-            )? {
-                commit_disposable_reclaim(validated, central_root, path)?;
-            }
-        }
-        FileMetadata::Symlink(sym_meta) => {
-            let verified = verified.expect("symlink write must be pre-staged");
-            if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-                &target,
-                apply::Mutation::ForceInstall(apply::PreparedEntry::Symlink(
-                    apply::SymlinkSource::Verified(verified),
-                    sym_meta,
-                )),
-                apply::DisplacedDisposition::DisposableTrash,
-                Some(dirty_dirs),
-            )? {
-                commit_disposable_reclaim(validated, central_root, path)?;
-            }
-        }
-    }
+    drop(widen_stack);
     Ok(())
 }
 
@@ -1740,7 +2138,8 @@ mod tests {
         manifest.insert(prefix("/src/unchanged.txt"), unchanged.clone());
         manifest.insert(prefix("/src/changed.txt"), new_changed.clone());
 
-        let verified_manifest = VerifiedDestinationManifest::from_test_entries(manifest.clone());
+        let verified_manifest =
+            VerifiedDestinationManifest::from_test_entries(&prefix("/src"), manifest.clone());
         let tmp_handle = meta::RootHandle::open(tmp.path()).unwrap();
         let tmp_fs = meta::RootedFs::at_handle(&tmp_handle);
         commit_manifest(&store, tmp_fs, &prefix("/src"), &verified_manifest).unwrap();
@@ -1792,18 +2191,16 @@ mod tests {
     }
 
     #[test]
-    fn install_replaces_existing_file_without_opening_or_rehashing_it() {
+    fn install_leaf_conditional_checks_expected_state_and_does_not_block_on_fifo() {
         let tmp = tempfile::tempdir().unwrap();
         let central = tmp.path().join("central");
         let source = tmp.path().join("source");
         fs::create_dir_all(central.join("src")).unwrap();
         fs::create_dir_all(&source).unwrap();
 
-        // Put an unreadable regular file AND a FIFO in central; install checks symlink_metadata
-        // rather than collect_from_path so it neither opens/hashes the old file nor blocks on FIFO.
-        let old_file = central.join("src/replace.txt");
-        fs::write(&old_file, b"old-unreadable").unwrap();
-        fs::set_permissions(&old_file, fs::Permissions::from_mode(0o000)).unwrap();
+        let existing_file = central.join("src/replace.txt");
+        fs::write(&existing_file, b"old-expected").unwrap();
+        let expected_meta = meta::collect_from_path(&existing_file).unwrap().unwrap();
 
         let fifo_path = central.join("src/was_fifo.txt");
         assert!(
@@ -1849,26 +2246,32 @@ mod tests {
         )
         .unwrap();
         let mut dirty_dirs = apply::DirSyncBatch::default();
-        install(
+
+        // Matching expected state replaces cleanly.
+        install_leaf_conditional(
             central_fs,
             &prefix("/src/replace.txt"),
             &replace_meta,
+            Some(&expected_meta),
             Some(replace_verified),
             &mut dirty_dirs,
         )
         .unwrap();
-        install(
+        assert_eq!(fs::read(central.join("src/replace.txt")).unwrap(), b"fresh-bytes");
+
+        // Creating into a slot occupied by an unexpected FIFO diverges cleanly
+        // without blocking or overwriting the FIFO.
+        let fifo_err = install_leaf_conditional(
             central_fs,
             &prefix("/src/was_fifo.txt"),
             &fifo_meta,
+            None,
             Some(fifo_verified),
             &mut dirty_dirs,
         )
-        .unwrap();
+        .expect_err("Create over unexpected FIFO must diverge cleanly");
+        assert!(matches!(fifo_err, RestoreError::Io { .. }));
         dirty_dirs.sync_all().unwrap();
-
-        assert_eq!(fs::read(central.join("src/replace.txt")).unwrap(), b"fresh-bytes");
-        assert_eq!(fs::read(central.join("src/was_fifo.txt")).unwrap(), b"now-regular");
     }
 
     #[test]
@@ -2004,7 +2407,8 @@ mod tests {
         // Missing ancestor `/a` for prefix `/a/b` must error instead of fabricating Dir(0, 0o40755).
         let central_handle = meta::RootHandle::open(&central).unwrap();
         let central_fs = meta::RootedFs::at_handle(&central_handle);
-        let manifest = VerifiedDestinationManifest::from_test_entries(BTreeMap::new());
+        let manifest =
+            VerifiedDestinationManifest::from_test_entries(&prefix("/a/b"), BTreeMap::new());
         let missing_err = commit_manifest(&store, central_fs, &prefix("/a/b"), &manifest)
             .expect_err("missing ancestor must fail rather than fabricate directory metadata");
         assert!(matches!(missing_err, RestoreError::Io { .. }));
@@ -2154,5 +2558,65 @@ mod tests {
             "outside directory must never be modified or deleted through intermediate symlink"
         );
         assert!(!outside.join("sub/replacement.txt").exists());
+    }
+
+    #[test]
+    fn widen_stack_spills_under_cap_and_restores_all_nested_dirs_verifying_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        fs::create_dir_all(&central).unwrap();
+
+        let mut dir_paths = Vec::new();
+        let mut cur_host = central.clone();
+        let mut cur_rel = String::new();
+        for i in 0..10 {
+            let seg = format!("d{i:02}");
+            cur_host.push(&seg);
+            cur_rel.push('/');
+            cur_rel.push_str(&seg);
+            fs::create_dir(&cur_host).unwrap();
+            dir_paths.push((cur_host.clone(), prefix(&cur_rel)));
+        }
+        // Make all 10 nested directories 0o555 bottom-up.
+        for (host, _) in dir_paths.iter().rev() {
+            fs::set_permissions(host, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let handle = meta::RootHandle::open(&central).unwrap();
+        {
+            let mut stack = WidenStack::new(&handle, 2);
+            for (_, rel) in &dir_paths {
+                let orig = stack.widen_dir(rel).unwrap();
+                assert_eq!(orig, Some(0o555));
+                assert!(
+                    stack.pinned_count <= 2,
+                    "pinned_count {} exceeded max_pinned 2",
+                    stack.pinned_count
+                );
+            }
+            assert_eq!(stack.entries.len(), 10);
+            assert_eq!(stack.pinned_count, 2);
+            assert_eq!(
+                stack.entries.iter().filter(|e| !e.is_pinned()).count(),
+                8,
+                "oldest 8 entries must be spilled"
+            );
+            // Drop `stack` without disarming: all 10 (2 pinned + 8 spilled)
+            // must be restored deepest-first to 0o555.
+        }
+
+        for (host, _) in &dir_paths {
+            assert_eq!(
+                fs::symlink_metadata(host).unwrap().mode() & 0o777,
+                0o555,
+                "{} must be restored to 0o555 after WidenStack drop",
+                host.display()
+            );
+        }
+
+        // Restore writable modes top-down before tempdir cleanup.
+        for (host, _) in &dir_paths {
+            fs::set_permissions(host, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }

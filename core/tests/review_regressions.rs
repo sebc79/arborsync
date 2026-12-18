@@ -26051,3 +26051,469 @@ fn restore_110_readonly_sibling_dirs_succeeds_under_64_fd_soft_limit() {
     );
 }
 
+/// Round 34 Finding 1 (High, E2E):
+/// Every restore filesystem mutation is conditional on the captured
+/// `central_manifest` (`Create`, `Replace`, `Remove`) — never `ForceRemove`
+/// or `ForceInstall` — so concurrent writes inside obsolete directories,
+/// directories being replaced by files, or obsolete files scheduled for
+/// deletion abort cleanly without deleting user data or sealing an epoch.
+#[test]
+fn restore_refuses_to_delete_unexpected_file_created_in_obsolete_or_replaced_dir() {
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::RestoreSession;
+    use arborsync_core::storage::RedbStorage;
+
+    let prefix = p("/src");
+
+    // Variant A: Unexpected file created inside an empty obsolete directory
+    // scheduled for deletion.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src/obsolete")).unwrap();
+        fs::write(central.join("src/keep.txt"), b"v1").unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.txt"), b"v1").unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        let unexpected = central.join("src/obsolete/new_file.txt");
+        fs::write(&unexpected, b"DO_NOT_DELETE").unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("restore must refuse to delete obsolete dir with unexpected child");
+        let _ = err;
+        assert!(
+            unexpected.exists(),
+            "unexpected file inside obsolete directory must NOT be deleted"
+        );
+        assert_eq!(fs::read(&unexpected).unwrap(), b"DO_NOT_DELETE");
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "diverged restore must NOT seal an epoch"
+        );
+    }
+
+    // Variant B: Unexpected file created inside an empty central directory
+    // scheduled to be replaced by a regular file.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src/d")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("d"), b"now-a-file").unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        let unexpected = central.join("src/d/new_file.txt");
+        fs::write(&unexpected, b"KEEP_ME").unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("restore must refuse dir-to-file replacement when unexpected child exists");
+        let _ = err;
+        assert!(
+            unexpected.exists(),
+            "unexpected file inside dir scheduled for file replacement must NOT be deleted"
+        );
+        assert_eq!(fs::read(&unexpected).unwrap(), b"KEEP_ME");
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "diverged dir-to-file restore must NOT seal an epoch"
+        );
+    }
+
+    // Variant C: Obsolete file modified after collection before execute().
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::write(central.join("src/old.txt"), b"v1").unwrap();
+        fs::create_dir_all(&source).unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        let obsolete_file = central.join("src/old.txt");
+        fs::write(&obsolete_file, b"edited").unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("restore must refuse to delete an obsolete file modified after collect");
+        let _ = err;
+        assert!(
+            obsolete_file.exists(),
+            "modified obsolete file must NOT be deleted"
+        );
+        assert_eq!(fs::read(&obsolete_file).unwrap(), b"edited");
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "diverged obsolete-file restore must NOT seal an epoch"
+        );
+    }
+}
+
+/// Round 34 Finding 2 (High, E2E):
+/// `restore_entry_matches` and `VerifiedDestinationManifest::verify` enforce
+/// exact equivalence on ALL synchronized attributes (`kind`, `size`,
+/// `content_hash`, `mode`, `mtime_ns`), refusing to seal when a retained file's
+/// permissions or mtime change between `collect()` and `execute()`.
+#[test]
+fn restore_refuses_to_seal_when_retained_file_permissions_or_mtime_change() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::RestoreSession;
+    use arborsync_core::storage::RedbStorage;
+
+    let fixed_time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    let prefix = p("/src");
+
+    // Variant A: Retained file permissions changed (`chmod 0o777`) between collect and execute.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(central.join("src/same.txt"), b"identical").unwrap();
+        fs::write(source.join("same.txt"), b"identical").unwrap();
+        for f in [central.join("src/same.txt"), source.join("same.txt")] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+            filetime::set_file_mtime(&f, fixed_time).unwrap();
+        }
+        for d in [central.join("src"), source.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            filetime::set_file_mtime(&d, fixed_time).unwrap();
+        }
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        fs::set_permissions(
+            central.join("src/same.txt"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("retained file mode drift must fail verification before sealing");
+        let _ = err;
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "restore must NEVER seal when retained file permissions changed"
+        );
+    }
+
+    // Variant B: Retained file mtime bumped by +10s preserving content and mode.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(central.join("src/same.txt"), b"identical").unwrap();
+        fs::write(source.join("same.txt"), b"identical").unwrap();
+        for f in [central.join("src/same.txt"), source.join("same.txt")] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+            filetime::set_file_mtime(&f, fixed_time).unwrap();
+        }
+        for d in [central.join("src"), source.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            filetime::set_file_mtime(&d, fixed_time).unwrap();
+        }
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        let bumped_time = filetime::FileTime::from_unix_time(1_700_000_010, 0);
+        filetime::set_file_mtime(central.join("src/same.txt"), bumped_time).unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("retained file mtime drift must fail verification before sealing");
+        let _ = err;
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "restore must NEVER seal when retained file mtime changed"
+        );
+    }
+}
+
+/// Round 34 Finding 3 (Medium, E2E):
+/// Iterative traversal plus shared `DescriptorBudget` and spillable `WidenStack`
+/// allow restoring 68 nested existing read-only (`0o555`) directories cleanly
+/// under a 64-descriptor soft `RLIMIT_NOFILE` limit.
+#[test]
+fn restore_68_nested_readonly_dirs_succeeds_under_64_fd_soft_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    use arborsync_core::recovery::{MasterRecoveryMark, SealedEpoch};
+
+    const CHILD_ENV: &str = "ARBORSYNC_TEST_NESTED_68_RLIMIT_64";
+    const DEPTH: usize = 68;
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) },
+            0,
+            "getrlimit(RLIMIT_NOFILE) failed"
+        );
+        assert!(
+            rlim.rlim_cur <= 64,
+            "expected child soft RLIMIT_NOFILE <= 64, got {}",
+            rlim.rlim_cur
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+
+        let mut c_dirs = Vec::with_capacity(DEPTH);
+        let mut s_dirs = Vec::with_capacity(DEPTH);
+        let mut c_cur = central.join("src");
+        let mut s_cur = source.clone();
+        for i in 0..DEPTH {
+            let name = format!("d{i:02}");
+            c_cur = c_cur.join(&name);
+            s_cur = s_cur.join(&name);
+            fs::create_dir(&c_cur).unwrap();
+            fs::create_dir(&s_cur).unwrap();
+            c_dirs.push(c_cur.clone());
+            s_dirs.push(s_cur.clone());
+        }
+        fs::write(c_cur.join("leaf.txt"), b"old").unwrap();
+        fs::write(s_cur.join("leaf.txt"), b"new").unwrap();
+
+        // Lock all 68 nested directories to `0o555` bottom-up on both trees.
+        for dir in c_dirs.iter().rev() {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        for dir in s_dirs.iter().rev() {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let store =
+            arborsync_core::storage::RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let outcome =
+            arborsync_core::restore::restore_prefix(&store, &central, &source, &p("/src"))
+                .unwrap();
+        assert_eq!(outcome.generation, 1);
+        assert!(!outcome.already_matched);
+        assert_eq!(fs::read(c_cur.join("leaf.txt")).unwrap(), b"new");
+        for (idx, dir) in c_dirs.iter().enumerate() {
+            assert_eq!(
+                fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o555,
+                "nested dir d{idx:02} must preserve 0o555 permissions after restore"
+            );
+        }
+        assert!(
+            matches!(
+                store.recovery_mark(&p("/src")).unwrap(),
+                Some(MasterRecoveryMark::Sealed(SealedEpoch { seq: 1, .. }))
+            ),
+            "epoch 1 must be cleanly sealed after 68-deep read-only restore"
+        );
+
+        // Restore writable permissions top-down before tempdir cleanup.
+        for dir in &c_dirs {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+        for dir in &s_dirs {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "restore_68_nested_readonly_dirs_succeeds_under_64_fd_soft_limit",
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env(CHILD_ENV, "1");
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut rlim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            rlim.rlim_cur = rlim.rlim_max.min(64);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "68-nested 64-FD child restore test failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Round 34 Finding 4 (High, E2E):
+/// Pinned-handle root preparation (`prepare_root_with_handle`) recovers
+/// uncommitted displaced records and cleans disposable `.arborsync-tmp/`
+/// strictly through the pinned `RootHandle` across `Master::open`,
+/// `Slave::open`, and `RestoreSession`, rejecting a substituted root without
+/// ever touching the replacement directory or its `.arborsync-tmp/`.
+#[test]
+fn prepare_root_with_handle_rejects_substituted_root_without_touching_replacement() {
+    use arborsync_core::LoadedMaster;
+    use arborsync_core::master::Master;
+    use arborsync_core::path::RESERVED_TMP;
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::RestoreSession;
+    use arborsync_core::storage::{MutationId, RedbStorage};
+
+    // 1. Master::open and Slave::open recover displaced entries and wipe
+    //    disposable `.arborsync-tmp/` cleanly through pinned handles.
+    {
+        let s = SyncSandbox::new();
+        let central = s.central_root().to_path_buf();
+        plant_master_displaced_v2(
+            &central,
+            "disp-e2e-m",
+            MutationId::random(),
+            "disp-e2e-m.entry",
+            b"master-recovered",
+            p("/src/recovered.txt"),
+            None,
+            None,
+            None,
+        );
+        let trash = central.join(RESERVED_TMP).join("trash-old");
+        fs::write(&trash, b"wipe-me").unwrap();
+
+        let cfg = s.write_master_config(vec![arborsync_core::config::SlaveAcl {
+            id: "dev-alice".into(),
+            public_keys: vec![arborsync_core::keys::format_hex_key(&ALICE)],
+            allowed_prefixes: vec!["/src".into()],
+        }]);
+        let store = RedbStorage::open(&s.master_db()).unwrap();
+        let _master = Master::open(LoadedMaster::load(&cfg).unwrap(), store).unwrap();
+        assert_eq!(
+            fs::read(central.join("src/recovered.txt")).unwrap(),
+            b"master-recovered"
+        );
+        assert!(!central.join(RESERVED_TMP).exists());
+
+        // Slave::open also recovers its checkout root cleanly through pinned handle.
+        let local = s.add_checkout("dev-alice", "src");
+        plant_slave_displaced_v2(
+            &local,
+            "disp-e2e-s",
+            MutationId::random(),
+            "disp-e2e-s.entry",
+            b"slave-recovered",
+            p("/slave_rec.txt"),
+            p("/src/slave_rec.txt"),
+        );
+        let _slave = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            mem_store(),
+            MemoryContent::new(),
+        );
+        let sidecar = conflict_sidecar_path(&local, &p("/src/slave_rec.txt"), &hash_bytes(b"slave-recovered"));
+        assert_eq!(
+            fs::read(sidecar).unwrap(),
+            b"slave-recovered",
+            "slave startup recovery must rescue PreserveAsConflict entry via pinned handle"
+        );
+        assert!(!local.join(RESERVED_TMP).exists());
+    }
+
+    // 2. Post-collect root substitution on `RestoreSession` fails closed and
+    //    never touches the replacement root or its `.arborsync-tmp/`.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::write(central.join("src/a.txt"), b"orig-a").unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.txt"), b"new-a").unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let prefix = p("/src");
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        // Substitute `central` with a foreign directory holding its own `.arborsync-tmp/`
+        // sentinel and live file.
+        let moved = tmp.path().join("central-detached");
+        fs::rename(&central, &moved).unwrap();
+        fs::create_dir_all(central.join(RESERVED_TMP)).unwrap();
+        let foreign_tmp = central.join(RESERVED_TMP).join("foreign-sentinel.txt");
+        let foreign_live = central.join("foreign-keep.txt");
+        fs::write(&foreign_tmp, b"DO_NOT_WIPE_TMP").unwrap();
+        fs::write(&foreign_live, b"DO_NOT_TOUCH_ROOT").unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("substituted restore root must be rejected");
+        let _ = err;
+        assert_eq!(
+            fs::read(&foreign_tmp).unwrap(),
+            b"DO_NOT_WIPE_TMP",
+            "replacement root's .arborsync-tmp must NOT be touched"
+        );
+        assert_eq!(
+            fs::read(&foreign_live).unwrap(),
+            b"DO_NOT_TOUCH_ROOT",
+            "replacement root's files must NOT be touched"
+        );
+        assert!(
+            !central.join("src").exists(),
+            "restore must NOT write into replacement root"
+        );
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "substituted restore must NOT seal an epoch"
+        );
+    }
+}
+
