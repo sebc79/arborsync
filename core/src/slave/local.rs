@@ -16,7 +16,10 @@ use crate::storage::{
 use crate::watch::LocalEvent;
 
 use super::operations::{ClaimHandle, ClaimId, ClaimOp, DirCasBasis, LockKind};
-use super::outbound::{Admission, DirtyMode, OutboundIntent, PersistedCoverage, RenameHint, StageMode};
+use super::outbound::{
+    Admission, AdmissionPolicy, AdmitInspected, DeletePermit, DirtyMode, OutboundIntent,
+    PersistedCoverage, RenameHint, StageTarget,
+};
 use super::recovery::OutboundMode;
 use super::{CheckoutFs, Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -465,23 +468,20 @@ impl Slave {
                             current_in_progress = None;
                             continue;
                         }
-                        if self.admit_outbound_intent_into(
-                            &id,
-                            &ck_id,
-                            OutboundIntent::Delete(&path),
-                            batch,
-                        )? == Admission::Blocked
-                        {
+                        let Some(delete_permit) =
+                            self.admit_delete_into(&id, &ck_id, &path, batch)?
+                        else {
                             self.outbound
                                 .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
                             self.finish_rescan_hash(&id, &path, None);
                             current_in_progress = None;
                             continue;
-                        }
+                        };
                         self.finish_rescan_hash(&id, &path, None);
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() == done.previous.as_ref() {
-                            let should_clear = self.note_removed_into(&id, &path, batch)?;
+                            let should_clear =
+                                self.note_removed_into(&id, &path, delete_permit, batch)?;
                             if should_clear {
                                 unverified.clear_prefix(ck_id, path);
                             }
@@ -1515,17 +1515,39 @@ impl Slave {
         let mut staged = Vec::new();
         let mut batch = PlannedBatch::default();
         let res = (|| -> Result<(), SlaveError> {
-            let walked = self.apply_inspected_dirty(
+            let walked = match self.admit_inspected_into(
                 checkout_id,
                 &ck,
-                path,
-                mode,
-                indexed.into_meta(),
+                &central,
+                &path,
                 inspected,
-                StageMode::Direct(&mut staged),
-                &mut unverified,
+                AdmissionPolicy::Reconcile,
                 &mut batch,
-            )?;
+            )? {
+                AdmitInspected::Admitted(admitted) => self.apply_admitted_dirty(
+                    checkout_id,
+                    &ck,
+                    path,
+                    mode,
+                    indexed.into_meta(),
+                    admitted,
+                    StageTarget::SingleReconcile(&mut staged),
+                    &mut unverified,
+                    &mut batch,
+                )?,
+                AdmitInspected::Blocked {
+                    needs_unverified,
+                    obstructed_dirtied,
+                    ..
+                } => {
+                    if needs_unverified {
+                        unverified.mark(ck.clone(), path.clone());
+                    }
+                    self.outbound
+                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                    obstructed_dirtied
+                }
+            };
             unverified
                 .commit_marks(&self.store)
                 .map_err(SlaveError::index)?;
@@ -1733,6 +1755,7 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         path: &CanonicalPath,
+        _permit: DeletePermit,
         batch: &mut PlannedBatch,
     ) -> Result<bool, SlaveError> {
         let central = self.checkout(checkout_id)?.central.clone();
@@ -1938,6 +1961,62 @@ impl Slave {
                         self.mark_unresolved(checkout_id, &root)?;
                     }
                     meta::PathPresence::Gone => {}
+                }
+            }
+        }
+        Ok(scheduled_dirty)
+    }
+
+    /// Schedule newly committed `PendingDelete` operations for dispatch.
+    ///
+    /// When subscribed, immediately dispatches every ready, steady-state,
+    /// unblocked delete via [`Self::restore_pending_entries_into`]. For any
+    /// delete that could not be dispatched immediately (e.g. currently blocked
+    /// by a pre-existing structural claim, or not yet subscribed), marks its
+    /// path dirty (`DirtyMode::RECONCILE`) and flags `needs_pump` so it has a
+    /// guaranteed forward-progress owner when the blocker settles or
+    /// subscription occurs.
+    pub(super) fn schedule_committed_deletes_into(
+        &mut self,
+        checkout_id: &str,
+        deletes: Vec<PendingDelete>,
+        batch: &mut PlannedBatch,
+    ) -> Result<bool, SlaveError> {
+        if deletes.is_empty() {
+            return Ok(false);
+        }
+        let mut scheduled_dirty = false;
+        let paths: Vec<CanonicalPath> = deletes.iter().map(|d| d.path().clone()).collect();
+        let pre_covered: HashSet<CanonicalPath> = if self.subscribed {
+            paths
+                .iter()
+                .filter(|p| self.outbound.has_active_structural_cover(checkout_id, p))
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        if self.subscribed {
+            let entries: Vec<(CanonicalPath, DurableOutboundOp)> = deletes
+                .into_iter()
+                .map(|d| (d.path().clone(), DurableOutboundOp::Delete(d)))
+                .collect();
+            scheduled_dirty |= self.restore_pending_entries_into(checkout_id, entries, batch)?;
+        }
+        for path in paths {
+            let dispatched = self.subscribed
+                && !pre_covered.contains(&path)
+                && self.outbound.has_active_structural_cover(checkout_id, &path);
+            if !dispatched {
+                let policy = self.path_policy(checkout_id, &path);
+                if policy.outbound == OutboundMode::Steady
+                    && !policy.quarantined
+                    && !policy.source_shielded
+                {
+                    self.outbound
+                        .mark_dirty(checkout_id, path, DirtyMode::RECONCILE);
+                    self.outbound.mark_needs_pump();
+                    scheduled_dirty = true;
                 }
             }
         }

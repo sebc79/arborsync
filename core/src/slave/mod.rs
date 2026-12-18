@@ -41,10 +41,10 @@ use crate::tune::Tune;
 use local::PlannedBatch;
 use operations::{
     ClaimId, DirCasBasis, FailureDisposition, JournalDispatchState, MetaJobGuard,
-    OperationRegistry, SettledOperation, classify_failure_disposition,
+    OperationRegistry, RecoveryDependency, SettledOperation, classify_failure_disposition,
 };
 use outbound::{DirtyMode, PersistedCoverage};
-use recovery::{OutboundMode, SourceState};
+use recovery::SourceState;
 
 pub use crate::apply::{ApplyError, BulkJobId, RollbackError};
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -2434,24 +2434,16 @@ impl Slave {
             FailureDisposition::AwaitRecovery => {
                 if let Some(op) = failed_op {
                     let op_id = op.op_id();
-                    let recovery_path = match op {
-                        FailedDurableOp::Delete { path, .. } => path,
+                    let dep = match op {
+                        FailedDurableOp::Delete { path, .. } => RecoveryDependency::Entry(path),
                         FailedDurableOp::Rename { from, to, .. } => {
-                            if self.outbound_mode(checkout_id, &from) == OutboundMode::Steady
-                                && self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
-                            {
-                                to
-                            } else {
-                                from
-                            }
+                            RecoveryDependency::Rename { from, to }
                         }
                     };
                     self.outbound.set_journal_dispatch_state(
                         checkout_id,
                         op_id,
-                        JournalDispatchState::AwaitingRecovery {
-                            path: recovery_path,
-                        },
+                        JournalDispatchState::AwaitingRecovery { dep },
                     );
                 }
                 self.persist_in_flight_obligations(Some(checkout_id))?;
@@ -2471,54 +2463,99 @@ impl Slave {
                     } else {
                         meta::PathPresence::Gone
                     };
-                    let settled_rename = self
+                    enum InvalidRenameRetirement {
+                        Superseded,
+                        Retired {
+                            fallback_deletes: Vec<PendingDelete>,
+                            needs_rescan: bool,
+                        },
+                    }
+                    let retirement = self
                         .store
                         .write_batch(|tx| {
                             let JournalSettlement::Settled(pending) =
                                 tx.settle_pending_rename(&ck, &from, op_id)?
                             else {
-                                return Ok(false);
+                                return Ok(InvalidRenameRetirement::Superseded);
                             };
+                            let mut fallback_deletes = Vec::new();
+                            let mut needs_rescan = false;
                             if failure == TransferFailure::InvalidRename
                                 && from_presence == meta::PathPresence::Gone
                                 && from.as_str() != "/"
                                 && central.covers(&from)
                                 && !is_reserved(&central, &from)
                             {
-                                if let SubtreeFallback::Complete(specs) = pending.fallback() {
-                                    for spec in specs {
-                                        let sp = spec.path();
-                                        if sp.as_str() != "/"
-                                            && central.covers(sp)
-                                            && !is_reserved(&central, sp)
-                                        {
-                                            tx.enqueue_pending_delete(
-                                                &ck,
-                                                sp.clone(),
-                                                spec.basis(),
-                                            )?;
+                                match pending.fallback() {
+                                    SubtreeFallback::Complete(specs) => {
+                                        for spec in specs {
+                                            let sp = spec.path();
+                                            if sp.as_str() != "/"
+                                                && central.covers(sp)
+                                                && !is_reserved(&central, sp)
+                                            {
+                                                let del = tx.enqueue_pending_delete(
+                                                    &ck,
+                                                    sp.clone(),
+                                                    spec.basis(),
+                                                )?;
+                                                fallback_deletes.push(del);
+                                            }
                                         }
+                                    }
+                                    SubtreeFallback::RequiresReconciliation => {
+                                        needs_rescan = true;
                                     }
                                 }
                             }
-                            Ok(true)
+                            Ok(InvalidRenameRetirement::Retired {
+                                fallback_deletes,
+                                needs_rescan,
+                            })
                         })
                         .map_err(SlaveError::index)?;
                     self.outbound.clear_journal_dispatch(checkout_id, op_id);
-                    if central.covers(&to) && !is_reserved(&central, &to) && to.as_str() != "/" {
-                        self.outbound
-                            .mark_dirty(checkout_id, to, DirtyMode::FORCED_SUBTREE);
-                    }
-                    if from_presence == meta::PathPresence::Here
-                        && central.covers(&from)
-                        && !is_reserved(&central, &from)
-                        && from.as_str() != "/"
-                    {
-                        self.outbound
-                            .mark_dirty(checkout_id, from, DirtyMode::FORCED_SUBTREE);
-                    }
+                    let (settled_rename, fallback_deletes, needs_rescan) = match retirement {
+                        InvalidRenameRetirement::Superseded => (false, Vec::new(), false),
+                        InvalidRenameRetirement::Retired {
+                            fallback_deletes,
+                            needs_rescan,
+                        } => (true, fallback_deletes, needs_rescan),
+                    };
                     self.clear_convergence_cache(checkout_id);
-                    let batch = self.pump_outbound_batch(None)?;
+                    let mut batch = PlannedBatch::default();
+                    let res = (|| -> Result<(), SlaveError> {
+                        let _ = self.schedule_committed_deletes_into(
+                            checkout_id,
+                            fallback_deletes,
+                            &mut batch,
+                        )?;
+                        if needs_rescan {
+                            self.start_rescan(checkout_id)?;
+                            self.step_crawl_into(crate::crawl::STEP_BUDGET, &mut batch)?;
+                        }
+                        if central.covers(&to)
+                            && !is_reserved(&central, &to)
+                            && to.as_str() != "/"
+                        {
+                            self.outbound
+                                .mark_dirty(checkout_id, to, DirtyMode::FORCED_SUBTREE);
+                        }
+                        if from_presence == meta::PathPresence::Here
+                            && central.covers(&from)
+                            && !is_reserved(&central, &from)
+                            && from.as_str() != "/"
+                        {
+                            self.outbound
+                                .mark_dirty(checkout_id, from, DirtyMode::FORCED_SUBTREE);
+                        }
+                        self.pump_outbound_batch_into(None, &mut batch)?;
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        self.rollback_planned_batch(batch);
+                        return Err(err);
+                    }
                     let plan = self.publish_planned_batch(batch)?;
                     self.pending_hash.extend(plan.hash);
                     let mut out = plan.send;
@@ -2581,10 +2618,11 @@ impl Slave {
             },
             FailureDisposition::DeferForReconciliation => {
                 if let Some(op) = failed_op {
+                    let deferred_at_round = self.outbound.reconcile_round(checkout_id);
                     self.outbound.set_journal_dispatch_state(
                         checkout_id,
                         op.op_id(),
-                        JournalDispatchState::RequiresReconciliation,
+                        JournalDispatchState::RequiresReconciliation { deferred_at_round },
                     );
                 }
                 if matches!(failure, TransferFailure::Wiping) {

@@ -1832,13 +1832,13 @@ mod tests {
         //    - Replacing `/src/keep` with a Dir clears exact `/src/keep`, preserving `/src/keep/child`.
         let keep_child_delete = store
             .write_batch(|batch| {
-                batch.enqueue_pending_delete(&ck1, p("/src/dir"), dir_basis)?;
-                batch.enqueue_pending_delete(
+                let _ = batch.enqueue_pending_delete(&ck1, p("/src/dir"), dir_basis)?;
+                let _ = batch.enqueue_pending_delete(
                     &ck1,
                     p("/src/dir/child"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),
                 )?;
-                batch.enqueue_pending_delete(&ck1, p("/src/keep"), dir_basis)?;
+                let _ = batch.enqueue_pending_delete(&ck1, p("/src/keep"), dir_basis)?;
                 let keep_child = batch.enqueue_pending_delete(
                     &ck1,
                     p("/src/keep/child"),

@@ -510,6 +510,7 @@ impl PendingDeleteSpec {
 /// Stored in `PENDING_OUTBOUND` individually keyed by `(checkout_id, path)`.
 /// Separates immutable wire identity ([`OperationId`]) from local monotonic
 /// journal ordering ([`JournalPosition`]).
+#[must_use = "committed journal operations must be scheduled for dispatch"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDelete {
     identity: OperationId,
@@ -1189,6 +1190,7 @@ impl DirectoryRename {
 /// Distinguishes non-directory renames ([`LeafRename`]) from directory subtree
 /// renames ([`DirectoryRename`]) at the type level so directory renames always
 /// carry a validated [`SubtreeFallback`].
+#[must_use = "committed journal operations must be scheduled for dispatch"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingRename {
     Leaf(LeafRename),
@@ -11223,7 +11225,7 @@ mod prefix_keys {
         );
 
         // Replacing `/src/d` with a file cancels `/src/d` AND the entire `/src/d/**` subtree.
-        store
+        let _ = store
             .enqueue_pending_delete(&ck, p("/src/d"), dir_basis)
             .unwrap();
         store
@@ -12667,12 +12669,12 @@ mod prefix_keys {
         //      and Rename `/src/u_from` -> `/src/new_a-dash/x` (tests `-` < `/` boundary!)
         store
             .write_batch(|batch| {
-                batch.enqueue_pending_delete(
+                let _ = batch.enqueue_pending_delete(
                     &ck,
                     p("/src/del_dir/sub/leaf"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),
                 )?;
-                batch.enqueue_pending_delete(
+                let _ = batch.enqueue_pending_delete(
                     &ck,
                     p("/src/anc_del"),
                     DurableDeleteBasis::Directory {
@@ -12681,7 +12683,7 @@ mod prefix_keys {
                         retried: false,
                     },
                 )?;
-                batch.enqueue_pending_rename(
+                let _ = batch.enqueue_pending_rename(
                     &ck,
                     PendingRenameSpec::leaf(
                         p("/src/old_a/deep"),
@@ -12691,7 +12693,7 @@ mod prefix_keys {
                     )
                     .unwrap(),
                 )?;
-                batch.enqueue_pending_rename(
+                let _ = batch.enqueue_pending_rename(
                     &ck,
                     PendingRenameSpec::subtree(
                         p("/src/old_dir"),
@@ -12710,22 +12712,22 @@ mod prefix_keys {
                     )
                     .unwrap(),
                 )?;
-                batch.enqueue_pending_delete(
+                let _ = batch.enqueue_pending_delete(
                     &ck,
                     p("/src/unrelated_1"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),
                 )?;
-                batch.enqueue_pending_delete(
+                let _ = batch.enqueue_pending_delete(
                     &ck,
                     p("/src/unrelated_2"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),
                 )?;
-                batch.enqueue_pending_delete(
+                let _ = batch.enqueue_pending_delete(
                     &ck,
                     p("/src/del_dir-dash/x"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),
                 )?;
-                batch.enqueue_pending_rename(
+                let _ = batch.enqueue_pending_rename(
                     &ck,
                     PendingRenameSpec::leaf(
                         p("/src/u_from"),
@@ -12735,7 +12737,7 @@ mod prefix_keys {
                     )
                     .unwrap(),
                 )?;
-                batch.enqueue_pending_delete(
+                let _ = batch.enqueue_pending_delete(
                     &other_ck,
                     p("/src/other_only"),
                     DurableDeleteBasis::Leaf(file_node(&f1)),

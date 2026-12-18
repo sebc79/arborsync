@@ -11978,6 +11978,25 @@ fn batch_error() {
         )),
         "expected sibling /src/x FileAnnounce: {committed:?}"
     );
+    // Settle the in-flight `/src/dir` symlink announce emitted once `Hashing(/src/dir/y)`
+    // released so subsequent restoration of `/src/dir` back to a directory is unblocked.
+    if let Some((dir_tid, dir_node)) = committed.iter().find_map(|m| match m {
+        ProtocolMessage::FileAnnounce {
+            transfer_id,
+            checkout_id,
+            path,
+            new,
+            ..
+        } if checkout_id == "src" && path == &p("/src/dir") => Some((*transfer_id, file_node(new))),
+        _ => None,
+    }) {
+        let _ = a.send_and_drain(ProtocolMessage::TransferResult(TransferResult {
+            id: dir_tid,
+            checkout_id: "src".into(),
+            path: p("/src/dir"),
+            outcome: TransferOutcome::Accepted(Some(dir_node)),
+        }));
+    }
 
     // Restore `dir` with a same-stat modified `y` (`z`) and confirm rescan terminates cleanly
     // AND recovers `/src/dir/y` via unresolved_hashes while keeping `/src/x == newer`.
@@ -22179,8 +22198,9 @@ fn invalid_rename_retires_and_allows_subsequent_dest_edit_and_source_reconcile()
         })
         .unwrap_or_else(|| panic!("expected Rename(/src/x -> /src/y), got {ren_msgs:?}"));
 
-    // 3. Deliver `TransferFailure::InvalidRename` -> assert 0 `Rename` retries
-    //    and `PendingRename(x -> y)` is retired!
+    // 3. Deliver `TransferFailure::InvalidRename` -> assert 0 `Rename` retries,
+    //    `PendingRename(x -> y)` is retired, and the fallback `Delete(/src/x, basis=old)`
+    //    is immediately scheduled and dispatched without waiting for a separate rescan!
     let after_fail = a.send(transfer_failed(
         ren_tid,
         "src",
@@ -22200,9 +22220,20 @@ fn invalid_rename_retires_and_allows_subsequent_dest_edit_and_source_reconcile()
         ),
         "PendingRename(/src/x -> /src/y) must be retired after InvalidRename"
     );
+    let del_x = after_fail
+        .into_iter()
+        .find(|m| {
+            matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p("/src/x") && *basis == file_node(&old_meta)
+            )
+        })
+        .expect("InvalidRename must immediately dispatch fallback Delete(/src/x, basis=old)");
 
-    // 4. Modify `y` locally to `b"new"`, deliver `LocalEvent::Changed("/src/y")`,
-    //    run `rescan`, and reconcile against Master listing containing original `x`.
+    // 4. Modify `y` locally to `b"new"`, deliver `LocalEvent::Changed("/src/y")`
+    //    (unblocked even while fallback `Delete(/src/x)` is in flight!), and
+    //    upload `y` to Master.
     fs::write(local.join("y"), b"new").unwrap();
     let mut y_msgs = a.note_local("src", LocalEvent::Changed(p("/src/y"))).unwrap();
     y_msgs.extend(a.rescan("src").unwrap());
@@ -22231,39 +22262,8 @@ fn invalid_rename_retires_and_allows_subsequent_dest_edit_and_source_reconcile()
     let _ = a.send_and_drain(y_accept);
     assert_eq!(s.read_central("src/y"), b"new");
 
-    // Reconcile against Master listing containing original `/src/x` (and `/src/y`):
-    // `RootReport` -> `RootAck(matched=false)` -> `DirListRequest` ->
-    // `DirListResponse` -> `Delete(/src/x, basis = old)`.
-    let report = a
-        .rescan("src")
-        .unwrap()
-        .into_iter()
-        .find(|m| matches!(m, ProtocolMessage::RootReport { path, .. } if path == &p("/src")))
-        .expect("rescan emits RootReport(/src)");
-    let ack = master_send(master.handle(ALICE, report).unwrap());
-    assert!(
-        matches!(ack, ProtocolMessage::RootAck { matched: false, .. }),
-        "expected mismatching RootAck while Master still has /src/x, got {ack:?}"
-    );
-    let reqs = a.send_and_drain(ack);
-    let dl_req = reqs
-        .into_iter()
-        .find(|m| matches!(m, ProtocolMessage::DirListRequest { path, .. } if path == &p("/src")))
-        .expect("mismatching RootAck must trigger DirListRequest(/src)");
-    let dl_resp = master_send(master.handle(ALICE, dl_req).unwrap());
-    let reconcile_msgs = a.send_and_drain(dl_resp);
-
-    let del_x = reconcile_msgs
-        .into_iter()
-        .find(|m| {
-            matches!(
-                m,
-                ProtocolMessage::Delete { path, basis, .. }
-                    if path == &p("/src/x") && *basis == file_node(&old_meta)
-            )
-        })
-        .expect("reconciling against Master listing with /src/x must emit Delete(/src/x, basis=old)");
-
+    // 5. Deliver the immediately-dispatched fallback `Delete(/src/x, basis=old)`
+    //    to Master and settle its acceptance on Slave.
     let del_accept = master_send(master.handle(ALICE, del_x).unwrap());
     let _ = a.send_and_drain(del_accept);
 

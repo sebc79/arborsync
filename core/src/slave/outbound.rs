@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
-use crate::hash::ContentHash;
+use crate::hash::{ContentHash, FileNode};
 use crate::hashing::{HashKey, HashNeed, HashPlan};
-use crate::meta::{FileMetadata, Inspected};
+use crate::merkle::file_node;
+use crate::meta::{EntryKind, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
 use crate::storage::{
@@ -407,6 +409,16 @@ impl OperationRegistry {
 pub(super) enum OutboundIntent<'a> {
     AnnounceDir(&'a CanonicalPath),
     AnnounceEntry(&'a CanonicalPath),
+    /// Reconcile-only re-announcement of an already-observed local entry.
+    /// Allowed to supersede ONLY an existing exact-path `ClaimOp::Announce`
+    /// of matching `(kind, expected_node)` — never a different node/kind,
+    /// never a Delete/Rename/Hashing/Inbound/Staged/RenameHint claim, and
+    /// never an ancestor or descendant claim.
+    ReconcileAnnounce {
+        path: &'a CanonicalPath,
+        kind: EntryKind,
+        node: FileNode,
+    },
     Delete(&'a CanonicalPath),
     Rename {
         from: &'a CanonicalPath,
@@ -420,12 +432,55 @@ pub(super) enum Admission {
     Blocked,
 }
 
-pub(super) enum StageMode<'a> {
+/// Unforgeable admission proof for steady-state outbound deletion.
+///
+/// The private field prevents construction outside `slave::outbound`; the ONLY
+/// constructor is [`Slave::admit_delete_into`], which checks both Step 1
+/// in-memory claim admission and Step 2/3 durable journal admission.
+pub(super) struct DeletePermit {
+    _private: (),
+}
+
+/// Controls how [`Slave::admit_inspected_into`] admits `Inspected::Ready`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdmissionPolicy {
+    /// Normal dirty-path pumping (`drain_dirty_paths`): every intent requires
+    /// full exclusion against all in-memory claims and durable journal ops.
+    Exclusive,
+    /// Reconcile single-path dispatch (`dispatch_path`): allows `Ready(found)`
+    /// to supersede ONLY an exact-path matching `ClaimOp::Announce(kind, node)`;
+    /// `NeedHash`, `Absent`, and `Obstructed` still require full exclusion.
+    Reconcile,
+}
+
+enum AdmittedInspectedKind {
+    Ready(FileMetadata),
+    NeedHash(PathBuf),
+    Absent(DeletePermit),
+    Obstructed(DeletePermit),
+    Skipped,
+}
+
+/// Unforgeable admitted filesystem observation produced exclusively by
+/// [`Slave::admit_inspected_into`], ensuring neither dirty pumping nor
+/// reconcile dispatch can bypass the single admission gate.
+pub(super) struct AdmittedInspected(AdmittedInspectedKind);
+
+pub(super) enum AdmitInspected {
+    Admitted(AdmittedInspected),
+    Blocked {
+        is_present: bool,
+        needs_unverified: bool,
+        obstructed_dirtied: bool,
+    },
+}
+
+pub(super) enum StageTarget<'a> {
     /// Batch staging during `drain_dirty_paths`: acquires a `Staged` lock in
     /// `OperationRegistry` so subsequent entries in the same batch see conflicts in O(depth).
-    Locked(&'a mut Vec<StagedAnnounce>),
+    BatchLocked(&'a mut Vec<StagedAnnounce>),
     /// Single-entry staging during `dispatch_path`: committed immediately on return.
-    Direct(&'a mut Vec<StagedAnnounce>),
+    SingleReconcile(&'a mut Vec<StagedAnnounce>),
 }
 
 impl Slave {
@@ -605,6 +660,119 @@ impl Slave {
         self.outbound.is_blocked(checkout_id, path, lock)
     }
 
+    pub(super) fn admit_delete_into(
+        &mut self,
+        checkout_id: &str,
+        ck: &CheckoutId,
+        path: &CanonicalPath,
+        batch: &mut PlannedBatch,
+    ) -> Result<Option<DeletePermit>, SlaveError> {
+        match self.admit_outbound_intent_into(
+            checkout_id,
+            ck,
+            OutboundIntent::Delete(path),
+            batch,
+        )? {
+            Admission::Allowed => Ok(Some(DeletePermit { _private: () })),
+            Admission::Blocked => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit_inspected_into(
+        &mut self,
+        checkout_id: &str,
+        ck: &CheckoutId,
+        central: &CanonicalPath,
+        path: &CanonicalPath,
+        inspected: Inspected,
+        policy: AdmissionPolicy,
+        batch: &mut PlannedBatch,
+    ) -> Result<AdmitInspected, SlaveError> {
+        match inspected {
+            Inspected::Ready(found) => {
+                let intent = match policy {
+                    AdmissionPolicy::Exclusive => {
+                        if found.is_dir() {
+                            OutboundIntent::AnnounceDir(path)
+                        } else {
+                            OutboundIntent::AnnounceEntry(path)
+                        }
+                    }
+                    AdmissionPolicy::Reconcile => OutboundIntent::ReconcileAnnounce {
+                        path,
+                        kind: found.kind(),
+                        node: file_node(&found),
+                    },
+                };
+                if self.admit_outbound_intent_into(checkout_id, ck, intent, batch)?
+                    == Admission::Blocked
+                {
+                    Ok(AdmitInspected::Blocked {
+                        is_present: true,
+                        needs_unverified: found.is_file(),
+                        obstructed_dirtied: false,
+                    })
+                } else {
+                    Ok(AdmitInspected::Admitted(AdmittedInspected(
+                        AdmittedInspectedKind::Ready(found),
+                    )))
+                }
+            }
+            Inspected::NeedHash(host) => {
+                if self.admit_outbound_intent_into(
+                    checkout_id,
+                    ck,
+                    OutboundIntent::AnnounceEntry(path),
+                    batch,
+                )? == Admission::Blocked
+                {
+                    Ok(AdmitInspected::Blocked {
+                        is_present: true,
+                        needs_unverified: true,
+                        obstructed_dirtied: false,
+                    })
+                } else {
+                    Ok(AdmitInspected::Admitted(AdmittedInspected(
+                        AdmittedInspectedKind::NeedHash(host),
+                    )))
+                }
+            }
+            Inspected::Absent => match self.admit_delete_into(checkout_id, ck, path, batch)? {
+                Some(permit) => Ok(AdmitInspected::Admitted(AdmittedInspected(
+                    AdmittedInspectedKind::Absent(permit),
+                ))),
+                None => Ok(AdmitInspected::Blocked {
+                    is_present: false,
+                    needs_unverified: false,
+                    obstructed_dirtied: false,
+                }),
+            },
+            Inspected::Obstructed(obstructing_ancestor) => {
+                if !is_reserved(central, &obstructing_ancestor) {
+                    self.outbound.mark_dirty(
+                        checkout_id,
+                        obstructing_ancestor,
+                        DirtyMode::FORCED_SUBTREE,
+                    );
+                }
+                match self.admit_delete_into(checkout_id, ck, path, batch)? {
+                    Some(permit) => Ok(AdmitInspected::Admitted(AdmittedInspected(
+                        AdmittedInspectedKind::Obstructed(permit),
+                    ))),
+                    None => Ok(AdmitInspected::Blocked {
+                        is_present: false,
+                        needs_unverified: false,
+                        obstructed_dirtied: true,
+                    }),
+                }
+            }
+            Inspected::Skipped => Ok(AdmitInspected::Admitted(AdmittedInspected(
+                AdmittedInspectedKind::Skipped,
+            ))),
+        }
+    }
+
     pub(super) fn admit_outbound_intent_into(
         &mut self,
         checkout_id: &str,
@@ -620,6 +788,9 @@ impl Slave {
             OutboundIntent::AnnounceEntry(p) | OutboundIntent::Delete(p) => {
                 self.outbound.is_blocked(checkout_id, p, LockKind::Subtree)
             }
+            OutboundIntent::ReconcileAnnounce { path, kind, node } => self
+                .outbound
+                .is_blocked_except_matching_announce(checkout_id, path, kind, node),
             OutboundIntent::Rename { from, to } => {
                 self.outbound.is_blocked(checkout_id, from, LockKind::Subtree)
                     || self.outbound.is_blocked(checkout_id, to, LockKind::Subtree)
@@ -634,14 +805,11 @@ impl Slave {
         self.admit_durable_journal_intent_into(checkout_id, ck, intent, batch)
     }
 
-    /// Durable-journal half of [`Self::admit_outbound_intent_into`]: checks
-    /// steady-state `PENDING_OUTBOUND` overlap and, when subscribed, dispatches
-    /// the overlapping blocking ops into `batch`. Used directly by
-    /// `StageMode::Direct` (`dispatch_path` during `DirListResponse` reconcile)
-    /// and rescan absorption (`absorb_walked_into`), where callers have already
-    /// checked structural/inbound/hashing claims while intentionally allowing
-    /// reconcile to re-announce an unsettled `FileAnnounce`.
-    pub(super) fn admit_durable_journal_intent_into(
+    /// Private durable-journal half of [`Self::admit_outbound_intent_into`]:
+    /// checks steady-state `PENDING_OUTBOUND` overlap and, when subscribed,
+    /// dispatches overlapping blocking ops into `batch`. Strictly private so no
+    /// caller may bypass Step 1 in-memory claim admission.
+    fn admit_durable_journal_intent_into(
         &mut self,
         checkout_id: &str,
         ck: &CheckoutId,
@@ -692,7 +860,12 @@ impl Slave {
 
         // Step 2: Check durable `PENDING_OUTBOUND` (steady-state only).
         let (is_steady, durable_overlap) = match intent {
-            OutboundIntent::AnnounceDir(p) => {
+            OutboundIntent::AnnounceDir(p)
+            | OutboundIntent::ReconcileAnnounce {
+                path: p,
+                kind: EntryKind::Dir,
+                ..
+            } => {
                 let steady = self.outbound_mode(checkout_id, p) == OutboundMode::Steady;
                 let overlap = steady
                     && self
@@ -701,7 +874,8 @@ impl Slave {
                         .map_err(SlaveError::index)?;
                 (steady, overlap)
             }
-            OutboundIntent::AnnounceEntry(p) => {
+            OutboundIntent::AnnounceEntry(p)
+            | OutboundIntent::ReconcileAnnounce { path: p, .. } => {
                 let steady = self.outbound_mode(checkout_id, p) == OutboundMode::Steady;
                 let overlap = steady
                     && self
@@ -736,7 +910,9 @@ impl Slave {
         if self.subscribed {
             let paths: [&CanonicalPath; 2];
             let slice: &[&CanonicalPath] = match intent {
-                OutboundIntent::AnnounceDir(p) | OutboundIntent::AnnounceEntry(p) => {
+                OutboundIntent::AnnounceDir(p)
+                | OutboundIntent::AnnounceEntry(p)
+                | OutboundIntent::ReconcileAnnounce { path: p, .. } => {
                     paths = [p, p];
                     &paths[..1]
                 }
@@ -993,45 +1169,24 @@ impl Slave {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_inspected_dirty(
+    pub(super) fn apply_admitted_dirty(
         &mut self,
         checkout_id: &str,
         ck: &CheckoutId,
         path: CanonicalPath,
         mode: DirtyMode,
         previous: Option<FileMetadata>,
-        inspected: Inspected,
-        stage: StageMode<'_>,
+        admitted: AdmittedInspected,
+        target: StageTarget<'_>,
         unverified: &mut VerificationBatch,
         batch: &mut PlannedBatch,
     ) -> Result<bool, SlaveError> {
-        let (staged, lock_staged) = match stage {
-            StageMode::Locked(staged) => (staged, true),
-            StageMode::Direct(staged) => (staged, false),
+        let (staged, lock_staged) = match target {
+            StageTarget::BatchLocked(staged) => (staged, true),
+            StageTarget::SingleReconcile(staged) => (staged, false),
         };
-        match inspected {
-            Inspected::Ready(found) => {
-                if !lock_staged {
-                    let intent = if found.is_dir() {
-                        OutboundIntent::AnnounceDir(&path)
-                    } else {
-                        OutboundIntent::AnnounceEntry(&path)
-                    };
-                    if self.admit_durable_journal_intent_into(
-                        checkout_id,
-                        ck,
-                        intent,
-                        batch,
-                    )? == Admission::Blocked
-                    {
-                        if found.is_file() {
-                            unverified.mark(ck.clone(), path.clone());
-                        }
-                        self.outbound
-                            .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
-                        return Ok(false);
-                    }
-                }
+        match admitted.0 {
+            AdmittedInspectedKind::Ready(found) => {
                 let recurse = found.is_dir() && mode.recurse_dirs;
                 let is_dir = found.is_dir();
                 let is_symlink = found.is_symlink();
@@ -1061,20 +1216,7 @@ impl Slave {
                 }
                 Ok(recurse)
             }
-            Inspected::NeedHash(host) => {
-                if !lock_staged
-                    && self.admit_durable_journal_intent_into(
-                        checkout_id,
-                        ck,
-                        OutboundIntent::AnnounceEntry(&path),
-                        batch,
-                    )? == Admission::Blocked
-                {
-                    unverified.mark(ck.clone(), path.clone());
-                    self.outbound
-                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
-                    return Ok(false);
-                }
+            AdmittedInspectedKind::NeedHash(host) => {
                 batch.extend_from(self.enqueue_hash(HashNeed {
                     key: HashKey::Checkout {
                         id: checkout_id.into(),
@@ -1086,53 +1228,21 @@ impl Slave {
                 }));
                 Ok(false)
             }
-            Inspected::Absent => {
-                if !lock_staged
-                    && self.admit_durable_journal_intent_into(
-                        checkout_id,
-                        ck,
-                        OutboundIntent::Delete(&path),
-                        batch,
-                    )? == Admission::Blocked
-                {
-                    self.outbound
-                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
-                    return Ok(false);
-                }
-                let should_clear = self.note_removed_into(checkout_id, &path, batch)?;
+            AdmittedInspectedKind::Absent(permit) => {
+                let should_clear = self.note_removed_into(checkout_id, &path, permit, batch)?;
                 if should_clear {
                     unverified.clear_prefix(ck.clone(), path);
                 }
                 Ok(false)
             }
-            Inspected::Obstructed(obstructing_ancestor) => {
-                let (_, central) = self.checkout_id_central(checkout_id)?;
-                if !is_reserved(&central, &obstructing_ancestor) {
-                    self.outbound.mark_dirty(
-                        checkout_id,
-                        obstructing_ancestor,
-                        DirtyMode::FORCED_SUBTREE,
-                    );
-                }
-                if !lock_staged
-                    && self.admit_durable_journal_intent_into(
-                        checkout_id,
-                        ck,
-                        OutboundIntent::Delete(&path),
-                        batch,
-                    )? == Admission::Blocked
-                {
-                    self.outbound
-                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
-                    return Ok(true);
-                }
-                let should_clear = self.note_removed_into(checkout_id, &path, batch)?;
+            AdmittedInspectedKind::Obstructed(permit) => {
+                let should_clear = self.note_removed_into(checkout_id, &path, permit, batch)?;
                 if should_clear {
                     unverified.clear_prefix(ck.clone(), path);
                 }
                 Ok(true)
             }
-            Inspected::Skipped => {
+            AdmittedInspectedKind::Skipped => {
                 unverified.mark(ck.clone(), path);
                 Ok(false)
             }
@@ -1178,79 +1288,52 @@ impl Slave {
                     }
                     // Directory announces only need a Point lock so children can pipeline;
                     // files, symlinks, hashes, and deletes require a Subtree lock.
-                    let admission = match &inspected {
-                        Inspected::Ready(found) => {
-                            let intent = if found.is_dir() {
-                                OutboundIntent::AnnounceDir(&path)
-                            } else {
-                                OutboundIntent::AnnounceEntry(&path)
-                            };
-                            self.admit_outbound_intent_into(&checkout_id, &ck, intent, batch)?
-                        }
-                        Inspected::NeedHash(_) => self.admit_outbound_intent_into(
-                            &checkout_id,
-                            &ck,
-                            OutboundIntent::AnnounceEntry(&path),
-                            batch,
-                        )?,
-                        Inspected::Absent => self.admit_outbound_intent_into(
-                            &checkout_id,
-                            &ck,
-                            OutboundIntent::Delete(&path),
-                            batch,
-                        )?,
-                        Inspected::Obstructed(obstructing_ancestor) => {
-                            if !is_reserved(&central, obstructing_ancestor) {
-                                self.outbound.mark_dirty(
-                                    &checkout_id,
-                                    obstructing_ancestor.clone(),
-                                    DirtyMode::FORCED_SUBTREE,
-                                );
-                            }
-                            self.admit_outbound_intent_into(
-                                &checkout_id,
-                                &ck,
-                                OutboundIntent::Delete(&path),
-                                batch,
-                            )?
-                        }
-                        Inspected::Skipped => Admission::Allowed,
-                    };
-                    if admission == Admission::Blocked {
-                        let is_present =
-                            matches!(&inspected, Inspected::Ready(_) | Inspected::NeedHash(_));
-                        let blocked_mode = if is_present {
-                            mode.merge(DirtyMode::FORCED_SUBTREE, &ck, &path)
-                        } else {
-                            mode
-                        };
-                        if blocked_mode.needs_persist(&ck, &path) {
-                            self.add_blocked_scope(
-                                &mut blocked_scopes,
-                                &checkout_id,
-                                &path,
-                                blocked_mode.force_subtree,
-                            );
-                        }
-                        if matches!(&inspected, Inspected::NeedHash(_))
-                            || matches!(&inspected, Inspected::Ready(m) if m.is_file())
-                        {
-                            unverified.mark(ck.clone(), path.clone());
-                        }
-                        blocked_dirty.push((checkout_id, path, blocked_mode));
-                        continue;
-                    }
-                    self.apply_inspected_dirty(
+                    match self.admit_inspected_into(
                         &checkout_id,
                         &ck,
-                        path,
-                        mode,
-                        indexed.into_meta(),
+                        &central,
+                        &path,
                         inspected,
-                        StageMode::Locked(&mut staged),
-                        &mut unverified,
+                        AdmissionPolicy::Exclusive,
                         batch,
-                    )?;
+                    )? {
+                        AdmitInspected::Admitted(admitted) => {
+                            self.apply_admitted_dirty(
+                                &checkout_id,
+                                &ck,
+                                path,
+                                mode,
+                                indexed.into_meta(),
+                                admitted,
+                                StageTarget::BatchLocked(&mut staged),
+                                &mut unverified,
+                                batch,
+                            )?;
+                        }
+                        AdmitInspected::Blocked {
+                            is_present,
+                            needs_unverified,
+                            ..
+                        } => {
+                            let blocked_mode = if is_present {
+                                mode.merge(DirtyMode::FORCED_SUBTREE, &ck, &path)
+                            } else {
+                                mode
+                            };
+                            if blocked_mode.needs_persist(&ck, &path) {
+                                self.add_blocked_scope(
+                                    &mut blocked_scopes,
+                                    &checkout_id,
+                                    &path,
+                                    blocked_mode.force_subtree,
+                                );
+                            }
+                            if needs_unverified {
+                                unverified.mark(ck.clone(), path.clone());
+                            }
+                            blocked_dirty.push((checkout_id, path, blocked_mode));
+                        }
+                    }
                 }
                 unverified
                     .commit_marks(&self.store)

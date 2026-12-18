@@ -40,6 +40,37 @@ impl JournalKey {
     }
 }
 
+/// Authoritative recovery footprint for an `AwaitingRecovery` durable journal
+/// operation. Re-evaluated against checkout recovery policy whenever recovery
+/// state changes on any overlapping prefix, unblocking the operation only when
+/// every endpoint in its footprint is clear.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryDependency {
+    Entry(CanonicalPath),
+    Rename {
+        from: CanonicalPath,
+        to: CanonicalPath,
+    },
+}
+
+impl RecoveryDependency {
+    pub(super) fn overlaps_prefix(&self, prefix: &CanonicalPath) -> bool {
+        match self {
+            Self::Entry(path) => prefixes_overlap(prefix, path),
+            Self::Rename { from, to } => {
+                prefixes_overlap(prefix, from) || prefixes_overlap(prefix, to)
+            }
+        }
+    }
+
+    pub(super) fn all_endpoints_clear(&self, mut is_clear: impl FnMut(&CanonicalPath) -> bool) -> bool {
+        match self {
+            Self::Entry(path) => is_clear(path),
+            Self::Rename { from, to } => is_clear(from) && is_clear(to),
+        }
+    }
+}
+
 /// Explicit session-scoped dispatch eligibility for a durable
 /// `PENDING_OUTBOUND` operation identified by `(checkout_id, op_id)`.
 ///
@@ -50,9 +81,12 @@ impl JournalKey {
 pub(super) enum JournalDispatchState {
     Ready,
     AwaitingSubscription,
-    /// Waiting for recovery overlapping `path` in `checkout_id` to clear.
-    AwaitingRecovery { path: CanonicalPath },
-    RequiresReconciliation,
+    /// Waiting for recovery overlapping `dep` in `checkout_id` to clear across
+    /// every endpoint in its footprint.
+    AwaitingRecovery { dep: RecoveryDependency },
+    /// Deferred after a transient failure during `deferred_at_round`; released
+    /// on the next reconciliation round (`RootAck`) or explicit `ReplayPending`.
+    RequiresReconciliation { deferred_at_round: u64 },
 }
 
 /// Executable disposition produced when an outbound transfer fails with a
@@ -282,6 +316,41 @@ impl CheckoutLockTrie {
             node = child;
         }
         if node.subtree_locks > 0 || node.point_locks > 0 {
+            return true;
+        }
+        kind == LockKind::Subtree && node.descendant_locks > 0
+    }
+
+    pub(super) fn conflicts_with_excluding_one_at(
+        &self,
+        path: &CanonicalPath,
+        kind: LockKind,
+    ) -> bool {
+        let mut node = &self.root;
+        for seg in path_segments(path) {
+            if node.subtree_locks > 0 {
+                return true;
+            }
+            let Some(child) = node.children.get(seg) else {
+                debug_assert!(false, "excluded lock missing from trie along {path:?}");
+                return false;
+            };
+            node = child;
+        }
+        let (other_point, other_subtree) = match kind {
+            LockKind::Point => {
+                debug_assert!(node.point_locks > 0, "excluded Point lock missing at {path:?}");
+                (node.point_locks.saturating_sub(1), node.subtree_locks)
+            }
+            LockKind::Subtree => {
+                debug_assert!(
+                    node.subtree_locks > 0,
+                    "excluded Subtree lock missing at {path:?}"
+                );
+                (node.point_locks, node.subtree_locks.saturating_sub(1))
+            }
+        };
+        if other_subtree > 0 || other_point > 0 {
             return true;
         }
         kind == LockKind::Subtree && node.descendant_locks > 0
@@ -714,6 +783,7 @@ pub(super) struct OperationRegistry {
     has_dropped_meta_jobs: Arc<AtomicBool>,
     needs_pump: bool,
     journal_dispatch: HashMap<JournalKey, JournalDispatchState>,
+    reconcile_round: HashMap<String, u64>,
     pub(super) dirty: BTreeMap<(String, usize, CanonicalPath), DirtyMode>,
     pub(super) rename_hints: RenameHintQueue,
 }
@@ -737,6 +807,7 @@ impl OperationRegistry {
             has_dropped_meta_jobs: Arc::new(AtomicBool::new(false)),
             needs_pump: false,
             journal_dispatch: HashMap::new(),
+            reconcile_round: HashMap::new(),
             dirty: BTreeMap::new(),
             rename_hints: RenameHintQueue::default(),
         }
@@ -781,22 +852,59 @@ impl OperationRegistry {
         }
     }
 
-    pub(super) fn clear_journal_recovery_blocks_for(
-        &mut self,
-        checkout_id: &str,
-        prefix: &CanonicalPath,
-    ) {
+    pub(super) fn reconcile_round(&self, checkout_id: &str) -> u64 {
+        self.reconcile_round.get(checkout_id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn advance_reconcile_round(&mut self, checkout_id: &str) -> HashSet<OperationId> {
+        let round = self
+            .reconcile_round
+            .entry(checkout_id.to_string())
+            .or_insert(0);
+        *round = round.saturating_add(1);
+        let new_round = *round;
+        let mut released = HashSet::new();
         if self.journal_dispatch.is_empty() {
-            return;
+            return released;
         }
         self.journal_dispatch.retain(|key, state| {
-            !(key.checkout_id == checkout_id
-                && matches!(
-                    state,
-                    JournalDispatchState::AwaitingRecovery { path }
-                        if prefixes_overlap(prefix, path)
-                ))
+            if key.checkout_id == checkout_id {
+                if let JournalDispatchState::RequiresReconciliation { deferred_at_round } = state {
+                    if *deferred_at_round < new_round {
+                        released.insert(key.op_id);
+                        return false;
+                    }
+                }
+            }
+            true
         });
+        released
+    }
+
+    pub(super) fn reevaluate_journal_recovery_blocks_for(
+        &mut self,
+        checkout_id: &str,
+        changed_prefix: &CanonicalPath,
+        mut is_endpoint_clear: impl FnMut(&CanonicalPath) -> bool,
+    ) -> bool {
+        if self.journal_dispatch.is_empty() {
+            return false;
+        }
+        let mut unblocked = false;
+        self.journal_dispatch.retain(|key, state| {
+            if key.checkout_id == checkout_id {
+                if let JournalDispatchState::AwaitingRecovery { dep } = state {
+                    if dep.overlaps_prefix(changed_prefix)
+                        && dep.all_endpoints_clear(&mut is_endpoint_clear)
+                    {
+                        unblocked = true;
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        unblocked
     }
 
     pub(super) fn clear_journal_reconciliation_for(
@@ -810,7 +918,7 @@ impl OperationRegistry {
         let key = JournalKey::new(checkout_id, op_id);
         if matches!(
             self.journal_dispatch.get(&key),
-            Some(JournalDispatchState::RequiresReconciliation)
+            Some(JournalDispatchState::RequiresReconciliation { .. })
         ) {
             self.journal_dispatch.remove(&key);
         }
@@ -1073,6 +1181,47 @@ impl OperationRegistry {
             .get(checkout_id)
             .is_some_and(|ck| ck.trie.conflicts_with(path, kind))
             || self.rename_hints.conflicts_with(checkout_id, path, kind)
+    }
+
+    /// Returns `true` if `path` is blocked by any in-memory claim or queued
+    /// rename hint OTHER than a single exact-path `ClaimOp::Announce` on
+    /// `path` with matching `(kind, expected_node)`.
+    pub(super) fn is_blocked_except_matching_announce(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        kind: EntryKind,
+        node: FileNode,
+    ) -> bool {
+        let lock = announce_lock(kind);
+        if self.rename_hints.conflicts_with(checkout_id, path, lock) {
+            return true;
+        }
+        let Some(ck) = self.checkouts.get(checkout_id) else {
+            return false;
+        };
+        if !ck.trie.conflicts_with(path, lock) {
+            return false;
+        }
+        let Some(&claim_id) = ck.announce_to_claim.get(path) else {
+            return true;
+        };
+        let matches = self.claims.get(&claim_id).is_some_and(|rec| {
+            rec.checkout_id == checkout_id
+                && matches!(
+                    &rec.op,
+                    ClaimOp::Announce {
+                        path: p,
+                        kind: k,
+                        expected_node: n,
+                        ..
+                    } if p == path && *k == kind && *n == node
+                )
+        });
+        if !matches {
+            return true;
+        }
+        ck.trie.conflicts_with_excluding_one_at(path, lock)
     }
 
     pub(super) fn has_active_structural_cover(
@@ -1509,6 +1658,10 @@ impl OperationRegistry {
 
     pub(super) fn needs_pump(&self) -> bool {
         self.needs_pump
+    }
+
+    pub(super) fn mark_needs_pump(&mut self) {
+        self.needs_pump = true;
     }
 
     pub(super) fn clear_needs_pump(&mut self) {
@@ -2202,6 +2355,7 @@ impl OperationRegistry {
         self.rename_hints.drop_checkout(checkout_id);
         self.journal_dispatch
             .retain(|key, _| key.checkout_id != checkout_id);
+        self.reconcile_round.remove(checkout_id);
     }
 
     #[cfg(test)]
@@ -3137,27 +3291,29 @@ mod tests {
             "src",
             op_rec_a,
             JournalDispatchState::AwaitingRecovery {
-                path: p("/src/a"),
+                dep: RecoveryDependency::Entry(p("/src/a")),
             },
         );
         reg.set_journal_dispatch_state(
             "src",
             op_rec_b,
             JournalDispatchState::AwaitingRecovery {
-                path: p("/src/b"),
+                dep: RecoveryDependency::Entry(p("/src/b")),
             },
         );
         reg.set_journal_dispatch_state(
             "docs",
             op_rec_a,
             JournalDispatchState::AwaitingRecovery {
-                path: p("/docs/a"),
+                dep: RecoveryDependency::Entry(p("/docs/a")),
             },
         );
         reg.set_journal_dispatch_state(
             "src",
             op_reconcile,
-            JournalDispatchState::RequiresReconciliation,
+            JournalDispatchState::RequiresReconciliation {
+                deferred_at_round: reg.reconcile_round("src"),
+            },
         );
 
         assert!(!reg.is_journal_op_ready("src", op_sub));
@@ -3165,13 +3321,13 @@ mod tests {
         assert_eq!(
             reg.journal_dispatch_state("src", op_rec_a),
             JournalDispatchState::AwaitingRecovery {
-                path: p("/src/a"),
+                dep: RecoveryDependency::Entry(p("/src/a")),
             }
         );
         assert_eq!(
             reg.journal_dispatch_state("docs", op_rec_a),
             JournalDispatchState::AwaitingRecovery {
-                path: p("/docs/a"),
+                dep: RecoveryDependency::Entry(p("/docs/a")),
             }
         );
 
@@ -3180,41 +3336,41 @@ mod tests {
         assert_eq!(
             reg.journal_dispatch_state("src", op_rec_a),
             JournalDispatchState::AwaitingRecovery {
-                path: p("/src/a"),
+                dep: RecoveryDependency::Entry(p("/src/a")),
             }
         );
         assert_eq!(
             reg.journal_dispatch_state("src", op_rec_b),
             JournalDispatchState::AwaitingRecovery {
-                path: p("/src/b"),
+                dep: RecoveryDependency::Entry(p("/src/b")),
             }
         );
 
         // 4. Scoped recovery clearing: clearing ("docs", "/docs") or ("src", "/src/b")
         //    MUST NOT clear ("src", op_rec_a) at "/src/a".
-        reg.clear_journal_recovery_blocks_for("docs", &p("/docs"));
+        assert!(reg.reevaluate_journal_recovery_blocks_for("docs", &p("/docs"), |_| true));
         assert!(reg.is_journal_op_ready("docs", op_rec_a));
         assert!(!reg.is_journal_op_ready("src", op_rec_a));
         assert!(!reg.is_journal_op_ready("src", op_rec_b));
 
-        reg.clear_journal_recovery_blocks_for("src", &p("/src/b"));
+        assert!(reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/b"), |_| true));
         assert!(reg.is_journal_op_ready("src", op_rec_b));
         assert!(!reg.is_journal_op_ready("src", op_rec_a));
         assert!(!reg.is_journal_op_ready("src", op_sub));
         assert!(!reg.is_journal_op_ready("src", op_reconcile));
 
         // Clearing ("src", "/src/a") or ancestor ("src", "/src") clears ("src", op_rec_a).
-        reg.clear_journal_recovery_blocks_for("src", &p("/src/a"));
+        assert!(reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/a"), |_| true));
         assert!(reg.is_journal_op_ready("src", op_rec_a));
 
         reg.set_journal_dispatch_state(
             "src",
             op_rec_a,
             JournalDispatchState::AwaitingRecovery {
-                path: p("/src/a"),
+                dep: RecoveryDependency::Entry(p("/src/a")),
             },
         );
-        reg.clear_journal_recovery_blocks_for("src", &p("/src"));
+        assert!(reg.reevaluate_journal_recovery_blocks_for("src", &p("/src"), |_| true));
         assert!(reg.is_journal_op_ready("src", op_rec_a));
 
         // 5. `clear_journal_reconciliation_for` ONLY unblocks `RequiresReconciliation`,
@@ -3223,7 +3379,7 @@ mod tests {
             "src",
             op_rec_a,
             JournalDispatchState::AwaitingRecovery {
-                path: p("/src/a"),
+                dep: RecoveryDependency::Entry(p("/src/a")),
             },
         );
         reg.clear_journal_reconciliation_for("src", op_sub);
@@ -3242,5 +3398,240 @@ mod tests {
                 JournalDispatchState::Ready
             );
         }
+    }
+
+    #[test]
+    fn is_blocked_except_matching_announce_checks_exact_match_and_other_claims() {
+        use super::super::outbound::RenameHint;
+
+        let mut reg = OperationRegistry::new();
+        let h1 = ContentHash::from_bytes([0x11; 32]);
+        let n1 = FileNode::from_bytes([0x21; 32]);
+        let n2 = FileNode::from_bytes([0x22; 32]);
+
+        // Unblocked when registry is empty.
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+
+        // Exact matching file announce -> unblocked.
+        let ann_a = reg.register_announce(
+            None,
+            TransferId(1),
+            "src",
+            p("/src/a"),
+            EntryKind::File,
+            h1,
+            n1,
+        );
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        // Different node -> blocked.
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n2));
+        // Different kind -> blocked.
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::Dir, n1));
+        assert!(reg.is_blocked_except_matching_announce(
+            "src",
+            &p("/src/a"),
+            EntryKind::Symlink,
+            n1
+        ));
+        // Unrelated checkout -> unblocked.
+        assert!(!reg.is_blocked_except_matching_announce(
+            "docs",
+            &p("/src/a"),
+            EntryKind::File,
+            n1
+        ));
+
+        // Additional overlapping claim on same path (e.g. Hashing or InboundPull) -> blocked!
+        let hash_a = reg.record_hashing("src", p("/src/a")).unwrap();
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        reg.release(hash_a);
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+
+        let pull_a = reg.insert_inbound_pull("src", p("/src/a")).unwrap();
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        reg.release(pull_a);
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+
+        // Ancestor subtree claim (Delete or Rename) -> blocked!
+        let del_root = reg
+            .record_delete(
+                "src",
+                p("/src"),
+                HashMap::from([(TransferId(2), (p("/src"), OperationId::legacy([1; 16]).unwrap(), None))]),
+            )
+            .unwrap();
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        reg.release(del_root);
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+
+        let ren = reg.record_rename(
+            TransferId(3),
+            OperationId::legacy([2; 16]).unwrap(),
+            "src",
+            p("/src"),
+            p("/other"),
+            n2,
+            None,
+        );
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        reg.release(ren);
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+
+        // Descendant claim under file path -> blocked!
+        let desc_hash = reg.record_hashing("src", p("/src/a/child")).unwrap();
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        reg.release(desc_hash);
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+
+        // Queued rename hint overlapping path -> blocked!
+        reg.push_rename_hint(RenameHint::new("src", p("/src/a"), p("/src/b")));
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        reg.rename_hints.clear();
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+
+        // Ancestor rename hint covering path -> blocked!
+        reg.push_rename_hint(RenameHint::new("src", p("/src"), p("/moved")));
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
+        reg.rename_hints.clear();
+        reg.release(ann_a);
+
+        // Exact matching Dir announce (Point lock): allowed even when a child has a lock,
+        // blocked when an ancestor has a Subtree lock or same path has another lock.
+        let ann_dir = reg.register_announce(
+            None,
+            TransferId(4),
+            "src",
+            p("/src/d"),
+            EntryKind::Dir,
+            ContentHash::ZERO,
+            n1,
+        );
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/d"), EntryKind::Dir, n1));
+        let child_hash = reg.record_hashing("src", p("/src/d/child")).unwrap();
+        assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/d"), EntryKind::Dir, n1));
+        // Different node or kind on /src/d still blocked.
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/d"), EntryKind::Dir, n2));
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/d"), EntryKind::File, n1));
+        // Staged Point lock on /src/d itself -> blocked.
+        let staged_dir = reg.record_staged_subtree("src", p("/src/d"));
+        assert!(reg.is_blocked_except_matching_announce("src", &p("/src/d"), EntryKind::Dir, n1));
+        reg.release(staged_dir);
+        reg.release(child_hash);
+        reg.release(ann_dir);
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn recovery_dependency_footprint_reevaluates_both_rename_endpoints() {
+        let mut reg = OperationRegistry::new();
+        let op_del = OperationId::legacy([0xA1; 16]).unwrap();
+        let op_ren = OperationId::legacy([0xA2; 16]).unwrap();
+        let op_other_ck = OperationId::legacy([0xA3; 16]).unwrap();
+
+        reg.set_journal_dispatch_state(
+            "src",
+            op_del,
+            JournalDispatchState::AwaitingRecovery {
+                dep: RecoveryDependency::Entry(p("/src/a/file")),
+            },
+        );
+        reg.set_journal_dispatch_state(
+            "src",
+            op_ren,
+            JournalDispatchState::AwaitingRecovery {
+                dep: RecoveryDependency::Rename {
+                    from: p("/src/a/old"),
+                    to: p("/src/b/new"),
+                },
+            },
+        );
+        reg.set_journal_dispatch_state(
+            "docs",
+            op_other_ck,
+            JournalDispatchState::AwaitingRecovery {
+                dep: RecoveryDependency::Rename {
+                    from: p("/src/a/old"),
+                    to: p("/src/b/new"),
+                },
+            },
+        );
+
+        // Unrelated prefix does not unblock anything.
+        assert!(!reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/c"), |_| true));
+        assert!(!reg.is_journal_op_ready("src", op_del));
+        assert!(!reg.is_journal_op_ready("src", op_ren));
+
+        // Partial clear: `/src/a` clears, but `/src/b` is STILL fenced.
+        // `op_del` (`/src/a/file`) unblocks; `op_ren` (`/src/a/old` -> `/src/b/new`) stays blocked!
+        let unblocked = reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/a"), |path| {
+            !prefixes_overlap(&p("/src/b"), path)
+        });
+        assert!(unblocked);
+        assert!(reg.is_journal_op_ready("src", op_del));
+        assert!(!reg.is_journal_op_ready("src", op_ren));
+        assert!(!reg.is_journal_op_ready("docs", op_other_ck));
+
+        // Now `/src/b` clears too -> `op_ren` unblocks even though `changed_prefix` is `/src/b` (the `to` side)!
+        let unblocked = reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/b"), |_| true);
+        assert!(unblocked);
+        assert!(reg.is_journal_op_ready("src", op_ren));
+        // Unrelated checkout remains blocked.
+        assert!(!reg.is_journal_op_ready("docs", op_other_ck));
+    }
+
+    #[test]
+    fn reconcile_round_releases_deferred_ops_once_per_round_without_spinning() {
+        let mut reg = OperationRegistry::new();
+        let op1 = OperationId::legacy([0xB1; 16]).unwrap();
+        let op2 = OperationId::legacy([0xB2; 16]).unwrap();
+        let op_sub = OperationId::legacy([0xB3; 16]).unwrap();
+
+        assert_eq!(reg.reconcile_round("src"), 0);
+        reg.set_journal_dispatch_state(
+            "src",
+            op1,
+            JournalDispatchState::RequiresReconciliation {
+                deferred_at_round: reg.reconcile_round("src"),
+            },
+        );
+        reg.set_journal_dispatch_state("src", op_sub, JournalDispatchState::AwaitingSubscription);
+        reg.set_journal_dispatch_state(
+            "docs",
+            op2,
+            JournalDispatchState::RequiresReconciliation {
+                deferred_at_round: reg.reconcile_round("docs"),
+            },
+        );
+
+        assert!(!reg.is_journal_op_ready("src", op1));
+        // Advancing `src` to round 1 releases `op1` only (not `op_sub`, not `docs::op2`).
+        let released = reg.advance_reconcile_round("src");
+        assert_eq!(reg.reconcile_round("src"), 1);
+        assert_eq!(released, HashSet::from([op1]));
+        assert!(reg.is_journal_op_ready("src", op1));
+        assert!(!reg.is_journal_op_ready("src", op_sub));
+        assert!(!reg.is_journal_op_ready("docs", op2));
+
+        // Re-deferring `op1` at round 1 keeps it blocked within round 1.
+        reg.set_journal_dispatch_state(
+            "src",
+            op1,
+            JournalDispatchState::RequiresReconciliation {
+                deferred_at_round: reg.reconcile_round("src"),
+            },
+        );
+        assert!(!reg.is_journal_op_ready("src", op1));
+
+        // Advancing `src` to round 2 releases `op1` again.
+        let released2 = reg.advance_reconcile_round("src");
+        assert_eq!(reg.reconcile_round("src"), 2);
+        assert_eq!(released2, HashSet::from([op1]));
+        assert!(reg.is_journal_op_ready("src", op1));
+
+        // `clear_session` keeps `reconcile_round` monotonic.
+        reg.clear_session();
+        assert_eq!(reg.reconcile_round("src"), 2);
+        assert!(reg.advance_reconcile_round("src").is_empty());
+        assert_eq!(reg.reconcile_round("src"), 3);
     }
 }

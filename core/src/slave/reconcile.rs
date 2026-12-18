@@ -324,6 +324,12 @@ impl Slave {
         matched: bool,
     ) -> Result<Reply, SlaveError> {
         let (ck, central) = self.checkout_id_central(checkout_id)?;
+        if !matched {
+            if let Some(msgs) = self.handle_recovery_root_ack_mismatch(checkout_id, &path)? {
+                return Ok(Reply::Send(msgs));
+            }
+        }
+        let released_ops = self.outbound.advance_reconcile_round(checkout_id);
         if matched {
             if !self
                 .store
@@ -353,11 +359,62 @@ impl Slave {
             self.pending_hash.extend(plan.hash);
             return Ok(Reply::Send(plan.send));
         }
-        if let Some(msgs) = self.handle_recovery_root_ack_mismatch(checkout_id, &path)? {
-            return Ok(Reply::Send(msgs));
+        let req_path = if central.covers(&path) { path } else { central };
+        if released_ops.is_empty()
+            || !self
+                .store
+                .has_any_pending_outbound(&ck)
+                .map_err(SlaveError::index)?
+        {
+            return Ok(Reply::Send(vec![dir_list_request(checkout_id, req_path)]));
         }
-        let path = if central.covers(&path) { path } else { central };
-        Ok(Reply::Send(vec![dir_list_request(checkout_id, path)]))
+        let mut batch = PlannedBatch::default();
+        let res = (|| -> Result<(), SlaveError> {
+            let all_entries = self
+                .store
+                .list_pending_outbound(&ck)
+                .map_err(SlaveError::index)?;
+            let released_entries: Vec<(CanonicalPath, DurableOutboundOp)> = all_entries
+                .iter()
+                .filter(|(_, op)| released_ops.contains(&op.op_id()))
+                .cloned()
+                .collect();
+            if !released_entries.is_empty() {
+                let dir_delete_roots: Vec<CanonicalPath> = released_entries
+                    .iter()
+                    .filter_map(|(p, op)| match op {
+                        DurableOutboundOp::Delete(del) if del.basis().is_dir() => Some(p.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let entries: Vec<(CanonicalPath, DurableOutboundOp)> = if dir_delete_roots.is_empty()
+                {
+                    released_entries
+                } else {
+                    all_entries
+                        .into_iter()
+                        .filter(|(p, op)| {
+                            released_ops.contains(&op.op_id())
+                                || dir_delete_roots.iter().any(|root| root.covers(p))
+                        })
+                        .collect()
+                };
+                let scheduled =
+                    self.restore_pending_entries_into(checkout_id, entries, &mut batch)?;
+                if scheduled {
+                    self.pump_outbound_batch_into(None, &mut batch)?;
+                }
+            }
+            batch.plan.send.push(dir_list_request(checkout_id, req_path));
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.rollback_planned_batch(batch);
+            return Err(err);
+        }
+        let plan = self.publish_planned_batch(batch)?;
+        self.pending_hash.extend(plan.hash);
+        Ok(Reply::Send(plan.send))
     }
 
     pub(super) fn on_dir_list(
@@ -725,26 +782,14 @@ impl Slave {
                             self.crawl.defer_to_hash(checkout_id, &path);
                             continue;
                         }
-                        if self
-                            .outbound
-                            .has_subtree_rename_or_delete(checkout_id, &path)
-                        {
-                            self.outbound
-                                .mark_dirty(checkout_id, path.clone(), DirtyMode::RECONCILE);
-                            if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
-                                walk.found.remove(&path);
-                            }
-                            continue;
-                        }
-                        let intent = if found.is_dir() {
-                            OutboundIntent::AnnounceDir(&path)
-                        } else {
-                            OutboundIntent::AnnounceEntry(&path)
-                        };
-                        if self.admit_durable_journal_intent_into(
+                        if self.admit_outbound_intent_into(
                             checkout_id,
                             &ck,
-                            intent,
+                            OutboundIntent::ReconcileAnnounce {
+                                path: &path,
+                                kind: found.kind(),
+                                node: file_node(&found),
+                            },
                             batch,
                         )? == Admission::Blocked
                         {
@@ -812,17 +857,7 @@ impl Slave {
                                 self.crawl.defer_to_hash(id, path);
                                 continue;
                             }
-                            if self.outbound.has_subtree_rename_or_delete(id, path)
-                                || self.outbound.is_blocked(id, path, LockKind::Subtree)
-                            {
-                                self.outbound
-                                    .mark_dirty(id, path.clone(), DirtyMode::RECONCILE);
-                                if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
-                                    walk.awaiting_hash.remove(path);
-                                }
-                                continue;
-                            }
-                            if self.admit_durable_journal_intent_into(
+                            if self.admit_outbound_intent_into(
                                 id,
                                 &ck,
                                 OutboundIntent::AnnounceEntry(path),

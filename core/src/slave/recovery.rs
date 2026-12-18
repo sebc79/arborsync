@@ -426,8 +426,7 @@ impl Slave {
         }
         self.outbound.clear_recovery(checkout_id);
         if let Some(prefix) = removed_prefix {
-            self.outbound
-                .clear_journal_recovery_blocks_for(checkout_id, &prefix);
+            self.reevaluate_recovery_blocks(checkout_id, &prefix);
         }
         let mut out = Vec::new();
         if self.subscribed {
@@ -463,10 +462,19 @@ impl Slave {
         }
         checkout.last_reported_convergence.clear();
 
+        let mut unblocked_recovery = false;
+        for p in &released {
+            unblocked_recovery |= self.reevaluate_recovery_blocks(checkout_id, p);
+        }
+
         let mut out = Vec::new();
         if self.subscribed && !released.is_empty() {
             out.push(self.epoch_report());
             out.extend(self.maybe_emit_convergence_reports()?);
+            if unblocked_recovery && !self.is_central_covered_by_recovery(checkout_id) {
+                let (ck, central) = self.checkout_id_central(checkout_id)?;
+                out.push(self.root_report(checkout_id, &ck, &central)?);
+            }
         }
         Ok((released.len(), self.record_outbound(out)))
     }
@@ -536,6 +544,24 @@ impl Slave {
         self.checkouts
             .get(checkout_id)
             .map_or(PathPolicy::STEADY, |ck| ck.path_policy(path))
+    }
+
+    pub(super) fn reevaluate_recovery_blocks(
+        &mut self,
+        checkout_id: &str,
+        changed_prefix: &CanonicalPath,
+    ) -> bool {
+        let checkout = self.checkouts.get(checkout_id);
+        self.outbound.reevaluate_journal_recovery_blocks_for(
+            checkout_id,
+            changed_prefix,
+            |path| {
+                let policy = checkout.map_or(PathPolicy::STEADY, |ck| ck.path_policy(path));
+                !policy.quarantined
+                    && !policy.source_shielded
+                    && policy.outbound == OutboundMode::Steady
+            },
+        )
     }
 
     pub(super) fn is_inbound_blocked(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
@@ -617,6 +643,7 @@ impl Slave {
         let ids = self.sorted_checkout_ids();
         let mut need_epoch_report = false;
         let mut kick_rescans = Vec::new();
+        let mut unblocked_checkouts = Vec::new();
 
         for entry in entries {
             match entry.kind {
@@ -718,8 +745,9 @@ impl Slave {
                                 checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             }
                             self.outbound.clear_recovery(id);
-                            self.outbound
-                                .clear_journal_recovery_blocks_for(id, &entry.prefix);
+                            if self.reevaluate_recovery_blocks(id, &entry.prefix) {
+                                unblocked_checkouts.push(id.clone());
+                            }
                             continue;
                         }
                         if shielded {
@@ -734,8 +762,9 @@ impl Slave {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             checkout.quarantined_prefixes.remove(&entry.prefix);
-                            self.outbound
-                                .clear_journal_recovery_blocks_for(id, &entry.prefix);
+                            if self.reevaluate_recovery_blocks(id, &entry.prefix) {
+                                unblocked_checkouts.push(id.clone());
+                            }
                             continue;
                         }
 
@@ -772,7 +801,7 @@ impl Slave {
                         if !prefixes_overlap(&central, &entry.prefix) {
                             continue;
                         }
-                        let (updated_sr, still_covered) = {
+                        let updated_sr = {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| {
                                 !(f.prefix == entry.prefix
@@ -788,23 +817,14 @@ impl Slave {
                                         == Some(entry.epoch_id)
                                         || sr.active_epoch_id == Some(entry.epoch_id))
                             });
-                            let updated_sr = if matches_source {
+                            if matches_source {
                                 checkout.clear_source_runtime();
                                 let sr = checkout.source_state.source_mut().expect("checked");
                                 sr.active_epoch_id = None;
                                 Some(sr.clone())
                             } else {
                                 None
-                            };
-                            let still_covered = checkout
-                                .recovery_fences
-                                .iter()
-                                .any(|f| prefixes_overlap(&f.prefix, &entry.prefix))
-                                || checkout
-                                    .source_state
-                                    .source()
-                                    .is_some_and(|sr| prefixes_overlap(&sr.prefix, &entry.prefix));
-                            (updated_sr, still_covered)
+                            }
                         };
                         if let Some(sr) = updated_sr {
                             self.outbound.clear_recovery(id);
@@ -812,9 +832,8 @@ impl Slave {
                                 .put_source_recovery(&ck, &sr)
                                 .map_err(SlaveError::index)?;
                         }
-                        if !still_covered {
-                            self.outbound
-                                .clear_journal_recovery_blocks_for(id, &entry.prefix);
+                        if self.reevaluate_recovery_blocks(id, &entry.prefix) {
+                            unblocked_checkouts.push(id.clone());
                         }
                     }
                 }
@@ -828,6 +847,7 @@ impl Slave {
                 if need_epoch_report {
                     batch.plan.send.push(self.epoch_report());
                 }
+                let kicked: HashSet<String> = kick_rescans.iter().cloned().collect();
                 for id in kick_rescans {
                     if self.checkouts.contains_key(&id) {
                         self.start_rescan(&id)?;
@@ -835,6 +855,17 @@ impl Slave {
                 }
                 if self.crawl.pending() {
                     self.step_crawl_into(STEP_BUDGET, &mut batch)?;
+                }
+                unblocked_checkouts.sort();
+                unblocked_checkouts.dedup();
+                for id in unblocked_checkouts {
+                    if !kicked.contains(&id)
+                        && self.checkouts.contains_key(&id)
+                        && !self.is_central_covered_by_recovery(&id)
+                    {
+                        let (ck, central) = self.checkout_id_central(&id)?;
+                        batch.plan.send.push(self.root_report(&id, &ck, &central)?);
+                    }
                 }
                 batch.check_convergence = true;
                 Ok(())
@@ -855,7 +886,8 @@ impl Slave {
         checkout_id: &str,
         epochs: Vec<ClearedEpoch>,
     ) -> Result<Reply, SlaveError> {
-        let ck = self.checkout(checkout_id)?.id.clone();
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        let mut unblocked_recovery = false;
         for ep in &epochs {
             self.store
                 .put_applied_recovery(
@@ -875,14 +907,19 @@ impl Slave {
             checkout.quarantined_prefixes.remove(&ep.prefix);
             checkout.no_sidecar_prefixes.remove(&ep.prefix);
             checkout.last_reported_convergence.clear();
-            self.outbound
-                .clear_journal_recovery_blocks_for(checkout_id, &ep.prefix);
+            unblocked_recovery |= self.reevaluate_recovery_blocks(checkout_id, &ep.prefix);
         }
-        let out = if self.subscribed {
+        let mut out = if self.subscribed {
             self.maybe_emit_convergence_reports()?
         } else {
             Vec::new()
         };
+        if self.subscribed
+            && unblocked_recovery
+            && !self.is_central_covered_by_recovery(checkout_id)
+        {
+            out.push(self.root_report(checkout_id, &ck, &central)?);
+        }
         Ok(Reply::Send(out))
     }
 
