@@ -37,7 +37,7 @@ UTF-8 only. Reject non-UTF-8 names (log, skip). `central_root` and each `local` 
    - File (`collect_for_rescan`): hash if no index row, or stored size, mtime, or kind differ. Mode is not a miss. The returned row carries the fresh mode. Periodic rescans, `LocalEvent::Metadata`, `Rename`, and master `survey_central` use this.
    - `LocalEvent::Changed` (Create/Write watcher events) forces a regular-file rehash on both master and slave (`force_rehash`), catching same-size, same-mtime rewrites without reusing the cached hash.
    - `collect_from_path` hashes a file unconditionally. The miss path falls through to it.
-   - Symlink: always read the target and hash it (`inspect_for_hash` does not reuse by size/mtime).
+   - Symlink: always read the target and hash it (`meta::RootedFs::inspect_for_hash` does not reuse by size/mtime).
    - Dir: no content hash. Always re-collect.
 5. Streaming BLAKE3 for files.
 
