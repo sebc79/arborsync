@@ -1,7 +1,9 @@
 use std::ffi::{CStr, OsStr};
+#[cfg(test)]
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+#[cfg(test)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -12,11 +14,12 @@ use crate::path::{CanonicalPath, canonical_to_host};
 use super::displacement::{
     DisplacedDisposition, DisplacedEntry, move_to_displaced_with_record,
 };
+#[cfg(test)]
+use super::filesystem::{dir_is_empty, kind_from_metadata, mtime_ns_from_md, observe_path_once_stable};
 use super::filesystem::{
     MutationParent, StableObservation, WidenParentGuard, apply_mode_and_mtime_at,
-    apply_mode_and_mtime_fd, chmod_child_nofollow, cleanup_empty_parents_at, dir_is_empty,
-    dir_is_empty_at, exchange_at_with_dir_widen, is_exists_err, is_not_empty_err,
-    kind_from_metadata, mtime_ns_from_md, observe_at_once_stable, observe_path_once_stable,
+    apply_mode_and_mtime_fd, chmod_child_nofollow, cleanup_empty_parents_at, dir_is_empty_at,
+    exchange_at_with_dir_widen, is_exists_err, is_not_empty_err, observe_at_once_stable,
     open_child_dir_nofollow, open_parent_for_mutation, read_dir_names_fd,
     rename_noreplace_at_with_dir_widen, restore_entry_meta_at, sync_dir_fd,
 };
@@ -579,12 +582,14 @@ impl TargetIdentity {
         Ok(())
     }
 
+    #[cfg(test)]
     fn matches_inode(&self, md: &fs::Metadata) -> bool {
         md.dev() == self.dev
             && md.ino() == self.ino
             && kind_from_metadata(md).ok() == Some(self.kind)
     }
 
+    #[cfg(test)]
     pub(super) fn matches_path_verified(
         &self,
         path: &Path,

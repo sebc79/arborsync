@@ -1261,16 +1261,21 @@ mod tests {
     #[test]
     fn source_state_transitions_and_pending_carryover() {
         use crate::protocol::TransferOutcome;
-        use crate::slave::operations::{OperationRegistry, SettledOperation, SettlementCommit};
+        use crate::slave::operations::{OperationRegistry, SettledEphemeral};
 
         let settle_ephemeral = |ops: &mut OperationRegistry,
                                 id: TransferId,
                                 ck: &str,
                                 path: &CanonicalPath,
                                 outcome: &TransferOutcome| {
-            ops.settle_transfer_scoped::<_, ()>(id, ck, path, outcome, |op| {
-                Ok(SettlementCommit::Ephemeral(op))
-            })
+            ops.settle_transfer_scoped::<_, ()>(
+                id,
+                ck,
+                path,
+                outcome,
+                Ok,
+                |op| panic!("expected ephemeral recovery transfer, got durable {op:?}"),
+            )
             .unwrap()
         };
 
@@ -1334,7 +1339,7 @@ mod tests {
                 &p("/src/a.txt"),
                 &TransferOutcome::Accepted(Some(n1))
             ),
-            Some(SettledOperation::RecoveryPush {
+            Some(SettledEphemeral::RecoveryPush {
                 checkout_id,
                 epoch_id,
                 path,
@@ -1370,7 +1375,7 @@ mod tests {
         assert_eq!(ops.pending_recovery_count("ck"), 2);
         assert!(matches!(
             settle_ephemeral(&mut ops, t2, "ck", &p("/src/b.txt"), &TransferOutcome::Accepted(None)),
-            Some(SettledOperation::RecoveryDelete {
+            Some(SettledEphemeral::RecoveryDelete {
                 checkout_id,
                 epoch_id,
                 path,
@@ -1384,7 +1389,7 @@ mod tests {
                 &p("/src/c.txt"),
                 &TransferOutcome::Accepted(Some(n2))
             ),
-            Some(SettledOperation::RecoveryPush {
+            Some(SettledEphemeral::RecoveryPush {
                 checkout_id,
                 epoch_id,
                 path,

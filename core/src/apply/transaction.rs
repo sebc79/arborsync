@@ -22,12 +22,12 @@ use super::filesystem::{
     cleanup_empty_parents_at, dir_is_empty_at, dir_is_empty_ignoring_reserved_fd,
     ensure_parents_for_mutation_at, file_time, hash_open_file_counted, is_exists_err,
     is_not_dir_err, is_not_empty_err, observe_at_once_stable, observe_at_stable,
-    open_parent_for_mutation, rename_noreplace_at, rename_noreplace_at_with_dir_widen,
-    renameat_fd, restore_entry_meta_at, set_symlink_mtime_at, sync_dir_fd,
+    open_parent_for_mutation, rename_noreplace_at_with_dir_widen, restore_entry_meta_at,
+    set_symlink_mtime_at, sync_dir_fd,
 };
 use super::recovery::{TargetSlotStateAt, is_obstructed_ancestor_io, probe_target_slot_at};
 use super::rollback::{RollbackPlan, TargetIdentity, execute_rollback};
-use super::staging::{StageableEntry, StagedEntry, stage_prepared};
+use super::staging::{PublishNoReplaceOutcome, StageableEntry, StagedEntry, stage_prepared};
 use super::{
     ApplyError, ExpectedEntry, Mutation, ObservedEntry, PreparedEntry, RollbackError, at,
     verify_live_root,
@@ -1637,7 +1637,7 @@ fn apply_create_leaf(
     root: &meta::RootHandle,
     target_rel: &CanonicalPath,
     target: PathBuf,
-    mut staged: StagedEntry,
+    staged: StagedEntry,
     staged_id: TargetIdentity,
     disposition: &DisplacedDisposition,
     mut defer: Option<&mut DirSyncBatch>,
@@ -1661,21 +1661,8 @@ fn apply_create_leaf(
             return Err(err);
         }
     };
-    if let Err(err) = staged.verify_identity() {
-        drop(_widen);
-        drop(parent_fd);
-        cleanup_empty_parents_at(root, &created_parents);
-        return Err(err);
-    }
-    match rename_noreplace_at(
-        staged.dir_fd(),
-        staged.name(),
-        parent_fd.as_raw_fd(),
-        &leaf,
-        false,
-    ) {
-        Ok(()) => {
-            let _ = staged.disarm();
+    match staged.publish_noreplace_into(parent_fd.as_raw_fd(), &leaf, &target) {
+        Ok(PublishNoReplaceOutcome::Published) => {
             let applied = AppliedMutation {
                 displaced: None,
                 postcondition: CommitPostcondition::LeafInstalled {
@@ -1704,14 +1691,14 @@ fn apply_create_leaf(
                 applied,
             )
         }
-        Err(err) if is_exists_err(&err) => {
+        Ok(PublishNoReplaceOutcome::Exists(_staged)) => {
             let obs = observe_for_divergence_at(parent_fd.as_raw_fd(), &leaf, &target)?;
             drop(_widen);
             drop(parent_fd);
             cleanup_empty_parents_at(root, &created_parents);
             Ok(TxOutcome::Diverged(obs))
         }
-        Err(err) if is_not_dir_err(&err) => {
+        Err(ApplyError::Io { ref source, .. }) if is_not_dir_err(source) => {
             drop(_widen);
             drop(parent_fd);
             cleanup_empty_parents_at(root, &created_parents);
@@ -1721,7 +1708,7 @@ fn apply_create_leaf(
             drop(_widen);
             drop(parent_fd);
             cleanup_empty_parents_at(root, &created_parents);
-            Err(at(&target)(err))
+            Err(err)
         }
     }
 }
@@ -1739,7 +1726,6 @@ fn apply_replace(
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
     let dir_meta = new_meta.as_dir();
-    let new_is_dir = dir_meta.is_some();
     let (parent_fd, leaf) = match open_parent_for_mutation(root, target_rel)? {
         MutationParent::Entry { parent_fd, leaf } => (parent_fd, leaf),
         MutationParent::Missing | MutationParent::NonDirAncestor => {
@@ -1789,10 +1775,9 @@ fn apply_replace(
                 applied,
             )
         }
-        SwapOutcome::Unsupported(mut staged, staged_id) => {
+        SwapOutcome::Unsupported(staged, staged_id) => {
             // Fallback when OS/filesystem lacks atomic rename exchange.
             if expected.expects_dir() {
-                staged.verify_identity()?;
                 if unsafe {
                     libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR)
                 } != 0
@@ -1806,26 +1791,8 @@ fn apply_replace(
                     }
                     return Err(at(&target)(err));
                 }
-                if let Err(err) = staged.verify_identity() {
-                    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), leaf.as_ptr(), 0o755) } == 0 {
-                        let _ = apply_mode_and_mtime_at(
-                            parent_fd.as_raw_fd(),
-                            &leaf,
-                            &target,
-                            pre_verified.as_meta(),
-                        );
-                    }
-                    return Err(err);
-                }
-                match rename_noreplace_at(
-                    staged.dir_fd(),
-                    staged.name(),
-                    parent_fd.as_raw_fd(),
-                    &leaf,
-                    new_is_dir,
-                ) {
-                    Ok(()) => {
-                        let _ = staged.disarm();
+                match staged.publish_noreplace_into(parent_fd.as_raw_fd(), &leaf, &target) {
+                    Ok(PublishNoReplaceOutcome::Published) => {
                         let applied = AppliedMutation {
                             displaced: None,
                             postcondition: CommitPostcondition::installed(
@@ -1853,7 +1820,7 @@ fn apply_replace(
                             applied,
                         )
                     }
-                    Err(err) if is_exists_err(&err) => Ok(TxOutcome::Diverged(
+                    Ok(PublishNoReplaceOutcome::Exists(_staged)) => Ok(TxOutcome::Diverged(
                         observe_for_divergence_at(parent_fd.as_raw_fd(), &leaf, &target)?,
                     )),
                     Err(err) => {
@@ -1867,7 +1834,7 @@ fn apply_replace(
                                 pre_verified.as_meta(),
                             );
                         }
-                        Err(at(&target)(err))
+                        Err(err)
                     }
                 }
             } else {
@@ -1883,19 +1850,8 @@ fn apply_replace(
                 else {
                     return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
                 };
-                if let Err(err) = staged.verify_identity() {
-                    let _ = displaced.restore_noreplace_or_quarantine(target_rel, &target);
-                    return Err(err);
-                }
-                match rename_noreplace_at(
-                    staged.dir_fd(),
-                    staged.name(),
-                    parent_fd.as_raw_fd(),
-                    &leaf,
-                    new_is_dir,
-                ) {
-                    Ok(()) => {
-                        let _ = staged.disarm();
+                match staged.publish_noreplace_into(parent_fd.as_raw_fd(), &leaf, &target) {
+                    Ok(PublishNoReplaceOutcome::Published) => {
                         let applied = AppliedMutation {
                             displaced: Some(displaced),
                             postcondition: CommitPostcondition::installed(
@@ -1921,7 +1877,7 @@ fn apply_replace(
                             applied,
                         )
                     }
-                    Err(err) if is_exists_err(&err) => {
+                    Ok(PublishNoReplaceOutcome::Exists(_staged)) => {
                         let _ = displaced.quarantine_or_retain(
                             "target appeared before fallback replace installed staged entry",
                         );
@@ -1933,7 +1889,7 @@ fn apply_replace(
                     }
                     Err(err) => {
                         let _ = displaced.restore_noreplace_or_quarantine(target_rel, &target);
-                        Err(at(&target)(err))
+                        Err(err)
                     }
                 }
             }
@@ -2052,14 +2008,13 @@ fn install_over_moved_displaced(
     parent_fd: RawFd,
     leaf: &CStr,
     target: PathBuf,
-    mut staged: StagedEntry,
+    staged: StagedEntry,
     staged_id: TargetIdentity,
     staged_meta: &FileMetadata,
     dir_meta: Option<DirMetadata>,
     disposition: &DisplacedDisposition,
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
-    staged.verify_identity()?;
     let displaced = move_to_displaced_with_record(
         root,
         target_rel,
@@ -2068,15 +2023,8 @@ fn install_over_moved_displaced(
         Some(staged_id.dev_ino()),
         Some(staged_meta),
     )?;
-    if let Err(err) = staged.verify_identity() {
-        if let Some(d) = displaced {
-            let _ = d.restore_noreplace_or_quarantine(target_rel, &target);
-        }
-        return Err(err);
-    }
-    match renameat_fd(staged.dir_fd(), staged.name(), parent_fd, leaf) {
+    match staged.publish_into(parent_fd, leaf, &target) {
         Ok(()) => {
-            let _ = staged.disarm();
             let postcondition = CommitPostcondition::installed(
                 root.clone(),
                 target_rel.clone(),
@@ -2119,7 +2067,7 @@ fn install_over_moved_displaced(
             if let Some(d) = displaced {
                 let _ = d.restore_noreplace_or_quarantine(target_rel, &target);
             }
-            Err(at(&target)(err))
+            Err(err)
         }
     }
 }
@@ -2339,21 +2287,8 @@ fn apply_force_install_leaf(
         }
     };
     for attempt in 0..4 {
-        if let Err(err) = staged.verify_identity() {
-            drop(_widen);
-            drop(parent_fd);
-            cleanup_empty_parents_at(root, &created_parents);
-            return Err(err);
-        }
-        match rename_noreplace_at(
-            staged.dir_fd(),
-            staged.name(),
-            parent_fd.as_raw_fd(),
-            &leaf,
-            false,
-        ) {
-            Ok(()) => {
-                let _ = staged.disarm();
+        match staged.publish_noreplace_into(parent_fd.as_raw_fd(), &leaf, &target) {
+            Ok(PublishNoReplaceOutcome::Published) => {
                 let applied = AppliedMutation {
                     displaced: None,
                     postcondition: CommitPostcondition::LeafInstalled {
@@ -2382,9 +2317,9 @@ fn apply_force_install_leaf(
                     applied,
                 );
             }
-            Err(err) if is_exists_err(&err) => {
+            Ok(PublishNoReplaceOutcome::Exists(recovered_staged)) => {
                 match try_swap_with_record(
-                    staged,
+                    recovered_staged,
                     staged_meta,
                     None,
                     parent_fd.as_raw_fd(),
@@ -2457,7 +2392,7 @@ fn apply_force_install_leaf(
                 drop(_widen);
                 drop(parent_fd);
                 cleanup_empty_parents_at(root, &created_parents);
-                return Err(at(&target)(err));
+                return Err(err);
             }
         }
     }

@@ -39,7 +39,7 @@ use crate::tune::Tune;
 use local::PlannedBatch;
 use operations::{
     DirCasBasis, EphemeralClaimId, FailureDisposition, MetaJobGuard, OperationRegistry,
-    RecoveryDependency, ReleaseDisposition, SettledOperation, SettlementCommit,
+    RecoveryDependency, ReleaseDisposition, SettledDurable, SettledEphemeral,
     classify_failure_disposition,
 };
 use outbound::{DirtyMode, PersistedCoverage};
@@ -1236,8 +1236,8 @@ impl Slave {
         }
         reject_resolved_locals(&next_locals)?;
         for (_, checkout) in &added {
-            apply::recover_and_wipe_tmp_with_store(
-                &checkout.local,
+            apply::recover_and_wipe_tmp_with_handle(
+                &checkout.root_handle,
                 apply::RootRole::Slave,
                 &self.store,
             )?;
@@ -1916,7 +1916,8 @@ impl Slave {
             &checkout_id,
             &path,
             &outcome,
-            |settled| Self::run_transfer_settlement(&ctx, settled, &path, &outcome),
+            |settled| Self::run_ephemeral_transfer_settlement(&ctx, settled, &outcome),
+            |settled| Self::run_durable_transfer_settlement(&ctx, settled, &path, &outcome),
         )?
         else {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
@@ -1925,30 +1926,138 @@ impl Slave {
         self.finish_transfer_settlement(post_action)
     }
 
-    fn run_transfer_settlement(
+    fn run_ephemeral_transfer_settlement(
         ctx: &SettlementContext<'_>,
-        settled: SettledOperation,
-        result_path: &CanonicalPath,
+        settled: SettledEphemeral,
         outcome: &TransferOutcome,
-    ) -> Result<SettlementCommit<TransferPostAction>, SlaveError> {
+    ) -> Result<TransferPostAction, SlaveError> {
         match (settled, outcome) {
-            (SettledOperation::Inbound { checkout_id, path }, TransferOutcome::Failed(failure)) => {
-                Ok(SettlementCommit::Ephemeral(
-                    TransferPostAction::InboundFailed {
-                        checkout_id,
-                        path,
-                        failure: failure.clone(),
-                    },
-                ))
+            (SettledEphemeral::Inbound { checkout_id, path }, TransferOutcome::Failed(failure)) => {
+                Ok(TransferPostAction::InboundFailed {
+                    checkout_id,
+                    path,
+                    failure: failure.clone(),
+                })
             }
-            (SettledOperation::Inbound { .. }, _) => {
+            (SettledEphemeral::Inbound { .. }, _) => {
                 unreachable!("InboundTransfer settles exclusively on TransferOutcome::Failed")
             }
-            (settled, TransferOutcome::Accepted(node)) => {
+            (SettledEphemeral::Announce { checkout_id, path }, TransferOutcome::Accepted(node)) => {
+                debug_assert!(
+                    node.is_some(),
+                    "Announce must settle with Some(expected_node)"
+                );
+                Ok(TransferPostAction::AcceptedEphemeral {
+                    checkout_id,
+                    path,
+                    node: *node,
+                    is_recovery: false,
+                })
+            }
+            (
+                SettledEphemeral::RecoveryPush {
+                    checkout_id, path, ..
+                },
+                TransferOutcome::Accepted(node),
+            ) => {
+                debug_assert!(
+                    node.is_some(),
+                    "RecoveryPush must settle with Some(expected_node)"
+                );
+                Ok(TransferPostAction::AcceptedEphemeral {
+                    checkout_id,
+                    path,
+                    node: *node,
+                    is_recovery: true,
+                })
+            }
+            (
+                SettledEphemeral::RecoveryDelete {
+                    checkout_id, path, ..
+                },
+                TransferOutcome::Accepted(node),
+            ) => {
+                debug_assert!(node.is_none(), "RecoveryDelete must settle with None");
+                Ok(TransferPostAction::AcceptedEphemeral {
+                    checkout_id,
+                    path,
+                    node: None,
+                    is_recovery: true,
+                })
+            }
+            (
+                SettledEphemeral::Announce {
+                    checkout_id,
+                    path: target_path,
+                },
+                TransferOutcome::Rejected(current),
+            ) => {
+                if !ctx.checkouts.contains_key(&checkout_id)
+                    || ctx.is_inbound_blocked(&checkout_id, &target_path)
+                {
+                    return Ok(TransferPostAction::NoOp);
+                }
+                Ok(TransferPostAction::Rejected(Box::new(
+                    RejectedPostAction::Announce {
+                        checkout_id,
+                        target_path,
+                        current: current.clone(),
+                    },
+                )))
+            }
+            (
+                SettledEphemeral::RecoveryPush { .. } | SettledEphemeral::RecoveryDelete { .. },
+                TransferOutcome::Rejected(_),
+            ) => {
+                unreachable!(
+                    "only steady outbound operations can settle on TransferOutcome::Rejected"
+                )
+            }
+            (settled, TransferOutcome::Failed(failure)) => {
+                let (checkout_id, was_recovery) = match settled {
+                    SettledEphemeral::Announce { checkout_id, .. } => (checkout_id, false),
+                    SettledEphemeral::RecoveryPush { checkout_id, .. }
+                    | SettledEphemeral::RecoveryDelete { checkout_id, .. } => (checkout_id, true),
+                    SettledEphemeral::Inbound { .. } => unreachable!(),
+                };
+                Ok(match classify_failure_disposition(failure) {
+                    FailureDisposition::AwaitSubscription => {
+                        TransferPostAction::FailedAwaitSubscription {
+                            checkout_id,
+                            was_recovery,
+                        }
+                    }
+                    FailureDisposition::AwaitRecovery => TransferPostAction::FailedAwaitRecovery {
+                        checkout_id,
+                        was_recovery,
+                    },
+                    FailureDisposition::RetireAndReconcile => {
+                        TransferPostAction::FailedRetireEphemeral {
+                            checkout_id,
+                            was_recovery,
+                        }
+                    }
+                    FailureDisposition::DeferForReconciliation => TransferPostAction::FailedDefer {
+                        checkout_id,
+                        failure: failure.clone(),
+                        was_recovery,
+                    },
+                })
+            }
+        }
+    }
+
+    fn run_durable_transfer_settlement(
+        ctx: &SettlementContext<'_>,
+        settled: SettledDurable,
+        result_path: &CanonicalPath,
+        outcome: &TransferOutcome,
+    ) -> Result<(ReleaseDisposition, TransferPostAction), SlaveError> {
+        match outcome {
+            TransferOutcome::Accepted(node) => {
                 let node = *node;
                 match settled {
-                    SettledOperation::Inbound { .. } => unreachable!(),
-                    SettledOperation::Rename {
+                    SettledDurable::Rename {
                         checkout_id,
                         op_id,
                         from,
@@ -1979,28 +2088,14 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        Ok(SettlementCommit::Durable {
-                            disposition: ReleaseDisposition::Settled,
-                            value: TransferPostAction::AcceptedDurable {
+                        Ok((
+                            ReleaseDisposition::Settled,
+                            TransferPostAction::AcceptedDurable {
                                 watermark_checkout: settlement.is_settled().then_some(checkout_id),
-                            },
-                        })
-                    }
-                    SettledOperation::Announce { checkout_id, path } => {
-                        debug_assert!(
-                            node.is_some(),
-                            "Announce must settle with Some(expected_node)"
-                        );
-                        Ok(SettlementCommit::Ephemeral(
-                            TransferPostAction::AcceptedEphemeral {
-                                checkout_id,
-                                path,
-                                node,
-                                is_recovery: false,
                             },
                         ))
                     }
-                    SettledOperation::Delete {
+                    SettledDurable::Delete {
                         checkout_id,
                         op_id,
                         path,
@@ -2018,72 +2113,38 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        Ok(SettlementCommit::Durable {
-                            disposition: ReleaseDisposition::Settled,
-                            value: TransferPostAction::AcceptedDurable {
+                        Ok((
+                            ReleaseDisposition::Settled,
+                            TransferPostAction::AcceptedDurable {
                                 watermark_checkout: settlement.is_settled().then_some(checkout_id),
-                            },
-                        })
-                    }
-                    SettledOperation::RecoveryPush {
-                        checkout_id, path, ..
-                    } => {
-                        debug_assert!(
-                            node.is_some(),
-                            "RecoveryPush must settle with Some(expected_node)"
-                        );
-                        Ok(SettlementCommit::Ephemeral(
-                            TransferPostAction::AcceptedEphemeral {
-                                checkout_id,
-                                path,
-                                node,
-                                is_recovery: true,
-                            },
-                        ))
-                    }
-                    SettledOperation::RecoveryDelete {
-                        checkout_id, path, ..
-                    } => {
-                        debug_assert!(node.is_none(), "RecoveryDelete must settle with None");
-                        Ok(SettlementCommit::Ephemeral(
-                            TransferPostAction::AcceptedEphemeral {
-                                checkout_id,
-                                path,
-                                node: None,
-                                is_recovery: true,
                             },
                         ))
                     }
                 }
             }
-            (settled, TransferOutcome::Rejected(current)) => {
-                Self::run_outbound_reject_settlement(ctx, settled, result_path, current.clone())
-            }
-            (settled, TransferOutcome::Failed(failure)) => {
-                Self::run_outbound_failure_settlement(ctx, settled, failure.clone())
+            TransferOutcome::Rejected(current) => Self::run_durable_reject_settlement(
+                ctx,
+                settled,
+                result_path,
+                current.clone(),
+            ),
+            TransferOutcome::Failed(failure) => {
+                Self::run_durable_failure_settlement(ctx, settled, failure.clone())
             }
         }
     }
 
-    fn run_outbound_reject_settlement(
+    fn run_durable_reject_settlement(
         ctx: &SettlementContext<'_>,
-        settled: SettledOperation,
+        settled: SettledDurable,
         result_path: &CanonicalPath,
         current: Option<FileMetadata>,
-    ) -> Result<SettlementCommit<TransferPostAction>, SlaveError> {
+    ) -> Result<(ReleaseDisposition, TransferPostAction), SlaveError> {
         let (checkout_id, target_path) = match &settled {
-            SettledOperation::Inbound { .. }
-            | SettledOperation::RecoveryPush { .. }
-            | SettledOperation::RecoveryDelete { .. } => {
-                unreachable!(
-                    "only steady outbound operations can settle on TransferOutcome::Rejected"
-                )
-            }
-            SettledOperation::Announce { checkout_id, path }
-            | SettledOperation::Delete {
+            SettledDurable::Delete {
                 checkout_id, path, ..
             } => (checkout_id.clone(), path.clone()),
-            SettledOperation::Rename {
+            SettledDurable::Rename {
                 checkout_id,
                 from,
                 to,
@@ -2098,35 +2159,21 @@ impl Slave {
             }
         };
         if !ctx.checkouts.contains_key(&checkout_id) {
-            return Ok(match settled {
-                SettledOperation::Delete { .. } | SettledOperation::Rename { .. } => {
-                    SettlementCommit::Durable {
-                        disposition: ReleaseDisposition::Superseded,
-                        value: TransferPostAction::NoOp,
-                    }
-                }
-                _ => SettlementCommit::Ephemeral(TransferPostAction::NoOp),
-            });
+            return Ok((ReleaseDisposition::Superseded, TransferPostAction::NoOp));
         }
         if ctx.is_inbound_blocked(&checkout_id, &target_path) {
-            return Ok(match settled {
-                SettledOperation::Delete { path, .. } => SettlementCommit::Durable {
-                    disposition: ReleaseDisposition::AwaitRecovery(RecoveryDependency::Entry(path)),
-                    value: TransferPostAction::NoOp,
-                },
-                SettledOperation::Rename { from, to, .. } => SettlementCommit::Durable {
-                    disposition: ReleaseDisposition::AwaitRecovery(RecoveryDependency::Rename {
-                        from,
-                        to,
-                    }),
-                    value: TransferPostAction::NoOp,
-                },
-                _ => SettlementCommit::Ephemeral(TransferPostAction::NoOp),
-            });
+            let dep = match settled {
+                SettledDurable::Delete { path, .. } => RecoveryDependency::Entry(path),
+                SettledDurable::Rename { from, to, .. } => RecoveryDependency::Rename { from, to },
+            };
+            return Ok((
+                ReleaseDisposition::AwaitRecovery(dep),
+                TransferPostAction::NoOp,
+            ));
         }
 
         match settled {
-            SettledOperation::Rename {
+            SettledDurable::Rename {
                 op_id,
                 from,
                 to,
@@ -2182,9 +2229,9 @@ impl Slave {
                                     .map_err(SlaveError::index)?;
                                 if let RetryOutcome::Persisted(retry_op) = retry_outcome {
                                     let mode = prev.mode;
-                                    return Ok(SettlementCommit::Durable {
-                                        disposition: ReleaseDisposition::Settled,
-                                        value: TransferPostAction::Rejected(Box::new(
+                                    return Ok((
+                                        ReleaseDisposition::Settled,
+                                        TransferPostAction::Rejected(Box::new(
                                             RejectedPostAction::Rename {
                                                 checkout_id,
                                                 target_path,
@@ -2199,7 +2246,7 @@ impl Slave {
                                                 }),
                                             },
                                         )),
-                                    });
+                                    ));
                                 }
                             }
                         }
@@ -2258,9 +2305,9 @@ impl Slave {
                         pre_from_obs,
                     }
                 };
-                Ok(SettlementCommit::Durable {
-                    disposition: ReleaseDisposition::Settled,
-                    value: TransferPostAction::Rejected(Box::new(RejectedPostAction::Rename {
+                Ok((
+                    ReleaseDisposition::Settled,
+                    TransferPostAction::Rejected(Box::new(RejectedPostAction::Rename {
                         checkout_id,
                         target_path,
                         current,
@@ -2269,9 +2316,9 @@ impl Slave {
                         from_dir,
                         outcome: Box::new(outcome),
                     })),
-                })
+                ))
             }
-            SettledOperation::Delete {
+            SettledDurable::Delete {
                 op_id, dir_basis, ..
             } => {
                 let target_presence = ctx
@@ -2296,9 +2343,9 @@ impl Slave {
                                 })
                                 .map_err(SlaveError::index)?;
                             if let RetryOutcome::Persisted(retry_op) = retry_outcome {
-                                return Ok(SettlementCommit::Durable {
-                                    disposition: ReleaseDisposition::Settled,
-                                    value: TransferPostAction::Rejected(Box::new(
+                                return Ok((
+                                    ReleaseDisposition::Settled,
+                                    TransferPostAction::Rejected(Box::new(
                                         RejectedPostAction::Delete {
                                             checkout_id,
                                             target_path,
@@ -2310,7 +2357,7 @@ impl Slave {
                                             },
                                         },
                                     )),
-                                });
+                                ));
                             }
                         }
                     }
@@ -2320,9 +2367,9 @@ impl Slave {
                     .store
                     .settle_pending_delete_if_present(&ck, &target_path, op_id)
                     .map_err(SlaveError::index)?;
-                Ok(SettlementCommit::Durable {
-                    disposition: ReleaseDisposition::Settled,
-                    value: TransferPostAction::Rejected(Box::new(RejectedPostAction::Delete {
+                Ok((
+                    ReleaseDisposition::Settled,
+                    TransferPostAction::Rejected(Box::new(RejectedPostAction::Delete {
                         checkout_id,
                         target_path,
                         current,
@@ -2331,113 +2378,59 @@ impl Slave {
                             target_presence,
                         },
                     })),
-                })
-            }
-            SettledOperation::Announce { .. } => Ok(SettlementCommit::Ephemeral(
-                TransferPostAction::Rejected(Box::new(RejectedPostAction::Announce {
-                    checkout_id,
-                    target_path,
-                    current,
-                })),
-            )),
-            SettledOperation::RecoveryPush { .. }
-            | SettledOperation::RecoveryDelete { .. }
-            | SettledOperation::Inbound { .. } => {
-                unreachable!(
-                    "only steady outbound operations can settle on TransferOutcome::Rejected"
-                )
+                ))
             }
         }
     }
 
-    fn run_outbound_failure_settlement(
+    fn run_durable_failure_settlement(
         ctx: &SettlementContext<'_>,
-        settled: SettledOperation,
+        settled: SettledDurable,
         failure: TransferFailure,
-    ) -> Result<SettlementCommit<TransferPostAction>, SlaveError> {
+    ) -> Result<(ReleaseDisposition, TransferPostAction), SlaveError> {
         let disposition = classify_failure_disposition(&failure);
         match (disposition, settled) {
-            (_, SettledOperation::Inbound { .. }) => unreachable!(),
-            (FailureDisposition::AwaitSubscription, SettledOperation::Delete { checkout_id, .. })
-            | (
-                FailureDisposition::AwaitSubscription,
-                SettledOperation::Rename { checkout_id, .. },
-            ) => Ok(SettlementCommit::Durable {
-                disposition: ReleaseDisposition::AwaitSubscription,
-                value: TransferPostAction::FailedAwaitSubscription {
-                    checkout_id,
-                    was_recovery: false,
-                },
-            }),
-            (FailureDisposition::AwaitSubscription, SettledOperation::Announce { checkout_id, .. }) => {
-                Ok(SettlementCommit::Ephemeral(
-                    TransferPostAction::FailedAwaitSubscription {
-                        checkout_id,
-                        was_recovery: false,
-                    },
-                ))
-            }
             (
                 FailureDisposition::AwaitSubscription,
-                SettledOperation::RecoveryPush { checkout_id, .. }
-                | SettledOperation::RecoveryDelete { checkout_id, .. },
-            ) => Ok(SettlementCommit::Ephemeral(
+                SettledDurable::Delete { checkout_id, .. }
+                | SettledDurable::Rename { checkout_id, .. },
+            ) => Ok((
+                ReleaseDisposition::AwaitSubscription,
                 TransferPostAction::FailedAwaitSubscription {
                     checkout_id,
-                    was_recovery: true,
+                    was_recovery: false,
                 },
             )),
             (
                 FailureDisposition::AwaitRecovery,
-                SettledOperation::Delete {
+                SettledDurable::Delete {
                     checkout_id, path, ..
                 },
-            ) => Ok(SettlementCommit::Durable {
-                disposition: ReleaseDisposition::AwaitRecovery(RecoveryDependency::Entry(path)),
-                value: TransferPostAction::FailedAwaitRecovery {
+            ) => Ok((
+                ReleaseDisposition::AwaitRecovery(RecoveryDependency::Entry(path)),
+                TransferPostAction::FailedAwaitRecovery {
                     checkout_id,
                     was_recovery: false,
                 },
-            }),
+            )),
             (
                 FailureDisposition::AwaitRecovery,
-                SettledOperation::Rename {
+                SettledDurable::Rename {
                     checkout_id,
                     from,
                     to,
                     ..
                 },
-            ) => Ok(SettlementCommit::Durable {
-                disposition: ReleaseDisposition::AwaitRecovery(RecoveryDependency::Rename {
-                    from,
-                    to,
-                }),
-                value: TransferPostAction::FailedAwaitRecovery {
-                    checkout_id,
-                    was_recovery: false,
-                },
-            }),
-            (FailureDisposition::AwaitRecovery, SettledOperation::Announce { checkout_id, .. }) => {
-                Ok(SettlementCommit::Ephemeral(
-                    TransferPostAction::FailedAwaitRecovery {
-                        checkout_id,
-                        was_recovery: false,
-                    },
-                ))
-            }
-            (
-                FailureDisposition::AwaitRecovery,
-                SettledOperation::RecoveryPush { checkout_id, .. }
-                | SettledOperation::RecoveryDelete { checkout_id, .. },
-            ) => Ok(SettlementCommit::Ephemeral(
+            ) => Ok((
+                ReleaseDisposition::AwaitRecovery(RecoveryDependency::Rename { from, to }),
                 TransferPostAction::FailedAwaitRecovery {
                     checkout_id,
-                    was_recovery: true,
+                    was_recovery: false,
                 },
             )),
             (
                 FailureDisposition::RetireAndReconcile,
-                SettledOperation::Rename {
+                SettledDurable::Rename {
                     checkout_id,
                     op_id,
                     from,
@@ -2499,9 +2492,9 @@ impl Slave {
                         })
                     })
                     .map_err(SlaveError::index)?;
-                Ok(SettlementCommit::Durable {
-                    disposition: ReleaseDisposition::Settled,
-                    value: TransferPostAction::FailedRetireRename {
+                Ok((
+                    ReleaseDisposition::Settled,
+                    TransferPostAction::FailedRetireRename {
                         checkout_id,
                         central,
                         from,
@@ -2509,11 +2502,11 @@ impl Slave {
                         from_presence,
                         retirement,
                     },
-                })
+                ))
             }
             (
                 FailureDisposition::RetireAndReconcile,
-                SettledOperation::Delete {
+                SettledDurable::Delete {
                     checkout_id,
                     op_id,
                     path,
@@ -2525,67 +2518,27 @@ impl Slave {
                     .store
                     .write_batch(|tx| tx.settle_pending_delete(&ck, &path, op_id))
                     .map_err(SlaveError::index)?;
-                Ok(SettlementCommit::Durable {
-                    disposition: ReleaseDisposition::Settled,
-                    value: TransferPostAction::FailedRetireDelete {
+                Ok((
+                    ReleaseDisposition::Settled,
+                    TransferPostAction::FailedRetireDelete {
                         checkout_id,
                         path,
                         failure,
                         central,
                         settlement,
                     },
-                })
+                ))
             }
             (
-                FailureDisposition::RetireAndReconcile,
-                SettledOperation::Announce { checkout_id, .. },
-            ) => Ok(SettlementCommit::Ephemeral(
-                TransferPostAction::FailedRetireEphemeral {
-                    checkout_id,
-                    was_recovery: false,
-                },
-            )),
-            (
-                FailureDisposition::RetireAndReconcile,
-                SettledOperation::RecoveryPush { checkout_id, .. }
-                | SettledOperation::RecoveryDelete { checkout_id, .. },
-            ) => Ok(SettlementCommit::Ephemeral(
-                TransferPostAction::FailedRetireEphemeral {
-                    checkout_id,
-                    was_recovery: true,
-                },
-            )),
-            (
                 FailureDisposition::DeferForReconciliation,
-                SettledOperation::Delete { checkout_id, .. }
-                | SettledOperation::Rename { checkout_id, .. },
-            ) => Ok(SettlementCommit::Durable {
-                disposition: ReleaseDisposition::DeferForReconciliation,
-                value: TransferPostAction::FailedDefer {
-                    checkout_id,
-                    failure,
-                    was_recovery: false,
-                },
-            }),
-            (
-                FailureDisposition::DeferForReconciliation,
-                SettledOperation::Announce { checkout_id, .. },
-            ) => Ok(SettlementCommit::Ephemeral(
+                SettledDurable::Delete { checkout_id, .. }
+                | SettledDurable::Rename { checkout_id, .. },
+            ) => Ok((
+                ReleaseDisposition::DeferForReconciliation,
                 TransferPostAction::FailedDefer {
                     checkout_id,
                     failure,
                     was_recovery: false,
-                },
-            )),
-            (
-                FailureDisposition::DeferForReconciliation,
-                SettledOperation::RecoveryPush { checkout_id, .. }
-                | SettledOperation::RecoveryDelete { checkout_id, .. },
-            ) => Ok(SettlementCommit::Ephemeral(
-                TransferPostAction::FailedDefer {
-                    checkout_id,
-                    failure,
-                    was_recovery: true,
                 },
             )),
         }

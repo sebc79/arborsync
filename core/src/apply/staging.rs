@@ -14,8 +14,9 @@ use crate::path::{CanonicalPath, RESERVED_TMP};
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
 use super::filesystem::{
-    apply_mode_and_mtime_fd, chmod_child_nofollow, hash_open_file_counted, open_new_at_nofollow,
-    open_new_at_nofollow_rdwr, open_tmp_dir_fd, remove_child_tree_at, set_symlink_mtime_at,
+    apply_mode_and_mtime_fd, chmod_child_nofollow, exchange_at_with_dir_widen,
+    hash_open_file_counted, is_exists_err, open_new_at_nofollow, open_new_at_nofollow_rdwr,
+    open_tmp_dir_fd, remove_child_tree_at, rename_noreplace_at, renameat_fd, set_symlink_mtime_at,
     unique_tmp_name,
 };
 use super::{ApplyError, FileSource, SymlinkSource, at, verify_live_root};
@@ -96,11 +97,6 @@ impl RootedTempFile {
         &self.name
     }
 
-    pub(crate) fn matches_slot(&self) -> bool {
-        meta::fstatat_nofollow(self.tmp_dir_fd.as_raw_fd(), &self.name)
-            .is_ok_and(|st| st.dev() == self.dev && st.ino() == self.ino)
-    }
-
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -113,12 +109,66 @@ impl RootedTempFile {
     }
 }
 
+/// Atomically displace `(dir_fd, name)` to a private temporary slot inside
+/// `dir_fd`, re-verify `(dev, ino)` after displacement, and remove ONLY if it
+/// still matches `(expected_dev, expected_ino)`. If a concurrent replacement
+/// slipped in between the pre-check and `rename_noreplace_at`, move the
+/// foreign occupant back into `name` untouched rather than deleting it.
+fn reclaim_slot_verified(
+    dir_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+    is_dir: bool,
+) {
+    let same_inode = meta::fstatat_nofollow(dir_fd, name)
+        .is_ok_and(|st| st.dev() == expected_dev && st.ino() == expected_ino);
+    if !same_inode {
+        return;
+    }
+    let reclaim_str = unique_tmp_name(".reclaim-");
+    let Ok(reclaim_c) = meta::c_string_from_bytes(reclaim_str.as_bytes()) else {
+        return;
+    };
+    let reclaim_display = display_path
+        .parent()
+        .map(|p| p.join(&reclaim_str))
+        .unwrap_or_else(|| PathBuf::from(&reclaim_str));
+    match rename_noreplace_at(dir_fd, name, dir_fd, &reclaim_c, is_dir) {
+        Ok(()) => match meta::fstatat_nofollow(dir_fd, &reclaim_c) {
+            Ok(st) if st.dev() == expected_dev && st.ino() == expected_ino => {
+                let _ = remove_child_tree_at(dir_fd, &reclaim_c, &reclaim_display);
+            }
+            Ok(foreign_st) => {
+                // Concurrent replacement slipped in between pre-check and
+                // rename_noreplace_at: restore the foreign occupant untouched.
+                let _ = rename_noreplace_at(dir_fd, &reclaim_c, dir_fd, name, foreign_st.is_dir());
+            }
+            Err(_) => {}
+        },
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            let still_same = meta::fstatat_nofollow(dir_fd, name)
+                .is_ok_and(|st| st.dev() == expected_dev && st.ino() == expected_ino);
+            if still_same {
+                let _ = remove_child_tree_at(dir_fd, name, display_path);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
 impl Drop for RootedTempFile {
     fn drop(&mut self) {
-        if self.armed && self.matches_slot() {
-            unsafe {
-                libc::unlinkat(self.tmp_dir_fd.as_raw_fd(), self.name.as_ptr(), 0);
-            }
+        if self.armed {
+            reclaim_slot_verified(
+                self.tmp_dir_fd.as_raw_fd(),
+                &self.name,
+                &self.display_path,
+                self.dev,
+                self.ino,
+                false,
+            );
         }
     }
 }
@@ -1018,6 +1068,25 @@ fn stage_delta_reader<R: io::Read>(
     stage.finish(want)
 }
 
+pub(super) enum PublishNoReplaceOutcome {
+    Published,
+    Exists(StagedEntry),
+}
+
+pub(super) enum ExchangeTargetOutcome {
+    Exchanged {
+        slot_dir_fd: OwnedFd,
+        slot_name: CString,
+        slot_path: PathBuf,
+        orig_dir_mode: Option<u32>,
+    },
+    Unsupported(StagedEntry),
+    Failed {
+        err: ApplyError,
+        staged: StagedEntry,
+    },
+}
+
 pub(super) struct StagedEntry {
     // Field order matters: `dir_fd` drops while `_pinned_file` still pins
     // `(dev, ino)` in the kernel during identity-verified Drop cleanup.
@@ -1056,18 +1125,6 @@ impl StagedEntry {
         self
     }
 
-    pub(super) fn relocate(
-        mut self,
-        new_dir_fd: OwnedFd,
-        new_name: CString,
-        new_path: PathBuf,
-    ) -> Self {
-        self.dir_fd = Some(new_dir_fd);
-        self.name = new_name;
-        self.path = new_path;
-        self
-    }
-
     pub(super) fn dir_fd(&self) -> RawFd {
         self.dir_fd
             .as_ref()
@@ -1075,7 +1132,7 @@ impl StagedEntry {
             .as_raw_fd()
     }
 
-    pub(super) fn name(&self) -> &CStr {
+    fn name(&self) -> &CStr {
         &self.name
     }
 
@@ -1108,23 +1165,147 @@ impl StagedEntry {
         Ok(st)
     }
 
-    pub(super) fn disarm(&mut self) -> (OwnedFd, CString, PathBuf) {
+    /// Atomically publish this staged entry into an absent destination slot via
+    /// `rename_noreplace_at`, verifying `(dev, ino, kind)` centrally first.
+    /// Consumes `self` on publish; returns `Exists(self)` if the destination
+    /// already exists so the caller retains ownership for fallback or drop.
+    pub(super) fn publish_noreplace_into(
+        mut self,
+        dest_parent_fd: RawFd,
+        dest_name: &CStr,
+        dest_display: &Path,
+    ) -> Result<PublishNoReplaceOutcome, ApplyError> {
+        self.verify_identity()?;
+        match rename_noreplace_at(
+            self.dir_fd(),
+            self.name(),
+            dest_parent_fd,
+            dest_name,
+            self.kind == EntryKind::Dir,
+        ) {
+            Ok(()) => {
+                let _ = self.disarm_inner();
+                Ok(PublishNoReplaceOutcome::Published)
+            }
+            Err(err) if is_exists_err(&err) => Ok(PublishNoReplaceOutcome::Exists(self)),
+            Err(err) => Err(at(dest_display)(err)),
+        }
+    }
+
+    /// Atomically publish this staged entry into `(dest_parent_fd, dest_name)`
+    /// via `renameat`, verifying `(dev, ino, kind)` centrally first.
+    pub(super) fn publish_into(
+        mut self,
+        dest_parent_fd: RawFd,
+        dest_name: &CStr,
+        dest_display: &Path,
+    ) -> Result<(), ApplyError> {
+        self.verify_identity()?;
+        renameat_fd(self.dir_fd(), self.name(), dest_parent_fd, dest_name)
+            .map_err(at(dest_display))?;
+        let _ = self.disarm_inner();
+        Ok(())
+    }
+
+    /// Atomically relocate this staged entry into `dest_dir_fd` under
+    /// `dest_name` via `rename_noreplace_at` (never clobbering an existing
+    /// entry in `dest_dir_fd`), verifying `(dev, ino, kind)` first and updating
+    /// internal descriptor/name/path state only on success.
+    pub(super) fn relocate_into_dir(
+        &mut self,
+        dest_dir_fd: OwnedFd,
+        dest_name: CString,
+        dest_path: PathBuf,
+    ) -> Result<(), ApplyError> {
+        self.verify_identity()?;
+        match rename_noreplace_at(
+            self.dir_fd(),
+            self.name(),
+            dest_dir_fd.as_raw_fd(),
+            &dest_name,
+            self.kind == EntryKind::Dir,
+        ) {
+            Ok(()) => {}
+            Err(err)
+                if err.kind() == io::ErrorKind::Unsupported
+                    && self.kind == EntryKind::Dir
+                    && meta::fstatat_nofollow(dest_dir_fd.as_raw_fd(), &dest_name)
+                        .is_err_and(|st_err| st_err.kind() == io::ErrorKind::NotFound) =>
+            {
+                renameat_fd(
+                    self.dir_fd(),
+                    self.name(),
+                    dest_dir_fd.as_raw_fd(),
+                    &dest_name,
+                )
+                .map_err(at(&dest_path))?;
+            }
+            Err(err) => return Err(at(&dest_path)(err)),
+        }
+        self.dir_fd = Some(dest_dir_fd);
+        self.name = dest_name;
+        self.path = dest_path;
+        Ok(())
+    }
+
+    /// Atomically exchange this staged entry with `(target_parent_fd, target_name)`,
+    /// verifying `(dev, ino, kind)` centrally first and disarming ownership of
+    /// the displaced slot on success.
+    pub(super) fn exchange_with_target(
+        mut self,
+        target_parent_fd: RawFd,
+        target_name: &CStr,
+        target_display: &Path,
+    ) -> ExchangeTargetOutcome {
+        if let Err(err) = self.verify_identity() {
+            return ExchangeTargetOutcome::Failed { err, staged: self };
+        }
+        match exchange_at_with_dir_widen(
+            self.dir_fd(),
+            self.name(),
+            target_parent_fd,
+            target_name,
+            target_display,
+        ) {
+            Ok((true, orig_dir_mode)) => {
+                let (slot_dir_fd, slot_name, slot_path) = self.disarm_inner();
+                ExchangeTargetOutcome::Exchanged {
+                    slot_dir_fd,
+                    slot_name,
+                    slot_path,
+                    orig_dir_mode,
+                }
+            }
+            Ok((false, _)) => ExchangeTargetOutcome::Unsupported(self),
+            Err(err) => ExchangeTargetOutcome::Failed { err, staged: self },
+        }
+    }
+
+    fn disarm_inner(&mut self) -> (OwnedFd, CString, PathBuf) {
         let dir_fd = self.dir_fd.take().expect("StagedEntry disarmed once");
         let name = std::mem::take(&mut self.name);
         let path = std::mem::take(&mut self.path);
         self._pinned_file = None;
         (dir_fd, name, path)
     }
+
+    #[cfg(test)]
+    pub(super) fn disarm(&mut self) -> (OwnedFd, CString, PathBuf) {
+        self.disarm_inner()
+    }
 }
 
 impl Drop for StagedEntry {
     fn drop(&mut self) {
         if let Some(dir_fd) = self.dir_fd.take() {
-            let same_inode = meta::fstatat_nofollow(dir_fd.as_raw_fd(), &self.name)
-                .is_ok_and(|st| st.dev() == self.dev && st.ino() == self.ino);
-            if same_inode {
-                let _ = remove_child_tree_at(dir_fd.as_raw_fd(), &self.name, &self.path);
-            }
+            reclaim_slot_verified(
+                dir_fd.as_raw_fd(),
+                &self.name,
+                &self.path,
+                self.dev,
+                self.ino,
+                self.kind == EntryKind::Dir,
+            );
         }
     }
 }
@@ -2028,5 +2209,112 @@ mod tests {
             (foreign_dir_md.dev(), foreign_dir_md.ino())
         );
         assert_eq!(fs::read(staged_dir_path.join("keep.txt")).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn staged_entry_consuming_publish_relocate_and_verified_reclaim() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
+
+        let bytes = b"staged-central-publish";
+        let reg_meta = RegularFileMetadata::new(
+            bytes.len() as u64,
+            1_700_000_000,
+            0o100644,
+            hash_bytes(bytes),
+        );
+
+        // 1. publish_noreplace_into returns Exists(self) when occupied, then Published once free.
+        let dest = root.join("dest.txt");
+        fs::write(&dest, b"existing").unwrap();
+        let staged =
+            stage_prepared(&handle, StageableEntry::File(FileSource::Bytes(bytes), reg_meta))
+                .unwrap();
+        let staged_path = staged.path().to_path_buf();
+        let PublishNoReplaceOutcome::Exists(staged) =
+            staged.publish_noreplace_into(handle.as_raw_fd(), c"dest.txt", &dest).unwrap()
+        else {
+            panic!("expected Exists when destination is occupied");
+        };
+        assert_eq!(fs::read(&dest).unwrap(), b"existing");
+        assert!(staged_path.exists());
+
+        fs::remove_file(&dest).unwrap();
+        assert!(matches!(
+            staged
+                .publish_noreplace_into(handle.as_raw_fd(), c"dest.txt", &dest)
+                .unwrap(),
+            PublishNoReplaceOutcome::Published
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(!staged_path.exists());
+
+        // 2. publish_noreplace_into rejects a tampered staging slot with ContentMismatch.
+        let staged_tampered =
+            stage_prepared(&handle, StageableEntry::File(FileSource::Bytes(bytes), reg_meta))
+                .unwrap();
+        let tampered_path = staged_tampered.path().to_path_buf();
+        fs::rename(&tampered_path, base.path().join("moved-tampered")).unwrap();
+        fs::write(&tampered_path, b"foreign-slot").unwrap();
+        let target2 = root.join("dest2.txt");
+        assert!(matches!(
+            staged_tampered.publish_noreplace_into(handle.as_raw_fd(), c"dest2.txt", &target2),
+            Err(ApplyError::ContentMismatch)
+        ));
+        assert!(!target2.exists());
+        assert_eq!(fs::read(&tampered_path).unwrap(), b"foreign-slot");
+
+        // 3. relocate_into_dir uses rename_noreplace_at (refusing to clobber existing entries)
+        //    and moves cleanly into a free slot, then Drop reclaims via atomic displacement.
+        let mut staged_reloc =
+            stage_prepared(&handle, StageableEntry::File(FileSource::Bytes(bytes), reg_meta))
+                .unwrap();
+        let dest_dir = root.join(RESERVED_TMP).join("reloc-sub");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let occupied_in_dest = dest_dir.join("taken");
+        fs::write(&occupied_in_dest, b"keep-taken").unwrap();
+        let dest_dir_fd =
+            super::super::filesystem::open_child_dir_nofollow(open_tmp_dir_fd(&handle).unwrap().as_raw_fd(), c"reloc-sub", &dest_dir)
+                .unwrap();
+        assert!(
+            staged_reloc
+                .relocate_into_dir(
+                    dest_dir_fd,
+                    CString::new("taken").unwrap(),
+                    occupied_in_dest.clone()
+                )
+                .is_err(),
+            "relocate_into_dir must never clobber an existing entry"
+        );
+        assert_eq!(fs::read(&occupied_in_dest).unwrap(), b"keep-taken");
+
+        let free_in_dest = dest_dir.join("free-slot");
+        let dest_dir_fd2 = super::super::filesystem::open_child_dir_nofollow(
+            open_tmp_dir_fd(&handle).unwrap().as_raw_fd(),
+            c"reloc-sub",
+            &dest_dir,
+        )
+        .unwrap();
+        staged_reloc
+            .relocate_into_dir(
+                dest_dir_fd2,
+                CString::new("free-slot").unwrap(),
+                free_in_dest.clone(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&free_in_dest).unwrap(), bytes);
+        drop(staged_reloc);
+        assert!(
+            !free_in_dest.exists(),
+            "dropping relocated StagedEntry must reclaim it cleanly"
+        );
+        // Ensure zero `.reclaim-*` leftovers remain.
+        let leftovers: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["taken".to_string()]);
     }
 }

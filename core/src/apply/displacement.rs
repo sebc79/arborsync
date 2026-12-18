@@ -14,11 +14,10 @@ use crate::storage::MutationId;
 
 use super::filesystem::{
     MutationParent, StableObservation, WidenParentGuard, chmod_child_nofollow, dir_is_empty_at,
-    exchange_at_with_dir_widen, is_exists_err, make_child_dir_owner_rwx, observe_at_once_stable,
-    observe_at_stable, open_child_dir_nofollow, open_displaced_dir_fd, open_new_at_nofollow,
-    open_parent_for_mutation, open_tmp_dir_fd, read_dir_names_fd, remove_child_tree_at,
-    rename_at_with_dir_widen, rename_noreplace_at_with_dir_widen, renameat_fd, sync_dir_fd,
-    unique_tmp_name,
+    is_exists_err, make_child_dir_owner_rwx, observe_at_once_stable, observe_at_stable,
+    open_child_dir_nofollow, open_displaced_dir_fd, open_new_at_nofollow, open_parent_for_mutation,
+    open_tmp_dir_fd, read_dir_names_fd, remove_child_tree_at, rename_at_with_dir_widen,
+    rename_noreplace_at_with_dir_widen, renameat_fd, sync_dir_fd, unique_tmp_name,
 };
 #[cfg(any(test, feature = "test-support"))]
 use super::filesystem::open_dir_nofollow;
@@ -29,7 +28,7 @@ use super::recovery::{
 use super::rollback::{
     RollbackPlan, TargetIdentity, execute_rollback, rollback_io, rollback_target_changed,
 };
-use super::staging::StagedEntry;
+use super::staging::{ExchangeTargetOutcome, StagedEntry};
 use super::{ApplyError, ExpectedEntry, RollbackError, apply_err_into_io, at};
 
 /// Subdirectory inside `{root}/.arborsync-tmp/` (Bucket B) holding active
@@ -409,12 +408,11 @@ impl DisplacedEntry {
             .map(|r| r.target_rel.clone())
             .unwrap_or_else(CanonicalPath::root);
         let mutation_id = self.record.as_ref().map(|r| r.mutation_id);
-        let root_path = self.root_handle.display_root().to_path_buf();
-        let displaced_dir = self
-            .record_path
-            .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| displaced_dir_for(&root_path));
+        let source_dir_display = self
+            .entry_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| displaced_dir_for(self.root_handle.display_root()));
 
         if let Err(err) = self.root_handle.verify_live_root() {
             log::error!(
@@ -425,9 +423,12 @@ impl DisplacedEntry {
         }
 
         match quarantine_displaced_entry(
-            &root_path,
-            &displaced_dir,
+            &self.root_handle,
+            self.dir_fd(),
+            &source_dir_display,
+            self.record_name_c.as_deref(),
             self.record_path.as_deref(),
+            &self.entry_name_c,
             &self.entry_path,
             &entry_name,
             &target_rel,
@@ -842,25 +843,14 @@ fn cleanup_unused_swap_slot(
         let _ = unsafe { libc::unlinkat(slot_staged.dir_fd(), rec_c.as_ptr(), 0) };
     }
     if had_displaced_dir {
-        if slot_staged.verify_identity().is_ok() {
-            if let Ok(tmp_fd) = open_tmp_dir_fd(root) {
-                let disposable_name = unique_tmp_name("stage-");
-                if let Ok(disposable_c) = meta::c_string_from_bytes(disposable_name.as_bytes()) {
-                    let disposable_path = root
-                        .display_root()
-                        .join(RESERVED_TMP)
-                        .join(&disposable_name);
-                    if renameat_fd(
-                        slot_staged.dir_fd(),
-                        slot_staged.name(),
-                        tmp_fd.as_raw_fd(),
-                        &disposable_c,
-                    )
-                    .is_ok()
-                    {
-                        slot_staged = slot_staged.relocate(tmp_fd, disposable_c, disposable_path);
-                    }
-                }
+        if let Ok(tmp_fd) = open_tmp_dir_fd(root) {
+            let disposable_name = unique_tmp_name("stage-");
+            if let Ok(disposable_c) = meta::c_string_from_bytes(disposable_name.as_bytes()) {
+                let disposable_path = root
+                    .display_root()
+                    .join(RESERVED_TMP)
+                    .join(&disposable_name);
+                let _ = slot_staged.relocate_into_dir(tmp_fd, disposable_c, disposable_path);
             }
         }
         try_prune_empty_tmp_dirs(root);
@@ -876,7 +866,7 @@ fn cleanup_unused_swap_slot(
 /// cleanly distinguishable and recoverable.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_swap_with_record(
-    staged: StagedEntry,
+    mut staged: StagedEntry,
     staged_meta: &FileMetadata,
     expected_previous: Option<&ExpectedEntry>,
     target_parent_fd: RawFd,
@@ -886,9 +876,8 @@ pub(super) fn try_swap_with_record(
     target_rel: &CanonicalPath,
     disposition: &DisplacedDisposition,
 ) -> Result<SwapOutcome, ApplyError> {
-    let (mut slot_staged, rec_name_opt, record_path, record_opt, had_displaced_dir, staged_id) =
+    let (rec_name_opt, record_path, record_opt, had_displaced_dir, staged_id) =
         if disposition.is_recoverable() {
-            staged.verify_identity()?;
             let disp_fd = open_displaced_dir_fd(root)?;
             let dir_display = displaced_dir_for(root.display_root());
             let id = unique_tmp_name("disp-");
@@ -900,15 +889,8 @@ pub(super) fn try_swap_with_record(
                 .map_err(|_| ApplyError::EscapesRoot)?;
             let entry_path = dir_display.join(&entry_name);
             let rec_path = dir_display.join(&rec_name);
-            renameat_fd(
-                staged.dir_fd(),
-                staged.name(),
-                disp_fd.as_raw_fd(),
-                &entry_name_c,
-            )
-            .map_err(at(&entry_path))?;
-            let slot = staged.relocate(disp_fd, entry_name_c, entry_path);
-            let (staged_id, actual_staged_meta) = TargetIdentity::for_staged(&slot, staged_meta)?;
+            staged.relocate_into_dir(disp_fd, entry_name_c, entry_path)?;
+            let (staged_id, actual_staged_meta) = TargetIdentity::for_staged(&staged, staged_meta)?;
             let record = DisplacedRecord {
                 version: DISPLACED_RECORD_VERSION,
                 mutation_id: MutationId::random(),
@@ -921,14 +903,13 @@ pub(super) fn try_swap_with_record(
                 disposition: disposition.clone(),
             };
             write_displaced_record_at(
-                slot.dir_fd(),
+                staged.dir_fd(),
                 &dir_display,
                 &rec_name_c,
                 &rec_path,
                 &record,
             )?;
             (
-                slot,
                 Some(rec_name_c),
                 Some(rec_path),
                 Some(record),
@@ -937,28 +918,21 @@ pub(super) fn try_swap_with_record(
             )
         } else {
             let (staged_id, _) = TargetIdentity::for_staged(&staged, staged_meta)?;
-            (staged, None, None, None, false, staged_id)
+            (None, None, None, false, staged_id)
         };
 
-    if let Err(err) = slot_staged.verify_identity() {
-        let _ = cleanup_unused_swap_slot(root, slot_staged, rec_name_opt, had_displaced_dir);
-        return Err(err);
-    }
-
-    match exchange_at_with_dir_widen(
-        slot_staged.dir_fd(),
-        slot_staged.name(),
-        target_parent_fd,
-        target_leaf,
-        target_display,
-    ) {
-        Ok((true, orig_dir_mode)) => {
-            let (dir_fd, entry_name_c, entry_path) = slot_staged.disarm();
+    match staged.exchange_with_target(target_parent_fd, target_leaf, target_display) {
+        ExchangeTargetOutcome::Exchanged {
+            slot_dir_fd,
+            slot_name,
+            slot_path,
+            orig_dir_mode,
+        } => {
             let mut displaced = DisplacedEntry::new(
                 root.clone(),
-                dir_fd,
-                entry_name_c,
-                entry_path,
+                slot_dir_fd,
+                slot_name,
+                slot_path,
                 rec_name_opt,
                 record_path,
                 record_opt,
@@ -973,11 +947,11 @@ pub(super) fn try_swap_with_record(
                 installed: staged_id,
             })
         }
-        Ok((false, _)) => Ok(SwapOutcome::Unsupported(
+        ExchangeTargetOutcome::Unsupported(slot_staged) => Ok(SwapOutcome::Unsupported(
             cleanup_unused_swap_slot(root, slot_staged, rec_name_opt, had_displaced_dir),
             staged_id,
         )),
-        Err(err) => Ok(SwapOutcome::Failed {
+        ExchangeTargetOutcome::Failed { err, staged: slot_staged } => Ok(SwapOutcome::Failed {
             err,
             staged: cleanup_unused_swap_slot(root, slot_staged, rec_name_opt, had_displaced_dir),
         }),

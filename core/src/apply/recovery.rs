@@ -1,10 +1,9 @@
 use std::collections::HashSet;
-use std::ffi::{CString, OsStr, OsString};
-use std::fs::{self, Permissions};
-use std::io::{self, Write};
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use crate::meta::{self, FileMetadata};
@@ -18,13 +17,15 @@ use super::displacement::{
     decode_displaced_record, retained_dir_for,
 };
 use super::filesystem::{
-    cleanup_empty_parents, dir_is_empty, exchange_with_dir_widen, is_exists_err, is_not_empty_err,
-    kind_from_metadata, open_dir_nofollow, open_new_at_nofollow, open_or_create_subdir_fd,
-    open_tmp_dir_fd, read_dir_names_fd, remove_path_tree, rename_noreplace_with_dir_widen,
-    rename_with_dir_widen, renameat_fd, sync_dir, sync_parent, unique_tmp_name, widen_parent,
+    EnsuredParents, WidenParentGuard, chmod_child_nofollow, cleanup_empty_parents_at,
+    dir_is_empty_at, ensure_parents_for_mutation_at, exchange_at_with_dir_widen, is_exists_err,
+    is_not_empty_err, open_child_dir_nofollow, open_new_at_nofollow, open_or_create_subdir_fd,
+    open_retained_dir_fd, open_tmp_dir_fd, read_dir_names_fd, remove_child_tree_at,
+    rename_at_with_dir_widen, rename_noreplace_at_with_dir_widen, renameat_fd, sync_dir_fd,
+    unique_tmp_name,
 };
 use super::rollback::TargetIdentity;
-use super::sidecar::rescue_displaced_to_conflicts;
+use super::sidecar::rescue_displaced_at_to_conflicts;
 use super::{ApplyError, ExpectedEntry, apply_err_into_io, at, verify_live_root};
 
 /// Operational role of a root directory during startup recovery (`prepare_root`).
@@ -44,32 +45,12 @@ enum RecordRecoveryOutcome {
     Retained,
 }
 
-#[derive(Debug)]
-pub(super) enum TargetSlotState {
-    /// All existing ancestors are real directories; `target` itself does not exist
-    /// (one or more intermediate ancestor directories may also be absent).
-    Absent {
-        target: PathBuf,
-        missing_ancestors: bool,
-    },
-    /// All ancestors are real directories and `target` currently exists (`lstat` metadata).
-    Occupied { target: PathBuf, meta: fs::Metadata },
-    /// An ancestor along `target_rel` is a non-directory (e.g. regular file) or
-    /// a symlink (whether pointing inside root, outside root, or dangling), or
-    /// `target_rel` cannot safely map to a child slot under `root`.
-    ObstructedAncestor {
-        ancestor: PathBuf,
-        detail: &'static str,
-    },
-}
-
-/// Descriptor-relative counterpart to [`TargetSlotState`] anchored on a pinned
+/// Descriptor-relative target slot state anchored on a pinned
 /// [`meta::RootHandle`], returning the already-open `parent_fd`, `leaf`, and
 /// `EntryStat` when occupied so callers never re-traverse the root pathname.
 #[derive(Debug)]
 pub(super) enum TargetSlotStateAt {
     Absent {
-        #[allow(dead_code)]
         target: PathBuf,
         missing_ancestors: bool,
     },
@@ -148,248 +129,55 @@ pub(super) fn is_obstructed_ancestor_io(err: &io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
 }
 
-fn target_rel_components(target_rel: &CanonicalPath) -> Vec<&str> {
-    target_rel
-        .as_str()
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-/// Inspect `target_rel` under `root` component-by-component using `lstat`
-/// (`symlink_metadata`), NEVER following any symlink ancestor.
-pub(super) fn probe_target_slot(
-    root: &Path,
-    target_rel: &CanonicalPath,
-) -> Result<TargetSlotState, ApplyError> {
-    if target_rel.is_root() {
-        return Ok(TargetSlotState::ObstructedAncestor {
-            ancestor: root.to_path_buf(),
-            detail: "target is root",
-        });
-    }
-    let components = target_rel_components(target_rel);
-    if components.is_empty() {
-        return Ok(TargetSlotState::ObstructedAncestor {
-            ancestor: root.to_path_buf(),
-            detail: "target is root",
-        });
-    }
-
-    let mut cur = root.to_path_buf();
-    let last_idx = components.len() - 1;
-    for (idx, comp) in components[..last_idx].iter().enumerate() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(md) if md.file_type().is_dir() => {}
-            Ok(md) if md.file_type().is_symlink() => {
-                return Ok(TargetSlotState::ObstructedAncestor {
-                    ancestor: cur,
-                    detail: "ancestor is a symlink",
-                });
-            }
-            Ok(_) => {
-                return Ok(TargetSlotState::ObstructedAncestor {
-                    ancestor: cur,
-                    detail: "ancestor is not a directory",
-                });
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let mut target = cur;
-                for rest in &components[idx + 1..] {
-                    target.push(rest);
-                }
-                return Ok(TargetSlotState::Absent {
-                    target,
-                    missing_ancestors: true,
-                });
-            }
-            Err(err) if is_obstructed_ancestor_io(&err) => {
-                return Ok(TargetSlotState::ObstructedAncestor {
-                    ancestor: cur,
-                    detail: "ancestor path obstructed",
-                });
-            }
-            Err(err) => return Err(at(&cur)(err)),
+fn unlinkat_or_not_found(
+    dir_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<(), ApplyError> {
+    if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(at(display_path)(err));
         }
     }
-
-    let target = cur.join(components[last_idx]);
-    match fs::symlink_metadata(&target) {
-        Ok(meta) => Ok(TargetSlotState::Occupied { target, meta }),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(TargetSlotState::Absent {
-            target,
-            missing_ancestors: false,
-        }),
-        Err(err) if is_obstructed_ancestor_io(&err) => Ok(TargetSlotState::ObstructedAncestor {
-            ancestor: target,
-            detail: "target path obstructed by non-directory or symlink ancestor",
-        }),
-        Err(err) => Err(at(&target)(err)),
-    }
-}
-
-enum EnsureAncestorsOutcome {
-    Ready(Vec<PathBuf>),
-    Obstructed {
-        ancestor: PathBuf,
-        detail: &'static str,
-    },
-}
-
-/// Ensure every strict ancestor of `target_rel` under `root` exists as a real
-/// directory by walking top-down from `root` without ever following symlinks.
-fn ensure_ancestors_in_root(
-    root: &Path,
-    target_rel: &CanonicalPath,
-) -> Result<EnsureAncestorsOutcome, ApplyError> {
-    let components = target_rel_components(target_rel);
-    if components.len() <= 1 {
-        return Ok(EnsureAncestorsOutcome::Ready(Vec::new()));
-    }
-
-    let mut cur = root.to_path_buf();
-    let mut created_dirs = Vec::new();
-    for comp in &components[..components.len() - 1] {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(md) if md.file_type().is_dir() => continue,
-            Ok(md) if md.file_type().is_symlink() => {
-                cleanup_empty_parents(&created_dirs);
-                return Ok(EnsureAncestorsOutcome::Obstructed {
-                    ancestor: cur,
-                    detail: "ancestor is a symlink",
-                });
-            }
-            Ok(_) => {
-                cleanup_empty_parents(&created_dirs);
-                return Ok(EnsureAncestorsOutcome::Obstructed {
-                    ancestor: cur,
-                    detail: "ancestor is not a directory",
-                });
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) if is_obstructed_ancestor_io(&err) => {
-                cleanup_empty_parents(&created_dirs);
-                return Ok(EnsureAncestorsOutcome::Obstructed {
-                    ancestor: cur,
-                    detail: "ancestor path obstructed",
-                });
-            }
-            Err(err) => {
-                cleanup_empty_parents(&created_dirs);
-                return Err(at(&cur)(err));
-            }
-        }
-
-        let _widen = match widen_parent(&cur) {
-            Ok(guard) => guard,
-            Err(ApplyError::EscapesRoot) => {
-                cleanup_empty_parents(&created_dirs);
-                return Ok(EnsureAncestorsOutcome::Obstructed {
-                    ancestor: cur.parent().unwrap_or(root).to_path_buf(),
-                    detail: "parent directory became a symlink or non-directory",
-                });
-            }
-            Err(ApplyError::Io { ref source, .. }) if is_obstructed_ancestor_io(source) => {
-                cleanup_empty_parents(&created_dirs);
-                return Ok(EnsureAncestorsOutcome::Obstructed {
-                    ancestor: cur.parent().unwrap_or(root).to_path_buf(),
-                    detail: "parent path obstructed while widening",
-                });
-            }
-            Err(err) => {
-                cleanup_empty_parents(&created_dirs);
-                return Err(err);
-            }
-        };
-
-        match fs::create_dir(&cur) {
-            Ok(()) => {
-                if let Err(err) = fs::set_permissions(&cur, Permissions::from_mode(0o755)) {
-                    let _ = fs::remove_dir(&cur);
-                    cleanup_empty_parents(&created_dirs);
-                    return Err(at(&cur)(err));
-                }
-                if let Err(err) = sync_parent(&cur) {
-                    let _ = fs::remove_dir(&cur);
-                    cleanup_empty_parents(&created_dirs);
-                    return Err(err);
-                }
-                created_dirs.push(cur.clone());
-            }
-            Err(err) if is_exists_err(&err) => match fs::symlink_metadata(&cur) {
-                Ok(md) if md.file_type().is_dir() => {}
-                Ok(md) if md.file_type().is_symlink() => {
-                    cleanup_empty_parents(&created_dirs);
-                    return Ok(EnsureAncestorsOutcome::Obstructed {
-                        ancestor: cur,
-                        detail: "ancestor became a symlink",
-                    });
-                }
-                Ok(_) => {
-                    cleanup_empty_parents(&created_dirs);
-                    return Ok(EnsureAncestorsOutcome::Obstructed {
-                        ancestor: cur,
-                        detail: "ancestor became a non-directory",
-                    });
-                }
-                Err(md_err) if is_obstructed_ancestor_io(&md_err) => {
-                    cleanup_empty_parents(&created_dirs);
-                    return Ok(EnsureAncestorsOutcome::Obstructed {
-                        ancestor: cur,
-                        detail: "ancestor path obstructed",
-                    });
-                }
-                Err(md_err) => {
-                    cleanup_empty_parents(&created_dirs);
-                    return Err(at(&cur)(md_err));
-                }
-            },
-            Err(err) if is_obstructed_ancestor_io(&err) => {
-                cleanup_empty_parents(&created_dirs);
-                return Ok(EnsureAncestorsOutcome::Obstructed {
-                    ancestor: cur,
-                    detail: "ancestor path obstructed while creating directory",
-                });
-            }
-            Err(err) => {
-                cleanup_empty_parents(&created_dirs);
-                return Err(at(&cur)(err));
-            }
-        }
-    }
-
-    Ok(EnsureAncestorsOutcome::Ready(created_dirs))
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn restore_into_absent_target(
-    root: &Path,
-    displaced_dir: &Path,
-    record_path: &Path,
+    root: &meta::RootHandle,
+    displaced_fd: RawFd,
+    displaced_display: &Path,
+    record_name_c: &CStr,
+    record_display: &Path,
     record: &DecodedDisplacedRecord,
-    entry_path: &Path,
+    entry_name_c: &CStr,
+    entry_display: &Path,
     is_dir: bool,
-    target: &Path,
-    missing_ancestors: bool,
+    target_display: &Path,
     role: RootRole,
     conflict_reason: &str,
 ) -> Result<RecordRecoveryOutcome, ApplyError> {
-    let created_dirs = if missing_ancestors {
-        match ensure_ancestors_in_root(root, &record.target_rel)? {
-            EnsureAncestorsOutcome::Ready(dirs) => dirs,
-            EnsureAncestorsOutcome::Obstructed { ancestor, detail } => {
+    let (parent_fd, leaf, created_dirs) =
+        match ensure_parents_for_mutation_at(root, &record.target_rel, None) {
+            Ok(EnsuredParents::Ready {
+                parent_fd,
+                leaf,
+                created,
+            }) => (parent_fd, leaf, created),
+            Ok(EnsuredParents::NonDirAncestor) => {
                 let reason = format!(
-                    "could not restore displaced entry due to obstructed ancestor {} ({detail})",
-                    ancestor.display()
+                    "could not restore displaced entry for {} due to non-directory ancestor",
+                    record.target_rel.as_str()
                 );
                 quarantine_displaced_entry(
                     root,
-                    displaced_dir,
-                    Some(record_path),
-                    entry_path,
+                    displaced_fd,
+                    displaced_display,
+                    Some(record_name_c),
+                    Some(record_display),
+                    entry_name_c,
+                    entry_display,
                     &record.entry_name,
                     &record.target_rel,
                     record.mutation_id,
@@ -399,24 +187,73 @@ fn restore_into_absent_target(
                 )?;
                 return Ok(RecordRecoveryOutcome::Resolved);
             }
-        }
-    } else {
-        Vec::new()
-    };
+            Err(ApplyError::EscapesRoot) => {
+                let reason = format!(
+                    "could not restore displaced entry for {} due to symlink ancestor",
+                    record.target_rel.as_str()
+                );
+                quarantine_displaced_entry(
+                    root,
+                    displaced_fd,
+                    displaced_display,
+                    Some(record_name_c),
+                    Some(record_display),
+                    entry_name_c,
+                    entry_display,
+                    &record.entry_name,
+                    &record.target_rel,
+                    record.mutation_id,
+                    &record.disposition,
+                    role,
+                    &reason,
+                )?;
+                return Ok(RecordRecoveryOutcome::Resolved);
+            }
+            Err(ApplyError::Io { ref source, .. }) if is_obstructed_ancestor_io(source) => {
+                let reason = format!(
+                    "could not restore displaced entry for {} due to obstructed ancestor ({source})",
+                    record.target_rel.as_str()
+                );
+                quarantine_displaced_entry(
+                    root,
+                    displaced_fd,
+                    displaced_display,
+                    Some(record_name_c),
+                    Some(record_display),
+                    entry_name_c,
+                    entry_display,
+                    &record.entry_name,
+                    &record.target_rel,
+                    record.mutation_id,
+                    &record.disposition,
+                    role,
+                    &reason,
+                )?;
+                return Ok(RecordRecoveryOutcome::Resolved);
+            }
+            Err(err) => return Err(err),
+        };
 
-    let _widen = match widen_parent(target) {
+    let parent_display = target_display
+        .parent()
+        .unwrap_or_else(|| root.display_root());
+    let _widen = match WidenParentGuard::widen_fd(parent_fd.as_raw_fd(), parent_display) {
         Ok(guard) => guard,
         Err(ApplyError::EscapesRoot) => {
-            cleanup_empty_parents(&created_dirs);
+            drop(parent_fd);
+            cleanup_empty_parents_at(root, &created_dirs);
             let reason = format!(
                 "parent directory obstructed while restoring {}",
                 record.target_rel.as_str()
             );
             quarantine_displaced_entry(
                 root,
-                displaced_dir,
-                Some(record_path),
-                entry_path,
+                displaced_fd,
+                displaced_display,
+                Some(record_name_c),
+                Some(record_display),
+                entry_name_c,
+                entry_display,
                 &record.entry_name,
                 &record.target_rel,
                 record.mutation_id,
@@ -427,16 +264,20 @@ fn restore_into_absent_target(
             return Ok(RecordRecoveryOutcome::Resolved);
         }
         Err(ApplyError::Io { ref source, .. }) if is_obstructed_ancestor_io(source) => {
-            cleanup_empty_parents(&created_dirs);
+            drop(parent_fd);
+            cleanup_empty_parents_at(root, &created_dirs);
             let reason = format!(
                 "ancestor obstructed while widening parent for {} ({source})",
                 record.target_rel.as_str()
             );
             quarantine_displaced_entry(
                 root,
-                displaced_dir,
-                Some(record_path),
-                entry_path,
+                displaced_fd,
+                displaced_display,
+                Some(record_name_c),
+                Some(record_display),
+                entry_name_c,
+                entry_display,
                 &record.entry_name,
                 &record.target_rel,
                 record.mutation_id,
@@ -447,19 +288,32 @@ fn restore_into_absent_target(
             return Ok(RecordRecoveryOutcome::Resolved);
         }
         Err(err) => {
-            cleanup_empty_parents(&created_dirs);
+            drop(parent_fd);
+            cleanup_empty_parents_at(root, &created_dirs);
             return Err(err);
         }
     };
 
-    match rename_noreplace_with_dir_widen(entry_path, target, is_dir) {
+    match rename_noreplace_at_with_dir_widen(
+        displaced_fd,
+        entry_name_c,
+        entry_display,
+        parent_fd.as_raw_fd(),
+        &leaf,
+        is_dir,
+    ) {
         Ok(widened_orig) => {
             if let Some(orig_mode) = record.orig_dir_mode.or(widened_orig) {
-                let _ = fs::set_permissions(target, Permissions::from_mode(orig_mode & 0o7777));
+                let _ = chmod_child_nofollow(
+                    parent_fd.as_raw_fd(),
+                    &leaf,
+                    orig_mode,
+                    target_display,
+                );
             }
-            sync_parent(target)?;
-            fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir)?;
+            sync_dir_fd(parent_fd.as_raw_fd(), parent_display, None)?;
+            unlinkat_or_not_found(displaced_fd, record_name_c, record_display)?;
+            sync_dir_fd(displaced_fd, displaced_display, None)?;
             Ok(RecordRecoveryOutcome::Resolved)
         }
         Err(err)
@@ -468,7 +322,8 @@ fn restore_into_absent_target(
                 || is_obstructed_ancestor_io(&err) =>
         {
             drop(_widen);
-            cleanup_empty_parents(&created_dirs);
+            drop(parent_fd);
+            cleanup_empty_parents_at(root, &created_dirs);
             let reason = if is_obstructed_ancestor_io(&err) {
                 format!(
                     "ancestor obstructed while restoring {} ({err})",
@@ -479,9 +334,12 @@ fn restore_into_absent_target(
             };
             quarantine_displaced_entry(
                 root,
-                displaced_dir,
-                Some(record_path),
-                entry_path,
+                displaced_fd,
+                displaced_display,
+                Some(record_name_c),
+                Some(record_display),
+                entry_name_c,
+                entry_display,
                 &record.entry_name,
                 &record.target_rel,
                 record.mutation_id,
@@ -493,39 +351,42 @@ fn restore_into_absent_target(
         }
         Err(err) => {
             drop(_widen);
-            cleanup_empty_parents(&created_dirs);
-            Err(at(target)(err))
+            drop(parent_fd);
+            cleanup_empty_parents_at(root, &created_dirs);
+            Err(at(target_display)(err))
         }
     }
 }
 
-fn staged_matches_isolated(
-    path: &Path,
+fn staged_matches_isolated_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
     staged_ino: (u64, u64),
     staged_meta: &FileMetadata,
     swapped_orig_mode: Option<u32>,
 ) -> io::Result<bool> {
-    let md = match fs::symlink_metadata(path) {
-        Ok(md) => md,
+    let st = match meta::fstatat_nofollow(parent_fd, leaf) {
+        Ok(st) => st,
         Err(err) if meta::is_absent_err(&err) => return Ok(false),
         Err(err) => return Err(err),
     };
-    if (md.dev(), md.ino()) != staged_ino {
+    if (st.dev(), st.ino()) != staged_ino {
         return Ok(false);
     }
-    let Ok(kind) = kind_from_metadata(&md) else {
+    let Some(kind) = st.kind() else {
         return Ok(false);
     };
     if kind != staged_meta.kind() {
         return Ok(false);
     }
     if staged_meta.is_dir() {
-        match dir_is_empty(path) {
+        match dir_is_empty_at(parent_fd, leaf, display_path) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(err) => return Err(apply_err_into_io(err)),
         }
-        let eff_mode = swapped_orig_mode.unwrap_or_else(|| md.mode()) & 0o7777;
+        let eff_mode = swapped_orig_mode.unwrap_or_else(|| st.mode()) & 0o7777;
         return Ok(eff_mode == (staged_meta.mode() & 0o7777));
     }
     let id = TargetIdentity::new(
@@ -534,11 +395,13 @@ fn staged_matches_isolated(
         kind,
         Some(ExpectedEntry::from_meta(staged_meta)),
     );
-    id.matches_path_verified(path, None, false)
+    id.matches_entry_verified_at(parent_fd, leaf, display_path, None, false)
 }
 
-fn write_retained_info(
-    retained_dir: &Path,
+#[allow(clippy::too_many_arguments)]
+fn write_retained_info_at(
+    retained_dir_fd: RawFd,
+    retained_dir_display: &Path,
     final_name: &str,
     target_rel: &CanonicalPath,
     mutation_id: Option<MutationId>,
@@ -548,57 +411,55 @@ fn write_retained_info(
 ) -> Result<(), ApplyError> {
     let info_stem = final_name.strip_suffix(".entry").unwrap_or(final_name);
     let info_name = format!("{info_stem}.info");
-    let info_path = retained_dir.join(&info_name);
-    if !overwrite && info_path.exists() {
-        return Ok(());
-    }
-    let retained_dir_fd = open_dir_nofollow(retained_dir)?;
     let info_name_c =
         meta::c_string_from_bytes(info_name.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+    let info_display = retained_dir_display.join(&info_name);
+    if !overwrite && meta::fstatat_nofollow(retained_dir_fd, &info_name_c).is_ok() {
+        return Ok(());
+    }
     let tmp_name = format!(".{info_stem}.info.tmp");
     let tmp_name_c =
         meta::c_string_from_bytes(tmp_name.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
-    let tmp_display = retained_dir.join(&tmp_name);
-    let _ = unsafe { libc::unlinkat(retained_dir_fd.as_raw_fd(), tmp_name_c.as_ptr(), 0) };
+    let tmp_display = retained_dir_display.join(&tmp_name);
+    let _ = unsafe { libc::unlinkat(retained_dir_fd, tmp_name_c.as_ptr(), 0) };
     let body = format!(
         "entry={final_name}\ntarget_rel={}\nmutation_id={mutation_id:?}\ndisposition={disposition:?}\nreason={reason}\n",
         target_rel.as_str()
     );
-    let mut file = open_new_at_nofollow(retained_dir_fd.as_raw_fd(), &tmp_name_c, &tmp_display)?;
+    let mut file = open_new_at_nofollow(retained_dir_fd, &tmp_name_c, &tmp_display)?;
     if let Err(err) = file
         .write_all(body.as_bytes())
         .and_then(|()| file.sync_all())
     {
         drop(file);
-        let _ = unsafe { libc::unlinkat(retained_dir_fd.as_raw_fd(), tmp_name_c.as_ptr(), 0) };
+        let _ = unsafe { libc::unlinkat(retained_dir_fd, tmp_name_c.as_ptr(), 0) };
         return Err(at(&tmp_display)(err));
     }
     drop(file);
-    if let Err(err) = renameat_fd(
-        retained_dir_fd.as_raw_fd(),
-        &tmp_name_c,
-        retained_dir_fd.as_raw_fd(),
-        &info_name_c,
-    ) {
-        let _ = unsafe { libc::unlinkat(retained_dir_fd.as_raw_fd(), tmp_name_c.as_ptr(), 0) };
-        return Err(at(&info_path)(err));
+    if let Err(err) = renameat_fd(retained_dir_fd, &tmp_name_c, retained_dir_fd, &info_name_c) {
+        let _ = unsafe { libc::unlinkat(retained_dir_fd, tmp_name_c.as_ptr(), 0) };
+        return Err(at(&info_display)(err));
     }
     Ok(())
 }
 
 /// Durably move an unresolved/divergent displaced entry into Bucket C
-/// (`.arborsync-conflicts/` on Slave, `.arborsync-tmp/retained/` on Master),
-/// and delete its pending `.record` from `displaced/` ONLY AFTER the
-/// quarantined copy is durable on disk.
+/// (`.arborsync-conflicts/` on Slave, `.arborsync-tmp/retained/` on Master)
+/// strictly through pinned descriptors anchored on `root` and `source_dir_fd`,
+/// and delete its pending `.record` ONLY AFTER the quarantined copy is durable
+/// on disk.
 ///
 /// Bucket C entries are NEVER wiped by startup and NEVER auto-restored into
 /// the live namespace.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn quarantine_displaced_entry(
-    root: &Path,
-    displaced_dir: &Path,
-    record_path: Option<&Path>,
-    entry_path: &Path,
+    root: &meta::RootHandle,
+    source_dir_fd: RawFd,
+    source_dir_display: &Path,
+    record_name_c: Option<&CStr>,
+    record_display: Option<&Path>,
+    entry_name_c: &CStr,
+    entry_display: &Path,
     entry_name: &str,
     target_rel: &CanonicalPath,
     mutation_id: Option<MutationId>,
@@ -619,16 +480,18 @@ pub(super) fn quarantine_displaced_entry(
                     canonical_path: None,
                 } => target_rel,
             };
-            let root_handle = meta::RootHandle::open(root).map_err(at(root))?;
-            let rescued = rescue_displaced_to_conflicts(&root_handle, conflict_canon, entry_path)?;
-            remove_path_tree(entry_path, false, true)?;
-            if let Some(rec) = record_path {
-                match fs::remove_file(rec) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(at(rec)(err)),
-                }
-                sync_dir(displaced_dir)?;
+            let rescued = rescue_displaced_at_to_conflicts(
+                root,
+                conflict_canon,
+                source_dir_fd,
+                entry_name_c,
+                entry_display,
+            )?;
+            remove_child_tree_at(source_dir_fd, entry_name_c, entry_display)?;
+            if let Some(rec_c) = record_name_c {
+                let rec_disp = record_display.unwrap_or(entry_display);
+                unlinkat_or_not_found(source_dir_fd, rec_c, rec_disp)?;
+                sync_dir_fd(source_dir_fd, source_dir_display, None)?;
             }
             log::warn!(
                 "quarantined displaced entry for {} into slave conflicts at {} ({reason})",
@@ -638,42 +501,72 @@ pub(super) fn quarantine_displaced_entry(
             Ok(rescued)
         }
         RootRole::Master => {
-            let tmp_dir = root.join(RESERVED_TMP);
-            let retained_dir = retained_dir_for(root);
-            fs::create_dir_all(&retained_dir).map_err(at(&retained_dir))?;
-            sync_dir(&tmp_dir)?;
+            let tmp_display = root.display_root().join(RESERVED_TMP);
+            let retained_display = retained_dir_for(root.display_root());
+            let tmp_fd = open_tmp_dir_fd(root)?;
+            let retained_fd = open_retained_dir_fd(root)?;
+            sync_dir_fd(tmp_fd.as_raw_fd(), &tmp_display, None)?;
 
-            let primary_dst = retained_dir.join(entry_name);
-            let final_dst = match fs::symlink_metadata(entry_path) {
+            let primary_dst = retained_display.join(entry_name);
+            let final_name: String = match meta::fstatat_nofollow(source_dir_fd, entry_name_c) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if fs::symlink_metadata(&primary_dst).is_ok() {
-                        primary_dst
+                    if meta::fstatat_nofollow(retained_fd.as_raw_fd(), entry_name_c).is_ok() {
+                        entry_name.to_string()
                     } else {
-                        return Err(at(entry_path)(err));
+                        return Err(at(entry_display)(err));
                     }
                 }
-                Err(err) => return Err(at(entry_path)(err)),
-                Ok(md) => {
-                    let is_dir = md.file_type().is_dir();
-                    match rename_noreplace_with_dir_widen(entry_path, &primary_dst, is_dir) {
-                        Ok(_) => primary_dst,
+                Err(err) => return Err(at(entry_display)(err)),
+                Ok(st) => {
+                    let is_dir = st.is_dir();
+                    match rename_noreplace_at_with_dir_widen(
+                        source_dir_fd,
+                        entry_name_c,
+                        entry_display,
+                        retained_fd.as_raw_fd(),
+                        entry_name_c,
+                        is_dir,
+                    ) {
+                        Ok(_) => entry_name.to_string(),
                         Err(err) if is_exists_err(&err) => {
                             let alt_name =
                                 format!("{}-{entry_name}", unique_tmp_name("conflict-"));
-                            let alt_dst = retained_dir.join(&alt_name);
-                            rename_with_dir_widen(entry_path, &alt_dst)?;
-                            alt_dst
+                            let alt_name_c = meta::c_string_from_bytes(alt_name.as_bytes())
+                                .map_err(|_| ApplyError::EscapesRoot)?;
+                            rename_at_with_dir_widen(
+                                source_dir_fd,
+                                entry_name_c,
+                                entry_display,
+                                retained_fd.as_raw_fd(),
+                                &alt_name_c,
+                            )?;
+                            alt_name
                         }
                         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                            if fs::symlink_metadata(&primary_dst).is_err() {
-                                rename_with_dir_widen(entry_path, &primary_dst)?;
-                                primary_dst
+                            if meta::fstatat_nofollow(retained_fd.as_raw_fd(), entry_name_c)
+                                .is_err()
+                            {
+                                rename_at_with_dir_widen(
+                                    source_dir_fd,
+                                    entry_name_c,
+                                    entry_display,
+                                    retained_fd.as_raw_fd(),
+                                    entry_name_c,
+                                )?;
+                                entry_name.to_string()
                             } else {
                                 let alt_name =
                                     format!("{}-{entry_name}", unique_tmp_name("conflict-"));
-                                let alt_dst = retained_dir.join(&alt_name);
-                                rename_with_dir_widen(entry_path, &alt_dst)?;
-                                alt_dst
+                                let alt_name_c = meta::c_string_from_bytes(alt_name.as_bytes())
+                                    .map_err(|_| ApplyError::EscapesRoot)?;
+                                rename_at_with_dir_widen(
+                                    source_dir_fd,
+                                    entry_name_c,
+                                    entry_display,
+                                    retained_fd.as_raw_fd(),
+                                    &alt_name_c,
+                                )?;
+                                alt_name
                             }
                         }
                         Err(err) => return Err(at(&primary_dst)(err)),
@@ -681,28 +574,23 @@ pub(super) fn quarantine_displaced_entry(
                 }
             };
 
-            let final_name = final_dst
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(entry_name);
-            write_retained_info(
-                &retained_dir,
-                final_name,
+            let final_dst = retained_display.join(&final_name);
+            write_retained_info_at(
+                retained_fd.as_raw_fd(),
+                &retained_display,
+                &final_name,
                 target_rel,
                 mutation_id,
                 disposition,
                 reason,
                 true,
             )?;
-            sync_dir(&retained_dir)?;
+            sync_dir_fd(retained_fd.as_raw_fd(), &retained_display, None)?;
 
-            if let Some(rec) = record_path {
-                match fs::remove_file(rec) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(at(rec)(err)),
-                }
-                sync_dir(displaced_dir)?;
+            if let Some(rec_c) = record_name_c {
+                let rec_disp = record_display.unwrap_or(entry_display);
+                unlinkat_or_not_found(source_dir_fd, rec_c, rec_disp)?;
+                sync_dir_fd(source_dir_fd, source_dir_display, None)?;
             }
             log::warn!(
                 "quarantined unresolved displaced entry for {} to {} ({reason})",
@@ -714,38 +602,49 @@ pub(super) fn quarantine_displaced_entry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_displaced_record(
-    root: &Path,
-    displaced_dir: &Path,
-    record_path: &Path,
+    root: &meta::RootHandle,
+    tmp_fd: RawFd,
+    tmp_display: &Path,
+    displaced_fd: RawFd,
+    displaced_display: &Path,
+    record_name_c: &CStr,
+    record_display: &Path,
+    entry_name_c: &CStr,
     record: DecodedDisplacedRecord,
     role: RootRole,
     store: Option<&RedbStorage>,
 ) -> Result<RecordRecoveryOutcome, ApplyError> {
-    let entry_path = displaced_dir.join(&record.entry_name);
-    let retained_dir = retained_dir_for(root);
-    let retained_entry = retained_dir.join(&record.entry_name);
+    let entry_display = displaced_display.join(&record.entry_name);
+    let retained_display = tmp_display.join(RETAINED_SUBDIR);
 
     // Step 1: Partial quarantine restart idempotency.
     // If a previous run already moved `.entry` into Bucket C (`retained/`) and
     // crashed before deleting `.record` from `displaced/`, finish cleanup
     // without touching the live tree or the quarantined copy.
-    let entry_md_res = fs::symlink_metadata(&entry_path);
-    if let Err(ref err) = entry_md_res {
-        if err.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(&retained_entry).is_ok() {
-            let _ = write_retained_info(
-                &retained_dir,
-                &record.entry_name,
-                &record.target_rel,
-                record.mutation_id,
-                &record.disposition,
-                "completed partial quarantine cleanup on restart",
-                false,
-            );
-            let _ = sync_dir(&retained_dir);
-            fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir)?;
-            return Ok(RecordRecoveryOutcome::Resolved);
+    let entry_st_res = meta::fstatat_nofollow(displaced_fd, entry_name_c);
+    if let Err(ref err) = entry_st_res {
+        if err.kind() == io::ErrorKind::NotFound {
+            let c_retained = c"retained";
+            if let Ok(retained_fd) = open_child_dir_nofollow(tmp_fd, c_retained, &retained_display) {
+                if meta::fstatat_nofollow(retained_fd.as_raw_fd(), entry_name_c).is_ok() {
+                    let _ = write_retained_info_at(
+                        retained_fd.as_raw_fd(),
+                        &retained_display,
+                        &record.entry_name,
+                        &record.target_rel,
+                        record.mutation_id,
+                        &record.disposition,
+                        "completed partial quarantine cleanup on restart",
+                        false,
+                    );
+                    let _ = sync_dir_fd(retained_fd.as_raw_fd(), &retained_display, None);
+                    unlinkat_or_not_found(displaced_fd, record_name_c, record_display)?;
+                    sync_dir_fd(displaced_fd, displaced_display, None)?;
+                    return Ok(RecordRecoveryOutcome::Resolved);
+                }
+            }
         }
     }
 
@@ -754,9 +653,9 @@ fn recover_displaced_record(
     // Reclaim `.entry` and `.record` without resurrecting deletions or writing spurious sidecars.
     if let (Some(mid), Some(s)) = (record.mutation_id, store) {
         if s.has_committed_mutation(mid)? {
-            remove_path_tree(&entry_path, false, true)?;
-            fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir)?;
+            remove_child_tree_at(displaced_fd, entry_name_c, &entry_display)?;
+            unlinkat_or_not_found(displaced_fd, record_name_c, record_display)?;
+            sync_dir_fd(displaced_fd, displaced_display, None)?;
             let _ = s.delete_committed_mutation(mid);
             return Ok(RecordRecoveryOutcome::Resolved);
         }
@@ -764,31 +663,38 @@ fn recover_displaced_record(
 
     // Missing `.entry` for an uncommitted `.record` that was NOT quarantined:
     // retain `.record` and warn rather than silently erasing crash evidence.
-    let md = match entry_md_res {
-        Ok(md) => md,
+    let entry_st = match entry_st_res {
+        Ok(st) => st,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             log::warn!(
                 "displaced record {} references missing entry {}; retaining record for inspection",
-                record_path.display(),
-                entry_path.display()
+                record_display.display(),
+                entry_display.display()
             );
             return Ok(RecordRecoveryOutcome::Retained);
         }
-        Err(err) => return Err(at(&entry_path)(err)),
+        Err(err) => return Err(at(&entry_display)(err)),
     };
 
     // Step 3: Content-verified disposable staging disposal rule.
-    // NEVER discard an entry based on `(dev, ino)` alone! Even if `entry_path`
+    // NEVER discard an entry based on `(dev, ino)` alone! Even if the entry
     // has `(dev, ino) == staged_ino`, require full verified BLAKE3 content +
     // metadata (or empty dir + mode) equality against `staged_meta`.
     if let (Some(staged_ino), Some(staged_meta)) = (record.staged_ino, record.staged_meta.as_ref())
     {
-        if staged_matches_isolated(&entry_path, staged_ino, staged_meta, record.orig_dir_mode)
-            .map_err(at(&entry_path))?
+        if staged_matches_isolated_at(
+            displaced_fd,
+            entry_name_c,
+            &entry_display,
+            staged_ino,
+            staged_meta,
+            record.orig_dir_mode,
+        )
+        .map_err(at(&entry_display))?
         {
-            remove_path_tree(&entry_path, false, true)?;
-            fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir)?;
+            remove_child_tree_at(displaced_fd, entry_name_c, &entry_display)?;
+            unlinkat_or_not_found(displaced_fd, record_name_c, record_display)?;
+            sync_dir_fd(displaced_fd, displaced_display, None)?;
             return Ok(RecordRecoveryOutcome::Resolved);
         }
     }
@@ -798,29 +704,31 @@ fn recover_displaced_record(
         // Step 4: RollbackCheck isolation record whose isolated target did NOT
         // match `staged_meta` (meaning a concurrent user edit was present!).
         DisplacedDisposition::RollbackCheck { .. } => {
-            let is_dir = md.file_type().is_dir();
-            match probe_target_slot(root, &record.target_rel)? {
-                TargetSlotState::Absent {
-                    target,
-                    missing_ancestors,
-                } => restore_into_absent_target(
+            let is_dir = entry_st.is_dir();
+            match probe_target_slot_at(root, &record.target_rel)? {
+                TargetSlotStateAt::Absent { target, .. } => restore_into_absent_target(
                     root,
-                    displaced_dir,
-                    record_path,
+                    displaced_fd,
+                    displaced_display,
+                    record_name_c,
+                    record_display,
                     &record,
-                    &entry_path,
+                    entry_name_c,
+                    &entry_display,
                     is_dir,
                     &target,
-                    missing_ancestors,
                     role,
                     "rollback-isolated modified entry could not restore because target appeared",
                 ),
-                TargetSlotState::Occupied { .. } => {
+                TargetSlotStateAt::Occupied { .. } => {
                     quarantine_displaced_entry(
                         root,
-                        displaced_dir,
-                        Some(record_path),
-                        &entry_path,
+                        displaced_fd,
+                        displaced_display,
+                        Some(record_name_c),
+                        Some(record_display),
+                        entry_name_c,
+                        &entry_display,
                         &record.entry_name,
                         &record.target_rel,
                         record.mutation_id,
@@ -830,16 +738,19 @@ fn recover_displaced_record(
                     )?;
                     Ok(RecordRecoveryOutcome::Resolved)
                 }
-                TargetSlotState::ObstructedAncestor { ancestor, detail } => {
+                TargetSlotStateAt::ObstructedAncestor { ancestor, detail } => {
                     let reason = format!(
                         "rollback-isolated modified entry could not restore because ancestor {} is obstructed ({detail})",
                         ancestor.display()
                     );
                     quarantine_displaced_entry(
                         root,
-                        displaced_dir,
-                        Some(record_path),
-                        &entry_path,
+                        displaced_fd,
+                        displaced_display,
+                        Some(record_name_c),
+                        Some(record_display),
+                        entry_name_c,
+                        &entry_display,
                         &record.entry_name,
                         &record.target_rel,
                         record.mutation_id,
@@ -861,9 +772,12 @@ fn recover_displaced_record(
             };
             quarantine_displaced_entry(
                 root,
-                displaced_dir,
-                Some(record_path),
-                &entry_path,
+                displaced_fd,
+                displaced_display,
+                Some(record_name_c),
+                Some(record_display),
+                entry_name_c,
+                &entry_display,
                 &record.entry_name,
                 &record.target_rel,
                 record.mutation_id,
@@ -878,9 +792,12 @@ fn recover_displaced_record(
             if role == RootRole::Slave {
                 quarantine_displaced_entry(
                     root,
-                    displaced_dir,
-                    Some(record_path),
-                    &entry_path,
+                    displaced_fd,
+                    displaced_display,
+                    Some(record_name_c),
+                    Some(record_display),
+                    entry_name_c,
+                    &entry_display,
                     &record.entry_name,
                     &record.target_rel,
                     record.mutation_id,
@@ -890,11 +807,8 @@ fn recover_displaced_record(
                 )?;
                 return Ok(RecordRecoveryOutcome::Resolved);
             }
-            match probe_target_slot(root, &record.target_rel)? {
-                TargetSlotState::Absent {
-                    target,
-                    missing_ancestors,
-                } => {
+            match probe_target_slot_at(root, &record.target_rel)? {
+                TargetSlotStateAt::Absent { target, .. } => {
                     // Case 6a: `target` is absent on disk.
                     if record.mutation_id.is_none() {
                         if record.staged_ino.is_none() {
@@ -904,9 +818,17 @@ fn recover_displaced_record(
                                 if s.get_meta(&CheckoutId::master(), &record.target_rel)?
                                     .is_none()
                                 {
-                                    remove_path_tree(&entry_path, false, true)?;
-                                    fs::remove_file(record_path).map_err(at(record_path))?;
-                                    sync_dir(displaced_dir)?;
+                                    remove_child_tree_at(
+                                        displaced_fd,
+                                        entry_name_c,
+                                        &entry_display,
+                                    )?;
+                                    unlinkat_or_not_found(
+                                        displaced_fd,
+                                        record_name_c,
+                                        record_display,
+                                    )?;
+                                    sync_dir_fd(displaced_fd, displaced_display, None)?;
                                     return Ok(RecordRecoveryOutcome::Resolved);
                                 }
                             }
@@ -915,9 +837,12 @@ fn recover_displaced_record(
                             // ambiguous without `mutation_id`, so quarantine safely into Bucket C.
                             quarantine_displaced_entry(
                                 root,
-                                displaced_dir,
-                                Some(record_path),
-                                &entry_path,
+                                displaced_fd,
+                                displaced_display,
+                                Some(record_name_c),
+                                Some(record_display),
+                                entry_name_c,
+                                &entry_display,
                                 &record.entry_name,
                                 &record.target_rel,
                                 record.mutation_id,
@@ -928,30 +853,35 @@ fn recover_displaced_record(
                             return Ok(RecordRecoveryOutcome::Resolved);
                         }
                     }
-                    let is_dir = md.file_type().is_dir();
+                    let is_dir = entry_st.is_dir();
                     restore_into_absent_target(
                         root,
-                        displaced_dir,
-                        record_path,
+                        displaced_fd,
+                        displaced_display,
+                        record_name_c,
+                        record_display,
                         &record,
-                        &entry_path,
+                        entry_name_c,
+                        &entry_display,
                         is_dir,
                         &target,
-                        missing_ancestors,
                         role,
                         "target appeared while restoring displaced entry",
                     )
                 }
-                TargetSlotState::ObstructedAncestor { ancestor, detail } => {
+                TargetSlotStateAt::ObstructedAncestor { ancestor, detail } => {
                     let reason = format!(
                         "cannot restore displaced entry because ancestor {} is obstructed ({detail})",
                         ancestor.display()
                     );
                     quarantine_displaced_entry(
                         root,
-                        displaced_dir,
-                        Some(record_path),
-                        &entry_path,
+                        displaced_fd,
+                        displaced_display,
+                        Some(record_name_c),
+                        Some(record_display),
+                        entry_name_c,
+                        &entry_display,
                         &record.entry_name,
                         &record.target_rel,
                         record.mutation_id,
@@ -961,9 +891,11 @@ fn recover_displaced_record(
                     )?;
                     Ok(RecordRecoveryOutcome::Resolved)
                 }
-                TargetSlotState::Occupied {
+                TargetSlotStateAt::Occupied {
+                    parent_fd,
+                    leaf,
                     target,
-                    meta: target_md,
+                    stat: target_st,
                 } => {
                     // Case 6b: `target` exists on disk.
                     // Inspect `target` BEFORE swapping: only swap `.entry` back into
@@ -973,9 +905,16 @@ fn recover_displaced_record(
                         if let (Some(staged_ino), Some(staged_meta)) =
                             (record.staged_ino, record.staged_meta.as_ref())
                         {
-                            (target_md.dev(), target_md.ino()) == staged_ino
-                                && staged_matches_isolated(&target, staged_ino, staged_meta, None)
-                                    .unwrap_or(false)
+                            (target_st.dev(), target_st.ino()) == staged_ino
+                                && staged_matches_isolated_at(
+                                    parent_fd.as_raw_fd(),
+                                    &leaf,
+                                    &target,
+                                    staged_ino,
+                                    staged_meta,
+                                    None,
+                                )
+                                .unwrap_or(false)
                         } else {
                             false
                         }
@@ -985,13 +924,16 @@ fn recover_displaced_record(
 
                     if !target_matches_staged {
                         // `target` does not match `staged_meta` (or legacy v1 record):
-                        // leave `target` untouched and quarantine `entry_path` into Bucket C
+                        // leave `target` untouched and quarantine `.entry` into Bucket C
                         // so BOTH versions survive and future restarts NEVER resurrect!
                         quarantine_displaced_entry(
                             root,
-                            displaced_dir,
-                            Some(record_path),
-                            &entry_path,
+                            displaced_fd,
+                            displaced_display,
+                            Some(record_name_c),
+                            Some(record_display),
+                            entry_name_c,
+                            &entry_display,
                             &record.entry_name,
                             &record.target_rel,
                             record.mutation_id,
@@ -1004,14 +946,21 @@ fn recover_displaced_record(
 
                     let staged_ino = record.staged_ino.expect("verified above");
                     let staged_meta = record.staged_meta.as_ref().expect("verified above");
-                    let _widen = match widen_parent(&target) {
+                    let parent_display = target.parent().unwrap_or_else(|| root.display_root());
+                    let _widen = match WidenParentGuard::widen_fd(
+                        parent_fd.as_raw_fd(),
+                        parent_display,
+                    ) {
                         Ok(guard) => guard,
                         Err(ApplyError::EscapesRoot) => {
                             quarantine_displaced_entry(
                                 root,
-                                displaced_dir,
-                                Some(record_path),
-                                &entry_path,
+                                displaced_fd,
+                                displaced_display,
+                                Some(record_name_c),
+                                Some(record_display),
+                                entry_name_c,
+                                &entry_display,
                                 &record.entry_name,
                                 &record.target_rel,
                                 record.mutation_id,
@@ -1026,9 +975,12 @@ fn recover_displaced_record(
                         {
                             quarantine_displaced_entry(
                                 root,
-                                displaced_dir,
-                                Some(record_path),
-                                &entry_path,
+                                displaced_fd,
+                                displaced_display,
+                                Some(record_name_c),
+                                Some(record_display),
+                                entry_name_c,
+                                &entry_display,
                                 &record.entry_name,
                                 &record.target_rel,
                                 record.mutation_id,
@@ -1040,38 +992,51 @@ fn recover_displaced_record(
                         }
                         Err(err) => return Err(err),
                     };
-                    match exchange_with_dir_widen(&entry_path, &target) {
+                    match exchange_at_with_dir_widen(
+                        displaced_fd,
+                        entry_name_c,
+                        parent_fd.as_raw_fd(),
+                        &leaf,
+                        &target,
+                    ) {
                         Ok((true, swapped_orig_mode)) => {
                             if let Some(orig_mode) = record.orig_dir_mode {
-                                let _ = fs::set_permissions(
+                                let _ = chmod_child_nofollow(
+                                    parent_fd.as_raw_fd(),
+                                    &leaf,
+                                    orig_mode,
                                     &target,
-                                    Permissions::from_mode(orig_mode & 0o7777),
                                 );
                             }
-                            sync_parent(&target)?;
-                            // Re-verify the now-isolated ex-target (at `entry_path`) to catch
+                            sync_dir_fd(parent_fd.as_raw_fd(), parent_display, None)?;
+                            // Re-verify the now-isolated ex-target (at `entry_name_c`) to catch
                             // any external write that raced right before the swap.
-                            let still_matches = staged_matches_isolated(
-                                &entry_path,
+                            let still_matches = staged_matches_isolated_at(
+                                displaced_fd,
+                                entry_name_c,
+                                &entry_display,
                                 staged_ino,
                                 staged_meta,
                                 swapped_orig_mode,
                             )
                             .unwrap_or(false);
                             if still_matches {
-                                remove_path_tree(&entry_path, false, true)?;
-                                fs::remove_file(record_path).map_err(at(record_path))?;
-                                sync_dir(displaced_dir)?;
+                                remove_child_tree_at(displaced_fd, entry_name_c, &entry_display)?;
+                                unlinkat_or_not_found(displaced_fd, record_name_c, record_display)?;
+                                sync_dir_fd(displaced_fd, displaced_display, None)?;
                                 Ok(RecordRecoveryOutcome::Resolved)
                             } else {
                                 // External writer raced right before swap: `target` holds the
-                                // displaced original and `entry_path` holds the raced edit.
-                                // Quarantine `entry_path` into Bucket C so BOTH survive!
+                                // displaced original and `.entry` holds the raced edit.
+                                // Quarantine `.entry` into Bucket C so BOTH survive!
                                 quarantine_displaced_entry(
                                     root,
-                                    displaced_dir,
-                                    Some(record_path),
-                                    &entry_path,
+                                    displaced_fd,
+                                    displaced_display,
+                                    Some(record_name_c),
+                                    Some(record_display),
+                                    entry_name_c,
+                                    &entry_display,
                                     &record.entry_name,
                                     &record.target_rel,
                                     record.mutation_id,
@@ -1085,9 +1050,12 @@ fn recover_displaced_record(
                         Ok((false, _)) | Err(_) => {
                             quarantine_displaced_entry(
                                 root,
-                                displaced_dir,
-                                Some(record_path),
-                                &entry_path,
+                                displaced_fd,
+                                displaced_display,
+                                Some(record_name_c),
+                                Some(record_display),
+                                entry_name_c,
+                                &entry_display,
                                 &record.entry_name,
                                 &record.target_rel,
                                 record.mutation_id,
@@ -1102,113 +1070,151 @@ fn recover_displaced_record(
             }
         }
         DisplacedDisposition::DisposableTrash => {
-            remove_path_tree(&entry_path, false, true)?;
-            fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir)?;
+            remove_child_tree_at(displaced_fd, entry_name_c, &entry_display)?;
+            unlinkat_or_not_found(displaced_fd, record_name_c, record_display)?;
+            sync_dir_fd(displaced_fd, displaced_display, None)?;
             Ok(RecordRecoveryOutcome::Resolved)
         }
     }
 }
 
-/// Recover all records in `displaced_dir`. Returns `Ok(true)` if `displaced_dir`
-/// is absent or was emptied and removed cleanly, or `Ok(false)` if one or more
-/// ambiguous/retained/orphaned files remain inside `displaced_dir` (which MUST
-/// NOT be wiped).
+/// Recover all records in `displaced` strictly beneath the open `tmp_fd` and
+/// pinned `root`. Returns `Ok(true)` if `displaced` is absent or was emptied
+/// and removed cleanly, or `Ok(false)` if one or more ambiguous/retained/
+/// orphaned files remain inside `displaced` (which MUST NOT be wiped).
 fn recover_displaced_dir(
-    root: &Path,
-    displaced_dir: &Path,
+    root: &meta::RootHandle,
+    tmp_fd: RawFd,
+    tmp_display: &Path,
     role: RootRole,
     store: Option<&RedbStorage>,
 ) -> Result<bool, ApplyError> {
-    let md = match fs::symlink_metadata(displaced_dir) {
-        Ok(md) => md,
+    let c_displaced = c"displaced";
+    let displaced_display = tmp_display.join(DISPLACED_SUBDIR);
+    let st = match meta::fstatat_nofollow(tmp_fd, c_displaced) {
+        Ok(st) => st,
         Err(err) if meta::is_absent_err(&err) => return Ok(true),
-        Err(err) => return Err(at(displaced_dir)(err)),
+        Err(err) => return Err(at(&displaced_display)(err)),
     };
-    if !md.file_type().is_dir() {
+    if !st.is_dir() {
         log::warn!(
             "retaining unexpected non-directory at displaced path {}",
-            displaced_dir.display()
+            displaced_display.display()
         );
         return Ok(false);
     }
 
-    let d_fd = open_dir_nofollow(displaced_dir)?;
-    let names = read_dir_names_fd(d_fd.as_raw_fd(), displaced_dir)?;
-    drop(d_fd);
+    let displaced_fd = match open_child_dir_nofollow(tmp_fd, c_displaced, &displaced_display) {
+        Ok(fd) => fd,
+        Err(ApplyError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(true);
+        }
+        Err(err) => return Err(err),
+    };
+    let names = read_dir_names_fd(displaced_fd.as_raw_fd(), &displaced_display)?;
 
-    let mut record_paths: Vec<PathBuf> = names
+    let mut record_entries: Vec<(String, CString)> = names
         .into_iter()
         .filter_map(|c_name| {
-            let s = c_name.to_str().ok()?;
-            s.ends_with(".record").then(|| displaced_dir.join(s))
+            let owned = c_name.to_str().ok().filter(|s| s.ends_with(".record"))?.to_string();
+            Some((owned, c_name))
         })
         .collect();
-    record_paths.sort();
+    record_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut retained_any = false;
     let mut accounted_retained: HashSet<OsString> = HashSet::new();
 
-    for rec in &record_paths {
-        let raw = match fs::read(rec) {
-            Ok(raw) => raw,
+    for (rec_name, rec_name_c) in &record_entries {
+        let rec_display = displaced_display.join(rec_name);
+        let mut raw = Vec::new();
+        match meta::open_regular_at_nofollow(displaced_fd.as_raw_fd(), rec_name_c) {
+            Ok((mut file, _)) => {
+                file.read_to_end(&mut raw).map_err(at(&rec_display))?;
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(at(rec)(err)),
-        };
+            Err(err) if meta::is_missing_or_non_regular(&err) => {
+                log::warn!(
+                    "retaining non-regular displaced record {}: {err}",
+                    rec_display.display()
+                );
+                retained_any = true;
+                accounted_retained.insert(OsString::from(rec_name));
+                continue;
+            }
+            Err(err) => return Err(at(&rec_display)(err)),
+        }
         let record = match decode_displaced_record(&raw) {
             Ok(rec) => rec,
             Err(msg) => {
-                log::warn!("retaining corrupt displaced record {}: {msg}", rec.display());
+                log::warn!(
+                    "retaining corrupt displaced record {}: {msg}",
+                    rec_display.display()
+                );
                 retained_any = true;
-                if let Some(name) = rec.file_name() {
-                    accounted_retained.insert(name.to_os_string());
-                }
+                accounted_retained.insert(OsString::from(rec_name));
                 continue;
             }
         };
         if let Err(err) = EntryName::parse(&record.entry_name) {
             log::warn!(
                 "retaining displaced record {} with invalid entry name {:?}: {err}",
-                rec.display(),
+                rec_display.display(),
                 record.entry_name
             );
             retained_any = true;
-            if let Some(name) = rec.file_name() {
-                accounted_retained.insert(name.to_os_string());
-            }
+            accounted_retained.insert(OsString::from(rec_name));
             continue;
         }
+        let Ok(entry_name_c) = meta::c_string_from_bytes(record.entry_name.as_bytes()) else {
+            log::warn!(
+                "retaining displaced record {} with invalid entry name bytes {:?}",
+                rec_display.display(),
+                record.entry_name
+            );
+            retained_any = true;
+            accounted_retained.insert(OsString::from(rec_name));
+            continue;
+        };
         let entry_name = OsString::from(&record.entry_name);
-        match recover_displaced_record(root, displaced_dir, rec, record, role, store)? {
+        match recover_displaced_record(
+            root,
+            tmp_fd,
+            tmp_display,
+            displaced_fd.as_raw_fd(),
+            &displaced_display,
+            rec_name_c,
+            &rec_display,
+            &entry_name_c,
+            record,
+            role,
+            store,
+        )? {
             RecordRecoveryOutcome::Resolved => {}
             RecordRecoveryOutcome::Retained => {
                 retained_any = true;
                 accounted_retained.insert(entry_name);
-                if let Some(name) = rec.file_name() {
-                    accounted_retained.insert(name.to_os_string());
-                }
+                accounted_retained.insert(OsString::from(rec_name));
             }
         }
     }
 
-    // Re-inspect `displaced_dir`: remove only interrupted `.record.tmp` files;
+    // Re-inspect `displaced_fd`: remove only interrupted `.record.tmp` files;
     // NEVER delete orphaned `.entry` files or any retained records!
-    let d_fd = open_dir_nofollow(displaced_dir)?;
-    let remaining = read_dir_names_fd(d_fd.as_raw_fd(), displaced_dir)?;
-    drop(d_fd);
+    let remaining = read_dir_names_fd(displaced_fd.as_raw_fd(), &displaced_display)?;
     for c_name in remaining {
         let name = OsStr::from_bytes(c_name.as_bytes());
         if name
             .to_str()
             .is_some_and(|s| s.starts_with('.') && s.ends_with(".tmp"))
         {
-            let _ = fs::remove_file(displaced_dir.join(name));
+            let _ = unsafe { libc::unlinkat(displaced_fd.as_raw_fd(), c_name.as_ptr(), 0) };
             continue;
         }
         if !accounted_retained.contains(name) {
             log::warn!(
                 "retaining orphaned entry in displaced directory: {}",
-                displaced_dir.join(name).display()
+                displaced_display.join(name).display()
             );
         }
         retained_any = true;
@@ -1218,51 +1224,64 @@ fn recover_displaced_dir(
         return Ok(false);
     }
 
-    match fs::remove_dir(displaced_dir) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(err) if is_not_empty_err(&err) => {
-            log::warn!(
-                "displaced directory {} not empty after recovery; retaining",
-                displaced_dir.display()
-            );
-            Ok(false)
-        }
-        Err(err) => Err(at(displaced_dir)(err)),
+    drop(displaced_fd);
+    if unsafe { libc::unlinkat(tmp_fd, c_displaced.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(true)
+    } else if is_not_empty_err(&err) {
+        log::warn!(
+            "displaced directory {} not empty after recovery; retaining",
+            displaced_display.display()
+        );
+        Ok(false)
+    } else {
+        Err(at(&displaced_display)(err))
     }
 }
 
 /// Recover any un-reclaimed displaced entries in `{root}/.arborsync-tmp/displaced/`
 /// (consulting `store` for committed `MutationId`s) BEFORE wiping disposable
-/// staging files in `{root}/.arborsync-tmp/`.
+/// staging files in `{root}/.arborsync-tmp/`, performing EVERY filesystem
+/// operation strictly through descriptors anchored on `root.as_raw_fd()`.
 ///
 /// If recovering any displaced record fails with an I/O error or encounters an
 /// ambiguous state, those entries are left intact in `displaced/` (NEVER wiped).
 fn recover_and_wipe_tmp_inner(
-    root: &Path,
+    root: &meta::RootHandle,
     role: RootRole,
     store: Option<&RedbStorage>,
 ) -> Result<(), ApplyError> {
-    let tmp_dir = root.join(RESERVED_TMP);
-    let md = match fs::symlink_metadata(&tmp_dir) {
-        Ok(md) => md,
+    verify_live_root(root)?;
+    let c_tmp = c".arborsync-tmp";
+    let tmp_display = root.display_root().join(RESERVED_TMP);
+    let st = match meta::fstatat_nofollow(root.as_raw_fd(), c_tmp) {
+        Ok(st) => st,
         Err(err) if meta::is_absent_err(&err) => return Ok(()),
-        Err(err) => return Err(at(&tmp_dir)(err)),
+        Err(err) => return Err(at(&tmp_display)(err)),
     };
-    if !md.file_type().is_dir() {
-        return remove_path_tree(&tmp_dir, false, true);
+    if !st.is_dir() {
+        return remove_child_tree_at(root.as_raw_fd(), c_tmp, &tmp_display);
     }
+
+    let tmp_fd = match open_child_dir_nofollow(root.as_raw_fd(), c_tmp, &tmp_display) {
+        Ok(fd) => fd,
+        Err(ApplyError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
 
     // 1. Recover every record in `.arborsync-tmp/displaced/` (Bucket B) FIRST,
     //    before wiping disposable Bucket A staging.
     let displaced_clean =
-        recover_displaced_dir(root, &tmp_dir.join(DISPLACED_SUBDIR), role, store)?;
+        recover_displaced_dir(root, tmp_fd.as_raw_fd(), &tmp_display, role, store)?;
 
-    // 2. Wipe ONLY Bucket A entries directly under `.arborsync-tmp/`
-    //    (NEVER wiping Bucket B `displaced/` or Bucket C `retained/`).
-    let dir_fd = open_dir_nofollow(&tmp_dir)?;
-    let top_names = read_dir_names_fd(dir_fd.as_raw_fd(), &tmp_dir)?;
-    drop(dir_fd);
+    // 2. Wipe ONLY Bucket A entries directly under `tmp_fd` (keeping `tmp_fd`
+    //    open throughout so a concurrent root swap can never redirect removal).
+    let top_names = read_dir_names_fd(tmp_fd.as_raw_fd(), &tmp_display)?;
     let mut has_retained = false;
     for c_name in top_names {
         let name = OsStr::from_bytes(c_name.as_bytes());
@@ -1273,17 +1292,19 @@ fn recover_and_wipe_tmp_inner(
             has_retained = true;
             continue;
         }
-        remove_path_tree(&tmp_dir.join(name), false, true)?;
+        remove_child_tree_at(tmp_fd.as_raw_fd(), &c_name, &tmp_display.join(name))?;
     }
 
     // 3. Remove `.arborsync-tmp` itself ONLY when empty (neither `displaced/`
-    //    nor `retained/` remains).
-    if displaced_clean && !has_retained {
-        match fs::remove_dir(&tmp_dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) if is_not_empty_err(&err) => {}
-            Err(err) => return Err(at(&tmp_dir)(err)),
+    //    nor `retained/` remains), strictly anchored on `root.as_raw_fd()`.
+    drop(tmp_fd);
+    if displaced_clean
+        && !has_retained
+        && unsafe { libc::unlinkat(root.as_raw_fd(), c_tmp.as_ptr(), libc::AT_REMOVEDIR) } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound && !is_not_empty_err(&err) {
+            return Err(at(&tmp_display)(err));
         }
     }
     Ok(())
@@ -1291,15 +1312,26 @@ fn recover_and_wipe_tmp_inner(
 
 #[cfg(test)]
 fn recover_and_wipe_tmp(root: &Path, role: RootRole) -> Result<(), ApplyError> {
-    recover_and_wipe_tmp_inner(root, role, None)
+    let handle = meta::RootHandle::open(root).map_err(at(root))?;
+    recover_and_wipe_tmp_inner(&handle, role, None)
 }
 
+pub(crate) fn recover_and_wipe_tmp_with_handle(
+    root: &meta::RootHandle,
+    role: RootRole,
+    store: &RedbStorage,
+) -> Result<(), ApplyError> {
+    recover_and_wipe_tmp_inner(root, role, Some(store))
+}
+
+#[cfg(test)]
 pub(crate) fn recover_and_wipe_tmp_with_store(
     root: &Path,
     role: RootRole,
     store: &RedbStorage,
 ) -> Result<(), ApplyError> {
-    recover_and_wipe_tmp_inner(root, role, Some(store))
+    let handle = meta::RootHandle::open(root).map_err(at(root))?;
+    recover_and_wipe_tmp_inner(&handle, role, Some(store))
 }
 
 #[cfg(test)]
@@ -1317,7 +1349,8 @@ pub(crate) fn prepare_root_with_store(
 ) -> Result<PathBuf, ApplyError> {
     fs::create_dir_all(configured).map_err(at(configured))?;
     let root = fs::canonicalize(configured).map_err(at(configured))?;
-    recover_and_wipe_tmp_with_store(&root, role, store)?;
+    let handle = meta::RootHandle::open(&root).map_err(at(&root))?;
+    recover_and_wipe_tmp_inner(&handle, role, Some(store))?;
     Ok(root)
 }
 
@@ -1325,7 +1358,8 @@ pub(crate) fn prepare_root_with_store(
 /// verifying root identity, anchoring `.arborsync-tmp` (and
 /// `.arborsync-conflicts` for slaves) directly on `root.as_raw_fd()` via
 /// `mkdirat` + `openat(..., O_NOFOLLOW | O_DIRECTORY)`, and running startup
-/// displacement recovery and disposable tmp cleanup.
+/// displacement recovery and disposable tmp cleanup strictly via descriptors
+/// anchored on `root.as_raw_fd()`.
 pub(crate) fn prepare_root_with_handle(
     root: &meta::RootHandle,
     role: RootRole,
@@ -1339,7 +1373,7 @@ pub(crate) fn prepare_root_with_handle(
         drop(conflicts_fd);
     }
     verify_live_root(root)?;
-    recover_and_wipe_tmp_inner(root.display_root(), role, store)?;
+    recover_and_wipe_tmp_inner(root, role, store)?;
     verify_live_root(root)?;
     Ok(())
 }
@@ -1358,7 +1392,8 @@ pub(crate) fn prepare_slave_root_with_store(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::fs::Permissions;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     use super::*;
     use crate::apply::displacement::displaced_dir_for;
@@ -1964,14 +1999,15 @@ mod tests {
     fn probe_target_slot_classifies_absent_occupied_and_obstructed_ancestors() {
         let base = tempfile::tempdir().unwrap();
         let root = prepare_root(&base.path().join("root"), RootRole::Master).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
         let outside = base.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("x"), b"external-secret").unwrap();
 
         // Root itself is never a valid displaced child slot.
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::root()).unwrap(),
-            TargetSlotState::ObstructedAncestor {
+            probe_target_slot_at(&handle, &CanonicalPath::root()).unwrap(),
+            TargetSlotStateAt::ObstructedAncestor {
                 detail: "target is root",
                 ..
             }
@@ -1979,15 +2015,15 @@ mod tests {
 
         // Direct absent leaf and missing intermediate ancestor.
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::parse("/top.txt").unwrap()).unwrap(),
-            TargetSlotState::Absent {
+            probe_target_slot_at(&handle, &CanonicalPath::parse("/top.txt").unwrap()).unwrap(),
+            TargetSlotStateAt::Absent {
                 ref target,
                 missing_ancestors: false,
             } if target == &root.join("top.txt")
         ));
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::parse("/missing/sub/x").unwrap()).unwrap(),
-            TargetSlotState::Absent {
+            probe_target_slot_at(&handle, &CanonicalPath::parse("/missing/sub/x").unwrap()).unwrap(),
+            TargetSlotStateAt::Absent {
                 ref target,
                 missing_ancestors: true,
             } if target == &root.join("missing/sub/x")
@@ -1998,43 +2034,44 @@ mod tests {
         fs::write(root.join("dir/file.txt"), b"present").unwrap();
         symlink(&outside, root.join("dir/link_leaf")).unwrap();
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::parse("/dir/file.txt").unwrap()).unwrap(),
-            TargetSlotState::Occupied { ref target, ref meta }
-                if target == &root.join("dir/file.txt") && meta.file_type().is_file()
+            probe_target_slot_at(&handle, &CanonicalPath::parse("/dir/file.txt").unwrap()).unwrap(),
+            TargetSlotStateAt::Occupied { ref target, ref stat, .. }
+                if target == &root.join("dir/file.txt") && stat.is_file()
         ));
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::parse("/dir/link_leaf").unwrap()).unwrap(),
-            TargetSlotState::Occupied { ref target, ref meta }
-                if target == &root.join("dir/link_leaf") && meta.file_type().is_symlink()
+            probe_target_slot_at(&handle, &CanonicalPath::parse("/dir/link_leaf").unwrap()).unwrap(),
+            TargetSlotStateAt::Occupied { ref target, ref stat, .. }
+                if target == &root.join("dir/link_leaf") && stat.is_symlink()
         ));
 
         // Regular file ancestor.
         fs::write(root.join("file_anc"), b"not-a-dir").unwrap();
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::parse("/file_anc/x").unwrap()).unwrap(),
-            TargetSlotState::ObstructedAncestor {
+            probe_target_slot_at(&handle, &CanonicalPath::parse("/file_anc/x").unwrap()).unwrap(),
+            TargetSlotStateAt::ObstructedAncestor {
                 ref ancestor,
-                detail: "ancestor is not a directory",
+                ..
             } if ancestor == &root.join("file_anc")
         ));
 
         // Symlink ancestor pointing outside root (must NOT follow into `outside/x`).
         symlink(&outside, root.join("sym_ext")).unwrap();
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::parse("/sym_ext/x").unwrap()).unwrap(),
-            TargetSlotState::ObstructedAncestor {
+            probe_target_slot_at(&handle, &CanonicalPath::parse("/sym_ext/x").unwrap()).unwrap(),
+            TargetSlotStateAt::ObstructedAncestor {
                 ref ancestor,
-                detail: "ancestor is a symlink",
+                ..
             } if ancestor == &root.join("sym_ext")
         ));
 
         // Dangling symlink ancestor.
         symlink(base.path().join("nonexistent"), root.join("sym_dangling")).unwrap();
         assert!(matches!(
-            probe_target_slot(&root, &CanonicalPath::parse("/sym_dangling/sub/x").unwrap()).unwrap(),
-            TargetSlotState::ObstructedAncestor {
+            probe_target_slot_at(&handle, &CanonicalPath::parse("/sym_dangling/sub/x").unwrap())
+                .unwrap(),
+            TargetSlotStateAt::ObstructedAncestor {
                 ref ancestor,
-                detail: "ancestor is a symlink",
+                ..
             } if ancestor == &root.join("sym_dangling")
         ));
     }
@@ -2653,5 +2690,69 @@ mod tests {
         assert!(restored_md.file_type().is_file());
         assert_eq!(fs::read(&target).unwrap(), b"basis-0700");
         assert!(!root.join(RESERVED_TMP).exists());
+    }
+
+    #[test]
+    fn prepare_root_with_handle_recovers_via_pinned_handle_and_rejects_substituted_root() {
+        let base = tempfile::tempdir().unwrap();
+        let root_path = base.path().join("central");
+        fs::create_dir_all(&root_path).unwrap();
+        let root_canon = fs::canonicalize(&root_path).unwrap();
+        let handle = meta::RootHandle::open(&root_canon).unwrap();
+
+        // 1. Seed both a Bucket B uncommitted displaced record and Bucket A disposable trash.
+        let displaced_dir = displaced_dir_for(&root_canon);
+        fs::create_dir_all(&displaced_dir).unwrap();
+        fs::write(displaced_dir.join("disp-pinned.entry"), b"restored-via-fd").unwrap();
+        write_test_displaced_record_v2(
+            &root_canon,
+            "disp-pinned",
+            MutationId::random(),
+            "disp-pinned.entry",
+            CanonicalPath::parse("/sub/restored.txt").unwrap(),
+            None,
+            None,
+            None,
+            None,
+            DisplacedDisposition::RestoreIfMissing,
+        )
+        .unwrap();
+        let bucket_a_file = root_canon.join(RESERVED_TMP).join("trash-bucket-a");
+        let bucket_a_dir = root_canon.join(RESERVED_TMP).join("stage-dir-a");
+        fs::write(&bucket_a_file, b"disposable-file").unwrap();
+        fs::create_dir_all(&bucket_a_dir).unwrap();
+        fs::write(bucket_a_dir.join("nested.txt"), b"disposable-nested").unwrap();
+
+        // `prepare_root_with_handle` recovers the displaced file and wipes Bucket A cleanly.
+        prepare_root_with_handle(&handle, RootRole::Master, None).unwrap();
+        assert_eq!(
+            fs::read(root_canon.join("sub/restored.txt")).unwrap(),
+            b"restored-via-fd"
+        );
+        assert!(!bucket_a_file.exists());
+        assert!(!bucket_a_dir.exists());
+        assert!(!root_canon.join(RESERVED_TMP).exists());
+
+        // 2. Substitute the root directory at `root_canon` with a completely different
+        //    directory containing its own `.arborsync-tmp` sentinel file, and verify
+        //    `prepare_root_with_handle` on the stale `RootHandle` fails closed WITHOUT
+        //    touching the replacement directory or its `.arborsync-tmp`.
+        let moved_orig = base.path().join("central-detached");
+        fs::rename(&root_canon, &moved_orig).unwrap();
+        fs::create_dir_all(root_canon.join(RESERVED_TMP)).unwrap();
+        let sentinel = root_canon.join(RESERVED_TMP).join("foreign-sentinel.txt");
+        fs::write(&sentinel, b"must-never-be-wiped").unwrap();
+
+        let err = prepare_root_with_handle(&handle, RootRole::Master, None)
+            .expect_err("substituted root must be rejected");
+        assert!(
+            matches!(err, ApplyError::Io { .. }),
+            "expected Io error for substituted root, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"must-never-be-wiped",
+            "replacement root's .arborsync-tmp must NOT be touched"
+        );
     }
 }

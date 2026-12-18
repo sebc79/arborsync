@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,43 +133,6 @@ pub(super) fn sync_dir_fd(
     fsync_dir_fd(dir_fd, display_path)
 }
 
-pub(super) fn sync_dir(dir: &Path) -> Result<(), ApplyError> {
-    let ignored_open = |e: &io::Error| {
-        matches!(
-            e.raw_os_error(),
-            Some(libc::EINVAL | libc::EBADF | libc::EACCES | libc::EPERM)
-        )
-    };
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY)
-        .open(dir)
-    {
-        Ok(file) => file,
-        Err(err) if ignored_open(&err) => return Ok(()),
-        Err(err) => return Err(at(dir)(err)),
-    };
-    match file.sync_all() {
-        Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EINVAL | libc::EBADF | libc::EROFS)
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(at(dir)(err)),
-    }
-}
-
-pub(super) fn sync_parent(path: &Path) -> Result<(), ApplyError> {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
-        _ => Ok(()),
-    }
-}
-
 pub(super) struct WidenParentGuard {
     dir_fd: OwnedFd,
     orig_mode: u32,
@@ -194,6 +157,10 @@ pub(crate) fn fchmod_fd_or_proc(fd: RawFd, mode: u32) -> io::Result<()> {
 }
 
 impl WidenParentGuard {
+    pub(super) fn from_widened(dir_fd: OwnedFd, orig_mode: u32) -> Self {
+        Self { dir_fd, orig_mode }
+    }
+
     pub(super) fn widen_fd(dir_fd: RawFd, display_path: &Path) -> Result<Option<Self>, ApplyError> {
         let st = meta::fstat_fd(dir_fd).map_err(at(display_path))?;
         if !st.is_dir() {
@@ -210,34 +177,12 @@ impl WidenParentGuard {
             orig_mode,
         }))
     }
-
-    pub(super) fn widen_if_needed(dir: &Path) -> Result<Option<Self>, ApplyError> {
-        let md = match fs::symlink_metadata(dir) {
-            Ok(md) if md.file_type().is_dir() => md,
-            Ok(_) => return Ok(None),
-            Err(err) if meta::is_absent_err(&err) => return Ok(None),
-            Err(err) => return Err(at(dir)(err)),
-        };
-        if (md.mode() & 0o700) == 0o700 {
-            return Ok(None);
-        }
-        let orig_mode = make_dir_owner_rwx(dir)?;
-        let dir_fd = open_dir_nofollow(dir)?;
-        Ok(Some(Self { dir_fd, orig_mode }))
-    }
 }
 
 impl Drop for WidenParentGuard {
     fn drop(&mut self) {
         let _ = fchmod_fd_or_proc(self.dir_fd.as_raw_fd(), self.orig_mode);
     }
-}
-
-pub(super) fn widen_parent(path: &Path) -> Result<Option<WidenParentGuard>, ApplyError> {
-    path.parent()
-        .map(WidenParentGuard::widen_if_needed)
-        .transpose()
-        .map(Option::flatten)
 }
 
 /// Widen an existing directory at `dir` beneath the pinned `root` handle to
@@ -317,6 +262,7 @@ pub(crate) fn widen_dir_in_root(
     Ok(Some((dir_fd, orig_mode)))
 }
 
+#[cfg(test)]
 pub(super) fn kind_from_metadata(md: &fs::Metadata) -> io::Result<EntryKind> {
     let ft = md.file_type();
     if ft.is_symlink() {
@@ -530,6 +476,7 @@ pub(crate) fn observe_path_once_stable_with_stat(path: &Path) -> io::Result<Stab
     ))
 }
 
+#[cfg(test)]
 pub(super) fn observe_path_once_stable(path: &Path) -> io::Result<StableObservation> {
     Ok(match observe_path_once_stable_with_stat(path)? {
         StableStatObservation::Absent => StableObservation::Absent,
@@ -537,13 +484,6 @@ pub(super) fn observe_path_once_stable(path: &Path) -> io::Result<StableObservat
         StableStatObservation::Present(meta, _) => StableObservation::Present(meta),
         StableStatObservation::ConcurrentlyMutated => StableObservation::ConcurrentlyMutated,
     })
-}
-
-pub(super) fn cleanup_empty_parents(created_parents: &[PathBuf]) {
-    for dir in created_parents.iter().rev() {
-        let _widen = widen_parent(dir).ok().flatten();
-        let _ = fs::remove_dir(dir);
-    }
 }
 
 pub(super) fn is_not_empty_err(err: &io::Error) -> bool {
@@ -559,67 +499,8 @@ pub(super) fn is_not_dir_err(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::ENOTDIR)
 }
 
-#[cfg(target_os = "macos")]
-fn try_rename_noreplace_os(from: &Path, to: &Path) -> io::Result<bool> {
-    let c_from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    let c_to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    if unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-    ) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-#[cfg(target_os = "linux")]
-fn try_rename_noreplace_os(from: &Path, to: &Path) -> io::Result<bool> {
-    let c_from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    let c_to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            c_from.as_ptr(),
-            libc::AT_FDCWD,
-            c_to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-    ) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn try_rename_noreplace_os(_from: &Path, _to: &Path) -> io::Result<bool> {
-    Ok(false)
-}
-
-pub(super) fn rename_noreplace(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
-    rename_noreplace_with_os(from, to, is_dir, try_rename_noreplace_os)
-}
-
-/// Atomic no-replace rename. For non-directories when the OS lacks
-/// `RENAME_EXCL`/`RENAME_NOREPLACE`, falls back to kernel-atomic
-/// `linkat(..., 0)` + `unlink`. For directories, NEVER falls back to a racy
-/// `lstat` + `rename`, returning `io::ErrorKind::Unsupported` instead.
+/// Atomic no-replace rename (test helper for exercising the `linkat` fallback).
+#[cfg(test)]
 pub(super) fn rename_noreplace_with_os(
     from: &Path,
     to: &Path,
@@ -655,137 +536,7 @@ pub(super) fn rename_noreplace_with_os(
     ))
 }
 
-#[cfg(target_os = "macos")]
-fn try_rename_exchange_os(a: &Path, b: &Path) -> io::Result<bool> {
-    let c_a = CString::new(a.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    let c_b = CString::new(b.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    if unsafe { libc::renamex_np(c_a.as_ptr(), c_b.as_ptr(), libc::RENAME_SWAP) } == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-    ) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-#[cfg(target_os = "linux")]
-fn try_rename_exchange_os(a: &Path, b: &Path) -> io::Result<bool> {
-    let c_a = CString::new(a.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    let c_b = CString::new(b.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            c_a.as_ptr(),
-            libc::AT_FDCWD,
-            c_b.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-    ) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn try_rename_exchange_os(_a: &Path, _b: &Path) -> io::Result<bool> {
-    Ok(false)
-}
-
-pub(super) fn exchange_with_dir_widen(
-    staged: &Path,
-    target: &Path,
-) -> Result<(bool, Option<u32>), ApplyError> {
-    match try_rename_exchange_os(staged, target) {
-        Ok(swapped) => Ok((swapped, None)),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let md = fs::symlink_metadata(target).map_err(at(target))?;
-            if !md.file_type().is_dir() {
-                return Err(at(target)(err));
-            }
-            let orig_mode = make_dir_owner_rwx(target)?;
-            match try_rename_exchange_os(staged, target) {
-                Ok(swapped) => {
-                    if !swapped {
-                        let _ = fs::set_permissions(
-                            target,
-                            Permissions::from_mode(orig_mode & 0o7777),
-                        );
-                        return Ok((false, None));
-                    }
-                    Ok((true, Some(orig_mode)))
-                }
-                Err(retry_err) => {
-                    let _ = fs::set_permissions(
-                        target,
-                        Permissions::from_mode(orig_mode & 0o7777),
-                    );
-                    Err(at(target)(retry_err))
-                }
-            }
-        }
-        Err(err) => Err(at(target)(err)),
-    }
-}
-
-pub(super) fn rename_with_dir_widen(from: &Path, to: &Path) -> Result<Option<u32>, ApplyError> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let md = fs::symlink_metadata(from).map_err(at(from))?;
-            if !md.file_type().is_dir() {
-                return Err(at(from)(err));
-            }
-            let orig_mode = make_dir_owner_rwx(from)?;
-            match fs::rename(from, to) {
-                Ok(()) => Ok(Some(orig_mode)),
-                Err(retry_err) => {
-                    let _ = fs::set_permissions(from, Permissions::from_mode(orig_mode & 0o7777));
-                    Err(at(from)(retry_err))
-                }
-            }
-        }
-        Err(err) => Err(at(from)(err)),
-    }
-}
-
-pub(super) fn rename_noreplace_with_dir_widen(
-    from: &Path,
-    to: &Path,
-    is_dir: bool,
-) -> Result<Option<u32>, io::Error> {
-    match rename_noreplace(from, to, is_dir) {
-        Ok(()) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied && is_dir => {
-            let orig_mode = make_dir_owner_rwx(from).map_err(apply_err_into_io)?;
-            match rename_noreplace(from, to, is_dir) {
-                Ok(()) => Ok(Some(orig_mode)),
-                Err(retry_err) => {
-                    let _ = fs::set_permissions(from, Permissions::from_mode(orig_mode & 0o7777));
-                    Err(retry_err)
-                }
-            }
-        }
-        Err(err) => Err(err),
-    }
-}
-
+#[cfg(test)]
 pub(super) fn dir_is_empty(dir: &Path) -> Result<bool, ApplyError> {
     let Some((dir_fd, orig_mode)) = open_dir_or_widen(
         || open_dir_nofollow(dir),
@@ -1040,7 +791,7 @@ pub(super) fn make_child_dir_owner_rwx(
     Ok(orig)
 }
 
-fn open_dir_or_widen(
+pub(super) fn open_dir_or_widen(
     open: impl Fn() -> Result<OwnedFd, ApplyError>,
     widen: impl FnOnce() -> Result<u32, ApplyError>,
 ) -> Result<Option<(OwnedFd, Option<u32>)>, ApplyError> {
@@ -1414,7 +1165,6 @@ pub(super) fn open_displaced_dir_fd(root: &meta::RootHandle) -> Result<OwnedFd, 
     open_or_create_subdir_fd(root, &[RESERVED_TMP, DISPLACED_SUBDIR])
 }
 
-#[allow(dead_code)]
 pub(super) fn open_retained_dir_fd(root: &meta::RootHandle) -> Result<OwnedFd, ApplyError> {
     open_or_create_subdir_fd(root, &[RESERVED_TMP, RETAINED_SUBDIR])
 }
@@ -2466,7 +2216,8 @@ pub(crate) fn rename_in_root(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::fs::Permissions;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
     use crate::apply::test_helpers::{atomic_put, remove_live, replace_live};

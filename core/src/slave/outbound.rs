@@ -1447,7 +1447,7 @@ mod tests {
     use crate::recovery::{EpochId, prefixes_overlap};
     use crate::slave::SidecarPolicy;
     use crate::slave::operations::{
-        Blocked, ClaimOp, DirCasBasis, ReleaseDisposition, SettledOperation, SettlementCommit,
+        Blocked, ClaimOp, DirCasBasis, ReleaseDisposition, SettledDurable, SettledEphemeral,
         locks_conflict,
     };
 
@@ -1461,10 +1461,15 @@ mod tests {
         checkout_id: &str,
         path: &CanonicalPath,
         outcome: &TransferOutcome,
-    ) -> Option<SettledOperation> {
-        reg.settle_transfer_scoped::<_, ()>(id, checkout_id, path, outcome, |op| {
-            Ok(SettlementCommit::Ephemeral(op))
-        })
+    ) -> Option<SettledEphemeral> {
+        reg.settle_transfer_scoped::<_, ()>(
+            id,
+            checkout_id,
+            path,
+            outcome,
+            Ok,
+            |op| panic!("expected ephemeral transfer, got durable {op:?}"),
+        )
         .unwrap()
     }
 
@@ -1474,13 +1479,15 @@ mod tests {
         checkout_id: &str,
         path: &CanonicalPath,
         outcome: &TransferOutcome,
-    ) -> Option<SettledOperation> {
-        reg.settle_transfer_scoped::<_, ()>(id, checkout_id, path, outcome, |op| {
-            Ok(SettlementCommit::Durable {
-                disposition: ReleaseDisposition::Settled,
-                value: op,
-            })
-        })
+    ) -> Option<SettledDurable> {
+        reg.settle_transfer_scoped::<_, ()>(
+            id,
+            checkout_id,
+            path,
+            outcome,
+            |op| panic!("expected durable transfer, got ephemeral {op:?}"),
+            |op| Ok((ReleaseDisposition::Settled, op)),
+        )
         .unwrap()
     }
 
@@ -1824,7 +1831,7 @@ mod tests {
                 &p("/src/d"),
                 &TransferOutcome::Accepted(Some(expected)),
             ),
-            Some(SettledOperation::Announce {
+            Some(SettledEphemeral::Announce {
                 checkout_id,
                 path,
             }) if checkout_id == "src" && path == p("/src/d")
@@ -1901,7 +1908,7 @@ mod tests {
         );
         assert_eq!(state.rename_count(), 1);
 
-        let Some(SettledOperation::Rename {
+        let Some(SettledDurable::Rename {
             checkout_id,
             op_id: got_op,
             from,
@@ -1915,7 +1922,7 @@ mod tests {
             &TransferOutcome::Accepted(Some(expected)),
         )
         else {
-            panic!("expected SettledOperation::Rename");
+            panic!("expected SettledDurable::Rename");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(got_op, op_id);
@@ -1966,7 +1973,7 @@ mod tests {
             .is_none()
         );
 
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -1979,7 +1986,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
         )
         else {
-            panic!("expected SettledOperation::Delete for a");
+            panic!("expected SettledDurable::Delete for a");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d/a"));
@@ -1990,7 +1997,7 @@ mod tests {
             "remaining deletes under /src/d must keep the subtree locked"
         );
 
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -2003,7 +2010,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
         )
         else {
-            panic!("expected SettledOperation::Delete for b");
+            panic!("expected SettledDurable::Delete for b");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d/b"));
@@ -2011,7 +2018,7 @@ mod tests {
         assert_eq!(dir_basis, None);
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
 
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -2024,7 +2031,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
         )
         else {
-            panic!("expected SettledOperation::Delete for d");
+            panic!("expected SettledDurable::Delete for d");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d"));
@@ -2229,7 +2236,7 @@ mod tests {
                 &p("/src"),
                 &TransferOutcome::Accepted(Some(dir_node)),
             ),
-            Some(SettledOperation::Announce {
+            Some(SettledEphemeral::Announce {
                 checkout_id,
                 path,
             }) if checkout_id == "src" && path == p("/src")
@@ -2326,7 +2333,7 @@ mod tests {
         assert!(!reg.has_subtree_rename_or_delete("src", &p("/src")));
         reg.assert_invariants();
 
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -2339,7 +2346,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
         )
         else {
-            panic!("expected SettledOperation::Delete for 30");
+            panic!("expected SettledDurable::Delete for 30");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d/sub"));
@@ -2358,7 +2365,7 @@ mod tests {
             retry_basis.clone(),
         );
         reg.assert_invariants();
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -2371,7 +2378,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
         )
         else {
-            panic!("expected SettledOperation::Delete for 31");
+            panic!("expected SettledDurable::Delete for 31");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d"));
@@ -2379,7 +2386,7 @@ mod tests {
         assert_eq!(dir_basis, Some(basis.clone()));
         // Still locked while TransferId(32) remains!
         assert!(reg.is_blocked("src", &p("/src/d/other"), LockKind::Point));
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -2392,7 +2399,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
         )
         else {
-            panic!("expected SettledOperation::Delete for 32");
+            panic!("expected SettledDurable::Delete for 32");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d/sub"));
@@ -2409,7 +2416,7 @@ mod tests {
             retry_basis.clone(),
         );
         assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/child")));
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -2422,7 +2429,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
         )
         else {
-            panic!("expected SettledOperation::Delete for 33");
+            panic!("expected SettledDurable::Delete for 33");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d"));
@@ -2514,7 +2521,7 @@ mod tests {
                 &p("/src/f.txt"),
                 &TransferOutcome::Failed(TransferFailure::MissingHash),
             ),
-            Some(SettledOperation::Inbound {
+            Some(SettledEphemeral::Inbound {
                 checkout_id,
                 path,
             }) if checkout_id == "src" && path == p("/src/f.txt")
@@ -2540,7 +2547,7 @@ mod tests {
                 &p("/src/r1.txt"),
                 &TransferOutcome::Accepted(Some(rec1_node)),
             ),
-            Some(SettledOperation::RecoveryPush {
+            Some(SettledEphemeral::RecoveryPush {
                 checkout_id,
                 epoch_id,
                 path,
@@ -2712,7 +2719,7 @@ mod tests {
             for (tid, path) in transfer_ids {
                 assert!(matches!(
                     settle_ephemeral(&mut state, tid, "src", &path, &TransferOutcome::Accepted(Some(node))),
-                    Some(SettledOperation::Announce { .. })
+                    Some(SettledEphemeral::Announce { .. })
                 ));
             }
 

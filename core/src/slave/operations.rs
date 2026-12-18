@@ -748,20 +748,6 @@ impl Drop for DurableSettlementGuard<'_> {
     }
 }
 
-/// Outcome returned by the caller's settlement closure in
-/// [`OperationRegistry::settle_transfer_scoped`].
-pub(super) enum SettlementCommit<T> {
-    /// Ephemeral transfer (already finalized before closure ran): no
-    /// durable disposition needed.
-    Ephemeral(T),
-    /// Durable transfer (`Delete`/`Rename`): finalize the `Settling`
-    /// transfer with `disposition` before returning `value`.
-    Durable {
-        disposition: ReleaseDisposition,
-        value: T,
-    },
-}
-
 /// Explicit journal-scheduler disposition required whenever releasing a claim
 /// that may own durable `PENDING_OUTBOUND` operations (`ClaimOp::Delete` or
 /// `ClaimOp::Rename`).
@@ -1015,7 +1001,7 @@ impl ReleasedWork {
 }
 
 #[derive(Debug)]
-pub(super) enum SettledOperation {
+pub(super) enum SettledEphemeral {
     Inbound {
         checkout_id: String,
         path: CanonicalPath,
@@ -1023,19 +1009,6 @@ pub(super) enum SettledOperation {
     Announce {
         checkout_id: String,
         path: CanonicalPath,
-    },
-    Delete {
-        checkout_id: String,
-        path: CanonicalPath,
-        op_id: OperationId,
-        dir_basis: Option<DirCasBasis>,
-    },
-    Rename {
-        checkout_id: String,
-        op_id: OperationId,
-        from: CanonicalPath,
-        to: CanonicalPath,
-        from_dir: Option<(DirCasBasis, FileMetadata)>,
     },
     RecoveryPush {
         checkout_id: String,
@@ -1049,6 +1022,28 @@ pub(super) enum SettledOperation {
         epoch_id: EpochId,
         path: CanonicalPath,
     },
+}
+
+#[derive(Debug)]
+pub(super) enum SettledDurable {
+    Delete {
+        checkout_id: String,
+        path: CanonicalPath,
+        op_id: OperationId,
+        dir_basis: Option<DirCasBasis>,
+    },
+    Rename {
+        checkout_id: String,
+        op_id: OperationId,
+        from: CanonicalPath,
+        to: CanonicalPath,
+        from_dir: Option<(DirCasBasis, FileMetadata)>,
+    },
+}
+
+enum BegunSettlement {
+    Ephemeral(SettledEphemeral),
+    Durable(Box<SettledDurable>, PendingDurableSettlement),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2586,54 +2581,43 @@ impl OperationRegistry {
     }
 
     /// Scoped transfer settlement: matches `(id, checkout_id, path, outcome)`
-    /// against an `InFlight` transfer, immediately removes ephemeral claims or
-    /// transitions durable claims from `InFlight -> Settling`, invokes `f`,
-    /// and for durable transfers ALWAYS finalizes `Settling` (applying the
-    /// returned `ReleaseDisposition` on `Ok`, or `ReleaseDisposition::Requeue`
-    /// on `Err` or unwind).
-    ///
-    /// Because `Settling` transitions are strictly scoped to this call, no
-    /// settlement token can escape, a `Settling` transfer cannot be settled
-    /// twice, and an error can never strand a durable claim in release or
-    /// debug builds.
+    /// against an `InFlight` transfer, statically separating ephemeral and
+    /// durable settlement callbacks:
+    /// - Ephemeral transfers (`Inbound`, `Announce`, `RecoveryPush`,
+    ///   `RecoveryDelete`) are removed immediately and passed to `on_ephemeral`.
+    /// - Durable transfers (`Delete`, `Rename`) transition `InFlight -> Settling`
+    ///   and are passed to `on_durable`, which MUST return a
+    ///   [`ReleaseDisposition`] at compile time (and is guarded by
+    ///   [`DurableSettlementGuard`] so errors or unwinds always requeue).
     pub(super) fn settle_transfer_scoped<T, E>(
         &mut self,
         id: TransferId,
         checkout_id: &str,
         path: &CanonicalPath,
         outcome: &TransferOutcome,
-        f: impl FnOnce(SettledOperation) -> Result<SettlementCommit<T>, E>,
+        on_ephemeral: impl FnOnce(SettledEphemeral) -> Result<T, E>,
+        on_durable: impl FnOnce(SettledDurable) -> Result<(ReleaseDisposition, T), E>,
     ) -> Result<Option<T>, E> {
-        let Some((settled, pending_durable)) =
-            self.begin_transfer_settlement(id, checkout_id, path, outcome)
-        else {
+        let Some(begun) = self.begin_transfer_settlement(id, checkout_id, path, outcome) else {
             return Ok(None);
         };
-        let guard = DurableSettlementGuard {
-            registry: self,
-            pending: pending_durable,
-        };
-        match f(settled) {
-            Ok(SettlementCommit::Ephemeral(value)) => {
-                debug_assert!(
-                    guard.pending.is_none(),
-                    "durable transfer {id:?} returned SettlementCommit::Ephemeral instead of Durable"
-                );
-                // If a durable transfer ever returned `Ephemeral` in release
-                // builds, dropping `guard` fails safe by requeuing it.
-                Ok(Some(value))
-            }
-            Ok(SettlementCommit::Durable { disposition, value }) => {
-                debug_assert!(
-                    guard.pending.is_some(),
-                    "ephemeral transfer {id:?} returned SettlementCommit::Durable instead of Ephemeral"
-                );
-                guard.finish(disposition);
-                Ok(Some(value))
-            }
-            Err(err) => {
-                drop(guard);
-                Err(err)
+        match begun {
+            BegunSettlement::Ephemeral(settled) => on_ephemeral(settled).map(Some),
+            BegunSettlement::Durable(settled, pending) => {
+                let guard = DurableSettlementGuard {
+                    registry: self,
+                    pending: Some(pending),
+                };
+                match on_durable(*settled) {
+                    Ok((disposition, value)) => {
+                        guard.finish(disposition);
+                        Ok(Some(value))
+                    }
+                    Err(err) => {
+                        drop(guard);
+                        Err(err)
+                    }
+                }
             }
         }
     }
@@ -2644,7 +2628,7 @@ impl OperationRegistry {
         checkout_id: &str,
         path: &CanonicalPath,
         outcome: &TransferOutcome,
-    ) -> Option<(SettledOperation, Option<PendingDurableSettlement>)> {
+    ) -> Option<BegunSettlement> {
         if id.is_none() {
             return None;
         }
@@ -2670,13 +2654,10 @@ impl OperationRegistry {
                         ..
                     })
                 ));
-                Some((
-                    SettledOperation::Inbound {
-                        checkout_id: entry.checkout_id,
-                        path: entry.path,
-                    },
-                    None,
-                ))
+                Some(BegunSettlement::Ephemeral(SettledEphemeral::Inbound {
+                    checkout_id: entry.checkout_id,
+                    path: entry.path,
+                }))
             }
             ClaimOp::Delete { remaining, .. } => {
                 let (entry_path, op_id, dir_basis) = remaining.get(&id).expect("checked").clone();
@@ -2690,14 +2671,14 @@ impl OperationRegistry {
                     op_id,
                     kind: DurableTokenKind::Delete,
                 };
-                Some((
-                    SettledOperation::Delete {
+                Some(BegunSettlement::Durable(
+                    Box::new(SettledDurable::Delete {
                         checkout_id: rec_ck,
                         path: entry_path,
                         op_id,
                         dir_basis,
-                    },
-                    Some(pending),
+                    }),
+                    pending,
                 ))
             }
             ClaimOp::Rename {
@@ -2721,15 +2702,15 @@ impl OperationRegistry {
                     op_id,
                     kind: DurableTokenKind::Rename,
                 };
-                Some((
-                    SettledOperation::Rename {
+                Some(BegunSettlement::Durable(
+                    Box::new(SettledDurable::Rename {
                         checkout_id: rec_ck,
                         op_id,
                         from,
                         to,
                         from_dir,
-                    },
-                    Some(pending),
+                    }),
+                    pending,
                 ))
             }
             ClaimOp::Announce { .. }
@@ -2737,19 +2718,19 @@ impl OperationRegistry {
             | ClaimOp::RecoveryDelete { .. } => {
                 let released = self.release_raw_ephemeral(claim_id)?;
                 let settled = match released.op {
-                    ClaimOp::Announce { path, .. } => SettledOperation::Announce {
+                    ClaimOp::Announce { path, .. } => SettledEphemeral::Announce {
                         checkout_id: released.checkout_id,
                         path,
                     },
                     ClaimOp::RecoveryPush { epoch_id, path, .. } => {
-                        SettledOperation::RecoveryPush {
+                        SettledEphemeral::RecoveryPush {
                             checkout_id: released.checkout_id,
                             epoch_id,
                             path,
                         }
                     }
                     ClaimOp::RecoveryDelete { epoch_id, path, .. } => {
-                        SettledOperation::RecoveryDelete {
+                        SettledEphemeral::RecoveryDelete {
                             checkout_id: released.checkout_id,
                             epoch_id,
                             path,
@@ -2757,7 +2738,7 @@ impl OperationRegistry {
                     }
                     _ => unreachable!("checked variant"),
                 };
-                Some((settled, None))
+                Some(BegunSettlement::Ephemeral(settled))
             }
             ClaimOp::Hashing { .. }
             | ClaimOp::Staged { .. }
@@ -3253,10 +3234,15 @@ mod tests {
         checkout_id: &str,
         path: &CanonicalPath,
         outcome: &TransferOutcome,
-    ) -> Option<SettledOperation> {
-        reg.settle_transfer_scoped::<_, ()>(id, checkout_id, path, outcome, |op| {
-            Ok(SettlementCommit::Ephemeral(op))
-        })
+    ) -> Option<SettledEphemeral> {
+        reg.settle_transfer_scoped::<_, ()>(
+            id,
+            checkout_id,
+            path,
+            outcome,
+            Ok,
+            |op| panic!("expected ephemeral transfer, got durable {op:?}"),
+        )
         .unwrap()
     }
 
@@ -3267,13 +3253,15 @@ mod tests {
         path: &CanonicalPath,
         outcome: &TransferOutcome,
         disposition: ReleaseDisposition,
-    ) -> Option<SettledOperation> {
-        reg.settle_transfer_scoped::<_, ()>(id, checkout_id, path, outcome, |op| {
-            Ok(SettlementCommit::Durable {
-                disposition,
-                value: op,
-            })
-        })
+    ) -> Option<SettledDurable> {
+        reg.settle_transfer_scoped::<_, ()>(
+            id,
+            checkout_id,
+            path,
+            outcome,
+            |op| panic!("expected durable transfer, got ephemeral {op:?}"),
+            |op| Ok((disposition, op)),
+        )
         .unwrap()
     }
 
@@ -3324,7 +3312,7 @@ mod tests {
                 &p("/src/a.txt"),
                 &TransferOutcome::Accepted(Some(expected)),
             ),
-            Some(SettledOperation::Announce {
+            Some(SettledEphemeral::Announce {
                 checkout_id,
                 path,
             }) if checkout_id == "src" && path == p("/src/a.txt")
@@ -3348,7 +3336,7 @@ mod tests {
             );
             assert!(matches!(
                 settle_ephemeral(&mut reg, tid, "src", &p("/src/a.txt"), &outcome),
-                Some(SettledOperation::Announce {
+                Some(SettledEphemeral::Announce {
                     checkout_id,
                     path,
                 }) if checkout_id == "src" && path == p("/src/a.txt")
@@ -3396,7 +3384,7 @@ mod tests {
             assert!(reg.contains_transfer(del_dir));
             assert!(reg.is_blocked("src", &p("/src/d/new"), LockKind::Point));
         }
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -3410,7 +3398,7 @@ mod tests {
             ReleaseDisposition::Settled,
         )
         else {
-            panic!("expected SettledOperation::Delete for del_child");
+            panic!("expected SettledDurable::Delete for del_child");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d/child"));
@@ -3431,7 +3419,7 @@ mod tests {
             .is_none()
         );
         reg.assert_invariants();
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -3445,7 +3433,7 @@ mod tests {
             ReleaseDisposition::Settled,
         )
         else {
-            panic!("expected SettledOperation::Delete for del_dir");
+            panic!("expected SettledDurable::Delete for del_dir");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d"));
@@ -3463,7 +3451,7 @@ mod tests {
                 p("/src/d"),
                 HashMap::from([(tid, (p("/src/d"), op_del_dir, None))]),
             );
-            let Some(SettledOperation::Delete {
+            let Some(SettledDurable::Delete {
                 checkout_id,
                 path,
                 op_id,
@@ -3477,7 +3465,7 @@ mod tests {
                 ReleaseDisposition::Settled,
             )
             else {
-                panic!("expected SettledOperation::Delete");
+                panic!("expected SettledDurable::Delete");
             };
             assert_eq!(checkout_id, "src");
             assert_eq!(path, p("/src/d"));
@@ -3528,7 +3516,7 @@ mod tests {
             assert!(reg.is_blocked("src", &p("/src/from"), LockKind::Point));
             assert!(reg.is_blocked("src", &p("/src/to"), LockKind::Point));
         }
-        let Some(SettledOperation::Rename {
+        let Some(SettledDurable::Rename {
             checkout_id,
             op_id,
             from,
@@ -3543,7 +3531,7 @@ mod tests {
             ReleaseDisposition::Settled,
         )
         else {
-            panic!("expected SettledOperation::Rename");
+            panic!("expected SettledDurable::Rename");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(op_id, op_ren);
@@ -3568,7 +3556,7 @@ mod tests {
                 expected,
                 None,
             );
-            let Some(SettledOperation::Rename {
+            let Some(SettledDurable::Rename {
                 checkout_id,
                 op_id,
                 from,
@@ -3583,7 +3571,7 @@ mod tests {
                 ReleaseDisposition::Settled,
             )
             else {
-                panic!("expected SettledOperation::Rename");
+                panic!("expected SettledDurable::Rename");
             };
             assert_eq!(checkout_id, "src");
             assert_eq!(op_id, op_ren);
@@ -3620,7 +3608,7 @@ mod tests {
                 &p("/src/rp.txt"),
                 &TransferOutcome::Accepted(Some(expected)),
             ),
-            Some(SettledOperation::RecoveryPush {
+            Some(SettledEphemeral::RecoveryPush {
                 checkout_id,
                 epoch_id,
                 path,
@@ -3639,7 +3627,7 @@ mod tests {
                 &p("/src/rp.txt"),
                 &TransferOutcome::Failed(TransferFailure::MissingHash),
             ),
-            Some(SettledOperation::RecoveryPush {
+            Some(SettledEphemeral::RecoveryPush {
                 checkout_id,
                 epoch_id,
                 path,
@@ -3680,7 +3668,7 @@ mod tests {
                 &p("/src/rd.txt"),
                 &TransferOutcome::Accepted(None),
             ),
-            Some(SettledOperation::RecoveryDelete {
+            Some(SettledEphemeral::RecoveryDelete {
                 checkout_id,
                 epoch_id,
                 path,
@@ -3699,7 +3687,7 @@ mod tests {
                 &p("/src/rd.txt"),
                 &TransferOutcome::Failed(TransferFailure::DirNotEmpty),
             ),
-            Some(SettledOperation::RecoveryDelete {
+            Some(SettledEphemeral::RecoveryDelete {
                 checkout_id,
                 epoch_id,
                 path,
@@ -3741,7 +3729,7 @@ mod tests {
                 &p("/src/in.txt"),
                 &TransferOutcome::Failed(TransferFailure::MissingHash),
             ),
-            Some(SettledOperation::Inbound {
+            Some(SettledEphemeral::Inbound {
                 checkout_id,
                 path,
             }) if checkout_id == "src" && path == p("/src/in.txt")
@@ -3868,7 +3856,7 @@ mod tests {
 
         // Settle child `TransferId(10)` (rejected on Master) while parent `TransferId(11)`
         // stays in-flight on the same covering `ClaimOp::Delete`.
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -3882,7 +3870,7 @@ mod tests {
             ReleaseDisposition::Settled,
         )
         else {
-            panic!("expected SettledOperation::Delete");
+            panic!("expected SettledDurable::Delete");
         };
         assert_eq!(checkout_id, "src");
         assert_eq!(path, p("/src/d/sub"));
@@ -3938,7 +3926,7 @@ mod tests {
             .is_none(),
             "rolled-back retry transfer must no longer settle"
         );
-        let Some(SettledOperation::Delete {
+        let Some(SettledDurable::Delete {
             checkout_id,
             path,
             op_id,
@@ -4646,10 +4634,11 @@ mod tests {
             "src",
             &p("/src/f.txt"),
             &TransferOutcome::Accepted(None),
+            |op| panic!("expected durable Delete, got ephemeral {op:?}"),
             |settled| {
                 assert!(matches!(
                     settled,
-                    SettledOperation::Delete { op_id, .. } if op_id == op_del
+                    SettledDurable::Delete { op_id, .. } if op_id == op_del
                 ));
                 Err("simulated-db-error")
             },
@@ -4681,10 +4670,11 @@ mod tests {
             "src",
             &p("/src/b"),
             &TransferOutcome::Accepted(Some(node)),
+            |op| panic!("expected durable Rename, got ephemeral {op:?}"),
             |settled| {
                 assert!(matches!(
                     settled,
-                    SettledOperation::Rename { op_id, .. } if op_id == op_ren
+                    SettledDurable::Rename { op_id, .. } if op_id == op_ren
                 ));
                 Err("simulated-fs-error")
             },
@@ -4722,7 +4712,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
             ReleaseDisposition::Settled,
         );
-        assert!(matches!(settled1, Some(SettledOperation::Delete { .. })));
+        assert!(matches!(settled1, Some(SettledDurable::Delete { .. })));
         assert!(!reg.contains_transfer(TransferId(401)));
         assert!(
             reg.contains_transfer(TransferId(402)),
@@ -4744,7 +4734,7 @@ mod tests {
             &TransferOutcome::Accepted(None),
             ReleaseDisposition::Requeue,
         );
-        assert!(matches!(settled2, Some(SettledOperation::Delete { .. })));
+        assert!(matches!(settled2, Some(SettledDurable::Delete { .. })));
         assert!(reg.is_empty());
         assert!(!reg.is_blocked("src", &p("/src/dir"), LockKind::Point));
         assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op2])));
@@ -4768,7 +4758,7 @@ mod tests {
         );
         reg.assert_invariants();
 
-        let Some((SettledOperation::Delete { .. }, Some(del_pending))) =
+        let Some(BegunSettlement::Durable(del_settled, del_pending)) =
             reg.begin_transfer_settlement(
                 del_tid,
                 "src",
@@ -4778,6 +4768,7 @@ mod tests {
         else {
             panic!("expected first Delete begin_transfer_settlement to succeed");
         };
+        assert!(matches!(*del_settled, SettledDurable::Delete { .. }));
         assert!(matches!(
             reg.transfer_to_claim.get(&del_tid),
             Some(TransferState::Settling(_))
@@ -4794,7 +4785,8 @@ mod tests {
                 "src",
                 &p("/src/del.txt"),
                 &TransferOutcome::Accepted(None),
-                |_| panic!("closure must not run for a Settling Delete transfer"),
+                |_| panic!("ephemeral closure must not run for a Settling Delete transfer"),
+                |_| panic!("durable closure must not run for a Settling Delete transfer"),
             )
             .unwrap();
         assert!(
@@ -4822,7 +4814,7 @@ mod tests {
         );
         reg.assert_invariants();
 
-        let Some((SettledOperation::Rename { .. }, Some(ren_pending))) =
+        let Some(BegunSettlement::Durable(ren_settled, ren_pending)) =
             reg.begin_transfer_settlement(
                 ren_tid,
                 "src",
@@ -4832,6 +4824,7 @@ mod tests {
         else {
             panic!("expected first Rename begin_transfer_settlement to succeed");
         };
+        assert!(matches!(*ren_settled, SettledDurable::Rename { .. }));
         assert!(matches!(
             reg.transfer_to_claim.get(&ren_tid),
             Some(TransferState::Settling(_))
@@ -4846,7 +4839,8 @@ mod tests {
                 "src",
                 &p("/src/new.txt"),
                 &TransferOutcome::Accepted(Some(expected)),
-                |_| panic!("closure must not run for a Settling Rename transfer"),
+                |_| panic!("ephemeral closure must not run for a Settling Rename transfer"),
+                |_| panic!("durable closure must not run for a Settling Rename transfer"),
             )
             .unwrap();
         assert!(
