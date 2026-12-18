@@ -1,24 +1,26 @@
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr};
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use crate::meta::{self, EntryKind, FileMetadata, VerifiedMetadata};
-use crate::path::CanonicalPath;
+use crate::path::{CanonicalPath, canonical_to_host};
 
 use super::displacement::{
     DisplacedDisposition, DisplacedEntry, move_to_displaced_with_record,
 };
 use super::filesystem::{
-    StableObservation, WidenParentGuard, apply_mode_and_mtime, cleanup_empty_parents, dir_is_empty,
-    exchange_with_dir_widen, is_exists_err, is_not_empty_err, kind_from_metadata, mtime_ns_from_md,
-    observe_path_once_stable, open_dir_nofollow, read_dir_names_fd,
-    rename_noreplace_with_dir_widen, restore_entry_meta, sync_dir, sync_parent, widen_parent,
+    MutationParent, StableObservation, WidenParentGuard, apply_mode_and_mtime_at,
+    apply_mode_and_mtime_fd, chmod_child_nofollow, cleanup_empty_parents_at, dir_is_empty,
+    dir_is_empty_at, exchange_at_with_dir_widen, is_exists_err, is_not_empty_err,
+    kind_from_metadata, mtime_ns_from_md, observe_at_once_stable, observe_path_once_stable,
+    open_child_dir_nofollow, open_parent_for_mutation, read_dir_names_fd,
+    rename_noreplace_at_with_dir_widen, restore_entry_meta_at, sync_dir_fd,
 };
-use super::recovery::{TargetSlotState, is_obstructed_ancestor_io, probe_target_slot};
+use super::recovery::{TargetSlotStateAt, is_obstructed_ancestor_io, probe_target_slot_at};
 use super::{ExpectedEntry, RollbackError, apply_err_into_io};
 
 /// Captured inode + content/metadata identity of a live entry installed or
@@ -69,6 +71,326 @@ impl TargetIdentity {
     /// `size` / `mtime_ns` for symlinks, and permission bits (`mode & 0o7777`)
     /// for directories (while allowing directory `mtime_ns` changes caused by
     /// child entries).
+    pub(super) fn matches_live_stat_entry(&self, st: &meta::EntryStat) -> bool {
+        if !self.matches_inode_entry(st) {
+            return false;
+        }
+        match (self.kind, &self.expected) {
+            (EntryKind::File, Some(ExpectedEntry::Exact(FileMetadata::File(exp)))) => {
+                st.len() == exp.size()
+                    && st.mtime_ns() == exp.mtime_ns()
+                    && (st.mode() & 0o7777) == (exp.mode() & 0o7777)
+            }
+            (EntryKind::Symlink, Some(ExpectedEntry::Exact(FileMetadata::Symlink(exp)))) => {
+                st.len() == exp.size() && st.mtime_ns() == exp.mtime_ns()
+            }
+            (EntryKind::Dir, Some(ExpectedEntry::Dir { mode })) => {
+                (st.mode() & 0o7777) == (*mode & 0o7777)
+            }
+            (_, Some(_)) => false,
+            (_, None) => true,
+        }
+    }
+
+    pub(super) fn verify_live_for_commit_at(
+        &self,
+        parent_fd: RawFd,
+        leaf: &CStr,
+        display_path: &Path,
+        st: &meta::EntryStat,
+    ) -> io::Result<bool> {
+        if !self.matches_live_stat_entry(st) {
+            return Ok(false);
+        }
+        if self.kind == EntryKind::Dir {
+            return Ok(true);
+        }
+        let change_indicator_changed = self
+            .ctime
+            .is_none_or(|c| c != (st.ctime(), st.ctime_nsec()))
+            || self.nlink.is_none_or(|n| n != st.nlink());
+        let racy_small_file = self.kind == EntryKind::File
+            && st.len() <= meta::COARSE_CTIME_REVERIFY_MAX_LEN
+            && self.ctime_racy;
+        let racy_delayed_large_file = self.kind == EntryKind::File
+            && st.len() > meta::COARSE_CTIME_REVERIFY_MAX_LEN
+            && self.ctime_racy
+            && self
+                .ctime
+                .is_none_or(|c| meta::coarse_tick_passed(c.0, c.1));
+        let racy_symlink = self.kind == EntryKind::Symlink && self.ctime_racy;
+        if change_indicator_changed
+            || racy_small_file
+            || racy_delayed_large_file
+            || racy_symlink
+        {
+            return self.matches_entry_verified_at(parent_fd, leaf, display_path, None, false);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn from_entry_stat_and_expected(
+        st: &meta::EntryStat,
+        expected: Option<ExpectedEntry>,
+    ) -> io::Result<Self> {
+        Self::from_entry_stat_and_expected_with_racy(st, expected, false)
+    }
+
+    pub(super) fn from_entry_stat_and_expected_with_racy(
+        st: &meta::EntryStat,
+        expected: Option<ExpectedEntry>,
+        before_racy: bool,
+    ) -> io::Result<Self> {
+        let kind = st
+            .kind()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unsupported entry kind"))?;
+        let ctime = (st.ctime(), st.ctime_nsec());
+        Ok(Self {
+            dev: st.dev(),
+            ino: st.ino(),
+            kind,
+            expected,
+            ctime: Some(ctime),
+            nlink: Some(st.nlink()),
+            ctime_racy: before_racy || meta::is_ctime_racy(ctime.0, ctime.1),
+        })
+    }
+
+    pub(super) fn of_dir_fd(fd: RawFd) -> io::Result<Self> {
+        let st = meta::fstat_fd(fd)?;
+        if !st.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected directory for TargetIdentity::of_dir_fd",
+            ));
+        }
+        Self::from_entry_stat_and_expected(&st, Some(ExpectedEntry::Dir { mode: st.mode() }))
+    }
+
+    pub(super) fn of_dir_at(parent_fd: RawFd, leaf: &CStr) -> io::Result<Self> {
+        let st = meta::fstatat_nofollow(parent_fd, leaf)?;
+        if !st.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected directory for TargetIdentity::of_dir_at",
+            ));
+        }
+        Self::from_entry_stat_and_expected(&st, Some(ExpectedEntry::Dir { mode: st.mode() }))
+    }
+
+    pub(super) fn for_staged_at(
+        dir_fd: RawFd,
+        name: &CStr,
+        meta: &FileMetadata,
+    ) -> io::Result<(Self, FileMetadata)> {
+        let st = meta::fstatat_nofollow(dir_fd, name)?;
+        let kind = st
+            .kind()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unsupported entry kind"))?;
+        let (expected, actual_meta) = match *meta {
+            FileMetadata::File(file) => {
+                let actual =
+                    FileMetadata::file(st.len(), st.mtime_ns(), st.mode(), file.content_hash());
+                (ExpectedEntry::Exact(actual.clone()), actual)
+            }
+            FileMetadata::Symlink(sym) => {
+                let actual = sym.with_mtime(st.mtime_ns()).into_file_metadata();
+                (ExpectedEntry::Exact(actual.clone()), actual)
+            }
+            FileMetadata::Dir(_) => (ExpectedEntry::Dir { mode: st.mode() }, meta.clone()),
+        };
+        let ctime = (st.ctime(), st.ctime_nsec());
+        Ok((
+            Self {
+                dev: st.dev(),
+                ino: st.ino(),
+                kind,
+                expected: Some(expected),
+                ctime: Some(ctime),
+                nlink: Some(st.nlink()),
+                ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
+            },
+            actual_meta,
+        ))
+    }
+
+    pub(super) fn of_entry_verified_at(
+        parent_fd: RawFd,
+        leaf: &CStr,
+        display_path: &Path,
+    ) -> io::Result<Self> {
+        let st = meta::fstatat_nofollow(parent_fd, leaf)?;
+        let kind = st
+            .kind()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unsupported entry kind"))?;
+        let ctime = (st.ctime(), st.ctime_nsec());
+        let before_racy = meta::is_ctime_racy(ctime.0, ctime.1);
+        let expected = if kind == EntryKind::Dir {
+            Some(ExpectedEntry::Dir { mode: st.mode() })
+        } else {
+            match observe_at_once_stable(parent_fd, leaf, display_path)? {
+                StableObservation::Present(v) => Some(ExpectedEntry::from_meta(v.as_meta())),
+                StableObservation::Absent
+                | StableObservation::Unreadable
+                | StableObservation::ConcurrentlyMutated => None,
+            }
+        };
+        Ok(Self {
+            dev: st.dev(),
+            ino: st.ino(),
+            kind,
+            expected,
+            ctime: Some(ctime),
+            nlink: Some(st.nlink()),
+            ctime_racy: before_racy,
+        })
+    }
+
+    pub(super) fn refresh_after_install_at(
+        &mut self,
+        root: &meta::RootHandle,
+        target_rel: &CanonicalPath,
+    ) {
+        let st = if target_rel.is_root() {
+            match meta::fstat_fd(root.as_raw_fd()) {
+                Ok(st) => st,
+                Err(_) => return,
+            }
+        } else {
+            match root.open_parent_confined(target_rel) {
+                Ok(meta::RootedParent::Entry { parent_fd, leaf }) => {
+                    match meta::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                        Ok(st) => st,
+                        Err(_) => return,
+                    }
+                }
+                _ => return,
+            }
+        };
+        if !self.matches_inode_entry(&st) {
+            return;
+        }
+        if self.kind == EntryKind::Dir {
+            self.expected = Some(ExpectedEntry::Dir { mode: st.mode() });
+        } else if !self.matches_live_stat_entry(&st) {
+            return;
+        }
+        let ctime = (st.ctime(), st.ctime_nsec());
+        self.ctime = Some(ctime);
+        self.nlink = Some(st.nlink());
+        self.ctime_racy = self.ctime_racy || meta::is_ctime_racy(ctime.0, ctime.1);
+    }
+
+    pub(super) fn refresh_after_meta_update_at(
+        &mut self,
+        root: &meta::RootHandle,
+        target_rel: &CanonicalPath,
+        new_meta: &FileMetadata,
+    ) -> io::Result<()> {
+        let st = if target_rel.is_root() {
+            meta::fstat_fd(root.as_raw_fd())?
+        } else {
+            match root.open_parent_confined(target_rel)? {
+                meta::RootedParent::Entry { parent_fd, leaf } => {
+                    meta::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)?
+                }
+                _ => return Ok(()),
+            }
+        };
+        if !self.matches_inode_entry(&st) {
+            return Ok(());
+        }
+        self.expected = Some(match *new_meta {
+            FileMetadata::Dir(_) => ExpectedEntry::Dir { mode: st.mode() },
+            FileMetadata::File(file) => ExpectedEntry::Exact(FileMetadata::file(
+                file.size(),
+                st.mtime_ns(),
+                st.mode(),
+                file.content_hash(),
+            )),
+            FileMetadata::Symlink(sym) => {
+                ExpectedEntry::Exact(sym.with_mtime(st.mtime_ns()).into_file_metadata())
+            }
+        });
+        let ctime = (st.ctime(), st.ctime_nsec());
+        self.ctime = Some(ctime);
+        self.nlink = Some(st.nlink());
+        self.ctime_racy = self.ctime_racy || meta::is_ctime_racy(ctime.0, ctime.1);
+        Ok(())
+    }
+
+    fn matches_inode_entry(&self, st: &meta::EntryStat) -> bool {
+        st.dev() == self.dev && st.ino() == self.ino && st.kind() == Some(self.kind)
+    }
+
+    pub(super) fn matches_entry_verified_at(
+        &self,
+        parent_fd: RawFd,
+        leaf: &CStr,
+        display_path: &Path,
+        orig_dir_mode: Option<u32>,
+        require_empty_dir: bool,
+    ) -> io::Result<bool> {
+        let st = match meta::fstatat_nofollow(parent_fd, leaf) {
+            Ok(st) => st,
+            Err(err) if meta::is_absent_err(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if !self.matches_inode_entry(&st) {
+            return Ok(false);
+        }
+        if self.kind == EntryKind::Dir {
+            if require_empty_dir {
+                match dir_is_empty_at(parent_fd, leaf, display_path) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(err) => return Err(apply_err_into_io(err)),
+                }
+            }
+            if let Some(expected) = &self.expected {
+                let effective_mode = orig_dir_mode.unwrap_or_else(|| st.mode());
+                let verified = VerifiedMetadata::from_disk(FileMetadata::directory(
+                    st.mtime_ns(),
+                    effective_mode,
+                ));
+                return Ok(expected.matches(&verified));
+            }
+            return Ok(true);
+        }
+        let Some(expected) = &self.expected else {
+            return Ok(true);
+        };
+        if self.kind == EntryKind::File && (st.mode() & 0o400) == 0 {
+            let orig_mode = st.mode();
+            let widened = (orig_mode & 0o7777) | 0o400;
+            chmod_child_nofollow(parent_fd, leaf, widened, display_path)
+                .map_err(apply_err_into_io)?;
+            let obs_res = observe_at_once_stable(parent_fd, leaf, display_path);
+            let _ = chmod_child_nofollow(parent_fd, leaf, orig_mode, display_path);
+            return Ok(match obs_res? {
+                StableObservation::Present(v) => match v.as_meta() {
+                    FileMetadata::File(file) => {
+                        let restored = VerifiedMetadata::from_disk(
+                            file.with_mode(orig_mode).into_file_metadata(),
+                        );
+                        expected.matches(&restored)
+                    }
+                    _ => false,
+                },
+                StableObservation::Absent
+                | StableObservation::Unreadable
+                | StableObservation::ConcurrentlyMutated => false,
+            });
+        }
+        Ok(match observe_at_once_stable(parent_fd, leaf, display_path)? {
+            StableObservation::Present(v) => expected.matches(&v),
+            StableObservation::Absent
+            | StableObservation::Unreadable
+            | StableObservation::ConcurrentlyMutated => false,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn matches_live_stat(&self, md: &fs::Metadata) -> bool {
         if !self.matches_inode(md) {
             return false;
@@ -102,6 +424,7 @@ impl TargetIdentity {
     ///   delayed large regular file (`> COARSE_CTIME_REVERIFY_MAX_LEN` once
     ///   [`meta::coarse_tick_passed`] is true), or a symlink had a racy `ctime`
     ///   at observation/install time.
+    #[cfg(test)]
     pub(super) fn verify_live_for_commit(
         &self,
         path: &Path,
@@ -145,6 +468,7 @@ impl TargetIdentity {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn from_metadata_and_expected(
         md: &fs::Metadata,
         expected: Option<ExpectedEntry>,
@@ -152,6 +476,7 @@ impl TargetIdentity {
         Self::from_metadata_and_expected_with_racy(md, expected, false)
     }
 
+    #[cfg(test)]
     pub(super) fn from_metadata_and_expected_with_racy(
         md: &fs::Metadata,
         expected: Option<ExpectedEntry>,
@@ -169,66 +494,7 @@ impl TargetIdentity {
         })
     }
 
-    pub(super) fn of_dir(path: &Path) -> io::Result<Self> {
-        let md = fs::symlink_metadata(path)?;
-        if !md.file_type().is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected directory for TargetIdentity::of_dir",
-            ));
-        }
-        let ctime = (md.ctime(), md.ctime_nsec());
-        Ok(Self {
-            dev: md.dev(),
-            ino: md.ino(),
-            kind: EntryKind::Dir,
-            expected: Some(ExpectedEntry::Dir { mode: md.mode() }),
-            ctime: Some(ctime),
-            nlink: Some(md.nlink()),
-            ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
-        })
-    }
-
-    /// Capture `(TargetIdentity, actual_staged_meta)` for a freshly staged
-    /// entry. For files and symlinks, reads the actual kernel-stored `mtime_ns`
-    /// and `mode` while reusing the already-verified `content_hash`. For
-    /// directories, `actual_staged_meta` carries the intended target metadata
-    /// while `TargetIdentity.expected` starts at the staged directory's mode
-    /// (updated after `apply_mode_and_mtime` via [`Self::refresh_after_install`]).
-    pub(super) fn for_staged(path: &Path, meta: &FileMetadata) -> io::Result<(Self, FileMetadata)> {
-        let md = fs::symlink_metadata(path)?;
-        let kind = kind_from_metadata(&md)?;
-        let (expected, actual_meta) = match *meta {
-            FileMetadata::File(file) => {
-                let actual = FileMetadata::file(
-                    md.len(),
-                    mtime_ns_from_md(&md),
-                    md.mode(),
-                    file.content_hash(),
-                );
-                (ExpectedEntry::Exact(actual.clone()), actual)
-            }
-            FileMetadata::Symlink(sym) => {
-                let actual = sym.with_mtime(mtime_ns_from_md(&md)).into_file_metadata();
-                (ExpectedEntry::Exact(actual.clone()), actual)
-            }
-            FileMetadata::Dir(_) => (ExpectedEntry::Dir { mode: md.mode() }, meta.clone()),
-        };
-        let ctime = (md.ctime(), md.ctime_nsec());
-        Ok((
-            Self {
-                dev: md.dev(),
-                ino: md.ino(),
-                kind,
-                expected: Some(expected),
-                ctime: Some(ctime),
-                nlink: Some(md.nlink()),
-                ctime_racy: meta::is_ctime_racy(ctime.0, ctime.1),
-            },
-            actual_meta,
-        ))
-    }
-
+    #[cfg(test)]
     pub(super) fn of_path_verified(path: &Path) -> io::Result<Self> {
         let md = fs::symlink_metadata(path)?;
         let kind = kind_from_metadata(&md)?;
@@ -255,11 +521,7 @@ impl TargetIdentity {
         })
     }
 
-    /// Refresh change-indicator fields (`ctime`, `nlink`, `ctime_racy`) and,
-    /// for directories, the kernel-applied mode right after the final install
-    /// step (`rename` / `exchange` / `apply_mode_and_mtime`). Never adopts a
-    /// concurrently replaced inode or a leaf whose `lstat` attributes already
-    /// diverged.
+    #[cfg(test)]
     pub(super) fn refresh_after_install(&mut self, target: &Path) {
         let Ok(md) = fs::symlink_metadata(target) else {
             return;
@@ -278,6 +540,7 @@ impl TargetIdentity {
         self.ctime_racy = self.ctime_racy || meta::is_ctime_racy(ctime.0, ctime.1);
     }
 
+    #[cfg(test)]
     pub(super) fn refresh_after_meta_update(
         &mut self,
         path: &Path,
@@ -380,12 +643,12 @@ impl TargetIdentity {
 pub(super) enum RollbackPlan {
     None,
     RemoveCreated {
-        root: PathBuf,
+        root: meta::RootHandle,
         target_rel: CanonicalPath,
         target: PathBuf,
         disposition: DisplacedDisposition,
         installed: TargetIdentity,
-        created_parents: Vec<PathBuf>,
+        created_parents: Vec<CanonicalPath>,
     },
     RestoreDisplaced {
         target_rel: CanonicalPath,
@@ -395,10 +658,10 @@ pub(super) enum RollbackPlan {
         installed: Option<TargetIdentity>,
     },
     RestoreRootChildren {
-        root: PathBuf,
+        root: meta::RootHandle,
     },
     RecreateEmptyDir {
-        root: PathBuf,
+        root: meta::RootHandle,
         target_rel: CanonicalPath,
         target: PathBuf,
         orig: FileMetadata,
@@ -408,21 +671,21 @@ pub(super) enum RollbackPlan {
         installed: Option<(TargetIdentity, DisplacedDisposition)>,
     },
     RestoreMeta {
-        root: PathBuf,
+        root: meta::RootHandle,
         target_rel: CanonicalPath,
         target: PathBuf,
         installed: TargetIdentity,
         orig: FileMetadata,
     },
     UndoRename {
-        root: PathBuf,
+        root: meta::RootHandle,
         from_rel: CanonicalPath,
         to_rel: CanonicalPath,
         from: PathBuf,
         to: PathBuf,
         installed_to: TargetIdentity,
         orig_from: Option<FileMetadata>,
-        created_parents: Vec<PathBuf>,
+        created_parents: Vec<CanonicalPath>,
     },
 }
 
@@ -501,11 +764,11 @@ pub(super) fn execute_rollback(
             installed,
         } => {
             if let Some((installed_id, disposition)) = installed {
-                match probe_target_slot(&root, &target_rel) {
-                    Ok(TargetSlotState::Occupied { .. }) => {}
+                match probe_target_slot_at(&root, &target_rel) {
+                    Ok(TargetSlotStateAt::Occupied { .. }) => {}
                     Ok(
-                        TargetSlotState::Absent { .. }
-                        | TargetSlotState::ObstructedAncestor { .. },
+                        TargetSlotStateAt::Absent { .. }
+                        | TargetSlotStateAt::ObstructedAncestor { .. },
                     ) => return Err(rollback_target_changed(target, None)),
                     Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
                 }
@@ -518,35 +781,48 @@ pub(super) fn execute_rollback(
                     Vec::new(),
                 )?;
             }
-            match probe_target_slot(&root, &target_rel) {
-                Ok(TargetSlotState::Absent {
+            match probe_target_slot_at(&root, &target_rel) {
+                Ok(TargetSlotStateAt::Absent {
                     missing_ancestors: false,
                     ..
                 }) => {}
                 Ok(
-                    TargetSlotState::ObstructedAncestor { .. }
-                    | TargetSlotState::Occupied { .. }
-                    | TargetSlotState::Absent {
+                    TargetSlotStateAt::ObstructedAncestor { .. }
+                    | TargetSlotStateAt::Occupied { .. }
+                    | TargetSlotStateAt::Absent {
                         missing_ancestors: true,
                         ..
                     },
                 ) => return Err(rollback_target_changed(target, None)),
                 Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
             }
-            let _widen = widen_parent(&target).ok().flatten();
-            match fs::create_dir(&target) {
-                Ok(()) => {
-                    let _ = apply_mode_and_mtime(&target, &orig);
-                    Ok(())
+            let (parent_fd, leaf) = match open_parent_for_mutation(&root, &target_rel) {
+                Ok(MutationParent::Entry { parent_fd, leaf }) => (parent_fd, leaf),
+                Ok(MutationParent::Missing | MutationParent::NonDirAncestor)
+                | Err(super::ApplyError::EscapesRoot) => {
+                    return Err(rollback_target_changed(target, None));
                 }
-                Err(err)
-                    if is_exists_err(&err)
-                        || is_obstructed_ancestor_io(&err)
-                        || meta::is_absent_err(&err) =>
+                Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
+            };
+            let parent_display = target
+                .parent()
+                .unwrap_or_else(|| root.display_root());
+            let _widen = WidenParentGuard::widen_fd(parent_fd.as_raw_fd(), parent_display)
+                .ok()
+                .flatten();
+            if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), leaf.as_ptr(), 0o755) } == 0 {
+                let _ = apply_mode_and_mtime_at(parent_fd.as_raw_fd(), &leaf, &target, &orig);
+                Ok(())
+            } else {
+                let err = io::Error::last_os_error();
+                if is_exists_err(&err)
+                    || is_obstructed_ancestor_io(&err)
+                    || meta::is_absent_err(&err)
                 {
                     Err(rollback_target_changed(target, None))
+                } else {
+                    Err(rollback_io(target, err, None))
                 }
-                Err(err) => Err(rollback_io(target, err, None)),
             }
         }
         RollbackPlan::RestoreMeta {
@@ -556,22 +832,39 @@ pub(super) fn execute_rollback(
             installed,
             orig,
         } => {
-            if !target_rel.is_root() {
-                match probe_target_slot(&root, &target_rel) {
-                    Ok(TargetSlotState::Occupied { .. }) => {}
-                    Ok(
-                        TargetSlotState::Absent { .. }
-                        | TargetSlotState::ObstructedAncestor { .. },
-                    ) => return Err(rollback_target_changed(target, None)),
-                    Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
+            if target_rel.is_root() {
+                let st = match meta::fstat_fd(root.as_raw_fd()) {
+                    Ok(st) => st,
+                    Err(err) => return Err(rollback_io(target, err, None)),
+                };
+                if !installed.matches_live_stat_entry(&st) {
+                    return Err(rollback_target_changed(target, None));
                 }
+                return apply_mode_and_mtime_fd(root.as_raw_fd(), &target, &orig)
+                    .map_err(|err| rollback_io(target, apply_err_into_io(err), None));
             }
-            match installed.matches_path_verified(&target, None, false) {
+            let (parent_fd, leaf) = match probe_target_slot_at(&root, &target_rel) {
+                Ok(TargetSlotStateAt::Occupied {
+                    parent_fd, leaf, ..
+                }) => (parent_fd, leaf),
+                Ok(
+                    TargetSlotStateAt::Absent { .. }
+                    | TargetSlotStateAt::ObstructedAncestor { .. },
+                ) => return Err(rollback_target_changed(target, None)),
+                Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
+            };
+            match installed.matches_entry_verified_at(
+                parent_fd.as_raw_fd(),
+                &leaf,
+                &target,
+                None,
+                false,
+            ) {
                 Ok(true) => {}
                 Ok(false) => return Err(rollback_target_changed(target, None)),
                 Err(err) => return Err(rollback_io(target, err, None)),
             }
-            restore_entry_meta(&target, &orig)
+            restore_entry_meta_at(parent_fd.as_raw_fd(), &leaf, &target, &orig)
                 .map_err(|err| rollback_io(target, apply_err_into_io(err), None))
         }
         RollbackPlan::UndoRename {
@@ -598,48 +891,61 @@ pub(super) fn execute_rollback(
 }
 
 fn rollback_remove_created(
-    root: PathBuf,
+    root: meta::RootHandle,
     target_rel: CanonicalPath,
     target: PathBuf,
     disposition: DisplacedDisposition,
     installed: TargetIdentity,
-    created_parents: Vec<PathBuf>,
+    created_parents: Vec<CanonicalPath>,
 ) -> Result<(), RollbackError> {
-    let md = match probe_target_slot(&root, &target_rel) {
-        Ok(TargetSlotState::Absent { .. }) => {
-            cleanup_empty_parents(&created_parents);
+    let (parent_fd, leaf, st) = match probe_target_slot_at(&root, &target_rel) {
+        Ok(TargetSlotStateAt::Absent { .. }) => {
+            cleanup_empty_parents_at(&root, &created_parents);
             return Ok(());
         }
-        Ok(TargetSlotState::ObstructedAncestor { .. }) => {
+        Ok(TargetSlotStateAt::ObstructedAncestor { .. }) => {
             return Err(rollback_target_changed(target, None));
         }
-        Ok(TargetSlotState::Occupied { meta, .. }) => meta,
+        Ok(TargetSlotStateAt::Occupied {
+            parent_fd,
+            leaf,
+            stat,
+            ..
+        }) => (parent_fd, leaf, stat),
         Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
     };
 
     if installed.kind == EntryKind::Dir {
-        if !installed.matches_live_stat(&md) {
+        if !installed.matches_live_stat_entry(&st) {
             return Err(rollback_target_changed(target, None));
         }
-        let _widen = widen_parent(&target).ok().flatten();
-        match fs::remove_dir(&target) {
-            Ok(()) => {}
-            Err(err) if meta::is_absent_err(&err) => {}
-            Err(err) if is_not_empty_err(&err) => {
-                return Err(rollback_target_changed(target, None));
+        let parent_display = target
+            .parent()
+            .unwrap_or_else(|| root.display_root());
+        let _widen = WidenParentGuard::widen_fd(parent_fd.as_raw_fd(), parent_display)
+            .ok()
+            .flatten();
+        if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } != 0
+        {
+            let err = io::Error::last_os_error();
+            if !meta::is_absent_err(&err) {
+                if is_not_empty_err(&err) {
+                    return Err(rollback_target_changed(target, None));
+                }
+                return Err(rollback_io(target, err, None));
             }
-            Err(err) => return Err(rollback_io(target, err, None)),
         }
-        cleanup_empty_parents(&created_parents);
+        cleanup_empty_parents_at(&root, &created_parents);
         return Ok(());
     }
 
     // Fast pre-check so we do not flicker an already-replaced or modified inode.
-    match installed.verify_live_for_commit(&target, &md) {
+    match installed.verify_live_for_commit_at(parent_fd.as_raw_fd(), &leaf, &target, &st) {
         Ok(true) => {}
         Ok(false) => return Err(rollback_target_changed(target, None)),
         Err(err) => return Err(rollback_io(target, err, None)),
     }
+    drop(parent_fd);
 
     // Isolate-first, validate-second in Bucket B (`displaced/`) with a durable
     // `RollbackCheck` `.record` BEFORE moving `target` out of the live tree.
@@ -648,7 +954,6 @@ fn rollback_remove_created(
     let rb_disposition = disposition.rollback_check();
     let expected_meta = installed.expected_file_meta();
     let isolated = match move_to_displaced_with_record(
-        &target,
         &root,
         &target_rel,
         &rb_disposition,
@@ -658,13 +963,19 @@ fn rollback_remove_created(
     ) {
         Ok(Some(entry)) => entry,
         Ok(None) => {
-            cleanup_empty_parents(&created_parents);
+            cleanup_empty_parents_at(&root, &created_parents);
             return Ok(());
         }
         Err(err) => return Err(rollback_io(target, apply_err_into_io(err), None)),
     };
 
-    match installed.matches_path_verified(isolated.entry_path(), isolated.orig_dir_mode(), false) {
+    match installed.matches_entry_verified_at(
+        isolated.dir_fd(),
+        isolated.entry_name_c(),
+        isolated.entry_path(),
+        isolated.orig_dir_mode(),
+        false,
+    ) {
         Ok(true) => {
             if let Err(err) = isolated.commit_reclaim() {
                 log::warn!(
@@ -672,10 +983,10 @@ fn rollback_remove_created(
                     target.display()
                 );
             }
-            cleanup_empty_parents(&created_parents);
+            cleanup_empty_parents_at(&root, &created_parents);
             Ok(())
         }
-        Ok(false) => match isolated.restore_noreplace_or_quarantine(&target) {
+        Ok(false) => match isolated.restore_noreplace_or_quarantine(&target_rel, &target) {
             Ok(()) => Err(rollback_target_changed(target, None)),
             Err(RollbackError::TargetChanged {
                 retained_displaced, ..
@@ -687,7 +998,7 @@ fn rollback_remove_created(
             }) => Err(rollback_io(target, source, retained_displaced)),
         },
         Err(err) => {
-            let kept = match isolated.restore_noreplace_or_quarantine(&target) {
+            let kept = match isolated.restore_noreplace_or_quarantine(&target_rel, &target) {
                 Ok(()) => None,
                 Err(RollbackError::TargetChanged {
                     retained_displaced, ..
@@ -707,7 +1018,8 @@ fn rollback_restore_displaced(
     installed: Option<TargetIdentity>,
     mut d: DisplacedEntry,
 ) -> Result<(), RollbackError> {
-    let slot = match probe_target_slot(d.root(), &target_rel) {
+    let root_handle = d.root_handle().clone();
+    let slot = match probe_target_slot_at(&root_handle, &target_rel) {
         Ok(slot) => slot,
         Err(err) => {
             let kept =
@@ -715,7 +1027,7 @@ fn rollback_restore_displaced(
             return Err(rollback_io(target, apply_err_into_io(err), Some(kept)));
         }
     };
-    if let TargetSlotState::ObstructedAncestor { ancestor, detail } = slot {
+    if let TargetSlotStateAt::ObstructedAncestor { ancestor, detail } = slot {
         let kept = d.quarantine_or_retain(&format!(
             "obstructed ancestor {} before rollback ({detail})",
             ancestor.display()
@@ -724,49 +1036,57 @@ fn rollback_restore_displaced(
     }
     let Some(expected_id) = installed else {
         match slot {
-            TargetSlotState::Absent {
+            TargetSlotStateAt::Absent {
                 missing_ancestors: false,
                 ..
             } => {}
-            TargetSlotState::Occupied { .. } => {
+            TargetSlotStateAt::Occupied { .. } => {
                 let kept = d.quarantine_or_retain("target occupied before removal rollback");
                 return Err(rollback_target_changed(target, Some(kept)));
             }
-            TargetSlotState::Absent {
+            TargetSlotStateAt::Absent {
                 missing_ancestors: true,
                 ..
             } => {
                 let kept = d.quarantine_or_retain("target parent missing before removal rollback");
                 return Err(rollback_target_changed(target, Some(kept)));
             }
-            TargetSlotState::ObstructedAncestor { .. } => unreachable!(),
+            TargetSlotStateAt::ObstructedAncestor { .. } => unreachable!(),
         }
-        let _widen = widen_parent(&target).ok().flatten();
-        return d.restore_noreplace_or_quarantine(&target);
+        return d.restore_noreplace_or_quarantine(&target_rel, &target);
     };
-    let _widen = widen_parent(&target).ok().flatten();
-    // Fast pre-check so we do not flicker an already-replaced or modified inode.
-    match slot {
-        TargetSlotState::Occupied { meta: md, .. } => {
-            match expected_id.verify_live_for_commit(&target, &md) {
-                Ok(true) => {}
-                Ok(false) => {
-                    let kept = d.quarantine_or_retain("target changed before rollback");
-                    return Err(rollback_target_changed(target, Some(kept)));
-                }
-                Err(err) => {
-                    let kept = d.quarantine_or_retain(&format!(
-                        "failed to verify target before rollback: {err}"
-                    ));
-                    return Err(rollback_io(target, err, Some(kept)));
-                }
-            }
-        }
-        TargetSlotState::Absent { .. } => {
+    let (parent_fd, leaf, st) = match slot {
+        TargetSlotStateAt::Occupied {
+            parent_fd,
+            leaf,
+            stat,
+            ..
+        } => (parent_fd, leaf, stat),
+        TargetSlotStateAt::Absent { .. } => {
             let kept = d.quarantine_or_retain("target vanished before rollback");
             return Err(rollback_target_changed(target, Some(kept)));
         }
-        TargetSlotState::ObstructedAncestor { .. } => unreachable!(),
+        TargetSlotStateAt::ObstructedAncestor { .. } => unreachable!(),
+    };
+    let parent_display = target
+        .parent()
+        .unwrap_or_else(|| root_handle.display_root());
+    let _widen = WidenParentGuard::widen_fd(parent_fd.as_raw_fd(), parent_display)
+        .ok()
+        .flatten();
+    // Fast pre-check so we do not flicker an already-replaced or modified inode.
+    match expected_id.verify_live_for_commit_at(parent_fd.as_raw_fd(), &leaf, &target, &st) {
+        Ok(true) => {}
+        Ok(false) => {
+            let kept = d.quarantine_or_retain("target changed before rollback");
+            return Err(rollback_target_changed(target, Some(kept)));
+        }
+        Err(err) => {
+            let kept = d.quarantine_or_retain(&format!(
+                "failed to verify target before rollback: {err}"
+            ));
+            return Err(rollback_io(target, err, Some(kept)));
+        }
     }
 
     // Ensure `d` lives in Bucket B (`displaced/`) with a durable `.record`
@@ -779,21 +1099,32 @@ fn rollback_restore_displaced(
         }
     }
 
-    // Isolate-first, validate-second: atomically swap `d.entry_path()` <-> `target`
-    // and validate the now-isolated ex-target against `expected_id` (inode +
-    // content hash + metadata + emptiness for dirs) before discarding it.
-    match exchange_with_dir_widen(d.entry_path(), &target) {
+    // Isolate-first, validate-second: atomically swap `d` <-> `target` via
+    // pinned directory FDs and validate the now-isolated ex-target against
+    // `expected_id` (inode + content hash + metadata + emptiness for dirs)
+    // before discarding it.
+    match exchange_at_with_dir_widen(
+        d.dir_fd(),
+        d.entry_name_c(),
+        parent_fd.as_raw_fd(),
+        &leaf,
+        &target,
+    ) {
         Ok((true, swapped_orig_mode)) => {
-            match expected_id.matches_path_verified(d.entry_path(), swapped_orig_mode, true) {
+            match expected_id.matches_entry_verified_at(
+                d.dir_fd(),
+                d.entry_name_c(),
+                d.entry_path(),
+                swapped_orig_mode,
+                true,
+            ) {
                 Ok(true) => {
                     if let Some(orig_mode) = d.orig_dir_mode() {
-                        let _ = fs::set_permissions(
-                            &target,
-                            Permissions::from_mode(orig_mode & 0o7777),
-                        );
+                        let _ =
+                            chmod_child_nofollow(parent_fd.as_raw_fd(), &leaf, orig_mode, &target);
                     }
-                    let _ = sync_parent(&target, None);
-                    // `d.entry_path()` now holds our verified, unmodified replacement; reclaim it.
+                    let _ = sync_dir_fd(parent_fd.as_raw_fd(), parent_display, None);
+                    // `d` now holds our verified, unmodified replacement; reclaim it.
                     if let Err(err) = d.commit_reclaim() {
                         log::warn!(
                             "rollback restored {} but failed to clean discarded replacement: {err}",
@@ -807,23 +1138,31 @@ fn rollback_restore_displaced(
                     // so the live modification stays at `target`, then durably quarantine the
                     // displaced original into Bucket C so BOTH versions survive and never resurrect!
                     if !matches!(
-                        probe_target_slot(d.root(), &target_rel),
-                        Ok(TargetSlotState::Occupied { .. })
+                        probe_target_slot_at(&root_handle, &target_rel),
+                        Ok(TargetSlotStateAt::Occupied { .. })
                     ) {
                         let kept = d.quarantine_or_retain(
                             "ancestor obstructed or target vanished before swap-back",
                         );
                         return Err(rollback_target_changed(target, Some(kept)));
                     }
-                    match exchange_with_dir_widen(d.entry_path(), &target) {
+                    match exchange_at_with_dir_widen(
+                        d.dir_fd(),
+                        d.entry_name_c(),
+                        parent_fd.as_raw_fd(),
+                        &leaf,
+                        &target,
+                    ) {
                         Ok((true, _)) => {
                             if let Some(orig_mode) = swapped_orig_mode {
-                                let _ = fs::set_permissions(
+                                let _ = chmod_child_nofollow(
+                                    parent_fd.as_raw_fd(),
+                                    &leaf,
+                                    orig_mode,
                                     &target,
-                                    Permissions::from_mode(orig_mode & 0o7777),
                                 );
                             }
-                            let _ = sync_parent(&target, None);
+                            let _ = sync_dir_fd(parent_fd.as_raw_fd(), parent_display, None);
                             let kept = d.quarantine_or_retain(
                                 "concurrent in-place edit detected during rollback",
                             );
@@ -849,17 +1188,25 @@ fn rollback_restore_displaced(
                 }
                 Err(err) => {
                     if matches!(
-                        probe_target_slot(d.root(), &target_rel),
-                        Ok(TargetSlotState::Occupied { .. })
+                        probe_target_slot_at(&root_handle, &target_rel),
+                        Ok(TargetSlotStateAt::Occupied { .. })
                     ) {
-                        if let Ok((true, _)) = exchange_with_dir_widen(d.entry_path(), &target) {
+                        if let Ok((true, _)) = exchange_at_with_dir_widen(
+                            d.dir_fd(),
+                            d.entry_name_c(),
+                            parent_fd.as_raw_fd(),
+                            &leaf,
+                            &target,
+                        ) {
                             if let Some(orig_mode) = swapped_orig_mode {
-                                let _ = fs::set_permissions(
+                                let _ = chmod_child_nofollow(
+                                    parent_fd.as_raw_fd(),
+                                    &leaf,
+                                    orig_mode,
                                     &target,
-                                    Permissions::from_mode(orig_mode & 0o7777),
                                 );
                             }
-                            let _ = sync_parent(&target, None);
+                            let _ = sync_dir_fd(parent_fd.as_raw_fd(), parent_display, None);
                         }
                     }
                     let kept =
@@ -869,14 +1216,15 @@ fn rollback_restore_displaced(
             }
         }
         Ok((false, _)) => {
+            drop(_widen);
+            drop(parent_fd);
             // Non-exchange fallback: isolate `target` in Bucket B (`displaced/`)
             // with a durable `RollbackCheck` `.record` first, validate it, and only
             // restore `d` + discard `parked` when verified.
             let rb_disposition = d.disposition().rollback_check();
             let expected_meta = expected_id.expected_file_meta();
             let parked = match move_to_displaced_with_record(
-                &target,
-                d.root(),
+                &root_handle,
                 &target_rel,
                 &rb_disposition,
                 None,
@@ -897,12 +1245,14 @@ fn rollback_restore_displaced(
                     return Err(rollback_io(target, apply_err_into_io(err), Some(kept)));
                 }
             };
-            match expected_id.matches_path_verified(
+            match expected_id.matches_entry_verified_at(
+                parked.dir_fd(),
+                parked.entry_name_c(),
                 parked.entry_path(),
                 parked.orig_dir_mode(),
                 true,
             ) {
-                Ok(true) => match d.restore_noreplace_or_quarantine(&target) {
+                Ok(true) => match d.restore_noreplace_or_quarantine(&target_rel, &target) {
                     Ok(()) => {
                         let _ = parked.commit_reclaim();
                         Ok(())
@@ -912,20 +1262,20 @@ fn rollback_restore_displaced(
                             // `parked` was already proven to be our unmodified staged replacement.
                             let _ = parked.commit_reclaim();
                         } else {
-                            let _ = parked.restore_noreplace_or_quarantine(&target);
+                            let _ = parked.restore_noreplace_or_quarantine(&target_rel, &target);
                         }
                         Err(rb_err)
                     }
                 },
                 Ok(false) => {
-                    let _ = parked.restore_noreplace_or_quarantine(&target);
+                    let _ = parked.restore_noreplace_or_quarantine(&target_rel, &target);
                     let kept = d.quarantine_or_retain(
                         "concurrent in-place edit detected during fallback rollback",
                     );
                     Err(rollback_target_changed(target, Some(kept)))
                 }
                 Err(err) => {
-                    let _ = parked.restore_noreplace_or_quarantine(&target);
+                    let _ = parked.restore_noreplace_or_quarantine(&target_rel, &target);
                     let kept = d.quarantine_or_retain(&format!(
                         "verification failed during fallback rollback: {err}"
                     ));
@@ -941,24 +1291,31 @@ fn rollback_restore_displaced(
     }
 }
 
-fn rollback_restore_root_children(root: PathBuf, d: DisplacedEntry) -> Result<(), RollbackError> {
-    match fs::symlink_metadata(&root) {
-        Ok(md) if md.file_type().is_dir() => {}
+fn rollback_restore_root_children(
+    root: meta::RootHandle,
+    d: DisplacedEntry,
+) -> Result<(), RollbackError> {
+    let root_path = root.display_root().to_path_buf();
+    match meta::fstat_fd(root.as_raw_fd()) {
+        Ok(st) if st.is_dir() => {}
         Ok(_) => {
             let kept = d.quarantine_or_retain("root is no longer a directory before rollback");
-            return Err(rollback_target_changed(root, Some(kept)));
+            return Err(rollback_target_changed(root_path, Some(kept)));
         }
         Err(err) if meta::is_absent_err(&err) || is_obstructed_ancestor_io(&err) => {
             let kept = d.quarantine_or_retain("root vanished or obstructed before rollback");
-            return Err(rollback_target_changed(root, Some(kept)));
+            return Err(rollback_target_changed(root_path, Some(kept)));
         }
         Err(err) => {
-            let kept = d.quarantine_or_retain(&format!("failed to stat root before rollback: {err}"));
-            return Err(rollback_io(root, err, Some(kept)));
+            let kept =
+                d.quarantine_or_retain(&format!("failed to stat root before rollback: {err}"));
+            return Err(rollback_io(root_path, err, Some(kept)));
         }
     }
-    let _widen = WidenParentGuard::widen_if_needed(&root).ok().flatten();
-    let dir_fd = match open_dir_nofollow(d.entry_path()) {
+    let _widen = WidenParentGuard::widen_fd(root.as_raw_fd(), &root_path)
+        .ok()
+        .flatten();
+    let disp_dir_fd = match open_child_dir_nofollow(d.dir_fd(), d.entry_name_c(), d.entry_path()) {
         Ok(fd) => fd,
         Err(err) => {
             let entry_path = d.entry_path().to_path_buf();
@@ -972,7 +1329,7 @@ fn rollback_restore_root_children(root: PathBuf, d: DisplacedEntry) -> Result<()
             ));
         }
     };
-    let names = match read_dir_names_fd(dir_fd.as_raw_fd(), d.entry_path()) {
+    let names = match read_dir_names_fd(disp_dir_fd.as_raw_fd(), d.entry_path()) {
         Ok(names) => names,
         Err(err) => {
             let entry_path = d.entry_path().to_path_buf();
@@ -986,17 +1343,24 @@ fn rollback_restore_root_children(root: PathBuf, d: DisplacedEntry) -> Result<()
             ));
         }
     };
-    drop(dir_fd);
     let mut first_exists_failure: Option<PathBuf> = None;
     let mut first_io_failure: Option<(PathBuf, io::Error)> = None;
     for c_name in names {
         let name = OsStr::from_bytes(c_name.as_bytes());
-        let src = d.entry_path().join(name);
-        let dst = root.join(name);
-        let is_dir = fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_dir());
-        match rename_noreplace_with_dir_widen(&src, &dst, is_dir) {
+        let src_display = d.entry_path().join(name);
+        let dst = root_path.join(name);
+        let is_dir =
+            meta::fstatat_nofollow(disp_dir_fd.as_raw_fd(), &c_name).is_ok_and(|st| st.is_dir());
+        match rename_noreplace_at_with_dir_widen(
+            disp_dir_fd.as_raw_fd(),
+            &c_name,
+            &src_display,
+            root.as_raw_fd(),
+            &c_name,
+            is_dir,
+        ) {
             Ok(Some(orig_mode)) => {
-                let _ = fs::set_permissions(&dst, Permissions::from_mode(orig_mode & 0o7777));
+                let _ = chmod_child_nofollow(root.as_raw_fd(), &c_name, orig_mode, &dst);
             }
             Ok(None) => {}
             Err(err) if is_exists_err(&err) || is_obstructed_ancestor_io(&err) => {
@@ -1011,7 +1375,8 @@ fn rollback_restore_root_children(root: PathBuf, d: DisplacedEntry) -> Result<()
             }
         }
     }
-    let _ = sync_dir(&root, None);
+    drop(disp_dir_fd);
+    let _ = sync_dir_fd(root.as_raw_fd(), &root_path, None);
     if let Some((dst, err)) = first_io_failure {
         let kept = d.quarantine_or_retain("one or more displaced root children hit I/O error");
         return Err(rollback_io(dst, err, Some(kept)));
@@ -1027,22 +1392,24 @@ fn rollback_restore_root_children(root: PathBuf, d: DisplacedEntry) -> Result<()
 
 #[allow(clippy::too_many_arguments)]
 fn rollback_undo_rename(
-    root: PathBuf,
+    root: meta::RootHandle,
     from_rel: CanonicalPath,
     to_rel: CanonicalPath,
     from: PathBuf,
     to: PathBuf,
     installed_to: TargetIdentity,
     orig_from: Option<FileMetadata>,
-    created_parents: Vec<PathBuf>,
+    created_parents: Vec<CanonicalPath>,
     mut displaced: Option<DisplacedEntry>,
 ) -> Result<(), RollbackError> {
     let quarantine_if_any = |d: &mut Option<DisplacedEntry>, reason: &str| {
         d.take().map(|entry| entry.quarantine_or_retain(reason))
     };
-    match probe_target_slot(&root, &to_rel) {
-        Ok(TargetSlotState::Occupied { .. }) => {}
-        Ok(TargetSlotState::Absent { .. } | TargetSlotState::ObstructedAncestor { .. }) => {
+    let (to_parent_fd, to_leaf) = match probe_target_slot_at(&root, &to_rel) {
+        Ok(TargetSlotStateAt::Occupied {
+            parent_fd, leaf, ..
+        }) => (parent_fd, leaf),
+        Ok(TargetSlotStateAt::Absent { .. } | TargetSlotStateAt::ObstructedAncestor { .. }) => {
             let kept = quarantine_if_any(
                 &mut displaced,
                 "rename destination vanished or ancestor obstructed before rollback",
@@ -1056,16 +1423,16 @@ fn rollback_undo_rename(
             );
             return Err(rollback_io(to, apply_err_into_io(err), kept));
         }
-    }
-    match probe_target_slot(&root, &from_rel) {
-        Ok(TargetSlotState::Absent {
+    };
+    match probe_target_slot_at(&root, &from_rel) {
+        Ok(TargetSlotStateAt::Absent {
             missing_ancestors: false,
             ..
         }) => {}
         Ok(
-            TargetSlotState::Occupied { .. }
-            | TargetSlotState::ObstructedAncestor { .. }
-            | TargetSlotState::Absent {
+            TargetSlotStateAt::Occupied { .. }
+            | TargetSlotStateAt::ObstructedAncestor { .. }
+            | TargetSlotStateAt::Absent {
                 missing_ancestors: true,
                 ..
             },
@@ -1084,7 +1451,31 @@ fn rollback_undo_rename(
             return Err(rollback_io(from, apply_err_into_io(err), kept));
         }
     }
-    match installed_to.matches_path_verified(&to, None, false) {
+    let (from_parent_fd, from_leaf) = match open_parent_for_mutation(&root, &from_rel) {
+        Ok(MutationParent::Entry { parent_fd, leaf }) => (parent_fd, leaf),
+        Ok(MutationParent::Missing | MutationParent::NonDirAncestor)
+        | Err(super::ApplyError::EscapesRoot) => {
+            let kept = quarantine_if_any(
+                &mut displaced,
+                "rename source parent vanished or obstructed before rollback",
+            );
+            return Err(rollback_target_changed(from, kept));
+        }
+        Err(err) => {
+            let kept = quarantine_if_any(
+                &mut displaced,
+                &format!("failed to open rename source parent during rollback: {err}"),
+            );
+            return Err(rollback_io(from, apply_err_into_io(err), kept));
+        }
+    };
+    match installed_to.matches_entry_verified_at(
+        to_parent_fd.as_raw_fd(),
+        &to_leaf,
+        &to,
+        None,
+        false,
+    ) {
         Ok(true) => {}
         Ok(false) => {
             let kept =
@@ -1099,10 +1490,29 @@ fn rollback_undo_rename(
             return Err(rollback_io(to, err, kept));
         }
     }
-    let _widen_to = widen_parent(&to).ok().flatten();
-    let _widen_from = widen_parent(&from).ok().flatten();
+    let to_parent_display = to_rel
+        .parent()
+        .map(|p| canonical_to_host(root.display_root(), &p))
+        .unwrap_or_else(|| root.display_root().to_path_buf());
+    let from_parent_display = from_rel
+        .parent()
+        .map(|p| canonical_to_host(root.display_root(), &p))
+        .unwrap_or_else(|| root.display_root().to_path_buf());
+    let _widen_to = WidenParentGuard::widen_fd(to_parent_fd.as_raw_fd(), &to_parent_display)
+        .ok()
+        .flatten();
+    let _widen_from = WidenParentGuard::widen_fd(from_parent_fd.as_raw_fd(), &from_parent_display)
+        .ok()
+        .flatten();
     let is_dir = installed_to.kind == EntryKind::Dir;
-    let moved_orig_mode = match rename_noreplace_with_dir_widen(&to, &from, is_dir) {
+    let moved_orig_mode = match rename_noreplace_at_with_dir_widen(
+        to_parent_fd.as_raw_fd(),
+        &to_leaf,
+        &to,
+        from_parent_fd.as_raw_fd(),
+        &from_leaf,
+        is_dir,
+    ) {
         Ok(orig) => orig,
         Err(err) => {
             let kept = quarantine_if_any(
@@ -1120,12 +1530,25 @@ fn rollback_undo_rename(
         }
     };
     // Re-verify after moving back to `from` to catch any in-place write that
-    // raced between the pre-check and `rename_noreplace`.
+    // raced between the pre-check and `rename_noreplace_at`.
     if !is_dir && installed_to.expected.is_some() {
-        match installed_to.matches_path_verified(&from, None, false) {
+        match installed_to.matches_entry_verified_at(
+            from_parent_fd.as_raw_fd(),
+            &from_leaf,
+            &from,
+            None,
+            false,
+        ) {
             Ok(true) => {}
             Ok(false) => {
-                let _ = rename_noreplace_with_dir_widen(&from, &to, false);
+                let _ = rename_noreplace_at_with_dir_widen(
+                    from_parent_fd.as_raw_fd(),
+                    &from_leaf,
+                    &from,
+                    to_parent_fd.as_raw_fd(),
+                    &to_leaf,
+                    false,
+                );
                 let kept = quarantine_if_any(
                     &mut displaced,
                     "concurrent in-place edit detected during rename rollback",
@@ -1133,7 +1556,14 @@ fn rollback_undo_rename(
                 return Err(rollback_target_changed(to, kept));
             }
             Err(err) => {
-                let _ = rename_noreplace_with_dir_widen(&from, &to, false);
+                let _ = rename_noreplace_at_with_dir_widen(
+                    from_parent_fd.as_raw_fd(),
+                    &from_leaf,
+                    &from,
+                    to_parent_fd.as_raw_fd(),
+                    &to_leaf,
+                    false,
+                );
                 let kept = quarantine_if_any(
                     &mut displaced,
                     &format!("re-verification failed during rename rollback: {err}"),
@@ -1143,14 +1573,18 @@ fn rollback_undo_rename(
         }
     }
     if let Some(orig) = &orig_from {
-        let _ = restore_entry_meta(&from, orig);
+        let _ = restore_entry_meta_at(from_parent_fd.as_raw_fd(), &from_leaf, &from, orig);
     } else if let Some(orig_mode) = moved_orig_mode {
-        let _ = fs::set_permissions(&from, Permissions::from_mode(orig_mode & 0o7777));
+        let _ = chmod_child_nofollow(from_parent_fd.as_raw_fd(), &from_leaf, orig_mode, &from);
     }
+    drop(_widen_from);
+    drop(_widen_to);
+    drop(from_parent_fd);
+    drop(to_parent_fd);
     if let Some(d) = displaced.take() {
-        d.restore_noreplace_or_quarantine(&to)?;
+        d.restore_noreplace_or_quarantine(&to_rel, &to)?;
     }
-    cleanup_empty_parents(&created_parents);
+    cleanup_empty_parents_at(&root, &created_parents);
     Ok(())
 }
 
@@ -1170,6 +1604,14 @@ mod tests {
     use crate::meta::{DirMetadata, RegularFileMetadata, hash_bytes};
     use crate::path::{CanonicalPath, RESERVED_TMP, conflict_sidecar_path};
 
+    fn root_handle(root: &Path) -> meta::RootHandle {
+        meta::RootHandle::open(root).unwrap()
+    }
+
+    fn target_in(root: &Path, path: &CanonicalPath) -> meta::RootedTarget {
+        meta::RootedTarget::new(root_handle(root), path.clone())
+    }
+
     #[test]
     fn rollback_refuses_to_clobber_concurrent_target_and_retains_displaced_entry() {
         let base = tempfile::tempdir().unwrap();
@@ -1187,8 +1629,7 @@ mod tests {
             hash_bytes(v2),
         );
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
-            &root,
-            &CanonicalPath::parse("/doc.txt").unwrap(),
+            &target_in(&root, &CanonicalPath::parse("/doc.txt").unwrap()),
             Mutation::ForceInstall(PreparedEntry::File(FileSource::Bytes(v2), m2)),
             DisplacedDisposition::PreserveAsConflict {
                 canonical_path: CanonicalPath::parse("/src/doc.txt").unwrap(),
@@ -1257,8 +1698,7 @@ mod tests {
         );
         let m1 = m1_file.into_file_metadata();
         let TxOutcome::Ready(seed) = PreparedMutation::execute(
-            &root,
-            &f_path,
+            &target_in(&root, &f_path),
             Mutation::Create(PreparedEntry::File(FileSource::Bytes(v1), m1_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1281,8 +1721,7 @@ mod tests {
             hash_bytes(v2),
         );
         let TxOutcome::Ready(validated_replace) = PreparedMutation::execute(
-            &root,
-            &f_path,
+            &target_in(&root, &f_path),
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(&m1),
                 new: PreparedEntry::File(FileSource::Bytes(v2), m2),
@@ -1351,8 +1790,7 @@ mod tests {
             hash_bytes(c_bytes),
         );
         let TxOutcome::Ready(validated_create) = PreparedMutation::execute(
-            &root,
-            &c_path,
+            &target_in(&root, &c_path),
             Mutation::Create(PreparedEntry::File(FileSource::Bytes(c_bytes), c_meta)),
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1399,8 +1837,7 @@ mod tests {
         );
         let r_meta = r_file.into_file_metadata();
         let TxOutcome::Ready(seed_r) = PreparedMutation::execute(
-            &root,
-            &r_from,
+            &target_in(&root, &r_from),
             Mutation::Create(PreparedEntry::File(FileSource::Bytes(r_bytes), r_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1417,7 +1854,7 @@ mod tests {
             .unwrap();
 
         let RenameOutcome::Ready(validated_rename) = PreparedRename::execute_conditional(
-            &root,
+            &root_handle(&root),
             &r_from,
             &r_to,
             ExpectedEntry::from_meta(&r_meta),
@@ -1473,8 +1910,7 @@ mod tests {
         );
         let m1 = m1_file.into_file_metadata();
         let TxOutcome::Ready(seed) = PreparedMutation::execute(
-            &root,
-            &p_rep,
+            &target_in(&root, &p_rep),
             Mutation::Create(PreparedEntry::File(FileSource::Bytes(v1), m1_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1497,8 +1933,7 @@ mod tests {
             hash_bytes(v2),
         );
         let TxOutcome::Ready(validated_rep) = PreparedMutation::execute(
-            &root,
-            &p_rep,
+            &target_in(&root, &p_rep),
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(&m1),
                 new: PreparedEntry::File(FileSource::Bytes(v2), m2),
@@ -1551,8 +1986,7 @@ mod tests {
             hash_bytes(c_bytes),
         );
         let TxOutcome::Ready(validated_create) = PreparedMutation::execute(
-            &root,
-            &p_create,
+            &target_in(&root, &p_create),
             Mutation::Create(PreparedEntry::File(FileSource::Bytes(c_bytes), c_meta)),
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1585,8 +2019,7 @@ mod tests {
         );
         let rm_meta = rm_file.into_file_metadata();
         let TxOutcome::Ready(seed_rm) = PreparedMutation::execute(
-            &root,
-            &p_rm,
+            &target_in(&root, &p_rm),
             Mutation::Create(PreparedEntry::File(FileSource::Bytes(rm_bytes), rm_file)),
             DisplacedDisposition::RestoreIfMissing,
             None,
@@ -1603,8 +2036,7 @@ mod tests {
             .unwrap();
 
         let TxOutcome::Ready(validated_rm) = PreparedMutation::execute(
-            &root,
-            &p_rm,
+            &target_in(&root, &p_rm),
             Mutation::Remove {
                 expected: ExpectedEntry::from_meta(&rm_meta),
             },
@@ -1653,8 +2085,7 @@ mod tests {
             .into_present()
             .unwrap();
         let TxOutcome::Ready(validated_changed) = PreparedMutation::execute(
-            &root,
-            &p_changed,
+            &target_in(&root, &p_changed),
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(orig_obs.as_meta()),
                 new: PreparedEntry::Dir(DirMetadata::new(1_700_000_000_000, 0o040755)),
@@ -1688,8 +2119,7 @@ mod tests {
         fs::write(&host_ro, b"orig-ro-file").unwrap();
         let ro_obs = meta::observe_path(&host_ro).unwrap().into_present().unwrap();
         let TxOutcome::Ready(validated_ro) = PreparedMutation::execute(
-            &root,
-            &p_ro,
+            &target_in(&root, &p_ro),
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(ro_obs.as_meta()),
                 new: PreparedEntry::Dir(DirMetadata::new(1_700_000_000_000, 0o040555)),
@@ -1720,8 +2150,7 @@ mod tests {
             .into_present()
             .unwrap();
         let TxOutcome::Ready(v_empty) = PreparedMutation::execute(
-            &root,
-            &p_empty,
+            &target_in(&root, &p_empty),
             Mutation::Remove {
                 expected: ExpectedEntry::from_meta(empty_obs.as_meta()),
             },
@@ -1753,8 +2182,7 @@ mod tests {
         fs::write(&host_rm, b"removed-v1").unwrap();
         let rm_obs = meta::observe_path(&host_rm).unwrap().into_present().unwrap();
         let TxOutcome::Ready(v_rm) = PreparedMutation::execute(
-            &root,
-            &p_rm,
+            &target_in(&root, &p_rm),
             Mutation::Remove {
                 expected: ExpectedEntry::from_meta(rm_obs.as_meta()),
             },
@@ -1793,7 +2221,7 @@ mod tests {
             .into_present()
             .unwrap();
         let RenameOutcome::Ready(v_ren) = PreparedRename::execute_force(
-            &slave_root,
+            &root_handle(&slave_root),
             &from_rel,
             &to_rel,
             Some(&ExpectedEntry::from_meta(from_obs.as_meta())),
@@ -1838,7 +2266,7 @@ mod tests {
         fs::set_permissions(&d_from_host, Permissions::from_mode(0o755)).unwrap();
         let d_meta = FileMetadata::directory(1_700_000_000_000, 0o040755);
         let RenameOutcome::Ready(v_dren) = PreparedRename::execute_conditional(
-            &slave_root,
+            &root_handle(&slave_root),
             &d_from_rel,
             &d_to_rel,
             ExpectedEntry::from_meta(&d_meta),
@@ -1870,8 +2298,7 @@ mod tests {
         fs::write(wipe_root.join("keep.txt"), b"original-keep").unwrap();
         fs::write(wipe_root.join("other.txt"), b"original-other").unwrap();
         let TxOutcome::Ready(v_wipe) = PreparedMutation::execute(
-            &wipe_root,
-            &CanonicalPath::root(),
+            &target_in(&wipe_root, &CanonicalPath::root()),
             Mutation::ForceRemove { recursive: true },
             DisplacedDisposition::RestoreIfMissing,
             None,

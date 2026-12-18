@@ -1,19 +1,21 @@
-use std::ffi::OsStr;
-use std::fs::{self, File, Permissions};
+use std::ffi::{CStr, CString};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::hash::ContentHash;
 use crate::meta::{self, DirMetadata, EntryKind, RegularFileMetadata, SymlinkMetadata, hash_bytes};
-use crate::path::CanonicalPath;
+use crate::path::{CanonicalPath, RESERVED_TMP};
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
 use super::filesystem::{
-    file_time, open_new_nofollow, open_nofollow_nonblock, remove_path_tree, set_symlink_mtime,
-    tmp_path,
+    apply_mode_and_mtime_at, apply_mode_and_mtime_fd, chmod_child_nofollow, open_new_at_nofollow,
+    open_new_nofollow, open_nofollow_nonblock, open_tmp_dir_fd, remove_child_tree_at,
+    set_symlink_mtime_at, tmp_path, unique_tmp_name,
 };
 use super::{ApplyError, FileSource, SymlinkSource, at};
 
@@ -680,22 +682,48 @@ fn stage_delta_file(
     )
 }
 
-pub(super) struct StagedEntry(pub(super) PathBuf);
+pub(super) struct StagedEntry {
+    dir_fd: Option<OwnedFd>,
+    name: CString,
+    path: PathBuf,
+}
 
 impl StagedEntry {
-    pub(super) fn path(&self) -> &Path {
-        &self.0
+    pub(super) fn new(dir_fd: OwnedFd, name: CString, path: PathBuf) -> Self {
+        Self {
+            dir_fd: Some(dir_fd),
+            name,
+            path,
+        }
     }
 
-    pub(super) fn disarm(&mut self) -> PathBuf {
-        std::mem::take(&mut self.0)
+    pub(super) fn dir_fd(&self) -> RawFd {
+        self.dir_fd
+            .as_ref()
+            .expect("StagedEntry dir_fd active while armed")
+            .as_raw_fd()
+    }
+
+    pub(super) fn name(&self) -> &CStr {
+        &self.name
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn disarm(&mut self) -> (OwnedFd, CString, PathBuf) {
+        let dir_fd = self.dir_fd.take().expect("StagedEntry disarmed once");
+        let name = std::mem::take(&mut self.name);
+        let path = std::mem::take(&mut self.path);
+        (dir_fd, name, path)
     }
 }
 
 impl Drop for StagedEntry {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = remove_path_tree(&self.0, false, true);
+        if let Some(dir_fd) = self.dir_fd.take() {
+            let _ = remove_child_tree_at(dir_fd.as_raw_fd(), &self.name, &self.path);
         }
     }
 }
@@ -727,50 +755,103 @@ pub(super) enum StageableEntry<'a> {
 }
 
 pub(super) fn stage_prepared(
-    root: &Path,
+    root: &meta::RootHandle,
     entry: StageableEntry<'_>,
 ) -> Result<StagedEntry, ApplyError> {
+    let tmp_dir_fd = open_tmp_dir_fd(root)?;
+    let tmp_dir_display = root.display_root().join(RESERVED_TMP);
     match entry {
         StageableEntry::File(source, meta) => {
             let size = meta.size();
             let content_hash = meta.content_hash();
-            let mode = meta.mode();
-            let mtime_ns = meta.mtime_ns();
-            let tmp = match source {
+            let file_meta = meta.into_file_metadata();
+            match source {
                 FileSource::Bytes(bytes) => {
-                    check_size(bytes.len() as u64, size)?;
-                    let mut stage = BulkStage::create(root)?;
-                    stage.write_all(bytes).map_err(at(stage.path()))?;
-                    let mut verified = stage.finish(content_hash)?;
-                    match &mut verified.backing {
-                        VerifiedBacking::File(tmp) => tmp.take(),
-                        VerifiedBacking::Bytes(_) => unreachable!(),
-                    }
+                    verify_size_and_hash(bytes.len() as u64, hash_bytes(bytes), size, content_hash)?;
+                    let name_str = unique_tmp_name("");
+                    let c_name = meta::c_string_from_bytes(name_str.as_bytes())
+                        .map_err(|_| ApplyError::EscapesRoot)?;
+                    let display = tmp_dir_display.join(&name_str);
+                    let mut file = open_new_at_nofollow(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
+                    let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+                    file.write_all(bytes).map_err(at(&display))?;
+                    file.sync_all().map_err(at(&display))?;
+                    apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
+                    Ok(staged)
                 }
                 FileSource::Verified(mut verified) => {
                     verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
                     match &mut verified.backing {
-                        VerifiedBacking::File(tmp) => tmp.take(),
+                        VerifiedBacking::File(tmp) => {
+                            let adopted = tmp.path().file_name().and_then(|fname| {
+                                let c_name = meta::c_string_from_bytes(fname.as_bytes()).ok()?;
+                                let st_at =
+                                    meta::fstatat_nofollow(tmp_dir_fd.as_raw_fd(), &c_name).ok()?;
+                                let st_tmp = fs::symlink_metadata(tmp.path()).ok()?;
+                                if st_at.is_file()
+                                    && st_at.dev() == st_tmp.dev()
+                                    && st_at.ino() == st_tmp.ino()
+                                {
+                                    Some((c_name, tmp_dir_display.join(fname)))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((c_name, display)) = adopted {
+                                tmp.disarm();
+                                let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+                                apply_mode_and_mtime_at(
+                                    staged.dir_fd(),
+                                    staged.name(),
+                                    &display,
+                                    &file_meta,
+                                )?;
+                                Ok(staged)
+                            } else {
+                                let mut src =
+                                    open_nofollow_nonblock(tmp.path()).map_err(at(tmp.path()))?;
+                                let name_str = unique_tmp_name("");
+                                let c_name = meta::c_string_from_bytes(name_str.as_bytes())
+                                    .map_err(|_| ApplyError::EscapesRoot)?;
+                                let display = tmp_dir_display.join(&name_str);
+                                let mut file =
+                                    open_new_at_nofollow(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
+                                let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+                                io::copy(&mut src, &mut file).map_err(at(&display))?;
+                                file.sync_all().map_err(at(&display))?;
+                                apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
+                                Ok(staged)
+                            }
+                        }
                         VerifiedBacking::Bytes(bytes) => {
-                            let mut stage = BulkStage::open(root, false)?;
-                            stage.write_all(bytes).map_err(at(stage.path()))?;
-                            stage.sync()?;
-                            stage.tmp.take()
+                            let name_str = unique_tmp_name("");
+                            let c_name = meta::c_string_from_bytes(name_str.as_bytes())
+                                .map_err(|_| ApplyError::EscapesRoot)?;
+                            let display = tmp_dir_display.join(&name_str);
+                            let mut file =
+                                open_new_at_nofollow(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
+                            let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+                            file.write_all(bytes).map_err(at(&display))?;
+                            file.sync_all().map_err(at(&display))?;
+                            apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
+                            Ok(staged)
                         }
                     }
                 }
                 FileSource::HostFile(src_host) => {
                     let mut src = open_nofollow_nonblock(src_host).map_err(at(src_host))?;
-                    let mut stage = BulkStage::open(root, false)?;
-                    io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
-                    stage.sync()?;
-                    stage.tmp.take()
+                    let name_str = unique_tmp_name("");
+                    let c_name = meta::c_string_from_bytes(name_str.as_bytes())
+                        .map_err(|_| ApplyError::EscapesRoot)?;
+                    let display = tmp_dir_display.join(&name_str);
+                    let mut file = open_new_at_nofollow(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
+                    let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+                    io::copy(&mut src, &mut file).map_err(at(&display))?;
+                    file.sync_all().map_err(at(&display))?;
+                    apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
+                    Ok(staged)
                 }
-            };
-            fs::set_permissions(tmp.path(), Permissions::from_mode(mode & 0o7777))
-                .map_err(at(tmp.path()))?;
-            filetime::set_file_mtime(tmp.path(), file_time(mtime_ns)).map_err(at(tmp.path()))?;
-            Ok(StagedEntry(tmp.into_path()))
+            }
         }
         StageableEntry::Symlink(source, meta) => {
             let size = meta.size();
@@ -787,11 +868,20 @@ pub(super) fn stage_prepared(
                 }
                 SymlinkSource::Target(link_target) => link_target.as_bytes().to_vec(),
             };
-            let tmp = StagedEntry(tmp_path(root, "sym-")?);
-            std::os::unix::fs::symlink(OsStr::from_bytes(&target_bytes), tmp.path())
-                .map_err(at(tmp.path()))?;
-            set_symlink_mtime(tmp.path(), mtime_ns)?;
-            Ok(tmp)
+            let name_str = unique_tmp_name("sym-");
+            let c_name =
+                meta::c_string_from_bytes(name_str.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+            let display = tmp_dir_display.join(&name_str);
+            let c_target = meta::c_string_from_bytes(&target_bytes).map_err(at(&display))?;
+            if unsafe {
+                libc::symlinkat(c_target.as_ptr(), tmp_dir_fd.as_raw_fd(), c_name.as_ptr())
+            } != 0
+            {
+                return Err(at(&display)(io::Error::last_os_error()));
+            }
+            let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+            set_symlink_mtime_at(staged.dir_fd(), staged.name(), &display, mtime_ns)?;
+            Ok(staged)
         }
         StageableEntry::Dir(dir) => {
             // Preserve the intended permission bits immediately while ensuring owner
@@ -799,12 +889,24 @@ pub(super) fn stage_prepared(
             // if the target directory mode is read-only (e.g. 0o555 or 0o000). Normal
             // owner-writable directories thus carry their exact intended mode before
             // swap, while `finish_applied` still sets final mode/mtime right after.
-            let tmp = StagedEntry(tmp_path(root, "dir-")?);
-            fs::create_dir(tmp.path()).map_err(at(tmp.path()))?;
+            let name_str = unique_tmp_name("dir-");
+            let c_name =
+                meta::c_string_from_bytes(name_str.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+            let display = tmp_dir_display.join(&name_str);
             let staged_mode = (dir.mode() & 0o7777) | 0o700;
-            fs::set_permissions(tmp.path(), Permissions::from_mode(staged_mode))
-                .map_err(at(tmp.path()))?;
-            Ok(tmp)
+            if unsafe {
+                libc::mkdirat(
+                    tmp_dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    staged_mode as libc::mode_t,
+                )
+            } != 0
+            {
+                return Err(at(&display)(io::Error::last_os_error()));
+            }
+            let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+            chmod_child_nofollow(staged.dir_fd(), staged.name(), staged_mode, &display)?;
+            Ok(staged)
         }
     }
 }
@@ -828,9 +930,10 @@ mod tests {
         _previous: Option<&FileMetadata>,
         verified: VerifiedContent,
     ) -> Result<(), ApplyError> {
+        let handle = meta::RootHandle::open(root).map_err(at(root))?;
+        let target = meta::RootedTarget::new(handle, path.clone());
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
-            root,
-            path,
+            &target,
             Mutation::ForceInstall(PreparedEntry::from_source(
                 new.clone(),
                 LiveSource::Verified(verified),
@@ -991,6 +1094,7 @@ mod tests {
         let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
 
+        let root_handle = meta::RootHandle::open(&root).unwrap();
         for (target_mode, expected_staged) in [
             (0o040755u32, 0o755u32),
             (0o040750, 0o750),
@@ -1000,7 +1104,7 @@ mod tests {
             (0o040000, 0o700),
         ] {
             let staged =
-                stage_prepared(&root, StageableEntry::Dir(DirMetadata::new(0, target_mode)))
+                stage_prepared(&root_handle, StageableEntry::Dir(DirMetadata::new(0, target_mode)))
                     .unwrap();
             let md = fs::symlink_metadata(staged.path()).unwrap();
             assert!(md.file_type().is_dir());

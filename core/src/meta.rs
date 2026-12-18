@@ -602,6 +602,44 @@ impl RootHandle {
         self.dir_fd.as_raw_fd()
     }
 
+    /// Open an independent `O_RDONLY | O_DIRECTORY | O_CLOEXEC` descriptor for
+    /// this pinned root via `openat(self.as_raw_fd(), ".", ...)`.
+    pub(crate) fn dup_root_fd(&self) -> io::Result<OwnedFd> {
+        let fd = unsafe {
+            libc::openat(
+                self.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Open the parent directory of `rel` strictly beneath this pinned root via
+    /// `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` and
+    /// return its leaf component as a `CString`.
+    pub(crate) fn open_parent_confined(&self, rel: &CanonicalPath) -> io::Result<RootedParent> {
+        match open_parent_confined_from_fd(self.as_raw_fd(), rel)? {
+            ConfinedParentOutcome::Root => Ok(RootedParent::Root),
+            ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+                let owned = match parent_fd {
+                    DirFdHandle::Owned(fd) => fd,
+                    DirFdHandle::Borrowed(_) => self.dup_root_fd()?,
+                };
+                Ok(RootedParent::Entry {
+                    parent_fd: owned,
+                    leaf,
+                })
+            }
+            ConfinedParentOutcome::Missing => Ok(RootedParent::Missing),
+            ConfinedParentOutcome::Obstructed(anc) => Ok(RootedParent::Obstructed(anc)),
+            ConfinedParentOutcome::Unreadable => Ok(RootedParent::Unreadable),
+        }
+    }
+
     /// Verify that the live host path at [`Self::display_root`] still resolves
     /// to a directory with the exact pinned `(dev, ino)` identity captured when
     /// this handle was opened.
@@ -622,6 +660,15 @@ impl RootHandle {
         }
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum RootedParent {
+    Root,
+    Entry { parent_fd: OwnedFd, leaf: CString },
+    Missing,
+    Obstructed(CanonicalPath),
+    Unreadable,
 }
 
 /// Owned rooted filesystem target that crosses asynchronous worker
@@ -1149,7 +1196,7 @@ impl Drop for DirStream {
     }
 }
 
-fn c_string_from_bytes(bytes: &[u8]) -> io::Result<CString> {
+pub(crate) fn c_string_from_bytes(bytes: &[u8]) -> io::Result<CString> {
     CString::new(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1175,7 +1222,7 @@ fn open_root_dir(root: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn fstat_fd(fd: RawFd) -> io::Result<EntryStat> {
+pub(crate) fn fstat_fd(fd: RawFd) -> io::Result<EntryStat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1183,7 +1230,7 @@ fn fstat_fd(fd: RawFd) -> io::Result<EntryStat> {
     Ok(EntryStat::from_libc(&st))
 }
 
-fn fstatat_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<EntryStat> {
+pub(crate) fn fstatat_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<EntryStat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe {
         libc::fstatat(
@@ -1199,7 +1246,7 @@ fn fstatat_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<EntryStat> {
     Ok(EntryStat::from_libc(&st))
 }
 
-fn readlinkat_confined(parent_fd: RawFd, leaf: &CStr, size_hint: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn readlinkat_confined(parent_fd: RawFd, leaf: &CStr, size_hint: u64) -> io::Result<Vec<u8>> {
     let mut cap = usize::try_from(size_hint).unwrap_or(256).clamp(64, 4096) + 1;
     loop {
         let mut buf = vec![0u8; cap];
@@ -1225,7 +1272,7 @@ fn readlinkat_confined(parent_fd: RawFd, leaf: &CStr, size_hint: u64) -> io::Res
     }
 }
 
-fn open_regular_at_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<(fs::File, EntryStat)> {
+pub(crate) fn open_regular_at_nofollow(parent_fd: RawFd, leaf: &CStr) -> io::Result<(fs::File, EntryStat)> {
     let fd = unsafe {
         libc::openat(
             parent_fd,
@@ -1310,9 +1357,79 @@ impl DirFdHandle {
     }
 }
 
+/// Open a child directory for path traversal without following symlinks.
+/// Uses `O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` first, and on
+/// execute-only directories (`EACCES` on `O_RDONLY`) falls back to `O_SEARCH`
+/// (macOS) or `O_PATH` (Linux, only when search bits exist) so traversing a
+/// `0o111` parent to reach a child matches POSIX semantics without ever
+/// following symlinks.
+pub(crate) fn open_dir_traverse_at(parent_fd: RawFd, comp: &CStr) -> io::Result<OwnedFd> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            comp.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        #[cfg(target_os = "macos")]
+        {
+            // macOS <sys/fcntl.h>: O_EXEC = 0x40000000, O_SEARCH = O_EXEC | O_DIRECTORY
+            const MACOS_O_SEARCH: libc::c_int = 0x4000_0000 | libc::O_DIRECTORY;
+            let sfd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    comp.as_ptr(),
+                    MACOS_O_SEARCH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sfd >= 0 {
+                return Ok(unsafe { OwnedFd::from_raw_fd(sfd) });
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if let Ok(st) = fstatat_nofollow(parent_fd, comp) {
+                if st.is_dir() && (st.mode() & 0o111) != 0 {
+                    let pfd = unsafe {
+                        libc::openat(
+                            parent_fd,
+                            comp.as_ptr(),
+                            libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if pfd >= 0 {
+                        return Ok(unsafe { OwnedFd::from_raw_fd(pfd) });
+                    }
+                }
+            }
+        }
+    }
+    Err(err)
+}
+
 fn open_dir_confined_from_fd(
     root_fd: RawFd,
     relative: &CanonicalPath,
+) -> io::Result<ConfinedDirOutcome> {
+    open_dir_confined_from_fd_mode(root_fd, relative, false)
+}
+
+fn open_dir_confined_for_traverse(
+    root_fd: RawFd,
+    relative: &CanonicalPath,
+) -> io::Result<ConfinedDirOutcome> {
+    open_dir_confined_from_fd_mode(root_fd, relative, true)
+}
+
+fn open_dir_confined_from_fd_mode(
+    root_fd: RawFd,
+    relative: &CanonicalPath,
+    traverse_only_final: bool,
 ) -> io::Result<ConfinedDirOutcome> {
     let rel = relative.as_str().trim_start_matches('/');
     if rel.is_empty() {
@@ -1328,43 +1445,56 @@ fn open_dir_confined_from_fd(
         }
         return Ok(ConfinedDirOutcome::Dir(unsafe { OwnedFd::from_raw_fd(fd) }));
     }
+    let parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
+    let last_idx = parts.len() - 1;
     let mut cur_fd: Option<OwnedFd> = None;
     let mut anc_rel = String::with_capacity(relative.as_str().len());
-    for part in rel.split('/').filter(|part| !part.is_empty()) {
+    for (idx, part) in parts.into_iter().enumerate() {
         anc_rel.push('/');
         anc_rel.push_str(part);
         let c_comp = c_string_from_bytes(part.as_bytes())?;
         let parent_raw = cur_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
-        let next_fd = unsafe {
-            libc::openat(
-                parent_raw,
-                c_comp.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
+        let allow_traverse_only = traverse_only_final || idx < last_idx;
+        let open_res = if allow_traverse_only {
+            open_dir_traverse_at(parent_raw, &c_comp)
+        } else {
+            let next_fd = unsafe {
+                libc::openat(
+                    parent_raw,
+                    c_comp.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if next_fd >= 0 {
+                Ok(unsafe { OwnedFd::from_raw_fd(next_fd) })
+            } else {
+                Err(io::Error::last_os_error())
+            }
         };
-        if next_fd >= 0 {
-            cur_fd = Some(unsafe { OwnedFd::from_raw_fd(next_fd) });
-            continue;
-        }
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::ENOENT) => return Ok(ConfinedDirOutcome::Missing),
-            Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK) => {
-                let obstructed = CanonicalPath::parse(&anc_rel)
-                    .expect("prefix of valid CanonicalPath is canonical");
-                return Ok(ConfinedDirOutcome::Obstructed(obstructed));
+        match open_res {
+            Ok(owned) => {
+                cur_fd = Some(owned);
+                continue;
             }
-            Some(libc::EACCES | libc::EPERM) => {
-                if let Ok(st) = fstatat_nofollow(parent_raw, &c_comp) {
-                    if !st.is_dir() {
-                        let obstructed = CanonicalPath::parse(&anc_rel)
-                            .expect("prefix of valid CanonicalPath is canonical");
-                        return Ok(ConfinedDirOutcome::Obstructed(obstructed));
-                    }
+            Err(err) => match err.raw_os_error() {
+                Some(libc::ENOENT) => return Ok(ConfinedDirOutcome::Missing),
+                Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK) => {
+                    let obstructed = CanonicalPath::parse(&anc_rel)
+                        .expect("prefix of valid CanonicalPath is canonical");
+                    return Ok(ConfinedDirOutcome::Obstructed(obstructed));
                 }
-                return Ok(ConfinedDirOutcome::Unreadable);
-            }
-            _ => return Err(err),
+                Some(libc::EACCES | libc::EPERM) => {
+                    if let Ok(st) = fstatat_nofollow(parent_raw, &c_comp) {
+                        if !st.is_dir() {
+                            let obstructed = CanonicalPath::parse(&anc_rel)
+                                .expect("prefix of valid CanonicalPath is canonical");
+                            return Ok(ConfinedDirOutcome::Obstructed(obstructed));
+                        }
+                    }
+                    return Ok(ConfinedDirOutcome::Unreadable);
+                }
+                _ => return Err(err),
+            },
         }
     }
     Ok(ConfinedDirOutcome::Dir(
@@ -1397,7 +1527,7 @@ fn open_parent_confined_from_fd(
             leaf,
         });
     }
-    match open_dir_confined_from_fd(root_fd, &parent_rel) {
+    match open_dir_confined_for_traverse(root_fd, &parent_rel) {
         Ok(ConfinedDirOutcome::Dir(parent_fd)) => Ok(ConfinedParentOutcome::Entry {
             parent_fd: DirFdHandle::Owned(parent_fd),
             leaf,

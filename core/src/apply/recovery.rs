@@ -1,14 +1,14 @@
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, Permissions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::meta::{self, FileMetadata};
-use crate::path::{CanonicalPath, EntryName, RESERVED_TMP};
+use crate::path::{CanonicalPath, EntryName, RESERVED_TMP, canonical_to_host};
 use crate::storage::{CheckoutId, MutationId, RedbStorage};
 
 use super::displacement::{
@@ -60,6 +60,86 @@ pub(super) enum TargetSlotState {
         ancestor: PathBuf,
         detail: &'static str,
     },
+}
+
+/// Descriptor-relative counterpart to [`TargetSlotState`] anchored on a pinned
+/// [`meta::RootHandle`], returning the already-open `parent_fd`, `leaf`, and
+/// `EntryStat` when occupied so callers never re-traverse the root pathname.
+#[derive(Debug)]
+pub(super) enum TargetSlotStateAt {
+    Absent {
+        #[allow(dead_code)]
+        target: PathBuf,
+        missing_ancestors: bool,
+    },
+    Occupied {
+        parent_fd: OwnedFd,
+        leaf: CString,
+        target: PathBuf,
+        stat: meta::EntryStat,
+    },
+    ObstructedAncestor {
+        ancestor: PathBuf,
+        detail: &'static str,
+    },
+}
+
+/// Inspect `target_rel` strictly beneath `root.as_raw_fd()` via
+/// `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` and
+/// `fstatat(..., AT_SYMLINK_NOFOLLOW)`, NEVER following any symlink ancestor
+/// or traversing `root.display_root()`.
+pub(super) fn probe_target_slot_at(
+    root: &meta::RootHandle,
+    target_rel: &CanonicalPath,
+) -> Result<TargetSlotStateAt, ApplyError> {
+    let root_path = root.display_root();
+    if target_rel.is_root() {
+        return Ok(TargetSlotStateAt::ObstructedAncestor {
+            ancestor: root_path.to_path_buf(),
+            detail: "target is root",
+        });
+    }
+    let target = canonical_to_host(root_path, target_rel);
+    match root.open_parent_confined(target_rel).map_err(at(&target))? {
+        meta::RootedParent::Root => Ok(TargetSlotStateAt::ObstructedAncestor {
+            ancestor: root_path.to_path_buf(),
+            detail: "target is root",
+        }),
+        meta::RootedParent::Missing => Ok(TargetSlotStateAt::Absent {
+            target,
+            missing_ancestors: true,
+        }),
+        meta::RootedParent::Obstructed(anc) => Ok(TargetSlotStateAt::ObstructedAncestor {
+            ancestor: canonical_to_host(root_path, &anc),
+            detail: "ancestor is a symlink or non-directory",
+        }),
+        meta::RootedParent::Unreadable => Err(at(&target)(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        ))),
+        meta::RootedParent::Entry { parent_fd, leaf } => {
+            match meta::fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
+                Ok(stat) => Ok(TargetSlotStateAt::Occupied {
+                    parent_fd,
+                    leaf,
+                    target,
+                    stat,
+                }),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    Ok(TargetSlotStateAt::Absent {
+                        target,
+                        missing_ancestors: false,
+                    })
+                }
+                Err(err) if is_obstructed_ancestor_io(&err) => {
+                    Ok(TargetSlotStateAt::ObstructedAncestor {
+                        ancestor: target,
+                        detail: "target path obstructed by non-directory or symlink ancestor",
+                    })
+                }
+                Err(err) => Err(at(&target)(err)),
+            }
+        }
+    }
 }
 
 pub(super) fn is_obstructed_ancestor_io(err: &io::Error) -> bool {
@@ -519,7 +599,8 @@ pub(super) fn quarantine_displaced_entry(
                     canonical_path: None,
                 } => target_rel,
             };
-            let rescued = rescue_displaced_to_conflicts(root, conflict_canon, entry_path)?;
+            let root_handle = meta::RootHandle::open(root).map_err(at(root))?;
+            let rescued = rescue_displaced_to_conflicts(&root_handle, conflict_canon, entry_path)?;
             remove_path_tree(entry_path, false, true)?;
             if let Some(rec) = record_path {
                 match fs::remove_file(rec) {
@@ -1247,6 +1328,10 @@ mod tests {
     use crate::path::{CanonicalPath, conflict_sidecar_path};
     use crate::storage::MutationId;
 
+    fn target_in(root: &Path, path: &CanonicalPath) -> meta::RootedTarget {
+        meta::RootedTarget::new(meta::RootHandle::open(root).unwrap(), path.clone())
+    }
+
     #[test]
     fn crash_recovery_rescues_uncommitted_slave_displaced_file_and_directory() {
         let base = tempfile::tempdir().unwrap();
@@ -1264,8 +1349,7 @@ mod tests {
             hash_bytes(remote_bytes),
         );
         let TxOutcome::Ready(validated_file) = PreparedMutation::execute(
-            &root,
-            &CanonicalPath::parse("/note.txt").unwrap(),
+            &target_in(&root, &CanonicalPath::parse("/note.txt").unwrap()),
             Mutation::ForceInstall(PreparedEntry::File(
                 FileSource::Bytes(remote_bytes),
                 remote_meta,
@@ -1301,8 +1385,7 @@ mod tests {
             hash_bytes(replacement),
         );
         let TxOutcome::Ready(validated_dir) = PreparedMutation::execute(
-            &root,
-            &CanonicalPath::parse("/pkg").unwrap(),
+            &target_in(&root, &CanonicalPath::parse("/pkg").unwrap()),
             Mutation::ForceInstall(PreparedEntry::File(
                 FileSource::Bytes(replacement),
                 rep_meta,
@@ -1366,8 +1449,7 @@ mod tests {
         fs::write(&host1, v1).unwrap();
         let obs1 = meta::observe_path(&host1).unwrap().into_present().unwrap();
         let TxOutcome::Ready(uncommitted_rm) = PreparedMutation::execute(
-            &root,
-            &CanonicalPath::parse("/keep.txt").unwrap(),
+            &target_in(&root, &CanonicalPath::parse("/keep.txt").unwrap()),
             Mutation::Remove {
                 expected: ExpectedEntry::from_meta(obs1.as_meta()),
             },
@@ -1391,8 +1473,7 @@ mod tests {
         fs::write(&host2, b"gone-for-good").unwrap();
         let obs2 = meta::observe_path(&host2).unwrap().into_present().unwrap();
         let TxOutcome::Ready(committed_rm) = PreparedMutation::execute(
-            &root,
-            &CanonicalPath::parse("/deleted.txt").unwrap(),
+            &target_in(&root, &CanonicalPath::parse("/deleted.txt").unwrap()),
             Mutation::Remove {
                 expected: ExpectedEntry::from_meta(obs2.as_meta()),
             },
@@ -1438,8 +1519,7 @@ mod tests {
             hash_bytes(incoming),
         );
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
-            &root,
-            &CanonicalPath::parse("/locked.txt").unwrap(),
+            &target_in(&root, &CanonicalPath::parse("/locked.txt").unwrap()),
             Mutation::ForceInstall(PreparedEntry::File(FileSource::Bytes(incoming), meta)),
             DisplacedDisposition::PreserveAsConflict {
                 canonical_path: CanonicalPath::parse("/src/locked.txt").unwrap(),
@@ -2373,8 +2453,7 @@ mod tests {
         let orig_obs = meta::observe_path(&host).unwrap().into_present().unwrap();
         let dir_meta = DirMetadata::new(1_700_000_050_000, dir_mode);
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
-            root,
-            &path,
+            &target_in(root, &path),
             Mutation::Replace {
                 expected: ExpectedEntry::from_meta(orig_obs.as_meta()),
                 new: PreparedEntry::Dir(dir_meta),
@@ -2474,7 +2553,8 @@ mod tests {
         let target_md_before = fs::symlink_metadata(&target).unwrap();
 
         let dir_meta = DirMetadata::new(1_700_000_060_000, 0o040755);
-        let mut staged = stage_prepared(&root, StageableEntry::Dir(dir_meta)).unwrap();
+        let root_handle = meta::RootHandle::open(&root).unwrap();
+        let mut staged = stage_prepared(&root_handle, StageableEntry::Dir(dir_meta)).unwrap();
         assert_eq!(
             fs::symlink_metadata(staged.path()).unwrap().mode() & 0o777,
             0o755,

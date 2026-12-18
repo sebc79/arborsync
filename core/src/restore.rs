@@ -525,6 +525,14 @@ fn apply_disk(
     manifest: &CompleteManifest,
 ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
     let mut widen_guard = widen_readonly_dirs(central_handle, prefix, changes, manifest)?;
+    let pinned_central = match central_handle {
+        Some(handle) => handle.clone(),
+        None => {
+            fs::create_dir_all(central_root).map_err(|err| io_at(central_root, err))?;
+            meta::RootHandle::open(central_root).map_err(|err| io_at(central_root, err))?
+        }
+    };
+    let central_fs = meta::RootedFs::at_handle(&pinned_central);
     let mut dirty_dirs = apply::DirSyncBatch::default();
 
     let mut deletes: Vec<&CanonicalPath> = changes
@@ -534,9 +542,9 @@ fn apply_disk(
         .collect();
     deletes.sort_by_key(|p| std::cmp::Reverse(p.depth()));
     for path in deletes {
+        let target = central_fs.target(path)?;
         if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-            central_root,
-            path,
+            &target,
             apply::Mutation::ForceRemove { recursive: true },
             apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
@@ -553,7 +561,7 @@ fn apply_disk(
     writes.sort_by_key(|p| p.depth());
     for path in writes {
         let meta = manifest.get(path).expect("write change exists in manifest");
-        install(central_root, source, prefix, path, meta, &mut dirty_dirs)?;
+        install(central_fs, source, prefix, path, meta, &mut dirty_dirs)?;
     }
     dirty_dirs.sync_all()?;
 
@@ -570,9 +578,9 @@ fn apply_disk(
     }
     dirs.sort_by(|(a, _, _), (b, _, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
     for (path, meta, dir_meta) in dirs {
+        let target = central_fs.target(path)?;
         if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-            central_root,
-            path,
+            &target,
             apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(dir_meta)),
             apply::DisplacedDisposition::DisposableTrash,
             Some(&mut dirty_dirs),
@@ -589,20 +597,21 @@ fn apply_disk(
 }
 
 fn install(
-    central_root: &Path,
+    central_fs: meta::RootedFs<'_>,
     source: &Path,
     prefix: &CanonicalPath,
     path: &CanonicalPath,
     meta: &FileMetadata,
     dirty_dirs: &mut apply::DirSyncBatch,
 ) -> Result<(), RestoreError> {
+    let central_root = central_fs.root();
+    let target = central_fs.target(path)?;
     let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match *meta {
         FileMetadata::Dir(dir) => {
             let writable = dir.with_mode((dir.mode() & 0o7777) | 0o700);
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-                central_root,
-                path,
+                &target,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(writable)),
                 apply::DisplacedDisposition::DisposableTrash,
                 Some(dirty_dirs),
@@ -612,8 +621,7 @@ fn install(
         }
         FileMetadata::File(file_meta) => {
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-                central_root,
-                path,
+                &target,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::File(
                     apply::FileSource::HostFile(&src_host),
                     file_meta,
@@ -627,8 +635,7 @@ fn install(
         FileMetadata::Symlink(sym_meta) => {
             let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
             if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
-                central_root,
-                path,
+                &target,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::Symlink(
                     apply::SymlinkSource::Target(link_target.as_os_str()),
                     sym_meta,
@@ -1202,9 +1209,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let central_handle = meta::RootHandle::open(&central).unwrap();
+        let central_fs = meta::RootedFs::at_handle(&central_handle);
         let mut dirty_dirs = apply::DirSyncBatch::default();
         install(
-            &central,
+            central_fs,
             &source,
             &prefix("/src"),
             &prefix("/src/replace.txt"),
@@ -1213,7 +1222,7 @@ mod tests {
         )
         .unwrap();
         install(
-            &central,
+            central_fs,
             &source,
             &prefix("/src"),
             &prefix("/src/was_fifo.txt"),

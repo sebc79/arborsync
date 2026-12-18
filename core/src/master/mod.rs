@@ -1066,9 +1066,9 @@ impl Master {
                 WriteAuthority::Recovery { .. } => apply::DisplacedDisposition::DisposableTrash,
             };
             let wrote_intent = self.persist_recovery_intent_if_clean(&authority, &path)?;
+            let target = self.central_fs().target(&path)?;
             let applied = match apply::PreparedMutation::execute(
-                &self.central_root,
-                &path,
+                &target,
                 mutation,
                 disposition,
                 None,
@@ -1326,9 +1326,9 @@ impl Master {
             WriteAuthority::Recovery { .. } => apply::DisplacedDisposition::DisposableTrash,
         };
         let wrote_intent = self.persist_recovery_intent_if_clean(&authority, &path)?;
+        let target = self.central_fs().target(&path)?;
         let validated = match apply::PreparedMutation::execute(
-            &self.central_root,
-            &path,
+            &target,
             mutation,
             disposition,
             None,

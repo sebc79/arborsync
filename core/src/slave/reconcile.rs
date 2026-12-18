@@ -10,7 +10,7 @@ use crate::hashing::{HashKey, HashNeed};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, DirMetadata, EntryKind, FileMetadata, Inspected};
-use crate::path::{CanonicalPath, EntryName, confine_host, join_central};
+use crate::path::{CanonicalPath, EntryName, join_central};
 use crate::protocol::{OperationId, ProtocolMessage};
 use crate::rules::{LocalReconcileState, TreeAuthority, WalkAction, decide_under};
 use crate::storage::DurableOutboundOp;
@@ -529,15 +529,14 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<EnsuredDir, SlaveError> {
-        let (local, relative) = self.checkout_target(checkout_id, path)?;
-        let host = confine_host(&local, &relative)?;
+        let target = self.checkout_rooted_target(checkout_id, path)?;
+        let host = target.display_path();
         let default_dir = DirMetadata::new(0, 0o040755);
 
         // Step 1: Attempt conditional creation via the no-replace mutation layer
         // (never calling raw `fs::create_dir_all`, which follows symlinks).
         let validated = match apply::PreparedMutation::execute(
-            &local,
-            &relative,
+            &target,
             apply::Mutation::Create(apply::PreparedEntry::Dir(default_dir)),
             apply::DisplacedDisposition::DisposableTrash,
             None,
@@ -577,8 +576,7 @@ impl Slave {
                     }
                 };
                 match apply::PreparedMutation::execute(
-                    &local,
-                    &relative,
+                    &target,
                     apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(default_dir)),
                     disposition,
                     None,

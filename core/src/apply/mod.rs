@@ -14,9 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash::FileNode;
 use crate::meta::{
-    DirMetadata, FileMetadata, Observation, RegularFileMetadata, SymlinkMetadata, VerifiedMetadata,
+    self, DirMetadata, FileMetadata, Observation, RegularFileMetadata, SymlinkMetadata,
+    VerifiedMetadata,
 };
-use crate::path::{CanonicalPath, confine_host};
+#[cfg(test)]
+use crate::path::CanonicalPath;
 use crate::storage::RedbStoreError;
 
 pub use displacement::DisplacedEntry;
@@ -27,7 +29,7 @@ pub(crate) use displacement::write_test_displaced_record_v2;
 pub use filesystem::remove_trash;
 pub(crate) use filesystem::{
     DirSyncBatch, StableStatObservation, StatSnapshot, observe_path_once_stable_with_stat,
-    open_nofollow_nonblock, walk_raw_dir_tree,
+    open_nofollow_nonblock, rename_in_root, walk_raw_dir_tree,
 };
 #[cfg(test)]
 pub(crate) use filesystem::file_time;
@@ -92,8 +94,8 @@ pub enum ApplyError {
     Rollback(#[from] RollbackError),
 }
 
-pub(super) fn host_in_root(root: &Path, path: &CanonicalPath) -> Result<PathBuf, ApplyError> {
-    confine_host(root, path).map_err(|_| ApplyError::EscapesRoot)
+pub(super) fn verify_live_root(root: &meta::RootHandle) -> Result<(), ApplyError> {
+    root.verify_live_root().map_err(at(root.display_root()))
 }
 
 pub(super) fn at(path: &Path) -> impl Fn(io::Error) -> ApplyError + '_ {
@@ -286,9 +288,10 @@ pub(super) mod test_helpers {
         meta: &FileMetadata,
         bytes: &[u8],
     ) -> Result<(), ApplyError> {
+        let handle = meta::RootHandle::open(root).map_err(at(root))?;
+        let target = meta::RootedTarget::new(handle, path.clone());
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
-            root,
-            path,
+            &target,
             Mutation::ForceInstall(PreparedEntry::from_source(
                 meta.clone(),
                 LiveSource::Bytes(bytes),
@@ -322,9 +325,10 @@ pub(super) mod test_helpers {
         path: &CanonicalPath,
         defer: Option<&mut DirSyncBatch>,
     ) -> Result<(), ApplyError> {
+        let handle = meta::RootHandle::open(root).map_err(at(root))?;
+        let target = meta::RootedTarget::new(handle, path.clone());
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
-            root,
-            path,
+            &target,
             Mutation::ForceRemove { recursive: true },
             DisplacedDisposition::DisposableTrash,
             defer,

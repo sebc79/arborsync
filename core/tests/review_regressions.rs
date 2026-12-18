@@ -24545,3 +24545,426 @@ fn async_hash_obstructed_parent_converges_replacement_symlink_on_slave_and_maste
         assert_eq!(indexed_d.content_hash(), sym_d_hash);
     }
 }
+
+/// Round 31 Finding 1 (Critical, E2E):
+/// If a Slave checkout directory is moved aside and replaced with a symlink
+/// pointing to an unrelated directory outside the checkout after activation,
+/// every inbound mutation (`Delete`, `FileAnnounce`/directory install, and
+/// `Rename`) MUST fail with `Err(...)` without deleting, creating, or renaming
+/// anything in the outside directory, and without mutating the Slave index.
+/// Restoring the original checkout lets subsequent inbound mutations succeed.
+#[test]
+fn substituted_checkout_root_rejects_inbound_delete_and_install_without_touching_outside() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let local = a.local("src");
+    let x_meta = a.seed_remote_file("src", "/src/x", b"inside");
+    assert_eq!(fs::read(local.join("x")).unwrap(), b"inside");
+
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path();
+    fs::write(outside.join("x"), b"OUTSIDE_UNRELATED").unwrap();
+
+    // Detach the checkout root and substitute a symlink pointing outside.
+    let saved = local.parent().unwrap().join("src_saved");
+    fs::rename(&local, &saved).unwrap();
+    std::os::unix::fs::symlink(outside, &local).unwrap();
+
+    // 1. Legitimate inbound `Delete("/src/x")` must be rejected without touching `outside/x`.
+    let del_res = a.handle(delete_msg("src", "/src/x", file_node(&x_meta)));
+    assert!(
+        del_res.is_err(),
+        "Delete on substituted checkout root must fail, got {del_res:?}"
+    );
+    assert_eq!(
+        fs::read(outside.join("x")).unwrap(),
+        b"OUTSIDE_UNRELATED",
+        "outside/x must remain completely untouched"
+    );
+    assert!(
+        a.meta("src", &p("/src/x")).unwrap().is_some(),
+        "Slave index must still retain /src/x after rejected Delete"
+    );
+
+    // 2. Legitimate inbound directory install (`FileAnnounce` for `/src/newdir`) must be rejected.
+    let install_res = a.handle(announce("src", "/src/newdir", dir_meta(), None));
+    assert!(
+        install_res.is_err(),
+        "FileAnnounce install on substituted checkout root must fail, got {install_res:?}"
+    );
+    assert!(
+        !outside.join("newdir").exists(),
+        "outside/newdir must NOT be created"
+    );
+    assert!(
+        a.meta("src", &p("/src/newdir")).unwrap().is_none(),
+        "Slave index must NOT record /src/newdir"
+    );
+
+    // 3. Legitimate inbound `Rename("/src/x" -> "/src/y")` must be rejected.
+    let ren_res = a.handle(rename_msg(
+        "src",
+        "/src/x",
+        "/src/y",
+        file_node(&x_meta),
+        x_meta.clone(),
+    ));
+    assert!(
+        ren_res.is_err(),
+        "Rename on substituted checkout root must fail, got {ren_res:?}"
+    );
+    assert_eq!(
+        fs::read(outside.join("x")).unwrap(),
+        b"OUTSIDE_UNRELATED",
+        "outside/x must NOT be renamed away"
+    );
+    assert!(
+        !outside.join("y").exists(),
+        "outside/y must NOT be created by Rename"
+    );
+
+    // 4. Restore the original checkout root and verify inbound `Delete("/src/x")` succeeds cleanly.
+    fs::remove_file(&local).unwrap();
+    fs::rename(&saved, &local).unwrap();
+    let ok_res = a.handle(delete_msg("src", "/src/x", file_node(&x_meta)));
+    assert!(
+        ok_res.is_ok(),
+        "Delete after restoring original checkout root must succeed, got {ok_res:?}"
+    );
+    assert!(!local.join("x").exists());
+    assert!(a.meta("src", &p("/src/x")).unwrap().is_none());
+    assert_eq!(fs::read(outside.join("x")).unwrap(), b"OUTSIDE_UNRELATED");
+}
+
+/// Round 31 Finding 2 (High, E2E — both reproduced variants):
+/// 1. Variant A (Hash Absent): If a checkout root is detached after a `HashNeed`
+///    is issued and the file is deleted from the detached original directory
+///    while a replacement directory at `local` still has the file, committing
+///    the resulting `HashOutcome::Absent` MUST NOT emit `Delete(/src/x)`, MUST
+///    leave `PENDING_OUTBOUND` empty, and MUST retain `/src/x` in the index.
+/// 2. Variant B (Pending Rescan Stat): If a `RescanStat` batch containing a new
+///    directory is inspected before the checkout root is detached and replaced
+///    by a directory without that entry, `apply_rescan_stats(stated)` MUST
+///    abort with `Err(...)`, emit ZERO `FileAnnounce`, and NOT index the entry.
+#[test]
+fn detached_checkout_root_refuses_hash_absent_delete_and_pending_rescan_announce() {
+    use arborsync_core::hashing::HashOutcome;
+    use arborsync_core::slave::RescanStat;
+
+    // Variant A: Hash Absent on detached checkout root.
+    {
+        let s = SyncSandbox::new();
+        let store = mem_store();
+        let local = s.add_checkout("dev-alice", "src");
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let ck = arborsync_core::CheckoutId::new("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        let _ = a.seed_remote_file("src", "/src/x", b"v1");
+        assert!(a.meta("src", &p("/src/x")).unwrap().is_some());
+
+        // Edit `/src/x` to `"v2"` and capture the external `HashNeed` job.
+        fs::write(local.join("x"), b"v2").unwrap();
+        let plan = a
+            .plan_local("src", LocalEvent::Changed(p("/src/x")))
+            .unwrap();
+        let mut jobs = plan.hash;
+        jobs.extend(a.take_hash_jobs());
+        assert_eq!(jobs.len(), 1, "expected one external HashNeed for /src/x");
+        let job = jobs.into_iter().next().unwrap();
+
+        // Detach checkout root -> `saved`, create a fresh replacement directory
+        // at `&local` still holding `x` ("v1"), and delete `x` from `saved`.
+        let saved = local.parent().unwrap().join("src_detached_a");
+        fs::rename(&local, &saved).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("x"), b"v1").unwrap();
+        fs::remove_file(saved.join("x")).unwrap();
+
+        let done = job.run();
+        assert!(
+            matches!(done.outcome, HashOutcome::Absent),
+            "expected HashOutcome::Absent from detached original, got {done:?}"
+        );
+
+        let msgs = a.commit_hashed_batch(vec![done]).unwrap();
+        assert!(
+            !msgs.iter().any(|m| matches!(m, ProtocolMessage::Delete { .. })),
+            "detached checkout root must NEVER emit Delete from HashOutcome::Absent: {msgs:?}"
+        );
+        assert!(
+            store.list_pending_outbound(&ck).unwrap().is_empty(),
+            "PENDING_OUTBOUND must remain empty when HashOutcome::Absent arrives on detached root"
+        );
+        assert!(
+            a.meta("src", &p("/src/x")).unwrap().is_some(),
+            "/src/x must remain indexed on detached checkout root"
+        );
+    }
+
+    // Variant B: Pending `RescanStat` inspected before detaching checkout root.
+    {
+        let s = SyncSandbox::new();
+        let store = mem_store();
+        let local = s.add_checkout("dev-alice", "src");
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let local = a.local("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        fs::create_dir_all(local.join("newdir")).unwrap();
+        a.request_rescan("src").unwrap();
+
+        // Advance rescan until we capture a `RescanStat` batch containing `/src/newdir`,
+        // and inspect it BEFORE detaching the checkout root.
+        let mut stated_with_newdir = None;
+        for _ in 0..8 {
+            let batch = a.take_rescan_stats().unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            let has_newdir = batch.iter().any(|st| st.host() == local.join("newdir"));
+            let stated: Vec<_> = batch.into_iter().map(RescanStat::inspect).collect();
+            if has_newdir {
+                stated_with_newdir = Some(stated);
+                break;
+            }
+            let _ = a.apply_rescan_stats(stated).unwrap();
+        }
+        let stated = stated_with_newdir
+            .expect("expected RescanStat batch containing /src/newdir");
+
+        // Detach checkout root and replace `&local` with an empty directory (no `newdir`).
+        let saved = local.parent().unwrap().join("src_detached_b");
+        fs::rename(&local, &saved).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let err = a
+            .apply_rescan_stats(stated)
+            .expect_err("apply_rescan_stats must fail and abort rescan on detached root");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected descriptive live-root error"
+        );
+        assert!(
+            a.meta("src", &p("/src/newdir")).unwrap().is_none(),
+            "/src/newdir must NOT be indexed from pre-detach RescanStat"
+        );
+    }
+}
+
+/// Round 31 Finding 3 (High, E2E):
+/// `pretend_lines`, `plan_prefix`, and `restore_prefix` MUST all refuse an
+/// intermediate symlink in `central` that escapes to an outside directory along
+/// `prefix`, leaving files in the outside directory completely untouched.
+#[test]
+fn restore_refuses_intermediate_symlink_escaping_central_prefix() {
+    use arborsync_core::restore::{plan_prefix, pretend_lines, restore_prefix};
+
+    let base = tempfile::tempdir().unwrap();
+    let outside = base.path().join("outside");
+    let central = base.path().join("central");
+    let source = base.path().join("source");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(outside.join("sub/foreign"), b"FOREIGN_DATA").unwrap();
+    fs::create_dir_all(&central).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    std::os::unix::fs::symlink(&outside, central.join("alias")).unwrap();
+
+    let store = mem_store();
+    let prefix = p("/alias/sub");
+
+    assert!(
+        pretend_lines(&central, &source, &prefix).is_err(),
+        "pretend_lines must reject intermediate symlink escaping central"
+    );
+    assert!(
+        plan_prefix(&central, &source, &prefix).is_err(),
+        "plan_prefix must reject intermediate symlink escaping central"
+    );
+    assert!(
+        restore_prefix(&store, &central, &source, &prefix).is_err(),
+        "restore_prefix must reject intermediate symlink escaping central"
+    );
+    assert_eq!(
+        fs::read(outside.join("sub/foreign")).unwrap(),
+        b"FOREIGN_DATA",
+        "outside/sub/foreign must survive completely untouched"
+    );
+}
+
+/// Round 31 Finding 4 (Medium, E2E):
+/// When settling a durable outbound `Delete` or `Rename` via `TransferResult`
+/// fails with an I/O error before committing settlement (e.g. checkout root is
+/// temporarily detached during pre-settlement probe), the two-phase durable
+/// settlement MUST release the claim with `ReleaseDisposition::Requeue` so the
+/// `op_id` stays in `PENDING_OUTBOUND` and is cleanly replayed on the next
+/// mismatching `RootAck` once the checkout root is restored.
+#[test]
+fn durable_settlement_requeues_op_when_settlement_fails_before_commit() {
+    use arborsync_core::hash::SubtreeRoot;
+
+    // 1. Durable Delete settlement failure -> requeued and replayed with same op_id.
+    {
+        let s = SyncSandbox::new();
+        let store = mem_store();
+        let local = s.add_checkout("dev-alice", "src");
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let ck = arborsync_core::CheckoutId::new("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        let _ = a.seed_remote_file("src", "/src/x", b"v1");
+        fs::remove_file(local.join("x")).unwrap();
+        let del_msgs = a.note_local("src", LocalEvent::Removed(p("/src/x"))).unwrap();
+        let (tid1, op1) = del_msgs
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::Delete {
+                    transfer_id,
+                    op_id: Some(op_id),
+                    path,
+                    ..
+                } if path == &p("/src/x") => Some((*transfer_id, *op_id)),
+                _ => None,
+            })
+            .expect("expected durable Delete(/src/x)");
+
+        // Detach checkout root so pre-settlement `probe_presence` fails before commit.
+        let saved = local.parent().unwrap().join("src_saved_del");
+        fs::rename(&local, &saved).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let reject_res = a.handle(cas_reject(tid1, "src", "/src/x", None));
+        assert!(
+            reject_res.is_err(),
+            "Delete settlement must fail when checkout root is detached, got {reject_res:?}"
+        );
+        assert_eq!(
+            store.list_pending_outbound(&ck).unwrap().len(),
+            1,
+            "Delete op must remain in PENDING_OUTBOUND after pre-commit settlement failure"
+        );
+
+        // Restore original checkout root and deliver mismatching `RootAck` ->
+        // must replay the exact same `op1` without losing the operation.
+        fs::remove_dir_all(&local).unwrap();
+        fs::rename(&saved, &local).unwrap();
+        let replayed = a.send_and_drain(root_ack("src", "/src", false, SubtreeRoot::from_bytes([0x99; 32])));
+        assert!(
+            replayed.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Delete {
+                    op_id: Some(id),
+                    path,
+                    ..
+                } if *id == op1 && path == &p("/src/x")
+            )),
+            "expected Delete(/src/x) with original op_id {op1:?} to replay on RootAck, got {replayed:?}"
+        );
+    }
+
+    // 2. Durable Rename settlement failure -> requeued and replayed with same op_id.
+    {
+        let s = SyncSandbox::new();
+        let store = mem_store();
+        let local = s.add_checkout("dev-alice", "src");
+        let mut a = s.open_slave_with_store(
+            "dev-alice",
+            &[("src", "/src", &local)],
+            store.clone(),
+            MemoryContent::new(),
+        );
+        let ck = arborsync_core::CheckoutId::new("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        let _ = a.seed_remote_file("src", "/src/a", b"rename-body");
+        fs::rename(local.join("a"), local.join("b")).unwrap();
+        let ren_msgs = a
+            .note_local(
+                "src",
+                LocalEvent::Renamed {
+                    from: p("/src/a"),
+                    to: p("/src/b"),
+                },
+            )
+            .unwrap();
+        let (tid2, op2) = ren_msgs
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::Rename {
+                    transfer_id,
+                    op_id: Some(op_id),
+                    from,
+                    to,
+                    ..
+                } if from == &p("/src/a") && to == &p("/src/b") => Some((*transfer_id, *op_id)),
+                _ => None,
+            })
+            .expect("expected durable Rename(/src/a -> /src/b)");
+
+        // Detach checkout root so Rename pre-settlement probe fails before commit.
+        let saved = local.parent().unwrap().join("src_saved_ren");
+        fs::rename(&local, &saved).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let reject_res = a.handle(cas_reject(tid2, "src", "/src/a", None));
+        assert!(
+            reject_res.is_err(),
+            "Rename settlement must fail when checkout root is detached, got {reject_res:?}"
+        );
+        assert_eq!(
+            store.list_pending_outbound(&ck).unwrap().len(),
+            1,
+            "Rename op must remain in PENDING_OUTBOUND after pre-commit settlement failure"
+        );
+
+        // Restore original checkout root and deliver mismatching `RootAck` ->
+        // must replay the exact same `op2` without losing the operation.
+        fs::remove_dir_all(&local).unwrap();
+        fs::rename(&saved, &local).unwrap();
+        let replayed = a.send_and_drain(root_ack("src", "/src", false, SubtreeRoot::from_bytes([0x88; 32])));
+        assert!(
+            replayed.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Rename {
+                    op_id: Some(id),
+                    from,
+                    to,
+                    ..
+                } if *id == op2 && from == &p("/src/a") && to == &p("/src/b")
+            )),
+            "expected Rename(/src/a -> /src/b) with original op_id {op2:?} to replay on RootAck, got {replayed:?}"
+        );
+    }
+}
+

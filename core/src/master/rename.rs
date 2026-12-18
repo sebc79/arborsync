@@ -158,7 +158,7 @@ impl Master {
 
         let expected_from = apply::ExpectedEntry::from_meta(&from_previous);
         let validated = match apply::PreparedRename::execute_conditional(
-            &self.central_root,
+            &self.central_root_handle,
             &from,
             &to,
             expected_from,

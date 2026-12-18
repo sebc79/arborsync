@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read};
@@ -13,9 +13,12 @@ use filetime::FileTime;
 
 use crate::hash::ContentHash;
 use crate::meta::{self, EntryKind, FileMetadata, Observation, VerifiedMetadata, hash_bytes};
-use crate::path::{CanonicalPath, RESERVED_TMP, is_reserved_root_entry, join_central};
+use crate::path::{
+    CanonicalPath, RESERVED_TMP, canonical_to_host, is_reserved_root_entry, join_central,
+};
 
-use super::{ApplyError, apply_err_into_io, at};
+use super::displacement::{DISPLACED_SUBDIR, RETAINED_SUBDIR};
+use super::{ApplyError, apply_err_into_io, at, verify_live_root};
 
 /// Open a regular file read-only without following symlinks and without
 /// blocking on FIFOs. Verifies via `fstat` that the opened fd is a regular file.
@@ -25,19 +28,57 @@ pub(crate) fn open_nofollow_nonblock(path: &Path) -> io::Result<File> {
 
 #[derive(Default)]
 pub(crate) struct DirSyncBatch {
-    dirs: BTreeSet<PathBuf>,
+    dirs: BTreeMap<PathBuf, Option<OwnedFd>>,
+}
+
+fn dup_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+}
+
+fn fsync_dir_fd(dir_fd: RawFd, display_path: &Path) -> Result<(), ApplyError> {
+    if unsafe { libc::fsync(dir_fd) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::EBADF | libc::EROFS)
+    ) {
+        return Ok(());
+    }
+    Err(at(display_path)(err))
 }
 
 impl DirSyncBatch {
     fn record(&mut self, dir: &Path) {
         if !dir.as_os_str().is_empty() {
-            self.dirs.insert(dir.to_path_buf());
+            self.dirs.entry(dir.to_path_buf()).or_insert(None);
         }
     }
 
+    fn record_fd(&mut self, dir_fd: RawFd, display_path: &Path) {
+        if display_path.as_os_str().is_empty() {
+            return;
+        }
+        let key = display_path.to_path_buf();
+        if self.dirs.get(&key).is_some_and(Option::is_some) {
+            return;
+        }
+        let dup = dup_fd_cloexec(dir_fd).ok();
+        self.dirs.insert(key, dup);
+    }
+
     pub(crate) fn sync_all(&mut self) -> Result<(), ApplyError> {
-        for dir in std::mem::take(&mut self.dirs) {
-            match sync_dir(&dir, None) {
+        for (dir, fd_opt) in std::mem::take(&mut self.dirs) {
+            let res = match fd_opt {
+                Some(fd) => fsync_dir_fd(fd.as_raw_fd(), &dir),
+                None => sync_dir(&dir, None),
+            };
+            match res {
                 Ok(()) => {}
                 Err(ApplyError::Io { source, .. })
                     if source.kind() == io::ErrorKind::NotFound => {}
@@ -46,6 +87,18 @@ impl DirSyncBatch {
         }
         Ok(())
     }
+}
+
+pub(super) fn sync_dir_fd(
+    dir_fd: RawFd,
+    display_path: &Path,
+    defer: Option<&mut DirSyncBatch>,
+) -> Result<(), ApplyError> {
+    if let Some(batch) = defer {
+        batch.record_fd(dir_fd, display_path);
+        return Ok(());
+    }
+    fsync_dir_fd(dir_fd, display_path)
 }
 
 pub(super) fn sync_dir(dir: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
@@ -97,7 +150,42 @@ pub(super) struct WidenParentGuard {
     orig_mode: u32,
 }
 
+fn fchmod_fd_or_proc(fd: RawFd, mode: u32) -> io::Result<()> {
+    let mode_t = (mode & 0o7777) as libc::mode_t;
+    if unsafe { libc::fchmod(fd, mode_t) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if err.raw_os_error() == Some(libc::EBADF) {
+        let proc_path = CString::new(format!("/proc/self/fd/{fd}"))
+            .expect("numeric fd path contains no NUL bytes");
+        if unsafe { libc::chmod(proc_path.as_ptr(), mode_t) } == 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    Err(err)
+}
+
 impl WidenParentGuard {
+    pub(super) fn widen_fd(dir_fd: RawFd, display_path: &Path) -> Result<Option<Self>, ApplyError> {
+        let st = meta::fstat_fd(dir_fd).map_err(at(display_path))?;
+        if !st.is_dir() {
+            return Ok(None);
+        }
+        let orig_mode = st.mode() & 0o7777;
+        if (orig_mode & 0o700) == 0o700 {
+            return Ok(None);
+        }
+        let dup = dup_fd_cloexec(dir_fd).map_err(at(display_path))?;
+        fchmod_fd_or_proc(dup.as_raw_fd(), orig_mode | 0o700).map_err(at(display_path))?;
+        Ok(Some(Self {
+            dir_fd: dup,
+            orig_mode,
+        }))
+    }
+
     pub(super) fn widen_if_needed(dir: &Path) -> Result<Option<Self>, ApplyError> {
         let md = match fs::symlink_metadata(dir) {
             Ok(md) if md.file_type().is_dir() => md,
@@ -116,7 +204,7 @@ impl WidenParentGuard {
 
 impl Drop for WidenParentGuard {
     fn drop(&mut self) {
-        let _ = unsafe { libc::fchmod(self.dir_fd.as_raw_fd(), self.orig_mode as libc::mode_t) };
+        let _ = fchmod_fd_or_proc(self.dir_fd.as_raw_fd(), self.orig_mode);
     }
 }
 
@@ -125,11 +213,6 @@ pub(super) fn widen_parent(path: &Path) -> Result<Option<WidenParentGuard>, Appl
         .map(WidenParentGuard::widen_if_needed)
         .transpose()
         .map(Option::flatten)
-}
-
-pub(super) fn set_symlink_mtime(path: &Path, mtime_ns: i64) -> Result<(), ApplyError> {
-    let mtime = file_time(mtime_ns);
-    filetime::set_symlink_file_times(path, mtime, mtime).map_err(at(path))
 }
 
 pub(super) fn kind_from_metadata(md: &fs::Metadata) -> io::Result<EntryKind> {
@@ -155,6 +238,11 @@ pub(super) fn mtime_ns_from_md(md: &fs::Metadata) -> i64 {
 
 pub(super) fn ctime_ns_from_md(md: &fs::Metadata) -> i64 {
     let total = i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec());
+    total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+pub(super) fn ctime_ns_from_entry_stat(st: &meta::EntryStat) -> i64 {
+    let total = i128::from(st.ctime()) * 1_000_000_000 + i128::from(st.ctime_nsec());
     total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
@@ -194,6 +282,18 @@ impl StatSnapshot {
             mtime_ns: mtime_ns_from_md(md),
             ctime_ns: ctime_ns_from_md(md),
             mode: md.mode(),
+        }
+    }
+
+    pub(crate) fn from_entry_stat(kind: EntryKind, st: &meta::EntryStat) -> Self {
+        Self {
+            kind,
+            dev: st.dev(),
+            ino: st.ino(),
+            size: st.len(),
+            mtime_ns: st.mtime_ns(),
+            ctime_ns: ctime_ns_from_entry_stat(st),
+            mode: st.mode(),
         }
     }
 }
@@ -337,29 +437,10 @@ pub(super) fn observe_path_once_stable(path: &Path) -> io::Result<StableObservat
     })
 }
 
-pub(super) fn observe_path_stable(path: &Path, max_retries: usize) -> io::Result<Observation> {
-    for _ in 0..=max_retries {
-        match observe_path_once_stable(path)? {
-            StableObservation::Absent => return Ok(Observation::Absent),
-            StableObservation::Unreadable => return Ok(Observation::Unreadable),
-            StableObservation::Present(meta) => return Ok(Observation::Present(meta)),
-            StableObservation::ConcurrentlyMutated => continue,
-        }
-    }
-    Ok(Observation::Unreadable)
-}
-
 pub(super) fn cleanup_empty_parents(created_parents: &[PathBuf]) {
     for dir in created_parents.iter().rev() {
         let _widen = widen_parent(dir).ok().flatten();
         let _ = fs::remove_dir(dir);
-    }
-}
-
-pub(super) fn restore_entry_meta(target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
-    match *meta {
-        FileMetadata::Symlink(sym) => set_symlink_mtime(target, sym.mtime_ns()),
-        FileMetadata::File(_) | FileMetadata::Dir(_) => apply_mode_and_mtime(target, meta),
     }
 }
 
@@ -618,158 +699,6 @@ pub(super) fn dir_is_empty(dir: &Path) -> Result<bool, ApplyError> {
     Ok(names?.is_empty())
 }
 
-/// Returns `Ok(true)` iff `dir` is an existing real directory (not a symlink or
-/// non-directory) containing no children outside `RESERVED_TMP` and
-/// `RESERVED_CONFLICTS`.
-pub(super) fn dir_is_empty_ignoring_reserved(dir: &Path) -> Result<bool, ApplyError> {
-    let opened = match open_dir_or_widen(|| open_dir_nofollow(dir), || make_dir_owner_rwx(dir)) {
-        Ok(Some(pair)) => pair,
-        Ok(None) | Err(ApplyError::EscapesRoot) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    let (dir_fd, orig_mode) = opened;
-    let names = read_dir_names_fd(dir_fd.as_raw_fd(), dir);
-    if let Some(mode) = orig_mode {
-        let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) };
-    }
-    let has_non_reserved = names?.into_iter().any(|c_name| {
-        !OsStr::from_bytes(c_name.as_bytes())
-            .to_str()
-            .is_some_and(is_reserved_root_entry)
-    });
-    Ok(!has_non_reserved)
-}
-
-pub(super) fn ensure_parents_for_mutation(
-    dir: &Path,
-    mut defer: Option<&mut DirSyncBatch>,
-) -> Result<Result<Vec<PathBuf>, ()>, ApplyError> {
-    let mut missing = Vec::new();
-    let mut cur = dir.to_path_buf();
-    loop {
-        match fs::symlink_metadata(&cur) {
-            Ok(md) => {
-                if missing.is_empty() && md.file_type().is_symlink() {
-                    return Err(ApplyError::EscapesRoot);
-                }
-                if !md.file_type().is_symlink() && !md.file_type().is_dir() {
-                    return Ok(Err(()));
-                }
-                break;
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                missing.push(cur.clone());
-                match cur.parent() {
-                    Some(parent) if parent != cur => cur = parent.to_path_buf(),
-                    _ => break,
-                }
-            }
-            Err(err) if is_not_dir_err(&err) => return Ok(Err(())),
-            Err(err) => return Err(at(&cur)(err)),
-        }
-    }
-    if missing.is_empty() {
-        return Ok(Ok(Vec::new()));
-    }
-    let _widen_existing = missing
-        .last()
-        .map(|first| widen_parent(first))
-        .transpose()?
-        .flatten();
-    let mut created_dirs = Vec::new();
-    for created in missing.iter().rev() {
-        match fs::create_dir(created) {
-            Ok(()) => {
-                fs::set_permissions(created, Permissions::from_mode(0o755))
-                    .map_err(at(created))?;
-                sync_parent(created, defer.as_deref_mut())?;
-                created_dirs.push(created.clone());
-            }
-            Err(err) if is_exists_err(&err) => {
-                let md = fs::symlink_metadata(created).map_err(at(created))?;
-                if md.file_type().is_symlink() {
-                    cleanup_empty_parents(&created_dirs);
-                    return Err(ApplyError::EscapesRoot);
-                }
-                if !md.file_type().is_dir() {
-                    cleanup_empty_parents(&created_dirs);
-                    return Ok(Err(()));
-                }
-            }
-            Err(err) => {
-                cleanup_empty_parents(&created_dirs);
-                return Err(at(created)(err));
-            }
-        }
-    }
-    Ok(Ok(created_dirs))
-}
-
-/// Create `dir` and any missing intermediate parents: intermediate parents are
-/// created with `0o755` (never with a restrictive leaf mode like `0o555`), and
-/// `dir` itself receives `mode` so umask does not win over an announced mode.
-pub(super) fn create_dir_all_with_mode(
-    dir: &Path,
-    mode: u32,
-    mut defer: Option<&mut DirSyncBatch>,
-) -> Result<(), ApplyError> {
-    let mut missing = Vec::new();
-    let mut cur = dir.to_path_buf();
-    loop {
-        match fs::symlink_metadata(&cur) {
-            Ok(md) => {
-                if missing.is_empty() && md.file_type().is_symlink() {
-                    return Err(ApplyError::EscapesRoot);
-                }
-                if !md.file_type().is_symlink() && !md.file_type().is_dir() {
-                    return Err(at(&cur)(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "not a directory",
-                    )));
-                }
-                break;
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                missing.push(cur.clone());
-                match cur.parent() {
-                    Some(parent) if parent != cur => cur = parent.to_path_buf(),
-                    _ => break,
-                }
-            }
-            Err(err) => return Err(at(&cur)(err)),
-        }
-    }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let last_idx = missing.len() - 1;
-    let _widen_existing = missing
-        .last()
-        .map(|first| widen_parent(first))
-        .transpose()?
-        .flatten();
-    for (i, created) in missing.iter().rev().enumerate() {
-        match fs::create_dir(created) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::symlink_metadata(created)
-                    .map_err(at(created))?
-                    .file_type()
-                    .is_dir()
-                {
-                    return Err(at(created)(err));
-                }
-                continue;
-            }
-            Err(err) => return Err(at(created)(err)),
-        }
-        let dir_mode = if i == last_idx { mode } else { 0o755 };
-        fs::set_permissions(created, Permissions::from_mode(dir_mode)).map_err(at(created))?;
-        sync_parent(created, defer.as_deref_mut())?;
-    }
-    Ok(())
-}
-
 /// Recursively remove an isolated trash path detached from [`super::DisplacedEntry`].
 pub fn remove_trash(trash: &Path) -> Result<(), ApplyError> {
     remove_path_tree(trash, false, true)
@@ -816,13 +745,20 @@ impl Drop for DirStream {
 }
 
 /// Read all entry names (excluding `.` and `..`) directly from an already-open
-/// `O_NOFOLLOW | O_DIRECTORY` descriptor via `dup` + `fdopendir` + `readdir`,
+/// `O_NOFOLLOW | O_DIRECTORY` descriptor via `openat(dir_fd, ".")` +
+/// `fdopendir` + `readdir`, giving an independent directory stream offset and
 /// eliminating any path-re-resolution TOCTOU window.
 pub(super) fn read_dir_names_fd(
     dir_fd: RawFd,
     display_path: &Path,
 ) -> Result<Vec<CString>, ApplyError> {
-    let dup_fd = unsafe { libc::dup(dir_fd) };
+    let dup_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     if dup_fd < 0 {
         return Err(at(display_path)(io::Error::last_os_error()));
     }
@@ -863,7 +799,7 @@ pub(super) fn open_dir_nofollow(path: &Path) -> Result<OwnedFd, ApplyError> {
         .map_err(|err| map_dir_open_err(path, err))
 }
 
-fn open_child_dir_nofollow(
+pub(super) fn open_child_dir_nofollow(
     parent_fd: RawFd,
     name: &CStr,
     display_path: &Path,
@@ -935,7 +871,7 @@ pub(super) fn make_dir_owner_rwx(dir: &Path) -> Result<u32, ApplyError> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn make_child_dir_owner_rwx(
+pub(super) fn make_child_dir_owner_rwx(
     parent_fd: RawFd,
     name: &CStr,
     display_path: &Path,
@@ -982,7 +918,7 @@ fn make_child_dir_owner_rwx(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn make_child_dir_owner_rwx(
+pub(super) fn make_child_dir_owner_rwx(
     parent_fd: RawFd,
     name: &CStr,
     display_path: &Path,
@@ -1252,35 +1188,6 @@ pub(crate) fn walk_raw_dir_tree<E>(
     res
 }
 
-pub(super) fn apply_mode_and_mtime(path: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
-    if fs::symlink_metadata(path)
-        .map_err(at(path))?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(ApplyError::EscapesRoot);
-    }
-    for (what, res) in [
-        (
-            "mode",
-            fs::set_permissions(path, Permissions::from_mode(meta.mode() & 0o7777)),
-        ),
-        (
-            "mtime",
-            filetime::set_file_mtime(path, file_time(meta.mtime_ns())),
-        ),
-    ] {
-        if let Err(err) = res {
-            if err.kind() == io::ErrorKind::PermissionDenied {
-                log::warn!("skipping {what} on {}: permission denied", path.display());
-            } else {
-                return Err(at(path)(err));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn file_time(mtime_ns: i64) -> FileTime {
     FileTime::from_unix_time(
         mtime_ns.div_euclid(1_000_000_000),
@@ -1305,6 +1212,1150 @@ pub(super) fn tmp_path(root: &Path, prefix: &str) -> Result<PathBuf, ApplyError>
     let dir = root.join(RESERVED_TMP);
     fs::create_dir_all(&dir).map_err(at(&dir))?;
     Ok(dir.join(unique_tmp_name(prefix)))
+}
+
+fn timespec_from_ns(ns: i64) -> libc::timespec {
+    libc::timespec {
+        tv_sec: ns.div_euclid(1_000_000_000) as libc::time_t,
+        tv_nsec: ns.rem_euclid(1_000_000_000) as _,
+    }
+}
+
+pub(super) fn open_new_at_nofollow(
+    dir_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<File, ApplyError> {
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn open_or_create_subdir_fd(
+    root: &meta::RootHandle,
+    components: &[&str],
+) -> Result<OwnedFd, ApplyError> {
+    let mut cur_fd = root.dup_root_fd().map_err(at(root.display_root()))?;
+    let mut cur_display = root.display_root().to_path_buf();
+    for comp in components {
+        let c_comp = meta::c_string_from_bytes(comp.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+        let next_display = cur_display.join(comp);
+        let fd = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                c_comp.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            cur_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            cur_display = next_display;
+            continue;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            let _widen = WidenParentGuard::widen_fd(cur_fd.as_raw_fd(), &cur_display)?;
+            if unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_comp.as_ptr(), 0o755) } != 0 {
+                let mk_err = io::Error::last_os_error();
+                if !is_exists_err(&mk_err) {
+                    return Err(at(&next_display)(mk_err));
+                }
+            }
+            let fd2 = unsafe {
+                libc::openat(
+                    cur_fd.as_raw_fd(),
+                    c_comp.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd2 < 0 {
+                let open_err = io::Error::last_os_error();
+                if let Ok(st) = meta::fstatat_nofollow(cur_fd.as_raw_fd(), &c_comp) {
+                    if st.is_symlink() {
+                        return Err(ApplyError::EscapesRoot);
+                    }
+                }
+                return Err(map_dir_open_err(&next_display, open_err));
+            }
+            cur_fd = unsafe { OwnedFd::from_raw_fd(fd2) };
+            cur_display = next_display;
+            continue;
+        }
+        if let Ok(st) = meta::fstatat_nofollow(cur_fd.as_raw_fd(), &c_comp) {
+            if st.is_symlink() {
+                return Err(ApplyError::EscapesRoot);
+            }
+        }
+        return Err(map_dir_open_err(&next_display, err));
+    }
+    Ok(cur_fd)
+}
+
+pub(super) fn open_tmp_dir_fd(root: &meta::RootHandle) -> Result<OwnedFd, ApplyError> {
+    open_or_create_subdir_fd(root, &[RESERVED_TMP])
+}
+
+pub(super) fn open_displaced_dir_fd(root: &meta::RootHandle) -> Result<OwnedFd, ApplyError> {
+    open_or_create_subdir_fd(root, &[RESERVED_TMP, DISPLACED_SUBDIR])
+}
+
+#[allow(dead_code)]
+pub(super) fn open_retained_dir_fd(root: &meta::RootHandle) -> Result<OwnedFd, ApplyError> {
+    open_or_create_subdir_fd(root, &[RESERVED_TMP, RETAINED_SUBDIR])
+}
+
+pub(super) enum MutationParent {
+    Entry { parent_fd: OwnedFd, leaf: CString },
+    Missing,
+    NonDirAncestor,
+}
+
+/// Walk every strict ancestor of non-root `rel` starting from `root.as_raw_fd()`
+/// via `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`.
+///
+/// Rejects any symlink ancestor with `Err(ApplyError::EscapesRoot)`, while
+/// classifying a non-directory (non-symlink) ancestor as `NonDirAncestor`.
+pub(super) fn open_parent_for_mutation(
+    root: &meta::RootHandle,
+    rel: &CanonicalPath,
+) -> Result<MutationParent, ApplyError> {
+    if rel.is_root() {
+        return Err(ApplyError::EscapesRoot);
+    }
+    let parts: Vec<&str> = rel
+        .as_str()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some((&leaf_str, ancestors)) = parts.split_last() else {
+        return Err(ApplyError::EscapesRoot);
+    };
+    let leaf = meta::c_string_from_bytes(leaf_str.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+    let mut cur_fd = root.dup_root_fd().map_err(at(root.display_root()))?;
+    let mut cur_display = root.display_root().to_path_buf();
+    for comp in ancestors {
+        let c_comp =
+            meta::c_string_from_bytes(comp.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+        let next_display = cur_display.join(comp);
+        let err = match meta::open_dir_traverse_at(cur_fd.as_raw_fd(), &c_comp) {
+            Ok(owned) => {
+                cur_fd = owned;
+                cur_display = next_display;
+                continue;
+            }
+            Err(err) => err,
+        };
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(MutationParent::Missing);
+        }
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK | libc::EACCES | libc::EPERM)
+        ) {
+            if let Ok(st) = meta::fstatat_nofollow(cur_fd.as_raw_fd(), &c_comp) {
+                if st.is_symlink() {
+                    return Err(ApplyError::EscapesRoot);
+                }
+                if !st.is_dir() {
+                    return Ok(MutationParent::NonDirAncestor);
+                }
+            }
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(ApplyError::EscapesRoot);
+            }
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
+                return Ok(MutationParent::NonDirAncestor);
+            }
+        }
+        return Err(at(&next_display)(err));
+    }
+    Ok(MutationParent::Entry {
+        parent_fd: cur_fd,
+        leaf,
+    })
+}
+
+pub(super) enum EnsuredParents {
+    Ready {
+        parent_fd: OwnedFd,
+        leaf: CString,
+        created: Vec<CanonicalPath>,
+    },
+    NonDirAncestor,
+}
+
+/// Ensure every strict ancestor of non-root `target_rel` exists as a real
+/// directory beneath `root.as_raw_fd()` via `openat` + `mkdirat`, returning
+/// `(parent_fd, leaf, created)` without ever traversing the root pathname or
+/// following symlink ancestors.
+pub(super) fn ensure_parents_for_mutation_at(
+    root: &meta::RootHandle,
+    target_rel: &CanonicalPath,
+    mut defer: Option<&mut DirSyncBatch>,
+) -> Result<EnsuredParents, ApplyError> {
+    if target_rel.is_root() {
+        return Err(ApplyError::EscapesRoot);
+    }
+    let parts: Vec<&str> = target_rel
+        .as_str()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some((&leaf_str, ancestors)) = parts.split_last() else {
+        return Err(ApplyError::EscapesRoot);
+    };
+    let leaf = meta::c_string_from_bytes(leaf_str.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+    let mut cur_fd = root.dup_root_fd().map_err(at(root.display_root()))?;
+    let mut cur_display = root.display_root().to_path_buf();
+    let mut cur_rel = String::new();
+    let mut created_dirs: Vec<CanonicalPath> = Vec::new();
+
+    for comp in ancestors {
+        cur_rel.push('/');
+        cur_rel.push_str(comp);
+        let anc_canon =
+            CanonicalPath::parse(&cur_rel).expect("prefix of valid CanonicalPath is canonical");
+        let c_comp =
+            meta::c_string_from_bytes(comp.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+        let next_display = cur_display.join(comp);
+
+        let err = match meta::open_dir_traverse_at(cur_fd.as_raw_fd(), &c_comp) {
+            Ok(owned) => {
+                cur_fd = owned;
+                cur_display = next_display;
+                continue;
+            }
+            Err(err) => err,
+        };
+        if err.kind() == io::ErrorKind::NotFound {
+            let _widen = match WidenParentGuard::widen_fd(cur_fd.as_raw_fd(), &cur_display) {
+                Ok(w) => w,
+                Err(widen_err) => {
+                    cleanup_empty_parents_at(root, &created_dirs);
+                    return Err(widen_err);
+                }
+            };
+            if unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_comp.as_ptr(), 0o755) } == 0 {
+                let opened = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        c_comp.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if opened < 0 {
+                    let open_err = io::Error::last_os_error();
+                    let _ = unsafe {
+                        libc::unlinkat(cur_fd.as_raw_fd(), c_comp.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    cleanup_empty_parents_at(root, &created_dirs);
+                    return Err(map_dir_open_err(&next_display, open_err));
+                }
+                let next_owned = unsafe { OwnedFd::from_raw_fd(opened) };
+                if unsafe { libc::fchmod(next_owned.as_raw_fd(), 0o755 as libc::mode_t) } != 0 {
+                    let chmod_err = io::Error::last_os_error();
+                    drop(next_owned);
+                    let _ = unsafe {
+                        libc::unlinkat(cur_fd.as_raw_fd(), c_comp.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    cleanup_empty_parents_at(root, &created_dirs);
+                    return Err(at(&next_display)(chmod_err));
+                }
+                if let Err(sync_err) =
+                    sync_dir_fd(cur_fd.as_raw_fd(), &cur_display, defer.as_deref_mut())
+                {
+                    drop(next_owned);
+                    let _ = unsafe {
+                        libc::unlinkat(cur_fd.as_raw_fd(), c_comp.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    cleanup_empty_parents_at(root, &created_dirs);
+                    return Err(sync_err);
+                }
+                created_dirs.push(anc_canon);
+                cur_fd = next_owned;
+                cur_display = next_display;
+                continue;
+            }
+            let mk_err = io::Error::last_os_error();
+            if is_exists_err(&mk_err) {
+                match meta::fstatat_nofollow(cur_fd.as_raw_fd(), &c_comp) {
+                    Ok(st) if st.is_symlink() => {
+                        cleanup_empty_parents_at(root, &created_dirs);
+                        return Err(ApplyError::EscapesRoot);
+                    }
+                    Ok(st) if !st.is_dir() => {
+                        cleanup_empty_parents_at(root, &created_dirs);
+                        return Ok(EnsuredParents::NonDirAncestor);
+                    }
+                    Ok(_) => {
+                        let opened = unsafe {
+                            libc::openat(
+                                cur_fd.as_raw_fd(),
+                                c_comp.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_DIRECTORY
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if opened < 0 {
+                            let open_err = io::Error::last_os_error();
+                            cleanup_empty_parents_at(root, &created_dirs);
+                            return Err(map_dir_open_err(&next_display, open_err));
+                        }
+                        cur_fd = unsafe { OwnedFd::from_raw_fd(opened) };
+                        cur_display = next_display;
+                        continue;
+                    }
+                    Err(st_err) => {
+                        cleanup_empty_parents_at(root, &created_dirs);
+                        return Err(at(&next_display)(st_err));
+                    }
+                }
+            }
+            cleanup_empty_parents_at(root, &created_dirs);
+            return Err(at(&next_display)(mk_err));
+        }
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK | libc::EACCES | libc::EPERM)
+        ) {
+            if let Ok(st) = meta::fstatat_nofollow(cur_fd.as_raw_fd(), &c_comp) {
+                if st.is_symlink() {
+                    cleanup_empty_parents_at(root, &created_dirs);
+                    return Err(ApplyError::EscapesRoot);
+                }
+                if !st.is_dir() {
+                    cleanup_empty_parents_at(root, &created_dirs);
+                    return Ok(EnsuredParents::NonDirAncestor);
+                }
+            }
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                cleanup_empty_parents_at(root, &created_dirs);
+                return Err(ApplyError::EscapesRoot);
+            }
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
+                cleanup_empty_parents_at(root, &created_dirs);
+                return Ok(EnsuredParents::NonDirAncestor);
+            }
+        }
+        cleanup_empty_parents_at(root, &created_dirs);
+        return Err(at(&next_display)(err));
+    }
+
+    Ok(EnsuredParents::Ready {
+        parent_fd: cur_fd,
+        leaf,
+        created: created_dirs,
+    })
+}
+
+pub(super) fn cleanup_empty_parents_at(root: &meta::RootHandle, created_parents: &[CanonicalPath]) {
+    for dir in created_parents.iter().rev() {
+        if let Ok(MutationParent::Entry { parent_fd, leaf }) = open_parent_for_mutation(root, dir) {
+            let parent_display = dir
+                .parent()
+                .map(|p| canonical_to_host(root.display_root(), &p))
+                .unwrap_or_else(|| root.display_root().to_path_buf());
+            let _widen = WidenParentGuard::widen_fd(parent_fd.as_raw_fd(), &parent_display)
+                .ok()
+                .flatten();
+            let _ = unsafe {
+                libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR)
+            };
+        }
+    }
+}
+
+pub(super) fn renameat_fd(
+    from_dir_fd: RawFd,
+    from_name: &CStr,
+    to_dir_fd: RawFd,
+    to_name: &CStr,
+) -> io::Result<()> {
+    if unsafe {
+        libc::renameat(
+            from_dir_fd,
+            from_name.as_ptr(),
+            to_dir_fd,
+            to_name.as_ptr(),
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_rename_noreplace_at_os(
+    from_dir_fd: RawFd,
+    from_name: &CStr,
+    to_dir_fd: RawFd,
+    to_name: &CStr,
+) -> io::Result<bool> {
+    if unsafe {
+        libc::renameatx_np(
+            from_dir_fd,
+            from_name.as_ptr(),
+            to_dir_fd,
+            to_name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    } == 0
+    {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(target_os = "linux")]
+fn try_rename_noreplace_at_os(
+    from_dir_fd: RawFd,
+    from_name: &CStr,
+    to_dir_fd: RawFd,
+    to_name: &CStr,
+) -> io::Result<bool> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_dir_fd,
+            from_name.as_ptr(),
+            to_dir_fd,
+            to_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn try_rename_noreplace_at_os(
+    _from_dir_fd: RawFd,
+    _from_name: &CStr,
+    _to_dir_fd: RawFd,
+    _to_name: &CStr,
+) -> io::Result<bool> {
+    Ok(false)
+}
+
+pub(super) fn rename_noreplace_at(
+    from_dir_fd: RawFd,
+    from_name: &CStr,
+    to_dir_fd: RawFd,
+    to_name: &CStr,
+    is_dir: bool,
+) -> io::Result<()> {
+    if try_rename_noreplace_at_os(from_dir_fd, from_name, to_dir_fd, to_name)? {
+        return Ok(());
+    }
+    if !is_dir {
+        let rc = unsafe {
+            libc::linkat(
+                from_dir_fd,
+                from_name.as_ptr(),
+                to_dir_fd,
+                to_name.as_ptr(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = unsafe { libc::unlinkat(from_dir_fd, from_name.as_ptr(), 0) };
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic no-replace directory rename unsupported on this filesystem",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn try_rename_exchange_at_os(
+    a_dir_fd: RawFd,
+    a_name: &CStr,
+    b_dir_fd: RawFd,
+    b_name: &CStr,
+) -> io::Result<bool> {
+    if unsafe {
+        libc::renameatx_np(
+            a_dir_fd,
+            a_name.as_ptr(),
+            b_dir_fd,
+            b_name.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    } == 0
+    {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(target_os = "linux")]
+fn try_rename_exchange_at_os(
+    a_dir_fd: RawFd,
+    a_name: &CStr,
+    b_dir_fd: RawFd,
+    b_name: &CStr,
+) -> io::Result<bool> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            a_dir_fd,
+            a_name.as_ptr(),
+            b_dir_fd,
+            b_name.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn try_rename_exchange_at_os(
+    _a_dir_fd: RawFd,
+    _a_name: &CStr,
+    _b_dir_fd: RawFd,
+    _b_name: &CStr,
+) -> io::Result<bool> {
+    Ok(false)
+}
+
+pub(super) fn chmod_child_nofollow(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    mode: u32,
+    display_path: &Path,
+) -> Result<(), ApplyError> {
+    let mode_t = (mode & 0o7777) as libc::mode_t;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::fchmod(owned.as_raw_fd(), mode_t) } != 0 {
+            return Err(at(display_path)(io::Error::last_os_error()));
+        }
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return Err(ApplyError::EscapesRoot);
+    }
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        let st = meta::fstatat_nofollow(parent_fd, leaf).map_err(at(display_path))?;
+        if st.is_symlink() {
+            return Err(ApplyError::EscapesRoot);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let path_fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    leaf.as_ptr(),
+                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if path_fd >= 0 {
+                let owned = unsafe { OwnedFd::from_raw_fd(path_fd) };
+                let proc_path = CString::new(format!("/proc/self/fd/{}", owned.as_raw_fd()))
+                    .expect("numeric fd path contains no NUL bytes");
+                if unsafe { libc::chmod(proc_path.as_ptr(), mode_t) } == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        return fchmodat_nofollow(parent_fd, leaf, mode_t, display_path);
+    }
+    Err(at(display_path)(err))
+}
+
+pub(super) fn exchange_at_with_dir_widen(
+    staged_dir_fd: RawFd,
+    staged_name: &CStr,
+    target_dir_fd: RawFd,
+    target_name: &CStr,
+    target_display: &Path,
+) -> Result<(bool, Option<u32>), ApplyError> {
+    match try_rename_exchange_at_os(staged_dir_fd, staged_name, target_dir_fd, target_name) {
+        Ok(swapped) => Ok((swapped, None)),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let st = meta::fstatat_nofollow(target_dir_fd, target_name).map_err(at(target_display))?;
+            if !st.is_dir() {
+                return Err(at(target_display)(err));
+            }
+            let orig_mode = make_child_dir_owner_rwx(target_dir_fd, target_name, target_display)?;
+            match try_rename_exchange_at_os(staged_dir_fd, staged_name, target_dir_fd, target_name)
+            {
+                Ok(swapped) => {
+                    if !swapped {
+                        let _ = chmod_child_nofollow(
+                            target_dir_fd,
+                            target_name,
+                            orig_mode,
+                            target_display,
+                        );
+                        return Ok((false, None));
+                    }
+                    Ok((true, Some(orig_mode)))
+                }
+                Err(retry_err) => {
+                    let _ = chmod_child_nofollow(
+                        target_dir_fd,
+                        target_name,
+                        orig_mode,
+                        target_display,
+                    );
+                    Err(at(target_display)(retry_err))
+                }
+            }
+        }
+        Err(err) => Err(at(target_display)(err)),
+    }
+}
+
+pub(super) fn rename_at_with_dir_widen(
+    from_dir_fd: RawFd,
+    from_name: &CStr,
+    from_display: &Path,
+    to_dir_fd: RawFd,
+    to_name: &CStr,
+) -> Result<Option<u32>, ApplyError> {
+    match renameat_fd(from_dir_fd, from_name, to_dir_fd, to_name) {
+        Ok(()) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let st = meta::fstatat_nofollow(from_dir_fd, from_name).map_err(at(from_display))?;
+            if !st.is_dir() {
+                return Err(at(from_display)(err));
+            }
+            let orig_mode = make_child_dir_owner_rwx(from_dir_fd, from_name, from_display)?;
+            match renameat_fd(from_dir_fd, from_name, to_dir_fd, to_name) {
+                Ok(()) => Ok(Some(orig_mode)),
+                Err(retry_err) => {
+                    let _ =
+                        chmod_child_nofollow(from_dir_fd, from_name, orig_mode, from_display);
+                    Err(at(from_display)(retry_err))
+                }
+            }
+        }
+        Err(err) => Err(at(from_display)(err)),
+    }
+}
+
+pub(super) fn rename_noreplace_at_with_dir_widen(
+    from_dir_fd: RawFd,
+    from_name: &CStr,
+    from_display: &Path,
+    to_dir_fd: RawFd,
+    to_name: &CStr,
+    is_dir: bool,
+) -> Result<Option<u32>, io::Error> {
+    match rename_noreplace_at(from_dir_fd, from_name, to_dir_fd, to_name, is_dir) {
+        Ok(()) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied && is_dir => {
+            let orig_mode = make_child_dir_owner_rwx(from_dir_fd, from_name, from_display)
+                .map_err(apply_err_into_io)?;
+            match rename_noreplace_at(from_dir_fd, from_name, to_dir_fd, to_name, is_dir) {
+                Ok(()) => Ok(Some(orig_mode)),
+                Err(retry_err) => {
+                    let _ =
+                        chmod_child_nofollow(from_dir_fd, from_name, orig_mode, from_display);
+                    Err(retry_err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn set_symlink_mtime_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+    mtime_ns: i64,
+) -> Result<(), ApplyError> {
+    let ts = timespec_from_ns(mtime_ns);
+    let times = [ts, ts];
+    if unsafe {
+        libc::utimensat(
+            parent_fd,
+            leaf.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+pub(super) fn apply_mode_and_mtime_fd(
+    fd: RawFd,
+    display_path: &Path,
+    meta: &FileMetadata,
+) -> Result<(), ApplyError> {
+    let mode_res = if unsafe { libc::fchmod(fd, (meta.mode() & 0o7777) as libc::mode_t) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        timespec_from_ns(meta.mtime_ns()),
+    ];
+    let mtime_res = if unsafe { libc::futimens(fd, times.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    for (what, res) in [("mode", mode_res), ("mtime", mtime_res)] {
+        if let Err(err) = res {
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                log::warn!(
+                    "skipping {what} on {}: permission denied",
+                    display_path.display()
+                );
+            } else {
+                return Err(at(display_path)(err));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply_mode_and_mtime_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+    meta: &FileMetadata,
+) -> Result<(), ApplyError> {
+    let st = meta::fstatat_nofollow(parent_fd, leaf).map_err(at(display_path))?;
+    if st.is_symlink() {
+        return Err(ApplyError::EscapesRoot);
+    }
+    let mode_res = chmod_child_nofollow(parent_fd, leaf, meta.mode(), display_path);
+    match mode_res {
+        Ok(()) => {}
+        Err(ApplyError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied => {
+            log::warn!(
+                "skipping mode on {}: permission denied",
+                display_path.display()
+            );
+        }
+        Err(err) => return Err(err),
+    }
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        timespec_from_ns(meta.mtime_ns()),
+    ];
+    if unsafe {
+        libc::utimensat(
+            parent_fd,
+            leaf.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            log::warn!(
+                "skipping mtime on {}: permission denied",
+                display_path.display()
+            );
+        } else {
+            return Err(at(display_path)(err));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn restore_entry_meta_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+    meta: &FileMetadata,
+) -> Result<(), ApplyError> {
+    match *meta {
+        FileMetadata::Symlink(sym) => {
+            set_symlink_mtime_at(parent_fd, leaf, display_path, sym.mtime_ns())
+        }
+        FileMetadata::File(_) | FileMetadata::Dir(_) => {
+            apply_mode_and_mtime_at(parent_fd, leaf, display_path, meta)
+        }
+    }
+}
+
+pub(super) fn dir_is_empty_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+) -> Result<bool, ApplyError> {
+    let Some((dir_fd, orig_mode)) = open_dir_or_widen(
+        || open_child_dir_nofollow(parent_fd, leaf, display_path),
+        || make_child_dir_owner_rwx(parent_fd, leaf, display_path),
+    )?
+    else {
+        return Ok(true);
+    };
+    let names = read_dir_names_fd(dir_fd.as_raw_fd(), display_path);
+    if let Some(mode) = orig_mode {
+        let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) };
+    }
+    Ok(names?.is_empty())
+}
+
+pub(super) fn dir_is_empty_ignoring_reserved_fd(
+    dir_fd: RawFd,
+    display_path: &Path,
+) -> Result<bool, ApplyError> {
+    let _widen = WidenParentGuard::widen_fd(dir_fd, display_path)?;
+    let names = read_dir_names_fd(dir_fd, display_path)?;
+    let has_non_reserved = names.into_iter().any(|c_name| {
+        !OsStr::from_bytes(c_name.as_bytes())
+            .to_str()
+            .is_some_and(is_reserved_root_entry)
+    });
+    Ok(!has_non_reserved)
+}
+
+pub(super) fn observe_at_once_stable_with_stat(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+) -> io::Result<StableStatObservation> {
+    let st = match meta::fstatat_nofollow(parent_fd, leaf) {
+        Ok(st) => st,
+        Err(err) if meta::is_absent_err(&err) => return Ok(StableStatObservation::Absent),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(StableStatObservation::Unreadable);
+        }
+        Err(err) => return Err(err),
+    };
+    if st.is_symlink() {
+        let before = StatSnapshot::from_entry_stat(EntryKind::Symlink, &st);
+        return match meta::readlinkat_confined(parent_fd, leaf, st.len()) {
+            Ok(bytes) => {
+                let after = match meta::fstatat_nofollow(parent_fd, leaf) {
+                    Ok(after) => after,
+                    Err(err) if meta::is_absent_err(&err) => {
+                        return Ok(StableStatObservation::ConcurrentlyMutated);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        return Ok(StableStatObservation::Unreadable);
+                    }
+                    Err(err) => return Err(err),
+                };
+                if !after.is_symlink()
+                    || StatSnapshot::from_entry_stat(EntryKind::Symlink, &after) != before
+                {
+                    return Ok(StableStatObservation::ConcurrentlyMutated);
+                }
+                Ok(StableStatObservation::Present(
+                    VerifiedMetadata::from_disk(FileMetadata::symlink(
+                        bytes.len() as u64,
+                        before.mtime_ns,
+                        meta::SYMLINK_MODE,
+                        hash_bytes(&bytes),
+                    )),
+                    before,
+                ))
+            }
+            Err(err) if meta::is_absent_err(&err) => Ok(StableStatObservation::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(StableStatObservation::Unreadable)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                Ok(StableStatObservation::ConcurrentlyMutated)
+            }
+            Err(err) => Err(err),
+        };
+    }
+    if st.is_dir() {
+        let stat = StatSnapshot::from_entry_stat(EntryKind::Dir, &st);
+        return Ok(StableStatObservation::Present(
+            VerifiedMetadata::from_disk(FileMetadata::directory(stat.mtime_ns, stat.mode)),
+            stat,
+        ));
+    }
+    if !st.is_file() {
+        return Ok(StableStatObservation::Unreadable);
+    }
+
+    let (mut file, before) = match meta::open_regular_at_nofollow(parent_fd, leaf) {
+        Ok(pair) => pair,
+        Err(err) if meta::is_absent_err(&err) => return Ok(StableStatObservation::Absent),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(StableStatObservation::Unreadable);
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::InvalidInput
+                || matches!(
+                    err.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP)
+                ) =>
+        {
+            return Ok(StableStatObservation::ConcurrentlyMutated);
+        }
+        Err(err) => return Err(err),
+    };
+    if before.dev() != st.dev() || before.ino() != st.ino() {
+        return Ok(StableStatObservation::ConcurrentlyMutated);
+    }
+    let (hash, read_len) = match hash_open_file_counted(&mut file) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(StableStatObservation::Unreadable);
+        }
+        Err(err) => return Err(err),
+    };
+    let after = meta::fstat_fd(file.as_raw_fd())?;
+    let before_stat = StatSnapshot::from_entry_stat(EntryKind::File, &before);
+    let after_stat = StatSnapshot::from_entry_stat(EntryKind::File, &after);
+    if read_len != before_stat.size || after_stat != before_stat {
+        log::warn!(
+            "regular file {} (nlink={}) mutated via external open fd or hard link during verification",
+            display_path.display(),
+            after.nlink()
+        );
+        return Ok(StableStatObservation::ConcurrentlyMutated);
+    }
+    Ok(StableStatObservation::Present(
+        VerifiedMetadata::from_disk(FileMetadata::file(
+            before_stat.size,
+            before_stat.mtime_ns,
+            before_stat.mode,
+            hash,
+        )),
+        before_stat,
+    ))
+}
+
+pub(super) fn observe_at_once_stable(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+) -> io::Result<StableObservation> {
+    Ok(
+        match observe_at_once_stable_with_stat(parent_fd, leaf, display_path)? {
+            StableStatObservation::Absent => StableObservation::Absent,
+            StableStatObservation::Unreadable => StableObservation::Unreadable,
+            StableStatObservation::Present(meta, _) => StableObservation::Present(meta),
+            StableStatObservation::ConcurrentlyMutated => StableObservation::ConcurrentlyMutated,
+        },
+    )
+}
+
+pub(super) fn observe_at_stable(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+    max_retries: usize,
+) -> io::Result<Observation> {
+    for _ in 0..=max_retries {
+        match observe_at_once_stable(parent_fd, leaf, display_path)? {
+            StableObservation::Absent => return Ok(Observation::Absent),
+            StableObservation::Unreadable => return Ok(Observation::Unreadable),
+            StableObservation::Present(meta) => return Ok(Observation::Present(meta)),
+            StableObservation::ConcurrentlyMutated => continue,
+        }
+    }
+    Ok(Observation::Unreadable)
+}
+
+pub(super) fn remove_child_tree_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+) -> Result<(), ApplyError> {
+    let st = match meta::fstatat_nofollow(parent_fd, leaf) {
+        Err(err) if meta::is_absent_err(&err) => return Ok(()),
+        Err(err) => return Err(at(display_path)(err)),
+        Ok(st) => st,
+    };
+    if !st.is_dir() {
+        if unsafe { libc::unlinkat(parent_fd, leaf.as_ptr(), 0) } != 0 {
+            let err = io::Error::last_os_error();
+            if !meta::is_absent_err(&err) {
+                return Err(at(display_path)(err));
+            }
+        }
+        return Ok(());
+    }
+    let Some((dir_fd, mut orig_mode)) = open_dir_or_widen(
+        || open_child_dir_nofollow(parent_fd, leaf, display_path),
+        || make_child_dir_owner_rwx(parent_fd, leaf, display_path),
+    )?
+    else {
+        return Ok(());
+    };
+    let loop_res = remove_dir_contents_fd(dir_fd.as_raw_fd(), display_path, false, &mut orig_mode);
+    if let Some(mode) = orig_mode {
+        if loop_res.is_err() {
+            let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode as libc::mode_t) };
+        }
+    }
+    drop(dir_fd);
+    loop_res?;
+    if unsafe { libc::unlinkat(parent_fd, leaf.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(at(display_path)(err));
+        }
+    }
+    Ok(())
+}
+
+/// Descriptor-relative rename inside a verified live root (used by `Slave::undo_rename_disk`).
+///
+/// Does not widen read-only ancestor or parent directories so permission-denied undo failures
+/// preserve the caller's fallback handling (matching plain `fs::create_dir_all` + `fs::rename`,
+/// while strictly anchored to `root` without path traversal from the root pathname).
+pub(crate) fn rename_in_root(
+    root: &meta::RootHandle,
+    from_rel: &CanonicalPath,
+    to_rel: &CanonicalPath,
+) -> Result<(), ApplyError> {
+    verify_live_root(root)?;
+    if to_rel.is_root() || from_rel.is_root() {
+        return Err(ApplyError::EscapesRoot);
+    }
+    let parts: Vec<&str> = to_rel
+        .as_str()
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some((&to_leaf_str, ancestors)) = parts.split_last() else {
+        return Err(ApplyError::EscapesRoot);
+    };
+    let to_leaf =
+        meta::c_string_from_bytes(to_leaf_str.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+    let mut to_parent_fd = root.dup_root_fd().map_err(at(root.display_root()))?;
+    let mut cur_display = root.display_root().to_path_buf();
+    let mut cur_rel = String::new();
+    let mut created_parents: Vec<CanonicalPath> = Vec::new();
+    for comp in ancestors {
+        cur_rel.push('/');
+        cur_rel.push_str(comp);
+        let anc_canon =
+            CanonicalPath::parse(&cur_rel).expect("prefix of valid CanonicalPath is canonical");
+        let c_comp =
+            meta::c_string_from_bytes(comp.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+        let next_display = cur_display.join(comp);
+        match meta::open_dir_traverse_at(to_parent_fd.as_raw_fd(), &c_comp) {
+            Ok(owned) => {
+                to_parent_fd = owned;
+                cur_display = next_display;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let rc = unsafe { libc::mkdirat(to_parent_fd.as_raw_fd(), c_comp.as_ptr(), 0o755) };
+                if rc != 0 {
+                    let mkdir_err = io::Error::last_os_error();
+                    if mkdir_err.kind() != io::ErrorKind::AlreadyExists {
+                        cleanup_empty_parents_at(root, &created_parents);
+                        return Err(at(&next_display)(mkdir_err));
+                    }
+                } else {
+                    created_parents.push(anc_canon);
+                }
+                match meta::open_dir_traverse_at(to_parent_fd.as_raw_fd(), &c_comp) {
+                    Ok(owned) => {
+                        to_parent_fd = owned;
+                        cur_display = next_display;
+                    }
+                    Err(open_err) => {
+                        cleanup_empty_parents_at(root, &created_parents);
+                        return Err(at(&next_display)(open_err));
+                    }
+                }
+            }
+            Err(err) => {
+                cleanup_empty_parents_at(root, &created_parents);
+                return Err(at(&next_display)(err));
+            }
+        }
+    }
+    let (from_parent_fd, from_leaf) = match open_parent_for_mutation(root, from_rel)? {
+        MutationParent::Entry { parent_fd, leaf } => (parent_fd, leaf),
+        MutationParent::Missing | MutationParent::NonDirAncestor => {
+            cleanup_empty_parents_at(root, &created_parents);
+            let from_display = canonical_to_host(root.display_root(), from_rel);
+            return Err(at(&from_display)(io::Error::from(
+                io::ErrorKind::NotFound,
+            )));
+        }
+    };
+    let to_display = canonical_to_host(root.display_root(), to_rel);
+    if let Err(err) = renameat_fd(
+        from_parent_fd.as_raw_fd(),
+        &from_leaf,
+        to_parent_fd.as_raw_fd(),
+        &to_leaf,
+    ) {
+        cleanup_empty_parents_at(root, &created_parents);
+        return Err(at(&to_display)(err));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1332,9 +2383,10 @@ mod tests {
         defer: Option<&mut DirSyncBatch>,
     ) -> Result<(), ApplyError> {
         let dir_meta = meta.as_dir().expect("mkdir_live requires Dir metadata");
+        let handle = meta::RootHandle::open(root).map_err(at(root))?;
+        let target = meta::RootedTarget::new(handle, path.clone());
         let TxOutcome::Ready(validated) = PreparedMutation::execute(
-            root,
-            path,
+            &target,
             Mutation::ForceInstall(PreparedEntry::Dir(dir_meta)),
             DisplacedDisposition::DisposableTrash,
             defer,

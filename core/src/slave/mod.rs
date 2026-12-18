@@ -20,8 +20,7 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
 use crate::path::{
-    CanonicalPath, PathError, canonical_to_host, confine_host, conflict_sidecar_path,
-    conflict_sidecar_path_raw, local_paths_overlap, strip_central,
+    CanonicalPath, PathError, canonical_to_host, conflict_sidecar_path, conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
     CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
@@ -100,8 +99,7 @@ pub enum Reply {
 #[derive(Debug)]
 pub struct ApplyMetaJob {
     job_id: u64,
-    root: PathBuf,
-    target_rel: CanonicalPath,
+    target: meta::RootedTarget,
     want_size: u64,
     want_hash: ContentHash,
     guard: MetaJobGuard,
@@ -110,8 +108,7 @@ pub struct ApplyMetaJob {
 impl ApplyMetaJob {
     pub fn run(self) -> ApplyMetaOutcome {
         let result = apply::verify_regular_file_for_meta(
-            &self.root,
-            &self.target_rel,
+            &self.target,
             self.want_size,
             self.want_hash,
         );
@@ -1275,10 +1272,9 @@ impl Slave {
                 let FileMetadata::File(file_meta) = finished.new else {
                     unreachable!("ApplyMetaJob is only created for regular files");
                 };
-                let (local, relative) = self.checkout_target(&finished.checkout_id, &finished.path)?;
+                let target = self.checkout_rooted_target(&finished.checkout_id, &finished.path)?;
                 let validated = match apply::apply_verified_file_meta_in_place(
-                    &local,
-                    &relative,
+                    &target,
                     *verified,
                     file_meta,
                 )? {
@@ -1602,7 +1598,7 @@ impl Slave {
         let indexed = self.meta(&checkout_id, &path)?;
         let last_synced = self.last_synced(&checkout_id, &path)?;
         let last_content = self.last_synced_content(&checkout_id, &path)?;
-        let (local, relative) = self.checkout_target(&checkout_id, &path)?;
+        let target = self.checkout_rooted_target(&checkout_id, &path)?;
         let disposition = if policy.suppress_sidecar {
             apply::DisplacedDisposition::DisposableTrash
         } else {
@@ -1611,8 +1607,7 @@ impl Slave {
             }
         };
         let validated = match apply::PreparedMutation::execute(
-            &local,
-            &relative,
+            &target,
             apply::Mutation::ForceRemove { recursive: true },
             disposition,
             None,
@@ -1668,10 +1663,18 @@ impl Slave {
                         ) {
                             DeleteAction::AlreadyGone => Ok(()),
                             DeleteAction::SidecarThenRemove => {
+                                let root_handle = target.root_handle();
                                 apply::write_sidecar_hashed(
+                                    root_handle,
                                     displaced.entry_path(),
                                     verified.kind(),
-                                    |hash| conflict_sidecar_path(&local, &path, hash),
+                                    |hash| {
+                                        conflict_sidecar_path(
+                                            root_handle.display_root(),
+                                            &path,
+                                            hash,
+                                        )
+                                    },
                                 )?;
                                 Ok(())
                             }
@@ -2880,7 +2883,7 @@ impl Slave {
             meta::TargetState::Present(st)
                 if st.is_file() && st.len() == file_meta.size() =>
             {
-                let (local, relative) = self.checkout_target(checkout_id, &path)?;
+                let target = self.checkout_rooted_target(checkout_id, &path)?;
                 let (job_id, _claim_id, guard) = self.outbound.track_inbound_meta(
                     checkout_id,
                     path,
@@ -2891,8 +2894,7 @@ impl Slave {
                 Ok(SlaveStep::ApplyMeta {
                     job: ApplyMetaJob {
                         job_id,
-                        root: local,
-                        target_rel: relative,
+                        target,
                         want_size: file_meta.size(),
                         want_hash: file_meta.content_hash(),
                         guard,
@@ -3026,7 +3028,7 @@ impl Slave {
         source: apply::LiveSource<'_>,
         sidecar_policy: SidecarPolicy,
     ) -> Result<InstallOutcome, SlaveError> {
-        let (local, relative) = self.checkout_target(checkout_id, path)?;
+        let target = self.checkout_rooted_target(checkout_id, path)?;
         let disposition = if self.suppress_sidecar(checkout_id, path) {
             apply::DisplacedDisposition::DisposableTrash
         } else {
@@ -3036,8 +3038,7 @@ impl Slave {
         };
         let prepared = apply::PreparedEntry::from_source(new.clone(), source);
         let validated = match apply::PreparedMutation::execute(
-            &local,
-            &relative,
+            &target,
             apply::Mutation::ForceInstall(prepared),
             disposition,
             None,
@@ -3163,10 +3164,9 @@ impl Slave {
         path: &CanonicalPath,
         new: &FileMetadata,
     ) -> Result<SyncMetaOutcome, SlaveError> {
-        let (local, relative) = self.checkout_target(checkout_id, path)?;
+        let target = self.checkout_rooted_target(checkout_id, path)?;
         let validated = match apply::PreparedMutation::execute(
-            &local,
-            &relative,
+            &target,
             apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone())),
             apply::DisplacedDisposition::DisposableTrash,
             None,
@@ -3251,9 +3251,10 @@ impl Slave {
             return Ok(());
         }
         let agreed = self.last_synced_content(checkout_id, path)?;
-        let (local, relative) = self.checkout_target(checkout_id, path)?;
-        let host = canonical_to_host(&local, &relative);
-        let live = match meta::observe_path(&host).map_err(SlaveError::io(&host))? {
+        let target = self.checkout_rooted_target(checkout_id, path)?;
+        let root_handle = target.root_handle();
+        let host = target.display_path();
+        let live = match self.observe_live(checkout_id, path)? {
             Observation::Absent => return Ok(()),
             Observation::Unreadable => return Err(self.unreadable_err(checkout_id, path)?),
             Observation::Present(meta) => meta,
@@ -3264,8 +3265,8 @@ impl Slave {
         if agreed == Some(live.content_hash()) {
             return Ok(());
         }
-        apply::write_sidecar_hashed(&host, live.kind(), |hash| {
-            conflict_sidecar_path(&local, path, hash)
+        apply::write_sidecar_hashed(root_handle, &host, live.kind(), |hash| {
+            conflict_sidecar_path(root_handle.display_root(), path, hash)
         })?;
         Ok(())
     }
@@ -3277,7 +3278,7 @@ impl Slave {
         policy: SidecarPolicy,
     ) -> Result<RemoveOutcome, SlaveError> {
         self.outbound.clear_inbound_under(checkout_id, path);
-        let (local, relative) = self.checkout_target(checkout_id, path)?;
+        let target = self.checkout_rooted_target(checkout_id, path)?;
         let disposition = if self.suppress_sidecar(checkout_id, path) {
             apply::DisplacedDisposition::DisposableTrash
         } else {
@@ -3286,8 +3287,7 @@ impl Slave {
             }
         };
         let validated = match apply::PreparedMutation::execute(
-            &local,
-            &relative,
+            &target,
             apply::Mutation::ForceRemove { recursive: true },
             disposition,
             None,
@@ -3408,8 +3408,12 @@ impl Slave {
                 return Ok(());
             }
         }
-        let local = &self.checkout(checkout_id)?.local;
-        apply::write_sidecar_hashed(displaced.entry_path(), verified.kind(), |hash| {
+        let root_handle = &self.checkout(checkout_id)?.root_handle;
+        root_handle
+            .verify_live_root()
+            .map_err(SlaveError::io(root_handle.display_root()))?;
+        let local = root_handle.display_root();
+        apply::write_sidecar_hashed(root_handle, displaced.entry_path(), verified.kind(), |hash| {
             conflict_sidecar_path(local, path, hash)
         })?;
         Ok(())
@@ -3425,7 +3429,11 @@ impl Slave {
             return Ok(());
         }
         let checkout = self.checkout(checkout_id)?;
-        let local = checkout.local.clone();
+        let root_handle = &checkout.root_handle;
+        root_handle
+            .verify_live_root()
+            .map_err(SlaveError::io(root_handle.display_root()))?;
+        let local = root_handle.display_root().to_path_buf();
         let at_checkout_root = dir_path == &checkout.central;
         apply::walk_raw_dir_tree(
             host_dir,
@@ -3457,7 +3465,7 @@ impl Slave {
                 }
                 if let Some(child) = canonical_opt {
                     if self.last_synced_content(checkout_id, child)? != Some(live.content_hash()) {
-                        apply::write_sidecar_hashed(child_host, live.kind(), |hash| {
+                        apply::write_sidecar_hashed(root_handle, child_host, live.kind(), |hash| {
                             conflict_sidecar_path(&local, child, hash)
                         })?;
                     }
@@ -3465,7 +3473,7 @@ impl Slave {
                     // Non-UTF-8 paths can never be synced (`CanonicalPath` is UTF-8), so
                     // every non-UTF-8 file/symlink is guaranteed local-only unsynced data.
                     let segs: Vec<&[u8]> = rel_raw.iter().map(Vec::as_slice).collect();
-                    apply::write_sidecar_hashed(child_host, live.kind(), |hash| {
+                    apply::write_sidecar_hashed(root_handle, child_host, live.kind(), |hash| {
                         conflict_sidecar_path_raw(&local, dir_path, &segs, hash)
                     })?;
                 }
@@ -3497,7 +3505,8 @@ impl Slave {
     ) -> Result<Vec<(CanonicalPath, FileMetadata)>, SlaveError> {
         let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
         ancestors.reverse();
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        let fs = self.checkout_fs(checkout_id)?;
         let mut missing: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
         for dir in ancestors {
             if !central.covers(&dir) {
@@ -3511,13 +3520,11 @@ impl Slave {
             {
                 continue;
             }
-            let relative = strip_central(&central, &dir)?;
-            let host = confine_host(&local, &relative)?;
-            let Some(found) = meta::collect_dir_metadata(&host).map_err(SlaveError::io(&host))?
-            else {
-                continue;
-            };
-            missing.push((dir, found.into_file_metadata()));
+            if let meta::TargetState::Present(st) = fs.inspect_target(&dir)? {
+                if st.is_dir() {
+                    missing.push((dir, FileMetadata::directory(st.mtime_ns(), st.mode())));
+                }
+            }
         }
         Ok(missing)
     }
@@ -3530,7 +3537,8 @@ impl Slave {
     ) -> Result<(), SlaveError> {
         let mut ancestors: Vec<CanonicalPath> = path.ancestors().collect();
         ancestors.reverse();
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let (ck, central) = self.checkout_id_central(checkout_id)?;
+        let fs = self.checkout_fs(checkout_id)?;
         let mut missing: Vec<(CanonicalPath, FileMetadata)> = Vec::new();
         for dir in ancestors {
             if !central.covers(&dir) {
@@ -3544,13 +3552,38 @@ impl Slave {
             {
                 continue;
             }
-            let relative = strip_central(&central, &dir)?;
-            let host = confine_host(&local, &relative)?;
-            fs::create_dir_all(&host).map_err(SlaveError::io(&host))?;
-            let Some(found) = meta::collect_from_path(&host).map_err(SlaveError::io(&host))? else {
-                continue;
-            };
-            missing.push((dir, found));
+            match fs.inspect_target(&dir)? {
+                meta::TargetState::Present(st) if st.is_dir() => {
+                    missing.push((dir, FileMetadata::directory(st.mtime_ns(), st.mode())));
+                }
+                meta::TargetState::Present(_) => {
+                    if let Observation::Present(found) = fs.observe(&dir)? {
+                        missing.push((dir, found.into_inner()));
+                    }
+                }
+                meta::TargetState::Missing => {
+                    let target = fs.target(&dir)?;
+                    let default_dir = meta::DirMetadata::new(0, 0o040755);
+                    if let apply::TxOutcome::Ready(validated) = apply::PreparedMutation::execute(
+                        &target,
+                        apply::Mutation::Create(apply::PreparedEntry::Dir(default_dir)),
+                        apply::DisplacedDisposition::DisposableTrash,
+                        None,
+                    )? {
+                        if let Ok(apply::CommitOutcome::Committed(committed, ())) =
+                            validated.commit_with(|_, _| Ok::<_, SlaveError>(()))
+                        {
+                            committed.reclaim_with_store(&self.store)?;
+                        }
+                    }
+                    if let meta::TargetState::Present(st) = fs.inspect_target(&dir)? {
+                        if st.is_dir() {
+                            missing.push((dir, FileMetadata::directory(st.mtime_ns(), st.mode())));
+                        }
+                    }
+                }
+                meta::TargetState::Obstructed(_) | meta::TargetState::Unreadable => {}
+            }
         }
         if !missing.is_empty() {
             let changes: Vec<index::LeafChange<'_>> = missing
@@ -3572,16 +3605,12 @@ impl Slave {
         ids
     }
 
-    fn checkout_target(
+    pub(super) fn checkout_rooted_target(
         &self,
         checkout_id: &str,
         path: &CanonicalPath,
-    ) -> Result<(PathBuf, CanonicalPath), SlaveError> {
-        let checkout = self.checkout(checkout_id)?;
-        Ok((
-            checkout.local.clone(),
-            strip_central(&checkout.central, path)?,
-        ))
+    ) -> Result<meta::RootedTarget, SlaveError> {
+        Ok(self.checkout_fs(checkout_id)?.target(path)?)
     }
 
     fn checkout_id_central(

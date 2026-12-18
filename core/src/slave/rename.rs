@@ -1,12 +1,11 @@
 use std::collections::HashSet;
-use std::fs;
 
 use crate::apply;
 use crate::hash::FileNode;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
-use crate::path::{CanonicalPath, confine_host, strip_central};
+use crate::path::{CanonicalPath, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::storage::{
     DurableDeleteBasis, DurableOutboundOp, ImmutableRenamePayload, PendingDeleteSpec,
@@ -190,10 +189,10 @@ impl Slave {
         expected_from: Option<&apply::ExpectedEntry>,
         to_new: &FileMetadata,
     ) -> Result<ApplyRenameOutcome, SlaveError> {
-        let (local, from_rel, to_rel) = {
+        let (root_handle, from_rel, to_rel) = {
             let checkout = self.checkout(checkout_id)?;
             (
-                checkout.local.clone(),
+                checkout.root_handle.clone(),
                 strip_central(&checkout.central, from)?,
                 strip_central(&checkout.central, to)?,
             )
@@ -206,7 +205,7 @@ impl Slave {
             }
         };
         let validated = match apply::PreparedRename::execute_force(
-            &local,
+            &root_handle,
             &from_rel,
             &to_rel,
             expected_from,
@@ -665,13 +664,9 @@ impl Slave {
         let from_gone = fs.probe_presence(from)? == PathPresence::Gone;
         if to_exists && from_gone {
             let checkout = self.checkout(checkout_id)?;
-            let from_host =
-                confine_host(&checkout.local, &strip_central(&checkout.central, from)?)?;
-            let to_host = confine_host(&checkout.local, &strip_central(&checkout.central, to)?)?;
-            if let Some(parent) = from_host.parent() {
-                fs::create_dir_all(parent).map_err(SlaveError::io(parent))?;
-            }
-            fs::rename(&to_host, &from_host).map_err(SlaveError::io(&from_host))?;
+            let from_rel = strip_central(&checkout.central, from)?;
+            let to_rel = strip_central(&checkout.central, to)?;
+            apply::rename_in_root(&checkout.root_handle, &to_rel, &from_rel)?;
             return Ok(true);
         }
         Ok(false)

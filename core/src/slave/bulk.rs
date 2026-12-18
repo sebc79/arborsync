@@ -85,6 +85,7 @@ impl Slave {
                 header.want_hash,
             )));
         };
+        let _ = self.checkout_fs(&header.checkout_id)?.ensure_live_root()?;
         let host = self.host_for(&header.checkout_id, &header.path)?;
         let previous = self.meta(&header.checkout_id, &header.path)?;
         let stage_root = self.checkout(&header.checkout_id)?.local.clone();

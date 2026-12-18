@@ -275,9 +275,9 @@ impl Master {
                 };
                 let wrote_intent =
                     self.persist_recovery_intent_if_clean(&entry.extra.authority, &entry.path)?;
+                let target = self.central_fs().target(&entry.path)?;
                 let validated = match apply::PreparedMutation::execute(
-                    &self.central_root,
-                    &entry.path,
+                    &target,
                     mutation,
                     disposition,
                     None,
