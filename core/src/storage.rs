@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
@@ -157,40 +157,6 @@ impl RedbStorage {
             RECOVERY_INTENTS,
         ] {
             txn.open_table(table)?;
-        }
-        {
-            let meta = txn.open_table(META)?;
-            let dir_nodes = txn.open_table(DIR_NODES)?;
-            let mut children = txn.open_table(CHILDREN)?;
-            if children.is_empty()? && !meta.is_empty()? {
-                for row in meta.iter()? {
-                    let (key, value) = row?;
-                    let raw = key.value();
-                    let Some(sep) = raw.iter().position(|&b| b == 0) else {
-                        continue;
-                    };
-                    let (Ok(ck_str), Ok(path_str)) = (
-                        std::str::from_utf8(&raw[..sep]),
-                        std::str::from_utf8(&raw[sep + 1..]),
-                    ) else {
-                        continue;
-                    };
-                    let ck = CheckoutId::new(ck_str);
-                    let path = CanonicalPath::from_stored(path_str);
-                    let Some(ckey) = child_key_for_path(&ck, &path) else {
-                        continue;
-                    };
-                    let m = decode_meta(value.value())?;
-                    let node = match m.kind() {
-                        EntryKind::File | EntryKind::Symlink => *file_node(&m).as_bytes(),
-                        EntryKind::Dir => *get_row_from_table(&dir_nodes, &ck, &path, decode_dir_node)?
-                            .unwrap_or_else(empty_dir_node)
-                            .as_bytes(),
-                    };
-                    let encoded = encode_child_value(m.kind(), &node);
-                    children.insert(ckey.as_slice(), encoded.as_slice())?;
-                }
-            }
         }
         txn.commit()?;
         Ok(())

@@ -632,7 +632,7 @@ mod tests {
         };
         assert_eq!(
             decide_child(Some(&slave), None, Some(node), Some(node)),
-            WalkAction::AnnounceCreate
+            WalkAction::DropLocal
         );
         assert_eq!(fs::read(&central_file).unwrap(), b"same");
         assert!(!central.join("src/added.txt").exists());

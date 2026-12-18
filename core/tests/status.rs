@@ -209,7 +209,7 @@ fn unflushed_fanout_is_stuck() {
 }
 
 #[test]
-fn dropping_unwritable_outbox_counts_fanout_dropped() {
+fn unwritable_outbox_retains_queued_frames_without_dropping() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master
@@ -226,11 +226,11 @@ fn dropping_unwritable_outbox_counts_fanout_dropped() {
     master.set_writable(ALICE, false);
 
     let status = master.take_status();
-    assert_eq!(status.queues.outbox, 0);
+    assert_eq!(status.queues.outbox, 1);
     assert!(!status.queues.writable);
-    assert_eq!(status.queues.fanout_dropped, 1);
+    assert_eq!(status.queues.fanout_dropped, 0);
     let line = status.lines(5)[0].clone();
-    assert!(line.contains("writable=false fanout_dropped=1"), "{line}");
+    assert!(line.contains("outbox=1 writable=false fanout_dropped=0"), "{line}");
     assert!(line.contains("health=busy"), "{line}");
 }
 

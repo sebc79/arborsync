@@ -670,6 +670,106 @@ impl ChaosCluster {
         }
         Ok(())
     }
+
+    /// Intent check: a deleted path must stay absent on central, master's index,
+    /// and every subscribed slave checkout covering it.
+    fn assert_deleted_everywhere(&self, path: &CanonicalPath) {
+        let central_host = canonical_to_host(&self.central_root, path);
+        assert!(
+            fs::symlink_metadata(&central_host).is_err(),
+            "expected {} to stay deleted on central, but it exists",
+            path.as_str()
+        );
+        assert!(
+            self.master().meta(path).unwrap().is_none(),
+            "expected {} to be absent from master index",
+            path.as_str()
+        );
+        for node in self.slaves.values() {
+            for (ck_id, central, local_root) in &node.checkouts {
+                if !self.is_allowed(node.peer, central) || !central.covers(path) || path == central {
+                    continue;
+                }
+                let rel = strip_central(central, path).unwrap();
+                let host = canonical_to_host(local_root, &rel);
+                assert!(
+                    fs::symlink_metadata(&host).is_err(),
+                    "expected {} to stay deleted in slave({}:{ck_id}), but it exists",
+                    path.as_str(),
+                    node.id
+                );
+            }
+        }
+    }
+
+    /// Intent check: a content edit must survive live (never displaced by a
+    /// concurrent metadata-only change) on central and every covering checkout.
+    #[allow(dead_code)]
+    fn assert_content_preserved_live(&self, path: &CanonicalPath, expected: &[u8]) {
+        let central_host = canonical_to_host(&self.central_root, path);
+        let central_bytes = fs::read(&central_host)
+            .unwrap_or_else(|e| panic!("failed reading central {}: {e}", path.as_str()));
+        assert_eq!(
+            central_bytes,
+            expected,
+            "content edit at {} lost on central",
+            path.as_str()
+        );
+        for node in self.slaves.values() {
+            for (ck_id, central, local_root) in &node.checkouts {
+                if !self.is_allowed(node.peer, central) || !central.covers(path) || path == central {
+                    continue;
+                }
+                let rel = strip_central(central, path).unwrap();
+                let host = canonical_to_host(local_root, &rel);
+                let live = fs::read(&host).unwrap_or_else(|e| {
+                    panic!("failed reading slave({}:{ck_id}) {}: {e}", node.id, path.as_str())
+                });
+                assert_eq!(
+                    live,
+                    expected,
+                    "content edit at {} lost on slave({}:{ck_id})",
+                    path.as_str(),
+                    node.id
+                );
+            }
+        }
+    }
+
+    /// Intent check: directory mode must match across central and every covering checkout.
+    #[allow(dead_code)]
+    fn assert_dir_modes_match(&self, path: &CanonicalPath, expected_mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let central_host = canonical_to_host(&self.central_root, path);
+        let central_mode = fs::metadata(&central_host).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            central_mode,
+            expected_mode,
+            "central dir mode mismatch at {} (got {:o}, want {:o})",
+            path.as_str(),
+            central_mode,
+            expected_mode
+        );
+        for node in self.slaves.values() {
+            for (ck_id, central, local_root) in &node.checkouts {
+                if !self.is_allowed(node.peer, central) || !central.covers(path) || path == central {
+                    continue;
+                }
+                let rel = strip_central(central, path).unwrap();
+                let host = canonical_to_host(local_root, &rel);
+                let slave_mode = fs::metadata(&host).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    slave_mode,
+                    expected_mode,
+                    "slave({}:{ck_id}) dir mode mismatch at {} (got {:o}, want {:o})",
+                    node.id,
+                    path.as_str(),
+                    slave_mode,
+                    expected_mode
+                );
+            }
+        }
+    }
 }
 
 fn open_store(path: &Path, mode: StoreMode) -> RedbStorage {
@@ -1178,4 +1278,183 @@ fn run_chaos_seed(seed: u64) {
         }
     }
     c.quiesce_and_assert_converged(30);
+}
+
+// ===========================================================================
+// Structural Review Probe Tests & Intent Checks
+// ===========================================================================
+
+fn review_cluster() -> ChaosCluster {
+    ChaosCluster::new(
+        vec![
+            SlaveSpec::new("alice", ALICE, &["/src"], &[("src", "/src")]),
+            SlaveSpec::new("bob", BOB, &["/src"], &[("src", "/src")]),
+        ],
+        StoreMode::OnDisk,
+    )
+}
+
+#[test]
+fn review_probe_peer_delete_while_offline() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/doomed.txt"), WriteKind::File(b"doomed"));
+    c.quiesce_and_assert_converged(30);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    assert!(bob_src.join("doomed.txt").exists());
+    c.disconnect_slave(BOB);
+    c.local_delete(Target::Slave(ALICE, "src"), &p("/src/doomed.txt"));
+    c.quiesce_online(30);
+    assert!(!c.central_root.join("src/doomed.txt").exists(), "delete reached master");
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(30);
+    c.assert_deleted_everywhere(&p("/src/doomed.txt"));
+}
+
+#[test]
+fn review_probe_master_delete_while_offline() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/m.txt"), WriteKind::File(b"m"));
+    c.quiesce_and_assert_converged(30);
+    c.disconnect_slave(BOB);
+    c.local_delete(Target::Master, &p("/src/m.txt"));
+    c.quiesce_online(30);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(30);
+    c.assert_deleted_everywhere(&p("/src/m.txt"));
+}
+
+#[test]
+fn review_probe_offline_local_delete() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/o.txt"), WriteKind::File(b"o"));
+    c.quiesce_and_assert_converged(30);
+    c.disconnect_slave(BOB);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fs::remove_file(bob_src.join("o.txt")).unwrap();
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(30);
+    c.assert_deleted_everywhere(&p("/src/o.txt"));
+}
+
+#[test]
+fn review_probe_offline_slave_restart_delete() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/r.txt"), WriteKind::File(b"r"));
+    c.quiesce_and_assert_converged(30);
+    c.disconnect_slave(BOB);
+    c.local_delete(Target::Slave(ALICE, "src"), &p("/src/r.txt"));
+    c.quiesce_online(30);
+    c.crash_restart_slave(BOB);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(30);
+    c.assert_deleted_everywhere(&p("/src/r.txt"));
+}
+
+#[test]
+#[ignore = "fixed in slice 4: separate content/metadata merge and dir mode in merkle"]
+fn review_probe_master_chmod_vs_offline_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/f.txt"), WriteKind::File(b"v1"));
+    c.quiesce_and_assert_converged(30);
+    c.disconnect_slave(BOB);
+    let host = c.central_root.join("src/f.txt");
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o600)).unwrap();
+    c.notify_local(Target::Master, LocalEvent::Metadata(p("/src/f.txt")));
+    c.quiesce_online(30);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fs::write(bob_src.join("f.txt"), b"bob-edit-v2").unwrap();
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(30);
+    c.assert_content_preserved_live(&p("/src/f.txt"), b"bob-edit-v2");
+}
+
+#[test]
+#[ignore = "fixed in slice 4: separate content/metadata merge and dir mode in merkle"]
+fn review_probe_master_touch_vs_offline_edit() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/t.txt"), WriteKind::File(b"v1"));
+    c.quiesce_and_assert_converged(30);
+    c.disconnect_slave(BOB);
+    let host = c.central_root.join("src/t.txt");
+    filetime::set_file_mtime(&host, FileTime::from_unix_time(999_999, 0)).unwrap();
+    c.notify_local(Target::Master, LocalEvent::Metadata(p("/src/t.txt")));
+    c.quiesce_online(30);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    fs::write(bob_src.join("t.txt"), b"bob-edit-v2").unwrap();
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(30);
+    c.assert_content_preserved_live(&p("/src/t.txt"), b"bob-edit-v2");
+}
+
+#[test]
+#[ignore = "fixed in slice 4: separate content/metadata merge and dir mode in merkle"]
+fn review_probe_dir_chmod_while_offline() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/d/x.txt"), WriteKind::File(b"x"));
+    c.quiesce_and_assert_converged(30);
+    c.disconnect_slave(BOB);
+    let host = c.central_root.join("src/d");
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    c.notify_local(Target::Master, LocalEvent::Metadata(p("/src/d")));
+    c.quiesce_online(30);
+    c.connect_slave(BOB);
+    c.quiesce_and_assert_converged(30);
+    c.assert_dir_modes_match(&p("/src/d"), 0o700);
+}
+
+#[test]
+fn review_probe_unindexed_entry_under_deleted_dir() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/d/x.txt"), WriteKind::File(b"x"));
+    c.quiesce_and_assert_converged(30);
+    let bob_src = c.slave_checkout_paths(BOB, "src").1;
+    let odd = bob_src.join("d").join(std::ffi::OsStr::from_bytes(b"bad\xffname"));
+    // APFS (macOS) rejects non-UTF-8 filenames at the VFS layer; fall back to an
+    // unindexed UTF-8 file written directly to disk without notifying the slave.
+    if fs::write(&odd, b"precious unsynced bytes").is_err() {
+        fs::write(bob_src.join("d/unindexed-local.bin"), b"precious unsynced bytes").unwrap();
+    }
+    c.local_delete(Target::Slave(ALICE, "src"), &p("/src/d"));
+    c.quiesce_and_assert_converged(30);
+    let found = walk_contains(&bob_src, b"precious unsynced bytes");
+    assert!(found, "unsynced entry destroyed by remote dir delete");
+    c.assert_deleted_everywhere(&p("/src/d"));
+}
+
+fn walk_contains(dir: &Path, needle: &[u8]) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => walk_contains(&p, needle),
+            Ok(m) if m.is_file() => fs::read(&p).map(|b| b == needle).unwrap_or(false),
+            _ => false,
+        }
+    })
+}
+
+#[test]
+fn review_probe_dropped_fanout_delete_online() {
+    let mut c = review_cluster();
+    c.quiesce_and_assert_converged(20);
+    c.local_write(Target::Slave(ALICE, "src"), &p("/src/bp.txt"), WriteKind::File(b"bp"));
+    c.quiesce_and_assert_converged(30);
+    // What src/master.rs flush_outbox does when one polled batch exceeds OUTBOX_BACKPRESSURE.
+    c.master_mut().set_writable(BOB, false);
+    c.local_delete(Target::Slave(ALICE, "src"), &p("/src/bp.txt"));
+    c.drain_queue_fifo(2000);
+    c.master_mut().set_writable(BOB, true);
+    c.quiesce_and_assert_converged(30);
+    c.assert_deleted_everywhere(&p("/src/bp.txt"));
 }

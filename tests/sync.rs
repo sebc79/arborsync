@@ -786,3 +786,76 @@ fn tcp_dir_rename_and_recreate_swap_preserves_new_files() {
     );
     pair.kill_both();
 }
+
+fn wait_absent(path: &Path, timeout: Duration, logs: impl Fn() -> String) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if fs::symlink_metadata(path).is_err() {
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "timed out waiting for {} to disappear\n{}",
+        path.display(),
+        logs()
+    );
+}
+
+fn run_offline_delete_non_resurrection(transport: TransportKind) {
+    let mut pair = DaemonPair::start_with_transport(transport, |_| {}, |_| {});
+    let local_file = pair.local.join("doomed.txt");
+    let central_file = pair.central_root.join("src/doomed.txt");
+
+    fs::write(&local_file, b"doomed-bytes").expect("write doomed.txt");
+    wait_bytes(&central_file, b"doomed-bytes", Duration::from_secs(15), || {
+        pair.log_tails()
+    });
+    // Give the slave a moment to receive TransferResult::Accepted and persist last_synced.
+    sleep(Duration::from_millis(400));
+
+    // Take the slave offline while master deletes the file.
+    let _ = pair.slave.kill();
+    let _ = pair.slave.wait();
+    fs::remove_file(&central_file).expect("delete central doomed.txt");
+    sleep(Duration::from_millis(600));
+
+    // Bring the slave back online over the same transport and verify the delete holds.
+    let slave_cfg_path = pair._sandbox.slave_root("dev-alice").join("slave.toml");
+    let slave_log_2 = pair._sandbox.path().join("slave-reconnect.log");
+    pair.slave = spawn_logged(
+        &["slave", "--config", slave_cfg_path.to_str().expect("utf8")],
+        &slave_log_2,
+    );
+    wait_log(
+        &mut pair.slave,
+        &slave_log_2,
+        "connected to ",
+        Duration::from_secs(10),
+    );
+
+    let logs = || {
+        format!(
+            "{}\nslave reconnect log:\n{}",
+            pair.log_tails(),
+            fs::read_to_string(&slave_log_2).unwrap_or_default()
+        )
+    };
+    wait_absent(&local_file, Duration::from_secs(15), logs);
+    assert!(
+        fs::symlink_metadata(&central_file).is_err(),
+        "offline slave resurrected deleted file on master\n{}",
+        logs()
+    );
+    pair.kill_both();
+}
+
+#[test]
+fn quic_master_delete_while_slave_offline_does_not_resurrect() {
+    run_offline_delete_non_resurrection(TransportKind::Quic);
+}
+
+#[test]
+fn tcp_master_delete_while_slave_offline_does_not_resurrect() {
+    run_offline_delete_non_resurrection(TransportKind::Tcp);
+}

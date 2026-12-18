@@ -94,14 +94,17 @@ fn take_rescan_stats_announces_every_file_in_a_wide_directory() {
 }
 
 #[test]
-fn dir_list_does_not_delete_while_rescan_is_still_walking() {
+fn dir_list_does_not_drop_dirty_file_while_rescan_is_still_walking() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     slave.seed_remote_file("src", "/src/hello.txt", b"hello");
+    // Modify locally while offline before rescan hashes the new bytes.
+    std::fs::write(slave.local("src").join("hello.txt"), b"edited-offline").unwrap();
 
     slave.request_rescan("src").unwrap();
     assert!(slave.send(empty_list("/src")).iter().all(|m| !matches!(m, ProtocolMessage::Delete { .. })));
     assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_some());
+    assert_eq!(std::fs::read(slave.local("src").join("hello.txt")).unwrap(), b"edited-offline");
 
     loop {
         let batch = slave.take_rescan_stats().unwrap();
@@ -113,28 +116,24 @@ fn dir_list_does_not_delete_while_rescan_is_still_walking() {
     }
     let _ = slave.crawl_step().unwrap();
 
+    // After rescan observes the offline edit, local differs from last_synced -> AnnounceCas.
     assert!(matches!(
         &slave.send(empty_list("/src"))[..],
-        [ProtocolMessage::FileAnnounce { path, basis: None, .. }] if path == &p("/src/hello.txt")
+        [ProtocolMessage::FileAnnounce { path, basis: Some(_), .. }] if path == &p("/src/hello.txt")
     ));
 }
 
 #[test]
-fn dir_list_skips_delete_when_cas_accept_landed_after_the_request() {
+fn dir_list_drops_synced_unchanged_file_absent_on_master() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let new = slave.seed_remote_file("src", "/src/hello.txt", b"hello");
 
     slave.send(root_ack("src", "/src", false, empty_dir_node().into()));
     slave.send(cas_accept(TransferId::NONE, "src", "/src/hello.txt", Some(file_node(&new))));
-    assert!(slave.send(empty_list("/src")).iter().all(|m| !matches!(m, ProtocolMessage::Delete { .. })));
-    assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_some());
-
-    slave.send(root_ack("src", "/src", false, empty_dir_node().into()));
-    assert!(matches!(
-        &slave.send(empty_list("/src"))[..],
-        [ProtocolMessage::FileAnnounce { path, basis: None, .. }] if path == &p("/src/hello.txt")
-    ));
+    assert!(slave.send(empty_list("/src")).is_empty());
+    assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_none());
+    assert!(!slave.local("src").join("hello.txt").exists());
 }
 
 #[test]
@@ -246,18 +245,15 @@ fn dir_list_slave_only_nested_dir_does_not_duplicate_announces() {
 }
 
 #[test]
-fn dir_list_slave_only_with_last_synced_equal_local_announces() {
+fn dir_list_slave_only_with_last_synced_equal_local_drops_local() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let new = slave.seed_remote_file("src", "/src/hello.txt", b"hello");
     assert_eq!(slave.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(file_node(&new)));
 
-    assert!(matches!(
-        &slave.send_and_drain(empty_list("/src"))[..],
-        [ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis: None, .. }]
-            if checkout_id == "src" && path == &p("/src/hello.txt") && a.content_hash() == hash_bytes(b"hello")
-    ));
-    assert!(slave.local("src").join("hello.txt").is_file());
+    assert!(slave.send_and_drain(empty_list("/src")).is_empty());
+    assert!(!slave.local("src").join("hello.txt").exists());
+    assert!(slave.meta("src", &p("/src/hello.txt")).unwrap().is_none());
 }
 
 #[test]
@@ -272,10 +268,9 @@ fn dir_list_under_an_unapplied_epoch_drops_the_local_file() {
 }
 
 #[test]
-fn a_matched_root_ack_stores_the_generation_so_the_file_stays() {
+fn a_matched_root_ack_stores_the_generation_so_new_local_file_stays() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    slave.seed_remote_file("src", "/src/hello.txt", b"hello");
 
     let epoch_id = EpochId::random();
     let epochs = sealed_epoch("/src", epoch_id, 1);
@@ -283,6 +278,9 @@ fn a_matched_root_ack_stores_the_generation_so_the_file_stays() {
     assert!(slave.send(cleared("src", "/src", epoch_id, 1)).is_empty());
     let _ = slave.subscribe();
     slave.send(epochs);
+
+    sandbox.tree(&slave.local("src")).file("hello.txt", b"hello");
+    let _ = slave.rescan("src");
 
     assert!(matches!(
         &slave.send_and_drain(empty_list("/src"))[..],
@@ -295,7 +293,8 @@ fn a_matched_root_ack_stores_the_generation_so_the_file_stays() {
 fn dir_list_outside_the_epoch_still_announces_with_basis_none() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    slave.seed_remote_file("src", "/src/hello.txt", b"hello");
+    sandbox.tree(&slave.local("src")).file("hello.txt", b"hello");
+    let _ = slave.rescan("src");
     slave.send(sealed_epoch("/other", EpochId::random(), 1));
 
     assert!(matches!(
@@ -307,19 +306,15 @@ fn dir_list_outside_the_epoch_still_announces_with_basis_none() {
 }
 
 #[test]
-fn dir_list_slave_only_dir_with_last_synced_equal_local_announces() {
+fn dir_list_slave_only_dir_with_last_synced_equal_local_drops_local() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     let dir = slave.seed_remote_dir("src", "/src/nested");
     assert_eq!(slave.last_synced("src", &p("/src/nested")).unwrap(), Some(file_node(&dir)));
 
-    assert!(matches!(
-        &slave.send_and_drain(empty_list("/src"))[..],
-        [
-            ProtocolMessage::FileAnnounce { checkout_id, path, basis: None, .. },
-            ProtocolMessage::DirListRequest { path: walk, .. },
-        ] if checkout_id == "src" && path == &p("/src/nested") && walk == &p("/src/nested")
-    ));
+    assert!(slave.send_and_drain(empty_list("/src")).is_empty());
+    assert!(!slave.local("src").join("nested").exists());
+    assert!(slave.meta("src", &p("/src/nested")).unwrap().is_none());
 }
 
 #[test]

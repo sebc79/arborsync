@@ -429,7 +429,7 @@ fn subscribe_ack_reports_the_directory_hash_the_commit_rebuilt() {
 }
 
 #[test]
-fn an_unwritable_peer_grows_no_outbox() {
+fn an_unwritable_peer_buffers_outbox_until_writable() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_both();
@@ -441,7 +441,14 @@ fn an_unwritable_peer_grows_no_outbox() {
 
     master.set_writable(BACKUP, true);
     master.expect_cas_accept(ALICE, announce("src", "/src/second.txt", file_meta(b"hello"), None));
-    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::FileAnnounce { path, .. }] if path == &p("/src/second.txt")));
+    let flushed = master.poll(BACKUP);
+    assert!(matches!(
+        &flushed[..],
+        [
+            ProtocolMessage::FileAnnounce { path: first, .. },
+            ProtocolMessage::FileAnnounce { path: second, .. },
+        ] if first == &p("/src/first.txt") && second == &p("/src/second.txt")
+    ));
 }
 
 #[test]

@@ -79,20 +79,38 @@ fn decide_child_slave_only_without_last_synced_is_announce_create() {
 }
 
 #[test]
-fn decide_child_slave_only_local_equals_last_synced_is_announce_create() {
+fn decide_child_slave_only_local_equals_last_synced_is_drop_local() {
     let local = file("hello.txt", 1);
     assert_eq!(
         decide_child(Some(&local), None, Some(node(1)), Some(node(1))),
-        WalkAction::AnnounceCreate
+        WalkAction::DropLocal
     );
 }
 
 #[test]
-fn decide_child_slave_only_dir_local_equals_last_synced_is_announce_create() {
+fn decide_child_slave_only_dir_local_equals_last_synced_is_drop_local() {
     let local = directory("nested", false);
     assert_eq!(
         decide_child(Some(&local), None, Some(node(1)), Some(node(1))),
-        WalkAction::AnnounceCreate
+        WalkAction::DropLocal
+    );
+}
+
+#[test]
+fn decide_child_master_only_equals_last_synced_is_announce_delete() {
+    let master = file("hello.txt", 1);
+    assert_eq!(
+        decide_child(None, Some(&master), Some(node(1)), None),
+        WalkAction::AnnounceDelete
+    );
+}
+
+#[test]
+fn decide_child_master_only_differs_from_last_synced_is_pull() {
+    let master = file("hello.txt", 2);
+    assert_eq!(
+        decide_child(None, Some(&master), Some(node(1)), None),
+        WalkAction::Pull
     );
 }
 
@@ -161,7 +179,7 @@ fn decide_child_both_none_is_matched() {
 }
 
 #[test]
-fn decide_under_steady_slave_only_is_announce_create() {
+fn decide_under_steady_slave_only_unchanged_is_drop_local() {
     let local = file("hello.txt", 1);
     assert_eq!(
         decide_under(
@@ -171,7 +189,22 @@ fn decide_under_steady_slave_only_is_announce_create() {
             Some(node(1)),
             Some(node(1))
         ),
-        WalkAction::AnnounceCreate
+        WalkAction::DropLocal
+    );
+}
+
+#[test]
+fn decide_under_restore_master_only_equals_last_synced_is_pull() {
+    let master = file("hello.txt", 1);
+    assert_eq!(
+        decide_under(
+            TreeAuthority::Restore,
+            None,
+            Some(&master),
+            Some(node(1)),
+            None
+        ),
+        WalkAction::Pull
     );
 }
 

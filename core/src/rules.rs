@@ -181,7 +181,9 @@ pub enum WalkAction {
     Pull,
     AnnounceCreate,
     AnnounceCas,
-    /// Slave-only under a restore epoch. Steady reconcile still announces that path.
+    /// Master still has the entry at `last_synced`, while the slave deleted it locally.
+    AnnounceDelete,
+    /// Drop the local entry (master deleted it while slave was unchanged, or restore epoch).
     DropLocal,
     /// Authoritative source slave pushes its version (create or force-replace on master).
     AuthoritativePush,
@@ -214,6 +216,7 @@ pub fn decide_under(
                 WalkAction::Recurse
             }
             (Some(l), Some(r)) if l != r => WalkAction::Pull,
+            (None, Some(_)) => WalkAction::Pull,
             _ => decide_child(slave, master, last_synced, local_node),
         },
         TreeAuthority::PushSource => match (child_key(slave), child_key(master)) {
@@ -237,10 +240,17 @@ pub fn decide_child(
         (None, None) => WalkAction::Matched,
         (Some(l), Some(r)) if l == r => WalkAction::Matched,
         (Some((EntryKind::Dir, _)), Some((EntryKind::Dir, _))) => WalkAction::Recurse,
-        (None, Some(_)) => WalkAction::Pull,
+        (None, Some(_)) => {
+            if master_file_node(master).is_some() && master_file_node(master) == last_synced {
+                WalkAction::AnnounceDelete
+            } else {
+                WalkAction::Pull
+            }
+        }
         (Some(_), None) => match last_synced {
-            Some(_) if local_node != last_synced => WalkAction::AnnounceCas,
-            _ => WalkAction::AnnounceCreate,
+            Some(_) if local_node == last_synced => WalkAction::DropLocal,
+            Some(_) => WalkAction::AnnounceCas,
+            None => WalkAction::AnnounceCreate,
         },
         (Some(_), Some(_)) => {
             if last_synced.is_some() && local_node == last_synced {
@@ -257,6 +267,13 @@ fn child_key(child: Option<&DirChild>) -> Option<(EntryKind, &[u8; 32])> {
         let (kind, _, hash) = c.parts();
         (kind, hash)
     })
+}
+
+fn master_file_node(child: Option<&DirChild>) -> Option<FileNode> {
+    match child? {
+        DirChild::File { node, .. } | DirChild::Symlink { node, .. } => Some(*node),
+        DirChild::Directory { .. } => None,
+    }
 }
 
 // ---------------------------------------------------------------------------

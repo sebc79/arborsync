@@ -718,9 +718,6 @@ impl Slave {
                 plan.send.push(dir_list_request(checkout_id, child_path));
             }
             WalkAction::AnnounceCreate | WalkAction::AnnounceCas => {
-                if master_child.is_none() && last_synced.is_some() && local_file == last_synced {
-                    self.write_last_synced(checkout_id, &child_path, None, None)?;
-                }
                 let walk_dir = local_meta.as_ref().is_some_and(FileMetadata::is_dir);
                 if walk_dir {
                     plan.append(self.dispatch_path(
@@ -733,7 +730,55 @@ impl Slave {
                     plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
                 }
             }
+            WalkAction::AnnounceDelete => {
+                if self.crawl.rescanning(checkout_id)
+                    && self.rescan_path_unindexed_or_dirty(
+                        checkout_id,
+                        &child_path,
+                        local_meta.as_ref(),
+                    )?
+                {
+                    return Ok(plan);
+                }
+                let host = self.host_for(checkout_id, &child_path)?;
+                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
+                    plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
+                } else if let Some(basis) = last_synced {
+                    if self.outbound_mode(checkout_id, &child_path)
+                        == super::recovery::OutboundMode::Steady
+                    {
+                        if self
+                            .outbound
+                            .is_blocked(checkout_id, &child_path, LockKind::Subtree)
+                        {
+                            self.outbound
+                                .mark_dirty(checkout_id, child_path, DirtyMode::CHANGED);
+                        } else {
+                            let transfer_id = self.alloc_transfer_id();
+                            let mut remaining = std::collections::HashMap::with_capacity(1);
+                            remaining.insert(transfer_id, (child_path.clone(), None));
+                            self.outbound
+                                .record_delete(checkout_id, child_path.clone(), remaining);
+                            plan.send.push(ProtocolMessage::Delete {
+                                transfer_id,
+                                checkout_id: checkout_id.into(),
+                                path: child_path,
+                                basis,
+                            });
+                        }
+                    }
+                }
+            }
             WalkAction::DropLocal => {
+                if self.crawl.rescanning(checkout_id)
+                    && self.rescan_path_unindexed_or_dirty(
+                        checkout_id,
+                        &child_path,
+                        local_meta.as_ref(),
+                    )?
+                {
+                    return Ok(plan);
+                }
                 self.drop_local(checkout_id, &child_path)?;
                 self.clear_convergence_cache(checkout_id);
             }

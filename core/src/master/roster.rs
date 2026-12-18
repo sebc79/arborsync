@@ -236,8 +236,8 @@ impl Roster {
         let Some(live) = self.by_slave.get_mut(&key.slave) else {
             return;
         };
+        live.outbox.push_back(msg);
         if live.writable {
-            live.outbox.push_back(msg);
             live.outbox_notify.notify_one();
         }
     }
@@ -273,7 +273,9 @@ impl Roster {
         match self.by_slave.get_mut(&slave) {
             Some(live) => {
                 let mut msgs = std::mem::take(&mut live.priority);
-                msgs.extend(live.outbox.drain(..));
+                if live.writable {
+                    msgs.extend(live.outbox.drain(..));
+                }
                 msgs
             }
             None => Vec::new(),
@@ -287,13 +289,12 @@ impl Roster {
         let Some(live) = self.by_slave.get_mut(&slave) else {
             return 0;
         };
+        let was_writable = live.writable;
         live.writable = writable;
-        if writable {
-            return 0;
+        if writable && !was_writable && (!live.outbox.is_empty() || !live.priority.is_empty()) {
+            live.outbox_notify.notify_one();
         }
-        let dropped = live.outbox.len() as u64;
-        live.outbox.clear();
-        dropped
+        0
     }
 
     pub(super) fn generation(&self, peer: &[u8; 32]) -> Option<u64> {
