@@ -5,13 +5,11 @@ use arborsync_core::merkle::{empty_dir_node, file_node};
 use arborsync_core::meta::hash_bytes;
 use arborsync_core::path::{RESERVED_TMP, conflict_sidecar_path};
 use arborsync_core::protocol::{ProtocolMessage, TransferId};
-use arborsync_core::recovery::{AppliedEpochRecord, ClearedEpoch, EpochId};
 use arborsync_core::slave::RescanStat;
-use arborsync_core::storage::CheckoutId;
 use arborsync_core::test_support::{
-    MTIME, MemoryContent, SyncSandbox, alice_slave, announce, backup_slave, cas_accept,
+    MTIME, MemoryContent, SyncSandbox, alice_slave, announce, cas_accept,
     delete_msg, dir_child_dir, dir_file, dir_list_resp, file_meta, file_meta_at, mem_store, name,
-    p, root_ack, sealed_epoch, subscribe_ack, subscribe_ack_empty,
+    p, root_ack, subscribe_ack, subscribe_ack_empty,
 };
 
 fn sub_ack() -> ProtocolMessage {
@@ -20,13 +18,6 @@ fn sub_ack() -> ProtocolMessage {
 
 fn empty_list(path: &str) -> ProtocolMessage {
     dir_list_resp("src", path, None, vec![], false)
-}
-
-fn cleared(ck: &str, prefix: &str, epoch_id: EpochId, seq: u64) -> ProtocolMessage {
-    ProtocolMessage::EpochCleared {
-        checkout_id: ck.into(),
-        epochs: vec![ClearedEpoch { prefix: p(prefix), epoch_id, seq }],
-    }
 }
 
 #[test]
@@ -257,55 +248,6 @@ fn dir_list_slave_only_with_last_synced_equal_local_drops_local() {
 }
 
 #[test]
-fn dir_list_under_an_unapplied_epoch_drops_the_local_file() {
-    let sandbox = SyncSandbox::new();
-    let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    slave.seed_remote_file("src", "/src/hello.txt", b"hello");
-    slave.send(sealed_epoch("/src", EpochId::random(), 1));
-
-    assert!(slave.send_and_drain(empty_list("/src")).is_empty());
-    assert!(!slave.local("src").join("hello.txt").exists());
-}
-
-#[test]
-fn a_matched_root_ack_stores_the_generation_so_new_local_file_stays() {
-    let sandbox = SyncSandbox::new();
-    let mut slave = alice_slave(&sandbox, MemoryContent::new());
-
-    let epoch_id = EpochId::random();
-    let epochs = sealed_epoch("/src", epoch_id, 1);
-    slave.send(epochs.clone());
-    assert!(slave.send(cleared("src", "/src", epoch_id, 1)).is_empty());
-    let _ = slave.subscribe();
-    slave.send(epochs);
-
-    sandbox.tree(&slave.local("src")).file("hello.txt", b"hello");
-    let _ = slave.rescan("src");
-
-    assert!(matches!(
-        &slave.send_and_drain(empty_list("/src"))[..],
-        [ProtocolMessage::FileAnnounce { path, basis: None, .. }] if path == &p("/src/hello.txt")
-    ));
-    assert!(slave.local("src").join("hello.txt").is_file());
-}
-
-#[test]
-fn dir_list_outside_the_epoch_still_announces_with_basis_none() {
-    let sandbox = SyncSandbox::new();
-    let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    sandbox.tree(&slave.local("src")).file("hello.txt", b"hello");
-    let _ = slave.rescan("src");
-    slave.send(sealed_epoch("/other", EpochId::random(), 1));
-
-    assert!(matches!(
-        &slave.send_and_drain(empty_list("/src"))[..],
-        [ProtocolMessage::FileAnnounce { path, new, basis: None, .. }]
-            if path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"hello")
-    ));
-    assert!(slave.local("src").join("hello.txt").is_file());
-}
-
-#[test]
 fn dir_list_slave_only_dir_with_last_synced_equal_local_drops_local() {
     let sandbox = SyncSandbox::new();
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
@@ -515,46 +457,6 @@ fn pending_pull_announce_sidecars_local_edit_made_before_announce_arrives() {
 }
 
 #[test]
-fn restore_drop_local_sidecars_unsynced_file() {
-    let sandbox = SyncSandbox::new();
-    let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    let local = slave.local("src");
-    let unsynced = b"brand-new-unsynced-notes";
-    sandbox.tree(&local).file("notes.txt", unsynced);
-    slave.note_local("src", LocalEvent::Changed(p("/src/notes.txt"))).unwrap();
-    assert_eq!(slave.last_synced("src", &p("/src/notes.txt")).unwrap(), None);
-
-    slave.send(sealed_epoch("/src", EpochId::random(), 1));
-    assert_eq!(slave.adopt_central("src", None, true).unwrap().0, 1);
-    slave.send(empty_list("/src"));
-
-    assert!(!local.join("notes.txt").exists());
-    assert_eq!(std::fs::read(conflict_sidecar_path(&local, &p("/src/notes.txt"), &hash_bytes(unsynced))).unwrap(), unsynced);
-}
-
-#[test]
-fn restore_drop_local_sidecars_modified_and_unsynced_files_inside_dir() {
-    let sandbox = SyncSandbox::new();
-    let (v2, brand_new) = (b"v2-edited-locally", b"brand-new-in-dir");
-    let mut slave = alice_slave(&sandbox, MemoryContent::new());
-    let local = slave.local("src");
-
-    slave.seed_remote_dir("src", "/src/folder");
-    slave.seed_remote_file("src", "/src/folder/edited.txt", b"v1-synced");
-    std::fs::write(local.join("folder/edited.txt"), v2).unwrap();
-    slave.note_local("src", LocalEvent::Changed(p("/src/folder/edited.txt"))).unwrap();
-    sandbox.tree(&local).file("folder/sub/new.txt", brand_new);
-    slave.note_local("src", LocalEvent::Changed(p("/src/folder/sub/new.txt"))).unwrap();
-
-    slave.send(sealed_epoch("/src", EpochId::random(), 1));
-    slave.send(empty_list("/src"));
-
-    assert!(!local.join("folder").exists());
-    assert_eq!(std::fs::read(conflict_sidecar_path(&local, &p("/src/folder/edited.txt"), &hash_bytes(v2))).unwrap(), v2);
-    assert_eq!(std::fs::read(conflict_sidecar_path(&local, &p("/src/folder/sub/new.txt"), &hash_bytes(brand_new))).unwrap(), brand_new);
-}
-
-#[test]
 fn steady_kind_mismatch_without_last_synced_does_not_wipe_local_dir_without_sidecar() {
     let sandbox = SyncSandbox::new();
     let (local_bytes, master_bytes) = (b"important-local-child", b"master-file-at-same-name");
@@ -568,26 +470,6 @@ fn steady_kind_mismatch_without_last_synced_does_not_wipe_local_dir_without_side
     let out = slave.send(dir_list_resp("src", "/src", None, vec![dir_file("item", &file_meta(master_bytes))], false));
     let sidecar = conflict_sidecar_path(&local, &p("/src/item/keep.txt"), &hash_bytes(local_bytes));
     assert!(local.join("item/keep.txt").is_file() || sidecar.is_file(), "wiped local dir without sidecar; out={out:?}");
-}
-
-#[test]
-fn matched_root_ack_on_one_checkout_does_not_mark_epoch_applied_for_overlapping_checkout() {
-    let sandbox = SyncSandbox::new();
-    let mut slave = backup_slave(&sandbox, MemoryContent::new());
-    slave.seed_remote_file("bak", "/src/old.txt", b"pre-restore-deleted-file");
-    assert!(slave.local("bak").join("src/old.txt").is_file());
-
-    let epoch_id = EpochId::random();
-    let epochs = sealed_epoch("/src", epoch_id, 1);
-    slave.send(epochs.clone());
-    slave.send(cleared("src", "/src", epoch_id, 1));
-
-    let _ = slave.subscribe();
-    slave.send(epochs);
-
-    let out = slave.send_and_drain(dir_list_resp("bak", "/src", None, vec![], false));
-    assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })), "out={out:?}");
-    assert!(!slave.local("bak").join("src/old.txt").exists());
 }
 
 #[test]
@@ -741,50 +623,6 @@ fn slave_on_dir_list_cursor_pagination_reconciles_each_page_window_and_local_tai
     assert!(page2.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/z_tail_local.txt"))));
     assert!(page2.iter().any(|m| matches!(m, ProtocolMessage::DirListRequest { path, after: None, .. } if path == &p("/src/e_master_only.txt"))));
     assert!(!page2.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/a_local_only.txt"))));
-}
-
-#[test]
-fn restore_authority_blocks_announces_and_defers_epoch_seal_until_rescan_finishes() {
-    let sandbox = SyncSandbox::new();
-    let store = mem_store();
-    let src_dir = sandbox.add_checkout("dev-alice", "src");
-    let mut slave = sandbox.open_slave_with_store("dev-alice", &[("src", "/src", &src_dir)], store.clone(), MemoryContent::new());
-    let local = slave.local("src");
-    let ck = CheckoutId::new("src");
-
-    slave.seed_remote_file("src", "/src/a.txt", b"restored-v1");
-    std::fs::write(local.join("a.txt"), b"offline-edit-v2").unwrap();
-    std::fs::write(local.join("offline.txt"), b"offline-only").unwrap();
-
-    let epoch_id = EpochId::random();
-    let _ = slave.subscribe();
-    slave.send(sealed_epoch("/src", epoch_id, 1));
-    let ack_msgs = slave.send(sub_ack());
-    assert!(!ack_msgs.iter().any(|m| matches!(
-        m, ProtocolMessage::FileAnnounce { .. } | ProtocolMessage::Delete { .. } | ProtocolMessage::Rename { .. }
-    )));
-
-    let jobs = slave.take_hash_jobs();
-    assert!(!jobs.is_empty());
-    slave.send(root_ack("src", "/src", true, empty_dir_node().into()));
-    assert_eq!(store.applied_recovery(&ck, &p("/src")).unwrap(), None);
-
-    std::fs::write(local.join("watch_edit.txt"), b"watch").unwrap();
-    assert!(slave.note_local("src", LocalEvent::Changed(p("/src/watch_edit.txt"))).unwrap().is_empty());
-    std::fs::rename(local.join("watch_edit.txt"), local.join("watch_moved.txt")).unwrap();
-    assert!(slave.note_local("src", LocalEvent::Renamed { from: p("/src/watch_edit.txt"), to: p("/src/watch_moved.txt") }).unwrap().is_empty());
-    std::fs::remove_file(local.join("watch_moved.txt")).unwrap();
-    assert!(slave.note_local("src", LocalEvent::Removed(p("/src/watch_moved.txt"))).unwrap().is_empty());
-
-    assert!(slave.commit_hashed_batch(jobs.into_iter().map(|n| n.run())).unwrap().is_empty());
-    let crawl_out = slave.finish_crawl().unwrap();
-    assert!(!crawl_out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { .. })));
-    assert!(crawl_out.iter().any(|m| matches!(
-        m, ProtocolMessage::RecoveryRootReport { checkout_id, .. } | ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src"
-    )));
-
-    slave.send(cleared("src", "/src", epoch_id, 1));
-    assert_eq!(store.applied_recovery(&ck, &p("/src")).unwrap(), Some(AppliedEpochRecord { epoch_id, seq: 1 }));
 }
 
 #[test]

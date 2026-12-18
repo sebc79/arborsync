@@ -3,14 +3,13 @@ use std::path::{Path, PathBuf};
 
 use crate::hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 use crate::index;
-use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Inspected, PathPresence};
 use crate::path::{CanonicalPath, canonical_to_host};
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 use crate::watch::LocalEvent;
 
 use super::roster::Origin;
-use super::{Fanout, Master, MasterError};
+use super::{Master, MasterError};
 
 pub struct CentralWalk {
     pub ready: BTreeMap<CanonicalPath, FileMetadata>,
@@ -25,10 +24,6 @@ struct StagedLocal {
 
 impl Master {
     pub fn plan_local(&mut self, event: LocalEvent) -> Result<HashPlan, MasterError> {
-        if self.event_under_active_recovery(&event) {
-            self.status.local(None);
-            return Ok(HashPlan::default());
-        }
         let plan = match event {
             LocalEvent::Changed(path) => self.note_changed(path)?,
             LocalEvent::Metadata(path) => self.note_changed_inner(path, false)?,
@@ -77,9 +72,6 @@ impl Master {
             let HashKey::Central(path) = done.key else {
                 continue;
             };
-            if self.path_under_active_recovery(&path) {
-                continue;
-            }
             if staged_paths.contains(&path) {
                 if recheck_seen.insert(path.clone()) {
                     recheck.push(path);
@@ -137,9 +129,7 @@ impl Master {
 
         self.commit_staged_local(staged)?;
         for path in recheck {
-            if !self.path_under_active_recovery(&path) {
-                plan.append(self.note_changed(path)?);
-            }
+            plan.append(self.note_changed(path)?);
         }
         Ok(plan)
     }
@@ -188,36 +178,14 @@ impl Master {
                 return Ok(());
             }
         }
-        let mut dir_descendants: Vec<Option<Vec<(CanonicalPath, FileMetadata)>>> =
-            Vec::with_capacity(staged.len());
+        let _ = indexed;
         for row in &staged {
             if row.new.is_some() {
                 if ensure_ancestors {
                     self.index_ancestors(&row.path)?;
                 }
-                dir_descendants.push(None);
             } else {
                 self.drop_pending_under(&row.path);
-                let is_dir = row.previous.as_ref().is_some_and(FileMetadata::is_dir);
-                if is_dir && self.has_descendant_delete_interest(&Origin::Local, &row.path) {
-                    let mut entries = match indexed {
-                        Some(map) => map
-                            .iter()
-                            .filter(|(p, _)| row.path.covers(p))
-                            .map(|(p, m)| (p.clone(), m.clone()))
-                            .collect(),
-                        None => self
-                            .store
-                            .range_meta(&CheckoutId::master(), &row.path)
-                            .map_err(MasterError::index)?,
-                    };
-                    entries.sort_by(|(a, _), (b, _)| {
-                        b.depth().cmp(&a.depth()).then_with(|| a.cmp(b))
-                    });
-                    dir_descendants.push(Some(entries));
-                } else {
-                    dir_descendants.push(None);
-                }
             }
         }
         let changes: Vec<index::LeafChange<'_>> = staged
@@ -229,19 +197,14 @@ impl Master {
             })
             .collect();
         self.write_indexes(changes)?;
-        for (row, descendants) in staged.into_iter().zip(dir_descendants) {
+        let seq = self.master_seq()?;
+        for row in staged {
             match (row.new, row.previous) {
-                (Some(new), previous) => {
-                    let payload = Fanout::Announce {
-                        new,
-                        basis: previous.as_ref().map(file_node),
-                    };
-                    self.fanout(&Origin::Local, &row.path, &payload);
+                (Some(_), _) => {
+                    self.notify_change(&Origin::Local, &row.path, false, seq);
                 }
                 (None, Some(previous)) => {
-                    let keys = self.delete_interest_keys(&row.path, previous.is_dir());
-                    let desc = descendants.as_deref().unwrap_or(&[]);
-                    self.fanout_remove(&Origin::Local, &row.path, &previous, &keys, desc);
+                    self.notify_change(&Origin::Local, &row.path, previous.is_dir(), seq);
                 }
                 (None, None) => {}
             }
@@ -283,9 +246,6 @@ impl Master {
         let mut plan = HashPlan::default();
         for mut need in walk.needs {
             if let HashKey::Central(path) = &need.key {
-                if self.path_under_active_recovery(path) {
-                    continue;
-                }
                 let current = self.meta(path)?;
                 let host = canonical_to_host(&self.central_root, path);
                 match meta::inspect_for_hash(&host, current.as_ref())
@@ -332,8 +292,7 @@ impl Master {
         };
 
         for (path, previous) in &indexed {
-            if self.path_under_active_recovery(path)
-                || walk.ready.contains_key(path)
+            if walk.ready.contains_key(path)
                 || hashing.contains(path)
                 || ancestor_removed(path, &removed_dirs)
             {
@@ -354,9 +313,6 @@ impl Master {
         }
 
         for (path, found) in &walk.ready {
-            if self.path_under_active_recovery(path) {
-                continue;
-            }
             let current = indexed.get(path);
             if current == Some(found) {
                 continue;
@@ -409,17 +365,6 @@ impl Master {
         }
     }
 
-    fn event_under_active_recovery(&self, event: &LocalEvent) -> bool {
-        match event {
-            LocalEvent::Changed(path) | LocalEvent::Metadata(path) | LocalEvent::Removed(path) => {
-                self.path_under_active_recovery(path)
-            }
-            LocalEvent::Renamed { from, to } => {
-                self.path_under_active_recovery(from) || self.path_under_active_recovery(to)
-            }
-        }
-    }
-
     pub(super) fn note_changed(&mut self, path: CanonicalPath) -> Result<HashPlan, MasterError> {
         self.note_changed_inner(path, true)
     }
@@ -429,7 +374,7 @@ impl Master {
         path: CanonicalPath,
         recurse_dirs: bool,
     ) -> Result<HashPlan, MasterError> {
-        if path.has_reserved_root_name() || self.path_under_active_recovery(&path) {
+        if path.has_reserved_root_name() {
             return Ok(HashPlan::default());
         }
         let host = canonical_to_host(&self.central_root, &path);

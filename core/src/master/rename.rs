@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 
 use crate::apply;
@@ -9,11 +8,10 @@ use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
 use crate::path::{CanonicalPath, canonical_to_host, strip_central};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
-use crate::rules::{RenameFanoutRoute, route_rename_fanout};
 use crate::storage::CheckoutId;
 
-use super::roster::{InterestKey, Origin};
-use super::{CasDecision, Fanout, Master, MasterError, Reply, decide_cas, path_is_reserved};
+use super::roster::Origin;
+use super::{CasDecision, Master, MasterError, Reply, decide_cas, path_is_reserved};
 
 impl Master {
     #[allow(clippy::too_many_arguments)]
@@ -26,6 +24,7 @@ impl Master {
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
+        base_seq: Option<u64>,
     ) -> Result<Reply, MasterError> {
         let (session, checkout) =
             match self.check_session_path_failure(&peer, &checkout_id, &from, false) {
@@ -45,16 +44,6 @@ impl Master {
                 checkout_id,
                 to,
                 TransferFailure::OutsideCentral,
-            )));
-        }
-        if let Some(failure) =
-            self.check_steady_write_failure(&session.slave, &checkout, &[&from, &to])
-        {
-            return Ok(Reply::Send(ProtocolMessage::transfer_failed(
-                transfer_id,
-                checkout_id,
-                to,
-                failure,
             )));
         }
         for p in [&from, &to] {
@@ -117,15 +106,20 @@ impl Master {
                 current_to,
             )));
         }
-        if let CasDecision::Reject { current } =
-            decide_cas(current_from.as_ref(), Some(from_basis), None)
-        {
-            return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
-                transfer_id,
-                checkout_id,
-                from,
-                current,
-            )));
+        let seq_matched = base_seq.is_some()
+            && current_from.is_some()
+            && self.store.entry_seq(&from).map_err(MasterError::index)? == base_seq;
+        if !seq_matched {
+            if let CasDecision::Reject { current } =
+                decide_cas(current_from.as_ref(), Some(from_basis), None)
+            {
+                return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
+                    transfer_id,
+                    checkout_id,
+                    from,
+                    current,
+                )));
+            }
         }
         let from_previous = current_from.expect("from CAS accepted a live path");
         let content_matches =
@@ -169,15 +163,19 @@ impl Master {
             slave: session.slave,
             checkout,
         };
-        if let Err(err) = self.commit_rename(&origin, &from, &to, &from_previous, &to_new) {
-            committed.rollback();
-            return Err(err);
-        }
-        Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+        let seq = match self.commit_rename(&origin, &from, &to, &from_previous, &to_new) {
+            Ok(seq) => seq,
+            Err(err) => {
+                committed.rollback();
+                return Err(err);
+            }
+        };
+        Ok(Reply::Send(ProtocolMessage::transfer_accepted_seq(
             transfer_id,
             checkout_id,
             to,
             Some(file_node(&to_new)),
+            seq,
         )))
     }
 
@@ -188,146 +186,20 @@ impl Master {
         to: &CanonicalPath,
         from_previous: &FileMetadata,
         to_new: &FileMetadata,
-    ) -> Result<(), MasterError> {
+    ) -> Result<u64, MasterError> {
         self.drop_pending_under(from);
         self.drop_pending_under(to);
 
-        let mut keys: HashSet<InterestKey> = self.roster.interested(from).into_iter().collect();
-        keys.extend(self.roster.interested(to));
-        if from_previous.is_dir() {
-            keys.extend(self.roster.interested_under(from));
-        }
-        if to_new.is_dir() {
-            keys.extend(self.roster.interested_under(to));
-        }
-
-        let need_from_tree = from_previous.is_dir()
-            && keys.iter().any(|key| {
-                !origin.committed(key)
-                    && self.roster.central_of(key).is_some_and(|central| {
-                        route_rename_fanout(central, from, to) == RenameFanoutRoute::DeleteFrom
-                    })
-            });
-        let from_entries = if need_from_tree {
-            let mut entries = self
-                .store
-                .range_meta(&CheckoutId::master(), from)
-                .map_err(MasterError::index)?;
-            entries.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
-            entries
-        } else {
-            Vec::new()
-        };
-
         self.index_ancestors(to)?;
         self.rename_index(from, to, to_new, index::LastSynced::AdoptLeaf)?;
-
-        let need_to_tree = to_new.is_dir()
-            && keys.iter().any(|key| {
-                !origin.committed(key)
-                    && self.roster.central_of(key).is_some_and(|central| {
-                        route_rename_fanout(central, from, to) == RenameFanoutRoute::AnnounceTo
-                    })
-            });
-        let to_entries = if need_to_tree {
-            let mut entries = self
-                .store
-                .range_meta(&CheckoutId::master(), to)
-                .map_err(MasterError::index)?;
-            entries.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
-            entries
-        } else {
-            Vec::new()
-        };
-
-        for key in keys {
-            if origin.committed(&key) {
-                continue;
-            }
-            let Some(central) = self.roster.central_of(&key).cloned() else {
-                continue;
-            };
-            let checkout_id = key.checkout.as_str().to_string();
-            match route_rename_fanout(&central, from, to) {
-                RenameFanoutRoute::Rename => {
-                    let payload = Fanout::Rename {
-                        from: from.clone(),
-                        to: to.clone(),
-                        from_basis: file_node(from_previous),
-                        to_new: to_new.clone(),
-                    };
-                    self.roster
-                        .push(&key, payload.to_message(checkout_id, from));
-                }
-                RenameFanoutRoute::DeleteFrom => {
-                    if from_previous.is_dir() {
-                        for (entry_path, entry_meta) in &from_entries {
-                            if central.covers(entry_path)
-                                && entry_path != &central
-                                && !path_is_reserved(&central, entry_path)
-                            {
-                                self.roster.push(
-                                    &key,
-                                    ProtocolMessage::Delete {
-                                        transfer_id: TransferId::NONE,
-                                        checkout_id: checkout_id.clone(),
-                                        path: entry_path.clone(),
-                                        basis: file_node(entry_meta),
-                                    },
-                                );
-                            }
-                        }
-                    } else if central.covers(from)
-                        && from != &central
-                        && !path_is_reserved(&central, from)
-                    {
-                        self.roster.push(
-                            &key,
-                            ProtocolMessage::Delete {
-                                transfer_id: TransferId::NONE,
-                                checkout_id,
-                                path: from.clone(),
-                                basis: file_node(from_previous),
-                            },
-                        );
-                    }
-                }
-                RenameFanoutRoute::AnnounceTo => {
-                    if to_new.is_dir() {
-                        for (entry_path, entry_meta) in &to_entries {
-                            if central.covers(entry_path) && !path_is_reserved(&central, entry_path)
-                            {
-                                self.roster.push(
-                                    &key,
-                                    ProtocolMessage::FileAnnounce {
-                                        transfer_id: TransferId::NONE,
-                                        checkout_id: checkout_id.clone(),
-                                        path: entry_path.clone(),
-                                        new: entry_meta.clone(),
-                                        basis: None,
-                                        basis_meta: None,
-                                    },
-                                );
-                            }
-                        }
-                    } else if central.covers(to) && !path_is_reserved(&central, to) {
-                        self.roster.push(
-                            &key,
-                            ProtocolMessage::FileAnnounce {
-                                transfer_id: TransferId::NONE,
-                                checkout_id,
-                                path: to.clone(),
-                                new: to_new.clone(),
-                                basis: None,
-                                basis_meta: None,
-                            },
-                        );
-                    }
-                }
-                RenameFanoutRoute::Skip => {}
-            }
-        }
-        Ok(())
+        let seq = self
+            .store
+            .entry_seq(to)
+            .map_err(MasterError::index)?
+            .unwrap_or_else(|| self.store.master_seq().unwrap_or(0));
+        self.notify_change(origin, from, from_previous.is_dir(), seq);
+        self.notify_change(origin, to, to_new.is_dir(), seq);
+        Ok(seq)
     }
 
     pub(super) fn note_renamed(

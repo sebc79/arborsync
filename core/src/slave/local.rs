@@ -11,7 +11,6 @@ use crate::storage::CheckoutId;
 use crate::watch::LocalEvent;
 
 use super::outbound::{DirtyMode, LockKind, StageMode};
-use super::recovery::OutboundMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
 impl Slave {
@@ -33,6 +32,9 @@ impl Slave {
         checkout_id: &str,
         event: LocalEvent,
     ) -> Result<HashPlan, SlaveError> {
+        if !self.is_checkout_live(checkout_id) {
+            return Ok(HashPlan::default());
+        }
         self.plan_local_batch(checkout_id, std::iter::once(event))
     }
 
@@ -144,7 +146,7 @@ impl Slave {
                 }
             }
             out.extend(self.commit_staged(std::mem::take(&mut staged))?);
-            out.extend(self.pump_and_report()?);
+            out.extend(self.pump_outbound_to_pending()?);
             Ok(())
         })();
         if !staged.is_empty() {
@@ -276,11 +278,8 @@ impl Slave {
         }
         let last_synced = self.last_synced(checkout_id, &path)?;
         let last_synced_meta = self.last_synced_meta(checkout_id, &path)?;
-        let is_recovery_push = matches!(
-            self.outbound_mode(checkout_id, &path),
-            OutboundMode::RecoveryPush(_)
-        );
-        if !is_recovery_push && last_synced == Some(file_node(&found)) {
+        let base_seq = self.last_synced_base_seq(checkout_id, &path)?;
+        if last_synced == Some(file_node(&found)) {
             return Ok(None);
         }
         let dirty = self.meta(checkout_id, &path)?.as_ref() != Some(&found);
@@ -292,6 +291,7 @@ impl Slave {
             found,
             last_synced,
             last_synced_meta,
+            base_seq,
             dirty,
             claim_id: None,
         }))
@@ -333,56 +333,35 @@ impl Slave {
         }
         let mut out = Vec::new();
         for row in staged {
-            match self.outbound_mode(&row.checkout_id, &row.path) {
-                OutboundMode::Steady => {
-                    let transfer_id = self.alloc_transfer_id();
-                    if let Some(claim_id) = row.claim_id {
-                        self.outbound.promote_staged_to_announce(
-                            claim_id,
-                            transfer_id,
-                            &row.checkout_id,
-                            row.path.clone(),
-                            row.found.kind(),
-                            row.found.content_hash(),
-                        );
-                    } else {
-                        self.outbound.record_announce(
-                            transfer_id,
-                            &row.checkout_id,
-                            row.path.clone(),
-                            row.found.kind(),
-                            row.found.content_hash(),
-                        );
-                    }
-                    out.push(ProtocolMessage::FileAnnounce {
-                        transfer_id,
-                        checkout_id: row.checkout_id,
-                        path: row.path,
-                        new: row.found,
-                        basis: row.last_synced,
-                        basis_meta: row.last_synced_meta,
-                    });
-                }
-                OutboundMode::RecoveryPush(epoch_id) => {
-                    if let Some(claim_id) = row.claim_id {
-                        self.outbound.release(claim_id);
-                    }
-                    let transfer_id = self.alloc_transfer_id();
-                    self.note_recovery_op_started(&row.checkout_id, transfer_id);
-                    out.push(ProtocolMessage::RecoveryPush {
-                        transfer_id,
-                        checkout_id: row.checkout_id,
-                        epoch_id,
-                        path: row.path,
-                        new: row.found,
-                    });
-                }
-                OutboundMode::Suppress => {
-                    if let Some(claim_id) = row.claim_id {
-                        self.outbound.release(claim_id);
-                    }
-                }
+            let transfer_id = self.alloc_transfer_id();
+            if let Some(claim_id) = row.claim_id {
+                self.outbound.promote_staged_to_announce(
+                    claim_id,
+                    transfer_id,
+                    &row.checkout_id,
+                    row.path.clone(),
+                    row.found.kind(),
+                    row.found.content_hash(),
+                );
+            } else {
+                self.outbound.record_announce(
+                    transfer_id,
+                    &row.checkout_id,
+                    row.path.clone(),
+                    row.found.kind(),
+                    row.found.content_hash(),
+                );
             }
+            out.push(ProtocolMessage::FileAnnounce {
+                transfer_id,
+                checkout_id: row.checkout_id,
+                path: row.path,
+                new: row.found,
+                basis: row.last_synced,
+                basis_meta: row.last_synced_meta,
+                base_seq: row.base_seq,
+                authoritative: false,
+            });
         }
         Ok(out)
     }
@@ -412,30 +391,6 @@ impl Slave {
             return Ok(Vec::new());
         };
         let ck = self.checkout(checkout_id)?.id.clone();
-        let policy = self.path_policy(checkout_id, path);
-        match policy.outbound {
-            OutboundMode::RecoveryPush(epoch_id) => {
-                let recursive = previous.is_dir();
-                self.write_index(&ck, path, None, index::LastSynced::Keep)?;
-                if policy.can_emit_recovery_delete {
-                    let transfer_id = self.alloc_transfer_id();
-                    self.note_recovery_op_started(checkout_id, transfer_id);
-                    return Ok(vec![ProtocolMessage::RecoveryDelete {
-                        transfer_id,
-                        checkout_id: checkout_id.into(),
-                        epoch_id,
-                        path: path.clone(),
-                        recursive,
-                    }]);
-                }
-                return Ok(Vec::new());
-            }
-            OutboundMode::Suppress => {
-                self.write_index(&ck, path, None, index::LastSynced::Keep)?;
-                return Ok(Vec::new());
-            }
-            OutboundMode::Steady => {}
-        }
         let entries = if previous.is_dir() {
             let mut entries = self.store.range_meta(&ck, path).map_err(SlaveError::index)?;
             entries.sort_by_key(|(entry_path, _)| std::cmp::Reverse(entry_path.depth()));
@@ -446,12 +401,10 @@ impl Slave {
         let mut msgs = Vec::with_capacity(entries.len());
         let mut remaining = HashMap::with_capacity(entries.len());
         for (entry_path, entry_meta) in entries {
-            if self.outbound_mode(checkout_id, &entry_path) != OutboundMode::Steady {
-                continue;
-            }
             let basis = self
                 .last_synced(checkout_id, &entry_path)?
                 .unwrap_or_else(|| file_node(&entry_meta));
+            let base_seq = self.last_synced_base_seq(checkout_id, &entry_path)?;
             let transfer_id = self.alloc_transfer_id();
             remaining.insert(transfer_id, entry_path.clone());
             msgs.push(ProtocolMessage::Delete {
@@ -459,6 +412,8 @@ impl Slave {
                 checkout_id: checkout_id.into(),
                 path: entry_path,
                 basis,
+                base_seq,
+                authoritative: false,
             });
         }
         self.outbound

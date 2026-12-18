@@ -4,8 +4,9 @@ use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
 use crate::meta::{self, EntryKind, FileMetadata, Inspected};
 use crate::path::CanonicalPath;
+#[cfg(test)]
+use crate::path::prefixes_overlap;
 use crate::protocol::{ProtocolMessage, TransferId};
-use crate::recovery::prefixes_overlap;
 use crate::watch::LocalEvent;
 
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
@@ -54,6 +55,7 @@ pub(super) enum LockKind {
     Subtree,
 }
 
+#[cfg(test)]
 pub(super) fn locks_conflict(
     a_path: &CanonicalPath,
     a_kind: LockKind,
@@ -307,6 +309,7 @@ impl ClaimOp {
         matches!(self, Self::Delete { .. } | Self::Rename { .. })
     }
 
+    #[cfg(test)]
     fn is_inbound(&self) -> bool {
         matches!(self, Self::Inbound(_))
     }
@@ -417,6 +420,7 @@ struct ClaimRecord {
     op: ClaimOp,
 }
 
+#[cfg(test)]
 impl ClaimRecord {
     fn conflicts_with(&self, path: &CanonicalPath, kind: LockKind) -> bool {
         self.locks
@@ -866,22 +870,6 @@ impl PathLockIndex {
         self.rename_count = 0;
     }
 
-    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) {
-        if !self.checkouts.contains_key(checkout_id) {
-            return;
-        }
-        let ids: Vec<ClaimId> = self
-            .claims
-            .iter()
-            .filter_map(|(&id, rec)| {
-                (rec.checkout_id == checkout_id && !rec.op.is_inbound()).then_some(id)
-            })
-            .collect();
-        for id in ids {
-            self.release(id);
-        }
-    }
-
     pub(super) fn drop_checkout(&mut self, checkout_id: &str) {
         if !self.checkouts.contains_key(checkout_id) {
             return;
@@ -896,6 +884,7 @@ impl PathLockIndex {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn clear_outbound_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
         if !self.conflicts_with(checkout_id, prefix, LockKind::Subtree) {
             return;
@@ -1293,27 +1282,10 @@ impl OutboundState {
         self.rename_hints.clear();
     }
 
-    pub(super) fn clear_outbound_checkout(&mut self, checkout_id: &str) {
-        self.locks.clear_outbound_checkout(checkout_id);
-        self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
-        self.rename_hints.drop_checkout(checkout_id);
-    }
-
     pub(super) fn drop_checkout(&mut self, checkout_id: &str) {
         self.locks.drop_checkout(checkout_id);
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
         self.rename_hints.drop_checkout(checkout_id);
-    }
-
-    pub(super) fn clear_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        self.locks.clear_outbound_under(checkout_id, prefix);
-        if !self.dirty.is_empty() {
-            self.dirty
-                .retain(|(ck, _, p), _| !(ck == checkout_id && prefixes_overlap(prefix, p)));
-        }
-        self.rename_hints.retain_for_checkout(checkout_id, |h| {
-            prefixes_overlap(prefix, &h.from) || prefixes_overlap(prefix, &h.to)
-        });
     }
 
     pub(super) fn clear_dirty_for_path(
@@ -1422,13 +1394,9 @@ impl Slave {
         let _ = self
             .outbound
             .release_announce_by_id(transfer_id, checkout_id, path, want_hash);
-        let was_recovery = self.note_recovery_op_finished(checkout_id, transfer_id);
         self.outbound
             .mark_dirty(checkout_id, path.clone(), DirtyMode::FORCE_REHASH);
-        let mut out = self.pump_outbound_to_pending()?;
-        if was_recovery {
-            out.extend(self.maybe_emit_convergence_reports()?);
-        }
+        let out = self.pump_outbound_to_pending()?;
         Ok(out)
     }
 
@@ -1440,12 +1408,6 @@ impl Slave {
         let plan = self.pump_outbound()?;
         self.pending_hash.extend(plan.hash);
         Ok(plan.send)
-    }
-
-    pub(super) fn pump_and_report(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
-        let mut out = self.pump_outbound_to_pending()?;
-        out.extend(self.maybe_emit_convergence_reports()?);
-        Ok(out)
     }
 
     /// Always drain rename hints BEFORE shallower-first dirty paths so a

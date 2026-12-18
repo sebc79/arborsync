@@ -633,7 +633,7 @@ fn slave_cleans_up_pending_and_pending_pulls_on_error_delete_rename_reload_resub
         match action {
             "disc" => { slave.handle(ProtocolMessage::Disconnect { reason: "bye".into() }).unwrap(); }
             "sub" => { let _ = slave.subscribe(); }
-            "ack" => { slave.send(ProtocolMessage::SubscribeAck { checkouts: Vec::new() }); }
+            "ack" => { slave.send(ProtocolMessage::SubscribeAck { checkouts: Vec::new(), master_seq: 0 }); }
             _ => {
                 let extra = sandbox.add_checkout("dev-alice", "docs");
                 let src = slave.local("src");

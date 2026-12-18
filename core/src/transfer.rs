@@ -371,6 +371,7 @@ pub fn prepare_fulfill_host(
                 checkout_id,
                 path,
                 outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+                master_seq: 0,
             },
         )))
     };

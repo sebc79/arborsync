@@ -10,10 +10,8 @@ use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::merkle::{DirChild, empty_dir_node, file_node, hash_dir_entry_bytes};
 use crate::meta::{EntryKind, FileMetadata};
 use crate::path::{CanonicalPath, EntryName};
-use crate::recovery::{
-    AppliedEpochRecord, EpochId, MasterRecoveryMark, RecoveryWriteIntent, SealedEpoch,
-    SlaveEpochRecord, SourceRecovery,
-};
+use crate::plan::SavedSyncPlan;
+use crate::protocol::{ChangeEntry, ChangeKind};
 
 /// Layout of a stored `meta` value. Bumped when the row encoding changes.
 const META_SCHEMA_VERSION: u16 = 2;
@@ -67,14 +65,25 @@ const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const DIR_NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("dir_nodes");
 const CHILDREN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("children");
 const LAST_SYNCED: TableDefinition<&[u8], &[u8]> = TableDefinition::new("last_synced");
-const RECOVERY_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_epochs");
-const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_epochs");
-const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
-const SOURCE_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("source_recovery");
-const RECOVERY_INTENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_intents");
 const FSEVENTS_CURSORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("fsevents_cursors");
+const MASTER_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("master_seq");
+const ENTRY_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entry_seq");
+const TOMBSTONES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tombstones");
+const CHANGE_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("change_log");
+const SYNCED_SEQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("synced_seq");
+const SAVED_PLAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("saved_plan");
 
-const RECOVERY_SEQ_KEY: &[u8] = b"\0next_seq";
+const MASTER_SEQ_KEY: &[u8] = b"seq";
+const OLDEST_RETAINED_SEQ_KEY: &[u8] = b"oldest_retained_seq";
+
+/// Page of master change-log entries returned by [`RedbStorage::read_changes_since`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangePage {
+    pub entries: Vec<ChangeEntry>,
+    pub next_seq: u64,
+    pub master_seq: u64,
+    pub truncated: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RedbStoreError {
@@ -152,12 +161,13 @@ impl RedbStorage {
             DIR_NODES,
             CHILDREN,
             LAST_SYNCED,
-            RECOVERY_EPOCHS,
-            SLAVE_EPOCHS,
-            APPLIED_RECOVERY,
-            SOURCE_RECOVERY,
-            RECOVERY_INTENTS,
             FSEVENTS_CURSORS,
+            MASTER_SEQ,
+            ENTRY_SEQ,
+            TOMBSTONES,
+            CHANGE_LOG,
+            SYNCED_SEQ,
+            SAVED_PLAN,
         ] {
             txn.open_table(table)?;
         }
@@ -307,411 +317,247 @@ impl RedbStorage {
 
     pub fn delete_checkout(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
-        for table in [META, DIR_NODES, CHILDREN, LAST_SYNCED, APPLIED_RECOVERY] {
+        for table in [META, DIR_NODES, CHILDREN, LAST_SYNCED] {
             delete_checkout_table(&txn, table, ck)?;
         }
-        txn.open_table(SOURCE_RECOVERY)?
+        txn.open_table(FSEVENTS_CURSORS)?
+            .remove(ck.as_str().as_bytes())?;
+        txn.open_table(SYNCED_SEQ)?
+            .remove(ck.as_str().as_bytes())?;
+        txn.open_table(SAVED_PLAN)?
             .remove(ck.as_str().as_bytes())?;
         txn.commit()?;
         Ok(())
     }
 
-    pub fn replacing_prefixes(&self) -> Result<Vec<CanonicalPath>, RedbStoreError> {
-        Ok(self
-            .recovery_marks()?
-            .into_iter()
-            .filter_map(|(path, mark)| mark.is_replacing().then_some(path))
-            .collect())
-    }
-
-    /// List all persisted master recovery marks (both active `Recovering` and `Sealed`).
-    pub fn recovery_marks(&self) -> Result<Vec<(CanonicalPath, MasterRecoveryMark)>, RedbStoreError> {
+    pub fn master_seq(&self) -> Result<u64, RedbStoreError> {
         let txn = self.db.begin_read()?;
-        let table = txn.open_table(RECOVERY_EPOCHS)?;
-        let mut out = Vec::new();
-        for row in table.iter()? {
-            let (key, value) = row?;
-            if key.value() == RECOVERY_SEQ_KEY {
-                continue;
-            }
-            let raw = std::str::from_utf8(key.value())
-                .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-            let path = CanonicalPath::parse(raw)
-                .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-            out.push((path, decode_bincode(value.value())?));
-        }
-        out.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(out)
+        let table = match txn.open_table(MASTER_SEQ) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        read_u64_key(&table, MASTER_SEQ_KEY)
     }
 
-    pub fn recovery_mark(
-        &self,
-        prefix: &CanonicalPath,
-    ) -> Result<Option<MasterRecoveryMark>, RedbStoreError> {
+    pub fn oldest_retained_seq(&self) -> Result<u64, RedbStoreError> {
         let txn = self.db.begin_read()?;
-        let table = txn.open_table(RECOVERY_EPOCHS)?;
-        table
-            .get(prefix.as_str().as_bytes())?
-            .map(|value| decode_bincode(value.value()))
-            .transpose()
+        let table = match txn.open_table(MASTER_SEQ) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        read_u64_key(&table, OLDEST_RETAINED_SEQ_KEY)
     }
 
-    pub fn put_recovery_mark(
-        &self,
-        prefix: &CanonicalPath,
-        mark: &MasterRecoveryMark,
-    ) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(RECOVERY_EPOCHS)?;
-            let encoded = encode_bincode(mark)?;
-            table.insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
-            txn.open_table(RECOVERY_INTENTS)?
-                .remove(prefix.as_str().as_bytes())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    pub fn delete_recovery_mark(&self, prefix: &CanonicalPath) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        txn.open_table(RECOVERY_EPOCHS)?
-            .remove(prefix.as_str().as_bytes())?;
-        txn.open_table(RECOVERY_INTENTS)?
-            .remove(prefix.as_str().as_bytes())?;
-        txn.commit()?;
-        Ok(())
-    }
-
-    pub fn put_recovery_intent(
-        &self,
-        prefix: &CanonicalPath,
-        intent: &RecoveryWriteIntent,
-    ) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(RECOVERY_INTENTS)?;
-            let encoded = encode_bincode(intent)?;
-            table.insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    pub fn delete_recovery_intent(&self, prefix: &CanonicalPath) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        txn.open_table(RECOVERY_INTENTS)?
-            .remove(prefix.as_str().as_bytes())?;
-        txn.commit()?;
-        Ok(())
-    }
-
-    pub fn recovery_intent(
-        &self,
-        prefix: &CanonicalPath,
-    ) -> Result<Option<RecoveryWriteIntent>, RedbStoreError> {
+    pub fn entry_seq(&self, path: &CanonicalPath) -> Result<Option<u64>, RedbStoreError> {
         let txn = self.db.begin_read()?;
-        let table = match txn.open_table(RECOVERY_INTENTS) {
-            Ok(table) => table,
+        let table = match txn.open_table(ENTRY_SEQ) {
+            Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        table
-            .get(prefix.as_str().as_bytes())?
-            .map(|value| decode_bincode(value.value()))
-            .transpose()
+        read_opt_u64(&table, path.as_str().as_bytes())
     }
 
-    pub fn list_recovery_intents(
-        &self,
-    ) -> Result<Vec<(CanonicalPath, RecoveryWriteIntent)>, RedbStoreError> {
+    pub fn tombstone_seq(&self, path: &CanonicalPath) -> Result<Option<u64>, RedbStoreError> {
         let txn = self.db.begin_read()?;
-        let table = match txn.open_table(RECOVERY_INTENTS) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        let table = match txn.open_table(TOMBSTONES) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let mut out = Vec::new();
-        for row in table.iter()? {
-            let (key, value) = row?;
-            let raw = std::str::from_utf8(key.value())
-                .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-            let path = CanonicalPath::parse(raw)
-                .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-            out.push((path, decode_bincode(value.value())?));
-        }
-        out.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(out)
+        read_opt_u64(&table, path.as_str().as_bytes())
     }
 
-    /// Atomically allocate the next globally monotonic recovery sequence number
-    /// and store the mark built from it.
-    pub fn allocate_recovery_mark(
+    /// Read a consistent MVCC page of changes under `prefix` with `seq > since_seq`.
+    /// Returns `truncated: true` if `since_seq < oldest_retained_seq`.
+    pub fn read_changes_since(
         &self,
         prefix: &CanonicalPath,
-        build: impl FnOnce(u64) -> MasterRecoveryMark,
-    ) -> Result<MasterRecoveryMark, RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        let mark = {
-            let mut table = txn.open_table(RECOVERY_EPOCHS)?;
-            let mut next_seq = table
-                .get(RECOVERY_SEQ_KEY)?
-                .map(|v| decode_epoch(v.value()))
-                .transpose()?
-                .unwrap_or(1)
-                .max(1);
-            for row in table.iter()? {
-                let (key, value) = row?;
-                if key.value() == RECOVERY_SEQ_KEY {
-                    continue;
-                }
-                let existing: MasterRecoveryMark = decode_bincode(value.value())?;
-                next_seq = next_seq.max(existing.seq().saturating_add(1));
+        since_seq: u64,
+        limit: u32,
+    ) -> Result<ChangePage, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let seq_table = txn.open_table(MASTER_SEQ)?;
+        let master_seq = read_u64_key(&seq_table, MASTER_SEQ_KEY)?;
+        let oldest_retained = read_u64_key(&seq_table, OLDEST_RETAINED_SEQ_KEY)?;
+        if since_seq < oldest_retained {
+            return Ok(ChangePage {
+                entries: Vec::new(),
+                next_seq: since_seq,
+                master_seq,
+                truncated: true,
+            });
+        }
+        if since_seq >= master_seq || limit == 0 {
+            return Ok(ChangePage {
+                entries: Vec::new(),
+                next_seq: since_seq.min(master_seq),
+                master_seq,
+                truncated: false,
+            });
+        }
+        let change_log = txn.open_table(CHANGE_LOG)?;
+        let entry_seq_table = txn.open_table(ENTRY_SEQ)?;
+        let tombstones_table = txn.open_table(TOMBSTONES)?;
+        let meta_table = txn.open_table(META)?;
+        let master_ck = CheckoutId::master();
+
+        let start = since_seq.saturating_add(1).to_be_bytes();
+        let end = master_seq.to_be_bytes();
+        let cap = limit as usize;
+        let mut entries = Vec::new();
+        let mut next_seq = since_seq;
+        let mut hit_limit = false;
+
+        for row in change_log.range(start.as_slice()..=end.as_slice())? {
+            let (k, v) = row?;
+            let seq_bytes: [u8; 8] = k
+                .value()
+                .try_into()
+                .map_err(|_| RedbStoreError::Bincode("change_log key is not 8 bytes".into()))?;
+            let seq = u64::from_be_bytes(seq_bytes);
+            let raw_path = std::str::from_utf8(v.value())
+                .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
+            let path = CanonicalPath::from_stored(raw_path);
+            next_seq = seq;
+
+            if !prefix.covers(&path) {
+                continue;
             }
-            let mark = build(next_seq);
-            let encoded = encode_bincode(&mark)?;
-            table.insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
-            let following = next_seq.saturating_add(1);
-            table.insert(RECOVERY_SEQ_KEY, following.to_le_bytes().as_slice())?;
-            txn.open_table(RECOVERY_INTENTS)?
-                .remove(prefix.as_str().as_bytes())?;
-            mark
+            if read_opt_u64(&entry_seq_table, path.as_str().as_bytes())? == Some(seq) {
+                if let Some(meta) = get_row_from_table(&meta_table, &master_ck, &path, decode_meta)? {
+                    entries.push(ChangeEntry {
+                        path,
+                        seq,
+                        kind: ChangeKind::Present(meta),
+                    });
+                }
+            } else if read_opt_u64(&tombstones_table, path.as_str().as_bytes())? == Some(seq) {
+                entries.push(ChangeEntry {
+                    path,
+                    seq,
+                    kind: ChangeKind::Deleted,
+                });
+            }
+            if entries.len() >= cap {
+                hit_limit = true;
+                break;
+            }
+        }
+        if !hit_limit {
+            next_seq = master_seq;
+        }
+        Ok(ChangePage {
+            entries,
+            next_seq,
+            master_seq,
+            truncated: false,
+        })
+    }
+
+    /// Garbage-collect tombstones and change-log entries with `seq <= up_to_seq`,
+    /// advancing `oldest_retained_seq` to at least `up_to_seq`.
+    /// Returns the number of change-log entries removed.
+    pub fn gc_tombstones(&self, up_to_seq: u64) -> Result<u64, RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        let removed = {
+            let mut seq_table = txn.open_table(MASTER_SEQ)?;
+            let master_seq = read_u64_key(&seq_table, MASTER_SEQ_KEY)?;
+            let effective = up_to_seq.min(master_seq);
+            let current_oldest = read_u64_key(&seq_table, OLDEST_RETAINED_SEQ_KEY)?;
+            if effective <= current_oldest {
+                0
+            } else {
+                let mut change_log = txn.open_table(CHANGE_LOG)?;
+                let mut tombstones = txn.open_table(TOMBSTONES)?;
+                let end = effective.to_be_bytes();
+                let mut log_keys: Vec<Vec<u8>> = Vec::new();
+                for row in change_log.range(..=end.as_slice())? {
+                    let (k, _) = row?;
+                    log_keys.push(k.value().to_vec());
+                }
+                let removed = log_keys.len() as u64;
+                for k in log_keys {
+                    change_log.remove(k.as_slice())?;
+                }
+                let mut dead_tombstones: Vec<Vec<u8>> = Vec::new();
+                for row in tombstones.iter()? {
+                    let (k, v) = row?;
+                    if decode_u64_le(v.value())? <= effective {
+                        dead_tombstones.push(k.value().to_vec());
+                    }
+                }
+                for k in dead_tombstones {
+                    tombstones.remove(k.as_slice())?;
+                }
+                seq_table.insert(OLDEST_RETAINED_SEQ_KEY, effective.to_le_bytes().as_slice())?;
+                removed
+            }
         };
         txn.commit()?;
-        Ok(mark)
+        Ok(removed)
     }
 
-    /// Atomically seal `prefix`, subsume strictly-covered older sealed epochs,
-    /// and (when given) record the source `(slave_id, checkout_id)` as cleared.
-    pub fn seal_recovery_epoch(
-        &self,
-        prefix: &CanonicalPath,
-        sealed: &SealedEpoch,
-        source: Option<(&str, &str)>,
-    ) -> Result<(), RedbStoreError> {
+    pub fn synced_seq(&self, ck: &CheckoutId) -> Result<u64, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(SYNCED_SEQ) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        read_u64_key(&table, ck.as_str().as_bytes())
+    }
+
+    pub fn set_synced_seq(&self, ck: &CheckoutId, seq: u64) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
         {
-            let mut table = txn.open_table(RECOVERY_EPOCHS)?;
-            let mut subsumed: Vec<Vec<u8>> = Vec::new();
-            for row in table.iter()? {
-                let (key, value) = row?;
-                if key.value() == RECOVERY_SEQ_KEY {
-                    continue;
-                }
-                let raw = std::str::from_utf8(key.value())
-                    .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-                let other_path = CanonicalPath::parse(raw)
-                    .map_err(|err| RedbStoreError::Bincode(err.to_string()))?;
-                if other_path == *prefix || !prefix.covers(&other_path) {
-                    continue;
-                }
-                let other_mark: MasterRecoveryMark = decode_bincode(value.value())?;
-                if matches!(other_mark, MasterRecoveryMark::Sealed(s) if s.seq < sealed.seq) {
-                    subsumed.push(key.value().to_vec());
-                }
-            }
-            for key in subsumed {
-                table.remove(key.as_slice())?;
-            }
-            let encoded = encode_bincode(&MasterRecoveryMark::Sealed(sealed.clone()))?;
-            table.insert(prefix.as_str().as_bytes(), encoded.as_slice())?;
-            let next_seq = sealed.seq.saturating_add(1);
-            let current_next = table
-                .get(RECOVERY_SEQ_KEY)?
-                .map(|v| decode_epoch(v.value()))
-                .transpose()?
-                .unwrap_or(1);
-            if next_seq > current_next {
-                table.insert(RECOVERY_SEQ_KEY, next_seq.to_le_bytes().as_slice())?;
-            }
-            txn.open_table(RECOVERY_INTENTS)?
-                .remove(prefix.as_str().as_bytes())?;
-        }
-        if let Some((slave_id, checkout_id)) = source {
-            let mut slave_table = txn.open_table(SLAVE_EPOCHS)?;
-            let key = slave_epoch_key(slave_id, checkout_id, prefix);
-            let record = SlaveEpochRecord {
-                epoch_id: sealed.epoch_id,
-                seq: sealed.seq,
-                converged_at_unix: sealed.sealed_at_unix,
-            };
-            let encoded = encode_bincode(&record)?;
-            slave_table.insert(key.as_slice(), encoded.as_slice())?;
+            let mut table = txn.open_table(SYNCED_SEQ)?;
+            table.insert(ck.as_str().as_bytes(), seq.to_le_bytes().as_slice())?;
         }
         txn.commit()?;
         Ok(())
     }
 
-    pub fn slave_epoch(
-        &self,
-        slave_id: &str,
-        checkout_id: &str,
-        prefix: &CanonicalPath,
-    ) -> Result<Option<SlaveEpochRecord>, RedbStoreError> {
+    pub fn saved_plan(&self, ck: &CheckoutId) -> Result<Option<SavedSyncPlan>, RedbStoreError> {
         let txn = self.db.begin_read()?;
-        let table = txn.open_table(SLAVE_EPOCHS)?;
-        let key = slave_epoch_key(slave_id, checkout_id, prefix);
-        table
-            .get(key.as_slice())?
-            .map(|value| decode_bincode(value.value()))
-            .transpose()
+        let table = match txn.open_table(SAVED_PLAN) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let Some(guard) = table.get(ck.as_str().as_bytes())? else {
+            return Ok(None);
+        };
+        let (plan, _) =
+            bincode::serde::decode_from_slice(guard.value(), bincode::config::standard())
+                .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
+        Ok(Some(plan))
     }
 
-    pub fn put_slave_epoch(
+    pub fn set_saved_plan(
         &self,
-        slave_id: &str,
-        checkout_id: &str,
-        prefix: &CanonicalPath,
-        record: SlaveEpochRecord,
+        ck: &CheckoutId,
+        plan: &SavedSyncPlan,
     ) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
         {
-            let mut table = txn.open_table(SLAVE_EPOCHS)?;
-            let key = slave_epoch_key(slave_id, checkout_id, prefix);
-            let encoded = encode_bincode(&record)?;
-            table.insert(key.as_slice(), encoded.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    pub fn list_slave_epochs(
-        &self,
-    ) -> Result<Vec<(String, String, CanonicalPath, SlaveEpochRecord)>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(SLAVE_EPOCHS)?;
-        let mut out = Vec::new();
-        for row in table.iter()? {
-            let (key, value) = row?;
-            if let Some((slave_id, checkout_id, prefix)) = parse_slave_epoch_key(key.value()) {
-                out.push((slave_id, checkout_id, prefix, decode_bincode(value.value())?));
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn applied_recovery(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<Option<AppliedEpochRecord>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(APPLIED_RECOVERY)?;
-        get_row_from_table(&table, ck, prefix, decode_bincode)
-    }
-
-    pub fn list_applied_recovery(
-        &self,
-        ck: &CheckoutId,
-    ) -> Result<Vec<(CanonicalPath, AppliedEpochRecord)>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(APPLIED_RECOVERY)?;
-        let start = checkout_bound(ck, 0);
-        let end = checkout_bound(ck, 1);
-        let mut out = Vec::new();
-        for item in table.range(start.as_slice()..end.as_slice())? {
-            let (key, value) = item?;
-            let Some(path) = path_from_key(ck, key.value()) else {
-                continue;
-            };
-            out.push((path, decode_bincode(value.value())?));
-        }
-        Ok(out)
-    }
-
-    pub fn put_applied_recovery(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-        record: AppliedEpochRecord,
-    ) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(APPLIED_RECOVERY)?;
-            let encoded = encode_bincode(&record)?;
-            put_row(&mut table, ck, prefix, encoded.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    pub fn source_recovery(
-        &self,
-        ck: &CheckoutId,
-    ) -> Result<Option<SourceRecovery>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(SOURCE_RECOVERY)?;
-        table
-            .get(ck.as_str().as_bytes())?
-            .map(|value| decode_bincode(value.value()))
-            .transpose()
-    }
-
-    pub fn list_source_recoveries(&self) -> Result<Vec<SourceRecovery>, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(SOURCE_RECOVERY)?;
-        let mut out = Vec::new();
-        for row in table.iter()? {
-            let (_, value) = row?;
-            out.push(decode_bincode(value.value())?);
-        }
-        Ok(out)
-    }
-
-    pub fn put_source_recovery(
-        &self,
-        ck: &CheckoutId,
-        source: &SourceRecovery,
-    ) -> Result<(), RedbStoreError> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(SOURCE_RECOVERY)?;
-            let encoded = encode_bincode(source)?;
+            let mut table = txn.open_table(SAVED_PLAN)?;
+            let encoded = bincode::serde::encode_to_vec(plan, bincode::config::standard())
+                .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
             table.insert(ck.as_str().as_bytes(), encoded.as_slice())?;
         }
         txn.commit()?;
         Ok(())
     }
 
-    pub fn delete_source_recovery(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
+    pub fn clear_saved_plan(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
         let txn = self.db.begin_write()?;
-        txn.open_table(SOURCE_RECOVERY)?
+        txn.open_table(SAVED_PLAN)?
             .remove(ck.as_str().as_bytes())?;
         txn.commit()?;
         Ok(())
-    }
-
-    /// True if this checkout has ever synced or applied any epoch overlapping
-    /// `prefix` (distinguishes an existing offline slave from a brand-new
-    /// checkout with unverified local files under `prefix`).
-    pub fn has_checkout_history_under(
-        &self,
-        ck: &CheckoutId,
-        prefix: &CanonicalPath,
-    ) -> Result<bool, RedbStoreError> {
-        let txn = self.db.begin_read()?;
-        let start = checkout_bound(ck, 0);
-        let end = checkout_bound(ck, 1);
-
-        let last_synced = txn.open_table(LAST_SYNCED)?;
-        for row in last_synced.range(start.as_slice()..end.as_slice())? {
-            let (key, _) = row?;
-            if let Some(path) = path_from_key(ck, key.value()) {
-                if crate::recovery::prefixes_overlap(prefix, &path) {
-                    return Ok(true);
-                }
-            }
-        }
-        let table = txn.open_table(APPLIED_RECOVERY)?;
-        for row in table.range(start.as_slice()..end.as_slice())? {
-            let (key, _) = row?;
-            if let Some(path) = path_from_key(ck, key.value()) {
-                if crate::recovery::prefixes_overlap(prefix, &path) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
     }
 }
 
@@ -876,8 +722,10 @@ pub struct RedbWriteBatch<'txn> {
     dir_nodes: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     children: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
     last_synced: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
-    recovery_epochs: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
-    recovery_intents: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    master_seq: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    entry_seq: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    tombstones: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
+    change_log: Option<redb::Table<'txn, &'static [u8], &'static [u8]>>,
 }
 
 impl<'txn> RedbWriteBatch<'txn> {
@@ -888,8 +736,10 @@ impl<'txn> RedbWriteBatch<'txn> {
             dir_nodes: None,
             children: None,
             last_synced: None,
-            recovery_epochs: None,
-            recovery_intents: None,
+            master_seq: None,
+            entry_seq: None,
+            tombstones: None,
+            change_log: None,
         }
     }
 
@@ -929,28 +779,69 @@ impl<'txn> RedbWriteBatch<'txn> {
         Ok(self.last_synced.as_mut().expect("last_synced table opened"))
     }
 
-    fn recovery_epochs_table(
+    fn master_seq_table(
         &mut self,
     ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
-        if self.recovery_epochs.is_none() {
-            self.recovery_epochs = Some(self.txn.open_table(RECOVERY_EPOCHS)?);
+        if self.master_seq.is_none() {
+            self.master_seq = Some(self.txn.open_table(MASTER_SEQ)?);
         }
-        Ok(self
-            .recovery_epochs
-            .as_mut()
-            .expect("recovery_epochs table opened"))
+        Ok(self.master_seq.as_mut().expect("master_seq table opened"))
     }
 
-    fn recovery_intents_table(
+    fn entry_seq_table(
         &mut self,
     ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
-        if self.recovery_intents.is_none() {
-            self.recovery_intents = Some(self.txn.open_table(RECOVERY_INTENTS)?);
+        if self.entry_seq.is_none() {
+            self.entry_seq = Some(self.txn.open_table(ENTRY_SEQ)?);
         }
-        Ok(self
-            .recovery_intents
-            .as_mut()
-            .expect("recovery_intents table opened"))
+        Ok(self.entry_seq.as_mut().expect("entry_seq table opened"))
+    }
+
+    fn tombstones_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.tombstones.is_none() {
+            self.tombstones = Some(self.txn.open_table(TOMBSTONES)?);
+        }
+        Ok(self.tombstones.as_mut().expect("tombstones table opened"))
+    }
+
+    fn change_log_table(
+        &mut self,
+    ) -> Result<&mut redb::Table<'txn, &'static [u8], &'static [u8]>, RedbStoreError> {
+        if self.change_log.is_none() {
+            self.change_log = Some(self.txn.open_table(CHANGE_LOG)?);
+        }
+        Ok(self.change_log.as_mut().expect("change_log table opened"))
+    }
+
+    fn bump_master_seq(&mut self) -> Result<u64, RedbStoreError> {
+        let table = self.master_seq_table()?;
+        let next = read_u64_key(table, MASTER_SEQ_KEY)?.saturating_add(1);
+        table.insert(MASTER_SEQ_KEY, next.to_le_bytes().as_slice())?;
+        Ok(next)
+    }
+
+    fn record_master_put(&mut self, path: &CanonicalPath) -> Result<u64, RedbStoreError> {
+        let seq = self.bump_master_seq()?;
+        let p = path.as_str().as_bytes();
+        self.entry_seq_table()?
+            .insert(p, seq.to_le_bytes().as_slice())?;
+        self.tombstones_table()?.remove(p)?;
+        self.change_log_table()?
+            .insert(seq.to_be_bytes().as_slice(), p)?;
+        Ok(seq)
+    }
+
+    fn record_master_delete(&mut self, path: &CanonicalPath) -> Result<u64, RedbStoreError> {
+        let seq = self.bump_master_seq()?;
+        let p = path.as_str().as_bytes();
+        self.entry_seq_table()?.remove(p)?;
+        self.tombstones_table()?
+            .insert(p, seq.to_le_bytes().as_slice())?;
+        self.change_log_table()?
+            .insert(seq.to_be_bytes().as_slice(), p)?;
+        Ok(seq)
     }
 
     pub fn get_meta(
@@ -1058,13 +949,19 @@ impl<'txn> RedbWriteBatch<'txn> {
             self.children_table()?
                 .insert(ckey.as_slice(), val.as_slice())?;
         }
+        if ck.as_str().is_empty() {
+            self.record_master_put(path)?;
+        }
         Ok(())
     }
 
     pub fn del_meta(&mut self, ck: &CheckoutId, path: &CanonicalPath) -> Result<(), RedbStoreError> {
-        remove_key(self.meta_table()?, ck, path)?;
+        let existed = remove_key(self.meta_table()?, ck, path)?;
         if let Some(ckey) = child_key_for_path(ck, path) {
             self.children_table()?.remove(ckey.as_slice())?;
+        }
+        if ck.as_str().is_empty() && existed {
+            self.record_master_delete(path)?;
         }
         Ok(())
     }
@@ -1074,8 +971,20 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         prefix: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
+        let deleted_paths = if ck.as_str().is_empty() {
+            collect_prefix(self.meta_table()?, ck, prefix, decode_meta)?
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         delete_interest_prefix(self.meta_table()?, ck, prefix)?;
-        delete_children_prefix(self.children_table()?, ck, prefix)
+        delete_children_prefix(self.children_table()?, ck, prefix)?;
+        for path in deleted_paths {
+            self.record_master_delete(&path)?;
+        }
+        Ok(())
     }
 
     pub fn put_dir_node(
@@ -1149,6 +1058,7 @@ impl<'txn> RedbWriteBatch<'txn> {
                 node: file_node,
                 content_hash,
                 meta: None,
+                base_seq: None,
             },
         )
     }
@@ -1166,6 +1076,7 @@ impl<'txn> RedbWriteBatch<'txn> {
                 node: file_node(meta),
                 content_hash: Some(meta.content_hash()),
                 meta: Some(meta.clone()),
+                base_seq: None,
             },
         )
     }
@@ -1185,7 +1096,8 @@ impl<'txn> RedbWriteBatch<'txn> {
         ck: &CheckoutId,
         path: &CanonicalPath,
     ) -> Result<(), RedbStoreError> {
-        remove_key(self.last_synced_table()?, ck, path)
+        let _ = remove_key(self.last_synced_table()?, ck, path)?;
+        Ok(())
     }
 
     pub fn del_last_synced_prefix(
@@ -1217,113 +1129,6 @@ impl<'txn> RedbWriteBatch<'txn> {
         self.del_dir_node(ck, path)?;
         self.del_last_synced(ck, path)
     }
-
-    pub fn delete_recovery_intent(
-        &mut self,
-        prefix: &CanonicalPath,
-    ) -> Result<(), RedbStoreError> {
-        self.recovery_intents_table()?
-            .remove(prefix.as_str().as_bytes())?;
-        Ok(())
-    }
-
-    /// Inside the active index write transaction, increment `writes_applied` on
-    /// `RECOVERY_EPOCHS[prefix]` when it is `Recovering` for `expected_epoch_id`,
-    /// delete `RECOVERY_INTENTS[prefix]`, and return the updated mark.
-    pub fn bump_recovery_writes_and_clear_intent(
-        &mut self,
-        prefix: &CanonicalPath,
-        expected_epoch_id: EpochId,
-    ) -> Result<Option<MasterRecoveryMark>, RedbStoreError> {
-        self.update_recovery_writes_and_clear_intent(prefix, expected_epoch_id, |w| {
-            w.saturating_add(1)
-        })
-    }
-
-    /// Inside the active index write transaction, ensure `writes_applied >= 1` on
-    /// `RECOVERY_EPOCHS[prefix]` when it is `Recovering` for `expected_epoch_id`,
-    /// delete `RECOVERY_INTENTS[prefix]`, and return the updated mark.
-    pub fn ensure_recovery_dirty_and_clear_intent(
-        &mut self,
-        prefix: &CanonicalPath,
-        expected_epoch_id: EpochId,
-    ) -> Result<Option<MasterRecoveryMark>, RedbStoreError> {
-        self.update_recovery_writes_and_clear_intent(prefix, expected_epoch_id, |w| w.max(1))
-    }
-
-    fn update_recovery_writes_and_clear_intent(
-        &mut self,
-        prefix: &CanonicalPath,
-        expected_epoch_id: EpochId,
-        next_writes: impl FnOnce(u64) -> u64,
-    ) -> Result<Option<MasterRecoveryMark>, RedbStoreError> {
-        let key = prefix.as_str().as_bytes();
-        let existing: Option<MasterRecoveryMark> = self
-            .recovery_epochs_table()?
-            .get(key)?
-            .map(|value| decode_bincode(value.value()))
-            .transpose()?;
-        let Some(mut mark) = existing else {
-            return Ok(None);
-        };
-        let MasterRecoveryMark::Recovering {
-            epoch_id,
-            writes_applied,
-            ..
-        } = &mut mark
-        else {
-            return Ok(None);
-        };
-        if *epoch_id != expected_epoch_id {
-            return Ok(None);
-        }
-        let updated = next_writes(*writes_applied);
-        if updated != *writes_applied {
-            *writes_applied = updated;
-            let encoded = encode_bincode(&mark)?;
-            self.recovery_epochs_table()?
-                .insert(key, encoded.as_slice())?;
-        }
-        self.recovery_intents_table()?.remove(key)?;
-        Ok(Some(mark))
-    }
-}
-
-fn encode_bincode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, RedbStoreError> {
-    bincode::serde::encode_to_vec(value, bincode::config::standard())
-        .map_err(|e| RedbStoreError::Bincode(e.to_string()))
-}
-
-fn decode_bincode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, RedbStoreError> {
-    let (value, _) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-        .map_err(|e| RedbStoreError::Bincode(e.to_string()))?;
-    Ok(value)
-}
-
-fn slave_epoch_key(slave_id: &str, checkout_id: &str, prefix: &CanonicalPath) -> Vec<u8> {
-    let p = prefix.as_str();
-    let mut key = Vec::with_capacity(slave_id.len() + 1 + checkout_id.len() + 1 + p.len());
-    key.extend_from_slice(slave_id.as_bytes());
-    key.push(0);
-    key.extend_from_slice(checkout_id.as_bytes());
-    key.push(0);
-    key.extend_from_slice(p.as_bytes());
-    key
-}
-
-fn parse_slave_epoch_key(key: &[u8]) -> Option<(String, String, CanonicalPath)> {
-    let mut parts = key.splitn(3, |&b| b == 0);
-    let slave = std::str::from_utf8(parts.next()?).ok()?.to_string();
-    let checkout = std::str::from_utf8(parts.next()?).ok()?.to_string();
-    let path = std::str::from_utf8(parts.next()?).ok()?;
-    Some((slave, checkout, CanonicalPath::parse(path).ok()?))
-}
-
-fn decode_epoch(bytes: &[u8]) -> Result<u64, RedbStoreError> {
-    let raw: [u8; 8] = bytes
-        .try_into()
-        .map_err(|_| RedbStoreError::Bincode("epoch row is not 8 bytes".into()))?;
-    Ok(u64::from_le_bytes(raw))
 }
 
 fn decode_dir_node(bytes: &[u8]) -> Result<DirNode, RedbStoreError> {
@@ -1332,11 +1137,37 @@ fn decode_dir_node(bytes: &[u8]) -> Result<DirNode, RedbStoreError> {
     ))
 }
 
+fn decode_u64_le(bytes: &[u8]) -> Result<u64, RedbStoreError> {
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| RedbStoreError::Bincode("u64 row is not 8 bytes".into()))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn read_u64_key<R>(table: &R, key: &[u8]) -> Result<u64, RedbStoreError>
+where
+    R: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    Ok(read_opt_u64(table, key)?.unwrap_or(0))
+}
+
+fn read_opt_u64<R>(table: &R, key: &[u8]) -> Result<Option<u64>, RedbStoreError>
+where
+    R: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let Some(guard) = table.get(key)? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_u64_le(guard.value())?))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastSyncedRow {
     pub node: FileNode,
     pub content_hash: Option<ContentHash>,
     pub meta: Option<FileMetadata>,
+    #[serde(default)]
+    pub base_seq: Option<u64>,
 }
 
 impl LastSyncedRow {
@@ -1433,10 +1264,9 @@ fn remove_key(
     table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     ck: &CheckoutId,
     path: &CanonicalPath,
-) -> Result<(), RedbStoreError> {
+) -> Result<bool, RedbStoreError> {
     let key = storage_key(ck, path);
-    table.remove(key.as_slice())?;
-    Ok(())
+    Ok(table.remove(key.as_slice())?.is_some())
 }
 
 fn collect_prefix<T, R>(
@@ -1904,173 +1734,6 @@ mod prefix_keys {
             Ok(_) => panic!("second open should fail while the first handle is live"),
         };
         assert!(err.is_index_locked(), "{err}");
-    }
-
-    fn recovering_mark(seq: u64, epoch_id: EpochId, writes_applied: u64) -> MasterRecoveryMark {
-        MasterRecoveryMark::Recovering {
-            seq,
-            epoch_id,
-            source_slave: "dev-alice".into(),
-            source_checkout: "src".into(),
-            token: None,
-            writes_applied,
-            previous_sealed: None,
-            started_at_unix: 1,
-        }
-    }
-
-    #[test]
-    fn recovery_intents_crud_and_mark_mutations_clear_stale_intents() {
-        let (_dir, store) = open_tmp();
-        let src = p("/src");
-        let docs = p("/docs");
-        let e1 = EpochId::random();
-        let e2 = EpochId::random();
-        let i1 = RecoveryWriteIntent {
-            epoch_id: e1,
-            path: p("/src/a.txt"),
-        };
-        let i2 = RecoveryWriteIntent {
-            epoch_id: e2,
-            path: p("/docs/b.txt"),
-        };
-
-        assert_eq!(store.recovery_intent(&src).unwrap(), None);
-        assert!(store.list_recovery_intents().unwrap().is_empty());
-
-        store.put_recovery_intent(&src, &i1).unwrap();
-        store.put_recovery_intent(&docs, &i2).unwrap();
-        assert_eq!(store.recovery_intent(&src).unwrap(), Some(i1.clone()));
-        assert_eq!(
-            store.list_recovery_intents().unwrap(),
-            vec![(docs.clone(), i2.clone()), (src.clone(), i1.clone())]
-        );
-
-        store.delete_recovery_intent(&docs).unwrap();
-        assert_eq!(store.recovery_intent(&docs).unwrap(), None);
-
-        // put_recovery_mark clears stale intent for that prefix
-        store
-            .put_recovery_mark(&src, &recovering_mark(1, e1, 0))
-            .unwrap();
-        assert_eq!(store.recovery_intent(&src).unwrap(), None);
-
-        // delete_recovery_mark clears stale intent
-        store.put_recovery_intent(&src, &i1).unwrap();
-        store.delete_recovery_mark(&src).unwrap();
-        assert_eq!(store.recovery_intent(&src).unwrap(), None);
-
-        // allocate_recovery_mark clears stale intent
-        store.put_recovery_intent(&src, &i1).unwrap();
-        let allocated = store
-            .allocate_recovery_mark(&src, |seq| recovering_mark(seq, e2, 0))
-            .unwrap();
-        assert_eq!(store.recovery_intent(&src).unwrap(), None);
-
-        // seal_recovery_epoch clears stale intent
-        store
-            .put_recovery_intent(
-                &src,
-                &RecoveryWriteIntent {
-                    epoch_id: e2,
-                    path: p("/src/c.txt"),
-                },
-            )
-            .unwrap();
-        store
-            .seal_recovery_epoch(
-                &src,
-                &SealedEpoch {
-                    seq: allocated.seq(),
-                    epoch_id: e2,
-                    sealed_root: None,
-                    sealed_at_unix: 2,
-                },
-                None,
-            )
-            .unwrap();
-        assert_eq!(store.recovery_intent(&src).unwrap(), None);
-    }
-
-    #[test]
-    fn write_batch_recovery_accounting_is_atomic_with_index_writes() {
-        let (_dir, store) = open_tmp();
-        let ck = CheckoutId::master();
-        let src = p("/src");
-        let file_path = p("/src/f.txt");
-        let epoch_id = EpochId::random();
-        let wrong_epoch = EpochId::random();
-        let intent = RecoveryWriteIntent {
-            epoch_id,
-            path: file_path.clone(),
-        };
-
-        store
-            .put_recovery_mark(&src, &recovering_mark(1, epoch_id, 0))
-            .unwrap();
-        store.put_recovery_intent(&src, &intent).unwrap();
-
-        // Wrong epoch leaves mark and intent untouched.
-        let untouched = store
-            .write_batch(|batch| batch.bump_recovery_writes_and_clear_intent(&src, wrong_epoch))
-            .unwrap();
-        assert_eq!(untouched, None);
-        assert_eq!(store.recovery_intent(&src).unwrap(), Some(intent.clone()));
-
-        // Failed batch rolls back BOTH index write and recovery accounting.
-        let res: Result<(), RedbStoreError> = store.write_batch(|batch| {
-            batch.put_meta(&ck, &file_path, &meta(7))?;
-            let bumped = batch.bump_recovery_writes_and_clear_intent(&src, epoch_id)?;
-            assert!(matches!(
-                bumped,
-                Some(MasterRecoveryMark::Recovering {
-                    writes_applied: 1,
-                    ..
-                })
-            ));
-            Err(RedbStoreError::BadHash)
-        });
-        assert!(res.is_err());
-        assert_eq!(store.get_meta(&ck, &file_path).unwrap(), None);
-        assert_eq!(store.recovery_intent(&src).unwrap(), Some(intent.clone()));
-        assert!(matches!(
-            store.recovery_mark(&src).unwrap(),
-            Some(MasterRecoveryMark::Recovering {
-                writes_applied: 0,
-                ..
-            })
-        ));
-
-        // Successful batch commits index + writes_applied=1 + clears intent atomically.
-        let updated = store
-            .write_batch(|batch| {
-                batch.put_meta(&ck, &file_path, &meta(7))?;
-                batch.bump_recovery_writes_and_clear_intent(&src, epoch_id)
-            })
-            .unwrap();
-        assert!(matches!(
-            updated,
-            Some(MasterRecoveryMark::Recovering {
-                writes_applied: 1,
-                ..
-            })
-        ));
-        assert_eq!(store.get_meta(&ck, &file_path).unwrap(), Some(meta(7)));
-        assert_eq!(store.recovery_intent(&src).unwrap(), None);
-
-        // ensure_recovery_dirty_and_clear_intent keeps writes_applied >= 1 without double-bumping.
-        store.put_recovery_intent(&src, &intent).unwrap();
-        let ensured = store
-            .write_batch(|batch| batch.ensure_recovery_dirty_and_clear_intent(&src, epoch_id))
-            .unwrap();
-        assert!(matches!(
-            ensured,
-            Some(MasterRecoveryMark::Recovering {
-                writes_applied: 1,
-                ..
-            })
-        ));
-        assert_eq!(store.recovery_intent(&src).unwrap(), None);
     }
 
     #[test]

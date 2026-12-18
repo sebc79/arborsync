@@ -931,47 +931,6 @@ pub fn inspect_for_hash(
     Ok(Inspected::NeedHash(host.to_path_buf()))
 }
 
-pub(crate) fn refresh_disk_meta(
-    host: &Path,
-    expected: &FileMetadata,
-) -> Result<FileMetadata, io::Error> {
-    let md = fs::symlink_metadata(host)?;
-    let ft = md.file_type();
-    let disk_mtime_ns = mtime_ns(&md);
-    match *expected {
-        FileMetadata::Dir(_) => {
-            if !ft.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected directory on disk when refreshing metadata",
-                ));
-            }
-            Ok(FileMetadata::directory(disk_mtime_ns, md.mode()))
-        }
-        FileMetadata::File(file) => {
-            if !ft.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected regular file on disk when refreshing metadata",
-                ));
-            }
-            Ok(file
-                .with_mtime(disk_mtime_ns)
-                .with_mode(md.mode())
-                .into_file_metadata())
-        }
-        FileMetadata::Symlink(sym) => {
-            if !ft.is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected symlink on disk when refreshing metadata",
-                ));
-            }
-            Ok(sym.with_mtime(disk_mtime_ns).into_file_metadata())
-        }
-    }
-}
-
 /// Like [`collect_for_rescan`], preserving whether a missing result was
 /// `NotFound` (`Absent`) or `PermissionDenied`/special (`Skipped`).
 pub fn collect_for_rescan_status(

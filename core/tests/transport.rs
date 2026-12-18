@@ -248,12 +248,18 @@ async fn subscribe_over_tls_acks_pinned_slave(kind: TransportKind) {
 
     let (peer, incoming, mut server_send, _server_recv, _server_conn) = server_task.await.unwrap();
     match master.handle(peer, incoming).unwrap() {
-        Reply::Send(ProtocolMessage::SubscribeAck { checkouts }) => {
+        Reply::Send(ProtocolMessage::SubscribeAck {
+            checkouts,
+            master_seq,
+        }) => {
             assert_eq!(checkouts.len(), 1);
             assert_eq!(checkouts[0].id, "src");
             transport::write_frame(
                 &mut server_send,
-                &ProtocolMessage::SubscribeAck { checkouts },
+                &ProtocolMessage::SubscribeAck {
+                    checkouts,
+                    master_seq,
+                },
             )
             .await
             .unwrap();
@@ -262,7 +268,7 @@ async fn subscribe_over_tls_acks_pinned_slave(kind: TransportKind) {
     }
 
     match read_ctrl(&mut recv).await {
-        ProtocolMessage::SubscribeAck { checkouts } => assert_eq!(checkouts[0].id, "src"),
+        ProtocolMessage::SubscribeAck { checkouts, .. } => assert_eq!(checkouts[0].id, "src"),
         other => panic!("expected SubscribeAck, got {other:?}"),
     }
 }
@@ -352,6 +358,8 @@ async fn bulk_survives_select_tick_and_control_survives_cancel(kind: TransportKi
         new: FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
         basis: None,
         basis_meta: None,
+        base_seq: None,
+        authoritative: false,
     };
     let frame = encode_control(&msg).unwrap();
     let at = frame
@@ -553,6 +561,8 @@ async fn receive_bulk_outcome_oversized_and_valid_delta(kind: TransportKind) {
                 new: basis_meta.clone(),
                 basis: None,
                 basis_meta: None,
+                base_seq: None,
+                authoritative: false,
             },
         )
         .unwrap()
@@ -579,6 +589,8 @@ async fn receive_bulk_outcome_oversized_and_valid_delta(kind: TransportKind) {
                 new: next_meta,
                 basis: Some(arborsync_core::merkle::file_node(&basis_meta)),
                 basis_meta: Some(basis_meta.clone()),
+                base_seq: None,
+                authoritative: false,
             },
         )
         .unwrap()

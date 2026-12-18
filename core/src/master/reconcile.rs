@@ -56,12 +56,11 @@ impl Master {
         }
 
         let slave = SlaveId::new(slave_id);
-        self.recovery.on_slave_disconnected(&slave);
         let notifies = session_id.and_then(|id| self.pending_notifies.remove(&id));
         let installed = self.roster.install(
             peer,
             slave.clone(),
-            live.clone(),
+            live,
             &case_insensitive,
             session_id,
             notifies,
@@ -74,9 +73,6 @@ impl Master {
                 slave.as_str(),
                 format_hex_key(&displaced)
             );
-        }
-        if let Some(dropped) = installed.dropped_slave {
-            self.recovery.on_slave_disconnected(&dropped);
         }
         let mut acks = Vec::with_capacity(checkouts.len());
         for checkout in checkouts {
@@ -91,20 +87,11 @@ impl Master {
                 central: checkout.central,
             });
         }
-        let ack = ProtocolMessage::SubscribeAck { checkouts: acks };
-        let recovery_entries = self.recovery_entries_for_slave(&slave, &live);
-        let mut msgs = Vec::new();
-        if !recovery_entries.is_empty() {
-            msgs.push(ProtocolMessage::RecoveryState {
-                entries: recovery_entries,
-            });
-        }
-        msgs.push(ack);
-        if msgs.len() == 1 {
-            Ok(Reply::Send(msgs.pop().unwrap()))
-        } else {
-            Ok(Reply::SendMany(msgs))
-        }
+        let master_seq = self.master_seq()?;
+        Ok(Reply::Send(ProtocolMessage::SubscribeAck {
+            checkouts: acks,
+            master_seq,
+        }))
     }
 
     pub(super) fn on_root_report(
@@ -145,14 +132,19 @@ impl Master {
             return Ok(msg);
         }
         match self.meta(&path)? {
-            Some(meta) if !meta.is_dir() => Ok(ProtocolMessage::FileAnnounce {
-                transfer_id: TransferId::NONE,
-                checkout_id,
-                path,
-                new: meta,
-                basis: None,
-                basis_meta: None,
-            }),
+            Some(meta) if !meta.is_dir() => {
+                let base_seq = self.store.entry_seq(&path).map_err(MasterError::index)?;
+                Ok(ProtocolMessage::FileAnnounce {
+                    transfer_id: TransferId::NONE,
+                    checkout_id,
+                    path,
+                    new: meta,
+                    basis: None,
+                    basis_meta: None,
+                    base_seq,
+                    authoritative: false,
+                })
+            }
             _ => {
                 let base_len = dir_list_fixed_payload_len(&checkout_id, &path, after.as_ref());
                 let (entries, more) = index::list_children_page(
@@ -173,6 +165,38 @@ impl Master {
                 })
             }
         }
+    }
+
+    pub(super) fn on_get_changes(
+        &self,
+        peer: [u8; 32],
+        checkout_id: String,
+        since_seq: u64,
+        limit: u32,
+    ) -> Result<ProtocolMessage, MasterError> {
+        let checkout = CheckoutName::new(&checkout_id);
+        let central = match self.roster.checkout_central(&peer, &checkout) {
+            Some(central) => central.clone(),
+            None => {
+                let err = if self.roster.slave_of(&peer).is_none() {
+                    super::roster::NotSubscribed::NoSession
+                } else {
+                    super::roster::NotSubscribed::UnknownCheckout
+                };
+                return Ok(err.into_error(&checkout));
+            }
+        };
+        let page = self
+            .store
+            .read_changes_since(&central, since_seq, limit.clamp(1, 1024))
+            .map_err(MasterError::index)?;
+        Ok(ProtocolMessage::ChangesResponse {
+            checkout_id,
+            entries: page.entries,
+            next_seq: page.next_seq,
+            master_seq: page.master_seq,
+            truncated: page.truncated,
+        })
     }
 }
 

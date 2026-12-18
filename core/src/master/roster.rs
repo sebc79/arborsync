@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
@@ -61,16 +61,13 @@ pub(super) struct LiveSlave {
     pub(super) peer: [u8; 32],
     pub(super) session_id: Option<u64>,
     pub(super) checkouts: HashMap<CheckoutName, CanonicalPath>,
-    pub(super) priority: Vec<ProtocolMessage>,
-    pub(super) outbox: VecDeque<ProtocolMessage>,
-    pub(super) writable: bool,
+    pub(super) pending_notify_seq: Option<u64>,
     pub(super) generation: u64,
     pub(super) outbox_notify: Arc<Notify>,
 }
 
 pub(super) struct Installed {
     pub(super) displaced_peer: Option<[u8; 32]>,
-    pub(super) dropped_slave: Option<SlaveId>,
 }
 
 #[derive(Default)]
@@ -94,7 +91,6 @@ impl Roster {
         session_id: Option<u64>,
         outbox_notify: Option<Arc<Notify>>,
     ) -> Installed {
-        let dropped_slave = self.by_peer.get(&peer).cloned().filter(|id| id != &slave);
         let mut generation = self
             .generations
             .get(&slave)
@@ -144,17 +140,12 @@ impl Roster {
                 peer,
                 session_id,
                 checkouts,
-                priority: Vec::new(),
-                outbox: VecDeque::new(),
-                writable: true,
+                pending_notify_seq: None,
                 generation,
                 outbox_notify,
             },
         );
-        Installed {
-            displaced_peer,
-            dropped_slave,
-        }
+        Installed { displaced_peer }
     }
 
     fn remove_interest(
@@ -207,10 +198,6 @@ impl Roster {
         self.by_peer.get(peer)
     }
 
-    pub(super) fn peer_of(&self, slave: &SlaveId) -> Option<[u8; 32]> {
-        self.by_slave.get(slave).map(|live| live.peer)
-    }
-
     pub(super) fn checkout_central(
         &self,
         peer: &[u8; 32],
@@ -248,38 +235,17 @@ impl Roster {
         out
     }
 
-    pub(super) fn push(&mut self, key: &InterestKey, msg: ProtocolMessage) {
-        let Some(live) = self.by_slave.get_mut(&key.slave) else {
-            return;
-        };
-        live.outbox.push_back(msg);
-        if live.writable {
-            live.outbox_notify.notify_one();
-        }
-    }
-
-    /// Enqueue a high-priority recovery control frame that is never dropped by
-    /// fan-out backpressure (`set_writable(false)`).
-    pub(super) fn push_priority(&mut self, slave: &SlaveId, msg: ProtocolMessage) {
+    /// Coalesce a lightweight `ChangesAvailable { master_seq }` notification
+    /// for `slave` (at most 1 pending notification per slave).
+    pub(super) fn notify_change(&mut self, slave: &SlaveId, master_seq: u64) {
         let Some(live) = self.by_slave.get_mut(slave) else {
             return;
         };
-        live.priority.push(msg);
+        live.pending_notify_seq = Some(
+            live.pending_notify_seq
+                .map_or(master_seq, |prev| prev.max(master_seq)),
+        );
         live.outbox_notify.notify_one();
-    }
-
-    pub(super) fn take_priority(&mut self, peer: &[u8; 32]) -> Vec<ProtocolMessage> {
-        let Some(slave) = self.by_peer.get(peer).cloned() else {
-            return Vec::new();
-        };
-        match self.by_slave.get_mut(&slave) {
-            Some(live) => std::mem::take(&mut live.priority),
-            None => Vec::new(),
-        }
-    }
-
-    pub(super) fn central_of(&self, key: &InterestKey) -> Option<&CanonicalPath> {
-        self.by_slave.get(&key.slave)?.checkouts.get(&key.checkout)
     }
 
     pub(super) fn take_outbox(&mut self, peer: &[u8; 32]) -> Vec<ProtocolMessage> {
@@ -287,30 +253,13 @@ impl Roster {
             return Vec::new();
         };
         match self.by_slave.get_mut(&slave) {
-            Some(live) => {
-                let mut msgs = std::mem::take(&mut live.priority);
-                if live.writable {
-                    msgs.extend(live.outbox.drain(..));
-                }
-                msgs
-            }
+            Some(live) => live
+                .pending_notify_seq
+                .take()
+                .map(|master_seq| vec![ProtocolMessage::ChangesAvailable { master_seq }])
+                .unwrap_or_default(),
             None => Vec::new(),
         }
-    }
-
-    pub(super) fn set_writable(&mut self, peer: &[u8; 32], writable: bool) -> u64 {
-        let Some(slave) = self.by_peer.get(peer).cloned() else {
-            return 0;
-        };
-        let Some(live) = self.by_slave.get_mut(&slave) else {
-            return 0;
-        };
-        let was_writable = live.writable;
-        live.writable = writable;
-        if writable && !was_writable && (!live.outbox.is_empty() || !live.priority.is_empty()) {
-            live.outbox_notify.notify_one();
-        }
-        0
     }
 
     pub(super) fn generation(&self, peer: &[u8; 32]) -> Option<u64> {

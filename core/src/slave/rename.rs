@@ -13,7 +13,6 @@ use crate::path::{
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
 use super::outbound::DirtyMode;
-use super::recovery::OutboundMode;
 use super::{
     RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, decide_rename, is_reserved,
 };
@@ -29,14 +28,10 @@ impl Slave {
         to_new: FileMetadata,
     ) -> Result<SlaveStep, SlaveError> {
         let central = self.checkout(&checkout_id)?.central.clone();
-        let from_policy = self.path_policy(&checkout_id, &from);
-        let to_policy = self.path_policy(&checkout_id, &to);
         if from == central
             || to == central
             || self.reserved_inbound(&checkout_id, &from)?
             || self.reserved_inbound(&checkout_id, &to)?
-            || from_policy.inbound_blocked
-            || to_policy.inbound_blocked
         {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
@@ -61,10 +56,10 @@ impl Slave {
         let from_obs = self.observe_live(&checkout_id, &from)?;
         let to_indexed = self.meta(&checkout_id, &to)?;
         let to_obs = self.observe_live(&checkout_id, &to)?;
-        if !from_policy.suppress_sidecar && matches!(from_obs, Observation::Unreadable) {
+        if matches!(from_obs, Observation::Unreadable) {
             return Err(self.unreadable_err(&checkout_id, &from)?);
         }
-        if !to_policy.suppress_sidecar && matches!(to_obs, Observation::Unreadable) {
+        if matches!(to_obs, Observation::Unreadable) {
             return Err(self.unreadable_err(&checkout_id, &to)?);
         }
         let from_live = from_obs.as_meta();
@@ -105,8 +100,7 @@ impl Slave {
                         &from,
                         SidecarPolicy::IfChangedFrom(last_synced_from_content),
                     )?;
-                    self.clear_convergence_cache(&checkout_id);
-                    return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                    return Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)));
                 }
                 self.remove_path_with_policy(
                     &checkout_id,
@@ -145,8 +139,7 @@ impl Slave {
                     )?;
                     self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
                 }
-                self.clear_convergence_cache(&checkout_id);
-                Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
+                Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)))
             }
             RenameAction::CreateAtTo => {
                 if from_indexed.is_some() {
@@ -168,8 +161,7 @@ impl Slave {
                         expected_from.as_ref(),
                         &to_new,
                     )? {
-                        self.clear_convergence_cache(&checkout_id);
-                        return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                        return Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)));
                     }
                 }
                 let from_policy = if action == RenameAction::SidecarThenApply {
@@ -258,12 +250,6 @@ impl Slave {
         }
         let from_host = self.host_for(checkout_id, &from)?;
         let from_present = meta::still_present(&from_host).map_err(SlaveError::io(&from_host))?;
-        if self.outbound_mode(checkout_id, &from) != OutboundMode::Steady
-            || self.outbound_mode(checkout_id, &to) != OutboundMode::Steady
-        {
-            self.fallback_rename_dirty(checkout_id, from, to);
-            return Ok(Vec::new());
-        }
 
         let host = self.host_for(checkout_id, &to)?;
         let Some(from_prev) = self.meta(checkout_id, &from)? else {
@@ -315,6 +301,7 @@ impl Slave {
             self.outbound
                 .mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);
         }
+        let base_seq = self.last_synced_base_seq(checkout_id, &from)?;
         Ok(vec![ProtocolMessage::Rename {
             transfer_id,
             checkout_id: checkout_id.into(),
@@ -322,6 +309,7 @@ impl Slave {
             to,
             from_basis,
             to_new: found,
+            base_seq,
         }])
     }
 

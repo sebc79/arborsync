@@ -14,9 +14,9 @@ use arborsync_core::merkle::{self, file_node};
 use arborsync_core::meta::{EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::RESERVED_CONFLICTS;
 use arborsync_core::protocol::{
-    ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+    ChangeEntry, ChangeKind, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult,
 };
-use arborsync_core::recovery::{EpochId, MasterRecoveryMark};
 use arborsync_core::test_support::{
     ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, announce, delete_msg, dir_file, dir_list_req,
     dir_meta, dir_meta_at, fake_file, file_meta, file_meta_at, mem_store, p, rename_msg,
@@ -84,6 +84,30 @@ fn successful_content_replace_writes_no_sidecar() {
     assert!(!sandbox.central_exists(RESERVED_CONFLICTS));
 }
 
+fn pull_changes(
+    master: &mut arborsync_core::test_support::TestMaster,
+    peer: [u8; 32],
+    checkout_id: &str,
+    since_seq: u64,
+) -> (Vec<ChangeEntry>, u64) {
+    match master
+        .handle(
+            peer,
+            ProtocolMessage::GetChanges {
+                checkout_id: checkout_id.into(),
+                since_seq,
+                limit: 1024,
+            },
+        )
+        .unwrap()
+    {
+        Reply::Send(ProtocolMessage::ChangesResponse {
+            entries, next_seq, ..
+        }) => (entries, next_seq),
+        other => panic!("expected ChangesResponse, got {other:?}"),
+    }
+}
+
 #[test]
 fn handle_type_change_file_to_dir_accepts_and_fans_out() {
     let sandbox = SyncSandbox::new();
@@ -92,6 +116,7 @@ fn handle_type_change_file_to_dir_accepts_and_fans_out() {
 
     let prev = master.seed_file(ALICE, "src", "/src/hello.txt", b"hello");
     assert_eq!(master.poll(BACKUP).len(), 1);
+    let seq0 = master.master_seq().unwrap();
 
     let new = dir_meta();
     assert_eq!(
@@ -103,9 +128,10 @@ fn handle_type_change_file_to_dir_accepts_and_fans_out() {
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap(), Some(new.clone()));
     assert!(matches!(
         &master.poll(BACKUP)[..],
-        [ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis, .. }]
-            if checkout_id == "bak" && path == &p("/src/hello.txt") && a == &new && *basis == Some(file_node(&prev))
+        [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq > seq0
     ));
+    let (changes, _) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/src/hello.txt") && e.kind == ChangeKind::Present(new.clone())));
     assert!(master.poll(ALICE).is_empty());
 
     master.note_local(LocalEvent::Removed(p("/src/hello.txt"))).unwrap();
@@ -183,8 +209,9 @@ fn note_local_type_change_file_to_dir_fans_out_with_previous_basis() {
 
     sandbox.tree(&sandbox.central_root()).file("src/hello.txt", b"typed");
     master.note_local(LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
-    let prev = master.meta(&p("/src/hello.txt")).unwrap().unwrap();
+    let _prev = master.meta(&p("/src/hello.txt")).unwrap().unwrap();
     assert_eq!(master.poll(BACKUP).len(), 1);
+    let seq0 = master.master_seq().unwrap();
 
     std::fs::remove_file(sandbox.central_root().join("src/hello.txt")).unwrap();
     std::fs::create_dir(sandbox.central_root().join("src/hello.txt")).unwrap();
@@ -193,9 +220,10 @@ fn note_local_type_change_file_to_dir_fans_out_with_previous_basis() {
     assert_eq!(new.kind(), EntryKind::Dir);
     assert!(matches!(
         &master.poll(BACKUP)[..],
-        [ProtocolMessage::FileAnnounce { path, new: a, basis, .. }]
-            if path == &p("/src/hello.txt") && a == &new && *basis == Some(file_node(&prev))
+        [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq > seq0
     ));
+    let (changes, _) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/src/hello.txt") && e.kind == ChangeKind::Present(new.clone())));
 }
 
 #[test]
@@ -205,7 +233,7 @@ fn subscribe_cas_fanout() {
     let mut master = two_slave_master(&sandbox, MemoryContent::with_bodies(&[hello]));
 
     match master.handle(ALICE, subscribe("dev-alice", &[("src", "/src")])).unwrap() {
-        Reply::Send(ProtocolMessage::SubscribeAck { checkouts }) => {
+        Reply::Send(ProtocolMessage::SubscribeAck { checkouts, .. }) => {
             assert_eq!(checkouts.len(), 1);
             assert_eq!(
                 (checkouts[0].id.as_str(), &checkouts[0].central, checkouts[0].master_root),
@@ -225,23 +253,20 @@ fn subscribe_cas_fanout() {
     assert_eq!(sandbox.read_central("src/hello.txt"), hello);
     assert_eq!(master.meta(&p("/src/hello.txt")).unwrap(), Some(new.clone()));
 
-    let mut ids: Vec<_> = master
-        .poll(BACKUP)
-        .into_iter()
-        .map(|m| match m {
-            ProtocolMessage::FileAnnounce { checkout_id, path, new: a, basis: None, .. } => {
-                assert_eq!((path, a), (p("/src/hello.txt"), new.clone()));
-                checkout_id
-            }
-            other => panic!("expected FileAnnounce, got {other:?}"),
-        })
-        .collect();
-    ids.sort();
-    assert_eq!(ids, ["bak", "src"]);
+    assert!(matches!(
+        &master.poll(BACKUP)[..],
+        [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq >= 1
+    ));
+    for ck in ["bak", "src"] {
+        let (changes, _) = pull_changes(&mut master, BACKUP, ck, 0);
+        assert!(changes.iter().any(|e| e.path == p("/src/hello.txt") && e.kind == ChangeKind::Present(new.clone())));
+    }
     assert!(master.poll(ALICE).is_empty());
 
-    let (_, current) = master.expect_cas_reject(ALICE, announce("src", "/src/hello.txt", new, None));
-    assert_eq!(current.unwrap().content_hash(), hash_bytes(hello));
+    // Idempotent replay with identical content + metadata is accepted without bumping seq.
+    let seq_before = master.master_seq().unwrap();
+    assert_eq!(master.expect_cas_accept(ALICE, announce("src", "/src/hello.txt", new, None)), Some(file_node(&file_meta_at(hello, MTIME, 0o644))));
+    assert_eq!(master.master_seq().unwrap(), seq_before);
     assert_eq!(sandbox.read_central("src/hello.txt"), hello);
     assert!(master.poll(BACKUP).is_empty());
 }
@@ -256,19 +281,14 @@ fn directory_cas_create_chmod_and_delete() {
     let created = master.seed_dir(ALICE, "src", "/src/nested");
     assert!(sandbox.central_root().join("src/nested").is_dir());
     assert_eq!(master.meta(&p("/src/nested")).unwrap(), Some(created.clone()));
-    let mut ids: Vec<_> = master
-        .poll(BACKUP)
-        .into_iter()
-        .map(|m| match m {
-            ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. } => {
-                assert_eq!((path, new), (p("/src/nested"), created.clone()));
-                checkout_id
-            }
-            other => panic!("expected FileAnnounce, got {other:?}"),
-        })
-        .collect();
-    ids.sort();
-    assert_eq!(ids, ["bak", "src"]);
+    assert!(matches!(
+        &master.poll(BACKUP)[..],
+        [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq >= 1
+    ));
+    for ck in ["bak", "src"] {
+        let (changes, _) = pull_changes(&mut master, BACKUP, ck, 0);
+        assert!(changes.iter().any(|e| e.path == p("/src/nested") && e.kind == ChangeKind::Present(created.clone())));
+    }
     assert!(master.poll(ALICE).is_empty());
 
     let chmodded = dir_meta_at(MTIME, 0o040700);
@@ -287,22 +307,15 @@ fn directory_cas_create_chmod_and_delete() {
     assert_eq!(cur, Some(chmodded.clone()));
     assert!(sandbox.central_root().join("src/nested").is_dir());
 
+    let seq_before_del = master.master_seq().unwrap();
     assert_eq!(master.expect_cas_accept(ALICE, delete_msg("src", "/src/nested", file_node(&chmodded))), None);
     assert!(!sandbox.central_exists("src/nested") && master.meta(&p("/src/nested")).unwrap().is_none());
 
-    let mut del_ids: Vec<_> = master
-        .poll(BACKUP)
-        .into_iter()
-        .map(|m| match m {
-            ProtocolMessage::Delete { checkout_id, path, basis, .. } => {
-                assert_eq!((path, basis), (p("/src/nested"), file_node(&chmodded)));
-                checkout_id
-            }
-            other => panic!("expected Delete, got {other:?}"),
-        })
-        .collect();
-    del_ids.sort();
-    assert_eq!(del_ids, ["bak", "src"]);
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    for ck in ["bak", "src"] {
+        let (changes, _) = pull_changes(&mut master, BACKUP, ck, seq_before_del);
+        assert!(changes.iter().any(|e| e.path == p("/src/nested") && e.kind == ChangeKind::Deleted));
+    }
     assert!(master.poll(ALICE).is_empty());
 }
 
@@ -325,20 +338,17 @@ fn a_local_edit_the_master_did_not_write_fans_out() {
 
     sandbox.tree(&sandbox.central_root()).file("src/edit.txt", b"typed by hand");
     master.note_local(LocalEvent::Changed(p("/src/edit.txt"))).unwrap();
-    assert!(matches!(
-        &master.poll(BACKUP)[..],
-        [ProtocolMessage::FileAnnounce { path, new, basis: None, .. }]
-            if path == &p("/src/edit.txt") && new.content_hash() == hash_bytes(b"typed by hand")
-    ));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, seq1) = pull_changes(&mut master, BACKUP, "bak", 0);
+    assert!(changes.iter().any(|e| e.path == p("/src/edit.txt")
+        && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"typed by hand"))));
 
     std::fs::remove_file(sandbox.central_root().join("src/edit.txt")).unwrap();
-    let removed = master.meta(&p("/src/edit.txt")).unwrap().unwrap();
     master.note_local(LocalEvent::Removed(p("/src/edit.txt"))).unwrap();
     assert_eq!(master.meta(&p("/src/edit.txt")).unwrap(), None);
-    assert!(matches!(
-        &master.poll(BACKUP)[..],
-        [ProtocolMessage::Delete { path, basis, .. }] if path == &p("/src/edit.txt") && *basis == file_node(&removed)
-    ));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes2, _) = pull_changes(&mut master, BACKUP, "bak", seq1);
+    assert!(changes2.iter().any(|e| e.path == p("/src/edit.txt") && e.kind == ChangeKind::Deleted));
 }
 
 #[test]
@@ -350,17 +360,16 @@ fn a_remove_event_for_a_recreated_central_file_fans_out_the_new_bytes() {
     sandbox.tree(&sandbox.central_root()).file("src/edit.txt", b"old");
     master.note_local(LocalEvent::Changed(p("/src/edit.txt"))).unwrap();
     let _ = master.poll(BACKUP);
-    let old = master.meta(&p("/src/edit.txt")).unwrap().unwrap();
+    let seq0 = master.master_seq().unwrap();
 
     let host = sandbox.central_root().join("src/edit.txt");
     std::fs::remove_file(&host).unwrap();
     std::fs::write(&host, b"new").unwrap();
     master.note_local(LocalEvent::Removed(p("/src/edit.txt"))).unwrap();
-    assert!(matches!(
-        &master.poll(BACKUP)[..],
-        [ProtocolMessage::FileAnnounce { path, new, basis, .. }]
-            if path == &p("/src/edit.txt") && new.content_hash() == hash_bytes(b"new") && *basis == Some(file_node(&old))
-    ));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/src/edit.txt")
+        && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"new"))));
     assert_eq!(std::fs::read(&host).unwrap(), b"new");
     assert_eq!(master.meta(&p("/src/edit.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"new"));
 }
@@ -373,6 +382,7 @@ fn handle_rename_moves_the_file_accepts_both_paths_and_fans_out() {
     sandbox.tree(&sandbox.central_root()).file("src/old.txt", b"moved");
     master.note_local(LocalEvent::Changed(p("/src/old.txt"))).unwrap();
     let (_, _) = (master.poll(BACKUP), master.poll(ALICE));
+    let seq0 = master.master_seq().unwrap();
     let from_m = master.meta(&p("/src/old.txt")).unwrap().unwrap();
 
     assert_eq!(
@@ -381,7 +391,10 @@ fn handle_rename_moves_the_file_accepts_both_paths_and_fans_out() {
     );
     assert!(sandbox.central_exists("src/new.txt") && !sandbox.central_exists("src/old.txt"));
     assert!(master.poll(ALICE).is_empty());
-    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/old.txt") && to == &p("/src/new.txt")));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/src/old.txt") && e.kind == ChangeKind::Deleted));
+    assert!(changes.iter().any(|e| e.path == p("/src/new.txt") && matches!(&e.kind, ChangeKind::Present(_))));
 }
 
 #[test]
@@ -424,30 +437,23 @@ fn subscribe_ack_reports_the_directory_hash_the_commit_rebuilt() {
     let expected = merkle::dir_node(&[dir_file("hello.txt", &new)]);
     assert!(matches!(
         master.handle(BACKUP, subscribe("backup-1", &[("src", "/src")])).unwrap(),
-        Reply::Send(ProtocolMessage::SubscribeAck { checkouts }) if checkouts[0].master_root == expected.into()
+        Reply::Send(ProtocolMessage::SubscribeAck { checkouts, .. }) if checkouts[0].master_root == expected.into()
     ));
 }
 
 #[test]
-fn an_unwritable_peer_buffers_outbox_until_writable() {
+fn multiple_commits_coalesce_into_single_changes_available_notification() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master.sub_both();
     master.offer(b"hello");
 
-    master.set_writable(BACKUP, false);
     master.expect_cas_accept(ALICE, announce("src", "/src/first.txt", file_meta(b"hello"), None));
-    assert!(master.poll(BACKUP).is_empty());
-
-    master.set_writable(BACKUP, true);
     master.expect_cas_accept(ALICE, announce("src", "/src/second.txt", file_meta(b"hello"), None));
     let flushed = master.poll(BACKUP);
     assert!(matches!(
         &flushed[..],
-        [
-            ProtocolMessage::FileAnnounce { path: first, .. },
-            ProtocolMessage::FileAnnounce { path: second, .. },
-        ] if first == &p("/src/first.txt") && second == &p("/src/second.txt")
+        [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq >= 2
     ));
 }
 
@@ -565,29 +571,6 @@ fn open_drops_an_indexed_file_that_is_gone_from_disk() {
 
     let master = Master::open(LoadedMaster::load(&cfg).unwrap(), RedbStorage::open(&sandbox.master_db()).unwrap()).unwrap();
     assert!(master.meta(&p("/src/hello.txt")).unwrap().is_none());
-}
-
-#[test]
-fn open_refuses_to_survey_while_a_prefix_is_replacing() {
-    let sandbox = SyncSandbox::new();
-    let cfg = sandbox.write_master_config(vec![slave_acl("dev-alice", ALICE, &["/src"])]);
-    let mut master = Master::open(LoadedMaster::load(&cfg).unwrap(), RedbStorage::open(&sandbox.master_db()).unwrap()).unwrap();
-    sandbox.tree(&sandbox.central_root()).file("src/hello.txt", b"hello");
-    master.rescan().unwrap();
-    drop(master);
-    std::fs::remove_file(sandbox.central_root().join("src/hello.txt")).unwrap();
-
-    let store = RedbStorage::open(&sandbox.master_db()).unwrap();
-    store.put_recovery_mark(&p("/src"), &MasterRecoveryMark::Replacing { seq: 1, epoch_id: EpochId::random() }).unwrap();
-    drop(store);
-
-    let err = Master::open(LoadedMaster::load(&cfg).unwrap(), RedbStorage::open(&sandbox.master_db()).unwrap())
-        .err()
-        .expect("refuse to survey while replacing");
-    assert!(err.to_string().contains("Still replacing") && err.to_string().contains("/src"));
-
-    let store = RedbStorage::open(&sandbox.master_db()).unwrap();
-    assert!(store.get_meta(&arborsync_core::CheckoutId::master(), &p("/src/hello.txt")).unwrap().is_some());
 }
 
 #[test]
@@ -737,6 +720,7 @@ fn write_event_reuses_content_hash_when_only_mode_changes() {
     master.note_local(LocalEvent::Changed(p("/edit.txt"))).unwrap();
     let first = master.meta(&p("/edit.txt")).unwrap().unwrap();
     let _ = master.poll(BACKUP);
+    let seq0 = master.master_seq().unwrap();
 
     tree.set_mode("edit.txt", first.mode() | 0o111);
     tree.set_mtime_ns("edit.txt", first.mtime_ns());
@@ -744,10 +728,10 @@ fn write_event_reuses_content_hash_when_only_mode_changes() {
     let second = master.meta(&p("/edit.txt")).unwrap().unwrap();
     assert_eq!(second.content_hash(), first.content_hash());
     assert_ne!(second.mode(), first.mode());
-    assert!(matches!(
-        &master.poll(BACKUP)[..],
-        [ProtocolMessage::FileAnnounce { new, .. }] if new.content_hash() == first.content_hash() && new.mode() != first.mode()
-    ));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/edit.txt")
+        && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == first.content_hash() && new.mode() != first.mode())));
 }
 
 #[test]
@@ -895,40 +879,18 @@ fn directory_delete_reclaims_off_the_index_commit() {
     assert_eq!(rejected_path, p("/src/big"));
     assert!(sandbox.central_root().join("src/big/leaf").is_dir());
 
-    // Recursive recovery delete isolates the subtree into trash off the index commit.
-    let started = master
-        .start_recovery(arborsync_core::master::StartRecoveryRequest {
-            prefix: p("/src"),
-            source_slave: "dev-alice".into(),
-            source_checkout: "src".into(),
-            token: Some("rec-trash-test".into()),
-            replace: false,
-        })
-        .unwrap();
-    let epoch_id = started.view.epoch_id;
-    master
-        .handle(
-            ALICE,
-            ProtocolMessage::EpochReport {
-                checkouts: Vec::new(),
-                claims: vec![arborsync_core::recovery::RecoveryClaim {
-                    checkout_id: "src".into(),
-                    prefix: p("/src"),
-                    token: "rec-trash-test".into(),
-                }],
-            },
-        )
-        .unwrap();
+    // Authoritative recursive delete isolates the subtree into trash off the index commit.
     let MasterStep::ReclaimTrash { reply, trash } = master
         .step_session(
             None,
             ALICE,
-            ProtocolMessage::RecoveryDelete {
+            ProtocolMessage::Delete {
                 transfer_id: TransferId::NONE,
                 checkout_id: "src".into(),
                 path: p("/src/big"),
-                epoch_id,
-                recursive: true,
+                basis: file_node(&directory),
+                base_seq: None,
+                authoritative: true,
             },
         )
         .unwrap()
@@ -946,12 +908,15 @@ fn directory_delete_reclaims_off_the_index_commit() {
 
     master.expect_cas_accept(
         ALICE,
-        ProtocolMessage::RecoveryPush {
+        ProtocolMessage::FileAnnounce {
             transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/other"),
             new: directory.clone(),
-            epoch_id,
+            basis: None,
+            basis_meta: None,
+            base_seq: None,
+            authoritative: true,
         },
     );
     assert!(sandbox.central_root().join("src/other").is_dir());
@@ -962,12 +927,15 @@ fn directory_delete_reclaims_off_the_index_commit() {
 
     master.expect_cas_accept(
         ALICE,
-        ProtocolMessage::RecoveryPush {
+        ProtocolMessage::FileAnnounce {
             transfer_id: TransferId::NONE,
             checkout_id: "src".into(),
             path: p("/src/big/again"),
             new: directory,
-            epoch_id,
+            basis: None,
+            basis_meta: None,
+            base_seq: None,
+            authoritative: true,
         },
     );
     assert!(sandbox.central_root().join("src/big/again").is_dir());
@@ -1028,12 +996,12 @@ fn failed_publish_does_not_suppress_subsequent_local_change() {
     let out = master.plan_local(LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
     assert_eq!(out.hash.len(), 1);
     let dones: Vec<_> = out.hash.into_iter().map(|n| n.run()).collect();
+    let seq0 = master.master_seq().unwrap();
     assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
-    assert!(master.poll(ALICE).iter().any(|m| matches!(
-        m,
-        ProtocolMessage::FileAnnounce { path, new, .. }
-            if path == &p("/src/hello.txt") && new.content_hash() == hash_bytes(b"hello")
-    )));
+    assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = pull_changes(&mut master, ALICE, "src", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/src/hello.txt")
+        && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"hello"))));
 }
 
 #[test]
@@ -1234,12 +1202,13 @@ fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
     let _ = master.poll(ALICE);
     assert_eq!(plan.hash.len(), 5);
     let dones: Vec<_> = plan.hash.into_iter().map(|n| { master.start_hashed(&n.key); n.run() }).collect();
+    let seq0 = master.master_seq().unwrap();
     assert!(master.commit_hashed_batch(dones).unwrap().hash.is_empty());
-
-    let mut announced: Vec<_> = master
-        .poll(ALICE)
+    assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, seq1) = pull_changes(&mut master, ALICE, "src", seq0);
+    let mut announced: Vec<_> = changes
         .into_iter()
-        .filter_map(|m| match m { ProtocolMessage::FileAnnounce { path, .. } => Some(path.as_str().to_string()), _ => None })
+        .filter_map(|e| matches!(e.kind, ChangeKind::Present(_)).then(|| e.path.as_str().to_string()))
         .collect();
     announced.sort();
     assert_eq!(announced, vec!["/src/f0.txt", "/src/f1.txt", "/src/f2.txt", "/src/f3.txt", "/src/f4.txt"]);
@@ -1256,9 +1225,10 @@ fn commit_hashed_batch_commits_multiple_files_and_fans_out_all() {
     assert!(master.commit_hashed_batch(mixed).unwrap().hash.is_empty());
     assert!(master.meta(&p("/src/f0.txt")).unwrap().is_none());
     assert_eq!(master.meta(&p("/src/f5.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"body-5"));
-    let outbox = master.poll(ALICE);
-    assert!(outbox.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/f0.txt"))));
-    assert!(outbox.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/f5.txt"))));
+    assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes2, _) = pull_changes(&mut master, ALICE, "src", seq1);
+    assert!(changes2.iter().any(|e| e.path == p("/src/f0.txt") && e.kind == ChangeKind::Deleted));
+    assert!(changes2.iter().any(|e| e.path == p("/src/f5.txt") && matches!(e.kind, ChangeKind::Present(_))));
 }
 
 #[test]
@@ -1299,8 +1269,7 @@ fn apply_survey_batches_unchanged_modified_added_and_deleted_entries() {
     let _ = master.poll(ALICE);
 
     let unchanged_before = master.meta(&p("/src/unchanged.txt")).unwrap().unwrap();
-    let modified_before = master.meta(&p("/src/modified.txt")).unwrap().unwrap();
-    let deleted_before = master.meta(&p("/src/deleted.txt")).unwrap().unwrap();
+    let seq0 = master.master_seq().unwrap();
 
     std::fs::set_permissions(root.join("src/modified.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::remove_file(root.join("src/deleted.txt")).unwrap();
@@ -1322,14 +1291,14 @@ fn apply_survey_batches_unchanged_modified_added_and_deleted_entries() {
     assert_eq!(master.meta(&p("/src/added.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"brand-new"));
     assert!(!recompute_index(&master.storage_handle()).unwrap());
 
-    let out = master.poll(ALICE);
-    assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } | ProtocolMessage::Delete { path, .. } if path == &p("/src/unchanged.txt"))));
-    assert!(out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, basis, .. } if path == &p("/src/modified.txt") && *basis == Some(file_node(&modified_before)))));
-    assert!(out.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, basis, .. } if path == &p("/src/deleted.txt") && *basis == file_node(&deleted_before))));
-    assert!(out.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/gone_dir"))));
-    assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/gone_dir/nested.txt"))));
-    assert!(out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, basis: None, .. } if path == &p("/src/added_dir"))));
-    assert!(out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, basis: None, .. } if path == &p("/src/added.txt"))));
+    assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = pull_changes(&mut master, ALICE, "src", seq0);
+    assert!(!changes.iter().any(|e| e.path == p("/src/unchanged.txt")));
+    assert!(changes.iter().any(|e| e.path == p("/src/modified.txt") && matches!(e.kind, ChangeKind::Present(_))));
+    assert!(changes.iter().any(|e| e.path == p("/src/deleted.txt") && e.kind == ChangeKind::Deleted));
+    assert!(changes.iter().any(|e| e.path == p("/src/gone_dir") && e.kind == ChangeKind::Deleted));
+    assert!(changes.iter().any(|e| e.path == p("/src/added_dir") && matches!(e.kind, ChangeKind::Present(_))));
+    assert!(changes.iter().any(|e| e.path == p("/src/added.txt") && matches!(e.kind, ChangeKind::Present(_))));
 }
 
 #[test]
@@ -1348,6 +1317,7 @@ fn directory_rename_remaps_descendants_without_rehashing_disk() {
     let child_m = master.meta(&p("/src/dir/nested/child.txt")).unwrap().unwrap();
     std::fs::set_permissions(root.join("src/dir/nested/child.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
 
+    let seq0 = master.master_seq().unwrap();
     // 1. Remote rename from Alice.
     master.expect_rename_accept(ALICE, rename_msg("src", "/src/dir", "/src/moved", file_node(&dir_m), dir_m.clone()), "/src/dir", "/src/moved");
     for gone in ["/src/dir", "/src/dir/nested", "/src/dir/nested/child.txt"] {
@@ -1357,7 +1327,10 @@ fn directory_rename_remaps_descendants_without_rehashing_disk() {
     assert_eq!(master.meta(&p("/src/moved/nested")).unwrap(), Some(nested_m.clone()));
     assert_eq!(master.meta(&p("/src/moved/nested/child.txt")).unwrap(), Some(child_m.clone()));
     assert!(!recompute_index(&master.storage_handle()).unwrap());
-    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/dir") && to == &p("/src/moved")));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes1, seq1) = pull_changes(&mut master, BACKUP, "src", seq0);
+    assert!(changes1.iter().any(|e| e.path == p("/src/dir") && e.kind == ChangeKind::Deleted));
+    assert!(changes1.iter().any(|e| e.path == p("/src/moved") && matches!(e.kind, ChangeKind::Present(_))));
 
     // 2. Local rename on Master.
     std::fs::rename(root.join("src/moved"), root.join("src/local_moved")).unwrap();
@@ -1366,7 +1339,10 @@ fn directory_rename_remaps_descendants_without_rehashing_disk() {
     assert_eq!(master.meta(&p("/src/local_moved/nested")).unwrap(), Some(nested_m));
     assert_eq!(master.meta(&p("/src/local_moved/nested/child.txt")).unwrap(), Some(child_m));
     assert!(!recompute_index(&master.storage_handle()).unwrap());
-    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/moved") && to == &p("/src/local_moved")));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes2, _) = pull_changes(&mut master, BACKUP, "src", seq1);
+    assert!(changes2.iter().any(|e| e.path == p("/src/moved") && e.kind == ChangeKind::Deleted));
+    assert!(changes2.iter().any(|e| e.path == p("/src/local_moved") && matches!(e.kind, ChangeKind::Present(_))));
     let _ = std::fs::set_permissions(root.join("src/local_moved/nested/child.txt"), std::fs::Permissions::from_mode(0o644));
 }
 
@@ -1385,7 +1361,6 @@ fn handle_rename_rejects_self_descendant_and_returns_send_many_even_when_unwrita
         master.expect_error(ALICE, rename_msg("src", from, to, file_node(&dir_m), dir_m.clone()), "invalid_rename");
     }
 
-    master.set_writable(ALICE, false);
     assert_eq!(
         master.expect_rename_accept(ALICE, rename_msg("src", "/src/dir/a.txt", "/src/dir/b.txt", file_node(&file_m), file_m.clone()), "/src/dir/a.txt", "/src/dir/b.txt"),
         Some(file_node(&file_m))
@@ -1400,28 +1375,33 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
     master.sub_backup(&[("bak", "/")]);
     let root = sandbox.central_root();
 
-    // 1. Content mismatch falls back to Delete + FileAnnounce.
+    // 1. Content mismatch falls back to Delete + Present in change feed.
     sandbox.tree(&root).file("src/a.txt", b"v1");
     master.note_local(LocalEvent::Changed(p("/src/a.txt"))).unwrap();
     let _ = master.poll(BACKUP);
+    let seq0 = master.master_seq().unwrap();
     std::fs::rename(root.join("src/a.txt"), root.join("src/b.txt")).unwrap();
     std::fs::write(root.join("src/b.txt"), b"v2-modified").unwrap();
     master.note_local(LocalEvent::Renamed { from: p("/src/a.txt"), to: p("/src/b.txt") }).unwrap();
-    let out = master.poll(BACKUP);
-    assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::Rename { .. })));
-    assert!(out.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/a.txt"))));
-    assert!(out.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/b.txt") && new.content_hash() == hash_bytes(b"v2-modified"))));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes1, seq1) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes1.iter().any(|e| e.path == p("/src/a.txt") && e.kind == ChangeKind::Deleted));
+    assert!(changes1.iter().any(|e| e.path == p("/src/b.txt") && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"v2-modified"))));
 
     // 2. Moves crossing reserved root paths.
     sandbox.tree(&root).file(".arborsync-tmp/staged.txt", b"staged");
     std::fs::rename(root.join(".arborsync-tmp/staged.txt"), root.join("src/live.txt")).unwrap();
     master.note_local(LocalEvent::Renamed { from: p("/.arborsync-tmp/staged.txt"), to: p("/src/live.txt") }).unwrap();
-    assert!(master.poll(BACKUP).iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/live.txt") && new.content_hash() == hash_bytes(b"staged"))));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes2, seq2) = pull_changes(&mut master, BACKUP, "bak", seq1);
+    assert!(changes2.iter().any(|e| e.path == p("/src/live.txt") && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"staged"))));
 
     std::fs::create_dir_all(root.join(".arborsync-conflicts")).unwrap();
     std::fs::rename(root.join("src/live.txt"), root.join(".arborsync-conflicts/live.txt")).unwrap();
     master.note_local(LocalEvent::Renamed { from: p("/src/live.txt"), to: p("/.arborsync-conflicts/live.txt") }).unwrap();
-    assert!(master.poll(BACKUP).iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/live.txt"))));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes3, seq3) = pull_changes(&mut master, BACKUP, "bak", seq2);
+    assert!(changes3.iter().any(|e| e.path == p("/src/live.txt") && e.kind == ChangeKind::Deleted));
     assert_eq!(master.meta(&p("/src/live.txt")).unwrap(), None);
 
     // 3. Unindexed directory rename walks and indexes descendants.
@@ -1429,7 +1409,9 @@ fn master_note_renamed_verifies_content_handles_reserved_and_unindexed_dirs() {
     master.note_local(LocalEvent::Renamed { from: p("/src/never_indexed"), to: p("/src/imported") }).unwrap();
     assert!(master.meta(&p("/src/imported")).unwrap().is_some() && master.meta(&p("/src/imported/sub")).unwrap().is_some());
     assert_eq!(master.meta(&p("/src/imported/sub/leaf.txt")).unwrap().unwrap().content_hash(), hash_bytes(b"leaf-data"));
-    assert!(master.poll(BACKUP).iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/imported/sub/leaf.txt"))));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes4, _) = pull_changes(&mut master, BACKUP, "bak", seq3);
+    assert!(changes4.iter().any(|e| e.path == p("/src/imported/sub/leaf.txt") && matches!(e.kind, ChangeKind::Present(_))));
 }
 
 #[test]
@@ -1442,20 +1424,27 @@ fn cross_checkout_dir_rename_fans_out_descendants_on_enter_and_deletes_on_leave(
     sandbox.tree(&root).file("outside/tree/sub/a.txt", b"alpha");
     master.rescan().unwrap();
     let (_, _) = (master.poll(ALICE), master.poll(BACKUP));
+    let seq0 = master.master_seq().unwrap();
 
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::rename(root.join("outside/tree"), root.join("src/tree")).unwrap();
     master.note_local(LocalEvent::Renamed { from: p("/outside/tree"), to: p("/src/tree") }).unwrap();
-    let announced: Vec<_> = master.poll(ALICE).into_iter().filter_map(|m| match m { ProtocolMessage::FileAnnounce { path, .. } => Some(path), _ => None }).collect();
-    assert_eq!(announced, vec![p("/src/tree"), p("/src/tree/sub"), p("/src/tree/sub/a.txt")]);
-    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::Rename { from, to, .. }] if from == &p("/outside/tree") && to == &p("/src/tree")));
+    assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (alice_in, seq1) = pull_changes(&mut master, ALICE, "src", seq0);
+    let mut announced: Vec<_> = alice_in.into_iter().filter_map(|e| matches!(e.kind, ChangeKind::Present(_)).then_some(e.path)).collect();
+    announced.sort();
+    assert_eq!(announced, vec![p("/src"), p("/src/tree"), p("/src/tree/sub"), p("/src/tree/sub/a.txt")]);
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
 
     std::fs::create_dir_all(root.join("archive")).unwrap();
     std::fs::rename(root.join("src/tree"), root.join("archive/tree")).unwrap();
     master.note_local(LocalEvent::Renamed { from: p("/src/tree"), to: p("/archive/tree") }).unwrap();
-    let deleted: Vec<_> = master.poll(ALICE).into_iter().filter_map(|m| match m { ProtocolMessage::Delete { path, .. } => Some(path), _ => None }).collect();
-    assert_eq!(deleted, vec![p("/src/tree/sub/a.txt"), p("/src/tree/sub"), p("/src/tree")]);
-    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/tree") && to == &p("/archive/tree")));
+    assert!(matches!(&master.poll(ALICE)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (alice_out, _) = pull_changes(&mut master, ALICE, "src", seq1);
+    let mut deleted: Vec<_> = alice_out.into_iter().filter_map(|e| (e.kind == ChangeKind::Deleted).then_some(e.path)).collect();
+    deleted.sort();
+    assert_eq!(deleted, vec![p("/src/tree"), p("/src/tree/sub"), p("/src/tree/sub/a.txt")]);
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
 }
 
 #[test]
@@ -1500,6 +1489,7 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
     tree.set_mtime_ns("src/dir", MTIME - 86_400_000_000_000);
     master.note_local(LocalEvent::Changed(p("/src/dir"))).unwrap();
     let _ = master.poll(BACKUP);
+    let seq0 = master.master_seq().unwrap();
 
     std::fs::rename(root.join("src/dir"), root.join("src/dir.old")).unwrap();
     std::fs::create_dir_all(root.join("src/dir/release")).unwrap();
@@ -1510,9 +1500,10 @@ fn master_note_renamed_with_recreated_from_indexes_and_fans_out_both() {
     assert_eq!(master.meta(&p("/src/dir.old/COMMIT")).unwrap().unwrap().content_hash(), hash_bytes(b"old-commit"));
     assert_eq!(master.meta(&p("/src/dir/COMMIT")).unwrap().unwrap().content_hash(), hash_bytes(b"new-commit"));
     assert_eq!(master.meta(&p("/src/dir/release/store")).unwrap().unwrap().content_hash(), hash_bytes(b"new-store"));
-    let fanout = master.poll(BACKUP);
-    assert!(fanout.iter().any(|m| matches!(m, ProtocolMessage::Rename { from, to, .. } if from == &p("/src/dir") && to == &p("/src/dir.old"))));
-    assert!(fanout.iter().any(|m| matches!(m, ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/dir/COMMIT") && new.content_hash() == hash_bytes(b"new-commit"))));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = pull_changes(&mut master, BACKUP, "bak", seq0);
+    assert!(changes.iter().any(|e| e.path == p("/src/dir.old/COMMIT") && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"old-commit"))));
+    assert!(changes.iter().any(|e| e.path == p("/src/dir/COMMIT") && matches!(&e.kind, ChangeKind::Present(new) if new.content_hash() == hash_bytes(b"new-commit"))));
 
     // Out-of-order Changed(from) before Renamed(from -> to).
     tree.file("src/dir2/COMMIT", b"old-2");

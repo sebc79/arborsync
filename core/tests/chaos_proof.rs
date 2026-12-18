@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 
 use arborsync_core::config::{LoadedMaster, LoadedSlave};
 use arborsync_core::hash::{ContentHash, DirNode, SubtreeRoot};
-use arborsync_core::master::{
-    Master, MasterStep, Reply as MasterReply, StartRecoveryRequest, recompute_index,
-};
+use arborsync_core::master::{Master, MasterStep, Reply as MasterReply, recompute_index};
 use arborsync_core::merkle::{DirChild, dir_node, empty_dir_node, file_node};
 use arborsync_core::meta::{self, EntryKind, FileMetadata, hash_bytes};
 use arborsync_core::path::{
@@ -32,7 +30,6 @@ use arborsync_core::path::{
 use arborsync_core::protocol::{
     BulkHeader, ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
 };
-use arborsync_core::recovery::RecoveryPhaseView;
 use arborsync_core::rules::roots_match_for_checkout;
 use arborsync_core::slave::{Reply as SlaveReply, RescanStat, Slave};
 use arborsync_core::storage::{CheckoutId, RedbStorage};
@@ -229,7 +226,7 @@ impl ChaosCluster {
                 self.assert_acl_path(peer, from, "rename.from");
                 self.assert_acl_path(peer, to, "rename.to");
             }
-            ProtocolMessage::SubscribeAck { checkouts } => {
+            ProtocolMessage::SubscribeAck { checkouts, .. } => {
                 for ck in checkouts { self.assert_acl_path(peer, &ck.central, "sub_ack"); }
             }
             _ => {}
@@ -257,8 +254,7 @@ impl ChaosCluster {
         self.record_master_committed();
         let peers: Vec<_> = self.slaves.keys().copied().collect();
         for peer in peers {
-            let mut msgs = self.master_mut().poll_priority(peer);
-            msgs.extend(self.master_mut().poll(peer));
+            let msgs = self.master_mut().poll(peer);
             for msg in msgs { self.push_from_master(peer, Frame::CtrlToSlave(msg)); }
         }
     }
@@ -273,9 +269,8 @@ impl ChaosCluster {
         self.log(format!("CONNECT {:02x}", peer[0]));
         let node = self.slaves.get_mut(&peer).unwrap();
         node.connected = true;
-        let (sub, rep) = (node.slave_mut().subscribe(), node.slave().epoch_report());
+        let sub = node.slave_mut().subscribe();
         self.network.push(InFlight { peer, frame: Frame::CtrlToMaster(sub) });
-        self.network.push(InFlight { peer, frame: Frame::CtrlToMaster(rep) });
     }
 
     fn connect_all(&mut self) {
@@ -353,11 +348,6 @@ impl ChaosCluster {
                 outbound.extend(slave.commit_hashed_batch(dones).unwrap());
                 progressed = true;
             }
-            let conv = slave.poll_convergence_reports().unwrap();
-            if !conv.is_empty() {
-                outbound.extend(conv);
-                progressed = true;
-            }
             if !progressed { break; }
         }
         if connected { self.push_from_slave(peer, outbound); }
@@ -378,18 +368,11 @@ impl ChaosCluster {
 
     fn snapshot_unsynced_local(&self, peer: [u8; 32]) -> Vec<(String, CanonicalPath, ContentHash)> {
         let node = &self.slaves[&peer];
-        let fenced: HashMap<_, Vec<_>> = node
-            .slave()
-            .recovery_status()
-            .into_iter()
-            .map(|v| (v.checkout_id, v.fenced_prefixes.into_iter().map(|(p, _)| p).collect()))
-            .collect();
         let mut rows = Vec::new();
         for (ck_id, central, local_root) in &node.checkouts {
             let ck = CheckoutId::new(ck_id.as_str());
-            let fences = fenced.get(ck_id).map(Vec::as_slice).unwrap_or(&[]);
             for (path, m) in walk_live_disk(local_root, central) {
-                if m.is_dir() || fences.iter().any(|pref| pref.covers(&path)) { continue; }
+                if m.is_dir() { continue; }
                 let hash = m.content_hash();
                 if self.master_committed_hashes.contains(&hash) { continue; }
                 let synced = node.slave().last_synced(ck_id, &path).unwrap() == Some(file_node(&m))
@@ -601,8 +584,7 @@ impl ChaosCluster {
         let mut reconnected = false;
         for round in 0..max_rounds {
             self.drain_queue_fifo(2500);
-            let sealed = self.master().recovery_status().iter().all(|v| v.phase == RecoveryPhaseView::Sealed);
-            if self.network.is_empty() && sealed && self.check_consistency(false).is_ok() { return; }
+            if self.network.is_empty() && self.check_consistency(false).is_ok() { return; }
             if self.dropped_any && !reconnected && round == 2 {
                 reconnected = true;
                 for peer in self.slaves.keys().copied().collect::<Vec<_>>() {
@@ -614,7 +596,7 @@ impl ChaosCluster {
             self.tick_reasks_and_rescans(true);
             if round + 1 == max_rounds {
                 let err = self.check_consistency(false).err().unwrap_or_else(|| {
-                    format!("network={} active={:?}", self.network.len(), self.master().active_recovery_summary())
+                    format!("network={}", self.network.len())
                 });
                 panic!("CONVERGENCE FAILURE after {max_rounds} rounds: {err}\ntrace:\n{}", self.recent_trace());
             }
@@ -1037,69 +1019,6 @@ fn concurrent_conflicts_type_swaps_and_renames_preserve_all_edits_and_converge()
 }
 
 // ===========================================================================
-// Formal Property 4: Authoritative Recovery Epoch + Persisted Master Crash
-// ===========================================================================
-
-#[test]
-fn authoritative_recovery_epoch_fences_followers_across_persisted_master_crash() {
-    let mut c = ChaosCluster::new(
-        vec![
-            SlaveSpec::new("source", ALICE, &["/src"], &[("src", "/src")]),
-            SlaveSpec::new("follower", BOB, &["/src"], &[("src", "/src")]),
-            SlaveSpec::new("backup", CAROL, &["/"], &[("all", "/")]),
-        ],
-        StoreMode::OnDisk,
-    );
-    c.quiesce_and_assert_converged(20);
-
-    let (good, nested_good) = (b"authoritative-good-backup-bytes", b"nested-good-bytes");
-    let (corrupt, rogue) = (b"ransomware-encrypted-junk", b"rogue-file-to-remove");
-    c.local_write(Target::Slave(ALICE, "src"), &p("/src/app.rs"), WriteKind::File(good));
-    c.local_write(Target::Slave(ALICE, "src"), &p("/src/keep/nested.txt"), WriteKind::File(nested_good));
-    c.quiesce_and_assert_converged(20);
-
-    c.disconnect_slave(ALICE);
-    c.local_write(Target::Slave(BOB, "src"), &p("/src/app.rs"), WriteKind::File(corrupt));
-    c.local_write(Target::Slave(BOB, "src"), &p("/src/rogue.txt"), WriteKind::File(rogue));
-    c.local_write(Target::Slave(BOB, "src"), &p("/src/rogue_dir/junk.txt"), WriteKind::File(rogue));
-    c.quiesce_online(25);
-    assert_eq!(fs::read(c.central_root.join("src/app.rs")).unwrap(), corrupt);
-
-    let (sr, _) = c.slaves.get_mut(&ALICE).unwrap().slave_mut()
-        .arm_source_recovery("src", Some(p("/src")), Some("tok-chaos-1".into()))
-        .unwrap();
-    c.master_mut()
-        .start_recovery(StartRecoveryRequest {
-            prefix: p("/src"),
-            source_slave: "source".into(),
-            source_checkout: "src".into(),
-            token: Some(sr.token),
-            replace: false,
-        })
-        .unwrap();
-    c.drain_master_outboxes();
-    c.drain_queue_fifo(50);
-
-    c.local_write(Target::Slave(BOB, "src"), &p("/src/sneak.txt"), WriteKind::File(b"blocked-during-recovery"));
-    c.drain_queue_fifo(50);
-    assert!(c.master().meta(&p("/src/sneak.txt")).unwrap().is_none());
-
-    c.connect_slave(ALICE);
-    c.drain_queue_fifo(4);
-    c.crash_restart_master();
-    c.quiesce_and_assert_converged(45);
-
-    let bob_src = c.slave_checkout_paths(BOB, "src").1;
-    assert_eq!(fs::read(c.central_root.join("src/app.rs")).unwrap(), good);
-    assert_eq!(fs::read(c.central_root.join("src/keep/nested.txt")).unwrap(), nested_good);
-    assert_eq!(fs::read(bob_src.join("app.rs")).unwrap(), good);
-    for gone in ["rogue.txt", "rogue_dir", "sneak.txt"] {
-        assert!(!c.central_root.join("src").join(gone).exists() && !bob_src.join(gone).exists());
-    }
-    assert!(c.master().recovery_status().iter().all(|v| v.phase == RecoveryPhaseView::Sealed));
-}
-
-// ===========================================================================
 // Delete Propagation & Master Crash-Restart Non-Resurrection (Persisted Redb)
 // ===========================================================================
 
@@ -1462,11 +1381,32 @@ fn review_probe_dropped_fanout_delete_online() {
     c.quiesce_and_assert_converged(20);
     c.local_write(Target::Slave(ALICE, "src"), &p("/src/bp.txt"), WriteKind::File(b"bp"));
     c.quiesce_and_assert_converged(30);
-    // What src/master.rs flush_outbox does when one polled batch exceeds OUTBOX_BACKPRESSURE.
-    c.master_mut().set_writable(BOB, false);
+    // Simulate backpressure / delayed polling on the pull-based change feed:
+    // Alice deletes `/src/bp.txt`, and we hold back Bob's `ChangesAvailable`
+    // and `GetChanges` frames until Alice's delete has settled on master,
+    // then deliver Bob's delayed pull and assert the tombstone is applied
+    // without ever resurrecting the file.
     c.local_delete(Target::Slave(ALICE, "src"), &p("/src/bp.txt"));
-    c.drain_queue_fifo(2000);
-    c.master_mut().set_writable(BOB, true);
+    let mut delayed_bob = Vec::new();
+    for _ in 0..200 {
+        let mut remaining = Vec::new();
+        for pkt in std::mem::take(&mut c.network) {
+            if pkt.peer == BOB {
+                delayed_bob.push(pkt);
+            } else {
+                remaining.push(pkt);
+            }
+        }
+        c.network = remaining;
+        if c.network.is_empty() {
+            break;
+        }
+        c.deliver_at(0);
+    }
+    assert!(!c.central_root.join("src/bp.txt").exists(), "delete reached master");
+    assert!(!delayed_bob.is_empty(), "Bob received coalesced change notification");
+    // Resume delivery to Bob.
+    c.network.extend(delayed_bob);
     c.quiesce_and_assert_converged(30);
     c.assert_deleted_everywhere(&p("/src/bp.txt"));
 }

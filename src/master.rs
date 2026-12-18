@@ -9,14 +9,13 @@ use arborsync_core::control::{MasterControlReq, MasterControlResp};
 use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::master::{
-    FulfillJob, Master, MasterError, MasterStep, Reply, StartRecoveryRequest, reclaim_trash,
-    survey_central,
+    FulfillJob, Master, MasterError, MasterStep, Reply, reclaim_trash, survey_central,
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use arborsync_core::transfer::PreparedFulfill;
 use arborsync_core::transport::{
-    self, AttemptLimiter, Connection, Incoming, PeerAllowlist, SendStream, TransportError,
+    self, AttemptLimiter, Connection, Incoming, PeerAllowlist, TransportError,
     listen_with,
 };
 use arborsync_core::tune::FulfillAdmission;
@@ -31,7 +30,6 @@ use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
 
-const OUTBOX_BACKPRESSURE: usize = 32;
 const MAX_OUTBOUND_BULK: usize = 16;
 const MAX_PREAUTH_ACCEPTS: usize = 64;
 
@@ -244,22 +242,6 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
 
 async fn handle_master_control(master: MasterHandle, req: MasterControlReq) -> MasterControlResp {
     match req {
-        MasterControlReq::StartRecovery { prefix, source_slave, source_checkout, token, replace } => {
-            let req = StartRecoveryRequest { prefix, source_slave, source_checkout, token, replace };
-            match master.call(move |m| m.start_recovery(req)).await {
-                Ok(out) => MasterControlResp::Started { view: out.view, source_already_armed: out.source_already_armed },
-                Err(err) => MasterControlResp::Error(err.to_string()),
-            }
-        }
-        MasterControlReq::AbortRecovery { prefix, policy } => {
-            match master.call(move |m| m.abort_recovery(&prefix, policy)).await {
-                Ok(msg) => MasterControlResp::Aborted(msg),
-                Err(err) => MasterControlResp::Error(err.to_string()),
-            }
-        }
-        MasterControlReq::RecoveryStatus => {
-            MasterControlResp::Status(master.call(|m| m.recovery_status()).await)
-        }
         MasterControlReq::PathDump { path } => {
             match master.call(move |m| m.path_snapshot(&path)).await {
                 Ok(snap) => MasterControlResp::PathDump(snap),
@@ -447,22 +429,13 @@ async fn accept_session(
     let reask_every = master
         .call(move |st| { st.arm_session_notifies(session_id, notify_actor); st.reask_interval() })
         .await;
-    let writer_master = master.clone();
     tokio::spawn(async move {
         while let Some(batch) = write_rx.recv().await {
-            if let Err(err) = write_priority(&mut send, &writer_master, peer).await {
-                let _ = write_err_tx.send(err);
-                return;
-            }
-            let large = batch.len() > OUTBOX_BACKPRESSURE;
             for msg in batch {
                 if let Err(err) = transport::write_frame(&mut send, &msg).await {
                     let _ = write_err_tx.send(err);
                     return;
                 }
-            }
-            if large {
-                writer_master.send(move |st| st.set_writable(peer, true));
             }
         }
     });
@@ -692,28 +665,12 @@ impl SessionDrive<'_> {
     }
 }
 
-async fn write_priority(send: &mut SendStream, master: &MasterHandle, peer: [u8; 32]) -> Result<(), TransportError> {
-    let Some(priority) = master.try_call(move |st| st.poll_priority(peer)).await else { return Ok(()) };
-    for msg in priority {
-        transport::write_frame(send, &msg).await?;
-    }
-    Ok(())
-}
-
 async fn flush_outbox(
     master: &MasterHandle,
     peer: [u8; 32],
     write_tx: &UnboundedSender<Vec<ProtocolMessage>>,
 ) -> anyhow::Result<()> {
-    let pending = master
-        .call(move |st| {
-            let pending = st.poll(peer);
-            if pending.len() > OUTBOX_BACKPRESSURE {
-                st.set_writable(peer, false);
-            }
-            pending
-        })
-        .await;
+    let pending = master.call(move |st| st.poll(peer)).await;
     enqueue_control(write_tx, pending)
 }
 
@@ -1070,6 +1027,8 @@ mod tests {
                         new: old_meta,
                         basis: None,
                         basis_meta: None,
+                        base_seq: None,
+                        authoritative: false,
                     },
                 )
             })
@@ -1108,6 +1067,8 @@ mod tests {
                         new: new_meta,
                         basis: None,
                         basis_meta: None,
+                        base_seq: None,
+                        authoritative: false,
                     },
                 )
             })
@@ -1306,6 +1267,8 @@ mod tests {
                     new: dir.clone(),
                     basis: None,
                     basis_meta: None,
+                    base_seq: None,
+                    authoritative: false,
                 },
             )
             .unwrap();
@@ -1322,6 +1285,8 @@ mod tests {
                     checkout_id: "src".into(),
                     path: p("/src/big"),
                     basis: file_node(&dir),
+                    base_seq: None,
+                    authoritative: false,
                 },
             )
             .unwrap();
@@ -1336,39 +1301,18 @@ mod tests {
         ));
         assert!(sandbox.central_root().join("src/big/leaf/f.txt").is_file());
 
-        // Recursive recovery delete isolates the subtree into trash before accept.
-        let started = master
-            .start_recovery(arborsync_core::master::StartRecoveryRequest {
-                prefix: p("/src"),
-                source_slave: "dev-alice".into(),
-                source_checkout: "src".into(),
-                token: Some("rec-trash-restart".into()),
-                replace: false,
-            })
-            .unwrap();
-        master
-            .handle(
-                ALICE,
-                ProtocolMessage::EpochReport {
-                    checkouts: Vec::new(),
-                    claims: vec![arborsync_core::recovery::RecoveryClaim {
-                        checkout_id: "src".into(),
-                        prefix: p("/src"),
-                        token: "rec-trash-restart".into(),
-                    }],
-                },
-            )
-            .unwrap();
+        // Authoritative recursive delete isolates the subtree into trash before accept.
         let MasterStep::ReclaimTrash { reply, trash } = master
             .step_session(
                 None,
                 ALICE,
-                ProtocolMessage::RecoveryDelete {
+                ProtocolMessage::Delete {
                     transfer_id: TransferId(3),
                     checkout_id: "src".into(),
                     path: p("/src/big"),
-                    epoch_id: started.view.epoch_id,
-                    recursive: true,
+                    basis: file_node(&dir),
+                    base_seq: None,
+                    authoritative: true,
                 },
             )
             .unwrap()

@@ -110,7 +110,6 @@ fn fetch_snapshot(
             match send_master_control(control_socket, &req, CONTROL_TIMEOUT) {
                 Ok(MasterControlResp::PathDump(snap)) => Some(snap),
                 Ok(MasterControlResp::Error(msg)) => anyhow::bail!("{msg}"),
-                Ok(other) => anyhow::bail!("unexpected master control response: {other:?}"),
                 Err(err) if err.is_offline() => None,
                 Err(err) => {
                     return Err(err).with_context(|| {
@@ -498,7 +497,6 @@ listen_addr = "0.0.0.0:4433"
                                 Err(err) => MasterControlResp::Error(err.to_string()),
                             }
                         }
-                        _ => MasterControlResp::Error("unsupported".into()),
                     }
                 }
             },

@@ -857,29 +857,14 @@ impl World {
             )));
         }
         self.stop_actor(Actor::Master)?;
-        // Roll back any prior StruckReload poisoning before running restore and booting master.
+        // Roll back any prior StruckReload poisoning before restoring central and booting master.
         write_mode(&self.master_toml, &self.master_toml_clean, 0o600)?;
-        let output = Command::new(&self.bin)
-            .args(["restore", "--config"])
-            .arg(&self.master_toml)
-            .arg("--source")
-            .arg(&source)
-            .arg("--prefix")
-            .arg("/src")
-            .current_dir(self.root.path())
-            .env("TMPDIR", &self.child_tmp)
-            .env_remove("ARBORSYNC_CONFIG")
-            .output()
-            .map_err(ioe)?;
-        if !output.status.success() {
-            return Ok(Boot::Failed(Finding::Protocol {
-                actor: "master".into(),
-                token: format!(
-                    "restore: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            }));
+        let dst = self.central_tree.clone();
+        if dst.exists() {
+            restore_dir_perms(&dst);
+            fs::remove_dir_all(&dst).map_err(ioe)?;
         }
+        copy_tree(&source, &dst)?;
         let addr = match self.boot_master()? {
             Ok(addr) => addr,
             Err(found) => return Ok(Boot::Failed(found)),

@@ -410,35 +410,6 @@ fn reopen_sees_committed_rows() {
 }
 
 #[test]
-fn applied_recovery_epochs_are_isolated_per_checkout_and_cleared_on_delete_checkout() {
-    use arborsync_core::recovery::{AppliedEpochRecord, EpochId};
-
-    let (_dir, store) = open_tmp();
-    let src = CheckoutId::new("src");
-    let bak = CheckoutId::new("bak");
-    let r1 = AppliedEpochRecord {
-        epoch_id: EpochId::random(),
-        seq: 1,
-    };
-    let r2 = AppliedEpochRecord {
-        epoch_id: EpochId::random(),
-        seq: 2,
-    };
-
-    store.put_applied_recovery(&src, &p("/src"), r1).unwrap();
-    assert_eq!(store.applied_recovery(&src, &p("/src")).unwrap(), Some(r1));
-    assert_eq!(store.applied_recovery(&bak, &p("/src")).unwrap(), None);
-
-    store.put_applied_recovery(&bak, &p("/src"), r2).unwrap();
-    assert_eq!(store.applied_recovery(&src, &p("/src")).unwrap(), Some(r1));
-    assert_eq!(store.applied_recovery(&bak, &p("/src")).unwrap(), Some(r2));
-
-    store.delete_checkout(&src).unwrap();
-    assert_eq!(store.applied_recovery(&src, &p("/src")).unwrap(), None);
-    assert_eq!(store.applied_recovery(&bak, &p("/src")).unwrap(), Some(r2));
-}
-
-#[test]
 fn read_txn_sees_consistent_snapshot_and_last_synced_row() {
     let (_dir, store) = open_tmp();
     let ck = CheckoutId::master();

@@ -14,7 +14,7 @@ use crate::path::{
     CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
 };
 use crate::protocol::ProtocolMessage;
-use crate::rules::{DirModeAction, TreeAuthority, WalkAction, decide_under};
+use crate::rules::{DirModeAction, WalkAction, decide_child};
 use crate::storage::CheckoutId;
 
 use super::outbound::{DirtyMode, LockKind};
@@ -186,34 +186,87 @@ impl Slave {
         }
     }
 
-    pub(super) fn on_subscribe_ack(&mut self) -> Result<Reply, SlaveError> {
+    pub(super) fn on_subscribe_ack(&mut self, master_seq: u64) -> Result<Reply, SlaveError> {
         self.subscribed = true;
         self.clear_all_inflight();
         self.invalidate_all_hashes();
         let ids = self.sorted_checkout_ids();
+        let mut out = Vec::new();
+        let mut live_ids = Vec::new();
+
         for id in &ids {
+            let (ck_id, synced_seq) = {
+                let ck = self.checkouts.get_mut(id).unwrap();
+                ck.known_master_seq = ck.known_master_seq.max(master_seq);
+                (ck.id.clone(), ck.synced_seq)
+            };
+            if self.safe_mode {
+                let ck = self.checkouts.get_mut(id).unwrap();
+                ck.plan_gate = super::PlanGate::Previewing {
+                    collected: Vec::new(),
+                    master_seq,
+                };
+                if master_seq > synced_seq {
+                    ck.changes_in_flight = true;
+                    out.push(ProtocolMessage::GetChanges {
+                        checkout_id: id.clone(),
+                        since_seq: synced_seq,
+                        limit: super::CHANGE_FEED_PAGE_SIZE,
+                    });
+                } else {
+                    let _ = self.finish_plan_gate(id, synced_seq, master_seq, false)?;
+                }
+                continue;
+            }
+            if let Some(saved) = self.store.saved_plan(&ck_id).map_err(SlaveError::index)? {
+                let ck = self.checkouts.get_mut(id).unwrap();
+                ck.plan_gate = super::PlanGate::VerifyingSaved {
+                    saved,
+                    collected: Vec::new(),
+                    master_seq,
+                };
+                if master_seq > synced_seq {
+                    ck.changes_in_flight = true;
+                    out.push(ProtocolMessage::GetChanges {
+                        checkout_id: id.clone(),
+                        since_seq: synced_seq,
+                        limit: super::CHANGE_FEED_PAGE_SIZE,
+                    });
+                } else if let super::SlaveStep::Reply(Reply::Send(msgs)) =
+                    self.finish_plan_gate(id, synced_seq, master_seq, false)?
+                {
+                    out.extend(msgs);
+                }
+                continue;
+            }
+            live_ids.push(id.clone());
+        }
+
+        for id in &live_ids {
             self.start_rescan(id)?;
         }
         let plan = self.step_crawl(STEP_BUDGET)?;
         self.pending_hash.extend(plan.hash);
-        let mut out = plan.send;
-        let still_rescanning: Vec<String> = ids
+        for id in &live_ids {
+            if let Some(ck) = self.checkouts.get_mut(id) {
+                if ck.known_master_seq > ck.synced_seq && !ck.changes_in_flight {
+                    ck.changes_in_flight = true;
+                    out.push(ProtocolMessage::GetChanges {
+                        checkout_id: id.clone(),
+                        since_seq: ck.synced_seq,
+                        limit: super::CHANGE_FEED_PAGE_SIZE,
+                    });
+                }
+            }
+        }
+        let still_rescanning: Vec<String> = live_ids
             .into_iter()
             .filter(|id| self.crawl.rescanning(id))
             .collect();
         if !still_rescanning.is_empty() {
-            let mut reports = self.root_reports_for(&still_rescanning)?;
-            reports.extend(out);
-            out = reports;
+            out.extend(self.root_reports_for(&still_rescanning)?);
         }
-        if self
-            .checkouts
-            .values()
-            .any(|ck| !ck.quarantined_prefixes.is_empty())
-        {
-            out.push(self.epoch_report());
-        }
-        out.extend(self.maybe_emit_convergence_reports()?);
+        out.extend(plan.send);
         Ok(Reply::Send(out))
     }
 
@@ -221,9 +274,7 @@ impl Slave {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let (ck, central) = self.checkout_id_central(id)?;
-            if !self.is_central_covered_by_recovery(id) {
-                out.push(self.root_report(id, &ck, &central)?);
-            }
+            out.push(self.root_report(id, &ck, &central)?);
         }
         Ok(out)
     }
@@ -249,10 +300,26 @@ impl Slave {
     ) -> Result<Reply, SlaveError> {
         let (_ck, central) = self.checkout_id_central(checkout_id)?;
         if matched {
-            return Ok(Reply::Send(Vec::new()));
-        }
-        if let Some(msgs) = self.handle_recovery_root_ack_mismatch(checkout_id, &path)? {
-            return Ok(Reply::Send(msgs));
+            let mut out = Vec::new();
+            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                if let Some(merkle_seq) = ck.pending_merkle_seq.take() {
+                    if merkle_seq > ck.synced_seq {
+                        ck.synced_seq = merkle_seq;
+                        self.store
+                            .set_synced_seq(&ck.id, merkle_seq)
+                            .map_err(SlaveError::index)?;
+                    }
+                }
+                if ck.known_master_seq > ck.synced_seq && !ck.changes_in_flight {
+                    ck.changes_in_flight = true;
+                    out.push(ProtocolMessage::GetChanges {
+                        checkout_id: checkout_id.into(),
+                        since_seq: ck.synced_seq,
+                        limit: super::CHANGE_FEED_PAGE_SIZE,
+                    });
+                }
+            }
+            return Ok(Reply::Send(out));
         }
         let path = if central.covers(&path) { path } else { central };
         Ok(Reply::Send(vec![dir_list_request(checkout_id, path)]))
@@ -267,7 +334,6 @@ impl Slave {
         more: bool,
     ) -> Result<Reply, SlaveError> {
         self.remove_pending_pull(&checkout_id, &path);
-        self.maybe_materialize_sealed_dir(&checkout_id, &path)?;
         let ck = self.checkout(&checkout_id)?.id.clone();
         let page_end = entries
             .last()
@@ -297,7 +363,7 @@ impl Slave {
         }
 
         self.crawl.push_page(DirListPage::from_merge(
-            checkout_id,
+            checkout_id.clone(),
             path,
             after,
             more,
@@ -306,16 +372,36 @@ impl Slave {
         ));
         let mut plan = self.step_crawl(STEP_BUDGET)?;
         self.pending_hash.extend(plan.hash);
-        plan.send.extend(self.maybe_emit_convergence_reports()?);
+        self.maybe_confirm_merkle_convergence(&checkout_id, &mut plan.send)?;
         Ok(Reply::Send(plan.send))
     }
 
-    pub(super) fn ensure_local_dir(
-        &mut self,
+    pub(super) fn maybe_confirm_merkle_convergence(
+        &self,
         checkout_id: &str,
-        path: &CanonicalPath,
+        out: &mut Vec<ProtocolMessage>,
     ) -> Result<(), SlaveError> {
-        self.ensure_local_dir_with_mode(checkout_id, path, 0o040755, index::LastSynced::Keep)
+        let Some(ck) = self.checkouts.get(checkout_id) else {
+            return Ok(());
+        };
+        if ck.pending_merkle_seq.is_none() || self.crawl_has_pages() {
+            return Ok(());
+        }
+        let has_pending_pull = self.pending_pulls.iter().any(|(id, _)| id == checkout_id);
+        let has_pending_bulk = self.pending.values().any(|e| e.checkout_id == checkout_id);
+        if has_pending_pull || has_pending_bulk {
+            return Ok(());
+        }
+        let already_in_out = out.iter().any(|m| match m {
+            ProtocolMessage::DirListRequest { checkout_id: id, .. }
+            | ProtocolMessage::SignatureRequest { checkout_id: id, .. }
+            | ProtocolMessage::RootReport { checkout_id: id, .. } => id == checkout_id,
+            _ => false,
+        });
+        if !already_in_out {
+            out.push(self.root_report(checkout_id, &ck.id, &ck.central)?);
+        }
+        Ok(())
     }
 
     pub(super) fn ensure_local_dir_with_mode(
@@ -358,9 +444,7 @@ impl Slave {
                         ),
                     });
                 }
-                if matches!(obs, apply::ObservedEntry::Unreadable)
-                    && !self.suppress_sidecar(checkout_id, path)
-                {
+                if matches!(obs, apply::ObservedEntry::Unreadable) {
                     return Err(self.unreadable_err(checkout_id, path)?);
                 }
 
@@ -607,9 +691,7 @@ impl Slave {
             self.write_indexes(&walk.ck, changes)?;
         }
         let checkout_id = walk.checkout_id;
-        let mut out = self.root_reports_for(std::slice::from_ref(&checkout_id))?;
-        out.extend(self.on_rescan_committed(&checkout_id)?);
-        Ok(out)
+        self.root_reports_for(std::slice::from_ref(&checkout_id))
     }
 
     fn step_dir_list(&mut self, budget: usize) -> Result<HashPlan, SlaveError> {
@@ -665,8 +747,6 @@ impl Slave {
         }
         if let Some(next) = next {
             plan.send.push(next);
-        } else if !self.crawl.has_pages() {
-            plan.send.extend(self.maybe_emit_convergence_reports()?);
         }
         Ok(plan)
     }
@@ -684,29 +764,17 @@ impl Slave {
         if is_reserved(&central, &child_path) {
             return Ok(HashPlan::default());
         }
-        let policy = self.path_policy(checkout_id, &child_path);
-        if policy.quarantined
-            || self
-                .outbound
-                .has_subtree_rename_or_delete(checkout_id, &child_path)
+        if self
+            .outbound
+            .has_subtree_rename_or_delete(checkout_id, &child_path)
         {
-            return Ok(HashPlan::default());
-        }
-        let authority = policy.tree_authority;
-        if policy.source_shielded && authority != TreeAuthority::PushSource {
             return Ok(HashPlan::default());
         }
         let last_synced = self.last_synced(checkout_id, &child_path)?;
         let local_meta = self.meta(checkout_id, &child_path)?;
         let local_file = local_meta.as_ref().map(file_node);
         let mut plan = HashPlan::default();
-        match decide_under(
-            authority,
-            slave_child,
-            master_child,
-            last_synced,
-            local_file,
-        ) {
+        match decide_child(slave_child, master_child, last_synced, local_file) {
             WalkAction::Matched => {}
             WalkAction::Recurse => plan.send.push(dir_list_request(checkout_id, child_path)),
             WalkAction::SyncDir { mode, recurse } => {
@@ -723,7 +791,6 @@ impl Slave {
                         }
                         let target = FileMetadata::directory(0, target_mode);
                         self.apply_meta(checkout_id, &child_path, &target)?;
-                        self.clear_convergence_cache(checkout_id);
                     }
                     DirModeAction::Announce => {
                         plan.append(self.dispatch_path(
@@ -731,21 +798,6 @@ impl Slave {
                             child_path.clone(),
                             DirtyMode::SINGLE_ENTRY,
                         )?);
-                    }
-                    DirModeAction::AuthoritativePush => {
-                        if let Some(epoch_id) = policy.active_source_epoch {
-                            if let Some(found) = local_meta {
-                                let transfer_id = self.alloc_transfer_id();
-                                self.note_recovery_op_started(checkout_id, transfer_id);
-                                plan.send.push(ProtocolMessage::RecoveryPush {
-                                    transfer_id,
-                                    checkout_id: checkout_id.into(),
-                                    epoch_id,
-                                    path: child_path.clone(),
-                                    new: found,
-                                });
-                            }
-                        }
                     }
                 }
                 if recurse {
@@ -762,9 +814,6 @@ impl Slave {
                 {
                     return Ok(plan);
                 }
-                if authority == TreeAuthority::Restore {
-                    self.sidecar_diverged(checkout_id, &child_path)?;
-                }
                 let master_dir_mode = master_child.and_then(DirChild::dir_mode);
                 let master_dir = master_dir_mode.is_some();
                 let slave_dir = matches!(slave_child, Some(DirChild::Directory { .. }));
@@ -778,7 +827,6 @@ impl Slave {
                         mode,
                         index::LastSynced::AdoptLeaf,
                     )?;
-                    self.clear_convergence_cache(checkout_id);
                 } else {
                     self.insert_pending_pull(checkout_id, child_path.clone());
                 }
@@ -811,28 +859,27 @@ impl Slave {
                 if meta::still_present(&host).map_err(SlaveError::io(&host))? {
                     plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
                 } else if let Some(basis) = last_synced {
-                    if self.outbound_mode(checkout_id, &child_path)
-                        == super::recovery::OutboundMode::Steady
+                    if self
+                        .outbound
+                        .is_blocked(checkout_id, &child_path, LockKind::Subtree)
                     {
-                        if self
-                            .outbound
-                            .is_blocked(checkout_id, &child_path, LockKind::Subtree)
-                        {
-                            self.outbound
-                                .mark_dirty(checkout_id, child_path, DirtyMode::CHANGED);
-                        } else {
-                            let transfer_id = self.alloc_transfer_id();
-                            let mut remaining = std::collections::HashMap::with_capacity(1);
-                            remaining.insert(transfer_id, child_path.clone());
-                            self.outbound
-                                .record_delete(checkout_id, child_path.clone(), remaining);
-                            plan.send.push(ProtocolMessage::Delete {
-                                transfer_id,
-                                checkout_id: checkout_id.into(),
-                                path: child_path,
-                                basis,
-                            });
-                        }
+                        self.outbound
+                            .mark_dirty(checkout_id, child_path, DirtyMode::CHANGED);
+                    } else {
+                        let transfer_id = self.alloc_transfer_id();
+                        let mut remaining = std::collections::HashMap::with_capacity(1);
+                        remaining.insert(transfer_id, child_path.clone());
+                        self.outbound
+                            .record_delete(checkout_id, child_path.clone(), remaining);
+                        let base_seq = self.last_synced_base_seq(checkout_id, &child_path)?;
+                        plan.send.push(ProtocolMessage::Delete {
+                            transfer_id,
+                            checkout_id: checkout_id.into(),
+                            path: child_path,
+                            basis,
+                            base_seq,
+                            authoritative: false,
+                        });
                     }
                 }
             }
@@ -847,110 +894,6 @@ impl Slave {
                     return Ok(plan);
                 }
                 self.drop_local(checkout_id, &child_path)?;
-                self.clear_convergence_cache(checkout_id);
-            }
-            WalkAction::AuthoritativePush => {
-                let Some(epoch_id) = policy.active_source_epoch else {
-                    return Ok(plan);
-                };
-                let host = self.host_for(checkout_id, &child_path)?;
-                match meta::inspect_for_hash(&host, local_meta.as_ref())
-                    .map_err(SlaveError::io(&host))?
-                {
-                    Inspected::Ready(found) => {
-                        if local_meta.as_ref() != Some(&found) {
-                            let ck = self.checkout(checkout_id)?.id.clone();
-                            self.index_ancestors(
-                                checkout_id,
-                                &child_path,
-                                index::LastSynced::Keep,
-                            )?;
-                            self.write_index(
-                                &ck,
-                                &child_path,
-                                Some(&found),
-                                index::LastSynced::Keep,
-                            )?;
-                        }
-                        if matches!(master_child, Some(DirChild::Directory { .. }))
-                            && !found.is_dir()
-                        {
-                            let del_id = self.alloc_transfer_id();
-                            self.note_recovery_op_started(checkout_id, del_id);
-                            plan.send.push(ProtocolMessage::RecoveryDelete {
-                                transfer_id: del_id,
-                                checkout_id: checkout_id.into(),
-                                epoch_id,
-                                path: child_path.clone(),
-                                recursive: true,
-                            });
-                        }
-                        let push_id = self.alloc_transfer_id();
-                        self.note_recovery_op_started(checkout_id, push_id);
-                        let is_dir = found.is_dir();
-                        plan.send.push(ProtocolMessage::RecoveryPush {
-                            transfer_id: push_id,
-                            checkout_id: checkout_id.into(),
-                            epoch_id,
-                            path: child_path.clone(),
-                            new: found,
-                        });
-                        if is_dir {
-                            plan.send.push(dir_list_request(checkout_id, child_path));
-                        }
-                    }
-                    Inspected::NeedHash(host) => {
-                        plan.append(self.enqueue_hash(crate::hashing::HashNeed {
-                            key: HashKey::Checkout {
-                                id: checkout_id.into(),
-                                path: child_path,
-                            },
-                            host,
-                            previous: local_meta,
-                            generation: 0,
-                        }));
-                    }
-                    Inspected::Absent => {
-                        if local_meta.is_some() {
-                            let ck = self.checkout(checkout_id)?.id.clone();
-                            self.write_index(&ck, &child_path, None, index::LastSynced::Keep)?;
-                        }
-                        if master_child.is_some() {
-                            let transfer_id = self.alloc_transfer_id();
-                            self.note_recovery_op_started(checkout_id, transfer_id);
-                            plan.send.push(ProtocolMessage::RecoveryDelete {
-                                transfer_id,
-                                checkout_id: checkout_id.into(),
-                                epoch_id,
-                                path: child_path,
-                                recursive: matches!(master_child, Some(DirChild::Directory { .. })),
-                            });
-                        }
-                    }
-                    Inspected::Skipped => {}
-                }
-            }
-            WalkAction::AuthoritativeDelete => {
-                let Some(epoch_id) = policy.active_source_epoch else {
-                    return Ok(plan);
-                };
-                if !policy.can_emit_recovery_delete {
-                    return Ok(plan);
-                }
-                let host = self.host_for(checkout_id, &child_path)?;
-                if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                    plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
-                } else {
-                    let transfer_id = self.alloc_transfer_id();
-                    self.note_recovery_op_started(checkout_id, transfer_id);
-                    plan.send.push(ProtocolMessage::RecoveryDelete {
-                        transfer_id,
-                        checkout_id: checkout_id.into(),
-                        epoch_id,
-                        path: child_path,
-                        recursive: matches!(master_child, Some(DirChild::Directory { .. })),
-                    });
-                }
             }
         }
         Ok(plan)

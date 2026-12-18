@@ -69,7 +69,7 @@ impl Master {
         peer: [u8; 32],
         header: BulkHeader,
     ) -> Result<ApplyBulkPlan, MasterError> {
-        let (session, checkout) =
+        let (_session, _checkout) =
             match self.check_session_path_failure(&peer, &header.checkout_id, &header.path, true) {
                 Ok(pair) => pair,
                 Err(failure) => {
@@ -85,18 +85,6 @@ impl Master {
             };
         let key = (peer, header.transfer_id);
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
-            if let Some(failure) =
-                self.check_steady_write_failure(&session.slave, &checkout, &[&header.path])
-            {
-                return Ok(ApplyBulkPlan::Done(Reply::Send(
-                    ProtocolMessage::transfer_failed(
-                        header.transfer_id,
-                        header.checkout_id,
-                        header.path,
-                        failure,
-                    ),
-                )));
-            }
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
                 header.transfer_id,
                 &header.checkout_id,
@@ -104,27 +92,12 @@ impl Master {
                 header.want_hash,
             )?));
         };
-        let reply_id = entry.extra.reply_id;
-        let authority = entry.extra.authority.clone();
         let entry_kind = entry.new.kind();
         let kind_changed = entry
             .extra
             .previous
             .as_ref()
             .is_some_and(|prev| prev.kind() != entry_kind);
-        if let Err(failure) =
-            self.recheck_authority_failure(&session.slave, &checkout, &header.path, &authority)
-        {
-            self.pending.remove(&key);
-            return Ok(ApplyBulkPlan::Done(Reply::Send(
-                ProtocolMessage::transfer_failed(
-                    reply_id,
-                    header.checkout_id,
-                    header.path,
-                    failure,
-                ),
-            )));
-        }
         let host = canonical_to_host(&self.central_root, &header.path);
         let job = ApplyBulkJob::prepare(
             key,
@@ -166,7 +139,7 @@ impl Master {
         };
         let key_peer = key.0;
         self.active_bulks.remove(&key);
-        let (session, checkout) =
+        let (_session, _checkout) =
             match self.check_session_path_failure(&peer, &checkout_id, &path, true) {
                 Ok(pair) => pair,
                 Err(failure) => {
@@ -206,19 +179,6 @@ impl Master {
         match self.pending.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
                 let reply_id = entry.extra.reply_id;
-                if let Err(failure) = self.recheck_authority_failure(
-                    &session.slave,
-                    &checkout,
-                    &entry.path,
-                    &entry.extra.authority,
-                ) {
-                    return Ok(Reply::Send(ProtocolMessage::transfer_failed(
-                        reply_id,
-                        entry.checkout_id,
-                        entry.path,
-                        failure,
-                    )));
-                }
                 if let Some(existing) = self.find_case_collision(&entry.path, None)? {
                     return Ok(Reply::Send(ProtocolMessage::transfer_failed(
                         reply_id,
@@ -232,28 +192,69 @@ impl Master {
                 let live = self.meta(&entry.path)?;
                 let mut target = entry.new.clone();
                 let mut meta_only = false;
-                if let WriteAuthority::SteadyCas { basis, basis_meta } = &entry.extra.authority {
-                    let (merged, needs_content) = match self.check_cas_merge(
-                        reply_id,
-                        &entry.checkout_id,
-                        &entry.path,
-                        live.as_ref(),
-                        *basis,
-                        basis_meta.as_ref(),
-                        &entry.extra.announced,
-                    )? {
-                        Ok(pair) => pair,
-                        Err(reject) => return Ok(Reply::Send(reject)),
+                if let WriteAuthority::SteadyCas {
+                    basis,
+                    basis_meta,
+                    base_seq,
+                } = &entry.extra.authority
+                {
+                    if live.as_ref() == Some(&entry.extra.announced) {
+                        let live_seq = self
+                            .store
+                            .entry_seq(&entry.path)
+                            .map_err(MasterError::index)?
+                            .unwrap_or(0);
+                        return Ok(Self::accept_announce_reply(
+                            reply_id,
+                            entry.checkout_id,
+                            entry.path,
+                            &entry.extra.announced,
+                            &entry.extra.announced,
+                            live_seq,
+                        ));
+                    }
+                    let seq_matched = base_seq.is_some()
+                        && live.is_some()
+                        && self
+                            .store
+                            .entry_seq(&entry.path)
+                            .map_err(MasterError::index)?
+                            == *base_seq;
+                    let (merged, needs_content) = if seq_matched {
+                        let same_content = live.as_ref().is_some_and(|l| {
+                            l.kind() == entry.extra.announced.kind()
+                                && l.content() == entry.extra.announced.content()
+                        });
+                        (entry.extra.announced.clone(), !same_content)
+                    } else {
+                        match self.check_cas_merge(
+                            reply_id,
+                            &entry.checkout_id,
+                            &entry.path,
+                            live.as_ref(),
+                            *basis,
+                            basis_meta.as_ref(),
+                            &entry.extra.announced,
+                        )? {
+                            Ok(pair) => pair,
+                            Err(reject) => return Ok(Reply::Send(reject)),
+                        }
                     };
                     target = merged;
                     if !needs_content {
                         if live.as_ref() == Some(&target) {
+                            let live_seq = self
+                                .store
+                                .entry_seq(&entry.path)
+                                .map_err(MasterError::index)?
+                                .unwrap_or(0);
                             return Ok(Self::accept_announce_reply(
                                 reply_id,
                                 entry.checkout_id,
                                 entry.path,
                                 &target,
                                 &entry.extra.announced,
+                                live_seq,
                             ));
                         }
                         meta_only = true;
@@ -279,19 +280,13 @@ impl Master {
                                 new: prepared,
                             }
                         }
-                        WriteAuthority::Recovery { .. } => apply::Mutation::ForceInstall(prepared),
+                        WriteAuthority::Authoritative => apply::Mutation::ForceInstall(prepared),
                     }
                 };
-                let wrote_intent =
-                    self.persist_recovery_intent_if_clean(&entry.extra.authority, &entry.path)?;
                 let committed =
                     match apply::mutate(&self.central_root, &entry.path, mutation, None)? {
                         apply::MutationResult::Applied(committed) => committed,
                         apply::MutationResult::Diverged(obs) => {
-                            self.clear_recovery_intent_if_clean(
-                                &entry.extra.authority,
-                                wrote_intent,
-                            )?;
                             return Ok(Reply::Send(ProtocolMessage::transfer_rejected(
                                 reply_id,
                                 entry.checkout_id,
@@ -300,22 +295,20 @@ impl Master {
                             )));
                         }
                     };
-                if let Err(err) = self.commit_applied_write(
-                    &entry.extra.origin,
-                    &entry.path,
-                    &target,
-                    live.as_ref(),
-                    &entry.extra.authority,
-                ) {
-                    committed.rollback();
-                    return Err(err);
-                }
+                let seq = match self.commit_applied_write(&entry.extra.origin, &entry.path, &target) {
+                    Ok(seq) => seq,
+                    Err(err) => {
+                        committed.rollback();
+                        return Err(err);
+                    }
+                };
                 Ok(Self::accept_announce_reply(
                     reply_id,
                     entry.checkout_id,
                     entry.path,
                     &target,
                     &entry.extra.announced,
+                    seq,
                 ))
             }
             FinishDecision::CheckLive {
@@ -350,11 +343,17 @@ impl Master {
         let host = canonical_to_host(&self.central_root, path);
         if apply::content_matches(&host, want_hash).map_err(MasterError::io(&host))? {
             let node = self.meta(path)?.as_ref().map(file_node);
-            return Ok(Reply::Send(ProtocolMessage::transfer_accepted(
+            let live_seq = self
+                .store
+                .entry_seq(path)
+                .map_err(MasterError::index)?
+                .unwrap_or(0);
+            return Ok(Reply::Send(ProtocolMessage::transfer_accepted_seq(
                 transfer_id,
                 checkout_id,
                 path.clone(),
                 node,
+                live_seq,
             )));
         }
         Ok(Reply::Send(ProtocolMessage::transfer_failed(

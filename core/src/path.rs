@@ -336,6 +336,11 @@ fn normalize_canonical(path: &str) -> Result<String, PathError> {
     Ok(out)
 }
 
+/// Two prefixes overlap when either covers the other.
+pub fn prefixes_overlap(a: &CanonicalPath, b: &CanonicalPath) -> bool {
+    a.covers(b) || b.covers(a)
+}
+
 /// Detect whether the filesystem containing `path` is case-insensitive.
 ///
 /// On macOS, calls `pathconf(_PC_CASE_SENSITIVE)` on the deepest existing

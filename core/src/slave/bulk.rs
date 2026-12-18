@@ -60,18 +60,6 @@ impl Slave {
             return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
         }
         let key = header.transfer_id;
-        if self.is_inbound_blocked(&header.checkout_id, &header.path) {
-            let matches_pending = self
-                .pending
-                .get(&key)
-                .is_some_and(|entry| {
-                    entry.checkout_id == header.checkout_id && entry.path == header.path
-                });
-            if matches_pending {
-                self.remove_pending_inbound(key);
-            }
-            return Ok(ApplyBulkPlan::Done(Reply::Send(Vec::new())));
-        }
         let Some(entry) = self.pending.matching_pending(&key, &header) else {
             return Ok(ApplyBulkPlan::Done(self.accept_if_live_matches(
                 header.transfer_id,
@@ -164,9 +152,6 @@ impl Slave {
         sidecar_policy: SidecarPolicy,
         verified: apply::VerifiedContent,
     ) -> Result<Reply, SlaveError> {
-        if self.is_inbound_blocked(checkout_id, &path) {
-            return Ok(Reply::Send(Vec::new()));
-        }
         self.install_to_checkout(
             checkout_id,
             &path,
@@ -176,8 +161,9 @@ impl Slave {
         )?;
         self.outbound
             .clear_dirty_for_path(checkout_id, &path, new.is_dir());
-        self.clear_convergence_cache(checkout_id);
-        Ok(Reply::Send(self.pump_and_report()?))
+        let mut out = self.pump_outbound_to_pending()?;
+        self.maybe_confirm_merkle_convergence(checkout_id, &mut out)?;
+        Ok(Reply::Send(out))
     }
 
     pub(super) fn on_signature_request(

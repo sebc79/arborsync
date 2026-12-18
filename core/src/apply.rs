@@ -110,18 +110,6 @@ impl DirSyncBatch {
             self.dirs.insert(dir.to_path_buf());
         }
     }
-
-    pub(crate) fn sync_all(&mut self) -> Result<(), ApplyError> {
-        for dir in std::mem::take(&mut self.dirs) {
-            match sync_dir(&dir, None) {
-                Ok(()) => {}
-                Err(ApplyError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
 }
 
 fn sync_dir(dir: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
@@ -2420,6 +2408,7 @@ pub(crate) fn mutate_force_rename(
     }))
 }
 
+#[allow(dead_code)]
 pub(crate) enum LiveSource<'a> {
     Bytes(&'a [u8]),
     Verified(VerifiedContent),

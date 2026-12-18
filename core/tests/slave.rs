@@ -398,7 +398,7 @@ fn local_file_rename_announces_rename_and_cas_accepts_advance_last_synced() {
     std::fs::rename(local.join("old.txt"), local.join("new.txt")).unwrap();
     let out = slave.note_local("src", LocalEvent::Renamed { from: p("/src/old.txt"), to: p("/src/new.txt") }).unwrap();
     let id = match &out[..] {
-        [ProtocolMessage::Rename { transfer_id, checkout_id, from, to, from_basis, to_new }]
+        [ProtocolMessage::Rename { transfer_id, checkout_id, from, to, from_basis, to_new, .. }]
             if checkout_id == "src" && from == &p("/src/old.txt") && to == &p("/src/new.txt")
                 && *from_basis == node && to_new.content_hash() == hash_bytes(b"moved") =>
         {

@@ -25,6 +25,8 @@ fn ask_alice_for_bytes(master: &mut TestMaster) {
                 new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
                 basis: None,
                 basis_meta: None,
+                base_seq: None,
+                authoritative: false,
             },
         )
         .unwrap()
@@ -101,6 +103,8 @@ fn file_announce_cas_accept_is_busy_then_idle() {
                 new: FileMetadata::file(hello.len() as u64, MTIME, 0o100644, hash),
                 basis: None,
                 basis_meta: None,
+                base_seq: None,
+                authoritative: false,
             },
         )
         .unwrap()
@@ -146,6 +150,8 @@ fn stale_basis_file_announce_records_cas_reject() {
                 new: previous,
                 basis: None,
                 basis_meta: None,
+                base_seq: None,
+                authoritative: false,
             },
         )
         .unwrap();
@@ -166,6 +172,8 @@ fn stale_basis_file_announce_records_cas_reject() {
                     ContentHash::from_bytes([2; 32]),
                 ))),
                 basis_meta: None,
+                base_seq: None,
+                authoritative: false,
             },
         )
         .unwrap()
@@ -213,7 +221,7 @@ fn unflushed_fanout_is_stuck() {
 }
 
 #[test]
-fn unwritable_outbox_retains_queued_frames_without_dropping() {
+fn coalesced_change_notification_reports_single_outbox_entry() {
     let sandbox = SyncSandbox::new();
     let mut master = two_slave_master(&sandbox, MemoryContent::new());
     master
@@ -227,15 +235,13 @@ fn unwritable_outbox_retains_queued_frames_without_dropping() {
     master
         .note_local(LocalEvent::Changed(p("/src/hello.txt")))
         .unwrap();
-    master.set_writable(ALICE, false);
 
     let status = master.take_status();
     assert_eq!(status.queues.outbox, 1);
-    assert!(!status.queues.writable);
     assert_eq!(status.queues.fanout_dropped, 0);
     let line = status.lines(5)[0].clone();
-    assert!(line.contains("outbox=1 writable=false fanout_dropped=0"), "{line}");
-    assert!(line.contains("health=busy"), "{line}");
+    assert!(line.contains("outbox=1"), "{line}");
+    assert!(line.contains("health=stuck"), "{line}");
 }
 
 #[test]
@@ -335,6 +341,8 @@ fn slave_waiting_on_master_bytes_reports_pending_and_stuck() {
             new: FileMetadata::file(body.len() as u64, MTIME, 0o100644, hash_bytes(body)),
             basis: None,
             basis_meta: None,
+            base_seq: None,
+            authoritative: false,
         })
         .unwrap()
     {

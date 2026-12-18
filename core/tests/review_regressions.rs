@@ -92,6 +92,7 @@ fn missing_hash_does_not_cancel_another_checkout() {
         checkout_id: "src".into(),
         path: p(P),
         outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+        master_seq: 0,
     }));
     // Confirm stray Error strings cannot cross-cancel unrelated checkouts.
     a.send(ProtocolMessage::error("missing_hash", P));
@@ -120,6 +121,7 @@ fn keep_live_unblocks_next_local_edit() {
         checkout_id: "src".into(),
         path: p(P),
         outcome: TransferOutcome::Failed(TransferFailure::KeepLive),
+        master_seq: 0,
     }));
 
     fs::write(&f, b"new").unwrap();
@@ -367,554 +369,77 @@ fn directory_metadata_echo_is_silent_and_immediate_chmod_announces() {
     m.note_local(LocalEvent::Metadata(p(dir_path))).unwrap();
     assert!(m.poll(BACKUP).is_empty(), "unmodified master dir echo must be silent");
 
+    let seq0 = m.master_seq().unwrap();
     let master_host = s.central_root().join("src/d");
     fs::set_permissions(&master_host, fs::Permissions::from_mode(0o700)).unwrap();
     m.note_local(LocalEvent::Metadata(p(dir_path))).unwrap();
-    match &m.poll(BACKUP)[..] {
-        [ProtocolMessage::FileAnnounce { path, new, .. }] => {
-            assert_eq!(path, &p(dir_path));
-            assert!(new.is_dir());
-            assert_eq!(new.mode() & 0o7777, 0o700);
+    assert!(matches!(
+        &m.poll(BACKUP)[..],
+        [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq > seq0
+    ));
+    let seq1 = match m
+        .handle(
+            BACKUP,
+            ProtocolMessage::GetChanges {
+                checkout_id: "bak".into(),
+                since_seq: seq0,
+                limit: 32,
+            },
+        )
+        .unwrap()
+    {
+        arborsync_core::master::Reply::Send(ProtocolMessage::ChangesResponse {
+            entries,
+            next_seq,
+            ..
+        }) => {
+            assert!(entries.iter().any(|e| {
+                e.path == p(dir_path)
+                    && matches!(
+                        &e.kind,
+                        arborsync_core::protocol::ChangeKind::Present(meta)
+                            if meta.is_dir() && (meta.mode() & 0o7777) == 0o700
+                    )
+            }));
+            next_seq
         }
-        other => panic!("expected dir FileAnnounce on master Metadata, got {other:?}"),
-    }
+        other => panic!("expected ChangesResponse on master Metadata, got {other:?}"),
+    };
     m.note_local(LocalEvent::Metadata(p(dir_path))).unwrap();
     m.note_local(LocalEvent::Changed(p(dir_path))).unwrap();
     assert!(m.poll(BACKUP).is_empty());
 
     fs::set_permissions(&master_host, fs::Permissions::from_mode(0o750)).unwrap();
     m.note_local(LocalEvent::Changed(p(dir_path))).unwrap();
-    match &m.poll(BACKUP)[..] {
-        [ProtocolMessage::FileAnnounce { path, new, .. }] => {
-            assert_eq!(path, &p(dir_path));
-            assert!(new.is_dir());
-            assert_eq!(new.mode() & 0o7777, 0o750);
+    assert!(matches!(
+        &m.poll(BACKUP)[..],
+        [ProtocolMessage::ChangesAvailable { master_seq }] if *master_seq > seq1
+    ));
+    match m
+        .handle(
+            BACKUP,
+            ProtocolMessage::GetChanges {
+                checkout_id: "bak".into(),
+                since_seq: seq1,
+                limit: 32,
+            },
+        )
+        .unwrap()
+    {
+        arborsync_core::master::Reply::Send(ProtocolMessage::ChangesResponse {
+            entries, ..
+        }) => {
+            assert!(entries.iter().any(|e| {
+                e.path == p(dir_path)
+                    && matches!(
+                        &e.kind,
+                        arborsync_core::protocol::ChangeKind::Present(meta)
+                            if meta.is_dir() && (meta.mode() & 0o7777) == 0o750
+                    )
+            }));
         }
-        other => panic!("expected dir FileAnnounce on master Changed, got {other:?}"),
+        other => panic!("expected ChangesResponse on master Changed, got {other:?}"),
     }
-}
-
-fn open_persistent_master(
-    s: &SyncSandbox,
-    cfg_path: &std::path::Path,
-) -> (arborsync_core::RedbStorage, TestMaster) {
-    let store = arborsync_core::RedbStorage::open(&s.master_db()).unwrap();
-    let master = arborsync_core::master::Master::open(
-        arborsync_core::LoadedMaster::load(cfg_path).unwrap(),
-        store.clone(),
-    )
-    .unwrap();
-    (store, TestMaster::new(master, MemoryContent::new()))
-}
-
-fn two_slave_master_config(s: &SyncSandbox) -> std::path::PathBuf {
-    s.write_master_config(vec![
-        arborsync_core::config::SlaveAcl {
-            id: "dev-alice".into(),
-            public_keys: vec![arborsync_core::format_hex_key(&ALICE)],
-            allowed_prefixes: vec!["/src".into()],
-        },
-        arborsync_core::config::SlaveAcl {
-            id: "backup-1".into(),
-            public_keys: vec![arborsync_core::format_hex_key(&BACKUP)],
-            allowed_prefixes: vec!["/".into()],
-        },
-    ])
-}
-
-#[test]
-fn recovery_write_intent_blocks_clean_abort_and_resolves_on_reopen() {
-    use arborsync_core::master::{
-        RecoveryControlError, StartRecoveryRequest, abort_recovery_offline,
-    };
-    use arborsync_core::recovery::{
-        AbortPolicy, MasterRecoveryMark, RecoveryWriteIntent,
-    };
-    use arborsync_core::storage::{CheckoutId, RedbStorage};
-
-    let s = SyncSandbox::new();
-    let cfg_path = two_slave_master_config(&s);
-
-    let epoch_id = {
-        let (store, mut m) = open_persistent_master(&s, &cfg_path);
-        m.sub_alice();
-        m.seed_file(ALICE, "src", "/src/keep.txt", b"v1");
-
-        let started = m
-            .start_recovery(StartRecoveryRequest {
-                prefix: p("/src"),
-                source_slave: "dev-alice".into(),
-                source_checkout: "src".into(),
-                token: Some("rec-crash001".into()),
-                replace: false,
-            })
-            .unwrap();
-        assert_eq!(started.view.writes_applied, 0);
-        let epoch_id = started.view.epoch_id;
-        assert_eq!(store.recovery_intent(&p("/src")).unwrap(), None);
-
-        // Simulate a crash between persisting the durable write intent +
-        // mutating central disk and committing the redb index transaction.
-        let intent = RecoveryWriteIntent {
-            epoch_id,
-            path: p("/src/keep.txt"),
-        };
-        store.put_recovery_intent(&p("/src"), &intent).unwrap();
-        fs::write(s.central_root().join("src/keep.txt"), b"v2-crashed").unwrap();
-        epoch_id
-    };
-
-    // Offline CleanOnly abort MUST refuse because the durable write intent exists.
-    {
-        let offline_store = RedbStorage::open_existing(&s.master_db()).unwrap();
-        let err = abort_recovery_offline(&offline_store, &p("/src"), AbortPolicy::CleanOnly)
-            .expect_err("offline CleanOnly abort must fail while write intent exists");
-        assert!(
-            matches!(
-                err,
-                RecoveryControlError::PartialAbortNeedsPolicy { ref prefix, writes }
-                    if prefix == "/src" && writes >= 1
-            ),
-            "unexpected offline abort error: {err:?}"
-        );
-        assert_eq!(
-            offline_store.recovery_intent(&p("/src")).unwrap(),
-            Some(RecoveryWriteIntent {
-                epoch_id,
-                path: p("/src/keep.txt"),
-            })
-        );
-    }
-
-    // Reopening Master resolves the intent against disk atomically before rescan().
-    let (store, mut m) = open_persistent_master(&s, &cfg_path);
-    assert_eq!(store.recovery_intent(&p("/src")).unwrap(), None);
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-
-    let indexed = m
-        .meta(&p("/src/keep.txt"))
-        .unwrap()
-        .expect("resolved file must remain indexed");
-    assert_eq!(indexed.content_hash(), hash_bytes(b"v2-crashed"));
-    assert_eq!(
-        store
-            .get_meta(&CheckoutId::master(), &p("/src/keep.txt"))
-            .unwrap()
-            .unwrap()
-            .content_hash(),
-        hash_bytes(b"v2-crashed")
-    );
-
-    let status = m.recovery_status();
-    assert_eq!(status.len(), 1);
-    assert!(status[0].writes_applied >= 1);
-    assert!(matches!(
-        store.recovery_mark(&p("/src")).unwrap(),
-        Some(MasterRecoveryMark::Recovering {
-            writes_applied,
-            epoch_id: persisted_epoch,
-            ..
-        }) if persisted_epoch == epoch_id && writes_applied >= 1
-    ));
-
-    // Online CleanOnly abort MUST STILL refuse because writes_applied >= 1.
-    let online_err = m
-        .abort_recovery(&p("/src"), AbortPolicy::CleanOnly)
-        .expect_err("online CleanOnly abort must still fail after startup intent resolution");
-    assert!(
-        matches!(
-            online_err,
-            RecoveryControlError::PartialAbortNeedsPolicy { ref prefix, writes }
-                if prefix == "/src" && writes >= 1
-        ),
-        "unexpected online abort error: {online_err:?}"
-    );
-
-    // SealPartial succeeds cleanly and seals the partial recovery.
-    let sealed_msg = m
-        .abort_recovery(&p("/src"), AbortPolicy::SealPartial)
-        .unwrap();
-    assert!(sealed_msg.contains("sealed partial recovery"), "{sealed_msg}");
-    assert!(matches!(
-        store.recovery_mark(&p("/src")).unwrap(),
-        Some(MasterRecoveryMark::Sealed(s)) if s.epoch_id == epoch_id
-    ));
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-}
-
-#[test]
-fn recovery_delete_intent_blocks_clean_abort_and_resolves_on_reopen() {
-    use arborsync_core::master::{
-        RecoveryControlError, StartRecoveryRequest, abort_recovery_offline,
-    };
-    use arborsync_core::recovery::{
-        AbortPolicy, EpochId, MasterRecoveryMark, RecoveryWriteIntent,
-    };
-    use arborsync_core::storage::{CheckoutId, RedbStorage};
-
-    let s = SyncSandbox::new();
-    let cfg_path = two_slave_master_config(&s);
-
-    let epoch_id = {
-        let (store, mut m) = open_persistent_master(&s, &cfg_path);
-        m.sub_alice();
-        m.seed_file(ALICE, "src", "/src/gone.txt", b"v1");
-
-        let started = m
-            .start_recovery(StartRecoveryRequest {
-                prefix: p("/src"),
-                source_slave: "dev-alice".into(),
-                source_checkout: "src".into(),
-                token: Some("rec-crashdel".into()),
-                replace: false,
-            })
-            .unwrap();
-        assert_eq!(started.view.writes_applied, 0);
-        let epoch_id = started.view.epoch_id;
-
-        // Simulate crash after persisting intent and unlinking file, before DB commit.
-        store
-            .put_recovery_intent(
-                &p("/src"),
-                &RecoveryWriteIntent {
-                    epoch_id,
-                    path: p("/src/gone.txt"),
-                },
-            )
-            .unwrap();
-        // Also plant a stale intent for a non-recovering prefix to verify cleanup.
-        store
-            .put_recovery_intent(
-                &p("/stale"),
-                &RecoveryWriteIntent {
-                    epoch_id: EpochId::random(),
-                    path: p("/stale/orphan.txt"),
-                },
-            )
-            .unwrap();
-        fs::remove_file(s.central_root().join("src/gone.txt")).unwrap();
-        epoch_id
-    };
-
-    // Offline CleanOnly abort refuses while delete intent is present.
-    {
-        let offline_store = RedbStorage::open_existing(&s.master_db()).unwrap();
-        let err = abort_recovery_offline(&offline_store, &p("/src"), AbortPolicy::CleanOnly)
-            .expect_err("offline CleanOnly abort must fail while delete intent exists");
-        assert!(matches!(
-            err,
-            RecoveryControlError::PartialAbortNeedsPolicy { ref prefix, writes }
-                if prefix == "/src" && writes >= 1
-        ));
-    }
-
-    // Reopening Master drops the deleted path from the index, bumps writes_applied >= 1,
-    // and clears both the resolved intent and the stale intent.
-    let (store, mut m) = open_persistent_master(&s, &cfg_path);
-    assert_eq!(store.recovery_intent(&p("/src")).unwrap(), None);
-    assert_eq!(store.recovery_intent(&p("/stale")).unwrap(), None);
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-    assert_eq!(m.meta(&p("/src/gone.txt")).unwrap(), None);
-    assert_eq!(
-        store
-            .get_meta(&CheckoutId::master(), &p("/src/gone.txt"))
-            .unwrap(),
-        None
-    );
-
-    let status = m.recovery_status();
-    assert_eq!(status.len(), 1);
-    assert!(status[0].writes_applied >= 1);
-    assert!(matches!(
-        store.recovery_mark(&p("/src")).unwrap(),
-        Some(MasterRecoveryMark::Recovering {
-            writes_applied,
-            epoch_id: persisted_epoch,
-            ..
-        }) if persisted_epoch == epoch_id && writes_applied >= 1
-    ));
-
-    let online_err = m
-        .abort_recovery(&p("/src"), AbortPolicy::CleanOnly)
-        .expect_err("online CleanOnly abort must fail after delete intent resolution");
-    assert!(matches!(
-        online_err,
-        RecoveryControlError::PartialAbortNeedsPolicy { ref prefix, writes }
-            if prefix == "/src" && writes >= 1
-    ));
-}
-
-#[test]
-fn recovery_commits_update_index_and_writes_atomically_and_diverged_delete_allows_clean_abort() {
-    use arborsync_core::master::{RecoveryControlError, Reply as MasterReply, StartRecoveryRequest};
-    use arborsync_core::protocol::TransferId;
-    use arborsync_core::recovery::{AbortPolicy, MasterRecoveryMark, RecoveryClaim};
-    use arborsync_core::storage::CheckoutId;
-
-    let s = SyncSandbox::new();
-    let cfg_path = two_slave_master_config(&s);
-    let (store, mut m) = open_persistent_master(&s, &cfg_path);
-    m.sub_both();
-    m.seed_dir(ALICE, "src", "/src/nonempty");
-    m.seed_file(ALICE, "src", "/src/nonempty/child.txt", b"child");
-    m.seed_dir(ALICE, "src", "/src/unindexed_dir");
-    let _ = m.poll(ALICE);
-    let _ = m.poll(BACKUP);
-
-    // Recovery 1: non-recursive RecoveryDelete hitting DirNotEmpty (both on disk
-    // with an unindexed child and via indexed children) must NOT block CleanOnly abort.
-    let token1 = "rec-clean001".to_string();
-    let started1 = m
-        .start_recovery(StartRecoveryRequest {
-            prefix: p("/src"),
-            source_slave: "dev-alice".into(),
-            source_checkout: "src".into(),
-            token: Some(token1.clone()),
-            replace: false,
-        })
-        .unwrap();
-    let epoch1 = started1.view.epoch_id;
-    let _ = m
-        .handle(
-            ALICE,
-            ProtocolMessage::EpochReport {
-                checkouts: vec![],
-                claims: vec![RecoveryClaim {
-                    checkout_id: "src".into(),
-                    prefix: p("/src"),
-                    token: token1,
-                }],
-            },
-        )
-        .unwrap();
-    let _ = m.poll(BACKUP);
-
-    // Plant an unindexed child AFTER survey_prefix_for_recovery so on_delete reaches
-    // apply::mutate (writing the durable intent) and hits Diverged(NonEmptyDir).
-    fs::write(
-        s.central_root().join("src/unindexed_dir/stray.txt"),
-        b"stray",
-    )
-    .unwrap();
-    match m
-        .handle(
-            ALICE,
-            ProtocolMessage::RecoveryDelete {
-                transfer_id: TransferId(10),
-                checkout_id: "src".into(),
-                epoch_id: epoch1,
-                path: p("/src/unindexed_dir"),
-                recursive: false,
-            },
-        )
-        .unwrap()
-    {
-        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Failed(TransferFailure::DirNotEmpty),
-            ..
-        })) => {}
-        other => panic!("expected DirNotEmpty for unindexed child, got {other:?}"),
-    }
-    assert!(
-        store.list_recovery_intents().unwrap().is_empty(),
-        "diverged delete must clear durable intent"
-    );
-    assert_eq!(m.recovery_status()[0].writes_applied, 0);
-    assert!(m.poll(BACKUP).is_empty(), "failed delete must not fan out");
-
-    // Non-recursive delete on a dir with indexed children also leaves writes_applied == 0.
-    match m
-        .handle(
-            ALICE,
-            ProtocolMessage::RecoveryDelete {
-                transfer_id: TransferId(11),
-                checkout_id: "src".into(),
-                epoch_id: epoch1,
-                path: p("/src/nonempty"),
-                recursive: false,
-            },
-        )
-        .unwrap()
-    {
-        MasterReply::Send(ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Failed(TransferFailure::DirNotEmpty),
-            ..
-        })) => {}
-        other => panic!("expected DirNotEmpty for indexed child, got {other:?}"),
-    }
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-    assert_eq!(m.recovery_status()[0].writes_applied, 0);
-
-    // CleanOnly abort MUST succeed because nothing modified central disk.
-    m.abort_recovery(&p("/src"), AbortPolicy::CleanOnly)
-        .expect("CleanOnly abort must succeed after diverged DirNotEmpty deletes");
-    assert_eq!(store.recovery_mark(&p("/src")).unwrap(), None);
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-
-    // Recovery 2: file push, dir push, and recursive delete each update index +
-    // writes_applied in redb atomically, clear intents, and publish fan-out.
-    let token2 = "rec-atomic02".to_string();
-    let started2 = m
-        .start_recovery(StartRecoveryRequest {
-            prefix: p("/src"),
-            source_slave: "dev-alice".into(),
-            source_checkout: "src".into(),
-            token: Some(token2.clone()),
-            replace: false,
-        })
-        .unwrap();
-    let epoch2 = started2.view.epoch_id;
-    let _ = m
-        .handle(
-            ALICE,
-            ProtocolMessage::EpochReport {
-                checkouts: vec![],
-                claims: vec![RecoveryClaim {
-                    checkout_id: "src".into(),
-                    prefix: p("/src"),
-                    token: token2,
-                }],
-            },
-        )
-        .unwrap();
-    let _ = m.poll(BACKUP);
-
-    // 1. File push (with a missing ancestor directory `/src/new_sub`).
-    m.offer(b"pushed-bytes");
-    m.expect_cas_accept(
-        ALICE,
-        ProtocolMessage::RecoveryPush {
-            transfer_id: TransferId(20),
-            checkout_id: "src".into(),
-            epoch_id: epoch2,
-            path: p("/src/new_sub/pushed.txt"),
-            new: file_meta(b"pushed-bytes"),
-        },
-    );
-    assert_eq!(
-        fs::read(s.central_root().join("src/new_sub/pushed.txt")).unwrap(),
-        b"pushed-bytes"
-    );
-    assert!(
-        store
-            .get_meta(&CheckoutId::master(), &p("/src/new_sub"))
-            .unwrap()
-            .is_some_and(|meta| meta.is_dir()),
-        "missing ancestor must be indexed in the same transaction"
-    );
-    assert_eq!(
-        store
-            .get_meta(&CheckoutId::master(), &p("/src/new_sub/pushed.txt"))
-            .unwrap()
-            .unwrap()
-            .content_hash(),
-        hash_bytes(b"pushed-bytes")
-    );
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-    assert_eq!(m.recovery_status()[0].writes_applied, 1);
-    assert!(matches!(
-        store.recovery_mark(&p("/src")).unwrap(),
-        Some(MasterRecoveryMark::Recovering {
-            writes_applied: 1,
-            ..
-        })
-    ));
-    let fanout1 = m.poll(BACKUP);
-    assert!(
-        fanout1.iter().any(|msg| matches!(
-            msg,
-            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/new_sub/pushed.txt")
-        )),
-        "expected post-commit fan-out for pushed file, got {fanout1:?}"
-    );
-
-    // 2. Directory push.
-    m.expect_cas_accept(
-        ALICE,
-        ProtocolMessage::RecoveryPush {
-            transfer_id: TransferId(21),
-            checkout_id: "src".into(),
-            epoch_id: epoch2,
-            path: p("/src/pushed_dir"),
-            new: dir_meta(),
-        },
-    );
-    assert!(s.central_root().join("src/pushed_dir").is_dir());
-    assert!(
-        store
-            .get_meta(&CheckoutId::master(), &p("/src/pushed_dir"))
-            .unwrap()
-            .is_some_and(|meta| meta.is_dir())
-    );
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-    assert_eq!(m.recovery_status()[0].writes_applied, 2);
-    assert!(matches!(
-        store.recovery_mark(&p("/src")).unwrap(),
-        Some(MasterRecoveryMark::Recovering {
-            writes_applied: 2,
-            ..
-        })
-    ));
-    let fanout2 = m.poll(BACKUP);
-    assert!(
-        fanout2.iter().any(|msg| matches!(
-            msg,
-            ProtocolMessage::FileAnnounce { path, new, .. }
-                if path == &p("/src/pushed_dir") && new.is_dir()
-        )),
-        "expected post-commit fan-out for pushed dir, got {fanout2:?}"
-    );
-
-    // 3. Recursive delete.
-    m.expect_cas_accept(
-        ALICE,
-        ProtocolMessage::RecoveryDelete {
-            transfer_id: TransferId(22),
-            checkout_id: "src".into(),
-            epoch_id: epoch2,
-            path: p("/src/nonempty"),
-            recursive: true,
-        },
-    );
-    assert!(!s.central_root().join("src/nonempty").exists());
-    assert_eq!(
-        store
-            .get_meta(&CheckoutId::master(), &p("/src/nonempty"))
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        store
-            .get_meta(&CheckoutId::master(), &p("/src/nonempty/child.txt"))
-            .unwrap(),
-        None
-    );
-    assert!(store.list_recovery_intents().unwrap().is_empty());
-    assert_eq!(m.recovery_status()[0].writes_applied, 3);
-    assert!(matches!(
-        store.recovery_mark(&p("/src")).unwrap(),
-        Some(MasterRecoveryMark::Recovering {
-            writes_applied: 3,
-            ..
-        })
-    ));
-    let fanout3 = m.poll(BACKUP);
-    assert!(
-        fanout3.iter().any(|msg| matches!(
-            msg,
-            ProtocolMessage::Delete { path, .. } if path == &p("/src/nonempty")
-        )),
-        "expected post-commit fan-out for recursive delete, got {fanout3:?}"
-    );
-
-    let err = m
-        .abort_recovery(&p("/src"), AbortPolicy::CleanOnly)
-        .expect_err("CleanOnly abort must fail after 3 recovery writes");
-    assert!(matches!(
-        err,
-        RecoveryControlError::PartialAbortNeedsPolicy { ref prefix, writes: 3 }
-            if prefix == "/src"
-    ));
 }
 
 #[test]
@@ -1047,6 +572,7 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
         checkout_id: "src".into(),
         path: p("/src/locked.txt"),
         outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
+        master_seq: 0,
     }));
     assert!(
         unblocked.is_empty(),
@@ -1316,6 +842,8 @@ fn check_mode(mode: u32) {
                 new: file_meta_at(body, MTIME, mode),
                 basis: None,
                 basis_meta: None,
+                base_seq: None,
+                authoritative: false,
             })
             .unwrap(),
         )
@@ -1373,6 +901,8 @@ fn raw_non_canonical_wire_announcements_normalize_all_entry_kinds_across_rescan(
             new: canonical.clone(),
             basis: None,
             basis_meta: None,
+            base_seq: None,
+            authoritative: false,
         })
         .unwrap();
         let canonical_bytes = bincode::serde::encode_to_vec(canonical, cfg).unwrap();

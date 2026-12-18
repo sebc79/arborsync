@@ -336,11 +336,11 @@ struct StatBatchDone {
     result: Result<Vec<RescanStated>, String>,
 }
 
-pub fn run(config: Option<PathBuf>) -> anyhow::Result<()> {
-    daemon::run_tokio(run_async(config))
+pub fn run(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<()> {
+    daemon::run_tokio(run_async(config, safe_mode))
 }
 
-async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
+async fn run_async(config: Option<PathBuf>, safe_mode: bool) -> anyhow::Result<()> {
     let config_path = config.unwrap_or_else(daemon::default_slave_config_path);
     let cfg = LoadedSlave::load(&config_path)
         .with_context(|| format!("load {}", config_path.display()))?;
@@ -349,7 +349,10 @@ async fn run_async(config: Option<PathBuf>) -> anyhow::Result<()> {
     let store = crate::open_db(cfg.db_path(), "cache")?;
 
     let mut shutdown = crate::Shutdown::install();
-    let (slave, _actor_thread) = Actor::spawn("slave-actor", Slave::open(cfg, store)?);
+    let (slave, _actor_thread) = Actor::spawn(
+        "slave-actor",
+        Slave::open_with_mode(cfg, store, safe_mode)?,
+    );
     let control_out: ControlOutboundSlot = Arc::new(Mutex::new(None));
     let (socket, mode, workers, workers_spec, transport, slave_id, watched) = slave
         .call(|s| {
@@ -434,30 +437,14 @@ async fn handle_slave_control(
 ) -> SlaveControlResp {
     let (resp, msgs) = slave
         .call(move |s| match req {
-            SlaveControlReq::ArmPush { checkout_id, prefix, token } => {
-                match s.arm_source_recovery(&checkout_id, prefix, token) {
-                    Ok((sr, msgs)) => (SlaveControlResp::Armed(sr), msgs),
-                    Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
-                }
-            }
-            SlaveControlReq::CancelPush { checkout_id } => {
-                match s.cancel_source_recovery(&checkout_id) {
-                    Ok((had, msgs)) => (SlaveControlResp::Cancelled(had), msgs),
-                    Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
-                }
-            }
-            SlaveControlReq::AdoptCentral { checkout_id, prefix, sidecar } => {
-                match s.adopt_central(&checkout_id, prefix, sidecar) {
-                    Ok((count, msgs)) => (SlaveControlResp::Adopted(count), msgs),
-                    Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
-                }
-            }
-            SlaveControlReq::RecoveryStatus => (SlaveControlResp::Status(s.recovery_status()), Vec::new()),
             SlaveControlReq::PathDump { checkout_id, path } => {
                 match s.path_snapshot(&checkout_id, &path) {
                     Ok(snap) => (SlaveControlResp::PathDump(snap), Vec::new()),
                     Err(err) => (SlaveControlResp::Error(err.to_string()), Vec::new()),
                 }
+            }
+            SlaveControlReq::GetPlan { checkout_id } => {
+                (SlaveControlResp::PlanResp(s.plans(checkout_id.as_deref())), Vec::new())
             }
         })
         .await;
@@ -520,16 +507,13 @@ async fn connect_and_open(
     slave: &SlaveHandle,
     shutdown: &mut crate::Shutdown,
 ) -> anyhow::Result<Option<OpenedSession>> {
-    let (addr_text, kind, pins, subscribe, epoch_report, status_every) = slave
+    let (addr_text, kind, pins, subscribe, status_every) = slave
         .call(|s| {
-            let report = s.epoch_report();
-            s.note_outbound(&report);
             (
                 s.master_addr().to_string(),
                 s.transport(),
                 s.pins_master().to_vec(),
                 s.subscribe(),
-                report,
                 s.status_interval_seconds(),
             )
         })
@@ -560,11 +544,9 @@ async fn connect_and_open(
             opened.map_err(|_| anyhow::anyhow!("open control stream timed out"))??
         }
     };
-    for (label, frame) in [("Subscribe", &subscribe), ("EpochReport", &epoch_report)] {
-        tokio::time::timeout_at(deadline, transport::write_frame(&mut send, frame))
-            .await
-            .map_err(|_| anyhow::anyhow!("write {label} timed out"))??;
-    }
+    tokio::time::timeout_at(deadline, transport::write_frame(&mut send, &subscribe))
+        .await
+        .map_err(|_| anyhow::anyhow!("write Subscribe timed out"))??;
     Ok(Some(OpenedSession { addr_text, status_every, peer, conn_guard, send, recv, deadline }))
 }
 
@@ -617,15 +599,10 @@ async fn session(
             }
         };
         let is_ack = matches!(frame, ProtocolMessage::SubscribeAck { .. });
-        let is_reject = matches!(frame, ProtocolMessage::SubscribeReject { .. });
         outbound.ingest(slave, &conn, frame).await?;
         if is_ack {
             backoff.reset();
             break;
-        }
-        if is_reject {
-            let report = slave.call(|s| { let r = s.epoch_report(); s.note_outbound(&r); r }).await;
-            outbound.enqueue(vec![report])?;
         }
     }
 
@@ -667,6 +644,17 @@ async fn session(
                     backoff.reset();
                 }
                 outbound.ingest(slave, &conn, msg).await?;
+                if slave.call(|s| s.is_safe_mode() && s.safe_plans_ready()).await {
+                    let plans = slave.call(|s| s.plans(None)).await;
+                    for plan in plans {
+                        print!("{}", plan.format_report());
+                    }
+                    conn_guard.reason = b"safe-plan-done";
+                    conn.close(b"safe-plan-done");
+                    endpoint.close(b"safe-plan-done");
+                    let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
+                    return Ok(SessionExit::Shutdown);
+                }
             }
             incoming = transport::accept_bulk_with_permit(&conn, &inbound_bulk_sem) => {
                 let (recv, permit) = incoming?;
@@ -933,15 +921,8 @@ async fn apply_live_slave_reload(
     }
     if plan.resubscribe {
         log::info!("resubscribe after reload");
-        let (subscribe, report) = slave
-            .call(|s| {
-                let rep = s.epoch_report();
-                s.note_outbound(&rep);
-                (s.subscribe(), rep)
-            })
-            .await;
+        let subscribe = slave.call(|s| s.subscribe()).await;
         daemon::send_control(urgent_tx, subscribe)?;
-        daemon::send_control(urgent_tx, report)?;
     }
     Ok(plan.resubscribe)
 }
@@ -1070,10 +1051,7 @@ impl Outbound {
         for msg in msgs {
             let tx = if matches!(
                 msg,
-                ProtocolMessage::SignatureRequest { .. }
-                    | ProtocolMessage::TransferResult(_)
-                    | ProtocolMessage::EpochReport { .. }
-                    | ProtocolMessage::RecoveryRootReport { .. }
+                ProtocolMessage::SignatureRequest { .. } | ProtocolMessage::TransferResult(_)
             ) {
                 &self.urgent_tx
             } else {

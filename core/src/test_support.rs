@@ -23,7 +23,6 @@ use crate::protocol::{
     BulkEncoding, BulkHeader, CheckoutAck, CheckoutRef, ProtocolMessage, TransferFailure,
     TransferId, TransferOutcome, TransferResult,
 };
-use crate::recovery::{EpochId, RecoveryEntry, WireRecoveryKind};
 use crate::slave::{Reply as SlaveReply, RescanStat, Slave, SlaveError};
 use crate::storage::RedbStorage;
 use crate::tune::TuneSpec;
@@ -821,9 +820,7 @@ pub fn msg_transfer_id(msg: &ProtocolMessage) -> TransferId {
         ProtocolMessage::FileAnnounce { transfer_id, .. }
         | ProtocolMessage::Delete { transfer_id, .. }
         | ProtocolMessage::Rename { transfer_id, .. }
-        | ProtocolMessage::SignatureRequest { transfer_id, .. }
-        | ProtocolMessage::RecoveryPush { transfer_id, .. }
-        | ProtocolMessage::RecoveryDelete { transfer_id, .. } => *transfer_id,
+        | ProtocolMessage::SignatureRequest { transfer_id, .. } => *transfer_id,
         ProtocolMessage::TransferResult(res) => res.id,
         other => panic!("message has no TransferId: {other:?}"),
     }
@@ -842,6 +839,8 @@ pub fn announce(
         new,
         basis,
         basis_meta: None,
+        base_seq: None,
+        authoritative: false,
     }
 }
 
@@ -851,6 +850,8 @@ pub fn delete_msg(ck: &str, path: &str, basis: FileNode) -> ProtocolMessage {
         checkout_id: ck.into(),
         path: p(path),
         basis,
+        base_seq: None,
+        authoritative: false,
     }
 }
 
@@ -868,6 +869,7 @@ pub fn rename_msg(
         to: p(to),
         from_basis,
         to_new,
+        base_seq: None,
     }
 }
 
@@ -1010,24 +1012,12 @@ pub fn subscribe_ack(checkouts: &[(&str, &str, SubtreeRoot)]) -> ProtocolMessage
                 master_root: *master_root,
             })
             .collect(),
+        master_seq: 0,
     }
 }
 
 pub fn subscribe_ack_empty(ck: &str, central: &str) -> ProtocolMessage {
     subscribe_ack(&[(ck, central, empty_dir_node().into())])
-}
-
-pub fn sealed_epoch(prefix: &str, epoch_id: EpochId, seq: u64) -> ProtocolMessage {
-    ProtocolMessage::RecoveryState {
-        entries: vec![RecoveryEntry {
-            prefix: p(prefix),
-            epoch_id,
-            seq,
-            kind: WireRecoveryKind::Sealed {
-                sealed_root: Some(empty_dir_node().into()),
-            },
-        }],
-    }
 }
 
 pub fn dir_file(entry: &str, meta: &FileMetadata) -> DirChild {

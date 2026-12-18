@@ -4,13 +4,10 @@ use crate::hash::{ContentHash, FileNode, SubtreeRoot};
 use crate::merkle::DirChild;
 use crate::meta::FileMetadata;
 use crate::path::{CanonicalPath, EntryName};
-use crate::recovery::{
-    CheckoutEpochReport, ClearedEpoch, EpochId, RecoveryClaim, RecoveryEntry,
-};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Protocol identifier label (transport sessions negotiate per-transport TLS ALPN).
-pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v3";
+pub const PROTOCOL_PREAMBLE: &[u8] = b"arborsync-v4";
 /// Maximum control frame (header + bincode body). Larger → disconnect.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;
 pub const MAX_DIR_LIST_PAYLOAD: usize = MAX_CONTROL_FRAME / 4;
@@ -112,8 +109,6 @@ pub enum TransferFailure {
     UnknownTransfer,
     Wiping,
     DirNotEmpty,
-    RecoveryInProgress,
-    EpochUnapplied,
     InvalidRename,
     InvalidRoot,
     OutsideCentral,
@@ -133,8 +128,6 @@ impl TransferFailure {
             Self::UnknownTransfer => "unknown_transfer",
             Self::Wiping => "wiping",
             Self::DirNotEmpty => "dir_not_empty",
-            Self::RecoveryInProgress => "recovery_in_progress",
-            Self::EpochUnapplied => "epoch_unapplied",
             Self::InvalidRename => "invalid_rename",
             Self::InvalidRoot => "invalid_root",
             Self::OutsideCentral => "outside_central",
@@ -155,8 +148,6 @@ impl TransferFailure {
             Self::UnknownTransfer => "unknown_transfer".into(),
             Self::Wiping => "wiping".into(),
             Self::DirNotEmpty => "dir_not_empty".into(),
-            Self::RecoveryInProgress => "recovery_in_progress".into(),
-            Self::EpochUnapplied => "epoch_unapplied".into(),
             Self::InvalidRename => "invalid_rename".into(),
             Self::InvalidRoot => "cannot delete or replace root /".into(),
             Self::OutsideCentral => "path is not under the subscribed central".into(),
@@ -184,6 +175,21 @@ pub struct TransferResult {
     pub checkout_id: String,
     pub path: CanonicalPath,
     pub outcome: TransferOutcome,
+    #[serde(default)]
+    pub master_seq: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Present(FileMetadata),
+    Deleted,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub path: CanonicalPath,
+    pub seq: u64,
+    pub kind: ChangeKind,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -204,6 +210,8 @@ pub enum ProtocolMessage {
     },
     SubscribeAck {
         checkouts: Vec<CheckoutAck>,
+        #[serde(default)]
+        master_seq: u64,
     },
     SubscribeReject {
         reason: String,
@@ -239,12 +247,20 @@ pub enum ProtocolMessage {
         new: FileMetadata,
         basis: Option<FileNode>,
         basis_meta: Option<FileMetadata>,
+        #[serde(default)]
+        base_seq: Option<u64>,
+        #[serde(default)]
+        authoritative: bool,
     },
     Delete {
         transfer_id: TransferId,
         checkout_id: String,
         path: CanonicalPath,
         basis: FileNode,
+        #[serde(default)]
+        base_seq: Option<u64>,
+        #[serde(default)]
+        authoritative: bool,
     },
     Rename {
         transfer_id: TransferId,
@@ -253,6 +269,8 @@ pub enum ProtocolMessage {
         to: CanonicalPath,
         from_basis: FileNode,
         to_new: FileMetadata,
+        #[serde(default)]
+        base_seq: Option<u64>,
     },
     TransferResult(TransferResult),
     SignatureRequest {
@@ -269,43 +287,26 @@ pub enum ProtocolMessage {
     Disconnect {
         reason: String,
     },
-    /// Master -> Slave: active recoveries, sealed epochs, or aborts.
-    RecoveryState {
-        entries: Vec<RecoveryEntry>,
+    /// Master -> Slave: lightweight coalesced wake-up indicating master `seq`
+    /// advanced under at least one of the slave's subscribed prefixes.
+    ChangesAvailable {
+        master_seq: u64,
     },
-    /// Slave -> Master: applied epoch inventory and any armed recovery-source claims.
-    EpochReport {
-        checkouts: Vec<CheckoutEpochReport>,
-        claims: Vec<RecoveryClaim>,
-    },
-    /// Authoritative slave -> Master: create or force-replace a path under an active recovery.
-    RecoveryPush {
-        transfer_id: TransferId,
+    /// Slave -> Master: pull next page of changes under `checkout_id`'s prefix
+    /// with `seq > since_seq`.
+    GetChanges {
         checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        new: FileMetadata,
+        since_seq: u64,
+        limit: u32,
     },
-    /// Authoritative slave -> Master: force-delete a path (optionally recursively) under recovery.
-    RecoveryDelete {
-        transfer_id: TransferId,
+    /// Master -> Slave: page of changes since `since_seq` (or `truncated: true`
+    /// if `since_seq` is older than master's tombstone retention horizon).
+    ChangesResponse {
         checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        recursive: bool,
-    },
-    /// Slave -> Master: exact subtree root + existence + rescan completion for recovery/epoch checks.
-    RecoveryRootReport {
-        checkout_id: String,
-        epoch_id: EpochId,
-        path: CanonicalPath,
-        root: Option<SubtreeRoot>,
-        rescan_complete: bool,
-    },
-    /// Master -> Slave: explicit server confirmation that listed sealed epochs are cleared.
-    EpochCleared {
-        checkout_id: String,
-        epochs: Vec<ClearedEpoch>,
+        entries: Vec<ChangeEntry>,
+        next_seq: u64,
+        master_seq: u64,
+        truncated: bool,
     },
 }
 
@@ -323,11 +324,22 @@ impl ProtocolMessage {
         path: CanonicalPath,
         file_node: Option<FileNode>,
     ) -> Self {
+        Self::transfer_accepted_seq(id, checkout_id, path, file_node, 0)
+    }
+
+    pub fn transfer_accepted_seq(
+        id: TransferId,
+        checkout_id: impl Into<String>,
+        path: CanonicalPath,
+        file_node: Option<FileNode>,
+        master_seq: u64,
+    ) -> Self {
         Self::TransferResult(TransferResult {
             id,
             checkout_id: checkout_id.into(),
             path,
             outcome: TransferOutcome::Accepted(file_node),
+            master_seq,
         })
     }
 
@@ -342,6 +354,7 @@ impl ProtocolMessage {
             checkout_id: checkout_id.into(),
             path,
             outcome: TransferOutcome::Rejected(current),
+            master_seq: 0,
         })
     }
 
@@ -356,6 +369,7 @@ impl ProtocolMessage {
             checkout_id: checkout_id.into(),
             path,
             outcome: TransferOutcome::Failed(failure),
+            master_seq: 0,
         })
     }
 }

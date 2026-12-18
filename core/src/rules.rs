@@ -306,8 +306,6 @@ pub enum DirModeAction {
     /// Slave changed the directory mode locally while master stayed at
     /// `last_synced`: announce the local directory mode via CAS.
     Announce,
-    /// Authoritative push source pushes its local directory metadata.
-    AuthoritativePush,
 }
 
 /// Action taken for one child name while merging a local directory against a
@@ -328,68 +326,8 @@ pub enum WalkAction {
     AnnounceCas,
     /// Master still has the entry at `last_synced`, while the slave deleted it locally.
     AnnounceDelete,
-    /// Drop the local entry (master deleted it while slave was unchanged, or restore epoch).
+    /// Drop the local entry (master deleted it while slave was unchanged).
     DropLocal,
-    /// Authoritative source slave pushes its version (create or force-replace on master).
-    AuthoritativePush,
-    /// Authoritative source slave instructs master to delete a master-only path.
-    AuthoritativeDelete,
-}
-
-/// Authority regime governing a reconciliation walk at a given path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TreeAuthority {
-    Steady,
-    Restore,
-    /// Authoritative slave recovery source: refuses central changes and pushes its own state.
-    PushSource,
-}
-
-/// Decide the reconciliation action for a child entry under `authority`.
-pub fn decide_under(
-    authority: TreeAuthority,
-    slave: Option<&DirChild>,
-    master: Option<&DirChild>,
-    last_synced: Option<FileNode>,
-    local_node: Option<FileNode>,
-) -> WalkAction {
-    match authority {
-        TreeAuthority::Steady => decide_child(slave, master, last_synced, local_node),
-        TreeAuthority::Restore => match (child_key(slave), child_key(master)) {
-            (Some(_), None) => WalkAction::DropLocal,
-            (Some((EntryKind::Dir, lmode, lh)), Some((EntryKind::Dir, rmode, rh))) => {
-                if lmode != rmode {
-                    WalkAction::SyncDir {
-                        mode: DirModeAction::Pull(rmode),
-                        recurse: lh != rh,
-                    }
-                } else if lh != rh {
-                    WalkAction::Recurse
-                } else {
-                    WalkAction::Matched
-                }
-            }
-            (Some(l), Some(r)) if l != r => WalkAction::Pull,
-            (None, Some(_)) => WalkAction::Pull,
-            _ => decide_child(slave, master, last_synced, local_node),
-        },
-        TreeAuthority::PushSource => match (child_key(slave), child_key(master)) {
-            (None, None) => WalkAction::Matched,
-            (Some(l), Some(r)) if l == r => WalkAction::Matched,
-            (Some((EntryKind::Dir, lmode, lh)), Some((EntryKind::Dir, rmode, rh))) => {
-                if lmode != rmode {
-                    WalkAction::SyncDir {
-                        mode: DirModeAction::AuthoritativePush,
-                        recurse: lh != rh,
-                    }
-                } else {
-                    WalkAction::Recurse
-                }
-            }
-            (Some(_), None) | (Some(_), Some(_)) => WalkAction::AuthoritativePush,
-            (None, Some(_)) => WalkAction::AuthoritativeDelete,
-        },
-    }
 }
 
 /// Decide the steady-state reconciliation action for a single child entry.

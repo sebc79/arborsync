@@ -13,9 +13,7 @@ use tokio::net::UnixListener;
 use crate::hash::{ContentHash, DirNode, FileNode};
 use crate::meta::FileMetadata;
 use crate::path::CanonicalPath;
-use crate::recovery::{
-    AbortPolicy, MasterRecoveryView, SlaveCheckoutRecoveryView, SourceRecovery,
-};
+use crate::plan::SyncPlan;
 use crate::storage::{CheckoutId, RedbStorage, RedbStoreError};
 
 const CONTROL_MAGIC: &[u8; 4] = b"asc1";
@@ -78,18 +76,6 @@ impl PathIndexSnapshot {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MasterControlReq {
-    StartRecovery {
-        prefix: CanonicalPath,
-        source_slave: String,
-        source_checkout: String,
-        token: Option<String>,
-        replace: bool,
-    },
-    AbortRecovery {
-        prefix: CanonicalPath,
-        policy: AbortPolicy,
-    },
-    RecoveryStatus,
     PathDump {
         path: CanonicalPath,
     },
@@ -97,45 +83,25 @@ pub enum MasterControlReq {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MasterControlResp {
-    Started {
-        view: MasterRecoveryView,
-        source_already_armed: bool,
-    },
-    Aborted(String),
-    Status(Vec<MasterRecoveryView>),
     PathDump(PathIndexSnapshot),
     Error(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SlaveControlReq {
-    ArmPush {
-        checkout_id: String,
-        prefix: Option<CanonicalPath>,
-        token: Option<String>,
-    },
-    CancelPush {
-        checkout_id: String,
-    },
-    AdoptCentral {
-        checkout_id: String,
-        prefix: Option<CanonicalPath>,
-        sidecar: bool,
-    },
-    RecoveryStatus,
     PathDump {
         checkout_id: String,
         path: CanonicalPath,
+    },
+    GetPlan {
+        checkout_id: Option<String>,
     },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SlaveControlResp {
-    Armed(SourceRecovery),
-    Cancelled(bool),
-    Adopted(usize),
-    Status(Vec<SlaveCheckoutRecoveryView>),
     PathDump(PathIndexSnapshot),
+    PlanResp(Vec<SyncPlan>),
     Error(String),
 }
 

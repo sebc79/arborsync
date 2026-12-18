@@ -10,8 +10,8 @@ use arborsync_core::protocol::{
 use arborsync_core::test_support::{name, p};
 
 #[test]
-fn preamble_is_ascii_arborsync_v3() {
-    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v3");
+fn preamble_is_ascii_arborsync_v4() {
+    assert_eq!(PROTOCOL_PREAMBLE, b"arborsync-v4");
 }
 
 #[test]
@@ -47,6 +47,8 @@ fn file_announce_round_trips_through_the_frame() {
         new: FileMetadata::file(3, 0, 0o100644, ContentHash::from_bytes([9; 32])),
         basis: None,
         basis_meta: None,
+        base_seq: None,
+        authoritative: false,
     };
     let frame = encode_control(&msg).unwrap();
     let (decoded, _) = decode_control(&frame).unwrap();
@@ -61,6 +63,7 @@ fn transfer_result_variants_round_trip_through_the_frame() {
             checkout_id: "src".into(),
             path: p("/src/a.txt"),
             outcome: TransferOutcome::Accepted(Some(FileNode::from_bytes([4; 32]))),
+            master_seq: 1,
         }),
         ProtocolMessage::TransferResult(TransferResult {
             id: TransferId(2),
@@ -72,12 +75,14 @@ fn transfer_result_variants_round_trip_through_the_frame() {
                 0o100644,
                 ContentHash::from_bytes([5; 32]),
             ))),
+            master_seq: 0,
         }),
         ProtocolMessage::TransferResult(TransferResult {
             id: TransferId(3),
             checkout_id: "src".into(),
             path: p("/src/c.txt"),
             outcome: TransferOutcome::Failed(TransferFailure::SizeMismatch { got: 4, want: 8 }),
+            master_seq: 0,
         }),
     ];
     for msg in cases {
@@ -237,7 +242,7 @@ fn wire_paths_and_names_are_parsed_not_trusted() {
 }
 
 #[test]
-fn envelope_version_constant_is_three() {
+fn envelope_version_constant_is_four() {
     let env = Envelope {
         version: PROTOCOL_VERSION,
         msg: ProtocolMessage::Error {
@@ -245,7 +250,7 @@ fn envelope_version_constant_is_three() {
             message: "y".into(),
         },
     };
-    assert_eq!(env.version, 3);
+    assert_eq!(env.version, 4);
 }
 
 #[test]
@@ -286,7 +291,7 @@ fn decode_accepts_a_tight_control_frame() {
 #[test]
 fn decode_rejects_unsupported_envelope_version() {
     let env = Envelope {
-        version: 4,
+        version: 5,
         msg: ProtocolMessage::Disconnect { reason: "x".into() },
     };
     let payload = bincode::serde::encode_to_vec(&env, bincode::config::standard()).unwrap();
@@ -294,20 +299,20 @@ fn decode_rejects_unsupported_envelope_version() {
     frame.extend_from_slice(&payload);
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(4)
+        FrameError::UnsupportedVersion(5)
     );
 }
 
 #[test]
-fn decode_rejects_unknown_v4_variant_as_unsupported_version() {
-    let mut payload = bincode::serde::encode_to_vec(4u16, bincode::config::standard()).unwrap();
-    payload.extend(bincode::serde::encode_to_vec(15u32, bincode::config::standard()).unwrap());
+fn decode_rejects_unknown_v5_variant_as_unsupported_version() {
+    let mut payload = bincode::serde::encode_to_vec(5u16, bincode::config::standard()).unwrap();
+    payload.extend(bincode::serde::encode_to_vec(25u32, bincode::config::standard()).unwrap());
     let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
 
     assert_eq!(
         decode_control(&frame).unwrap_err(),
-        FrameError::UnsupportedVersion(4)
+        FrameError::UnsupportedVersion(5)
     );
 }
 

@@ -134,7 +134,6 @@ pub struct MasterStatus {
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
-    pub recovery: Option<String>,
     pub slaves: Vec<SlavePeerStatus>,
 }
 
@@ -145,7 +144,6 @@ pub struct SlaveStatus {
     pub flow: Flow,
     pub queues: Queues,
     pub last_error: Option<LastError>,
-    pub recovery: Option<String>,
 }
 
 pub fn classify(flow: &Flow, queues: &Queues, error_count: u64) -> Health {
@@ -321,7 +319,6 @@ impl StatusLedger {
             flow,
             queues,
             last_error,
-            recovery: None,
             slaves,
         }
     }
@@ -335,7 +332,6 @@ impl StatusLedger {
             flow,
             queues,
             last_error,
-            recovery: None,
         }
     }
 
@@ -355,15 +351,12 @@ impl StatusLedger {
 
 impl MasterStatus {
     pub fn lines(&self, period_secs: u64) -> Vec<String> {
-        let mut header = format!(
+        let header = format!(
             "status {period_secs}s health={} connected={} {}",
             self.health.as_str(),
             self.connected,
             status_tail(&self.flow, &self.queues, true, &self.last_error),
         );
-        if let Some(recovery) = &self.recovery {
-            let _ = write!(header, " recovery={recovery}");
-        }
         let mut out = vec![header];
         for slave in &self.slaves {
             out.push(format!(
@@ -381,16 +374,12 @@ impl MasterStatus {
 
 impl SlaveStatus {
     pub fn line(&self, period_secs: u64) -> String {
-        let mut s = format!(
+        format!(
             "status {period_secs}s health={} connected={} {}",
             self.health.as_str(),
             self.connected,
             status_tail(&self.flow, &self.queues, false, &self.last_error),
-        );
-        if let Some(recovery) = &self.recovery {
-            let _ = write!(s, " recovery={recovery}");
-        }
-        s
+        )
     }
 }
 
@@ -459,9 +448,7 @@ fn note_kind(flow: &mut Flow, msg: &ProtocolMessage) {
             TransferOutcome::Rejected(_) => flow.cas_reject += 1,
             TransferOutcome::Failed(_) => {}
         },
-        ProtocolMessage::RootReport { .. }
-        | ProtocolMessage::RootAck { .. }
-        | ProtocolMessage::RecoveryRootReport { .. } => flow.root += 1,
+        ProtocolMessage::RootReport { .. } | ProtocolMessage::RootAck { .. } => flow.root += 1,
         ProtocolMessage::DirListRequest { .. } | ProtocolMessage::DirListResponse { .. } => {
             flow.dir_list += 1
         }
