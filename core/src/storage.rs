@@ -71,6 +71,7 @@ const SLAVE_EPOCHS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("slave_
 const APPLIED_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("applied_recovery");
 const SOURCE_RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("source_recovery");
 const RECOVERY_INTENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("recovery_intents");
+const FSEVENTS_CURSORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("fsevents_cursors");
 
 const RECOVERY_SEQ_KEY: &[u8] = b"\0next_seq";
 
@@ -155,6 +156,7 @@ impl RedbStorage {
             APPLIED_RECOVERY,
             SOURCE_RECOVERY,
             RECOVERY_INTENTS,
+            FSEVENTS_CURSORS,
         ] {
             txn.open_table(table)?;
         }
@@ -164,6 +166,48 @@ impl RedbStorage {
 
     pub fn begin_read(&self) -> Result<RedbReadTxn, RedbStoreError> {
         Ok(RedbReadTxn::new(self.db.begin_read()?))
+    }
+
+    pub fn get_fsevents_cursor(&self, ck: &CheckoutId) -> Result<Option<u64>, RedbStoreError> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(FSEVENTS_CURSORS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let Some(guard) = table.get(ck.as_str().as_bytes())? else {
+            return Ok(None);
+        };
+        let bytes = guard.value();
+        let arr: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| RedbStoreError::Bincode("fsevents cursor is not 8 bytes".into()))?;
+        Ok(Some(u64::from_le_bytes(arr)))
+    }
+
+    pub fn set_fsevents_cursor(
+        &self,
+        ck: &CheckoutId,
+        event_id: u64,
+    ) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(FSEVENTS_CURSORS)?;
+            let bytes = event_id.to_le_bytes();
+            table.insert(ck.as_str().as_bytes(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_fsevents_cursor(&self, ck: &CheckoutId) -> Result<(), RedbStoreError> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(FSEVENTS_CURSORS)?;
+            table.remove(ck.as_str().as_bytes())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     pub fn get_meta(
@@ -1963,5 +2007,18 @@ mod prefix_keys {
             })
         ));
         assert_eq!(store.recovery_intent(&src).unwrap(), None);
+    }
+
+    #[test]
+    fn fsevents_cursor_round_trips_and_clears() {
+        let store = RedbStorage::in_memory().unwrap();
+        let ck = CheckoutId::new("src");
+        assert_eq!(store.get_fsevents_cursor(&ck).unwrap(), None);
+        store.set_fsevents_cursor(&ck, 42_000_123).unwrap();
+        assert_eq!(store.get_fsevents_cursor(&ck).unwrap(), Some(42_000_123));
+        store.set_fsevents_cursor(&ck, 42_000_999).unwrap();
+        assert_eq!(store.get_fsevents_cursor(&ck).unwrap(), Some(42_000_999));
+        store.clear_fsevents_cursor(&ck).unwrap();
+        assert_eq!(store.get_fsevents_cursor(&ck).unwrap(), None);
     }
 }

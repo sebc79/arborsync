@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::hash::SubtreeRoot;
 use crate::index;
@@ -30,20 +30,22 @@ impl Master {
         }
 
         let mut live: HashMap<CheckoutName, CanonicalPath> = HashMap::new();
+        let mut case_insensitive: HashSet<CheckoutName> = HashSet::new();
         let mut denied = Vec::new();
         for checkout in &checkouts {
             if !acl.allows_central(&checkout.central) {
                 denied.push(checkout.central.clone());
                 continue;
             }
-            if live
-                .insert(CheckoutName::new(&checkout.id), checkout.central.clone())
-                .is_some()
-            {
+            let ck_name = CheckoutName::new(&checkout.id);
+            if live.insert(ck_name.clone(), checkout.central.clone()).is_some() {
                 return Ok(Reply::Send(reject_all(
                     &checkouts,
                     &format!("duplicate checkout id {}", checkout.id),
                 )));
+            }
+            if checkout.case_insensitive {
+                case_insensitive.insert(ck_name);
             }
         }
         if !denied.is_empty() {
@@ -56,9 +58,14 @@ impl Master {
         let slave = SlaveId::new(slave_id);
         self.recovery.on_slave_disconnected(&slave);
         let notifies = session_id.and_then(|id| self.pending_notifies.remove(&id));
-        let installed = self
-            .roster
-            .install(peer, slave.clone(), live.clone(), session_id, notifies);
+        let installed = self.roster.install(
+            peer,
+            slave.clone(),
+            live.clone(),
+            &case_insensitive,
+            session_id,
+            notifies,
+        );
         self.drop_pending(peer);
         if let Some(displaced) = installed.displaced_peer {
             self.drop_pending(displaced);

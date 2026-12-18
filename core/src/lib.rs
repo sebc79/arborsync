@@ -5,6 +5,7 @@ mod apply;
 mod bulk_tracker;
 mod crawl;
 mod index;
+mod unicode;
 
 pub mod config;
 pub mod control;
@@ -45,7 +46,8 @@ pub use meta::{
 };
 pub use path::{
     CanonicalPath, EntryName, PathError, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
-    is_reserved_root_entry, local_to_canonical, strip_central,
+    find_on_disk_case_collision, fold_case_nfc, is_case_insensitive_path, is_reserved_root_entry,
+    local_to_canonical, normalize_nfc, resolve_disk_spelling, strip_central,
 };
 pub use storage::{
     CheckoutId, LastSyncedRow, RedbReadTxn, RedbStorage, RedbWriteBatch, RedbWriteTxn,

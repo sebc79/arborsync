@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::hash::ContentHash;
+pub use crate::unicode::{fold_case_nfc, normalize_nfc};
 
 /// Reserved directory at a checkout root and at `central_root`.
 pub const RESERVED_TMP: &str = ".arborsync-tmp";
@@ -159,6 +161,13 @@ impl EntryName {
         {
             return Err(PathError::BadEntryName(value.into()));
         }
+        let normalized = normalize_nfc(value);
+        if normalized.as_ref() != value {
+            return Err(PathError::NonCanonical {
+                value: value.into(),
+                normalized: normalized.into_owned(),
+            });
+        }
         Ok(Self(value.into()))
     }
 
@@ -306,7 +315,7 @@ fn normalize_canonical(path: &str) -> Result<String, PathError> {
     if !path.starts_with('/') {
         return Err(PathError::NotAbsolute(path.into()));
     }
-    let mut parts = Vec::new();
+    let mut parts: Vec<Cow<'_, str>> = Vec::new();
     for part in path.split('/') {
         if part.is_empty() {
             continue;
@@ -314,12 +323,161 @@ fn normalize_canonical(path: &str) -> Result<String, PathError> {
         if part == "." || part == ".." {
             return Err(PathError::DotComponent(path.into()));
         }
-        parts.push(part);
+        parts.push(normalize_nfc(part));
     }
     if parts.is_empty() {
         return Ok("/".into());
     }
-    Ok(format!("/{}", parts.join("/")))
+    let mut out = String::with_capacity(path.len());
+    for part in parts {
+        out.push('/');
+        out.push_str(&part);
+    }
+    Ok(out)
+}
+
+/// Detect whether the filesystem containing `path` is case-insensitive.
+///
+/// On macOS, calls `pathconf(_PC_CASE_SENSITIVE)` on the deepest existing
+/// ancestor of `path` (0 = case-insensitive, 1 = case-sensitive, -1 = fallback
+/// to `false`). On non-macOS platforms, defaults to `false`.
+pub fn is_case_insensitive_path(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut probe = path;
+        while !probe.exists() {
+            match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => break,
+            }
+        }
+        let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let res = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+        res == 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Resolve `path` under `root`, preserving the actual on-disk spelling of any
+/// existing component whose NFC form matches (e.g. an NFD filename on APFS/HFS+).
+/// Refuses symlinked ancestors just like [`confine_host`].
+pub fn resolve_disk_spelling(root: &Path, path: &CanonicalPath) -> Result<PathBuf, PathError> {
+    if path.as_str().is_ascii() {
+        return confine_host(root, path);
+    }
+    let relative = path.as_str().trim_start_matches('/');
+    if relative.is_empty() {
+        return Ok(root.to_path_buf());
+    }
+    let parts: Vec<&str> = relative
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut current = root.to_path_buf();
+    let mut dir_exists = true;
+    for (i, part) in parts.iter().enumerate() {
+        let on_disk_name = if dir_exists && !part.is_ascii() {
+            find_nfc_matching_entry(&current, part)
+        } else {
+            None
+        };
+        let next = match on_disk_name {
+            Some(os_name) => current.join(os_name),
+            None => current.join(part),
+        };
+        if i + 1 == parts.len() {
+            return Ok(next);
+        }
+        match fs::symlink_metadata(&next) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                dir_exists = false;
+                current = next;
+            }
+            Err(_) => return Err(PathError::EscapesRoot),
+            Ok(meta) if meta.file_type().is_symlink() => return Err(PathError::EscapesRoot),
+            Ok(meta) => {
+                dir_exists = meta.is_dir();
+                current = next;
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn find_nfc_matching_entry(dir: &Path, nfc_target: &str) -> Option<std::ffi::OsString> {
+    let rd = fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if normalize_nfc(name).as_ref() == nfc_target {
+            return Some(os_name);
+        }
+    }
+    None
+}
+
+/// Check whether creating or installing `relative` under `root` would collide
+/// with an existing on-disk entry that has a different exact NFC spelling but
+/// the same case-folded NFC form (e.g. `README` vs `readme`).
+///
+/// Returns `Ok(Some(existing_name))` on collision, `Ok(None)` otherwise.
+pub fn find_on_disk_case_collision(
+    root: &Path,
+    relative: &CanonicalPath,
+) -> io::Result<Option<String>> {
+    let rel = relative.as_str().trim_start_matches('/');
+    if rel.is_empty() {
+        return Ok(None);
+    }
+    let mut current = root.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        let rd = match fs::read_dir(&current) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let folded_target = fold_case_nfc(part);
+        let mut exact_match: Option<std::ffi::OsString> = None;
+        let mut collision: Option<String> = None;
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            let nfc_name = normalize_nfc(name);
+            if nfc_name.as_ref() == part {
+                exact_match = Some(os_name);
+                break;
+            }
+            if collision.is_none() && fold_case_nfc(nfc_name.as_ref()) == folded_target {
+                collision = Some(name.to_owned());
+            }
+        }
+        if let Some(matched) = exact_match {
+            current.push(matched);
+        } else if let Some(existing) = collision {
+            return Ok(Some(existing));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve `path` by canonicalizing its deepest existing ancestor and rejoining

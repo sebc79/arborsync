@@ -1189,3 +1189,89 @@ fn mkdir_nested_in_same_window_defers_duplicate_dir_announce_until_cas_accept() 
             if path == &p("/src/a/b") && *basis == Some(first_b_node) && new.mtime_ns() == first_b.mtime_ns() + 5_000_000_000
     ));
 }
+
+#[test]
+fn subscribe_reports_checkout_case_insensitivity() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+
+    slave.set_checkout_case_insensitive("src", true).unwrap();
+    assert_eq!(slave.checkout_case_insensitive("src"), Some(true));
+    let sub = slave.subscribe();
+    assert!(matches!(
+        sub,
+        ProtocolMessage::Subscribe { ref checkouts, .. }
+            if checkouts.len() == 1 && checkouts[0].id == "src" && checkouts[0].case_insensitive
+    ));
+
+    slave.set_checkout_case_insensitive("src", false).unwrap();
+    let sub = slave.subscribe();
+    assert!(matches!(
+        sub,
+        ProtocolMessage::Subscribe { ref checkouts, .. }
+            if checkouts.len() == 1 && checkouts[0].id == "src" && !checkouts[0].case_insensitive
+    ));
+}
+
+#[test]
+fn case_insensitive_slave_diverts_colliding_remote_entry_to_conflicts() {
+    let sandbox = SyncSandbox::new();
+    let first_body = b"original-README-content";
+    let second_body = b"colliding-readme-content";
+    let mut slave = alice_slave(
+        &sandbox,
+        MemoryContent::with_bodies(&[first_body, second_body]),
+    );
+    slave.set_checkout_case_insensitive("src", true).unwrap();
+    let local = slave.local("src");
+
+    // 1. Seed /src/README on the slave.
+    let first_meta = slave.seed_remote_file("src", "/src/README", first_body);
+    assert_eq!(std::fs::read(local.join("README")).unwrap(), first_body);
+    assert_eq!(slave.meta("src", &p("/src/README")).unwrap(), Some(first_meta.clone()));
+
+    // 2. Remote announces colliding /src/readme (different case).
+    let second_meta = file_meta_at(second_body, MTIME + 1, 0o100644);
+    let _ = slave.send(announce("src", "/src/readme", second_meta, None));
+
+    // Original README must remain untouched on disk and in the index.
+    assert_eq!(std::fs::read(local.join("README")).unwrap(), first_body);
+    assert_eq!(slave.meta("src", &p("/src/README")).unwrap(), Some(first_meta));
+    // Incoming colliding readme must be diverted into .arborsync-conflicts/ instead of overwriting README.
+    assert_sidecar(&local, "/src/readme", second_body);
+    assert_eq!(slave.meta("src", &p("/src/readme")).unwrap(), None);
+
+    // 3. Remote announces colliding directory /src/DOCS when /src/docs exists.
+    let _ = slave.send(announce("src", "/src/docs", dir_meta(), None));
+    assert!(local.join("docs").is_dir());
+    let _ = slave.send(announce("src", "/src/DOCS", dir_meta(), None));
+    let dir_sidecar = arborsync_core::path::conflict_sidecar_path(
+        &local,
+        &p("/src/DOCS"),
+        &dir_meta().content_hash(),
+    );
+    assert!(dir_sidecar.is_dir(), "colliding dir should be diverted to .arborsync-conflicts/");
+    assert_eq!(slave.meta("src", &p("/src/DOCS")).unwrap(), None);
+}
+
+#[test]
+fn slave_syncs_nfd_disk_file_as_nfc_on_wire_preserving_disk_spelling() {
+    let sandbox = SyncSandbox::new();
+    let mut slave = alice_slave(&sandbox, MemoryContent::new());
+    let local = slave.local("src");
+
+    let nfd = "cafe\u{0301}.txt";
+    let nfc = "caf\u{00e9}.txt";
+    std::fs::write(local.join(nfd), b"nfd-on-disk").unwrap();
+
+    // Rescan discovers the NFD file and announces it under NFC on the wire.
+    let out = slave.rescan("src").unwrap();
+    assert!(
+        out.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::FileAnnounce { path, .. } if path.as_str() == format!("/src/{nfc}")
+        )),
+        "expected NFC FileAnnounce for /src/{nfc}, got {out:?}"
+    );
+    assert!(slave.meta("src", &p(&format!("/src/{nfc}"))).unwrap().is_some());
+}

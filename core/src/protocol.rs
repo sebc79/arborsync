@@ -46,6 +46,8 @@ pub struct Envelope {
 pub struct CheckoutRef {
     pub id: String,
     pub central: CanonicalPath,
+    #[serde(default)]
+    pub case_insensitive: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -118,6 +120,7 @@ pub enum TransferFailure {
     ReservedName,
     NoSession,
     UnknownCheckout,
+    CaseCollision { existing: String },
     Other { code: String, message: String },
 }
 
@@ -137,6 +140,7 @@ impl TransferFailure {
             Self::OutsideCentral => "outside_central",
             Self::ReservedName => "reserved_name",
             Self::NoSession | Self::UnknownCheckout => "not_subscribed",
+            Self::CaseCollision { .. } => "case_collision",
             Self::Other { code, .. } => code.as_str(),
         }
     }
@@ -159,6 +163,9 @@ impl TransferFailure {
             Self::ReservedName => "reserved_name".into(),
             Self::NoSession => "no live session for this key".into(),
             Self::UnknownCheckout => "checkout is not in the live set".into(),
+            Self::CaseCollision { existing } => {
+                format!("case-insensitive collision with existing entry {existing}")
+            }
             Self::Other { message, .. } => message.clone(),
         }
     }

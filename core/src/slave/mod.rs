@@ -20,8 +20,9 @@ use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
 use crate::path::{
-    CanonicalPath, PathError, canonical_to_host, confine_host, conflict_sidecar_path,
-    local_paths_overlap, strip_central,
+    CanonicalPath, PathError, RESERVED_CONFLICTS, canonical_to_host, confine_host,
+    conflict_sidecar_path, find_on_disk_case_collision, is_case_insensitive_path,
+    local_paths_overlap, resolve_disk_spelling, strip_central,
 };
 use crate::protocol::{
     CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
@@ -126,6 +127,7 @@ struct Checkout {
     id: CheckoutId,
     central: CanonicalPath,
     local: PathBuf,
+    case_insensitive: bool,
     source_state: SourceState,
     recovery_fences: Vec<RecoveryEntry>,
     quarantined_prefixes: HashSet<CanonicalPath>,
@@ -140,10 +142,12 @@ impl Checkout {
         local: PathBuf,
         source_recovery: Option<SourceRecovery>,
     ) -> Self {
+        let case_insensitive = is_case_insensitive_path(&local);
         Self {
             id,
             central,
             local,
+            case_insensitive,
             source_state: SourceState::from_option(source_recovery),
             recovery_fences: Vec::new(),
             quarantined_prefixes: HashSet::new(),
@@ -389,9 +393,18 @@ impl Slave {
                 .checkouts()
                 .iter()
                 .filter(|checkout| !self.denied_centrals.contains(checkout.central()))
-                .map(|checkout| CheckoutRef {
-                    id: checkout.id().as_str().into(),
-                    central: checkout.central().clone(),
+                .map(|checkout| {
+                    let id = checkout.id().as_str();
+                    let case_insensitive = self
+                        .checkouts
+                        .get(id)
+                        .map(|c| c.case_insensitive)
+                        .unwrap_or_else(|| is_case_insensitive_path(checkout.local()));
+                    CheckoutRef {
+                        id: id.into(),
+                        central: checkout.central().clone(),
+                        case_insensitive,
+                    }
                 })
                 .collect(),
         }
@@ -411,6 +424,28 @@ impl Slave {
 
     pub fn checkout_local(&self, id: &str) -> Option<&std::path::Path> {
         self.checkouts.get(id).map(|c| c.local.as_path())
+    }
+
+    pub fn storage(&self) -> RedbStorage {
+        self.store.clone()
+    }
+
+    pub fn checkout_case_insensitive(&self, id: &str) -> Option<bool> {
+        self.checkouts.get(id).map(|c| c.case_insensitive)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_checkout_case_insensitive(
+        &mut self,
+        id: &str,
+        case_insensitive: bool,
+    ) -> Result<(), SlaveError> {
+        let checkout = self
+            .checkouts
+            .get_mut(id)
+            .ok_or_else(|| SlaveError::UnknownCheckout(id.into()))?;
+        checkout.case_insensitive = case_insensitive;
+        Ok(())
     }
 
     pub fn master_addr(&self) -> &str {
@@ -1251,6 +1286,7 @@ impl Slave {
                 | TransferFailure::ReservedName
                 | TransferFailure::NoSession
                 | TransferFailure::UnknownCheckout
+                | TransferFailure::CaseCollision { .. }
                 | TransferFailure::Other { .. } => {
                     let mut out = self.pump_outbound_to_pending()?;
                     if was_recovery_op {
@@ -1280,7 +1316,9 @@ impl Slave {
             )?)),
             EntryKind::File | EntryKind::Symlink => {
                 let host = self.host_for(checkout_id, &path)?;
-                let skip_live = previous.as_ref().is_some_and(|live| live.kind() != new.kind());
+                let case_collision = self.detect_on_disk_case_collision(checkout_id, &path)?.is_some();
+                let skip_live =
+                    previous.as_ref().is_some_and(|live| live.kind() != new.kind()) || case_collision;
                 let want_hash = new.content_hash();
                 let kind = new.kind();
                 let transfer_id = self.alloc_transfer_id();
@@ -1338,6 +1376,20 @@ impl Slave {
         Ok(Reply::Send(self.pump_and_report()?))
     }
 
+    pub(super) fn detect_on_disk_case_collision(
+        &self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+    ) -> Result<Option<String>, SlaveError> {
+        let checkout = self.checkout(checkout_id)?;
+        if !checkout.case_insensitive {
+            return Ok(None);
+        }
+        let relative = strip_central(&checkout.central, path)?;
+        find_on_disk_case_collision(&checkout.local, &relative)
+            .map_err(SlaveError::io(&checkout.local))
+    }
+
     pub(super) fn install_to_checkout(
         &mut self,
         checkout_id: &str,
@@ -1347,6 +1399,19 @@ impl Slave {
         sidecar_policy: SidecarPolicy,
     ) -> Result<(), SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
+        if let Some(existing) = self.detect_on_disk_case_collision(checkout_id, path)? {
+            let sidecar = conflict_sidecar_path(&local, path, &new.content_hash());
+            apply::write_incoming_sidecar(&sidecar, new, source)?;
+            log::warn!(
+                "case-insensitive collision on checkout {}: incoming {} collides with existing '{}'; diverted to {} ({})",
+                checkout_id,
+                path.as_str(),
+                existing,
+                sidecar.display(),
+                RESERVED_CONFLICTS
+            );
+            return Ok(());
+        }
         let prepared = apply::PreparedEntry::from_source(new.clone(), source);
         let committed = match apply::mutate(
             &local,
@@ -1394,7 +1459,8 @@ impl Slave {
     fn host_for(&self, checkout_id: &str, path: &CanonicalPath) -> Result<PathBuf, SlaveError> {
         let checkout = self.checkout(checkout_id)?;
         let relative = strip_central(&checkout.central, path)?;
-        Ok(canonical_to_host(&checkout.local, &relative))
+        Ok(resolve_disk_spelling(&checkout.local, &relative)
+            .unwrap_or_else(|_| canonical_to_host(&checkout.local, &relative)))
     }
 
     /// Fully observe `path` on disk without ever reusing cached hashes.
@@ -1403,6 +1469,9 @@ impl Slave {
         checkout_id: &str,
         path: &CanonicalPath,
     ) -> Result<Observation, SlaveError> {
+        if self.detect_on_disk_case_collision(checkout_id, path)?.is_some() {
+            return Ok(Observation::Absent);
+        }
         let host = self.host_for(checkout_id, path)?;
         meta::observe_path(&host).map_err(SlaveError::io(&host))
     }

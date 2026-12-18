@@ -292,3 +292,71 @@ fn resolve_existing_ancestor_detects_overlap_across_symlinked_parent_for_missing
         resolve_existing_ancestor(&alias_parent.join("missing/checkout/sub")).unwrap();
     assert!(local_paths_overlap(&via_real, &sub_via_alias));
 }
+
+#[test]
+fn nfc_normalization_and_case_folding_helpers() {
+    use arborsync_core::path::{
+        find_on_disk_case_collision, fold_case_nfc, host_to_canonical, is_case_insensitive_path,
+        normalize_nfc, resolve_disk_spelling,
+    };
+
+    let nfd = "cafe\u{0301}.txt";
+    let nfc = "caf\u{00e9}.txt";
+    assert_eq!(normalize_nfc(nfd).as_ref(), nfc);
+    assert_eq!(normalize_nfc(nfc).as_ref(), nfc);
+    assert_eq!(fold_case_nfc(nfd), fold_case_nfc(nfc));
+    assert_eq!(fold_case_nfc("CAFE\u{0301}.txt"), fold_case_nfc(nfc));
+    assert_eq!(fold_case_nfc("README"), fold_case_nfc("readme"));
+
+    // Wire parsing rejects NFD and accepts NFC.
+    assert!(matches!(
+        CanonicalPath::parse(&format!("/{nfd}")),
+        Err(PathError::NonCanonical { .. })
+    ));
+    assert_eq!(
+        CanonicalPath::parse(&format!("/{nfc}")).unwrap().as_str(),
+        format!("/{nfc}")
+    );
+    assert!(matches!(
+        EntryName::parse(nfd),
+        Err(PathError::NonCanonical { .. })
+    ));
+    assert_eq!(EntryName::parse(nfc).unwrap().as_str(), nfc);
+
+    // host_to_canonical normalizes NFD disk names to NFC.
+    let tmp = tempfile::tempdir().unwrap();
+    let nfd_host = tmp.path().join(nfd);
+    std::fs::write(&nfd_host, b"espresso").unwrap();
+    let canon = host_to_canonical(tmp.path(), &nfd_host).unwrap();
+    assert_eq!(canon.as_str(), format!("/{nfc}"));
+
+    // resolve_disk_spelling preserves the existing on-disk spelling (NFD or NFC).
+    let resolved = resolve_disk_spelling(tmp.path(), &canon).unwrap();
+    assert!(resolved.exists());
+    assert_eq!(std::fs::read(&resolved).unwrap(), b"espresso");
+
+    // find_on_disk_case_collision detects README vs readme.
+    std::fs::write(tmp.path().join("README"), b"docs").unwrap();
+    assert_eq!(
+        find_on_disk_case_collision(tmp.path(), &p("/README")).unwrap(),
+        None
+    );
+    assert_eq!(
+        find_on_disk_case_collision(tmp.path(), &p("/readme")).unwrap(),
+        Some("README".into())
+    );
+    assert_eq!(
+        find_on_disk_case_collision(tmp.path(), &p("/other.txt")).unwrap(),
+        None
+    );
+
+    // On macOS, pathconf(_PC_CASE_SENSITIVE) matches the host filesystem.
+    let detected = is_case_insensitive_path(tmp.path());
+    #[cfg(not(target_os = "macos"))]
+    assert!(!detected);
+    #[cfg(target_os = "macos")]
+    {
+        // Calling on a non-existent child walks up to the existing temp dir.
+        assert_eq!(is_case_insensitive_path(&tmp.path().join("does-not-exist")), detected);
+    }
+}

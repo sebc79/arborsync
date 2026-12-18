@@ -76,6 +76,7 @@ impl CheckoutWatchers {
         work_tx: &WorkSender,
     ) {
         let watched = slave.call(|s| s.watched_checkouts()).await;
+        let store = slave.call(|s| s.storage()).await;
         for id in ids {
             let Some((_, local, central)) = watched.iter().find(|(cid, ..)| cid == &id) else {
                 continue;
@@ -84,6 +85,10 @@ impl CheckoutWatchers {
             let (handle, control) = watch_channel();
             let (local, central) = (local.clone(), central.clone());
             let (work_tx, work_tx_check, checkout_id) = (work_tx.clone(), work_tx.clone(), id.clone());
+            let cursor = crate::watch::FseventsCursor {
+                store: store.clone(),
+                checkout: arborsync_core::CheckoutId::new(&id),
+            };
             let thread = daemon::spawn_watch_thread(
                 slave.clone(),
                 false,
@@ -93,7 +98,7 @@ impl CheckoutWatchers {
                 |s| (Duration::from_millis(s.watcher_debounce_ms()), Duration::from_secs(s.rescan_interval_seconds())),
                 move || work_tx_check.is_closed(),
                 move |debounce, rescan_every, rescan_on_arm, ctrl| {
-                    watch_checkout(&checkout_id, &local, &central, debounce, rescan_every, rescan_on_arm, &work_tx, ctrl)
+                    watch_checkout(&checkout_id, &local, &central, debounce, rescan_every, rescan_on_arm, Some(cursor.clone()), &work_tx, ctrl)
                 },
             );
             self.entries.insert(id, WatcherEntry { handle, thread });
@@ -1189,12 +1194,13 @@ fn watch_checkout(
     debounce: Duration,
     rescan_every: Duration,
     rescan_on_arm: bool,
+    cursor: Option<crate::watch::FseventsCursor>,
     tx: &WorkSender,
     control: &mut WatchControl,
 ) -> anyhow::Result<WatchCommand> {
     let label = format!("watch {checkout}");
-    crate::watch::run_watch_loop(
-        local, debounce, rescan_every, rescan_on_arm, &label, control,
+    crate::watch::run_watch_loop_with_cursor(
+        local, debounce, rescan_every, rescan_on_arm, &label, control, cursor,
         |host| {
             let path = local_to_canonical(local, central, host).ok()?;
             let rel = arborsync_core::path::strip_central(central, &path).ok()?;

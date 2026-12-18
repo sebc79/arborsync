@@ -78,6 +78,9 @@ pub(super) struct Roster {
     pub(super) by_slave: HashMap<SlaveId, LiveSlave>,
     by_peer: HashMap<[u8; 32], SlaveId>,
     by_central: HashMap<CanonicalPath, HashSet<InterestKey>>,
+    /// Known case-insensitive checkouts (persisted across temporary disconnects
+    /// until the slave re-subscribes with a different checkout set or flag).
+    known_case_insensitive: HashMap<InterestKey, CanonicalPath>,
     generations: HashMap<SlaveId, u64>,
 }
 
@@ -87,6 +90,7 @@ impl Roster {
         peer: [u8; 32],
         slave: SlaveId,
         checkouts: HashMap<CheckoutName, CanonicalPath>,
+        case_insensitive_checkouts: &HashSet<CheckoutName>,
         session_id: Option<u64>,
         outbox_notify: Option<Arc<Notify>>,
     ) -> Installed {
@@ -115,14 +119,20 @@ impl Roster {
             self.forget(&previous);
         }
         self.forget(&slave);
+        self.known_case_insensitive
+            .retain(|key, _| key.slave != slave);
         for (checkout, central) in &checkouts {
+            let key = InterestKey {
+                slave: slave.clone(),
+                checkout: checkout.clone(),
+            };
             self.by_central
                 .entry(central.clone())
                 .or_default()
-                .insert(InterestKey {
-                    slave: slave.clone(),
-                    checkout: checkout.clone(),
-                });
+                .insert(key.clone());
+            if case_insensitive_checkouts.contains(checkout) {
+                self.known_case_insensitive.insert(key, central.clone());
+            }
         }
         let outbox_notify = outbox_notify
             .or(reused)
@@ -210,6 +220,12 @@ impl Roster {
             .get(self.by_peer.get(peer)?)?
             .checkouts
             .get(ck)
+    }
+
+    pub(super) fn has_case_insensitive_covering(&self, dir: &CanonicalPath) -> bool {
+        self.known_case_insensitive
+            .values()
+            .any(|central| central.covers(dir))
     }
 
     pub(super) fn interested(&self, path: &CanonicalPath) -> Vec<InterestKey> {
@@ -367,7 +383,14 @@ mod tests {
     fn install_checkout(roster: &mut Roster, peer: u8, slave: &str, ck: &str, central: &str) {
         let mut checkouts = HashMap::new();
         checkouts.insert(CheckoutName::new(ck), p(central));
-        roster.install([peer; 32], SlaveId::new(slave), checkouts, None, None);
+        roster.install(
+            [peer; 32],
+            SlaveId::new(slave),
+            checkouts,
+            &HashSet::new(),
+            None,
+            None,
+        );
     }
 
     #[test]

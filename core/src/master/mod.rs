@@ -26,7 +26,10 @@ use crate::hashing::HashKey;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata};
-use crate::path::{CanonicalPath, PathError, canonical_to_host, confine_host, strip_central};
+use crate::path::{
+    CanonicalPath, PathError, canonical_to_host, confine_host, fold_case_nfc, join_central,
+    strip_central,
+};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 use crate::recovery::EpochId;
 use crate::rules::{DeleteFanoutRoute, route_delete_fanout};
@@ -106,6 +109,11 @@ pub enum MasterError {
     BadHostName(#[from] PathError),
     #[error("finish arborsync restore before starting the master. Still replacing {0}")]
     RestoreIncomplete(String),
+    #[error("case-insensitive collision: {path:?} collides with existing {existing:?}")]
+    CaseCollision {
+        path: CanonicalPath,
+        existing: CanonicalPath,
+    },
     #[error("{0}")]
     InvalidRecovery(String),
 }
@@ -800,6 +808,45 @@ impl Master {
             .map_err(MasterError::index)
     }
 
+    pub(super) fn find_case_collision(
+        &self,
+        path: &CanonicalPath,
+        ignore: Option<&CanonicalPath>,
+    ) -> Result<Option<CanonicalPath>, MasterError> {
+        for cur in std::iter::once(path.clone()).chain(path.ancestors()) {
+            if cur.as_str() == "/" {
+                break;
+            }
+            if self.meta(&cur)?.is_some() {
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if !self.roster.has_case_insensitive_covering(&parent) {
+                continue;
+            }
+            let leaf = cur.name();
+            let folded = fold_case_nfc(leaf);
+            let children = index::list_children(&self.store, &CheckoutId::master(), &parent)
+                .map_err(MasterError::index)?;
+            for child in children {
+                let child_name = child.name().as_str();
+                if child_name == leaf {
+                    continue;
+                }
+                if fold_case_nfc(child_name) == folded {
+                    let existing = join_central(&parent, child_name)?;
+                    if ignore == Some(&existing) {
+                        continue;
+                    }
+                    return Ok(Some(existing));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn on_announce(
         &mut self,
         peer: [u8; 32],
@@ -834,6 +881,18 @@ impl Master {
                     checkout_id,
                     path,
                     TransferFailure::InvalidRoot,
+                ),
+            )));
+        }
+        if let Some(existing) = self.find_case_collision(&path, None)? {
+            return Ok(MasterStep::Reply(Reply::Send(
+                ProtocolMessage::transfer_failed(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    TransferFailure::CaseCollision {
+                        existing: existing.as_str().into(),
+                    },
                 ),
             )));
         }

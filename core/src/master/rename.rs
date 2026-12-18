@@ -84,6 +84,16 @@ impl Master {
                 TransferFailure::InvalidRename,
             )));
         }
+        if let Some(existing) = self.find_case_collision(&to, Some(&from))? {
+            return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                transfer_id,
+                checkout_id,
+                to,
+                TransferFailure::CaseCollision {
+                    existing: existing.as_str().into(),
+                },
+            )));
+        }
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &from);
         self.drop_pending_peer_checkout_under(peer, &checkout_id, &to);
 
@@ -327,6 +337,11 @@ impl Master {
         let to_reserved = to.has_reserved_root_name();
         if from_reserved && to_reserved {
             return Ok(HashPlan::default());
+        }
+        if !to_reserved {
+            if let Some(existing) = self.find_case_collision(&to, Some(&from))? {
+                return Err(MasterError::CaseCollision { path: to, existing });
+            }
         }
         if from_reserved {
             return self.note_changed(to);

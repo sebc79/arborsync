@@ -60,6 +60,9 @@ serde.workspace = true
 tokio.workspace = true
 toml.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+fsevent-sys = "4.1"
+
 [dev-dependencies]
 arborsync-core = { path = "core", features = ["test-support"] }
 tempfile.workspace = true

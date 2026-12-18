@@ -86,7 +86,11 @@ impl Slave {
         let host = self.host_for(&header.checkout_id, &header.path)?;
         let previous = self.meta(&header.checkout_id, &header.path)?;
         let stage_root = self.checkout(&header.checkout_id)?.local.clone();
-        let kind_changed = previous.as_ref().is_some_and(|prev| prev.kind() != new_kind);
+        let case_collision = self
+            .detect_on_disk_case_collision(&header.checkout_id, &header.path)?
+            .is_some();
+        let kind_changed =
+            previous.as_ref().is_some_and(|prev| prev.kind() != new_kind) || case_collision;
         let job = ApplyBulkJob::prepare(key, &header, new_kind, stage_root, &host, kind_changed)?;
         Ok(ApplyBulkPlan::Reconstruct(job))
     }

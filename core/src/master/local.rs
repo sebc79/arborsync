@@ -150,12 +150,43 @@ impl Master {
 
     fn commit_staged_rows(
         &mut self,
-        staged: Vec<StagedLocal>,
+        mut staged: Vec<StagedLocal>,
         indexed: Option<&BTreeMap<CanonicalPath, FileMetadata>>,
         ensure_ancestors: bool,
     ) -> Result<(), MasterError> {
         if staged.is_empty() {
             return Ok(());
+        }
+        if ensure_ancestors {
+            for row in &staged {
+                if row.new.is_some() && row.previous.is_none() {
+                    if let Some(existing) = self.find_case_collision(&row.path, None)? {
+                        return Err(MasterError::CaseCollision {
+                            path: row.path.clone(),
+                            existing,
+                        });
+                    }
+                }
+            }
+        } else {
+            let mut filtered = Vec::with_capacity(staged.len());
+            for row in staged {
+                if row.new.is_some() && row.previous.is_none() {
+                    if let Some(existing) = self.find_case_collision(&row.path, None)? {
+                        log::warn!(
+                            "skipping local path {} during rescan: case-insensitive collision with {}",
+                            row.path.as_str(),
+                            existing.as_str()
+                        );
+                        continue;
+                    }
+                }
+                filtered.push(row);
+            }
+            staged = filtered;
+            if staged.is_empty() {
+                return Ok(());
+            }
         }
         let mut dir_descendants: Vec<Option<Vec<(CanonicalPath, FileMetadata)>>> =
             Vec::with_capacity(staged.len());
@@ -477,6 +508,11 @@ impl Master {
         let current = self.meta(&path)?;
         if current.as_ref() == Some(&found) {
             return Ok(());
+        }
+        if current.is_none() {
+            if let Some(existing) = self.find_case_collision(&path, None)? {
+                return Err(MasterError::CaseCollision { path, existing });
+            }
         }
         self.index_ancestors(&path)?;
         self.commit(&Origin::Local, &path, Some(&found), current.as_ref())

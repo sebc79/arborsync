@@ -1540,3 +1540,117 @@ fn announce_under_regular_file_ancestor_returns_cas_reject_not_io_error() {
     assert_eq!(current, None);
     assert!(master.meta(&p("/src/node/child.txt")).unwrap().is_none());
 }
+
+#[test]
+fn master_refuses_case_colliding_commits_when_case_insensitive_checkout_covers_prefix() {
+    use arborsync_core::master::MasterError;
+    use arborsync_core::test_support::{TestMaster, subscribe, subscribe_case_insensitive};
+
+    let sandbox = SyncSandbox::new();
+    let cfg = sandbox.write_master_config(vec![
+        slave_acl("dev-alice", ALICE, &["/src", "/other"]),
+        slave_acl("dev-mac", BACKUP, &["/src"]),
+    ]);
+    let mut master = TestMaster::new(
+        Master::open(LoadedMaster::load(&cfg).unwrap(), mem_store()).unwrap(),
+        MemoryContent::new(),
+    );
+
+    // Alice is case-sensitive on /src and /other; Backup (macOS) is case-insensitive on /src only.
+    assert!(matches!(
+        master.handle(ALICE, subscribe("dev-alice", &[("src", "/src"), ("other", "/other")])).unwrap(),
+        Reply::Send(ProtocolMessage::SubscribeAck { .. })
+    ));
+    assert!(matches!(
+        master.handle(BACKUP, subscribe_case_insensitive("dev-mac", &[("src", "/src")])).unwrap(),
+        Reply::Send(ProtocolMessage::SubscribeAck { .. })
+    ));
+
+    // Seed /src/README and /src/caf\u{00e9}.txt.
+    master.seed_file(ALICE, "src", "/src/README", b"upper");
+    master.seed_file(ALICE, "src", "/src/caf\u{00e9}.txt", b"coffee");
+    let other_meta = master.seed_file(ALICE, "src", "/src/other.txt", b"other");
+
+    // 1. Remote FileAnnounce creating /src/readme is refused with CaseCollision.
+    let reply = master
+        .handle(ALICE, announce("src", "/src/readme", file_meta(b"lower"), None))
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::CaseCollision { ref existing }),
+            ..
+        })) if existing == "/src/README"
+    ));
+
+    // 2. Remote FileAnnounce creating /src/CAF\u{00c9}.txt (case+NFC collision) is refused.
+    let reply = master
+        .handle(ALICE, announce("src", "/src/CAF\u{00c9}.txt", file_meta(b"COFFEE"), None))
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::CaseCollision { ref existing }),
+            ..
+        })) if existing == "/src/caf\u{00e9}.txt"
+    ));
+
+    // 3. Remote Rename /src/other.txt -> /src/readme is refused with CaseCollision.
+    let reply = master
+        .handle(
+            ALICE,
+            rename_msg("src", "/src/other.txt", "/src/readme", file_node(&other_meta), other_meta.clone()),
+        )
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::CaseCollision { ref existing }),
+            ..
+        })) if existing == "/src/README"
+    ));
+
+    // 4. Local commit on master for a colliding directory /src/README_DIR vs /src/readme_dir is refused.
+    master.seed_file(ALICE, "src", "/src/Docs/a.txt", b"a");
+    std::fs::create_dir_all(sandbox.central_root().join("src/Docs")).unwrap();
+    // Announcing a colliding subdir /src/docs/b.txt is refused because /src/Docs collides with /src/docs.
+    let reply = master
+        .handle(ALICE, announce("src", "/src/docs/b.txt", file_meta(b"b"), None))
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Failed(TransferFailure::CaseCollision { ref existing }),
+            ..
+        })) if existing == "/src/Docs"
+    ));
+
+    // 5. Local note_local creating a colliding entry on master returns MasterError::CaseCollision.
+    // On a case-sensitive master, creating /src/README2 and /src/readme2 locally refuses the second.
+    master.seed_file(ALICE, "src", "/src/OnlyOne", b"1");
+    let err = master
+        .note_local(LocalEvent::Changed(p("/src/onlyone")))
+        .err();
+    // On case-insensitive host FS (macOS), stat("onlyone") finds OnlyOne and triggers CaseCollision;
+    // on case-sensitive host FS (Linux), create it explicitly to test local commit refusal.
+    if err.is_none() {
+        std::fs::write(sandbox.central_root().join("src/onlyone"), b"2").unwrap();
+        let err = master
+            .note_local(LocalEvent::Changed(p("/src/onlyone")))
+            .expect_err("local colliding commit must be refused");
+        assert!(matches!(err, MasterError::CaseCollision { .. }));
+    } else {
+        assert!(matches!(err, Some(MasterError::CaseCollision { .. })));
+    }
+
+    // 6. Under /other (NOT covered by any case-insensitive checkout), /other/README + /other/readme
+    // is NOT refused with CaseCollision (proceeds to SignatureRequest).
+    master.seed_file(ALICE, "other", "/other/README", b"upper-other");
+    let reply = master
+        .handle(ALICE, announce("other", "/other/readme", file_meta(b"lower-other"), None))
+        .unwrap();
+    assert!(
+        matches!(reply, Reply::Send(ProtocolMessage::SignatureRequest { .. })),
+        "expected SignatureRequest when no case-insensitive checkout covers /other, got {reply:?}"
+    );
+}

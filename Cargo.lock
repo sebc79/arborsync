@@ -75,6 +75,7 @@ dependencies = [
  "arborsync-core",
  "clap",
  "env_logger",
+ "fsevent-sys",
  "log",
  "notify",
  "notify-debouncer-full",

@@ -394,6 +394,18 @@ pub fn slave_acl(id: &str, key: [u8; 32], prefixes: &[&str]) -> SlaveAcl {
 }
 
 pub fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
+    subscribe_with_case(id, checkouts, false)
+}
+
+pub fn subscribe_case_insensitive(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
+    subscribe_with_case(id, checkouts, true)
+}
+
+pub fn subscribe_with_case(
+    id: &str,
+    checkouts: &[(&str, &str)],
+    case_insensitive: bool,
+) -> ProtocolMessage {
     ProtocolMessage::Subscribe {
         slave_id: id.into(),
         checkouts: checkouts
@@ -401,6 +413,7 @@ pub fn subscribe(id: &str, checkouts: &[(&str, &str)]) -> ProtocolMessage {
             .map(|(id, central)| CheckoutRef {
                 id: (*id).into(),
                 central: p(central),
+                case_insensitive,
             })
             .collect(),
     }

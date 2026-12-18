@@ -16,7 +16,9 @@ use crate::meta::{
     self, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata, SymlinkMetadata,
     VerifiedMetadata, hash_bytes, hash_file,
 };
-use crate::path::{CanonicalPath, RESERVED_TMP, confine_host, is_reserved_root_entry};
+use crate::path::{
+    CanonicalPath, RESERVED_TMP, is_reserved_root_entry, resolve_disk_spelling,
+};
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
 /// Maximum symlink target size staged inline in RAM to avoid writing/fsyncing/re-reading
@@ -40,7 +42,7 @@ pub enum ApplyError {
 }
 
 fn host_in_root(root: &Path, path: &CanonicalPath) -> Result<PathBuf, ApplyError> {
-    confine_host(root, path).map_err(|_| ApplyError::EscapesRoot)
+    resolve_disk_spelling(root, path).map_err(|_| ApplyError::EscapesRoot)
 }
 
 fn at(path: &Path) -> impl Fn(io::Error) -> ApplyError + '_ {
@@ -2898,6 +2900,78 @@ pub(crate) fn remove_path_tree(
         }
     }
     Ok(())
+}
+
+/// Write an incoming remote entry directly into `.arborsync-conflicts/`
+/// (used when a case-insensitive checkout receives a remote name that collides
+/// with an existing on-disk entry of a different spelling).
+pub(crate) fn write_incoming_sidecar(
+    sidecar: &Path,
+    new: &FileMetadata,
+    source: LiveSource<'_>,
+) -> Result<(), ApplyError> {
+    if let Some(parent) = sidecar.parent() {
+        fs::create_dir_all(parent).map_err(at(parent))?;
+    }
+    match new.kind() {
+        EntryKind::Dir => {
+            create_dir_all_with_mode(sidecar, new.mode(), None)?;
+            sync_parent(sidecar, None)?;
+            Ok(())
+        }
+        EntryKind::Symlink => {
+            let target_bytes: Vec<u8> = match source {
+                LiveSource::Bytes(b) => b.to_vec(),
+                LiveSource::Verified(v) => match v.backing {
+                    VerifiedBacking::Bytes(b) => b,
+                    VerifiedBacking::File(tmp) => fs::read(tmp.path()).map_err(at(tmp.path()))?,
+                },
+                LiveSource::SymlinkTarget(t) => t.as_bytes().to_vec(),
+                LiveSource::HostFile(p) => fs::read_link(p).map_err(at(p))?.as_os_str().as_bytes().to_vec(),
+            };
+            let _ = fs::remove_file(sidecar);
+            std::os::unix::fs::symlink(OsStr::from_bytes(&target_bytes), sidecar)
+                .map_err(at(sidecar))?;
+            sync_parent(sidecar, None)?;
+            Ok(())
+        }
+        EntryKind::File => {
+            match source {
+                LiveSource::Verified(verified) => match verified.backing {
+                    VerifiedBacking::File(mut tmp) => {
+                        let _ = fs::set_permissions(
+                            tmp.path(),
+                            Permissions::from_mode(new.mode()),
+                        );
+                        if fs::rename(tmp.path(), sidecar).is_ok() {
+                            tmp.disarm();
+                        } else {
+                            fs::copy(tmp.path(), sidecar).map_err(at(sidecar))?;
+                        }
+                    }
+                    VerifiedBacking::Bytes(bytes) => {
+                        fs::write(sidecar, &bytes).map_err(at(sidecar))?;
+                        let _ = fs::set_permissions(sidecar, Permissions::from_mode(new.mode()));
+                    }
+                },
+                LiveSource::Bytes(bytes) => {
+                    fs::write(sidecar, bytes).map_err(at(sidecar))?;
+                    let _ = fs::set_permissions(sidecar, Permissions::from_mode(new.mode()));
+                }
+                LiveSource::HostFile(src) => {
+                    write_sidecar(src, sidecar, EntryKind::File)?;
+                }
+                LiveSource::SymlinkTarget(_) => {
+                    return Err(at(sidecar)(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "symlink target passed for regular file sidecar",
+                    )));
+                }
+            }
+            sync_parent(sidecar, None)?;
+            Ok(())
+        }
+    }
 }
 
 pub fn write_sidecar(live: &Path, sidecar: &Path, kind: EntryKind) -> Result<(), ApplyError> {

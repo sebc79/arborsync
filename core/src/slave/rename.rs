@@ -6,7 +6,10 @@ use crate::hash::FileNode;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata, Observation, PathPresence};
-use crate::path::{CanonicalPath, canonical_to_host, confine_host, strip_central};
+use crate::path::{
+    CanonicalPath, RESERVED_CONFLICTS, canonical_to_host, confine_host, conflict_sidecar_path,
+    fold_case_nfc, strip_central,
+};
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
 use super::outbound::{DirCasBasis, DirtyMode};
@@ -70,6 +73,49 @@ impl Slave {
         let last_synced_from_content = self.last_synced_content(&checkout_id, &from)?;
         let can_move_local = from_live
             .is_some_and(|local| local.kind() == to_new.kind() && local.content() == to_new.content());
+
+        let same_folded_parent =
+            from.parent() == to.parent() && fold_case_nfc(from.name()) == fold_case_nfc(to.name());
+        if !same_folded_parent {
+            if let Some(existing) = self.detect_on_disk_case_collision(&checkout_id, &to)? {
+                let local = self.checkout(&checkout_id)?.local.clone();
+                let sidecar = conflict_sidecar_path(&local, &to, &to_new.content_hash());
+                log::warn!(
+                    "case-insensitive collision on checkout {}: incoming rename {} -> {} collides with existing '{}'; diverting to {} ({})",
+                    checkout_id,
+                    from.as_str(),
+                    to.as_str(),
+                    existing,
+                    sidecar.display(),
+                    RESERVED_CONFLICTS
+                );
+                if can_move_local {
+                    let from_host = self.host_for(&checkout_id, &from)?;
+                    if to_new.is_dir() {
+                        apply::write_incoming_sidecar(
+                            &sidecar,
+                            &to_new,
+                            apply::LiveSource::Bytes(&[]),
+                        )?;
+                    } else {
+                        apply::write_sidecar(&from_host, &sidecar, to_new.kind())?;
+                    }
+                    self.remove_path_with_policy(
+                        &checkout_id,
+                        &from,
+                        SidecarPolicy::IfChangedFrom(last_synced_from_content),
+                    )?;
+                    self.clear_convergence_cache(&checkout_id);
+                    return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                }
+                self.remove_path_with_policy(
+                    &checkout_id,
+                    &from,
+                    SidecarPolicy::IfChangedFrom(last_synced_from_content),
+                )?;
+                return self.apply_new(&checkout_id, to, to_new, SidecarPolicy::AlwaysIfDiffers);
+            }
+        }
 
         match decide_rename(
             from_live,

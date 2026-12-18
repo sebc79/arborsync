@@ -219,6 +219,16 @@ impl Master {
                         failure,
                     )));
                 }
+                if let Some(existing) = self.find_case_collision(&entry.path, None)? {
+                    return Ok(Reply::Send(ProtocolMessage::transfer_failed(
+                        reply_id,
+                        entry.checkout_id,
+                        entry.path,
+                        TransferFailure::CaseCollision {
+                            existing: existing.as_str().into(),
+                        },
+                    )));
+                }
                 let live = self.meta(&entry.path)?;
                 if let WriteAuthority::SteadyCas { basis } = entry.extra.authority {
                     if let Some(reject) = self.check_cas_replace(

@@ -44,7 +44,7 @@ pub(crate) struct RescanWalk {
     pub ck: CheckoutId,
     pub local: PathBuf,
     pub central: CanonicalPath,
-    pending: Vec<CanonicalPath>,
+    pending: Vec<(CanonicalPath, PathBuf)>,
     open: Option<OpenDir>,
     inflight_stat: usize,
     pub found: BTreeMap<CanonicalPath, RescanEntry>,
@@ -226,7 +226,9 @@ impl RescanWalk {
                     expected: start_previous,
                 },
             );
-            pending.push(start_rel);
+            let start_host = crate::path::resolve_disk_spelling(&local, &start_rel)
+                .unwrap_or_else(|_| canonical_to_host(&local, &start_rel));
+            pending.push((start_rel, start_host));
         }
         Ok(Self {
             id: 0,
@@ -286,10 +288,9 @@ impl RescanWalk {
                 }
                 self.open = None;
             }
-            let Some(rel_dir) = self.pending.pop() else {
+            let Some((rel_dir, host)) = self.pending.pop() else {
                 break;
             };
-            let host = canonical_to_host(&self.local, &rel_dir);
             let remaining = match read_dir_names(&host, rel_dir.as_str() == "/") {
                 Ok(names) => names,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -321,7 +322,7 @@ impl RescanWalk {
         match inspected {
             Inspected::Ready(meta) => {
                 if meta.is_dir() {
-                    self.pending.push(stat.rel_child);
+                    self.pending.push((stat.rel_child, stat.host));
                 }
                 self.found.insert(
                     stat.child.clone(),
