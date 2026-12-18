@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString, OsStr};
+#[cfg(any(test, feature = "test-support"))]
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -15,10 +16,12 @@ use super::filesystem::{
     MutationParent, StableObservation, WidenParentGuard, chmod_child_nofollow, dir_is_empty_at,
     exchange_at_with_dir_widen, is_exists_err, make_child_dir_owner_rwx, observe_at_once_stable,
     observe_at_stable, open_child_dir_nofollow, open_displaced_dir_fd, open_new_at_nofollow,
-    open_new_nofollow, open_parent_for_mutation, open_tmp_dir_fd, read_dir_names_fd,
-    remove_child_tree_at, rename_at_with_dir_widen, rename_noreplace_at_with_dir_widen,
-    renameat_fd, sync_dir, sync_dir_fd, unique_tmp_name,
+    open_parent_for_mutation, open_tmp_dir_fd, read_dir_names_fd, remove_child_tree_at,
+    rename_at_with_dir_widen, rename_noreplace_at_with_dir_widen, renameat_fd, sync_dir_fd,
+    unique_tmp_name,
 };
+#[cfg(any(test, feature = "test-support"))]
+use super::filesystem::{open_new_nofollow, sync_dir};
 use super::recovery::{
     RootRole, TargetSlotStateAt, is_obstructed_ancestor_io, probe_target_slot_at,
     quarantine_displaced_entry,
@@ -26,7 +29,9 @@ use super::recovery::{
 use super::rollback::{
     RollbackPlan, TargetIdentity, execute_rollback, rollback_io, rollback_target_changed,
 };
-use super::staging::{StagedEntry, TempFile};
+use super::staging::StagedEntry;
+#[cfg(any(test, feature = "test-support"))]
+use super::staging::TempFile;
 use super::{ApplyError, ExpectedEntry, RollbackError, apply_err_into_io, at};
 
 /// Subdirectory inside `{root}/.arborsync-tmp/` (Bucket B) holding active
