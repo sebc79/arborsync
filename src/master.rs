@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -6,26 +6,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arborsync_core::control::{MasterControlReq, MasterControlResp};
+use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::master::{
     FulfillJob, Master, MasterError, MasterStep, Reply, StartRecoveryRequest, reclaim_trash,
     survey_central,
 };
 use arborsync_core::path::host_to_canonical;
-use arborsync_core::protocol::ProtocolMessage;
+use arborsync_core::protocol::{ProtocolMessage, TransferFailure, TransferId};
+use arborsync_core::transfer::PreparedFulfill;
 use arborsync_core::transport::{
     self, AttemptLimiter, Connection, Incoming, PeerAllowlist, SendStream, TransportError,
     listen_with,
 };
-use arborsync_core::{LoadedMaster, ReloadError};
+use arborsync_core::tune::FulfillAdmission;
+use arborsync_core::{CanonicalPath, LoadedMaster, ReloadError};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::actor::Actor;
-use crate::daemon::{
-    self, FulfillSent, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK, MAX_SIGNATURES,
-};
+use crate::daemon::{self, HANDSHAKE_TIMEOUT, MAX_INBOUND_BULK, MAX_SIGNATURES};
 use crate::hash_pump::HashPump;
 use crate::reload::{ReloadTrigger, apply_file_log_level};
 use crate::watch::{WatchCommand, WatchControl, WatchHandle, watch_channel};
@@ -35,6 +36,7 @@ const MAX_OUTBOUND_BULK: usize = 16;
 const MAX_PREAUTH_ACCEPTS: usize = 64;
 
 type MasterHandle = Actor<Master>;
+type FulfillKey = (TransferId, String, CanonicalPath, ContentHash);
 
 struct SessionEntry {
     slave_id: String,
@@ -44,10 +46,12 @@ struct SessionEntry {
 
 impl SessionEntry {
     fn close(&self, reason: &[u8]) {
-        if let Some(conn) = &self.conn {
-            conn.close(reason);
+        if !*self.replaced.borrow() {
+            if let Some(conn) = &self.conn {
+                conn.close(reason);
+            }
+            let _ = self.replaced.send(true);
         }
-        let _ = self.replaced.send(true);
     }
 }
 
@@ -78,12 +82,12 @@ impl SessionTable {
         }
     }
 
-    fn remove(&mut self, session_id: u64) {
-        if let Some(entry) = self.by_id.remove(&session_id) {
-            if self.active_by_slave.get(&entry.slave_id) == Some(&session_id) {
-                self.active_by_slave.remove(&entry.slave_id);
-            }
+    fn remove(&mut self, session_id: u64) -> Option<SessionEntry> {
+        let entry = self.by_id.remove(&session_id)?;
+        if self.active_by_slave.get(&entry.slave_id) == Some(&session_id) {
+            self.active_by_slave.remove(&entry.slave_id);
         }
+        Some(entry)
     }
 
     fn close_slave(&mut self, slave_id: &str, reason: &[u8]) {
@@ -115,8 +119,13 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Ok(mut table) = self.sessions.lock() {
-            table.remove(self.session_id);
+        let entry = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut table| table.remove(self.session_id));
+        if let Some(entry) = entry {
+            entry.close(b"session_end");
         }
         let (session_id, peer) = (self.session_id, self.peer);
         self.master.send(move |st| st.detach_session(session_id, peer));
@@ -462,12 +471,15 @@ async fn accept_session(
     tokio::pin!(reask_sleep);
     let inbound_bulk_sem = Arc::new(Semaphore::new(MAX_INBOUND_BULK));
     let outbound_bulk_sem = Arc::new(Semaphore::new(MAX_OUTBOUND_BULK));
+    let large_bulk_sem = Arc::new(Semaphore::new(1));
+    let active_fulfills = Arc::new(Mutex::new(HashSet::new()));
     let sig_sem = Arc::new(Semaphore::new(MAX_SIGNATURES));
     let mut bulk_in: JoinSet<anyhow::Result<Reply>> = JoinSet::new();
     let drive = SessionDrive {
         master: &master, session_id, peer, slave_id: &slave_id, conn: &conn,
         write_tx: &write_tx, limiter: &limiter, ip,
-        outbound_bulk_sem: &outbound_bulk_sem, sig_sem: &sig_sem, stop_rx: stop_rx.clone(),
+        outbound_bulk_sem: &outbound_bulk_sem, large_bulk_sem: &large_bulk_sem,
+        active_fulfills: &active_fulfills, sig_sem: &sig_sem, stop_rx: stop_rx.clone(),
     };
 
     let Some(first_msg) = race_handshake(
@@ -529,8 +541,23 @@ struct SessionDrive<'a> {
     limiter: &'a Mutex<AttemptLimiter>,
     ip: IpAddr,
     outbound_bulk_sem: &'a Arc<Semaphore>,
+    large_bulk_sem: &'a Arc<Semaphore>,
+    active_fulfills: &'a Arc<Mutex<HashSet<FulfillKey>>>,
     sig_sem: &'a Arc<Semaphore>,
     stop_rx: watch::Receiver<bool>,
+}
+
+struct ActiveFulfillGuard {
+    active: Arc<Mutex<HashSet<FulfillKey>>>,
+    key: FulfillKey,
+}
+
+impl Drop for ActiveFulfillGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.active.lock() {
+            set.remove(&self.key);
+        }
+    }
 }
 
 struct FulfillGuard {
@@ -562,7 +589,7 @@ impl SessionDrive<'_> {
         let Some((step, fulfill_id)) = self
             .call_live(move |m| {
                 let step = m.step_session(Some(session_id), peer, msg)?;
-                let fulfill_id = matches!(step, MasterStep::FulfillBulk(_))
+                let fulfill_id = matches!(step, MasterStep::FulfillBulk { .. })
                     .then(|| m.begin_fulfill(peer));
                 Ok((step, fulfill_id))
             })
@@ -597,40 +624,50 @@ impl SessionDrive<'_> {
                 });
                 Ok(hangup)
             }
-            MasterStep::FulfillBulk(job) => {
-                self.spawn_bulk_fulfill(job, fulfill_id.expect("fulfill id"));
+            MasterStep::FulfillBulk { job, size } => {
+                self.spawn_bulk_fulfill(job, size, fulfill_id.expect("fulfill id"));
                 Ok(false)
             }
         }
     }
 
-    fn spawn_bulk_fulfill(&self, job: FulfillJob, fulfill_id: u64) {
-        let (conn, write_tx, master, sem, peer) = (
+    fn spawn_bulk_fulfill(&self, job: FulfillJob, size: Option<u64>, fulfill_id: u64) {
+        let guard = FulfillGuard {
+            master: self.master.clone(),
+            id: fulfill_id,
+        };
+        let key = (
+            job.transfer_id,
+            job.checkout_id.clone(),
+            job.path.clone(),
+            job.want_hash,
+        );
+        {
+            let mut active = self.active_fulfills.lock().expect("active_fulfills");
+            if !active.insert(key.clone()) {
+                drop(guard);
+                return;
+            }
+        }
+        let active_guard = ActiveFulfillGuard {
+            active: Arc::clone(self.active_fulfills),
+            key,
+        };
+        let (conn, write_tx, master, sem, large_sem, peer, stop_rx) = (
             self.conn.clone(),
             self.write_tx.clone(),
             self.master.clone(),
             Arc::clone(self.outbound_bulk_sem),
+            Arc::clone(self.large_bulk_sem),
             self.peer,
+            self.stop_rx.clone(),
         );
+        let is_large = size.is_some_and(FulfillAdmission::is_large);
         tokio::spawn(async move {
-            let _guard = FulfillGuard { master: master.clone(), id: fulfill_id };
-            let Ok(_permit) = sem.acquire_owned().await else { return };
-            let master_bytes = master.clone();
-            match daemon::send_prepared_fulfill(
-                &conn,
-                job,
-                move |bytes| master_bytes.send(move |st| st.note_bulk_out(peer, bytes)),
-            ).await {
-                Ok(FulfillSent::Bulk) => {}
-                Ok(FulfillSent::Control(out)) => {
-                    let out_log = out.clone();
-                    master.send(move |st| st.note_outbound(peer, &out_log));
-                    if let Err(err) = enqueue_control(&write_tx, vec![out]) {
-                        log::warn!("master fulfill: {err:#}");
-                    }
-                }
-                Err(err) => log::warn!("master fulfill: {err:#}"),
-            }
+            let _guard = guard;
+            let _active_guard = active_guard;
+            run_master_fulfill(conn, write_tx, master, sem, large_sem, peer, stop_rx, job, is_large)
+                .await;
         });
     }
 
@@ -684,6 +721,121 @@ fn enqueue_control(write_tx: &UnboundedSender<Vec<ProtocolMessage>>, msgs: Vec<P
     if msgs.is_empty() { Ok(()) } else { daemon::send_control(write_tx, msgs) }
 }
 
+async fn wait_stopped(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn acquire_or_stop(
+    sem: &Arc<Semaphore>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if *stop_rx.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_stopped(stop_rx) => None,
+        permit = Arc::clone(sem).acquire_owned() => {
+            if *stop_rx.borrow() {
+                None
+            } else {
+                permit.ok()
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_master_fulfill(
+    conn: Connection,
+    write_tx: UnboundedSender<Vec<ProtocolMessage>>,
+    master: MasterHandle,
+    sem: Arc<Semaphore>,
+    large_sem: Arc<Semaphore>,
+    peer: [u8; 32],
+    mut stop_rx: watch::Receiver<bool>,
+    job: FulfillJob,
+    is_large: bool,
+) {
+    let _large_permit = if is_large {
+        match acquire_or_stop(&large_sem, &mut stop_rx).await {
+            Some(permit) => Some(permit),
+            None => return,
+        }
+    } else {
+        None
+    };
+    let Some(_permit) = acquire_or_stop(&sem, &mut stop_rx).await else {
+        return;
+    };
+    if *stop_rx.borrow() {
+        return;
+    }
+    let (transfer_id, checkout_id, path, host) = (
+        job.transfer_id,
+        job.checkout_id.clone(),
+        job.path.clone(),
+        job.host.clone(),
+    );
+    let prepared = match tokio::task::spawn_blocking(move || job.prepare_stream()).await {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(err)) => {
+            log::warn!("master fulfill {}: {err:#}", host.display());
+            if !*stop_rx.borrow() {
+                let out = ProtocolMessage::transfer_failed(
+                    transfer_id,
+                    checkout_id,
+                    path,
+                    TransferFailure::Other {
+                        code: "io".into(),
+                        message: err.to_string(),
+                    },
+                );
+                let out_log = out.clone();
+                master.send(move |st| st.note_outbound(peer, &out_log));
+                let _ = enqueue_control(&write_tx, vec![out]);
+            }
+            return;
+        }
+        Err(err) => {
+            log::warn!("master fulfill join {}: {err}", host.display());
+            return;
+        }
+    };
+    if *stop_rx.borrow() {
+        return;
+    }
+    match prepared {
+        PreparedFulfill::Bulk(bulk) => {
+            let bytes = bulk.header.size;
+            master.send(move |st| st.note_bulk_out(peer, bytes));
+            tokio::select! {
+                biased;
+                _ = wait_stopped(&mut stop_rx) => {}
+                res = transport::write_bulk_stream(&conn, bulk) => {
+                    if let Err(err) = res {
+                        log::warn!("master fulfill: {err:#}");
+                    }
+                }
+            }
+        }
+        PreparedFulfill::Control(out) => {
+            let out_log = out.clone();
+            master.send(move |st| st.note_outbound(peer, &out_log));
+            if let Err(err) = enqueue_control(&write_tx, vec![out]) {
+                log::warn!("master fulfill: {err:#}");
+            }
+        }
+    }
+}
+
 fn rescan_off_lock(master: &MasterHandle) -> anyhow::Result<arborsync_core::HashPlan> {
     let (root, store) = master
         .call_blocking(|st| (st.central_root().to_path_buf(), st.storage_handle()))
@@ -708,7 +860,10 @@ fn watch_central(
     };
     crate::watch::run_watch_loop(
         &root, debounce, rescan_every, rescan_on_arm, "watch error, rescanning", control,
-        |host| host_to_canonical(&root, host).ok(),
+        |host| {
+            let path = host_to_canonical(&root, host).ok()?;
+            (!path.has_reserved_root_name()).then_some(path)
+        },
         |events| {
             let Some(res) = master.call_blocking(move |st| {
                 let mut hash = Vec::new();
@@ -762,7 +917,7 @@ mod tests {
     use super::{MasterHandle, SessionGuard, SessionTable, enqueue_control};
     use crate::actor::Actor;
     use arborsync_core::LocalEvent;
-    use arborsync_core::master::{Master, Reply};
+    use arborsync_core::master::{Master, MasterStep, Reply};
     use arborsync_core::meta::{FileMetadata, hash_bytes};
     use arborsync_core::protocol::{
         BulkEncoding, BulkHeader, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
@@ -771,7 +926,7 @@ mod tests {
     use arborsync_core::test_support::{
         ALICE, MTIME, MemoryContent, SyncSandbox, alice_master, p, subscribe,
     };
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, Semaphore, watch};
     use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
@@ -1327,6 +1482,101 @@ mod tests {
                 announced.iter().any(|p| p == expected),
                 "expected fanout for {expected}, got {announced:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_guard_drop_signals_stop_for_its_own_session() {
+        let (_sandbox, master) = test_master();
+        let sessions = Arc::new(Mutex::new(SessionTable::default()));
+        let (guard, stop_rx) = register_test_session(&sessions, &master, 10, "dev-alice", ALICE);
+        assert!(!*stop_rx.borrow(), "live session must start unstopped");
+
+        drop(guard);
+
+        assert!(
+            *stop_rx.borrow(),
+            "dropping SessionGuard must signal stop_rx so spawned fulfill tasks abort"
+        );
+        assert!(sessions.lock().expect("sessions").by_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_bulk_gate_cancels_on_stop_and_never_blocks_small_files() {
+        let sem = Arc::new(Semaphore::new(super::MAX_OUTBOUND_BULK));
+        let large_sem = Arc::new(Semaphore::new(1));
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        // First large transfer holds the single large-file permit and 1 outbound permit.
+        let mut rx_hold = stop_rx.clone();
+        let _large_hold = super::acquire_or_stop(&large_sem, &mut rx_hold)
+            .await
+            .expect("first large permit");
+        let _bulk_hold = super::acquire_or_stop(&sem, &mut rx_hold)
+            .await
+            .expect("first outbound permit");
+
+        // A second large transfer queues on large_sem without consuming outbound_bulk_sem.
+        let large_sem_wait = Arc::clone(&large_sem);
+        let mut rx_wait = stop_rx.clone();
+        let waiting = tokio::spawn(async move {
+            super::acquire_or_stop(&large_sem_wait, &mut rx_wait).await
+        });
+        tokio::task::yield_now().await;
+
+        // Small files still acquire outbound_bulk_sem freely while large files queue.
+        let mut rx_small = stop_rx.clone();
+        let small_permit = super::acquire_or_stop(&sem, &mut rx_small).await;
+        assert!(small_permit.is_some(), "small file must not wait on large_bulk_sem");
+        drop(small_permit);
+
+        // Stopping the session immediately cancels the queued large transfer.
+        let _ = stop_tx.send(true);
+        let waited = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("stop_tx must wake waiting acquire_or_stop")
+            .unwrap();
+        assert!(waited.is_none(), "cancelled fulfill must not acquire permit");
+    }
+
+    #[tokio::test]
+    async fn master_signature_request_reports_file_size_for_admission() {
+        let (sandbox, master) = test_master();
+        master
+            .call(|st| st.handle(ALICE, subscribe("dev-alice", &[("src", "/src")])))
+            .await
+            .unwrap();
+        let root = sandbox.central_root().to_path_buf();
+        let body = vec![0x5a; 4096];
+        sandbox.tree(&root).file("src/payload.bin", &body);
+        master
+            .call(|st| st.note_local(LocalEvent::Changed(p("/src/payload.bin"))))
+            .await
+            .unwrap();
+        let want_hash = hash_bytes(&body);
+
+        let step = master
+            .call(move |st| {
+                st.step_session(
+                    None,
+                    ALICE,
+                    ProtocolMessage::SignatureRequest {
+                        transfer_id: TransferId(7),
+                        checkout_id: "src".into(),
+                        path: p("/src/payload.bin"),
+                        want_hash,
+                        signature: Vec::new(),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        match step {
+            MasterStep::FulfillBulk { job, size } => {
+                assert_eq!(job.path, p("/src/payload.bin"));
+                assert_eq!(size, Some(body.len() as u64));
+            }
+            other => panic!("expected FulfillBulk with size, got {other:?}"),
         }
     }
 }

@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::io;
 
 use crate::apply;
 use crate::crawl::{
     DirListPage, RescanStat, RescanStated, RescanWalk, STEP_BUDGET, WalkError, Walked,
 };
+use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashPlan};
 use crate::index;
 use crate::merkle::{DirChild, file_node};
-use crate::meta::{self, FileMetadata, Inspected};
+use crate::meta::{self, DirMetadata, EntryKind, FileMetadata, Inspected};
 use crate::path::{
     CanonicalPath, EntryName, canonical_to_host, confine_host, join_central, strip_central,
 };
@@ -17,7 +18,7 @@ use crate::rules::{TreeAuthority, WalkAction, decide_under};
 use crate::storage::CheckoutId;
 
 use super::outbound::{DirtyMode, LockKind};
-use super::{Reply, Slave, SlaveError, is_reserved};
+use super::{Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
 
 impl Slave {
     pub fn crawl_pending(&self) -> bool {
@@ -316,21 +317,92 @@ impl Slave {
     ) -> Result<(), SlaveError> {
         let (local, relative) = self.checkout_target(checkout_id, path)?;
         let host = confine_host(&local, &relative)?;
-        fs::create_dir_all(&host).map_err(SlaveError::io(&host))?;
-        let found = meta::collect_from_path(&host)
-            .map_err(SlaveError::io(&host))?
-            .unwrap_or_else(|| FileMetadata::directory(0, 0o040755));
-        apply::mutate(
+        let default_dir = DirMetadata::new(0, 0o040755);
+
+        // Step 1: Attempt conditional creation via the no-replace mutation layer
+        // (never calling raw `fs::create_dir_all`, which follows symlinks).
+        let committed = match apply::mutate(
             &local,
             &relative,
-            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(found.clone())),
+            apply::Mutation::Create(apply::PreparedEntry::Dir(default_dir)),
             None,
-        )?;
-        let ck = self.checkout(checkout_id)?.id.clone();
-        if self.meta(checkout_id, path)?.is_none() {
-            self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
-            self.write_index(&ck, path, Some(&found), index::LastSynced::Keep)?;
+        )? {
+            apply::MutationResult::Applied(committed) => committed,
+            apply::MutationResult::Diverged(obs) => {
+                // Existing real directory on disk: preserve it and its children
+                // untouched, only ensuring its verified DirMetadata is indexed.
+                if let Some(existing_dir) = obs.as_meta().and_then(FileMetadata::as_dir) {
+                    return self.index_ensured_dir(checkout_id, path, existing_dir);
+                }
+                if matches!(obs, apply::ObservedEntry::NonDirAncestor) {
+                    return Err(SlaveError::Io {
+                        path: host,
+                        source: io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "cannot create directory under non-directory ancestor",
+                        ),
+                    });
+                }
+                if matches!(obs, apply::ObservedEntry::Unreadable)
+                    && !self.suppress_sidecar(checkout_id, path)
+                {
+                    return Err(self.unreadable_err(checkout_id, path)?);
+                }
+
+                // Unexpected non-directory occupant (e.g. unindexed local symlink
+                // pointing to a directory, dangling symlink, or regular file):
+                // replace with a real directory while preserving the displaced
+                // occupant as a conflict sidecar before committing the index.
+                match apply::mutate(
+                    &local,
+                    &relative,
+                    apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(default_dir)),
+                    None,
+                )? {
+                    apply::MutationResult::Applied(committed) => committed,
+                    apply::MutationResult::Diverged(_) => {
+                        unreachable!("ForceInstall(Dir) never diverges")
+                    }
+                }
+            }
+        };
+
+        let result = (|| -> Result<(), SlaveError> {
+            if let Some(displaced) = committed.displaced() {
+                self.preserve_displaced(
+                    checkout_id,
+                    path,
+                    displaced,
+                    Some(EntryKind::Dir),
+                    ContentHash::ZERO,
+                    SidecarPolicy::AlwaysIfDiffers,
+                )?;
+            }
+            let dir_meta = meta::collect_dir_metadata(&host)
+                .map_err(SlaveError::io(&host))?
+                .unwrap_or(default_dir);
+            self.index_ensured_dir(checkout_id, path, dir_meta)
+        })();
+        if let Err(err) = result {
+            committed.rollback();
+            return Err(err);
         }
+        Ok(())
+    }
+
+    fn index_ensured_dir(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        dir_meta: DirMetadata,
+    ) -> Result<(), SlaveError> {
+        let dir_file_meta = dir_meta.into_file_metadata();
+        if self.meta(checkout_id, path)?.as_ref() == Some(&dir_file_meta) {
+            return Ok(());
+        }
+        let ck = self.checkout(checkout_id)?.id.clone();
+        self.index_ancestors(checkout_id, path, index::LastSynced::Keep)?;
+        self.write_index(&ck, path, Some(&dir_file_meta), index::LastSynced::Keep)?;
         Ok(())
     }
 

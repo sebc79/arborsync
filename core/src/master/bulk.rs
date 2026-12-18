@@ -468,13 +468,17 @@ impl Master {
                 ProtocolMessage::transfer_failed(transfer_id, checkout_id, path, failure),
             )));
         }
-        Ok(MasterStep::FulfillBulk(FulfillJob {
-            transfer_id,
-            host: canonical_to_host(&self.central_root, &path),
-            checkout_id,
-            path,
-            want_hash,
-            signature,
-        }))
+        let size = self.meta(&path)?.map(|m| m.size());
+        Ok(MasterStep::FulfillBulk {
+            job: FulfillJob {
+                transfer_id,
+                host: canonical_to_host(&self.central_root, &path),
+                checkout_id,
+                path,
+                want_hash,
+                signature,
+            },
+            size,
+        })
     }
 }

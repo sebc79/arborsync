@@ -13,7 +13,8 @@ use filetime::FileTime;
 
 use crate::hash::{ContentHash, FileNode};
 use crate::meta::{
-    self, EntryKind, FileMetadata, Observation, VerifiedMetadata, hash_bytes, hash_file,
+    self, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata, SymlinkMetadata,
+    VerifiedMetadata, hash_bytes, hash_file,
 };
 use crate::path::{CanonicalPath, RESERVED_TMP, confine_host, is_reserved_root_entry};
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
@@ -607,42 +608,9 @@ impl ExpectedEntry {
     pub fn matches(&self, observed: &VerifiedMetadata) -> bool {
         match self {
             Self::Exact(want) => match (want, observed.as_meta()) {
-                (
-                    FileMetadata::File {
-                        size: w_size,
-                        mtime_ns: w_mtime,
-                        mode: w_mode,
-                        content_hash: w_hash,
-                    },
-                    FileMetadata::File {
-                        size: o_size,
-                        mtime_ns: o_mtime,
-                        mode: o_mode,
-                        content_hash: o_hash,
-                    },
-                ) => {
-                    w_size == o_size
-                        && w_mtime == o_mtime
-                        && (w_mode & 0o7777) == (o_mode & 0o7777)
-                        && w_hash == o_hash
-                }
-                (
-                    FileMetadata::Symlink {
-                        size: w_size,
-                        mtime_ns: w_mtime,
-                        content_hash: w_hash,
-                        ..
-                    },
-                    FileMetadata::Symlink {
-                        size: o_size,
-                        mtime_ns: o_mtime,
-                        content_hash: o_hash,
-                        ..
-                    },
-                ) => w_size == o_size && w_mtime == o_mtime && w_hash == o_hash,
-                (FileMetadata::Dir { mode: w_mode, .. }, FileMetadata::Dir { mode: o_mode, .. }) => {
-                    (w_mode & 0o7777) == (o_mode & 0o7777)
-                }
+                (FileMetadata::File(w), FileMetadata::File(o)) => w == o,
+                (FileMetadata::Symlink(w), FileMetadata::Symlink(o)) => w == o,
+                (FileMetadata::Dir(w), FileMetadata::Dir(o)) => w.mode() == o.mode(),
                 _ => false,
             },
             Self::ExactNode(want) => observed.file_node() == *want,
@@ -655,24 +623,27 @@ impl ExpectedEntry {
 
 /// Prepared target entry for a filesystem mutation.
 pub(crate) enum PreparedEntry<'a> {
-    File(LiveSource<'a>, FileMetadata),
-    Symlink(LiveSource<'a>, FileMetadata),
-    Dir(FileMetadata),
+    File(LiveSource<'a>, RegularFileMetadata),
+    Symlink(LiveSource<'a>, SymlinkMetadata),
+    Dir(DirMetadata),
     MetaOnly(FileMetadata),
 }
 
 impl<'a> PreparedEntry<'a> {
     pub(crate) fn from_source(meta: FileMetadata, source: LiveSource<'a>) -> Self {
-        match meta.kind() {
-            EntryKind::File => Self::File(source, meta),
-            EntryKind::Symlink => Self::Symlink(source, meta),
-            EntryKind::Dir => Self::Dir(meta),
+        match meta {
+            FileMetadata::File(file) => Self::File(source, file),
+            FileMetadata::Symlink(sym) => Self::Symlink(source, sym),
+            FileMetadata::Dir(dir) => Self::Dir(dir),
         }
     }
 
-    pub(crate) fn meta(&self) -> &FileMetadata {
+    pub(crate) fn meta(&self) -> FileMetadata {
         match self {
-            Self::File(_, m) | Self::Symlink(_, m) | Self::Dir(m) | Self::MetaOnly(m) => m,
+            Self::File(_, m) => FileMetadata::File(*m),
+            Self::Symlink(_, m) => FileMetadata::Symlink(*m),
+            Self::Dir(m) => FileMetadata::Dir(*m),
+            Self::MetaOnly(m) => m.clone(),
         }
     }
 }
@@ -720,6 +691,13 @@ impl ObservedEntry {
             Observation::Absent => Self::Absent,
             Observation::Present(meta) => Self::Present(meta),
             Observation::Unreadable => Self::Unreadable,
+        }
+    }
+
+    pub fn as_meta(&self) -> Option<&FileMetadata> {
+        match self {
+            Self::Present(meta) | Self::NonEmptyDir(meta) => Some(meta.as_meta()),
+            Self::Absent | Self::NonDirAncestor | Self::Unreadable => None,
         }
     }
 
@@ -967,9 +945,9 @@ fn cleanup_empty_parents(created_parents: &[PathBuf]) {
 }
 
 fn restore_entry_meta(target: &Path, meta: &FileMetadata) -> Result<(), ApplyError> {
-    match *meta {
-        FileMetadata::Symlink { mtime_ns, .. } => set_symlink_mtime(target, mtime_ns),
-        FileMetadata::File { .. } | FileMetadata::Dir { .. } => apply_mode_and_mtime(target, meta),
+    match meta {
+        FileMetadata::Symlink(sym) => set_symlink_mtime(target, sym.mtime_ns()),
+        FileMetadata::File(_) | FileMetadata::Dir(_) => apply_mode_and_mtime(target, meta),
     }
 }
 
@@ -1363,18 +1341,8 @@ fn ensure_parents_for_mutation(
 fn stage_prepared(root: &Path, entry: PreparedEntry<'_>) -> Result<StagedEntry, ApplyError> {
     match entry {
         PreparedEntry::File(source, meta) => {
-            let FileMetadata::File {
-                size,
-                content_hash,
-                mode,
-                mtime_ns,
-            } = meta
-            else {
-                return Err(at(root)(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "PreparedEntry::File requires FileMetadata::File",
-                )));
-            };
+            let (size, content_hash, mode, mtime_ns) =
+                (meta.size(), meta.content_hash(), meta.mode(), meta.mtime_ns());
             let tmp = match source {
                 LiveSource::Bytes(bytes) => {
                     check_size(bytes.len() as u64, size)?;
@@ -1418,18 +1386,8 @@ fn stage_prepared(root: &Path, entry: PreparedEntry<'_>) -> Result<StagedEntry, 
             Ok(StagedEntry(tmp.into_path()))
         }
         PreparedEntry::Symlink(source, meta) => {
-            let FileMetadata::Symlink {
-                size,
-                content_hash,
-                mtime_ns,
-                ..
-            } = meta
-            else {
-                return Err(at(root)(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "PreparedEntry::Symlink requires FileMetadata::Symlink",
-                )));
-            };
+            let (size, content_hash, mtime_ns) =
+                (meta.size(), meta.content_hash(), meta.mtime_ns());
             let target_bytes: Vec<u8> = match source {
                 LiveSource::Bytes(bytes) => {
                     verify_size_and_hash(bytes.len() as u64, hash_bytes(bytes), size, content_hash)?;
@@ -1480,8 +1438,8 @@ fn apply_meta_verified(
     new: &FileMetadata,
     expected: Option<&ExpectedEntry>,
 ) -> Result<MutationResult, ApplyError> {
-    match *new {
-        FileMetadata::Dir { .. } => {
+    match new {
+        FileMetadata::Dir(_) => {
             let obs = meta::observe_path(target).map_err(at(target))?;
             let Observation::Present(verified) = obs else {
                 return Ok(MutationResult::Diverged(ObservedEntry::from_observation(obs)));
@@ -1503,12 +1461,13 @@ fn apply_meta_verified(
                 },
             }))
         }
-        FileMetadata::File {
-            size,
-            mode,
-            mtime_ns,
-            content_hash,
-        } => {
+        FileMetadata::File(file_meta) => {
+            let (size, mode, mtime_ns, content_hash) = (
+                file_meta.size(),
+                file_meta.mode(),
+                file_meta.mtime_ns(),
+                file_meta.content_hash(),
+            );
             let (mut file, fmd) = match meta::open_regular_nofollow(target) {
                 Ok(pair) => pair,
                 Err(err) if meta::is_missing_or_non_regular(&err) => {
@@ -1546,12 +1505,9 @@ fn apply_meta_verified(
                 },
             }))
         }
-        FileMetadata::Symlink {
-            size,
-            mtime_ns,
-            content_hash,
-            ..
-        } => {
+        FileMetadata::Symlink(sym_meta) => {
+            let (size, mtime_ns, content_hash) =
+                (sym_meta.size(), sym_meta.mtime_ns(), sym_meta.content_hash());
             let obs = meta::observe_path(target).map_err(at(target))?;
             let Observation::Present(verified) = obs else {
                 return Ok(MutationResult::Diverged(ObservedEntry::from_observation(obs)));
@@ -1614,6 +1570,7 @@ pub(crate) fn mutate(
             };
             match entry {
                 PreparedEntry::Dir(meta) => {
+                    let meta = FileMetadata::from(meta);
                     let _widen = widen_parent(&target)?;
                     match fs::create_dir(&target) {
                         Ok(()) => {
@@ -1697,6 +1654,7 @@ pub(crate) fn mutate(
             if path.as_str() == "/" {
                 return match new {
                     PreparedEntry::Dir(meta) => {
+                        let meta = FileMetadata::from(meta);
                         apply_meta_verified(&target, &meta, Some(&expected))
                     }
                     _ => Err(ApplyError::EscapesRoot),
@@ -1707,6 +1665,7 @@ pub(crate) fn mutate(
                 let PreparedEntry::Dir(meta) = new else {
                     unreachable!()
                 };
+                let meta = FileMetadata::from(meta);
                 return apply_meta_verified(&target, &meta, Some(&expected));
             }
 
@@ -1729,7 +1688,7 @@ pub(crate) fn mutate(
                 )));
             }
 
-            let new_meta = new.meta().clone();
+            let new_meta = new.meta();
             let new_is_dir = new_meta.is_dir();
             let mut staged = stage_prepared(root, new)?;
             let _widen = widen_parent(&target)?;
@@ -1964,6 +1923,7 @@ pub(crate) fn mutate(
             if path.as_str() == "/" {
                 return match entry {
                     PreparedEntry::Dir(meta) => {
+                        let meta = FileMetadata::from(meta);
                         create_dir_all_with_mode(&target, meta.mode() & 0o7777, defer)?;
                         apply_mode_and_mtime(&target, &meta)?;
                         Ok(MutationResult::Applied(CommittedChange {
@@ -1974,7 +1934,8 @@ pub(crate) fn mutate(
                     _ => Err(ApplyError::EscapesRoot),
                 };
             }
-            if let PreparedEntry::Dir(meta) = entry {
+            if let PreparedEntry::Dir(dir_meta) = entry {
+                let meta = FileMetadata::from(dir_meta);
                 let created_parents = match target.parent() {
                     Some(parent) => match ensure_parents_for_mutation(parent, defer.as_deref_mut())?
                     {
@@ -2001,7 +1962,7 @@ pub(crate) fn mutate(
                         }));
                     }
                     Ok(_) => {
-                        let mut staged = stage_prepared(root, PreparedEntry::Dir(meta.clone()))?;
+                        let mut staged = stage_prepared(root, PreparedEntry::Dir(dir_meta))?;
                         let _widen = widen_parent(&target)?;
                         let displaced = match exchange_with_dir_widen(staged.path(), &target) {
                             Ok((true, orig_dir_mode)) => {
@@ -3101,10 +3062,11 @@ mod tests {
         meta: &FileMetadata,
         defer: Option<&mut DirSyncBatch>,
     ) -> Result<(), ApplyError> {
+        let dir_meta = DirMetadata::try_from(meta.clone()).expect("dir metadata");
         mutate(
             root,
             path,
-            Mutation::ForceInstall(PreparedEntry::Dir(meta.clone())),
+            Mutation::ForceInstall(PreparedEntry::Dir(dir_meta)),
             defer,
         )?;
         Ok(())
@@ -3646,7 +3608,7 @@ mod tests {
         fs::write(&existing, b"local").unwrap();
 
         let incoming = b"incoming";
-        let meta = FileMetadata::file(
+        let meta = RegularFileMetadata::new(
             incoming.len() as u64,
             1_700_000_000_000,
             0o100644,
@@ -3671,7 +3633,7 @@ mod tests {
         let under_file = mutate(
             &root,
             &CanonicalPath::parse("/src/x/child").unwrap(),
-            Mutation::Create(PreparedEntry::Dir(FileMetadata::directory(
+            Mutation::Create(PreparedEntry::Dir(DirMetadata::new(
                 1_700_000_000_000,
                 0o040755,
             ))),
@@ -3690,12 +3652,14 @@ mod tests {
         let root = prepare_root(&base.path().join("root")).unwrap();
 
         let v1 = b"abc";
-        let m1 = FileMetadata::file(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let m1_file =
+            RegularFileMetadata::new(v1.len() as u64, 1_700_000_000_000, 0o100644, hash_bytes(v1));
+        let m1 = FileMetadata::from(m1_file);
         let path = CanonicalPath::parse("/f.txt").unwrap();
         let res = mutate(
             &root,
             &path,
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1.clone())),
+            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(v1), m1_file)),
             None,
         )
         .unwrap();
@@ -3709,13 +3673,14 @@ mod tests {
 
         // Conditional Replace expecting v1 must diverge and preserve "xyz".
         let v2 = b"new-content";
-        let m2 = FileMetadata::file(v2.len() as u64, 1_700_000_000_001, 0o100644, hash_bytes(v2));
+        let m2 =
+            RegularFileMetadata::new(v2.len() as u64, 1_700_000_000_001, 0o100644, hash_bytes(v2));
         let res = mutate(
             &root,
             &path,
             Mutation::Replace {
                 expected: ExpectedEntry::ExactNode(crate::merkle::file_node(&m1)),
-                new: PreparedEntry::File(LiveSource::Bytes(v2), m2.clone()),
+                new: PreparedEntry::File(LiveSource::Bytes(v2), m2),
             },
             None,
         )
@@ -3756,10 +3721,11 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = prepare_root(&base.path().join("root")).unwrap();
 
-        let d_meta = FileMetadata::directory(1_700_000_000_000, 0o040755);
+        let d_dir = DirMetadata::new(1_700_000_000_000, 0o040755);
+        let d_meta = FileMetadata::from(d_dir);
         let d_path = CanonicalPath::parse("/d").unwrap();
         assert!(matches!(
-            mutate(&root, &d_path, Mutation::Create(PreparedEntry::Dir(d_meta.clone())), None).unwrap(),
+            mutate(&root, &d_path, Mutation::Create(PreparedEntry::Dir(d_dir)), None).unwrap(),
             MutationResult::Applied(_)
         ));
         fs::write(root.join("d/child"), b"local").unwrap();
@@ -3797,19 +3763,20 @@ mod tests {
         assert!(root.join("d").is_dir());
 
         // mutate_rename refuses to overwrite an existing destination and supports discard.
-        let a_meta = FileMetadata::file(1, 1_700_000_000_000, 0o100644, hash_bytes(b"a"));
-        let b_meta = FileMetadata::file(1, 1_700_000_000_000, 0o100644, hash_bytes(b"b"));
+        let a_file = RegularFileMetadata::new(1, 1_700_000_000_000, 0o100644, hash_bytes(b"a"));
+        let a_meta = FileMetadata::from(a_file);
+        let b_file = RegularFileMetadata::new(1, 1_700_000_000_000, 0o100644, hash_bytes(b"b"));
         mutate(
             &root,
             &CanonicalPath::parse("/a").unwrap(),
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"a"), a_meta.clone())),
+            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"a"), a_file)),
             None,
         )
         .unwrap();
         mutate(
             &root,
             &CanonicalPath::parse("/b").unwrap(),
-            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"b"), b_meta)),
+            Mutation::Create(PreparedEntry::File(LiveSource::Bytes(b"b"), b_file)),
             None,
         )
         .unwrap();

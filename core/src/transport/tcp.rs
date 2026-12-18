@@ -21,10 +21,21 @@ use super::{KEEP_ALIVE, MAX_IDLE_MS, TransportError, stream_err};
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const GOAWAY_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
-const MAX_OUTBOUND_UNI: usize = 256;
-/// 256 outbound uni per side + headroom for control, keepalive, and closing streams.
-const YAMUX_MAX_STREAMS: usize = 544;
+const KEEPALIVE_TICK: Duration = Duration::from_secs(2);
+/// Strictly below `yamux`'s internal `MAX_ACK_BACKLOG = 256` so saturating
+/// outbound unidirectional bulk streams can never block `TAG_BI` control or
+/// `TAG_PING` keepalive stream opens.
+pub const TCP_MAX_OUTBOUND_UNI: usize = 240;
+/// `2 * TCP_MAX_OUTBOUND_UNI` (480) + generous headroom for transient
+/// drop-reap lag on both sides, control, and keepalive streams so `yamux`
+/// never terminates the session with `TooManyStreams`.
+const YAMUX_MAX_STREAMS: usize = 1024;
 const YAMUX_SPLIT_SEND_SIZE: usize = 32 * 1024;
+/// Bound yamux's connection receive window so per-stream auto-tuning cannot
+/// inflate a single bulk stream to hundreds of MiB (starving WindowUpdates and
+/// inflating OS TCP send buffers past MAX_IDLE_MS). Each stream begins with
+/// yamux's 256 KiB default window; 16 MiB of headroom caps growth cleanly.
+const YAMUX_MAX_CONN_RECV_WINDOW: usize = YAMUX_MAX_STREAMS * 256 * 1024 + 16 * 1024 * 1024;
 const MAX_UNTAGGED_INBOUND: usize = 64;
 
 const TAG_BI: u8 = 0x01;
@@ -42,6 +53,7 @@ fn yamux_config() -> yamux::Config {
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(YAMUX_MAX_STREAMS);
     cfg.set_split_send_size(YAMUX_SPLIT_SEND_SIZE);
+    cfg.set_max_connection_receive_window(Some(YAMUX_MAX_CONN_RECV_WINDOW));
     cfg
 }
 
@@ -304,7 +316,11 @@ impl Drop for ConnAlive {
     }
 }
 
-type OutboundReq = oneshot::Sender<Result<yamux::Stream, TransportError>>;
+struct OutboundReq {
+    tx: oneshot::Sender<Result<yamux::Stream, TransportError>>,
+    priority: bool,
+}
+
 type YamuxConn = yamux::Connection<Compat<ActivityTrack<TlsStream<TcpStream>>>>;
 
 struct TcpConnInner {
@@ -394,7 +410,7 @@ impl TcpConnection {
                 outbound_tx,
                 inbound_bi_rx: tokio::sync::Mutex::new(inbound_bi_rx),
                 inbound_uni_rx: tokio::sync::Mutex::new(inbound_uni_rx),
-                uni_permits: Arc::new(Semaphore::new(MAX_OUTBOUND_UNI)),
+                uni_permits: Arc::new(Semaphore::new(TCP_MAX_OUTBOUND_UNI)),
                 closed_tx,
                 closed_rx,
                 closed_err,
@@ -427,7 +443,11 @@ impl TcpConnection {
             return Err(self.inner.closed_err());
         }
         let (tx, rx) = oneshot::channel();
-        if self.inner.outbound_tx.send(tx).is_err() {
+        let req = OutboundReq {
+            tx,
+            priority: tag != TAG_UNI,
+        };
+        if self.inner.outbound_tx.send(req).is_err() {
             return Err(self.inner.closed_err());
         }
         let mut stream = tokio::select! {
@@ -446,6 +466,7 @@ impl TcpConnection {
         Ok(bridge_bi(
             stream,
             self.inner.closed_rx.clone(),
+            Arc::clone(&self.inner.closed_err),
             Arc::clone(&self.inner.alive),
         ))
     }
@@ -455,6 +476,7 @@ impl TcpConnection {
         Ok(bridge_bi(
             stream,
             self.inner.closed_rx.clone(),
+            Arc::clone(&self.inner.closed_err),
             Arc::clone(&self.inner.alive),
         ))
     }
@@ -483,6 +505,8 @@ impl TcpConnection {
         let stream = self.inner.recv_inbound(&self.inner.inbound_uni_rx).await?;
         Ok(TcpRecvStream {
             inner: Some(RecvInner::Uni(stream.compat())),
+            closed_err: Arc::clone(&self.inner.closed_err),
+            bi_err: None,
             _alive: Arc::clone(&self.inner.alive),
         })
     }
@@ -506,7 +530,10 @@ async fn run_driver(mut st: DriverState) {
     let mut pending_outbound = VecDeque::new();
     let mut untagged = Vec::new();
     let ping_in_flight = Arc::new(AtomicBool::new(false));
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + KEEP_ALIVE, KEEP_ALIVE);
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + KEEPALIVE_TICK,
+        KEEPALIVE_TICK,
+    );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let close_reason = loop {
@@ -541,7 +568,7 @@ async fn run_driver(mut st: DriverState) {
                     );
                     tokio::spawn(async move {
                         let (tx, rx) = oneshot::channel();
-                        if tx_out.send(tx).is_ok() {
+                        if tx_out.send(OutboundReq { tx, priority: true }).is_ok() {
                             let s = tokio::select! {
                                 biased;
                                 _ = wait_closed(&mut closed) => None,
@@ -549,6 +576,7 @@ async fn run_driver(mut st: DriverState) {
                             };
                             if let Some(mut s) = s {
                                 if AsyncWriteExt::write_all(&mut s, &[TAG_PING]).await.is_ok() {
+                                    let _ = AsyncWriteExt::flush(&mut s).await;
                                     let mut buf = [0u8; 1];
                                     tokio::select! {
                                         _ = AsyncReadExt::read(&mut s, &mut buf) => {}
@@ -571,8 +599,8 @@ async fn run_driver(mut st: DriverState) {
         }
     }
     let _ = st.closed_tx.send(true);
-    for tx in pending_outbound.drain(..) {
-        let _ = tx.send(Err(TransportError::Closed));
+    for req in pending_outbound.drain(..) {
+        let _ = req.tx.send(Err(TransportError::Closed));
     }
     drop(untagged);
     drop(st.inbound_bi_tx);
@@ -611,42 +639,13 @@ fn poll_dispatch_tag(
     }
 }
 
-fn pump_yamux(
+fn drain_inbound_and_untagged(
     cx: &mut Context<'_>,
     conn: &mut YamuxConn,
-    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundReq>,
-    pending_outbound: &mut VecDeque<OutboundReq>,
     untagged: &mut Vec<yamux::Stream>,
     bi_tx: &mpsc::UnboundedSender<yamux::Stream>,
     uni_tx: &mpsc::UnboundedSender<yamux::Stream>,
 ) -> Poll<Option<String>> {
-    while let Poll::Ready(Some(req)) = outbound_rx.poll_recv(cx) {
-        if !req.is_closed() {
-            pending_outbound.push_back(req);
-        }
-    }
-    while let Some(front) = pending_outbound.front() {
-        if front.is_closed() {
-            pending_outbound.pop_front();
-            continue;
-        }
-        match conn.poll_new_outbound(cx) {
-            Poll::Ready(Ok(stream)) => {
-                if let Some(tx) = pending_outbound.pop_front() {
-                    let _ = tx.send(Ok(stream));
-                }
-            }
-            Poll::Pending => break,
-            Poll::Ready(Err(err)) => {
-                let msg = err.to_string();
-                if let Some(tx) = pending_outbound.pop_front() {
-                    let _ = tx.send(Err(TransportError::Stream(msg.clone())));
-                }
-                return Poll::Ready(Some(msg));
-            }
-        }
-    }
-
     let mut i = 0;
     while i < untagged.len() {
         let stream = untagged.remove(i);
@@ -676,6 +675,66 @@ fn pump_yamux(
     }
 }
 
+fn pump_yamux(
+    cx: &mut Context<'_>,
+    conn: &mut YamuxConn,
+    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundReq>,
+    pending_outbound: &mut VecDeque<OutboundReq>,
+    untagged: &mut Vec<yamux::Stream>,
+    bi_tx: &mpsc::UnboundedSender<yamux::Stream>,
+    uni_tx: &mpsc::UnboundedSender<yamux::Stream>,
+) -> Poll<Option<String>> {
+    // 1. Always reap dropped streams and drain inbound frames FIRST so
+    //    `yamux::Connection::streams` reflects released permits before opening
+    //    any new outbound streams.
+    if let Poll::Ready(stop) = drain_inbound_and_untagged(cx, conn, untagged, bi_tx, uni_tx) {
+        return Poll::Ready(stop);
+    }
+
+    while let Poll::Ready(Some(req)) = outbound_rx.poll_recv(cx) {
+        if !req.tx.is_closed() {
+            if req.priority {
+                pending_outbound.push_front(req);
+            } else {
+                pending_outbound.push_back(req);
+            }
+        }
+    }
+    let mut opened_any = false;
+    while let Some(front) = pending_outbound.front() {
+        if front.tx.is_closed() {
+            pending_outbound.pop_front();
+            continue;
+        }
+        match conn.poll_new_outbound(cx) {
+            Poll::Ready(Ok(stream)) => {
+                opened_any = true;
+                if let Some(req) = pending_outbound.pop_front() {
+                    let _ = req.tx.send(Ok(stream));
+                }
+            }
+            Poll::Pending => break,
+            Poll::Ready(Err(err)) => {
+                let msg = err.to_string();
+                if let Some(req) = pending_outbound.pop_front() {
+                    let _ = req.tx.send(Err(TransportError::Stream(msg.clone())));
+                }
+                return Poll::Ready(Some(msg));
+            }
+        }
+    }
+
+    // 2. If any outbound stream was opened, poll yamux again so newly attached
+    //    stream receivers register with the connection waker and flush promptly.
+    if opened_any {
+        if let Poll::Ready(stop) = drain_inbound_and_untagged(cx, conn, untagged, bi_tx, uni_tx) {
+            return Poll::Ready(stop);
+        }
+    }
+
+    Poll::Pending
+}
+
 /// Bridges a bidirectional `yamux::Stream` to an independent `(ReadHalf, WriteHalf)` pair
 /// via a single `copy_bidirectional` task so `yamux::Stream::poll_read` (which sends window
 /// updates through `yamux::Stream`'s single-waker `mpsc::Sender`) can never clobber a
@@ -683,14 +742,24 @@ fn pump_yamux(
 fn bridge_bi(
     stream: yamux::Stream,
     closed_rx: watch::Receiver<bool>,
+    closed_err: Arc<Mutex<Option<String>>>,
     alive: Arc<ConnAlive>,
 ) -> (TcpSendStream, TcpRecvStream) {
     let (app, mut bridge) = tokio::io::duplex(256 * 1024);
     let mut task_closed = closed_rx.clone();
+    let bi_err = Arc::new(Mutex::new(None));
+    let task_bi_err = Arc::clone(&bi_err);
     tokio::spawn(async move {
         let mut ys = stream.compat();
         tokio::select! {
-            _ = tokio::io::copy_bidirectional(&mut ys, &mut bridge) => {}
+            res = tokio::io::copy_bidirectional(&mut ys, &mut bridge) => {
+                if let Err(err) = res {
+                    let mut slot = task_bi_err.lock().expect("bi_err");
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+            }
             _ = wait_closed(&mut task_closed) => {}
         }
     });
@@ -703,6 +772,8 @@ fn bridge_bi(
         },
         TcpRecvStream {
             inner: Some(RecvInner::Bi(r)),
+            closed_err,
+            bi_err: Some(bi_err),
             _alive: alive,
         },
     )
@@ -786,6 +857,8 @@ enum RecvInner {
 
 pub struct TcpRecvStream {
     inner: Option<RecvInner>,
+    closed_err: Arc<Mutex<Option<String>>>,
+    bi_err: Option<Arc<Mutex<Option<String>>>>,
     _alive: Arc<ConnAlive>,
 }
 
@@ -793,14 +866,39 @@ impl TcpRecvStream {
     pub fn stop(&mut self) {
         self.inner.take();
     }
+
+    fn close_reason(&self) -> Option<String> {
+        if let Some(msg) = self.closed_err.lock().expect("closed_err").clone() {
+            if !msg.is_empty() {
+                return Some(msg);
+            }
+        }
+        if let Some(bi_err) = &self.bi_err {
+            if let Some(msg) = bi_err.lock().expect("bi_err").clone() {
+                if !msg.is_empty() {
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    }
 }
 
 impl AsyncRead for TcpRecvStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut().inner.as_mut() {
+        let this = self.get_mut();
+        let had_space = buf.remaining() > 0;
+        let before = buf.filled().len();
+        let res = match this.inner.as_mut() {
             Some(RecvInner::Uni(s)) => Pin::new(s).poll_read(cx, buf),
             Some(RecvInner::Bi(r)) => Pin::new(r).poll_read(cx, buf),
             None => Poll::Ready(Ok(())),
+        };
+        if matches!(res, Poll::Ready(Ok(()))) && had_space && buf.filled().len() == before {
+            if let Some(msg) = this.close_reason() {
+                return Poll::Ready(Err(io::Error::other(msg)));
+            }
         }
+        res
     }
 }

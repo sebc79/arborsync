@@ -1119,3 +1119,388 @@ fn inbound_pending_and_pending_pull_block_local_dirty_until_settled() {
         "local edit after pull completion must not be blocked: {followup:?}"
     );
 }
+
+#[test]
+fn reconcile_local_link_to_dir() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    fs::create_dir_all(root.join("folder")).unwrap();
+    fs::write(root.join("folder/inside.txt"), b"keep-folder-intact").unwrap();
+    std::os::unix::fs::symlink("folder", &host).unwrap();
+
+    let reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let idx = a.meta("src", &p(P)).unwrap();
+    let conflicts: Vec<_> = fs::read_dir(root.join(".arborsync-conflicts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        !conflicts.is_empty(),
+        "expected conflict sidecar for displaced symlink (reply={reply:?})"
+    );
+    let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(b"folder"));
+    assert!(
+        sidecar.exists(),
+        "expected symlink target sidecar at {}",
+        sidecar.display()
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), b"folder");
+    assert!(
+        idx.as_ref().unwrap().is_dir(),
+        "index must record a dir, got {idx:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir(), "disk must hold a real dir");
+    assert!(
+        !disk_md.file_type().is_symlink(),
+        "disk must not remain a symlink"
+    );
+    assert!(root.join("folder").is_dir());
+    assert_eq!(
+        fs::read(root.join("folder/inside.txt")).unwrap(),
+        b"keep-folder-intact"
+    );
+}
+
+#[test]
+fn reconcile_local_regular_file_at_master_dir_preserves_conflict() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    let original = b"unindexed local file content";
+    fs::write(&host, original).unwrap();
+
+    let _reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(original));
+    assert!(
+        sidecar.exists(),
+        "expected regular file sidecar at {}",
+        sidecar.display()
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), original);
+    let idx = a.meta("src", &p(P)).unwrap();
+    assert!(
+        idx.as_ref().unwrap().is_dir(),
+        "index must record a dir, got {idx:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir(), "disk must hold a real dir");
+}
+
+#[test]
+fn reconcile_local_dangling_symlink_at_master_dir_preserves_conflict() {
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    let target = "does-not-exist-anywhere";
+    std::os::unix::fs::symlink(target, &host).unwrap();
+
+    let _reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let sidecar = conflict_sidecar_path(&root, &p(P), &hash_bytes(target.as_bytes()));
+    assert!(
+        sidecar.exists(),
+        "expected dangling symlink sidecar at {}",
+        sidecar.display()
+    );
+    assert_eq!(fs::read(&sidecar).unwrap(), target.as_bytes());
+    let idx = a.meta("src", &p(P)).unwrap();
+    assert!(
+        idx.as_ref().unwrap().is_dir(),
+        "index must record a dir, got {idx:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir(), "disk must hold a real dir");
+    assert!(!disk_md.file_type().is_symlink());
+}
+
+#[test]
+fn reconcile_existing_unindexed_local_dir_preserved_without_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let root = a.local("src");
+    let host = root.join("x");
+    fs::create_dir_all(&host).unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(host.join("keep.txt"), b"local-child-data").unwrap();
+
+    let _reply = a.send(dir_list_resp(
+        "src",
+        "/src",
+        None,
+        vec![dir_child_dir(
+            "x",
+            arborsync_core::merkle::empty_dir_node(),
+        )],
+        false,
+    ));
+
+    let conflicts: Vec<_> = fs::read_dir(root.join(".arborsync-conflicts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        conflicts.is_empty(),
+        "existing real dir must not produce conflict sidecars, got {conflicts:?}"
+    );
+    let disk_md = fs::symlink_metadata(&host).unwrap();
+    assert!(disk_md.is_dir());
+    assert_eq!(disk_md.permissions().mode() & 0o7777, 0o750);
+    assert_eq!(
+        fs::read(host.join("keep.txt")).unwrap(),
+        b"local-child-data"
+    );
+    let idx = a.meta("src", &p(P)).unwrap().expect("dir must be indexed");
+    assert!(idx.is_dir(), "index must record a dir, got {idx:?}");
+    assert_eq!(idx.mode() & 0o7777, 0o750);
+}
+
+#[test]
+fn mode_roundtrip() {
+    check_mode(0o644);
+}
+
+#[test]
+fn canonical_mode_roundtrip() {
+    check_mode(0o100644);
+}
+
+fn check_mode(mode: u32) {
+    use arborsync_core::protocol::{ProtocolMessage, TransferId, decode_control, encode_control};
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+    let body = b"data";
+    let (id, _, _) = m.expect_sig_req(
+        ALICE,
+        decode_control(
+            &encode_control(&ProtocolMessage::FileAnnounce {
+                transfer_id: TransferId(11),
+                checkout_id: "src".into(),
+                path: p(P),
+                new: file_meta_at(body, MTIME, mode),
+                basis: None,
+            })
+            .unwrap(),
+        )
+        .unwrap()
+        .0,
+    );
+    let _reply = m
+        .apply_bulk(ALICE, whole_header_id(id, "src", P, body), body)
+        .unwrap();
+    let before = m.meta(&p(P)).unwrap().unwrap();
+    m.rescan().unwrap();
+    let after = m.meta(&p(P)).unwrap().unwrap();
+    assert_eq!(file_node(&before), file_node(&after));
+    assert_eq!(before.mode(), 0o100644);
+}
+
+#[test]
+fn raw_non_canonical_wire_announcements_normalize_all_entry_kinds_across_rescan() {
+    use arborsync_core::hash::ContentHash;
+    use arborsync_core::meta::FileMetadata;
+    use arborsync_core::protocol::{TransferId, decode_control, encode_control};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    enum RawWireFileMetadata {
+        File {
+            size: u64,
+            mtime_ns: i64,
+            mode: u32,
+            content_hash: ContentHash,
+        },
+        Dir {
+            mtime_ns: i64,
+            mode: u32,
+        },
+        Symlink {
+            size: u64,
+            mtime_ns: i64,
+            mode: u32,
+            content_hash: ContentHash,
+        },
+    }
+
+    fn craft_raw_announce_frame(
+        transfer_id: u64,
+        path: &str,
+        canonical: &FileMetadata,
+        raw: &RawWireFileMetadata,
+    ) -> Vec<u8> {
+        let cfg = bincode::config::standard();
+        let mut frame = encode_control(&ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId(transfer_id),
+            checkout_id: "src".into(),
+            path: p(path),
+            new: canonical.clone(),
+            basis: None,
+        })
+        .unwrap();
+        let canonical_bytes = bincode::serde::encode_to_vec(canonical, cfg).unwrap();
+        let raw_bytes = bincode::serde::encode_to_vec(raw, cfg).unwrap();
+        assert_ne!(
+            canonical_bytes, raw_bytes,
+            "raw wire payload must differ from canonical encoding"
+        );
+        let payload = &frame[4..];
+        let matches: Vec<usize> = payload
+            .windows(canonical_bytes.len())
+            .enumerate()
+            .filter_map(|(idx, window)| (window == canonical_bytes.as_slice()).then_some(idx))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected unique FileMetadata slice in frame"
+        );
+        let pos = 4 + matches[0];
+        frame.splice(pos..pos + canonical_bytes.len(), raw_bytes);
+        let new_len = (frame.len() - 4) as u32;
+        frame[0..4].copy_from_slice(&new_len.to_be_bytes());
+        frame
+    }
+
+    let s = SyncSandbox::new();
+    let mut m = two_slave_master(&s, MemoryContent::new());
+    m.sub_alice();
+
+    // 1. Regular file with raw wire mode 0o644 (missing S_IFREG).
+    let file_path = "/src/raw-file";
+    let body = b"raw-file-body";
+    let file_hash = hash_bytes(body);
+    let file_frame = craft_raw_announce_frame(
+        21,
+        file_path,
+        &FileMetadata::file(body.len() as u64, MTIME, 0o100644, file_hash),
+        &RawWireFileMetadata::File {
+            size: body.len() as u64,
+            mtime_ns: MTIME,
+            mode: 0o644,
+            content_hash: file_hash,
+        },
+    );
+    let (file_msg, used) = decode_control(&file_frame).unwrap();
+    assert_eq!(used, file_frame.len());
+    let (file_id, _, _) = m.expect_sig_req(ALICE, file_msg);
+    let reply = m
+        .apply_bulk(ALICE, whole_header_id(file_id, "src", file_path, body), body)
+        .unwrap();
+    assert!(matches!(
+        reply,
+        arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
+    ));
+    let file_before = m.meta(&p(file_path)).unwrap().unwrap();
+    assert_eq!(file_before.mode(), 0o100644);
+
+    // 2. Directory with raw wire mode 0o755 (missing S_IFDIR).
+    let dir_path = "/src/raw-dir";
+    let dir_frame = craft_raw_announce_frame(
+        22,
+        dir_path,
+        &FileMetadata::directory(MTIME, 0o040755),
+        &RawWireFileMetadata::Dir {
+            mtime_ns: MTIME,
+            mode: 0o755,
+        },
+    );
+    let (dir_msg, used) = decode_control(&dir_frame).unwrap();
+    assert_eq!(used, dir_frame.len());
+    let reply = m.handle(ALICE, dir_msg).unwrap();
+    assert!(matches!(
+        reply,
+        arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
+    ));
+    let dir_before = m.meta(&p(dir_path)).unwrap().unwrap();
+    assert_eq!(dir_before.mode(), 0o040755);
+
+    // 3. Symlink with raw wire mode 0o755 (missing S_IFLNK and non-canonical perms).
+    let link_path = "/src/raw-link";
+    let target = b"raw-file";
+    let link_hash = hash_bytes(target);
+    let link_frame = craft_raw_announce_frame(
+        23,
+        link_path,
+        &FileMetadata::symlink(target.len() as u64, MTIME, 0o120777, link_hash),
+        &RawWireFileMetadata::Symlink {
+            size: target.len() as u64,
+            mtime_ns: MTIME,
+            mode: 0o755,
+            content_hash: link_hash,
+        },
+    );
+    let (link_msg, used) = decode_control(&link_frame).unwrap();
+    assert_eq!(used, link_frame.len());
+    let (link_id, _, _) = m.expect_sig_req(ALICE, link_msg);
+    let reply = m
+        .apply_bulk(
+            ALICE,
+            whole_header_id(link_id, "src", link_path, target),
+            target,
+        )
+        .unwrap();
+    assert!(matches!(
+        reply,
+        arborsync_core::master::Reply::Send(ProtocolMessage::TransferResult(TransferResult {
+            outcome: TransferOutcome::Accepted(_),
+            ..
+        }))
+    ));
+    let link_before = m.meta(&p(link_path)).unwrap().unwrap();
+    assert_eq!(link_before.mode(), 0o120777);
+
+    // Rescan must leave every FileNode and canonical mode completely invariant!
+    m.rescan().unwrap();
+    let file_after = m.meta(&p(file_path)).unwrap().unwrap();
+    let dir_after = m.meta(&p(dir_path)).unwrap().unwrap();
+    let link_after = m.meta(&p(link_path)).unwrap().unwrap();
+
+    assert_eq!(file_node(&file_before), file_node(&file_after));
+    assert_eq!(file_after.mode(), 0o100644);
+    assert_eq!(file_node(&dir_before), file_node(&dir_after));
+    assert_eq!(dir_after.mode(), 0o040755);
+    assert_eq!(file_node(&link_before), file_node(&link_after));
+    assert_eq!(link_after.mode(), 0o120777);
+}

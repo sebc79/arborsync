@@ -37,6 +37,7 @@ type ControlOutboundSlot = Arc<Mutex<Option<UnboundedSender<Vec<ProtocolMessage>
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_QUEUED_LOCAL_EVENTS: usize = 4096;
+const MAX_URGENT_BURST: usize = 8;
 
 struct ControlSlotGuard(ControlOutboundSlot);
 impl Drop for ControlSlotGuard {
@@ -587,7 +588,8 @@ async fn session(
     let (walk_tx, mut walk_rx) = unbounded_channel::<ProtocolMessage>();
     let (write_err_tx, mut write_err_rx) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(msg) = next_outbound(&mut urgent_rx, &mut walk_rx).await {
+        let mut urgent_streak = 0usize;
+        while let Some(msg) = next_outbound(&mut urgent_rx, &mut walk_rx, &mut urgent_streak).await {
             if let Err(err) = transport::write_frame(&mut send, &msg).await {
                 let _ = write_err_tx.send(err);
                 return;
@@ -867,11 +869,33 @@ impl CrawlDriver {
 async fn next_outbound(
     urgent: &mut UnboundedReceiver<ProtocolMessage>,
     walk: &mut UnboundedReceiver<ProtocolMessage>,
+    urgent_streak: &mut usize,
 ) -> Option<ProtocolMessage> {
+    if *urgent_streak >= MAX_URGENT_BURST {
+        if let Ok(msg) = walk.try_recv() {
+            *urgent_streak = 0;
+            return Some(msg);
+        }
+    }
     tokio::select! {
         biased;
-        msg = urgent.recv() => match msg { Some(m) => Some(m), None => walk.recv().await },
-        msg = walk.recv() => match msg { Some(m) => Some(m), None => urgent.recv().await },
+        msg = urgent.recv() => match msg {
+            Some(m) => {
+                *urgent_streak = urgent_streak.saturating_add(1);
+                Some(m)
+            }
+            None => {
+                *urgent_streak = 0;
+                walk.recv().await
+            }
+        },
+        msg = walk.recv() => match msg {
+            Some(m) => {
+                *urgent_streak = 0;
+                Some(m)
+            }
+            None => urgent.recv().await,
+        },
     }
 }
 
@@ -1171,7 +1195,11 @@ fn watch_checkout(
     let label = format!("watch {checkout}");
     crate::watch::run_watch_loop(
         local, debounce, rescan_every, rescan_on_arm, &label, control,
-        |host| local_to_canonical(local, central, host).ok(),
+        |host| {
+            let path = local_to_canonical(local, central, host).ok()?;
+            let rel = arborsync_core::path::strip_central(central, &path).ok()?;
+            (!rel.has_reserved_root_name()).then_some(path)
+        },
         |events| tx.send_batch(checkout, events).context("session dropped"),
         || tx.send(Work::Rescan { checkout: checkout.into() }).context("session dropped"),
     )
@@ -1216,6 +1244,47 @@ mod tests {
             },
         );
         assert!(outbound.suppress_ask(&key));
+    }
+
+    #[tokio::test]
+    async fn next_outbound_yields_to_walk_after_urgent_burst() {
+        let (urgent_tx, mut urgent_rx) = unbounded_channel();
+        let (walk_tx, mut walk_rx) = unbounded_channel();
+        for i in 1..=20 {
+            urgent_tx
+                .send(ProtocolMessage::SignatureRequest {
+                    transfer_id: TransferId(i),
+                    checkout_id: "shared".into(),
+                    path: CanonicalPath::parse("/shared/a.bin").unwrap(),
+                    want_hash: ContentHash::ZERO,
+                    signature: Vec::new(),
+                })
+                .unwrap();
+        }
+        walk_tx
+            .send(ProtocolMessage::DirListRequest {
+                checkout_id: "knowledge".into(),
+                path: CanonicalPath::parse("/knowledge").unwrap(),
+                after: None,
+            })
+            .unwrap();
+
+        let mut streak = 0usize;
+        let mut saw_walk_at = None;
+        for step in 0..=MAX_URGENT_BURST {
+            let msg = next_outbound(&mut urgent_rx, &mut walk_rx, &mut streak)
+                .await
+                .unwrap();
+            if matches!(msg, ProtocolMessage::DirListRequest { .. }) {
+                saw_walk_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(
+            saw_walk_at,
+            Some(MAX_URGENT_BURST),
+            "walk message must be serviced right after MAX_URGENT_BURST urgent frames"
+        );
     }
 
     #[test]

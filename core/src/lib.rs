@@ -39,7 +39,10 @@ pub use hashing::{HashDone, HashKey, HashNeed, HashOutcome, HashPlan};
 pub use keys::{
     KeyError, format_hex_key, parse_hex_key, public_from_secret, read_static_key, write_static_key,
 };
-pub use meta::{CachedMetadata, EntryKind, FileMetadata, Observation, VerifiedMetadata};
+pub use meta::{
+    CachedMetadata, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata,
+    SymlinkMetadata, VerifiedMetadata,
+};
 pub use path::{
     CanonicalPath, EntryName, PathError, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
     is_reserved_root_entry, local_to_canonical, strip_central,

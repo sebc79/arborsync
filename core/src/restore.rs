@@ -373,20 +373,20 @@ fn apply_disk(
     let mut committed = BTreeMap::new();
     let mut dirs = Vec::new();
     for (path, meta) in manifest {
-        if meta.is_dir() {
-            dirs.push((path, meta));
+        if let FileMetadata::Dir(dir) = meta {
+            dirs.push((path, meta, dir));
         } else {
             let host = confine_host(central_root, path)?;
             let live = meta::refresh_disk_meta(&host, meta).map_err(|err| io_at(&host, err))?;
             committed.insert(path.clone(), live);
         }
     }
-    dirs.sort_by(|(a, _), (b, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
-    for (path, meta) in dirs {
+    dirs.sort_by(|(a, _, _), (b, _, _)| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
+    for (path, meta, dir) in dirs {
         apply::mutate(
             central_root,
             path,
-            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(meta.clone())),
+            apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(*dir)),
             Some(&mut dirty_dirs),
         )?;
         let host = confine_host(central_root, path)?;
@@ -408,8 +408,8 @@ fn install(
 ) -> Result<(), RestoreError> {
     let src_host = canonical_to_host(source, &strip_central(prefix, path)?);
     match meta {
-        FileMetadata::Dir { .. } => {
-            let writable = meta.clone().with_mode((meta.mode() & 0o7777) | 0o700);
+        FileMetadata::Dir(dir) => {
+            let writable = dir.with_mode((dir.mode() & 0o7777) | 0o700);
             apply::mutate(
                 central_root,
                 path,
@@ -417,25 +417,25 @@ fn install(
                 Some(dirty_dirs),
             )?;
         }
-        FileMetadata::File { .. } => {
+        FileMetadata::File(file) => {
             apply::mutate(
                 central_root,
                 path,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::File(
                     apply::LiveSource::HostFile(&src_host),
-                    meta.clone(),
+                    *file,
                 )),
                 Some(dirty_dirs),
             )?;
         }
-        FileMetadata::Symlink { .. } => {
+        FileMetadata::Symlink(sym) => {
             let link_target = fs::read_link(&src_host).map_err(|err| io_at(&src_host, err))?;
             apply::mutate(
                 central_root,
                 path,
                 apply::Mutation::ForceInstall(apply::PreparedEntry::Symlink(
                     apply::LiveSource::SymlinkTarget(link_target.as_os_str()),
-                    meta.clone(),
+                    *sym,
                 )),
                 Some(dirty_dirs),
             )?;

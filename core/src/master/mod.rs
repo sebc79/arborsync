@@ -78,7 +78,10 @@ pub enum MasterStep {
         reply: ProtocolMessage,
         trash: PathBuf,
     },
-    FulfillBulk(FulfillJob),
+    FulfillBulk {
+        job: FulfillJob,
+        size: Option<u64>,
+    },
 }
 
 type PendingKey = ([u8; 32], TransferId);
@@ -330,7 +333,7 @@ impl Master {
             MasterStep::ReclaimTrash { reply, .. } => {
                 self.status.outbound(slave.as_deref(), reply);
             }
-            MasterStep::FulfillBulk(_) => {}
+            MasterStep::FulfillBulk { .. } => {}
         }
         Ok(step)
     }
@@ -351,7 +354,7 @@ impl Master {
                 apply::remove_trash(&trash)?;
                 Ok(Reply::Send(reply))
             }
-            MasterStep::FulfillBulk(job) => {
+            MasterStep::FulfillBulk { job, .. } => {
                 let host = job.host.clone();
                 let reply = match job.into_bulk_or_control().map_err(MasterError::io(&host))? {
                     Ok(xfer) => Reply::Bulk(xfer),
@@ -883,9 +886,11 @@ impl Master {
             let mutation = if meta_only_update {
                 apply::Mutation::ForceInstall(apply::PreparedEntry::MetaOnly(new.clone()))
             } else {
+                let dir_meta = crate::meta::DirMetadata::try_from(new.clone())
+                    .expect("dir announce has dir metadata");
                 match &authority {
                     WriteAuthority::SteadyCas { basis: None } => {
-                        apply::Mutation::Create(apply::PreparedEntry::Dir(new.clone()))
+                        apply::Mutation::Create(apply::PreparedEntry::Dir(dir_meta))
                     }
                     WriteAuthority::SteadyCas { basis: Some(_) } => apply::Mutation::Replace {
                         expected: apply::ExpectedEntry::from_meta(
@@ -893,10 +898,10 @@ impl Master {
                                 .as_ref()
                                 .expect("SteadyCas replace has indexed current"),
                         ),
-                        new: apply::PreparedEntry::Dir(new.clone()),
+                        new: apply::PreparedEntry::Dir(dir_meta),
                     },
                     WriteAuthority::Recovery { .. } => {
-                        apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(new.clone()))
+                        apply::Mutation::ForceInstall(apply::PreparedEntry::Dir(dir_meta))
                     }
                 }
             };
