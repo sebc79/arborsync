@@ -28,16 +28,16 @@ UTF-8 only. Reject non-UTF-8 names (log, skip). `central_root` and each `local` 
 
 ## Scan
 
-**Initial and rescan:** recursive walk. Skip `.arborsync-tmp` and `.arborsync-conflicts` at the tree root being walked. For each entry:
+**Initial and rescan:** descriptor-relative recursive walk via `RootedFs::read_dir_names` (`open_dir_confined` with `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` + `fdopendir`/`readdir` in `RescanWalk` / `walk_children`). Skip `.arborsync-tmp` and `.arborsync-conflicts` at the tree root being walked. For each entry:
 
-1. `symlink_metadata` (do not follow).
+1. Confined `fstatat(..., AT_SYMLINK_NOFOLLOW)` via `open_parent_confined` (`EntryStat`, never following intermediate symlinks or leaving the checkout root).
 2. Classify: file, dir, symlink, or other. Other (devices, sockets, FIFOs): log a warn with the host path and return `None`.
-3. Fill `size`, `mtime_ns`, and `mode`. `mtime_ns` is `st_mtime * 1e9 + st_mtime_nsec` from `symlink_metadata` (negative stamps included). Do not use `Metadata::modified()` and do not skip the path when that clock is missing.
+3. Fill `size`, `mtime_ns`, and `mode`. `mtime_ns` is `st_mtime * 1e9 + st_mtime_nsec` from `EntryStat` (negative stamps included). Do not use `Metadata::modified()` and do not skip the path when that clock is missing.
 4. **Hash decision:**
-   - File (`collect_for_rescan`): hash if no index row, or stored size, mtime, or kind differ. Mode is not a miss. The returned row carries the fresh mode. Periodic rescans, `LocalEvent::Metadata`, `Rename`, and master `survey_central` use this.
+   - File (`collect_for_rescan` / `RootedFs::inspect_for_hash`): hash if no index row, or stored size, mtime, or kind differ. Mode is not a miss. The returned row carries the fresh mode. Periodic rescans, `LocalEvent::Metadata`, `Rename`, and master `survey_central` use this.
    - `LocalEvent::Changed` (Create/Write watcher events) forces a regular-file rehash on both master and slave (`force_rehash`), catching same-size, same-mtime rewrites without reusing the cached hash.
-   - `collect_from_path` hashes a file unconditionally. The miss path falls through to it.
-   - Symlink: always read the target and hash it (`meta::RootedFs::inspect_for_hash` does not reuse by size/mtime).
+   - Off-actor hashing receives a `HashNeed` carrying `target: RootedTarget` (`root` + `CanonicalPath`) and executes `RootedTarget::collect_for_hash` using confined `open_parent_confined` + `openat(..., O_NOFOLLOW | O_NONBLOCK)` / `readlinkat` + `fstatat(..., AT_SYMLINK_NOFOLLOW)`, eliminating host-path TOCTOU across async worker boundaries. `collect_from_path` hashes a file unconditionally. The miss path falls through to it.
+   - Symlink: always read the target via confined `readlinkat` and hash it (`meta::RootedFs::inspect_for_hash` does not reuse by size/mtime).
    - Dir: no content hash. Always re-collect.
 5. Streaming BLAKE3 for files.
 
@@ -56,7 +56,7 @@ Apply: `set_permissions` with `mode & 0o7777` on files and directories after the
 
 In-tree: first-class. `content_hash = BLAKE3(target)`, `size = target.len()`, `mode = SYMLINK_MODE (0o120777)`. Apply with `std::os::unix::fs::symlink` after removing the previous entry if needed. Broken targets are valid.
 
-Do not resolve in-tree links during scan, index, or apply. Resolving duplicates the target as a second leaf and can walk out of the checkout. Regular file reads (`open_regular_nofollow` / `hash_file`) open with `O_NOFOLLOW | O_NONBLOCK` and verify `fstat` is a regular file, so symlinks fail with `ELOOP` and FIFOs never block. A path that changed kind between `symlink_metadata` and open is retried (bounded) and re-collected cleanly.
+Do not resolve in-tree links during scan, index, or apply. Resolving duplicates the target as a second leaf and can walk out of the checkout. Confined root-relative traversal (`open_dir_confined` / `open_parent_confined` via `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`), leaf inspection (`fstatat(..., AT_SYMLINK_NOFOLLOW)` → `EntryStat`, `verify_snapshot`), symlink reads (`readlinkat`), directory reads (`fdopendir` + `readdir` via `RootedFs::read_dir_names`), and regular file opens (`openat(..., O_NOFOLLOW | O_NONBLOCK)` / `open_regular_nofollow` verifying `fstat` is a regular file) eliminate host-path TOCTOU across observation, verification, crawling, and async hashing (`HashNeed.target: RootedTarget` → `RootedTarget::collect_for_hash`), so symlinks fail with `ELOOP` and FIFOs never block. A path that changed kind between `fstatat` and open is retried (bounded) and re-collected cleanly.
 
 ## Errors
 
