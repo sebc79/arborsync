@@ -695,13 +695,21 @@ impl Slave {
         if self.crawl.rescanning(checkout_id) {
             return Ok(());
         }
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let (ck, root_handle, central) = {
+            let checkout = self.checkout(checkout_id)?;
+            (
+                checkout.id.clone(),
+                checkout.root_handle.clone(),
+                checkout.central.clone(),
+            )
+        };
         let indexed = self
             .store
             .get_indexed_meta(&ck, &central)
             .map_err(SlaveError::index)?;
-        let root = match meta::collect_for_rescan_status(&local, indexed.cache_hint())
-            .map_err(SlaveError::io(&local))?
+        let root = match self
+            .checkout_fs(checkout_id)?
+            .collect_for_rescan_status(&central, indexed.cache_hint())?
         {
             meta::Collected::Present(meta) => {
                 if meta.is_dir() {
@@ -724,7 +732,7 @@ impl Slave {
         self.crawl.push_rescan(RescanWalk::begin(
             checkout_id.into(),
             ck,
-            local,
+            root_handle,
             central,
             CanonicalPath::root(),
             root,

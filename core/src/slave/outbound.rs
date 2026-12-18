@@ -1400,10 +1400,17 @@ impl Slave {
         dir: &CanonicalPath,
         child_mode: DirtyMode,
     ) -> Result<(), SlaveError> {
-        let (ck, local, central) = self.checkout_info(checkout_id)?;
+        let (ck, root_handle, central) = {
+            let checkout = self.checkout(checkout_id)?;
+            (
+                checkout.id.clone(),
+                checkout.root_handle.clone(),
+                checkout.central.clone(),
+            )
+        };
+        let fs = crate::meta::RootedFs::from_handle(&root_handle, &central);
         crate::crawl::walk_children(
-            &local,
-            &central,
+            fs,
             dir,
             true,
             true,

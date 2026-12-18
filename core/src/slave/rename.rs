@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
 
 use crate::apply;
 use crate::hash::FileNode;
@@ -389,7 +388,6 @@ impl Slave {
             return Ok(Admission::Allowed);
         }
 
-        let host = self.host_for(checkout_id, &to)?;
         let from_indexed = self.indexed_meta(checkout_id, &from)?;
         let ck = self.checkout(checkout_id)?.id.clone();
         if from_indexed.meta().is_none() {
@@ -515,7 +513,7 @@ impl Slave {
         let dir_matches = !from_present
             || !found.is_dir()
             || (found == from_prev
-                && self.dir_index_matches_disk(checkout_id, &from, &host, pre_marked)?);
+                && self.dir_index_matches_disk(checkout_id, &from, &to, pre_marked)?);
         if !same_content || !agreed_matches || !dir_matches {
             self.schedule_rename_rediscovery(checkout_id, [from, to]);
             return Ok(Admission::Allowed);
@@ -625,11 +623,11 @@ impl Slave {
         &self,
         checkout_id: &str,
         from: &CanonicalPath,
-        to_host: &Path,
+        to: &CanonicalPath,
         pre_marked: Option<(&str, &HashSet<CanonicalPath>)>,
     ) -> Result<bool, SlaveError> {
         let ck = self.checkout(checkout_id)?.id.clone();
-        let to_fs = meta::RootedFs::at_root(to_host);
+        let fs = self.checkout_fs(checkout_id)?;
         for (entry_path, indexed_meta) in self
             .store
             .range_meta(&ck, from)
@@ -644,8 +642,8 @@ impl Slave {
             {
                 return Ok(false);
             }
-            let rel = strip_central(from, &entry_path)?;
-            match to_fs.inspect_for_hash_cached(&rel, Some(&indexed_meta))? {
+            let remapped = index::remap_prefix(from, to, &entry_path);
+            match fs.inspect_for_hash_cached(&remapped, Some(&indexed_meta))? {
                 meta::Inspected::Ready(live) if live != indexed_meta => return Ok(false),
                 meta::Inspected::Absent
                 | meta::Inspected::Obstructed(_)

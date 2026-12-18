@@ -734,7 +734,7 @@ impl Slave {
             let mut extra_publishing: HashSet<&str> = HashSet::new();
             for walk in &batch.finished_rescans {
                 extra_publishing.insert(walk.checkout_id.as_str());
-                let walk_fs = meta::RootedFs::new(&walk.local, &walk.central);
+                let walk_fs = meta::RootedFs::from_handle(&walk.root_handle, &walk.central);
                 let pending_rename_dests = pending_rename_dest_scopes(
                     &self
                         .store

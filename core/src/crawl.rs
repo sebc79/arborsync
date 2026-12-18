@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::hashing::{HashKey, HashNeed};
 use crate::merkle::DirChild;
 use crate::meta::{self, FileMetadata, Inspected};
-use crate::path::{
-    CanonicalPath, EntryName, PathError, canonical_to_host, join_central, strip_central,
-};
+use crate::path::{CanonicalPath, EntryName, PathError, canonical_to_host, join_central};
 use crate::protocol::ProtocolMessage;
 use crate::storage::{CheckoutId, IndexedMeta};
 
@@ -41,7 +39,7 @@ pub(crate) struct RescanWalk {
     pub id: u64,
     pub checkout_id: String,
     pub ck: CheckoutId,
-    pub local: PathBuf,
+    pub root_handle: meta::RootHandle,
     pub central: CanonicalPath,
     pending: Vec<CanonicalPath>,
     open: Option<OpenDir>,
@@ -58,7 +56,7 @@ struct OpenDir {
 pub struct RescanStat {
     walk_id: u64,
     checkout_id: String,
-    local_root: PathBuf,
+    root_handle: meta::RootHandle,
     child: CanonicalPath,
     rel_child: CanonicalPath,
     prior: Option<FileMetadata>,
@@ -72,7 +70,7 @@ pub struct RescanStated {
 
 impl RescanStat {
     pub fn host(&self) -> PathBuf {
-        canonical_to_host(&self.local_root, &self.rel_child)
+        canonical_to_host(self.root_handle.display_root(), &self.rel_child)
     }
 
     pub fn checkout_id(&self) -> &str {
@@ -85,7 +83,7 @@ impl RescanStat {
         } else {
             self.prior.as_ref()
         };
-        let result = meta::RootedFs::at_root(&self.local_root)
+        let result = meta::RootedFs::at_handle(&self.root_handle)
             .inspect_for_hash_cached(&self.rel_child, hint)
             .map_err(|err| match err {
                 meta::RootedFsError::Io { source, .. } => source,
@@ -241,7 +239,7 @@ impl RescanWalk {
     pub(crate) fn begin(
         checkout_id: String,
         ck: CheckoutId,
-        local: PathBuf,
+        root_handle: meta::RootHandle,
         central: CanonicalPath,
         start_rel: CanonicalPath,
         start_meta: Option<FileMetadata>,
@@ -268,7 +266,7 @@ impl RescanWalk {
             id: 0,
             checkout_id,
             ck,
-            local,
+            root_handle,
             central,
             pending,
             open: None,
@@ -315,7 +313,7 @@ impl RescanWalk {
                     needs.push(RescanStat {
                         walk_id: self.id,
                         checkout_id: self.checkout_id.clone(),
-                        local_root: self.local.clone(),
+                        root_handle: self.root_handle.clone(),
                         child,
                         rel_child,
                         prior,
@@ -328,7 +326,7 @@ impl RescanWalk {
             let Some(rel_dir) = self.pending.pop() else {
                 break;
             };
-            let remaining = match meta::RootedFs::at_root(&self.local)
+            let remaining = match meta::RootedFs::at_handle(&self.root_handle)
                 .read_dir_names(&rel_dir, rel_dir.is_root())
             {
                 Ok(meta::DirectoryListing::Entries(names)) => names,
@@ -336,7 +334,7 @@ impl RescanWalk {
                     continue;
                 }
                 Ok(meta::DirectoryListing::Unreadable) => {
-                    let host = canonical_to_host(&self.local, &rel_dir);
+                    let host = canonical_to_host(self.root_handle.display_root(), &rel_dir);
                     log::warn!("skipping {}: permission denied", host.display());
                     continue;
                 }
@@ -438,8 +436,7 @@ impl RescanWalk {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn walk_children<E>(
-    root: &Path,
-    central: &CanonicalPath,
+    fs: meta::RootedFs<'_>,
     start: &CanonicalPath,
     skip_reserved_at_root: bool,
     skip_missing_or_not_dir: bool,
@@ -448,12 +445,10 @@ pub(crate) fn walk_children<E>(
     mut on_path: impl FnMut(PathError) -> E,
     mut visit: impl FnMut(CanonicalPath) -> Result<bool, E>,
 ) -> Result<(), E> {
-    let rooted = meta::RootedFs::at_root(root);
     let mut pending = vec![start.clone()];
     while let Some(dir) = pending.pop() {
-        let rel = strip_central(central, &dir).map_err(&mut on_path)?;
-        let host = canonical_to_host(root, &rel);
-        let entries = match rooted.read_dir_names(&rel, skip_reserved_at_root && rel.is_root()) {
+        let host = fs.display_path(&dir).map_err(&mut on_path)?;
+        let entries = match fs.read_dir_names(&dir, skip_reserved_at_root) {
             Ok(meta::DirectoryListing::Entries(entries)) => entries,
             Ok(meta::DirectoryListing::Missing) => {
                 if skip_missing_or_not_dir {

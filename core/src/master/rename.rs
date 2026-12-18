@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::path::Path;
 
 use crate::apply;
 use crate::hash::FileNode;
@@ -7,7 +6,7 @@ use crate::hashing::HashPlan;
 use crate::index;
 use crate::merkle::file_node;
 use crate::meta::{self, FileMetadata};
-use crate::path::{CanonicalPath, canonical_to_host, strip_central};
+use crate::path::CanonicalPath;
 use crate::protocol::{OperationId, ProtocolMessage, TransferFailure, TransferId};
 use crate::rules::{RenameFanoutRoute, route_rename_fanout};
 use crate::storage::{CheckoutId, CommittedOpOutcome, VerificationBatch};
@@ -554,8 +553,7 @@ impl Master {
         let same_content =
             found.kind() == from_previous.kind() && found.content() == from_previous.content();
         let dir_matches = if from_present && found.is_dir() {
-            let host_to = canonical_to_host(&self.central_root, &to);
-            found == from_previous && self.dir_index_matches_disk(&from, &host_to, pre_marked)?
+            found == from_previous && self.dir_index_matches_disk(&from, &to, pre_marked)?
         } else {
             true
         };
@@ -596,14 +594,14 @@ impl Master {
     fn dir_index_matches_disk(
         &self,
         from: &CanonicalPath,
-        to_host: &Path,
+        to: &CanonicalPath,
         pre_marked: Option<&HashSet<CanonicalPath>>,
     ) -> Result<bool, MasterError> {
         let indexed = self
             .store
             .range_meta(&CheckoutId::master(), from)
             .map_err(MasterError::index)?;
-        let to_fs = meta::RootedFs::at_root(to_host);
+        let fs = self.central_fs();
         for (entry_path, indexed_meta) in indexed {
             if &entry_path == from {
                 continue;
@@ -613,8 +611,8 @@ impl Master {
             {
                 return Ok(false);
             }
-            let rel = strip_central(from, &entry_path)?;
-            match to_fs.inspect_for_hash_cached(&rel, Some(&indexed_meta))? {
+            let remapped = index::remap_prefix(from, to, &entry_path);
+            match fs.inspect_for_hash_cached(&remapped, Some(&indexed_meta))? {
                 meta::Inspected::Ready(live) => {
                     if live != indexed_meta {
                         return Ok(false);

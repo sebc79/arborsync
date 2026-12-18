@@ -41,7 +41,9 @@ use roster::{InterestKey, NotSubscribed, Roster, Session};
 
 pub use crate::apply::{ApplyError, BulkJobId, BulkStage, RollbackError, VerifiedContent};
 pub use crate::transfer::FulfillJob;
-pub use local::{CentralWalk, SurveyEntry, recompute_index, survey_central};
+pub use local::{
+    CentralWalk, SurveyEntry, recompute_index, survey_central, survey_central_handle,
+};
 pub use recovery::{
     RecoveryControlError, SealVerifyJob, SealVerifyOutcome, StartRecoveryOutcome,
     StartRecoveryRequest, abort_recovery_offline, offline_recovery_status,
@@ -209,6 +211,7 @@ pub struct Master {
     cfg: LoadedMaster,
     store: RedbStorage,
     central_root: PathBuf,
+    central_root_handle: meta::RootHandle,
     roster: Roster,
     pending: BulkApplyTracker<PendingKey, MasterPendingMeta>,
     completed_transfers: CompletedTransferCache<PendingKey, TransferResult>,
@@ -230,12 +233,15 @@ impl Master {
             apply::RootRole::Master,
             &store,
         )?;
+        let central_root_handle =
+            meta::RootHandle::open(&central_root).map_err(MasterError::io(&central_root))?;
         let recovery = recovery::RecoveryTracker::load(&store)?;
 
         let mut master = Self {
             cfg,
             store,
             central_root,
+            central_root_handle,
             roster: Roster::default(),
             pending: BulkApplyTracker::new(),
             completed_transfers: CompletedTransferCache::new(),
@@ -284,7 +290,11 @@ impl Master {
     }
 
     pub(super) fn central_fs(&self) -> meta::RootedFs<'_> {
-        meta::RootedFs::at_root(&self.central_root)
+        meta::RootedFs::at_handle(&self.central_root_handle)
+    }
+
+    pub fn central_root_handle(&self) -> meta::RootHandle {
+        self.central_root_handle.clone()
     }
 
     pub(super) fn invalidate_hash_for_write(&mut self, path: &CanonicalPath, is_dir: bool) {

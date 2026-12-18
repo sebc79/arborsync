@@ -1217,8 +1217,6 @@ fn path_has_non_reserved_entries(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn p(raw: &str) -> CanonicalPath {
@@ -1242,12 +1240,9 @@ mod tests {
     }
 
     fn make_checkout(central: &str, source: Option<SourceRecovery>) -> Checkout {
-        Checkout::new(
-            CheckoutId::new("ck"),
-            p(central),
-            PathBuf::from("/tmp/arborsync-test-unused"),
-            source,
-        )
+        let local = std::env::temp_dir();
+        let root_handle = crate::meta::RootHandle::open(&local).unwrap();
+        Checkout::new(CheckoutId::new("ck"), p(central), local, root_handle, source)
     }
 
     fn recovering_fence(prefix: &str, ep: SourceEpoch) -> RecoveryEntry {

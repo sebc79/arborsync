@@ -23930,3 +23930,617 @@ fn post_publish_watermark_helper_and_invalid_rename_fallback_preserve_published_
     );
     assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
 }
+
+/// Round 30 Finding 1 (E2E):
+/// `restore::plan_prefix`, `restore::pretend_lines`, and `restore::restore_prefix`
+/// MUST fail closed when a source subdirectory OR a source regular file is
+/// unreadable (`chmod 000`), never mistaking an unreadable source entry for an
+/// absent entry and never deleting the corresponding live file in central.
+#[test]
+fn restore_refuses_unreadable_source_dir_and_unreadable_source_file_without_deleting_central() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use arborsync_core::RedbStorage;
+    use arborsync_core::restore::{plan_prefix, pretend_lines, restore_prefix};
+
+    // Skip gracefully when running as root (`geteuid() == 0`), because UID 0
+    // bypasses POSIX DAC `0o000` permissions on local filesystems.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    // Subcase A: Unreadable source subdirectory (`sub` -> `0o000`).
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src/sub")).unwrap();
+        fs::write(central.join("src/sub/keep"), b"precious").unwrap();
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/keep"), b"precious").unwrap();
+        let store = RedbStorage::open(&tmp.path().join("index-a.redb")).unwrap();
+
+        fs::set_permissions(source.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let plan_res = plan_prefix(&central, &source, &p("/src"));
+        let pretend_res = pretend_lines(&central, &source, &p("/src"));
+        let restore_res = restore_prefix(&store, &central, &source, &p("/src"));
+
+        fs::set_permissions(source.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            plan_res.is_err(),
+            "plan_prefix must fail closed on unreadable source dir: {plan_res:?}"
+        );
+        assert!(
+            pretend_res.is_err(),
+            "pretend_lines must fail closed on unreadable source dir: {pretend_res:?}"
+        );
+        assert!(
+            restore_res.is_err(),
+            "restore_prefix must fail closed on unreadable source dir: {restore_res:?}"
+        );
+        assert_eq!(
+            fs::read(central.join("src/sub/keep")).unwrap(),
+            b"precious",
+            "central sub/keep must survive failed restore when source sub is unreadable"
+        );
+    }
+
+    // Subcase B: Unreadable source regular file (`keep.txt` -> `0o000`).
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::write(central.join("src/keep.txt"), b"precious-file").unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.txt"), b"precious-file").unwrap();
+        let store = RedbStorage::open(&tmp.path().join("index-b.redb")).unwrap();
+
+        fs::set_permissions(source.join("keep.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let plan_res = plan_prefix(&central, &source, &p("/src"));
+        let pretend_res = pretend_lines(&central, &source, &p("/src"));
+        let restore_res = restore_prefix(&store, &central, &source, &p("/src"));
+
+        fs::set_permissions(source.join("keep.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            plan_res.is_err(),
+            "plan_prefix must fail closed on unreadable source file: {plan_res:?}"
+        );
+        assert!(
+            pretend_res.is_err(),
+            "pretend_lines must fail closed on unreadable source file: {pretend_res:?}"
+        );
+        assert!(
+            restore_res.is_err(),
+            "restore_prefix must fail closed on unreadable source file: {restore_res:?}"
+        );
+        assert_eq!(
+            fs::read(central.join("src/keep.txt")).unwrap(),
+            b"precious-file",
+            "central keep.txt must survive failed restore when source keep.txt is unreadable"
+        );
+    }
+}
+
+/// Round 30 Finding 2 (E2E):
+/// Configured checkout roots and `central_root` are pinned once at activation
+/// into a shared `meta::RootHandle` (`Arc<OwnedFd>` + pinned `(dev, ino)`).
+/// Moving a root directory aside after activation and replacing its host path
+/// with a symlink pointing outside the tree MUST NEVER cause an in-flight
+/// `HashNeed::run()` to read or hash the outside file, MUST reject committing
+/// against the substituted root via `verify_live_root()`, and MUST recover
+/// cleanly once the original root directory is restored.
+#[test]
+fn pinned_root_handle_prevents_root_symlink_swap_from_hashing_outside_file() {
+    use arborsync_core::hashing::HashOutcome;
+
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("f"), b"OUTSIDE_SECRET_DATA").unwrap();
+    let outside_secret_hash = hash_bytes(b"OUTSIDE_SECRET_DATA");
+
+    // 1. Slave side:
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let local = a.local("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+        let _ = a.seed_remote_file("src", "/src/f", b"original-inside");
+        assert_eq!(
+            a.meta("src", &p("/src/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"original-inside")
+        );
+
+        // Edit `/src/f` and queue an external `HashNeed` for `/src/f`.
+        fs::write(local.join("f"), b"edited-inside").unwrap();
+        let plan = a
+            .plan_local("src", LocalEvent::Changed(p("/src/f")))
+            .unwrap();
+        let mut jobs = plan.hash;
+        jobs.extend(a.take_hash_jobs());
+        assert_eq!(jobs.len(), 1, "expected one external HashNeed for /src/f");
+        let job = jobs.into_iter().next().unwrap();
+
+        // Move the checkout root directory aside and replace its pathname with
+        // a symlink pointing to `outside`!
+        let moved_aside = local.with_extension("moved-aside");
+        fs::rename(&local, &moved_aside).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &local).unwrap();
+
+        // `job.run()` MUST anchor on the pinned RootHandle FD (never reopening
+        // `&local` by pathname) and MUST NEVER hash `OUTSIDE_SECRET_DATA`.
+        let done = job.run();
+        if let HashOutcome::File(ref meta) = done.outcome {
+            assert_ne!(
+                meta.content_hash(),
+                outside_secret_hash,
+                "HashNeed::run must NEVER read outside file through swapped root symlink"
+            );
+            assert_eq!(meta.content_hash(), hash_bytes(b"edited-inside"));
+        } else {
+            panic!("expected HashOutcome::File from pinned root FD, got {done:?}");
+        }
+
+        // Delivering `done` while `&local` points to the substituted root MUST
+        // be rejected by `verify_live_root()` without emitting `FileAnnounce`
+        // or committing against the substituted root.
+        let mut msgs = a.commit_hashed_batch(vec![done]).unwrap();
+        msgs.extend(a.drain_hashes().unwrap());
+        assert!(
+            !msgs.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { new, .. }
+                    if new.content_hash() == outside_secret_hash
+            )),
+            "Slave must NEVER announce outside content: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/f")
+            )),
+            "verify_live_root must reject committing /src/f against substituted root: {msgs:?}"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"original-inside"),
+            "index must not advance while checkout root is substituted"
+        );
+
+        // Restore the original checkout directory and verify clean recovery.
+        fs::remove_file(&local).unwrap();
+        fs::rename(&moved_aside, &local).unwrap();
+        let recovered = a.rescan("src").unwrap();
+        assert!(
+            recovered.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/f") && new.content_hash() == hash_bytes(b"edited-inside")
+            )),
+            "Slave must recover cleanly after original checkout root is restored: {recovered:?}"
+        );
+        assert_eq!(
+            a.meta("src", &p("/src/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"edited-inside")
+        );
+    }
+
+    // 2. Master side:
+    {
+        // Populate `outside/src/f` with outside secret bytes as well.
+        fs::create_dir_all(outside.path().join("src")).unwrap();
+        fs::write(outside.path().join("src/f"), b"OUTSIDE_SECRET_DATA").unwrap();
+
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_alice();
+        let central_root = m.central_root().to_path_buf();
+        fs::create_dir_all(central_root.join("src")).unwrap();
+        fs::write(central_root.join("src/f"), b"original-central").unwrap();
+        m.note_local(LocalEvent::Changed(p("/src/f"))).unwrap();
+        let _ = m.poll(ALICE);
+        assert_eq!(
+            m.meta(&p("/src/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"original-central")
+        );
+
+        // Edit `/src/f` and take its external `HashNeed`.
+        fs::write(central_root.join("src/f"), b"edited-central").unwrap();
+        let plan = m.plan_local(LocalEvent::Changed(p("/src/f"))).unwrap();
+        assert_eq!(plan.hash.len(), 1, "expected one Master HashNeed for /src/f");
+        let job = plan.hash.into_iter().next().unwrap();
+
+        // Move `central_root` aside and replace it with a symlink to `outside`.
+        let moved_aside = central_root.with_extension("moved-aside");
+        fs::rename(&central_root, &moved_aside).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &central_root).unwrap();
+
+        let done = job.run();
+        if let HashOutcome::File(ref meta) = done.outcome {
+            assert_ne!(
+                meta.content_hash(),
+                outside_secret_hash,
+                "Master HashNeed::run must NEVER read outside file through swapped central symlink"
+            );
+            assert_eq!(meta.content_hash(), hash_bytes(b"edited-central"));
+        } else {
+            panic!("expected HashOutcome::File from pinned central FD, got {done:?}");
+        }
+
+        // Commit while central_root is substituted MUST reject committing.
+        let followup = m.commit_hashed_batch(vec![done]).unwrap();
+        assert!(followup.hash.is_empty());
+        let polled = m.poll(ALICE);
+        assert!(
+            !polled.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/f")
+            )),
+            "Master verify_live_root must reject committing /src/f against substituted central root: {polled:?}"
+        );
+        assert_eq!(
+            m.meta(&p("/src/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"original-central"),
+            "Master index must not advance while central root is substituted"
+        );
+
+        // Restore `central_root` and verify Master recovers cleanly.
+        fs::remove_file(&central_root).unwrap();
+        fs::rename(&moved_aside, &central_root).unwrap();
+        m.rescan().unwrap();
+        let recovered = m.poll(ALICE);
+        assert!(
+            recovered.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/f") && new.content_hash() == hash_bytes(b"edited-central")
+            )),
+            "Master must recover cleanly after central root is restored: {recovered:?}"
+        );
+        assert_eq!(
+            m.meta(&p("/src/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"edited-central")
+        );
+    }
+}
+
+/// Round 30 Finding 3 (E2E):
+/// When two `Delete` operations (`Delete(/src/x, op_x)` and `Delete(/src/y, op_y)`)
+/// are in flight and `TransferFailure::RecoveryInProgress` arrives for `/src/x`
+/// (calling `clear_outbound_checkout`, which clears BOTH transfer registrations),
+/// a delayed `Accepted(None)` for `/src/y` is ignored while `op_y` remains in
+/// `PENDING_OUTBOUND`. When `RecoveryState(Aborted)` clears `/src/x`, BOTH
+/// `op_x` and the unrelated cleared `op_y` MUST be re-queued and replayed on the
+/// next mismatching `RootAck` — neither may be orphaned.
+#[test]
+fn recovery_cancellation_requeues_unrelated_in_flight_delete() {
+    use arborsync_core::hash::SubtreeRoot;
+    use arborsync_core::recovery::{EpochId, RecoveryEntry};
+
+    let s = SyncSandbox::new();
+    let store = mem_store();
+    let local = s.add_checkout("dev-alice", "src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+    let ck = arborsync_core::CheckoutId::new("src");
+    let _ = a.subscribe();
+    let _ = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    let _ = a.finish_crawl().unwrap();
+
+    // 1. Synchronize `/src/x` and `/src/y` on Slave.
+    let _ = a.seed_remote_file("src", "/src/x", b"vx");
+    let _ = a.seed_remote_file("src", "/src/y", b"vy");
+
+    // 2. Delete both `/src/x` and `/src/y` so both Deletes are in flight.
+    fs::remove_file(local.join("x")).unwrap();
+    fs::remove_file(local.join("y")).unwrap();
+    let mut del_msgs = a.note_local("src", LocalEvent::Removed(p("/src/x"))).unwrap();
+    del_msgs.extend(a.note_local("src", LocalEvent::Removed(p("/src/y"))).unwrap());
+
+    let (tid_x, op_x) = del_msgs
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::Delete {
+                transfer_id,
+                op_id,
+                path,
+                ..
+            } if path == &p("/src/x") => Some((*transfer_id, *op_id)),
+            _ => None,
+        })
+        .expect("expected in-flight Delete(/src/x)");
+    let (tid_y, op_y) = del_msgs
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::Delete {
+                transfer_id,
+                op_id,
+                path,
+                ..
+            } if path == &p("/src/y") => Some((*transfer_id, *op_id)),
+            _ => None,
+        })
+        .expect("expected in-flight Delete(/src/y)");
+
+    // 3. Deliver `TransferFailure::RecoveryInProgress` for `/src/x` ->
+    //    clears checkout outbound transfer registrations (including `tid_y`).
+    let after_fail = a.send_and_drain(ProtocolMessage::TransferResult(TransferResult {
+        id: tid_x,
+        checkout_id: "src".into(),
+        path: p("/src/x"),
+        outcome: TransferOutcome::Failed(TransferFailure::RecoveryInProgress),
+    }));
+    assert!(
+        !after_fail
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Delete { .. })),
+        "RecoveryInProgress must not immediately retry Delete: {after_fail:?}"
+    );
+
+    // 4. Deliver delayed `Accepted(None)` for `tid_y` (ignored because `tid_y`'s
+    //    transfer registration was cleared by `clear_outbound_checkout`).
+    let _ = a.send_and_drain(ProtocolMessage::TransferResult(TransferResult {
+        id: tid_y,
+        checkout_id: "src".into(),
+        path: p("/src/y"),
+        outcome: TransferOutcome::Accepted(None),
+    }));
+    assert_eq!(
+        store.list_pending_outbound(&ck).unwrap().len(),
+        2,
+        "both op_x and op_y must remain in PENDING_OUTBOUND"
+    );
+
+    // 5. Deliver `RecoveryState(Aborted)` covering ONLY `/src/x`.
+    let after_abort = a.send_and_drain(ProtocolMessage::RecoveryState {
+        entries: vec![RecoveryEntry::aborted(
+            p("/src/x"),
+            EpochId::from_bytes([7; 16]),
+            1,
+        )],
+    });
+    assert!(
+        after_abort.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src"
+        )),
+        "RecoveryState(Aborted) must emit RootReport: {after_abort:?}"
+    );
+
+    // 6. Deliver mismatching `RootAck("src", "/src", matched=false)` and an
+    //    unrelated `DirListResponse("/src")` containing only `/src/other`.
+    let mut replayed = a.send_and_drain(root_ack("src", "/src", false, SubtreeRoot::ZERO));
+    let other_meta = file_meta(b"other");
+    replayed.extend(a.send_and_drain(ProtocolMessage::DirListResponse {
+        checkout_id: "src".into(),
+        path: p("/src"),
+        after: None,
+        entries: vec![dir_file("other", &other_meta)],
+        more: false,
+    }));
+    if a.crawl_pending() {
+        replayed.extend(a.finish_crawl().unwrap());
+    }
+
+    let replayed_x: Vec<_> = replayed
+        .iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::Delete {
+                transfer_id,
+                op_id,
+                path,
+                ..
+            } if path == &p("/src/x") => Some((*transfer_id, *op_id)),
+            _ => None,
+        })
+        .collect();
+    let replayed_y: Vec<_> = replayed
+        .iter()
+        .filter_map(|m| match m {
+            ProtocolMessage::Delete {
+                transfer_id,
+                op_id,
+                path,
+                ..
+            } if path == &p("/src/y") => Some((*transfer_id, *op_id)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        replayed_x.len(),
+        1,
+        "Slave must replay Delete(/src/x, op_x): {replayed:?}"
+    );
+    assert_eq!(replayed_x[0].1, op_x);
+    assert_eq!(
+        replayed_y.len(),
+        1,
+        "Slave must replay unrelated Delete(/src/y, op_y) instead of orphaning it: {replayed:?}"
+    );
+    assert_eq!(replayed_y[0].1, op_y);
+
+    // 7. Settle both replayed deletes cleanly.
+    let _ = a.send_and_drain(ProtocolMessage::TransferResult(TransferResult {
+        id: replayed_x[0].0,
+        checkout_id: "src".into(),
+        path: p("/src/x"),
+        outcome: TransferOutcome::Accepted(None),
+    }));
+    let _ = a.send_and_drain(ProtocolMessage::TransferResult(TransferResult {
+        id: replayed_y[0].0,
+        checkout_id: "src".into(),
+        path: p("/src/y"),
+        outcome: TransferOutcome::Accepted(None),
+    }));
+    assert!(
+        store.list_pending_outbound(&ck).unwrap().is_empty(),
+        "PENDING_OUTBOUND must be empty after both replayed deletes settle"
+    );
+}
+
+/// Round 30 Finding 4 (E2E):
+/// When an async `HashNeed` for `/src/d/f` runs AFTER `/src/d` is replaced by a
+/// self-referential symlink `d -> d`, `HashNeed::run()` returns
+/// `HashOutcome::Obstructed("/d")` (or `"/src/d"` on Master). Both Slave and
+/// Master MUST preserve `Obstructed`, remove `/src/d/f`, AND converge `/src/d`
+/// to `Symlink("d")` without waiting for a separate directory watcher event.
+#[test]
+fn async_hash_obstructed_parent_converges_replacement_symlink_on_slave_and_master() {
+    use arborsync_core::hashing::HashOutcome;
+    use arborsync_core::protocol::TransferId;
+
+    let sym_d_hash = hash_bytes(b"d");
+
+    // 1. Slave side:
+    {
+        let s = SyncSandbox::new();
+        let mut a = alice_slave(&s, MemoryContent::new());
+        let local = a.local("src");
+        let _ = a.subscribe();
+        let _ = a.send(ProtocolMessage::SubscribeAck {
+            checkouts: Vec::new(),
+        });
+        let _ = a.finish_crawl().unwrap();
+
+        // Synchronize `/src/d` (dir) and `/src/d/f` ("v1").
+        let _ = a.send_and_drain(ProtocolMessage::FileAnnounce {
+            transfer_id: TransferId::NONE,
+            checkout_id: "src".into(),
+            path: p("/src/d"),
+            new: dir_meta(),
+            basis: None,
+        });
+        let _ = a.seed_remote_file("src", "/src/d/f", b"v1");
+        assert!(a.meta("src", &p("/src/d")).unwrap().unwrap().is_dir());
+        assert_eq!(
+            a.meta("src", &p("/src/d/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"v1")
+        );
+
+        // Edit `/src/d/f` to "v2" and take its external `HashNeed`.
+        fs::write(local.join("d/f"), b"v2").unwrap();
+        let plan = a
+            .plan_local("src", LocalEvent::Changed(p("/src/d/f")))
+            .unwrap();
+        let mut jobs = plan.hash;
+        jobs.extend(a.take_hash_jobs());
+        assert_eq!(jobs.len(), 1, "expected one external HashNeed for /src/d/f");
+        let job = jobs.into_iter().next().unwrap();
+
+        // Replace `/src/d` with self-referential symlink `d -> d`.
+        fs::remove_dir_all(local.join("d")).unwrap();
+        std::os::unix::fs::symlink("d", local.join("d")).unwrap();
+
+        let done = job.run();
+        assert!(
+            matches!(done.outcome, HashOutcome::Obstructed(ref anc) if anc == &p("/d")),
+            "expected HashOutcome::Obstructed(/d), got {done:?}"
+        );
+
+        // Deliver `done` to Slave -> must emit `Delete(/src/d/f)`.
+        let mut msgs = a.commit_hashed_batch(vec![done]).unwrap();
+        msgs.extend(a.drain_hashes().unwrap());
+        let del_tid = msgs
+            .iter()
+            .find_map(|m| match m {
+                ProtocolMessage::Delete {
+                    transfer_id, path, ..
+                } if path == &p("/src/d/f") => Some(*transfer_id),
+                _ => None,
+            })
+            .expect("Slave must emit Delete(/src/d/f) on Obstructed async hash");
+
+        // Settle `Delete(/src/d/f)` -> Slave must converge `/src/d` to `Symlink("d")`
+        // and emit `FileAnnounce(/src/d, Symlink("d"))`!
+        let after_settle = a.send_and_drain(ProtocolMessage::TransferResult(TransferResult {
+            id: del_tid,
+            checkout_id: "src".into(),
+            path: p("/src/d/f"),
+            outcome: TransferOutcome::Accepted(None),
+        }));
+        assert_eq!(a.meta("src", &p("/src/d/f")).unwrap(), None);
+        let indexed_d = a
+            .meta("src", &p("/src/d"))
+            .unwrap()
+            .expect("Slave must index replacement symlink /src/d");
+        assert!(indexed_d.is_symlink());
+        assert_eq!(indexed_d.content_hash(), sym_d_hash);
+        assert!(
+            after_settle.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/d")
+                        && new.is_symlink()
+                        && new.content_hash() == sym_d_hash
+            )),
+            "Slave must emit FileAnnounce(/src/d, Symlink(\"d\")) after Delete settles: {after_settle:?}"
+        );
+    }
+
+    // 2. Master side:
+    {
+        let s = SyncSandbox::new();
+        let mut m = two_slave_master(&s, MemoryContent::new());
+        m.sub_alice();
+        let root = m.central_root().to_path_buf();
+
+        // Index `/src/d` and `/src/d/f` ("v1") on Master.
+        fs::create_dir_all(root.join("src/d")).unwrap();
+        fs::write(root.join("src/d/f"), b"v1").unwrap();
+        m.note_local(LocalEvent::Changed(p("/src/d"))).unwrap();
+        let _ = m.poll(ALICE);
+        assert!(m.meta(&p("/src/d")).unwrap().unwrap().is_dir());
+        assert_eq!(
+            m.meta(&p("/src/d/f")).unwrap().unwrap().content_hash(),
+            hash_bytes(b"v1")
+        );
+
+        // Edit `/src/d/f` to "v2" and take its external `HashNeed`.
+        fs::write(root.join("src/d/f"), b"v2").unwrap();
+        let plan = m.plan_local(LocalEvent::Changed(p("/src/d/f"))).unwrap();
+        assert_eq!(plan.hash.len(), 1, "expected one Master HashNeed for /src/d/f");
+        let job = plan.hash.into_iter().next().unwrap();
+
+        // Replace `/src/d` on central disk with `d -> d`.
+        fs::remove_dir_all(root.join("src/d")).unwrap();
+        std::os::unix::fs::symlink("d", root.join("src/d")).unwrap();
+
+        let done = job.run();
+        assert!(
+            matches!(done.outcome, HashOutcome::Obstructed(ref anc) if anc == &p("/src/d")),
+            "expected Master HashOutcome::Obstructed(/src/d), got {done:?}"
+        );
+
+        // Commit `done` on Master -> must remove `/src/d/f` AND index `/src/d` as `Symlink("d")`.
+        let followup = m.commit_hashed_batch(vec![done]).unwrap();
+        for job2 in followup.hash {
+            let done2 = job2.run();
+            let _ = m.commit_hashed_batch(vec![done2]).unwrap();
+        }
+        assert_eq!(
+            m.meta(&p("/src/d/f")).unwrap(),
+            None,
+            "Master must remove /src/d/f on Obstructed async hash"
+        );
+        let indexed_d = m
+            .meta(&p("/src/d"))
+            .unwrap()
+            .expect("Master must index replacement symlink /src/d");
+        assert!(indexed_d.is_symlink());
+        assert_eq!(indexed_d.content_hash(), sym_d_hash);
+    }
+}

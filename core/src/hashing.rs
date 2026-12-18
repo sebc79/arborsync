@@ -189,12 +189,11 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
 
-    fn hash_need(root: &Path, path: &CanonicalPath) -> HashNeed {
+    fn hash_need(root: &meta::RootHandle, path: &CanonicalPath) -> HashNeed {
         HashNeed {
             key: HashKey::Central(path.clone()),
-            target: RootedTarget::new(root.to_path_buf(), path.clone()),
+            target: RootedTarget::new(root.clone(), path.clone()),
             previous: None,
             generation: 1,
         }
@@ -205,7 +204,8 @@ mod tests {
         let p = |raw: &str| CanonicalPath::parse(raw).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let rfs = meta::RootedFs::at_root(root);
+        let handle = meta::RootHandle::open(root).unwrap();
+        let rfs = meta::RootedFs::at_handle(&handle);
 
         // 1. FIFO (Skipped without snapshot): still FIFO -> Unresolved;
         // replaced by regular file -> Rediscover; deleted -> Rediscover.
@@ -213,7 +213,7 @@ mod tests {
         let fifo_p = p("/pipe");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
-        let fifo_done = hash_need(root, &fifo_p).run();
+        let fifo_done = hash_need(&handle, &fifo_p).run();
         assert!(matches!(fifo_done.outcome, HashOutcome::Skipped));
         assert!(fifo_done.snapshot.is_none());
         assert_eq!(
@@ -234,7 +234,7 @@ mod tests {
             fs::write(&locked, b"secret").unwrap();
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
-            let locked_done = hash_need(root, &locked_p).run();
+            let locked_done = hash_need(&handle, &locked_p).run();
             assert!(matches!(locked_done.outcome, HashOutcome::Skipped));
             assert!(
                 locked_done.snapshot.is_some(),
@@ -253,7 +253,7 @@ mod tests {
 
             // Re-lock, re-hash, then delete -> Rediscover.
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-            let locked_done2 = hash_need(root, &locked_p).run();
+            let locked_done2 = hash_need(&handle, &locked_p).run();
             assert!(matches!(locked_done2.outcome, HashOutcome::Skipped));
             assert!(locked_done2.snapshot.is_some());
             fs::remove_file(&locked).unwrap();
@@ -268,7 +268,7 @@ mod tests {
         let io_file = root.join("flaky.txt");
         let io_p = p("/flaky.txt");
         fs::write(&io_file, b"v1").unwrap();
-        let (_, io_snap) = RootedTarget::new(root.to_path_buf(), io_p.clone())
+        let (_, io_snap) = RootedTarget::new(handle.clone(), io_p.clone())
             .collect_for_hash()
             .unwrap();
         assert!(io_snap.is_some());
@@ -333,7 +333,7 @@ mod tests {
         let sub = root.join("sub");
         let sub_p = p("/sub");
         fs::create_dir(&sub).unwrap();
-        let dir_done = hash_need(root, &sub_p).run();
+        let dir_done = hash_need(&handle, &sub_p).run();
         let HashOutcome::File(ref dir_meta) = dir_done.outcome else {
             panic!("expected dir outcome");
         };
@@ -350,7 +350,7 @@ mod tests {
         filetime::set_file_mtime(&sub, shifted_mtime).unwrap();
         assert_eq!(dir_done.verify_at(rfs, &sub_p), VerifiedHash::Rediscover);
 
-        let dir_done2 = hash_need(root, &sub_p).run();
+        let dir_done2 = hash_need(&handle, &sub_p).run();
         let HashOutcome::File(ref dir_meta2) = dir_done2.outcome else {
             panic!("expected refreshed dir outcome");
         };
@@ -369,7 +369,7 @@ mod tests {
         // 5. HashOutcome::Absent: still gone -> Absent; recreated -> Rediscover.
         let missing = root.join("missing.txt");
         let missing_p = p("/missing.txt");
-        let absent_done = hash_need(root, &missing_p).run();
+        let absent_done = hash_need(&handle, &missing_p).run();
         assert!(matches!(absent_done.outcome, HashOutcome::Absent));
         assert_eq!(absent_done.verify_at(rfs, &missing_p), VerifiedHash::Absent);
         fs::write(&missing, b"recreated").unwrap();
@@ -391,11 +391,11 @@ mod tests {
         let regular_for_loop = root.join("reg-for-loop.txt");
         let regular_for_loop_p = p("/reg-for-loop.txt");
         fs::write(&regular_for_loop, b"body").unwrap();
-        let file_done = hash_need(root, &regular_for_loop_p).run();
+        let file_done = hash_need(&handle, &regular_for_loop_p).run();
         assert!(matches!(file_done.outcome, HashOutcome::File(_)));
         assert!(file_done.snapshot.is_some());
 
-        let obstructed_done = hash_need(root, &looped_p).run();
+        let obstructed_done = hash_need(&handle, &looped_p).run();
         assert!(
             matches!(obstructed_done.outcome, HashOutcome::Obstructed(ref anc) if anc == &p("/loop_a")),
             "expected HashOutcome::Obstructed(/loop_a), got {:?}",
@@ -415,7 +415,7 @@ mod tests {
             VerifiedHash::Obstructed(p("/loop_a"))
         );
         let src_prefix = p("/src");
-        let prefixed_rfs = meta::RootedFs::new(root, &src_prefix);
+        let prefixed_rfs = meta::RootedFs::from_handle(&handle, &src_prefix);
         assert_eq!(
             obstructed_done.verify_at(prefixed_rfs, &p("/src/loop_a/entry")),
             VerifiedHash::Obstructed(p("/src/loop_a"))

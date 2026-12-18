@@ -10,7 +10,7 @@ use arborsync_core::hash::ContentHash;
 use arborsync_core::hashing::HashNeed;
 use arborsync_core::master::{
     FulfillJob, Master, MasterError, MasterStep, Reply, StartRecoveryRequest, reclaim_trash,
-    survey_central,
+    survey_central_handle,
 };
 use arborsync_core::path::host_to_canonical;
 use arborsync_core::protocol::{ProtocolMessage, TransferFailure, TransferId};
@@ -887,10 +887,10 @@ async fn run_master_fulfill(
 }
 
 fn rescan_off_lock(master: &MasterHandle) -> anyhow::Result<arborsync_core::HashPlan> {
-    let (root, store) = master
-        .call_blocking(|st| (st.central_root().to_path_buf(), st.storage_handle()))
+    let (root_handle, store) = master
+        .call_blocking(|st| (st.central_root_handle(), st.storage_handle()))
         .ok_or_else(|| anyhow::anyhow!("master actor stopped"))?;
-    let walk = survey_central(&root, &store)?;
+    let walk = survey_central_handle(&root_handle, &store)?;
     master
         .call_blocking(move |st| st.adopt_survey(walk))
         .ok_or_else(|| anyhow::anyhow!("master actor stopped"))?
@@ -1439,7 +1439,7 @@ mod tests {
 
     #[tokio::test]
     async fn master_hash_pump_drains_multi_file_followup_plans_without_dropping_any() {
-        use arborsync_core::RootedTarget;
+        use arborsync_core::{RootHandle, RootedTarget};
         use arborsync_core::hashing::{HashKey, HashNeed};
 
         let (sandbox, master) = test_master();
@@ -1451,6 +1451,7 @@ mod tests {
             .await
             .unwrap();
         let root = sandbox.central_root().to_path_buf();
+        let root_handle = RootHandle::open(&root).unwrap();
         sandbox.tree(&root).file("src/swap", b"initial");
         master
             .call(|st| st.note_local(LocalEvent::Changed(p("/src/swap"))))
@@ -1469,13 +1470,13 @@ mod tests {
         let (tx, rx) = unbounded_channel();
         let stale_need = HashNeed {
             key: HashKey::Central(p("/src/swap")),
-            target: RootedTarget::new(root.clone(), p("/src/swap")),
+            target: RootedTarget::new(root_handle.clone(), p("/src/swap")),
             previous: None,
             generation: 0,
         };
         let extra_need = HashNeed {
             key: HashKey::Central(p("/src/extra.txt")),
-            target: RootedTarget::new(root.clone(), p("/src/extra.txt")),
+            target: RootedTarget::new(root_handle, p("/src/extra.txt")),
             previous: None,
             generation: 0,
         };

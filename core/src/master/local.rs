@@ -455,7 +455,7 @@ impl Master {
     }
 
     pub fn rescan(&mut self) -> Result<(), MasterError> {
-        let walk = survey_central(&self.central_root, &self.store)?;
+        let walk = survey_central_handle(&self.central_root_handle, &self.store)?;
         let plan = self.adopt_survey(walk)?;
         self.drain_plan(plan)?;
         Ok(())
@@ -730,7 +730,7 @@ impl Master {
         for prefix in prefixes {
             let mut live = super::recovery::ObservedTree::new();
             let prev_map = self.recovery.last_observed_for(&prefix);
-            let central_fs = meta::RootedFs::at_root(&self.central_root);
+            let central_fs = meta::RootedFs::at_handle(&self.central_root_handle);
 
             // 1. Entries observed in `walk.ready` under `prefix` (prefix-bounded).
             let mut observe_ready =
@@ -988,11 +988,11 @@ impl Master {
             Vec::new()
         };
         let mut seen_children: HashSet<CanonicalPath> = HashSet::new();
-        let root = self.central_root.clone();
+        let root_handle = self.central_root_handle.clone();
+        let walk_fs = meta::RootedFs::at_handle(&root_handle);
         let res = (|| -> Result<(), MasterError> {
             crate::crawl::walk_children(
-                &root,
-                &CanonicalPath::root(),
+                walk_fs,
                 dir,
                 true,
                 true,
@@ -1135,6 +1135,15 @@ pub fn recompute_index(store: &RedbStorage) -> Result<bool, RedbStoreError> {
 
 /// Stat `central_root` and read index rows. Does not write.
 pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, MasterError> {
+    let root_handle = meta::RootHandle::open(root).map_err(MasterError::io(root))?;
+    survey_central_handle(&root_handle, store)
+}
+
+/// Stat a pinned [`meta::RootHandle`] and read index rows. Does not write.
+pub fn survey_central_handle(
+    root_handle: &meta::RootHandle,
+    store: &RedbStorage,
+) -> Result<CentralWalk, MasterError> {
     let mut ready = BTreeMap::new();
     let mut needs = Vec::new();
     let mut skipped = Vec::new();
@@ -1144,7 +1153,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
     let root_indexed = read_txn
         .get_indexed_meta(&ck, &root_path)
         .map_err(MasterError::index)?;
-    let fs = meta::RootedFs::at_root(root);
+    let fs = meta::RootedFs::at_handle(root_handle);
     match fs.inspect_for_hash_cached(&root_path, root_indexed.cache_hint())? {
         Inspected::Ready(found) => {
             ready.insert(
@@ -1165,8 +1174,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         Inspected::Skipped => skipped.push(root_path.clone()),
     }
     crate::crawl::walk_children(
-        root,
-        &root_path,
+        fs,
         &root_path,
         true,
         true,

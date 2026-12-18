@@ -145,22 +145,22 @@ impl HashPump {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use arborsync_core::CanonicalPath;
     use arborsync_core::hash::ContentHash;
-    use arborsync_core::meta::{FileMetadata, RootedTarget};
+    use arborsync_core::meta::{FileMetadata, RootHandle, RootedTarget};
 
     use super::*;
 
     fn need(name: &str) -> HashNeed {
         let path = CanonicalPath::parse(&format!("/src/{name}")).unwrap();
+        let root = RootHandle::open(std::env::temp_dir().as_path()).unwrap();
         HashNeed {
             key: HashKey::Central(path.clone()),
-            target: RootedTarget::new(PathBuf::from("/"), path),
+            target: RootedTarget::new(root, path),
             previous: None,
             generation: 0,
         }

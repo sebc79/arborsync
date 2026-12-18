@@ -41,7 +41,7 @@ pub use keys::{
 };
 pub use meta::{
     CachedMetadata, DirMetadata, EntryKind, FileMetadata, Observation, RegularFileMetadata,
-    RootedTarget, SymlinkMetadata, VerifiedMetadata,
+    RootHandle, RootedTarget, SymlinkMetadata, VerifiedMetadata,
 };
 pub use path::{
     CanonicalPath, EntryName, PathError, PathScopes, RESERVED_CONFLICTS, RESERVED_TMP,

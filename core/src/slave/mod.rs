@@ -211,6 +211,7 @@ struct Checkout {
     id: CheckoutId,
     central: CanonicalPath,
     local: PathBuf,
+    root_handle: meta::RootHandle,
     source_state: SourceState,
     recovery_fences: Vec<RecoveryEntry>,
     quarantined_prefixes: HashSet<CanonicalPath>,
@@ -223,12 +224,14 @@ impl Checkout {
         id: CheckoutId,
         central: CanonicalPath,
         local: PathBuf,
+        root_handle: meta::RootHandle,
         source_recovery: Option<SourceRecovery>,
     ) -> Self {
         Self {
             id,
             central,
             local,
+            root_handle,
             source_state: SourceState::from_option(source_recovery),
             recovery_fences: Vec::new(),
             quarantined_prefixes: HashSet::new(),
@@ -331,6 +334,7 @@ impl Slave {
         let mut checkouts = HashMap::new();
         for loaded in cfg.checkouts() {
             let local = apply::prepare_slave_root_with_store(loaded.local(), &store)?;
+            let root_handle = meta::RootHandle::open(&local).map_err(SlaveError::io(&local))?;
             let source_recovery = store
                 .source_recovery(loaded.id())
                 .map_err(SlaveError::index)?;
@@ -340,6 +344,7 @@ impl Slave {
                     loaded.id().clone(),
                     loaded.central().clone(),
                     local,
+                    root_handle,
                     source_recovery,
                 ),
             );
@@ -383,7 +388,10 @@ impl Slave {
 
     pub(super) fn checkout_fs(&self, checkout_id: &str) -> Result<meta::RootedFs<'_>, SlaveError> {
         let checkout = self.checkout(checkout_id)?;
-        Ok(meta::RootedFs::new(&checkout.local, &checkout.central))
+        Ok(meta::RootedFs::from_handle(
+            &checkout.root_handle,
+            &checkout.central,
+        ))
     }
 
     #[cfg(test)]
@@ -1070,6 +1078,7 @@ impl Slave {
             let configured = loaded.local().to_path_buf();
             fs::create_dir_all(&configured).map_err(SlaveError::io(&configured))?;
             let local = fs::canonicalize(&configured).map_err(SlaveError::io(&configured))?;
+            let root_handle = meta::RootHandle::open(&local).map_err(SlaveError::io(&local))?;
             next_locals.insert(id.clone(), local.clone());
             let source_recovery = self
                 .store
@@ -1081,6 +1090,7 @@ impl Slave {
                     loaded.id().clone(),
                     loaded.central().clone(),
                     local,
+                    root_handle,
                     source_recovery,
                 ),
             ));

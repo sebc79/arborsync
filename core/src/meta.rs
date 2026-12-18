@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -550,25 +551,98 @@ pub enum RootedFsError {
     },
 }
 
+/// Pinned directory capability for a checkout root or central root,
+/// resolved once at activation time and held as an `Arc<OwnedFd>` along
+/// with its pinned `(dev, ino)` identity.
+///
+/// Every descriptor-relative traversal (`openat`, `fstatat`, `readlinkat`,
+/// `fdopendir`) anchors at this open directory descriptor rather than
+/// reopening a mutable host pathname, so moving or replacing the root path
+/// with a symlink after activation can never redirect reads, hashes, or
+/// directory crawls outside the originally authorized tree.
+#[derive(Clone, Debug)]
+pub struct RootHandle {
+    dir_fd: Arc<OwnedFd>,
+    dev: u64,
+    ino: u64,
+    display_root: PathBuf,
+}
+
+impl RootHandle {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let fd = open_root_dir(root)?;
+        let st = fstat_fd(fd.as_raw_fd())?;
+        Ok(Self {
+            dir_fd: Arc::new(fd),
+            dev: st.dev(),
+            ino: st.ino(),
+            display_root: root.to_path_buf(),
+        })
+    }
+
+    pub fn display_root(&self) -> &Path {
+        &self.display_root
+    }
+
+    pub fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    pub fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    pub(crate) fn as_raw_fd(&self) -> RawFd {
+        self.dir_fd.as_raw_fd()
+    }
+
+    /// Verify that the live host path at [`Self::display_root`] still resolves
+    /// to a directory with the exact pinned `(dev, ino)` identity captured when
+    /// this handle was opened.
+    pub fn verify_live_root(&self) -> io::Result<()> {
+        let md = fs::metadata(&self.display_root)?;
+        if !md.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        if (md.dev(), md.ino()) != (self.dev, self.ino) {
+            return Err(io::Error::other(format!(
+                "root directory {} was replaced (expected inode {}:{}, found {}:{})",
+                self.display_root.display(),
+                self.dev,
+                self.ino,
+                md.dev(),
+                md.ino(),
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Owned rooted filesystem target that crosses asynchronous worker
 /// boundaries without carrying a raw unconfined host path.
 ///
 /// Every filesystem operation on a [`RootedTarget`] resolves `relative`
-/// component-by-component beneath `root` via `openat(..., O_NOFOLLOW | O_DIRECTORY)`,
-/// preventing intermediate symlink swaps from escaping `root`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// component-by-component beneath the pinned [`RootHandle`] directory
+/// descriptor via `openat(..., O_NOFOLLOW | O_DIRECTORY)`, preventing both
+/// intermediate symlink swaps and post-activation root pathname swaps from
+/// escaping the originally authorized tree.
+#[derive(Clone, Debug)]
 pub struct RootedTarget {
-    root: PathBuf,
+    root: RootHandle,
     relative: CanonicalPath,
 }
 
 impl RootedTarget {
-    pub fn new(root: PathBuf, relative: CanonicalPath) -> Self {
+    pub fn new(root: RootHandle, relative: CanonicalPath) -> Self {
         Self { root, relative }
     }
 
-    pub fn root(&self) -> &Path {
+    pub fn root_handle(&self) -> &RootHandle {
         &self.root
+    }
+
+    pub fn root(&self) -> &Path {
+        self.root.display_root()
     }
 
     pub fn relative(&self) -> &CanonicalPath {
@@ -576,17 +650,17 @@ impl RootedTarget {
     }
 
     pub fn display_path(&self) -> PathBuf {
-        canonical_to_host(&self.root, &self.relative)
+        canonical_to_host(self.root.display_root(), &self.relative)
     }
 
     /// Collect this rooted target along with a [`HashSnapshot`] of the exact
     /// inode and kernel metadata read, resolving every ancestor component
-    /// beneath `root` with `openat(..., O_NOFOLLOW | O_DIRECTORY)` so
-    /// intermediate symlink swaps can never escape `root`.
+    /// beneath the pinned [`RootHandle`] with `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+    /// so intermediate or root symlink swaps can never escape the pinned tree.
     pub fn collect_for_hash(
         &self,
     ) -> Result<(Collected, Option<HashSnapshot>), (io::Error, Option<HashSnapshot>)> {
-        match open_parent_confined(&self.root, &self.relative) {
+        match open_parent_confined_from_fd(self.root.as_raw_fd(), &self.relative) {
             Ok(ConfinedParentOutcome::Missing) => Ok((Collected::Absent, None)),
             Ok(ConfinedParentOutcome::Obstructed(rel_anc)) => {
                 Ok((Collected::Obstructed(rel_anc), None))
@@ -598,7 +672,13 @@ impl RootedTarget {
                 );
                 Ok((Collected::Skipped, None))
             }
-            Ok(ConfinedParentOutcome::Root) => collect_for_hash_host(&self.root),
+            Ok(ConfinedParentOutcome::Root) => {
+                let st = fstat_fd(self.root.as_raw_fd()).map_err(|err| (err, None))?;
+                Ok((
+                    Collected::Present(FileMetadata::directory(st.mtime_ns(), st.mode())),
+                    Some(HashSnapshot::from_stat(&st, EntryKind::Dir, false)),
+                ))
+            }
             Ok(ConfinedParentOutcome::Entry { parent_fd, leaf }) => {
                 let display_path = self.display_path();
                 collect_entry_at(parent_fd.as_raw_fd(), &leaf, &display_path)
@@ -608,9 +688,9 @@ impl RootedTarget {
     }
 
     /// Lightweight `fstatat`-based observation for recovery survey delta
-    /// tracking, confined beneath `root`.
+    /// tracking, confined beneath the pinned [`RootHandle`].
     pub(crate) fn stat_for_recovery(&self) -> Result<Option<FileMetadata>, io::Error> {
-        match open_parent_confined(&self.root, &self.relative)? {
+        match open_parent_confined_from_fd(self.root.as_raw_fd(), &self.relative)? {
             ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_) => Ok(None),
             ConfinedParentOutcome::Unreadable => {
                 log::warn!(
@@ -619,7 +699,10 @@ impl RootedTarget {
                 );
                 Ok(None)
             }
-            ConfinedParentOutcome::Root => stat_for_recovery_host(&self.root),
+            ConfinedParentOutcome::Root => {
+                let st = fstat_fd(self.root.as_raw_fd())?;
+                Ok(Some(FileMetadata::directory(st.mtime_ns(), st.mode())))
+            }
             ConfinedParentOutcome::Entry { parent_fd, leaf } => {
                 let display_path = self.display_path();
                 stat_for_recovery_at(parent_fd.as_raw_fd(), &leaf, &display_path)
@@ -629,34 +712,39 @@ impl RootedTarget {
 }
 
 /// Rooted, kernel-enforced descriptor-relative filesystem observation handle
-/// that accepts only [`CanonicalPath`] and walks every parent component via
-/// `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`, eliminating
-/// intermediate symlink escapes, `ELOOP`/`ENOTDIR`, and host-path TOCTOU.
+/// that accepts only [`CanonicalPath`] and walks every parent component from a
+/// pinned [`RootHandle`] via `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`,
+/// eliminating root pathname swaps, intermediate symlink escapes,
+/// `ELOOP`/`ENOTDIR`, and host-path TOCTOU.
 #[derive(Clone, Copy, Debug)]
 pub struct RootedFs<'a> {
-    root: &'a Path,
+    root: &'a RootHandle,
     /// Optional central prefix mapped onto `root` (e.g. a slave checkout's
     /// `central` prefix). `None` means `root` corresponds to central `/`.
     central_prefix: Option<&'a CanonicalPath>,
 }
 
 impl<'a> RootedFs<'a> {
-    pub fn new(root: &'a Path, central_prefix: &'a CanonicalPath) -> Self {
+    pub fn from_handle(root: &'a RootHandle, central_prefix: &'a CanonicalPath) -> Self {
         Self {
             root,
             central_prefix: Some(central_prefix),
         }
     }
 
-    pub fn at_root(root: &'a Path) -> Self {
+    pub fn at_handle(root: &'a RootHandle) -> Self {
         Self {
             root,
             central_prefix: None,
         }
     }
 
-    pub fn root(&self) -> &'a Path {
+    pub fn handle(&self) -> &'a RootHandle {
         self.root
+    }
+
+    pub fn root(&self) -> &'a Path {
+        self.root.display_root()
     }
 
     pub fn check_path(&self, path: &CanonicalPath) -> Result<(), PathError> {
@@ -671,7 +759,15 @@ impl<'a> RootedFs<'a> {
             Some(prefix) => strip_central(prefix, path)?,
             None => path.clone(),
         };
-        Ok(RootedTarget::new(self.root.to_path_buf(), relative))
+        Ok(RootedTarget::new(self.root.clone(), relative))
+    }
+
+    pub(crate) fn display_path(&self, path: &CanonicalPath) -> Result<PathBuf, PathError> {
+        let relative = match self.central_prefix {
+            Some(prefix) => strip_central(prefix, path)?,
+            None => path.clone(),
+        };
+        Ok(canonical_to_host(self.root.display_root(), &relative))
     }
 
     fn resolve(&self, path: &CanonicalPath) -> Result<(CanonicalPath, PathBuf), RootedFsError> {
@@ -679,7 +775,7 @@ impl<'a> RootedFs<'a> {
             Some(prefix) => strip_central(prefix, path)?,
             None => path.clone(),
         };
-        let host = canonical_to_host(self.root, &relative);
+        let host = canonical_to_host(self.root.display_root(), &relative);
         Ok((relative, host))
     }
 
@@ -692,17 +788,18 @@ impl<'a> RootedFs<'a> {
 
     pub fn probe_presence(&self, path: &CanonicalPath) -> Result<PathPresence, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        probe_presence_confined(self.root, &relative)
+        probe_presence_confined_from_fd(self.root.as_raw_fd(), &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 
     pub fn still_present(&self, path: &CanonicalPath) -> Result<bool, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        match probe_presence_confined(self.root, &relative)
-            .map_err(|source| RootedFsError::Io {
+        match probe_presence_confined_from_fd(self.root.as_raw_fd(), &relative).map_err(
+            |source| RootedFsError::Io {
                 path: host.clone(),
                 source,
-            })? {
+            },
+        )? {
             PathPresence::Here => Ok(true),
             PathPresence::Gone => Ok(false),
             PathPresence::Unreadable => {
@@ -714,13 +811,13 @@ impl<'a> RootedFs<'a> {
 
     pub fn is_live_dir(&self, path: &CanonicalPath) -> Result<bool, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        is_live_dir_confined(self.root, &relative)
+        is_live_dir_confined_from_fd(self.root.as_raw_fd(), &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 
     pub fn observe(&self, path: &CanonicalPath) -> Result<Observation, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        observe_confined(self.root, &relative)
+        observe_confined_from_fd(self.root, &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 
@@ -733,7 +830,7 @@ impl<'a> RootedFs<'a> {
         path: &CanonicalPath,
     ) -> Result<CompleteObservation, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        match observe_complete_confined(self.root, &relative, &host)
+        match observe_complete_confined_from_fd(self.root, &relative, &host)
             .map_err(|source| RootedFsError::Io { path: host, source })?
         {
             CompleteObservation::Obstructed(rel_anc) => Ok(CompleteObservation::Obstructed(
@@ -745,7 +842,7 @@ impl<'a> RootedFs<'a> {
 
     pub fn inspect_target(&self, path: &CanonicalPath) -> Result<TargetState, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        match inspect_target_confined(self.root, &relative)
+        match inspect_target_confined_from_fd(self.root.as_raw_fd(), &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })?
         {
             TargetState::Obstructed(rel_anc) => {
@@ -763,7 +860,7 @@ impl<'a> RootedFs<'a> {
     ) -> Result<(Inspected, bool), RootedFsError> {
         let (relative, host) = self.resolve(path)?;
         let (inspected, same_stat_forced) =
-            inspect_for_hash_confined(self.root, &relative, cached, force_rehash)
+            inspect_for_hash_confined_from_fd(self.root, &relative, cached, force_rehash)
                 .map_err(|source| RootedFsError::Io { path: host, source })?;
         let inspected = match inspected {
             Inspected::Obstructed(rel_anc) => {
@@ -784,26 +881,35 @@ impl<'a> RootedFs<'a> {
     }
 
     /// Confined directory listing using `openat(..., O_NOFOLLOW | O_DIRECTORY)`
-    /// + `fdopendir` + `readdir`.
+    /// + `fdopendir` + `readdir`, anchored at the pinned [`RootHandle`].
     ///
     /// Preserves the exact distinction between a listed directory (`Entries`),
     /// a missing descendant (`Missing`), a non-directory/symlink obstruction
     /// (`Obstructed`, remapped into central coordinates), and a
     /// permission-denied descendant (`Unreadable`). Callers choose their
-    /// completeness policy explicitly. Root-level errors opening `self.root`
-    /// itself are propagated as `Err(RootedFsError::Io { .. })`.
+    /// completeness policy explicitly. When listing the root itself, verifies
+    /// [`RootHandle::verify_live_root`] first so replacing or substituting the
+    /// root path fails cleanly with `Err(RootedFsError::Io { .. })`.
     pub fn read_dir_names(
         &self,
         dir: &CanonicalPath,
         skip_reserved_at_root: bool,
     ) -> Result<DirectoryListing, RootedFsError> {
         let (relative, host) = self.resolve(dir)?;
-        let dir_fd = match open_dir_confined(self.root, &relative).map_err(|source| {
-            RootedFsError::Io {
+        if relative.is_root() {
+            self.root
+                .verify_live_root()
+                .map_err(|source| RootedFsError::Io {
+                    path: host.clone(),
+                    source,
+                })?;
+        }
+        let dir_fd = match open_dir_confined_from_fd(self.root.as_raw_fd(), &relative).map_err(
+            |source| RootedFsError::Io {
                 path: host.clone(),
                 source,
-            }
-        })? {
+            },
+        )? {
             ConfinedDirOutcome::Dir(fd) => fd,
             ConfinedDirOutcome::Missing => return Ok(DirectoryListing::Missing),
             ConfinedDirOutcome::Obstructed(rel_anc) => {
@@ -850,15 +956,16 @@ impl<'a> RootedFs<'a> {
     /// with `PermissionDenied`.
     pub(crate) fn check_regular_readable(&self, path: &CanonicalPath) -> Result<bool, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        match open_parent_confined(self.root, &relative)
-            .map_err(|source| RootedFsError::Io { path: host.clone(), source })?
-        {
+        match open_parent_confined_from_fd(self.root.as_raw_fd(), &relative).map_err(|source| {
+            RootedFsError::Io {
+                path: host.clone(),
+                source,
+            }
+        })? {
             ConfinedParentOutcome::Unreadable => Ok(false),
-            ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_) => Ok(true),
-            ConfinedParentOutcome::Root => match open_regular_nofollow(self.root) {
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(false),
-                _ => Ok(true),
-            },
+            ConfinedParentOutcome::Missing
+            | ConfinedParentOutcome::Obstructed(_)
+            | ConfinedParentOutcome::Root => Ok(true),
             ConfinedParentOutcome::Entry { parent_fd, leaf } => {
                 match open_regular_at_nofollow(parent_fd.as_raw_fd(), &leaf) {
                     Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(false),
@@ -878,7 +985,13 @@ impl<'a> RootedFs<'a> {
             return Ok(false);
         }
         let (relative, host) = self.resolve(path)?;
-        verify_snapshot_confined(self.root, &relative, &host, snap, expected)
+        self.root
+            .verify_live_root()
+            .map_err(|source| RootedFsError::Io {
+                path: host.clone(),
+                source,
+            })?;
+        verify_snapshot_confined_from_fd(self.root, &relative, &host, snap, expected)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 }
@@ -1173,26 +1286,54 @@ enum ConfinedDirOutcome {
     Unreadable,
 }
 
-fn open_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<ConfinedDirOutcome> {
-    let mut cur_fd = open_root_dir(root)?;
+enum DirFdHandle {
+    Borrowed(RawFd),
+    Owned(OwnedFd),
+}
+
+impl DirFdHandle {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Borrowed(fd) => *fd,
+            Self::Owned(fd) => fd.as_raw_fd(),
+        }
+    }
+}
+
+fn open_dir_confined_from_fd(
+    root_fd: RawFd,
+    relative: &CanonicalPath,
+) -> io::Result<ConfinedDirOutcome> {
     let rel = relative.as_str().trim_start_matches('/');
     if rel.is_empty() {
-        return Ok(ConfinedDirOutcome::Dir(cur_fd));
+        let fd = unsafe {
+            libc::openat(
+                root_fd,
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(ConfinedDirOutcome::Dir(unsafe { OwnedFd::from_raw_fd(fd) }));
     }
+    let mut cur_fd: Option<OwnedFd> = None;
     let mut anc_rel = String::with_capacity(relative.as_str().len());
     for part in rel.split('/').filter(|part| !part.is_empty()) {
         anc_rel.push('/');
         anc_rel.push_str(part);
         let c_comp = c_string_from_bytes(part.as_bytes())?;
+        let parent_raw = cur_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
         let next_fd = unsafe {
             libc::openat(
-                cur_fd.as_raw_fd(),
+                parent_raw,
                 c_comp.as_ptr(),
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
             )
         };
         if next_fd >= 0 {
-            cur_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+            cur_fd = Some(unsafe { OwnedFd::from_raw_fd(next_fd) });
             continue;
         }
         let err = io::Error::last_os_error();
@@ -1204,7 +1345,7 @@ fn open_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Confin
                 return Ok(ConfinedDirOutcome::Obstructed(obstructed));
             }
             Some(libc::EACCES | libc::EPERM) => {
-                if let Ok(st) = fstatat_nofollow(cur_fd.as_raw_fd(), &c_comp) {
+                if let Ok(st) = fstatat_nofollow(parent_raw, &c_comp) {
                     if !st.is_dir() {
                         let obstructed = CanonicalPath::parse(&anc_rel)
                             .expect("prefix of valid CanonicalPath is canonical");
@@ -1216,18 +1357,23 @@ fn open_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Confin
             _ => return Err(err),
         }
     }
-    Ok(ConfinedDirOutcome::Dir(cur_fd))
+    Ok(ConfinedDirOutcome::Dir(
+        cur_fd.expect("non-empty relative path yields OwnedFd"),
+    ))
 }
 
 enum ConfinedParentOutcome {
     Root,
-    Entry { parent_fd: OwnedFd, leaf: CString },
+    Entry { parent_fd: DirFdHandle, leaf: CString },
     Missing,
     Obstructed(CanonicalPath),
     Unreadable,
 }
 
-fn open_parent_confined(root: &Path, relative: &CanonicalPath) -> io::Result<ConfinedParentOutcome> {
+fn open_parent_confined_from_fd(
+    root_fd: RawFd,
+    relative: &CanonicalPath,
+) -> io::Result<ConfinedParentOutcome> {
     if relative.is_root() {
         return Ok(ConfinedParentOutcome::Root);
     }
@@ -1235,10 +1381,17 @@ fn open_parent_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Con
         .parent()
         .expect("non-root CanonicalPath has a parent");
     let leaf = c_string_from_bytes(relative.name().as_bytes())?;
-    match open_dir_confined(root, &parent_rel) {
-        Ok(ConfinedDirOutcome::Dir(parent_fd)) => {
-            Ok(ConfinedParentOutcome::Entry { parent_fd, leaf })
-        }
+    if parent_rel.is_root() {
+        return Ok(ConfinedParentOutcome::Entry {
+            parent_fd: DirFdHandle::Borrowed(root_fd),
+            leaf,
+        });
+    }
+    match open_dir_confined_from_fd(root_fd, &parent_rel) {
+        Ok(ConfinedDirOutcome::Dir(parent_fd)) => Ok(ConfinedParentOutcome::Entry {
+            parent_fd: DirFdHandle::Owned(parent_fd),
+            leaf,
+        }),
         Ok(ConfinedDirOutcome::Missing) => Ok(ConfinedParentOutcome::Missing),
         Ok(ConfinedDirOutcome::Obstructed(anc)) => Ok(ConfinedParentOutcome::Obstructed(anc)),
         Ok(ConfinedDirOutcome::Unreadable) => Ok(ConfinedParentOutcome::Unreadable),
@@ -1270,16 +1423,19 @@ pub enum TargetState {
     Unreadable,
 }
 
-/// Inspect `relative` beneath `root` by walking each parent component via
+/// Inspect `relative` beneath `root_fd` by walking each parent component via
 /// `openat(..., O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` and stating
 /// the final component via `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
-fn inspect_target_confined(root: &Path, relative: &CanonicalPath) -> io::Result<TargetState> {
-    match open_parent_confined(root, relative)? {
+fn inspect_target_confined_from_fd(
+    root_fd: RawFd,
+    relative: &CanonicalPath,
+) -> io::Result<TargetState> {
+    match open_parent_confined_from_fd(root_fd, relative)? {
         ConfinedParentOutcome::Missing => Ok(TargetState::Missing),
         ConfinedParentOutcome::Obstructed(anc) => Ok(TargetState::Obstructed(anc)),
         ConfinedParentOutcome::Unreadable => Ok(TargetState::Unreadable),
-        ConfinedParentOutcome::Root => match fs::symlink_metadata(root) {
-            Ok(md) => Ok(TargetState::Present(EntryStat::from_metadata(&md))),
+        ConfinedParentOutcome::Root => match fstat_fd(root_fd) {
+            Ok(st) => Ok(TargetState::Present(st)),
             Err(err) if is_absent_err(&err) => Ok(TargetState::Missing),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 Ok(TargetState::Unreadable)
@@ -1299,21 +1455,24 @@ fn inspect_target_confined(root: &Path, relative: &CanonicalPath) -> io::Result<
     }
 }
 
-/// Probe whether `relative` exists beneath `root` by validating each parent
-/// component one step at a time via [`inspect_target_confined`].
-fn probe_presence_confined(root: &Path, relative: &CanonicalPath) -> io::Result<PathPresence> {
-    match inspect_target_confined(root, relative)? {
+/// Probe whether `relative` exists beneath `root_fd` by validating each parent
+/// component one step at a time via [`inspect_target_confined_from_fd`].
+fn probe_presence_confined_from_fd(
+    root_fd: RawFd,
+    relative: &CanonicalPath,
+) -> io::Result<PathPresence> {
+    match inspect_target_confined_from_fd(root_fd, relative)? {
         TargetState::Present(_) => Ok(PathPresence::Here),
         TargetState::Missing | TargetState::Obstructed(_) => Ok(PathPresence::Gone),
         TargetState::Unreadable => Ok(PathPresence::Unreadable),
     }
 }
 
-/// Return `true` iff every parent component of `relative` beneath `root` is a
+/// Return `true` iff every parent component of `relative` beneath `root_fd` is a
 /// real directory and the final component itself is a real directory (via
-/// [`inspect_target_confined`], never following symlinks).
-fn is_live_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<bool> {
-    match inspect_target_confined(root, relative)? {
+/// [`inspect_target_confined_from_fd`], never following symlinks).
+fn is_live_dir_confined_from_fd(root_fd: RawFd, relative: &CanonicalPath) -> io::Result<bool> {
+    match inspect_target_confined_from_fd(root_fd, relative)? {
         TargetState::Present(st) => Ok(st.is_dir()),
         TargetState::Missing | TargetState::Obstructed(_) | TargetState::Unreadable => Ok(false),
     }
@@ -1345,17 +1504,26 @@ pub enum CompleteObservation {
     Special,
 }
 
-/// Fully observe `relative` beneath `root` using descriptor-relative confined
-/// traversal (`openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fstatat`/`openat`/`readlinkat`).
-fn observe_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Observation> {
-    match open_parent_confined(root, relative)? {
+/// Fully observe `relative` beneath the pinned `root` using descriptor-relative
+/// confined traversal (`openat(..., O_NOFOLLOW | O_DIRECTORY)` +
+/// `fstatat`/`openat`/`readlinkat`).
+fn observe_confined_from_fd(
+    root: &RootHandle,
+    relative: &CanonicalPath,
+) -> io::Result<Observation> {
+    match open_parent_confined_from_fd(root.as_raw_fd(), relative)? {
         ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_) => {
             Ok(Observation::Absent)
         }
         ConfinedParentOutcome::Unreadable => Ok(Observation::Unreadable),
-        ConfinedParentOutcome::Root => observe_path(root),
+        ConfinedParentOutcome::Root => {
+            let st = fstat_fd(root.as_raw_fd())?;
+            Ok(Observation::Present(VerifiedMetadata::from_disk(
+                FileMetadata::directory(st.mtime_ns(), st.mode()),
+            )))
+        }
         ConfinedParentOutcome::Entry { parent_fd, leaf } => {
-            let display_path = canonical_to_host(root, relative);
+            let display_path = canonical_to_host(root.display_root(), relative);
             match collect_entry_at(parent_fd.as_raw_fd(), &leaf, &display_path)
                 .map_err(|(err, _)| err)?
                 .0
@@ -1370,16 +1538,21 @@ fn observe_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Observa
     }
 }
 
-fn observe_complete_confined(
-    root: &Path,
+fn observe_complete_confined_from_fd(
+    root: &RootHandle,
     relative: &CanonicalPath,
     display_path: &Path,
 ) -> io::Result<CompleteObservation> {
-    match open_parent_confined(root, relative)? {
+    match open_parent_confined_from_fd(root.as_raw_fd(), relative)? {
         ConfinedParentOutcome::Missing => Ok(CompleteObservation::Absent),
         ConfinedParentOutcome::Obstructed(rel_anc) => Ok(CompleteObservation::Obstructed(rel_anc)),
         ConfinedParentOutcome::Unreadable => Ok(CompleteObservation::Unreadable),
-        ConfinedParentOutcome::Root => observe_complete_host(root),
+        ConfinedParentOutcome::Root => {
+            let st = fstat_fd(root.as_raw_fd())?;
+            Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
+                FileMetadata::directory(st.mtime_ns(), st.mode()),
+            )))
+        }
         ConfinedParentOutcome::Entry { parent_fd, leaf } => {
             observe_complete_entry_at(parent_fd.as_raw_fd(), &leaf, display_path)
         }
@@ -1514,7 +1687,7 @@ fn observe_complete_entry_at(
     ))
 }
 
-fn observe_complete_host(host: &Path) -> io::Result<CompleteObservation> {
+pub(crate) fn observe_complete_path(host: &Path) -> io::Result<CompleteObservation> {
     for attempt in 0..=MAX_COLLECT_RETRIES {
         let st = match fs::symlink_metadata(host) {
             Ok(md) => EntryStat::from_metadata(&md),
@@ -1852,28 +2025,26 @@ impl HashSnapshot {
     }
 }
 
-fn verify_snapshot_confined(
-    root: &Path,
+fn verify_snapshot_confined_from_fd(
+    root: &RootHandle,
     relative: &CanonicalPath,
     display_path: &Path,
     snap: &HashSnapshot,
     expected: &FileMetadata,
 ) -> io::Result<bool> {
-    match open_parent_confined(root, relative)? {
+    match open_parent_confined_from_fd(root.as_raw_fd(), relative)? {
         ConfinedParentOutcome::Missing
         | ConfinedParentOutcome::Obstructed(_)
         | ConfinedParentOutcome::Unreadable => Ok(false),
         ConfinedParentOutcome::Root => {
-            let st = match fs::symlink_metadata(root) {
-                Ok(md) => EntryStat::from_metadata(&md),
-                Err(err)
-                    if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied =>
-                {
-                    return Ok(false);
-                }
-                Err(err) => return Err(err),
-            };
-            snap.verify_fresh_stat(&st, expected, || collect_from_path_with_snapshot(root))
+            let st = fstat_fd(root.as_raw_fd())?;
+            snap.verify_fresh_stat(&st, expected, || {
+                let st = fstat_fd(root.as_raw_fd())?;
+                Ok((
+                    Collected::Present(FileMetadata::directory(st.mtime_ns(), st.mode())),
+                    Some(HashSnapshot::from_stat(&st, EntryKind::Dir, false)),
+                ))
+            })
         }
         ConfinedParentOutcome::Entry { parent_fd, leaf } => {
             let st = match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
@@ -2597,11 +2768,11 @@ pub enum Inspected {
     Skipped,
 }
 
-fn inspect_stat_for_hash(
-    root: &Path,
+fn inspect_stat_for_hash_confined(
+    root: &RootHandle,
     relative: &CanonicalPath,
     display_path: &Path,
-    parent_and_leaf: Option<(RawFd, &CStr)>,
+    (parent_fd, leaf): (RawFd, &CStr),
     st: &EntryStat,
     previous: Option<&FileMetadata>,
     force_rehash: bool,
@@ -2615,11 +2786,7 @@ fn inspect_stat_for_hash(
         ));
     }
     if st.is_symlink() {
-        let link_bytes = match parent_and_leaf {
-            Some((parent_fd, leaf)) => readlinkat_confined(parent_fd, leaf, st.len()),
-            None => fs::read_link(display_path).map(|t| t.as_os_str().as_bytes().to_vec()),
-        };
-        let inspected = match link_bytes {
+        let inspected = match readlinkat_confined(parent_fd, leaf, st.len()) {
             Ok(bytes) => Inspected::Ready(FileMetadata::symlink(
                 bytes.len() as u64,
                 file_mtime_ns,
@@ -2632,13 +2799,10 @@ fn inspect_stat_for_hash(
                 Inspected::Skipped
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                let collected = match parent_and_leaf {
-                    Some((parent_fd, leaf)) => collect_entry_at(parent_fd, leaf, display_path)
-                        .map_err(|(e, _)| e)?
-                        .0,
-                    None => collect_from_path_status(display_path)?,
-                };
-                match collected {
+                match collect_entry_at(parent_fd, leaf, display_path)
+                    .map_err(|(e, _)| e)?
+                    .0
+                {
                     Collected::Present(meta) => Inspected::Ready(meta),
                     Collected::Absent => Inspected::Absent,
                     Collected::Obstructed(anc) => Inspected::Obstructed(anc),
@@ -2663,77 +2827,117 @@ fn inspect_stat_for_hash(
                 ));
             }
             return Ok((
-                Inspected::NeedHash(RootedTarget::new(root.to_path_buf(), relative.clone())),
+                Inspected::NeedHash(RootedTarget::new(root.clone(), relative.clone())),
                 true,
             ));
         }
     }
     Ok((
-        Inspected::NeedHash(RootedTarget::new(root.to_path_buf(), relative.clone())),
+        Inspected::NeedHash(RootedTarget::new(root.clone(), relative.clone())),
         false,
     ))
 }
 
-/// Stat, directory, and symlink. A regular file whose mtime, size, and kind
-/// match `previous` is `Ready` and reuses that content hash. Symlinks and
-/// directories always re-collect (symlink target read is cheap). A file miss
-/// is `NeedHash`.
-fn inspect_for_hash(
-    host: &Path,
-    previous: Option<&FileMetadata>,
-) -> Result<Inspected, io::Error> {
-    inspect_for_hash_forced(host, previous, false).map(|(inspected, _)| inspected)
+enum HostInspected {
+    Ready(FileMetadata),
+    NeedHash,
+    Absent,
+    Obstructed(CanonicalPath),
+    Skipped,
 }
 
-fn inspect_for_hash_forced(
+/// Standalone host-path rescan inspection used only by public
+/// [`collect_for_rescan_status`]. All rooted actor operations go through
+/// [`RootedFs::inspect_for_hash`].
+fn inspect_host_for_rescan(
     host: &Path,
     previous: Option<&FileMetadata>,
-    force_rehash: bool,
-) -> Result<(Inspected, bool), io::Error> {
+) -> Result<HostInspected, io::Error> {
     let st = match fs::symlink_metadata(host) {
         Ok(md) => EntryStat::from_metadata(&md),
-        Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
+        Err(err) if is_absent_err(&err) => return Ok(HostInspected::Absent),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             log::warn!("skipping {}: permission denied", host.display());
-            return Ok((Inspected::Skipped, false));
+            return Ok(HostInspected::Skipped);
         }
         Err(err) => return Err(err),
     };
-    let root_rel = CanonicalPath::root();
-    inspect_stat_for_hash(host, &root_rel, host, None, &st, previous, force_rehash)
+    let mode = st.mode();
+    let file_mtime_ns = st.mtime_ns();
+    if st.is_dir() {
+        return Ok(HostInspected::Ready(FileMetadata::directory(
+            file_mtime_ns,
+            mode,
+        )));
+    }
+    if st.is_symlink() {
+        return match fs::read_link(host) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_bytes();
+                Ok(HostInspected::Ready(FileMetadata::symlink(
+                    bytes.len() as u64,
+                    file_mtime_ns,
+                    SYMLINK_MODE,
+                    hash_bytes(bytes),
+                )))
+            }
+            Err(err) if is_absent_err(&err) => Ok(HostInspected::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("skipping {}: permission denied", host.display());
+                Ok(HostInspected::Skipped)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                Ok(match collect_from_path_status(host)? {
+                    Collected::Present(meta) => HostInspected::Ready(meta),
+                    Collected::Absent => HostInspected::Absent,
+                    Collected::Obstructed(anc) => HostInspected::Obstructed(anc),
+                    Collected::Skipped => HostInspected::Skipped,
+                })
+            }
+            Err(err) => Err(err),
+        };
+    }
+    if !st.is_file() {
+        log::warn!("skipping special file {}", host.display());
+        return Ok(HostInspected::Skipped);
+    }
+    let size = st.len();
+    if let Some(FileMetadata::File(prev)) = previous {
+        if prev.size() == size && prev.mtime_ns() == file_mtime_ns {
+            return Ok(HostInspected::Ready(
+                prev.with_mode(mode).into_file_metadata(),
+            ));
+        }
+    }
+    Ok(HostInspected::NeedHash)
 }
 
-/// Confined descriptor-relative version of [`inspect_for_hash_forced`] that
-/// walks each parent component beneath `root` via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
+/// Confined descriptor-relative hash inspection that walks each parent
+/// component beneath the pinned `root` via `openat(..., O_NOFOLLOW | O_DIRECTORY)`
 /// and stats/reads the final component via `fstatat`/`readlinkat`.
-fn inspect_for_hash_confined(
-    root: &Path,
+fn inspect_for_hash_confined_from_fd(
+    root: &RootHandle,
     relative: &CanonicalPath,
     cached: Option<&FileMetadata>,
     force_rehash: bool,
 ) -> io::Result<(Inspected, bool)> {
-    match open_parent_confined(root, relative)? {
+    match open_parent_confined_from_fd(root.as_raw_fd(), relative)? {
         ConfinedParentOutcome::Obstructed(anc_rel) => Ok((Inspected::Obstructed(anc_rel), false)),
         ConfinedParentOutcome::Missing => Ok((Inspected::Absent, false)),
         ConfinedParentOutcome::Unreadable => {
-            let host = canonical_to_host(root, relative);
+            let host = canonical_to_host(root.display_root(), relative);
             log::warn!("skipping {}: permission denied", host.display());
             Ok((Inspected::Skipped, false))
         }
         ConfinedParentOutcome::Root => {
-            let st = match fs::symlink_metadata(root) {
-                Ok(md) => EntryStat::from_metadata(&md),
-                Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!("skipping {}: permission denied", root.display());
-                    return Ok((Inspected::Skipped, false));
-                }
-                Err(err) => return Err(err),
-            };
-            inspect_stat_for_hash(root, relative, root, None, &st, cached, force_rehash)
+            let st = fstat_fd(root.as_raw_fd())?;
+            Ok((
+                Inspected::Ready(FileMetadata::directory(st.mtime_ns(), st.mode())),
+                false,
+            ))
         }
         ConfinedParentOutcome::Entry { parent_fd, leaf } => {
-            let host = canonical_to_host(root, relative);
+            let host = canonical_to_host(root.display_root(), relative);
             let st = match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf) {
                 Ok(st) => st,
                 Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
@@ -2743,11 +2947,11 @@ fn inspect_for_hash_confined(
                 }
                 Err(err) => return Err(err),
             };
-            inspect_stat_for_hash(
+            inspect_stat_for_hash_confined(
                 root,
                 relative,
                 &host,
-                Some((parent_fd.as_raw_fd(), &leaf)),
+                (parent_fd.as_raw_fd(), &leaf),
                 &st,
                 cached,
                 force_rehash,
@@ -2811,59 +3015,6 @@ fn stat_for_recovery_at(
     Ok(None)
 }
 
-fn stat_for_recovery_host(host: &Path) -> Result<Option<FileMetadata>, io::Error> {
-    for attempt in 0..=1 {
-        let md = match fs::symlink_metadata(host) {
-            Ok(md) => md,
-            Err(err) if is_absent_err(&err) => return Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("skipping {}: permission denied", host.display());
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
-        };
-        let mode = md.mode();
-        let file_mtime_ns = mtime_ns(&md);
-        let ft = md.file_type();
-        if ft.is_file() {
-            return Ok(Some(FileMetadata::file(
-                md.len(),
-                file_mtime_ns,
-                mode,
-                ContentHash::ZERO,
-            )));
-        }
-        if ft.is_dir() {
-            return Ok(Some(FileMetadata::directory(file_mtime_ns, mode)));
-        }
-        if ft.is_symlink() {
-            match fs::read_link(host) {
-                Ok(target) => {
-                    let bytes = target.as_os_str().as_bytes();
-                    return Ok(Some(FileMetadata::symlink(
-                        bytes.len() as u64,
-                        file_mtime_ns,
-                        SYMLINK_MODE,
-                        hash_bytes(bytes),
-                    )));
-                }
-                Err(err) if is_absent_err(&err) => return Ok(None),
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    log::warn!("skipping {}: permission denied", host.display());
-                    return Ok(None);
-                }
-                Err(err) if err.raw_os_error() == Some(libc::EINVAL) && attempt == 0 => {
-                    continue;
-                }
-                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        }
-        return Ok(None);
-    }
-    Ok(None)
-}
-
 pub(crate) fn refresh_disk_meta(
     host: &Path,
     expected: &FileMetadata,
@@ -2911,12 +3062,12 @@ pub fn collect_for_rescan_status(
     host: &Path,
     previous: Option<&FileMetadata>,
 ) -> Result<Collected, io::Error> {
-    match inspect_for_hash(host, previous)? {
-        Inspected::Ready(meta) => Ok(Collected::Present(meta)),
-        Inspected::Absent => Ok(Collected::Absent),
-        Inspected::Obstructed(anc) => Ok(Collected::Obstructed(anc)),
-        Inspected::Skipped => Ok(Collected::Skipped),
-        Inspected::NeedHash(_) => collect_from_path_status(host),
+    match inspect_host_for_rescan(host, previous)? {
+        HostInspected::Ready(meta) => Ok(Collected::Present(meta)),
+        HostInspected::Absent => Ok(Collected::Absent),
+        HostInspected::Obstructed(anc) => Ok(Collected::Obstructed(anc)),
+        HostInspected::Skipped => Ok(Collected::Skipped),
+        HostInspected::NeedHash => collect_from_path_status(host),
     }
 }
 
@@ -2951,7 +3102,11 @@ mod tests {
             first.mtime_ns().rem_euclid(1_000_000_000) as u32,
         );
         filetime::set_symlink_file_times(&link, ft, ft).unwrap();
-        let Inspected::Ready(second) = inspect_for_hash(&link, Some(&first)).unwrap() else {
+        let handle = RootHandle::open(dir.path()).unwrap();
+        let Inspected::Ready(second) = RootedFs::at_handle(&handle)
+            .inspect_for_hash_cached(&CanonicalPath::parse("/alias").unwrap(), Some(&first))
+            .unwrap()
+        else {
             panic!("expected Ready after re-read");
         };
         assert_eq!(second.size(), first.size());
@@ -2982,7 +3137,11 @@ mod tests {
         assert_eq!(collected.mode(), SYMLINK_MODE);
         assert_eq!(collected.mode(), 0o120777);
 
-        let Inspected::Ready(inspected) = inspect_for_hash(&link, None).unwrap() else {
+        let handle = RootHandle::open(dir.path()).unwrap();
+        let Inspected::Ready(inspected) = RootedFs::at_handle(&handle)
+            .inspect_for_hash_cached(&CanonicalPath::parse("/sym").unwrap(), None)
+            .unwrap()
+        else {
             panic!("expected Ready for symlink");
         };
         assert_eq!(inspected.kind(), EntryKind::Symlink);
@@ -3526,21 +3685,23 @@ mod tests {
     fn probe_presence_confined_stops_at_symlink_loops_and_non_directories() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let handle = RootHandle::open(root).unwrap();
+        let fd = handle.as_raw_fd();
 
         // 1. Self-referential symlink loop `d -> d`:
         //    probing `/d` succeeds as `Here` (final symlink is not followed),
         //    while probing `/d/x` returns `Gone` without `ELOOP`.
         std::os::unix::fs::symlink("d", root.join("d")).unwrap();
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/d").unwrap()).unwrap(),
             PathPresence::Here
         );
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
             PathPresence::Gone
         );
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
             PathPresence::Gone
         );
 
@@ -3548,11 +3709,11 @@ mod tests {
         //    probing `/f` returns `Here`, while `/f/x` returns `Gone` without `ENOTDIR`.
         fs::write(root.join("f"), b"regular").unwrap();
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/f").unwrap()).unwrap(),
             PathPresence::Here
         );
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
             PathPresence::Gone
         );
 
@@ -3561,15 +3722,16 @@ mod tests {
         fs::create_dir(root.join("dir")).unwrap();
         fs::write(root.join("dir/x"), b"hello").unwrap();
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/dir").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/dir").unwrap()).unwrap(),
             PathPresence::Here
         );
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/dir/x").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/dir/x").unwrap()).unwrap(),
             PathPresence::Here
         );
         assert_eq!(
-            probe_presence_confined(root, &CanonicalPath::parse("/dir/missing").unwrap()).unwrap(),
+            probe_presence_confined_from_fd(fd, &CanonicalPath::parse("/dir/missing").unwrap())
+                .unwrap(),
             PathPresence::Gone
         );
     }
@@ -3578,61 +3740,72 @@ mod tests {
     fn is_live_dir_confined_and_observe_confined_stop_at_symlink_loops_and_non_directories() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let handle = RootHandle::open(root).unwrap();
+        let fd = handle.as_raw_fd();
 
         // 1. Self-referential symlink loop `d -> d`:
         //    neither `/d` nor `/d/x` is a live directory; observing `/d` yields
         //    the symlink itself while `/d/x` yields `Observation::Absent` (ZERO ELOOP).
         std::os::unix::fs::symlink("d", root.join("d")).unwrap();
-        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap());
-        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap());
-        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap());
+        assert!(!is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/d").unwrap()).unwrap());
+        assert!(!is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/d/x").unwrap()).unwrap());
+        assert!(
+            !is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap()
+        );
         assert!(matches!(
-            observe_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/d").unwrap()).unwrap(),
             Observation::Present(meta) if meta.as_meta().is_symlink()
         ));
         assert_eq!(
-            observe_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
             Observation::Absent
         );
         assert_eq!(
-            observe_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
             Observation::Absent
         );
 
         // 2. Regular file `f`:
         //    `/f` is not a directory and `/f/x` returns `false` / `Absent` (ZERO ENOTDIR).
         fs::write(root.join("f"), b"regular").unwrap();
-        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap());
-        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap());
+        assert!(!is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/f").unwrap()).unwrap());
+        assert!(!is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/f/x").unwrap()).unwrap());
         assert!(matches!(
-            observe_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/f").unwrap()).unwrap(),
             Observation::Present(meta) if meta.as_meta().is_file()
         ));
         assert_eq!(
-            observe_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
             Observation::Absent
         );
 
         // 3. Real directory `real/sub` and regular child `real/file`:
         fs::create_dir_all(root.join("real/sub")).unwrap();
         fs::write(root.join("real/file"), b"hello").unwrap();
-        assert!(is_live_dir_confined(root, &CanonicalPath::root()).unwrap());
-        assert!(is_live_dir_confined(root, &CanonicalPath::parse("/real").unwrap()).unwrap());
-        assert!(is_live_dir_confined(root, &CanonicalPath::parse("/real/sub").unwrap()).unwrap());
-        assert!(!is_live_dir_confined(root, &CanonicalPath::parse("/real/file").unwrap()).unwrap());
+        assert!(is_live_dir_confined_from_fd(fd, &CanonicalPath::root()).unwrap());
+        assert!(is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/real").unwrap()).unwrap());
         assert!(
-            !is_live_dir_confined(root, &CanonicalPath::parse("/real/missing").unwrap()).unwrap()
+            is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/real/sub").unwrap()).unwrap()
+        );
+        assert!(
+            !is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/real/file").unwrap()).unwrap()
+        );
+        assert!(
+            !is_live_dir_confined_from_fd(fd, &CanonicalPath::parse("/real/missing").unwrap())
+                .unwrap()
         );
         assert!(matches!(
-            observe_confined(root, &CanonicalPath::parse("/real/sub").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/real/sub").unwrap()).unwrap(),
             Observation::Present(meta) if meta.as_meta().is_dir()
         ));
         assert!(matches!(
-            observe_confined(root, &CanonicalPath::parse("/real/file").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/real/file").unwrap())
+                .unwrap(),
             Observation::Present(meta) if meta.as_meta().is_file()
         ));
         assert_eq!(
-            observe_confined(root, &CanonicalPath::parse("/real/missing").unwrap()).unwrap(),
+            observe_confined_from_fd(&handle, &CanonicalPath::parse("/real/missing").unwrap())
+                .unwrap(),
             Observation::Absent
         );
     }
@@ -3641,20 +3814,22 @@ mod tests {
     fn inspect_target_confined_reports_obstructed_ancestor_for_symlink_loop_and_file() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let handle = RootHandle::open(root).unwrap();
+        let fd = handle.as_raw_fd();
 
         // 1. Self-referential symlink loop `d -> d`:
         //    `/d` itself is Present(symlink), while descendants report Obstructed("/d") with ZERO ELOOP.
         std::os::unix::fs::symlink("d", root.join("d")).unwrap();
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/d").unwrap()).unwrap(),
             TargetState::Present(st) if st.is_symlink()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
             TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/d").unwrap()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
             TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/d").unwrap()
         ));
 
@@ -3662,15 +3837,15 @@ mod tests {
         //    `/f` itself is Present(file), while descendants report Obstructed("/f") with ZERO ENOTDIR.
         fs::write(root.join("f"), b"regular").unwrap();
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/f").unwrap()).unwrap(),
             TargetState::Present(st) if st.is_file()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
             TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/f").unwrap()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/f/a/b").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/f/a/b").unwrap()).unwrap(),
             TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/f").unwrap()
         ));
 
@@ -3679,37 +3854,48 @@ mod tests {
         fs::write(root.join("real/file"), b"hello").unwrap();
         std::os::unix::fs::symlink("sub", root.join("real/link")).unwrap();
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::root()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::root()).unwrap(),
             TargetState::Present(st) if st.is_dir()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/real/sub").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/real/sub").unwrap())
+                .unwrap(),
             TargetState::Present(st) if st.is_dir()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/real/file").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/real/file").unwrap())
+                .unwrap(),
             TargetState::Present(st) if st.is_file()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/real/file/child").unwrap())
-                .unwrap(),
+            inspect_target_confined_from_fd(
+                fd,
+                &CanonicalPath::parse("/real/file/child").unwrap()
+            )
+            .unwrap(),
             TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/real/file").unwrap()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/real/link").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/real/link").unwrap())
+                .unwrap(),
             TargetState::Present(st) if st.is_symlink()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/real/link/x").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/real/link/x").unwrap())
+                .unwrap(),
             TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/real/link").unwrap()
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/real/missing").unwrap()).unwrap(),
+            inspect_target_confined_from_fd(fd, &CanonicalPath::parse("/real/missing").unwrap())
+                .unwrap(),
             TargetState::Missing
         ));
         assert!(matches!(
-            inspect_target_confined(root, &CanonicalPath::parse("/missing/deep/path").unwrap())
-                .unwrap(),
+            inspect_target_confined_from_fd(
+                fd,
+                &CanonicalPath::parse("/missing/deep/path").unwrap()
+            )
+            .unwrap(),
             TargetState::Missing
         ));
     }
@@ -3718,23 +3904,39 @@ mod tests {
     fn inspect_for_hash_confined_returns_obstructed_for_symlink_loop_and_file_parent() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let handle = RootHandle::open(root).unwrap();
 
         // 1. Self-referential symlink loop `d -> d`:
         //    `/d` itself is Ready(Symlink), while descendants report Obstructed("/d") with ZERO ELOOP.
         std::os::unix::fs::symlink("d", root.join("d")).unwrap();
         assert!(matches!(
-            inspect_for_hash_confined(root, &CanonicalPath::parse("/d").unwrap(), None, false)
-                .unwrap(),
+            inspect_for_hash_confined_from_fd(
+                &handle,
+                &CanonicalPath::parse("/d").unwrap(),
+                None,
+                false
+            )
+            .unwrap(),
             (Inspected::Ready(meta), false) if meta.is_symlink()
         ));
         assert!(matches!(
-            inspect_for_hash_confined(root, &CanonicalPath::parse("/d/x").unwrap(), None, false)
-                .unwrap(),
+            inspect_for_hash_confined_from_fd(
+                &handle,
+                &CanonicalPath::parse("/d/x").unwrap(),
+                None,
+                false
+            )
+            .unwrap(),
             (Inspected::Obstructed(anc), false) if anc == CanonicalPath::parse("/d").unwrap()
         ));
         assert!(matches!(
-            inspect_for_hash_confined(root, &CanonicalPath::parse("/d/a/b").unwrap(), None, true)
-                .unwrap(),
+            inspect_for_hash_confined_from_fd(
+                &handle,
+                &CanonicalPath::parse("/d/a/b").unwrap(),
+                None,
+                true
+            )
+            .unwrap(),
             (Inspected::Obstructed(anc), false) if anc == CanonicalPath::parse("/d").unwrap()
         ));
 
@@ -3743,8 +3945,8 @@ mod tests {
         fs::write(root.join("f"), b"regular").unwrap();
         let cached_f = collect_from_path(&root.join("f")).unwrap().unwrap();
         assert!(matches!(
-            inspect_for_hash_confined(
-                root,
+            inspect_for_hash_confined_from_fd(
+                &handle,
                 &CanonicalPath::parse("/f").unwrap(),
                 Some(&cached_f),
                 false
@@ -3753,8 +3955,8 @@ mod tests {
             (Inspected::Ready(meta), false) if meta == cached_f
         ));
         assert!(matches!(
-            inspect_for_hash_confined(
-                root,
+            inspect_for_hash_confined_from_fd(
+                &handle,
                 &CanonicalPath::parse("/f").unwrap(),
                 Some(&cached_f),
                 true
@@ -3763,8 +3965,13 @@ mod tests {
             (Inspected::NeedHash(_), true)
         ));
         assert!(matches!(
-            inspect_for_hash_confined(root, &CanonicalPath::parse("/f/x").unwrap(), None, false)
-                .unwrap(),
+            inspect_for_hash_confined_from_fd(
+                &handle,
+                &CanonicalPath::parse("/f/x").unwrap(),
+                None,
+                false
+            )
+            .unwrap(),
             (Inspected::Obstructed(anc), false) if anc == CanonicalPath::parse("/f").unwrap()
         ));
 
@@ -3772,24 +3979,30 @@ mod tests {
         fs::create_dir_all(root.join("real")).unwrap();
         fs::write(root.join("real/file"), b"hello").unwrap();
         assert!(matches!(
-            inspect_for_hash_confined(root, &CanonicalPath::parse("/real").unwrap(), None, false)
-                .unwrap(),
+            inspect_for_hash_confined_from_fd(
+                &handle,
+                &CanonicalPath::parse("/real").unwrap(),
+                None,
+                false
+            )
+            .unwrap(),
             (Inspected::Ready(meta), false) if meta.is_dir()
         ));
         assert!(matches!(
-            inspect_for_hash_confined(
-                root,
+            inspect_for_hash_confined_from_fd(
+                &handle,
                 &CanonicalPath::parse("/real/file").unwrap(),
                 None,
                 false
             )
             .unwrap(),
             (Inspected::NeedHash(target), false)
-                if target == RootedTarget::new(root.to_path_buf(), CanonicalPath::parse("/real/file").unwrap())
+                if target.root() == root
+                    && target.relative() == &CanonicalPath::parse("/real/file").unwrap()
         ));
         assert!(matches!(
-            inspect_for_hash_confined(
-                root,
+            inspect_for_hash_confined_from_fd(
+                &handle,
                 &CanonicalPath::parse("/real/missing").unwrap(),
                 None,
                 false
@@ -3804,6 +4017,7 @@ mod tests {
         let p = |raw: &str| CanonicalPath::parse(raw).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let handle = RootHandle::open(root).unwrap();
 
         // Populate `root` with a symlink loop `d -> d`, a regular file `f`,
         // and a real directory `sub/file`.
@@ -3813,7 +4027,7 @@ mod tests {
         fs::write(root.join("sub/file"), b"hello").unwrap();
 
         // 1. Rooted at `/` (Master central_root or `/` checkout).
-        let at_root = RootedFs::at_root(root);
+        let at_root = RootedFs::at_handle(&handle);
         assert_eq!(at_root.root(), root);
         assert_eq!(at_root.probe_presence(&p("/d")).unwrap(), PathPresence::Here);
         assert_eq!(at_root.probe_presence(&p("/d/x")).unwrap(), PathPresence::Gone);
@@ -3842,12 +4056,12 @@ mod tests {
         assert!(matches!(
             at_root.inspect_for_hash_cached(&p("/sub/file"), None).unwrap(),
             Inspected::NeedHash(target)
-                if target == RootedTarget::new(root.to_path_buf(), p("/sub/file"))
+                if target.root() == root && target.relative() == &p("/sub/file")
         ));
 
         // 2. Rooted at central prefix `/src` (prefixed Slave checkout).
         let prefix = p("/src");
-        let prefixed = RootedFs::new(root, &prefix);
+        let prefixed = RootedFs::from_handle(&handle, &prefix);
         assert_eq!(prefixed.root(), root);
         assert_eq!(
             prefixed.probe_presence(&p("/src/d")).unwrap(),
@@ -3882,7 +4096,7 @@ mod tests {
         assert!(matches!(
             prefixed.inspect_for_hash_cached(&p("/src/sub/file"), None).unwrap(),
             Inspected::NeedHash(target)
-                if target == RootedTarget::new(root.to_path_buf(), p("/sub/file"))
+                if target.root() == root && target.relative() == &p("/sub/file")
         ));
 
         // Out-of-prefix path returns RootedFsError::Path(PathError::EscapesRoot).
@@ -3897,6 +4111,7 @@ mod tests {
         let p = |raw: &str| CanonicalPath::parse(raw).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let handle = RootHandle::open(root).unwrap();
 
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/file.txt"), b"hello").unwrap();
@@ -3906,7 +4121,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
 
         let prefix = p("/src");
-        let prefixed = RootedFs::new(root, &prefix);
+        let prefixed = RootedFs::from_handle(&handle, &prefix);
 
         // DirectoryListing: Entries, Missing, Obstructed (remapped).
         let DirectoryListing::Entries(mut names) =

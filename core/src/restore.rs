@@ -137,7 +137,48 @@ impl CompleteManifest {
         allow_missing_root: bool,
     ) -> Result<Self, RestoreError> {
         let mut out = BTreeMap::new();
-        let rooted = meta::RootedFs::new(host_root, prefix);
+        let root_md = match fs::symlink_metadata(host_root) {
+            Ok(md) => md,
+            Err(err) if meta::is_absent_err(&err) && allow_missing_root => return Ok(Self(out)),
+            Err(err) => return Err(io_at(host_root, err)),
+        };
+        if !root_md.file_type().is_dir() {
+            if !allow_missing_root {
+                return Err(RestoreError::SourceNotDirectory(host_root.to_path_buf()));
+            }
+            let root_meta = match meta::observe_complete_path(host_root)
+                .map_err(|err| io_at(host_root, err))?
+            {
+                meta::CompleteObservation::Present(v) => v.into_inner(),
+                meta::CompleteObservation::Absent => return Ok(Self(out)),
+                meta::CompleteObservation::Unreadable => {
+                    return Err(io_at(
+                        host_root,
+                        io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+                    ));
+                }
+                meta::CompleteObservation::Obstructed(_) => {
+                    return Err(io_at(
+                        host_root,
+                        io::Error::new(io::ErrorKind::NotADirectory, "restore root obstructed"),
+                    ));
+                }
+                meta::CompleteObservation::Special => {
+                    return Err(io_at(
+                        host_root,
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "restore root is a special file",
+                        ),
+                    ));
+                }
+            };
+            out.insert(prefix.clone(), root_meta);
+            return Ok(Self(out));
+        }
+
+        let handle = meta::RootHandle::open(host_root).map_err(|err| io_at(host_root, err))?;
+        let rooted = meta::RootedFs::from_handle(&handle, prefix);
         let root_meta = match rooted.observe_complete(prefix) {
             Ok(meta::CompleteObservation::Present(v)) => v.into_inner(),
             Ok(meta::CompleteObservation::Absent) if allow_missing_root => {
@@ -177,8 +218,7 @@ impl CompleteManifest {
         out.insert(prefix.clone(), root_meta);
         if is_dir {
             crate::crawl::walk_children(
-                host_root,
-                prefix,
+                rooted,
                 prefix,
                 prefix.as_str() == "/",
                 false,

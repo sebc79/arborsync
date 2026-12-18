@@ -1971,15 +1971,15 @@ impl Master {
                 indexed.get(path)
             }
         };
-        let central_fs = meta::RootedFs::at_root(&self.central_root);
+        let root_handle = self.central_root_handle.clone();
+        let central_fs = meta::RootedFs::at_handle(&root_handle);
         let mut live = BTreeMap::new();
         if let Some(meta) = collect_path_full(central_fs, prefix, hint_for(prefix))? {
             let is_dir = meta.is_dir();
             live.insert(prefix.clone(), meta);
             if is_dir {
                 crate::crawl::walk_children(
-                    &self.central_root,
-                    &CanonicalPath::root(),
+                    central_fs,
                     prefix,
                     true,
                     true,
