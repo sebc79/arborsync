@@ -26,9 +26,17 @@ pub(crate) fn open_nofollow_nonblock(path: &Path) -> io::Result<File> {
     meta::open_regular_nofollow(path).map(|(file, _)| file)
 }
 
-#[derive(Default)]
+pub(crate) const DEFAULT_MAX_BATCHED_DIR_FDS: usize = 16;
+
 pub(crate) struct DirSyncBatch {
-    dirs: BTreeMap<PathBuf, Option<OwnedFd>>,
+    dirs: BTreeMap<(u64, u64), (OwnedFd, PathBuf)>,
+    max_fds: usize,
+}
+
+impl Default for DirSyncBatch {
+    fn default() -> Self {
+        Self::with_max_fds(DEFAULT_MAX_BATCHED_DIR_FDS)
+    }
 }
 
 fn dup_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
@@ -54,31 +62,56 @@ fn fsync_dir_fd(dir_fd: RawFd, display_path: &Path) -> Result<(), ApplyError> {
 }
 
 impl DirSyncBatch {
-    fn record(&mut self, dir: &Path) {
-        if !dir.as_os_str().is_empty() {
-            self.dirs.entry(dir.to_path_buf()).or_insert(None);
+    pub(crate) fn with_max_fds(max_fds: usize) -> Self {
+        Self {
+            dirs: BTreeMap::new(),
+            max_fds: max_fds.max(1),
         }
     }
 
-    fn record_fd(&mut self, dir_fd: RawFd, display_path: &Path) {
-        if display_path.as_os_str().is_empty() {
-            return;
+    pub(crate) fn record_fd(
+        &mut self,
+        dir_fd: RawFd,
+        display_path: &Path,
+    ) -> Result<(), ApplyError> {
+        let st = meta::fstat_fd(dir_fd).map_err(at(display_path))?;
+        let key = (st.dev(), st.ino());
+        if self.dirs.contains_key(&key) {
+            return Ok(());
         }
-        let key = display_path.to_path_buf();
-        if self.dirs.get(&key).is_some_and(Option::is_some) {
-            return;
+        if self.dirs.len() >= self.max_fds {
+            self.sync_all()?;
         }
-        let dup = dup_fd_cloexec(dir_fd).ok();
-        self.dirs.insert(key, dup);
+        match dup_fd_cloexec(dir_fd) {
+            Ok(fd) => {
+                self.dirs.insert(key, (fd, display_path.to_path_buf()));
+                Ok(())
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                if !self.dirs.is_empty() {
+                    self.sync_all()?;
+                    match dup_fd_cloexec(dir_fd) {
+                        Ok(fd) => {
+                            self.dirs.insert(key, (fd, display_path.to_path_buf()));
+                            return Ok(());
+                        }
+                        Err(retry_err)
+                            if matches!(
+                                retry_err.raw_os_error(),
+                                Some(libc::EMFILE | libc::ENFILE)
+                            ) => {}
+                        Err(retry_err) => return Err(at(display_path)(retry_err)),
+                    }
+                }
+                fsync_dir_fd(dir_fd, display_path)
+            }
+            Err(err) => Err(at(display_path)(err)),
+        }
     }
 
     pub(crate) fn sync_all(&mut self) -> Result<(), ApplyError> {
-        for (dir, fd_opt) in std::mem::take(&mut self.dirs) {
-            let res = match fd_opt {
-                Some(fd) => fsync_dir_fd(fd.as_raw_fd(), &dir),
-                None => sync_dir(&dir, None),
-            };
-            match res {
+        for (_, (fd, dir)) in std::mem::take(&mut self.dirs) {
+            match fsync_dir_fd(fd.as_raw_fd(), &dir) {
                 Ok(()) => {}
                 Err(ApplyError::Io { source, .. })
                     if source.kind() == io::ErrorKind::NotFound => {}
@@ -95,17 +128,12 @@ pub(super) fn sync_dir_fd(
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<(), ApplyError> {
     if let Some(batch) = defer {
-        batch.record_fd(dir_fd, display_path);
-        return Ok(());
+        return batch.record_fd(dir_fd, display_path);
     }
     fsync_dir_fd(dir_fd, display_path)
 }
 
-pub(super) fn sync_dir(dir: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(), ApplyError> {
-    if let Some(batch) = defer {
-        batch.record(dir);
-        return Ok(());
-    }
+pub(super) fn sync_dir(dir: &Path) -> Result<(), ApplyError> {
     let ignored_open = |e: &io::Error| {
         matches!(
             e.raw_os_error(),
@@ -135,12 +163,9 @@ pub(super) fn sync_dir(dir: &Path, defer: Option<&mut DirSyncBatch>) -> Result<(
     }
 }
 
-pub(super) fn sync_parent(
-    path: &Path,
-    defer: Option<&mut DirSyncBatch>,
-) -> Result<(), ApplyError> {
+pub(super) fn sync_parent(path: &Path) -> Result<(), ApplyError> {
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent, defer),
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
         _ => Ok(()),
     }
 }
@@ -938,15 +963,6 @@ pub(super) fn make_child_dir_owner_rwx(
     Ok(orig)
 }
 
-pub(super) fn open_new_nofollow(path: &Path) -> Result<File, ApplyError> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(at(path))
-}
-
 fn open_dir_or_widen(
     open: impl Fn() -> Result<OwnedFd, ApplyError>,
     widen: impl FnOnce() -> Result<u32, ApplyError>,
@@ -1208,12 +1224,6 @@ pub(super) fn unique_tmp_name(prefix: &str) -> String {
     )
 }
 
-pub(super) fn tmp_path(root: &Path, prefix: &str) -> Result<PathBuf, ApplyError> {
-    let dir = root.join(RESERVED_TMP);
-    fs::create_dir_all(&dir).map_err(at(&dir))?;
-    Ok(dir.join(unique_tmp_name(prefix)))
-}
-
 fn timespec_from_ns(ns: i64) -> libc::timespec {
     libc::timespec {
         tv_sec: ns.div_euclid(1_000_000_000) as libc::time_t,
@@ -1231,6 +1241,25 @@ pub(super) fn open_new_at_nofollow(
             dir_fd,
             name.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(at(display_path)(io::Error::last_os_error()));
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn open_new_at_nofollow_rdwr(
+    dir_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<File, ApplyError> {
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600 as libc::c_uint,
         )
     };
@@ -2596,5 +2625,61 @@ mod tests {
         );
 
         fs::set_permissions(&ro_parent, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn dir_sync_batch_bounds_fds_and_deduplicates_by_inode_across_rename_recreate() {
+        let base = tempfile::tempdir().unwrap();
+        let mut batch = DirSyncBatch::with_max_fds(4);
+
+        // 1. Record 110 distinct directories and verify held FD count never exceeds max_fds.
+        for i in 0..110 {
+            let dir = base.path().join(format!("d{i}"));
+            fs::create_dir(&dir).unwrap();
+            let fd = open_dir_nofollow(&dir).unwrap();
+            batch.record_fd(fd.as_raw_fd(), &dir).unwrap();
+            assert!(
+                batch.dirs.len() <= 4,
+                "DirSyncBatch exceeded max_fds=4 at iteration {i}: {}",
+                batch.dirs.len()
+            );
+            // Recording the same directory again must deduplicate by (dev, ino).
+            let before = batch.dirs.len();
+            batch.record_fd(fd.as_raw_fd(), &dir).unwrap();
+            assert_eq!(batch.dirs.len(), before);
+        }
+        batch.sync_all().unwrap();
+        assert_eq!(batch.dirs.len(), 0);
+
+        // 2. Rename a directory away and recreate a new directory at the same pathname:
+        //    both distinct inodes must be tracked separately without colliding on pathname,
+        //    while re-recording the renamed original inode at its new path deduplicates.
+        let slot = base.path().join("slot");
+        let moved = base.path().join("slot_moved");
+        fs::create_dir(&slot).unwrap();
+        let fd_orig = open_dir_nofollow(&slot).unwrap();
+        batch.record_fd(fd_orig.as_raw_fd(), &slot).unwrap();
+        assert_eq!(batch.dirs.len(), 1);
+
+        fs::rename(&slot, &moved).unwrap();
+        let fd_moved = open_dir_nofollow(&moved).unwrap();
+        batch.record_fd(fd_moved.as_raw_fd(), &moved).unwrap();
+        assert_eq!(
+            batch.dirs.len(),
+            1,
+            "same inode at a new pathname must deduplicate"
+        );
+
+        fs::create_dir(&slot).unwrap();
+        let fd_new = open_dir_nofollow(&slot).unwrap();
+        batch.record_fd(fd_new.as_raw_fd(), &slot).unwrap();
+        assert_eq!(
+            batch.dirs.len(),
+            2,
+            "distinct recreated inode at same pathname must be tracked separately"
+        );
+
+        batch.sync_all().unwrap();
+        assert_eq!(batch.dirs.len(), 0);
     }
 }

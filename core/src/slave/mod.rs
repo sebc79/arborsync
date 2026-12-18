@@ -1757,6 +1757,24 @@ impl Slave {
         Ok(Reply::Send(self.pump_and_report()?))
     }
 
+    fn with_durable_settlement<T>(
+        &mut self,
+        token: DurableSettlementToken,
+        f: impl FnOnce(&mut Self) -> Result<(ReleaseDisposition, T), SlaveError>,
+    ) -> Result<T, SlaveError> {
+        match f(self) {
+            Ok((disposition, value)) => {
+                self.outbound.finish_durable_settlement(token, disposition);
+                Ok(value)
+            }
+            Err(err) => {
+                self.outbound
+                    .finish_durable_settlement(token, ReleaseDisposition::Requeue);
+                Err(err)
+            }
+        }
+    }
+
     fn on_transfer_result(&mut self, result: TransferResult) -> Result<SlaveStep, SlaveError> {
         let TransferResult {
             id,
@@ -1802,18 +1820,19 @@ impl Slave {
                         ..
                     } => {
                         debug_assert!(node.is_some(), "Rename must settle with Some(expected_to_node)");
-                        let res = (|| -> Result<JournalSettlement<PendingRename>, SlaveError> {
-                            let ck = self.checkout(&checkout_id)?.id.clone();
+                        let settlement = self.with_durable_settlement(token, |this| {
+                            let ck = this.checkout(&checkout_id)?.id.clone();
                             let to_content = match node {
                                 Some(accepted) => {
-                                    self.meta(&checkout_id, &to)?.and_then(|local| {
+                                    this.meta(&checkout_id, &to)?.and_then(|local| {
                                         (file_node(&local) == accepted)
                                             .then_some(local.content_hash())
                                     })
                                 }
                                 None => None,
                             };
-                            self.store
+                            let settlement = this
+                                .store
                                 .write_batch(|batch| {
                                     let settlement =
                                         batch.settle_pending_rename(&ck, &from, op_id)?;
@@ -1827,21 +1846,11 @@ impl Slave {
                                     }
                                     Ok(settlement)
                                 })
-                                .map_err(SlaveError::index)
-                        })();
-                        match res {
-                            Ok(settlement) => {
-                                self.outbound
-                                    .finish_durable_settlement(token, ReleaseDisposition::Settled);
-                                if settlement.is_settled() {
-                                    watermark_checkout = Some(checkout_id);
-                                }
-                            }
-                            Err(err) => {
-                                self.outbound
-                                    .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                                return Err(err);
-                            }
+                                .map_err(SlaveError::index)?;
+                            Ok((ReleaseDisposition::Settled, settlement))
+                        })?;
+                        if settlement.is_settled() {
+                            watermark_checkout = Some(checkout_id);
                         }
                     }
                     SettledOperation::Announce { checkout_id, path } => {
@@ -1856,9 +1865,10 @@ impl Slave {
                         ..
                     } => {
                         debug_assert!(node.is_none(), "Delete must settle with None");
-                        let res = (|| -> Result<JournalSettlement<PendingDelete>, SlaveError> {
-                            let ck = self.checkout(&checkout_id)?.id.clone();
-                            self.store
+                        let settlement = self.with_durable_settlement(token, |this| {
+                            let ck = this.checkout(&checkout_id)?.id.clone();
+                            let settlement = this
+                                .store
                                 .write_batch(|batch| {
                                     let settlement =
                                         batch.settle_pending_delete(&ck, &path, op_id)?;
@@ -1867,21 +1877,11 @@ impl Slave {
                                     }
                                     Ok(settlement)
                                 })
-                                .map_err(SlaveError::index)
-                        })();
-                        match res {
-                            Ok(settlement) => {
-                                self.outbound
-                                    .finish_durable_settlement(token, ReleaseDisposition::Settled);
-                                if settlement.is_settled() {
-                                    watermark_checkout = Some(checkout_id);
-                                }
-                            }
-                            Err(err) => {
-                                self.outbound
-                                    .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                                return Err(err);
-                            }
+                                .map_err(SlaveError::index)?;
+                            Ok((ReleaseDisposition::Settled, settlement))
+                        })?;
+                        if settlement.is_settled() {
+                            watermark_checkout = Some(checkout_id);
                         }
                     }
                     SettledOperation::RecoveryPush {
@@ -2001,26 +2001,32 @@ impl Slave {
         };
         if !self.checkouts.contains_key(&checkout_id) {
             if let Some(token) = settled.into_durable_token() {
-                self.outbound
-                    .finish_durable_settlement(token, ReleaseDisposition::Superseded);
+                self.with_durable_settlement(token, |_| Ok((ReleaseDisposition::Superseded, ())))?;
             }
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
         if self.is_inbound_blocked(&checkout_id, &target_path) {
             match settled {
                 SettledOperation::Delete { token, path, .. } => {
-                    self.outbound.finish_durable_settlement(
-                        token,
-                        ReleaseDisposition::AwaitRecovery(RecoveryDependency::Entry(path)),
-                    );
+                    self.with_durable_settlement(token, |_| {
+                        Ok((
+                            ReleaseDisposition::AwaitRecovery(RecoveryDependency::Entry(path)),
+                            (),
+                        ))
+                    })?;
                 }
                 SettledOperation::Rename {
                     token, from, to, ..
                 } => {
-                    self.outbound.finish_durable_settlement(
-                        token,
-                        ReleaseDisposition::AwaitRecovery(RecoveryDependency::Rename { from, to }),
-                    );
+                    self.with_durable_settlement(token, |_| {
+                        Ok((
+                            ReleaseDisposition::AwaitRecovery(RecoveryDependency::Rename {
+                                from,
+                                to,
+                            }),
+                            (),
+                        ))
+                    })?;
                 }
                 _ => {}
             }
@@ -2041,14 +2047,30 @@ impl Slave {
                 from_dir,
                 ..
             } => {
-                // Complete ALL fallible confined filesystem observations BEFORE
-                // committing any journal retry or settlement.
-                let pre_res = (|| -> Result<
-                    (meta::PathPresence, meta::PathPresence, bool, Option<Observation>),
-                    SlaveError,
-                > {
+                enum RenameFallbackOutcome {
+                    Superseded,
+                    Complete(Vec<PendingDelete>),
+                    RequiresReconciliation,
+                }
+                enum RenameRejectSettlement {
+                    Retry {
+                        retry_op: PendingRename,
+                        new_basis: FileNode,
+                        mode: u32,
+                    },
+                    Fallback(RenameFallbackOutcome),
+                    Settled {
+                        settled: bool,
+                        from_present: bool,
+                        pre_from_obs: Option<Observation>,
+                    },
+                }
+
+                // Complete ALL fallible confined filesystem observations and journal
+                // retry/settlement within the scoped durable settlement guard.
+                let outcome = self.with_durable_settlement(token, |this| {
                     let (from_presence, to_presence, to_is_dir, pre_from_obs) = {
-                        let fs = self.checkout_fs(&checkout_id)?;
+                        let fs = this.checkout_fs(&checkout_id)?;
                         let from_p = fs.probe_presence(&from)?;
                         let to_p = fs.probe_presence(&to)?;
                         let to_dir = if target_path == from && from_dir.is_some() {
@@ -2069,99 +2091,52 @@ impl Slave {
                     if from_presence == meta::PathPresence::Unreadable
                         || matches!(pre_from_obs, Some(Observation::Unreadable))
                     {
-                        self.mark_unresolved(&checkout_id, &from)?;
+                        this.mark_unresolved(&checkout_id, &from)?;
                     }
                     if to_presence == meta::PathPresence::Unreadable {
-                        self.mark_unresolved(&checkout_id, &to)?;
+                        this.mark_unresolved(&checkout_id, &to)?;
                     }
-                    Ok((from_presence, to_presence, to_is_dir, pre_from_obs))
-                })();
-                let (from_presence, to_presence, to_is_dir, pre_from_obs) = match pre_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        self.outbound
-                            .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                        return Err(err);
-                    }
-                };
-                let from_gone = from_presence == meta::PathPresence::Gone;
-                let from_present = !from_gone;
-                let to_present = to_presence != meta::PathPresence::Gone;
+                    let from_gone = from_presence == meta::PathPresence::Gone;
+                    let from_present = !from_gone;
+                    let to_present = to_presence != meta::PathPresence::Gone;
 
-                if target_path == from {
-                    if let Some((ref prev, _)) = from_dir {
-                        if let Some(new_basis) = should_retry_dir_mtime_cas(
-                            prev.basis,
-                            prev.mode,
-                            prev.retried,
-                            current.as_ref(),
-                        ) {
-                            if from_gone && to_is_dir {
-                                let retry_res =
-                                    (|| -> Result<RetryOutcome<PendingRename>, SlaveError> {
-                                        let ck = self.checkout(&checkout_id)?.id.clone();
-                                        self.store
-                                            .write_batch(|tx| {
-                                                tx.replace_rejected_rename(
-                                                    &ck, &from, op_id, new_basis,
-                                                )
-                                            })
-                                            .map_err(SlaveError::index)
-                                    })();
-                                match retry_res {
-                                    Err(err) => {
-                                        self.outbound.finish_durable_settlement(
-                                            token,
-                                            ReleaseDisposition::Requeue,
-                                        );
-                                        return Err(err);
-                                    }
-                                    Ok(RetryOutcome::Persisted(retry_op)) => {
-                                        self.outbound.finish_durable_settlement(
-                                            token,
+                    if target_path == from {
+                        if let Some((ref prev, _)) = from_dir {
+                            if let Some(new_basis) = should_retry_dir_mtime_cas(
+                                prev.basis,
+                                prev.mode,
+                                prev.retried,
+                                current.as_ref(),
+                            ) {
+                                if from_gone && to_is_dir {
+                                    let ck = this.checkout(&checkout_id)?.id.clone();
+                                    let retry_outcome = this
+                                        .store
+                                        .write_batch(|tx| {
+                                            tx.replace_rejected_rename(
+                                                &ck, &from, op_id, new_basis,
+                                            )
+                                        })
+                                        .map_err(SlaveError::index)?;
+                                    if let RetryOutcome::Persisted(retry_op) = retry_outcome {
+                                        return Ok((
                                             ReleaseDisposition::Settled,
-                                        );
-                                        let retry_id = self.alloc_transfer_id();
-                                        let retry_claim = self.outbound.record_rename(
-                                            retry_id,
-                                            retry_op.op_id(),
-                                            &checkout_id,
-                                            from.clone(),
-                                            to.clone(),
-                                            retry_op.expected_to_node(),
-                                            Some((
-                                                DirCasBasis {
-                                                    basis: new_basis,
-                                                    mode: prev.mode,
-                                                    retried: true,
-                                                },
-                                                retry_op.to_payload().to_wire_metadata(),
-                                            )),
-                                        );
-                                        let mut batch = PlannedBatch::default();
-                                        batch.push_durable_claim(retry_claim);
-                                        batch
-                                            .plan
-                                            .send
-                                            .push(retry_op.to_wire_message(retry_id, &checkout_id));
-                                        return self.publish_retry_batch(&checkout_id, batch);
+                                            RenameRejectSettlement::Retry {
+                                                retry_op,
+                                                new_basis,
+                                                mode: prev.mode,
+                                            },
+                                        ));
                                     }
-                                    Ok(RetryOutcome::Superseded) => {}
                                 }
                             }
                         }
                     }
-                }
 
-                if !from_present && !to_present {
-                    enum RenameFallbackOutcome {
-                        Superseded,
-                        Complete(Vec<PendingDelete>),
-                        RequiresReconciliation,
-                    }
-                    let outcome_res = (|| -> Result<RenameFallbackOutcome, SlaveError> {
-                        let ck = self.checkout(&checkout_id)?.id.clone();
-                        self.store
+                    if !from_present && !to_present {
+                        let ck = this.checkout(&checkout_id)?.id.clone();
+                        let fallback = this
+                            .store
                             .write_batch(|tx| {
                                 let JournalSettlement::Settled(pending) =
                                     tx.settle_pending_rename(&ck, &from, op_id)?
@@ -2196,21 +2171,60 @@ impl Slave {
                                     }
                                 }
                             })
-                            .map_err(SlaveError::index)
-                    })();
-                    let outcome = match outcome_res {
-                        Ok(outcome) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Settled);
-                            outcome
-                        }
-                        Err(err) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                            return Err(err);
-                        }
-                    };
-                    match outcome {
+                            .map_err(SlaveError::index)?;
+                        Ok((
+                            ReleaseDisposition::Settled,
+                            RenameRejectSettlement::Fallback(fallback),
+                        ))
+                    } else {
+                        let ck = this.checkout(&checkout_id)?.id.clone();
+                        let settlement = this
+                            .store
+                            .settle_pending_rename_if_present(&ck, &from, op_id)
+                            .map_err(SlaveError::index)?;
+                        Ok((
+                            ReleaseDisposition::Settled,
+                            RenameRejectSettlement::Settled {
+                                settled: settlement.is_settled(),
+                                from_present,
+                                pre_from_obs,
+                            },
+                        ))
+                    }
+                })?;
+
+                match outcome {
+                    RenameRejectSettlement::Retry {
+                        retry_op,
+                        new_basis,
+                        mode,
+                    } => {
+                        let retry_id = self.alloc_transfer_id();
+                        let retry_claim = self.outbound.record_rename(
+                            retry_id,
+                            retry_op.op_id(),
+                            &checkout_id,
+                            from.clone(),
+                            to.clone(),
+                            retry_op.expected_to_node(),
+                            Some((
+                                DirCasBasis {
+                                    basis: new_basis,
+                                    mode,
+                                    retried: true,
+                                },
+                                retry_op.to_payload().to_wire_metadata(),
+                            )),
+                        );
+                        let mut batch = PlannedBatch::default();
+                        batch.push_durable_claim(retry_claim);
+                        batch
+                            .plan
+                            .send
+                            .push(retry_op.to_wire_message(retry_id, &checkout_id));
+                        return self.publish_retry_batch(&checkout_id, batch);
+                    }
+                    RenameRejectSettlement::Fallback(fallback) => match fallback {
                         RenameFallbackOutcome::Superseded => {
                             return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                         }
@@ -2279,79 +2293,69 @@ impl Slave {
                                 [from.clone(), to.clone()],
                             );
                         }
-                    }
-                } else {
-                    let settlement_res =
-                        (|| -> Result<JournalSettlement<PendingRename>, SlaveError> {
-                            let ck = self.checkout(&checkout_id)?.id.clone();
-                            self.store
-                                .settle_pending_rename_if_present(&ck, &from, op_id)
-                                .map_err(SlaveError::index)
-                        })();
-                    let settlement = match settlement_res {
-                        Ok(settlement) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Settled);
-                            settlement
+                    },
+                    RenameRejectSettlement::Settled {
+                        settled,
+                        from_present,
+                        pre_from_obs,
+                    } => {
+                        if !settled {
+                            return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                         }
-                        Err(err) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                            return Err(err);
-                        }
-                    };
-                    if !settlement.is_settled() {
-                        return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
-                    }
-                    match self.undo_rename_disk(&checkout_id, &from, &to) {
-                        Ok(true) => {
-                            let moved = self.meta(&checkout_id, &to)?;
-                            if moved.as_ref().is_some_and(|m| m.is_dir() || m.is_file())
-                                || from_dir.is_some()
-                            {
-                                undone_reconcile_from = Some(from.clone());
-                            }
-                            let ck = self.checkout(&checkout_id)?.id.clone();
-                            if let Some(moved) = moved {
-                                self.index_ancestors(&checkout_id, &from, index::LastSynced::Keep)?;
-                                let _receipt = self.rename_index(
-                                    &ck,
-                                    &to,
-                                    &from,
-                                    &moved,
-                                    index::LastSynced::Keep,
-                                )?;
-                            } else {
-                                self.write_index(&ck, &to, None, index::LastSynced::Keep)?;
-                            }
-                        }
-                        Ok(false) => {
-                            if target_path == from {
-                                if current.is_none() && from_present {
-                                    preserve_recreated = true;
-                                } else if let Some(Observation::Present(live)) = pre_from_obs {
-                                    let ck = self.checkout(&checkout_id)?.id.clone();
+                        match self.undo_rename_disk(&checkout_id, &from, &to) {
+                            Ok(true) => {
+                                let moved = self.meta(&checkout_id, &to)?;
+                                if moved.as_ref().is_some_and(|m| m.is_dir() || m.is_file())
+                                    || from_dir.is_some()
+                                {
+                                    undone_reconcile_from = Some(from.clone());
+                                }
+                                let ck = self.checkout(&checkout_id)?.id.clone();
+                                if let Some(moved) = moved {
                                     self.index_ancestors(
                                         &checkout_id,
                                         &from,
                                         index::LastSynced::Keep,
                                     )?;
-                                    self.write_index(
+                                    let _receipt = self.rename_index(
                                         &ck,
+                                        &to,
                                         &from,
-                                        Some(live.as_meta()),
+                                        &moved,
                                         index::LastSynced::Keep,
                                     )?;
+                                } else {
+                                    self.write_index(&ck, &to, None, index::LastSynced::Keep)?;
                                 }
                             }
-                        }
-                        Err(_) => {
-                            if target_path != to {
-                                let _ = self.remove_path_with_policy(
-                                    &checkout_id,
-                                    &to,
-                                    SidecarPolicy::AlwaysIfDiffers,
-                                )?;
+                            Ok(false) => {
+                                if target_path == from {
+                                    if current.is_none() && from_present {
+                                        preserve_recreated = true;
+                                    } else if let Some(Observation::Present(live)) = pre_from_obs {
+                                        let ck = self.checkout(&checkout_id)?.id.clone();
+                                        self.index_ancestors(
+                                            &checkout_id,
+                                            &from,
+                                            index::LastSynced::Keep,
+                                        )?;
+                                        self.write_index(
+                                            &ck,
+                                            &from,
+                                            Some(live.as_meta()),
+                                            index::LastSynced::Keep,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if target_path != to {
+                                    let _ = self.remove_path_with_policy(
+                                        &checkout_id,
+                                        &to,
+                                        SidecarPolicy::AlwaysIfDiffers,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -2363,112 +2367,115 @@ impl Slave {
                 dir_basis,
                 ..
             } => {
-                // Probe target presence BEFORE any retry or journal settlement.
-                let probe_res = (|| -> Result<meta::PathPresence, SlaveError> {
+                enum DeleteRejectSettlement {
+                    Retry {
+                        retry_op: PendingDelete,
+                        new_basis: FileNode,
+                        mode: u32,
+                    },
+                    Settled {
+                        settled: bool,
+                        target_presence: meta::PathPresence,
+                    },
+                }
+
+                // Probe target presence and commit any retry or journal settlement
+                // within the scoped durable settlement guard.
+                let outcome = self.with_durable_settlement(token, |this| {
                     let target_presence =
-                        self.checkout_fs(&checkout_id)?.probe_presence(&target_path)?;
+                        this.checkout_fs(&checkout_id)?.probe_presence(&target_path)?;
                     if target_presence == meta::PathPresence::Unreadable {
-                        self.mark_unresolved(&checkout_id, &target_path)?;
+                        this.mark_unresolved(&checkout_id, &target_path)?;
                     }
-                    Ok(target_presence)
-                })();
-                let target_presence = match probe_res {
-                    Ok(p) => p,
-                    Err(err) => {
-                        self.outbound
-                            .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                        return Err(err);
-                    }
-                };
-                if let Some(prev) = dir_basis {
-                    if let Some(new_basis) = should_retry_dir_mtime_cas(
-                        prev.basis,
-                        prev.mode,
-                        prev.retried,
-                        current.as_ref(),
-                    ) {
-                        if target_presence == meta::PathPresence::Gone {
-                            let retry_res =
-                                (|| -> Result<RetryOutcome<PendingDelete>, SlaveError> {
-                                    let ck = self.checkout(&checkout_id)?.id.clone();
-                                    self.store
-                                        .write_batch(|tx| {
-                                            tx.replace_rejected_delete(
-                                                &ck,
-                                                &target_path,
-                                                op_id,
-                                                new_basis,
-                                            )
-                                        })
-                                        .map_err(SlaveError::index)
-                                })();
-                            match retry_res {
-                                Err(err) => {
-                                    self.outbound.finish_durable_settlement(
-                                        token,
-                                        ReleaseDisposition::Requeue,
-                                    );
-                                    return Err(err);
-                                }
-                                Ok(RetryOutcome::Persisted(retry_op)) => {
-                                    self.outbound.finish_durable_settlement(
-                                        token,
+                    if let Some(prev) = dir_basis {
+                        if let Some(new_basis) = should_retry_dir_mtime_cas(
+                            prev.basis,
+                            prev.mode,
+                            prev.retried,
+                            current.as_ref(),
+                        ) {
+                            if target_presence == meta::PathPresence::Gone {
+                                let ck = this.checkout(&checkout_id)?.id.clone();
+                                let retry_outcome = this
+                                    .store
+                                    .write_batch(|tx| {
+                                        tx.replace_rejected_delete(
+                                            &ck,
+                                            &target_path,
+                                            op_id,
+                                            new_basis,
+                                        )
+                                    })
+                                    .map_err(SlaveError::index)?;
+                                if let RetryOutcome::Persisted(retry_op) = retry_outcome {
+                                    return Ok((
                                         ReleaseDisposition::Settled,
-                                    );
-                                    let retry_id = self.alloc_transfer_id();
-                                    let handle = self.outbound.record_delete_dir_retry(
-                                        retry_id,
-                                        &checkout_id,
-                                        target_path.clone(),
-                                        retry_op.op_id(),
-                                        DirCasBasis {
-                                            basis: new_basis,
+                                        DeleteRejectSettlement::Retry {
+                                            retry_op,
+                                            new_basis,
                                             mode: prev.mode,
-                                            retried: true,
                                         },
-                                    );
-                                    let mut batch = PlannedBatch::default();
-                                    batch.push_claim_handle(handle);
-                                    batch
-                                        .plan
-                                        .send
-                                        .push(retry_op.to_wire_message(retry_id, &checkout_id));
-                                    return self.publish_retry_batch(&checkout_id, batch);
+                                    ));
                                 }
-                                Ok(RetryOutcome::Superseded) => {}
                             }
                         }
                     }
-                }
-                let settlement_res =
-                    (|| -> Result<JournalSettlement<PendingDelete>, SlaveError> {
-                        let ck = self.checkout(&checkout_id)?.id.clone();
-                        self.store
-                            .settle_pending_delete_if_present(&ck, &target_path, op_id)
-                            .map_err(SlaveError::index)
-                    })();
-                let settlement = match settlement_res {
-                    Ok(settlement) => {
-                        self.outbound
-                            .finish_durable_settlement(token, ReleaseDisposition::Settled);
-                        settlement
+                    let ck = this.checkout(&checkout_id)?.id.clone();
+                    let settlement = this
+                        .store
+                        .settle_pending_delete_if_present(&ck, &target_path, op_id)
+                        .map_err(SlaveError::index)?;
+                    Ok((
+                        ReleaseDisposition::Settled,
+                        DeleteRejectSettlement::Settled {
+                            settled: settlement.is_settled(),
+                            target_presence,
+                        },
+                    ))
+                })?;
+
+                match outcome {
+                    DeleteRejectSettlement::Retry {
+                        retry_op,
+                        new_basis,
+                        mode,
+                    } => {
+                        let retry_id = self.alloc_transfer_id();
+                        let handle = self.outbound.record_delete_dir_retry(
+                            retry_id,
+                            &checkout_id,
+                            target_path.clone(),
+                            retry_op.op_id(),
+                            DirCasBasis {
+                                basis: new_basis,
+                                mode,
+                                retried: true,
+                            },
+                        );
+                        let mut batch = PlannedBatch::default();
+                        batch.push_claim_handle(handle);
+                        batch
+                            .plan
+                            .send
+                            .push(retry_op.to_wire_message(retry_id, &checkout_id));
+                        return self.publish_retry_batch(&checkout_id, batch);
                     }
-                    Err(err) => {
-                        self.outbound
-                            .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                        return Err(err);
-                    }
-                };
-                if !settlement.is_settled() {
-                    return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
-                }
-                if current.is_none()
-                    && matches!(
+                    DeleteRejectSettlement::Settled {
+                        settled,
                         target_presence,
-                        meta::PathPresence::Here | meta::PathPresence::Unreadable
-                    )
-                {
-                    preserve_recreated = true;
+                    } => {
+                        if !settled {
+                            return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
+                        }
+                        if current.is_none()
+                            && matches!(
+                                target_presence,
+                                meta::PathPresence::Here | meta::PathPresence::Unreadable
+                            )
+                        {
+                            preserve_recreated = true;
+                        }
+                    }
                 }
             }
             SettledOperation::Announce { .. } => {}
@@ -2548,10 +2555,9 @@ impl Slave {
         match classify_failure_disposition(&failure) {
             FailureDisposition::AwaitSubscription => {
                 if let Some(op) = failed_op {
-                    self.outbound.finish_durable_settlement(
-                        op.into_token(),
-                        ReleaseDisposition::AwaitSubscription,
-                    );
+                    self.with_durable_settlement(op.into_token(), |_| {
+                        Ok((ReleaseDisposition::AwaitSubscription, ()))
+                    })?;
                 }
                 let mut batch = self.pump_outbound_batch(None)?;
                 if was_recovery {
@@ -2570,10 +2576,9 @@ impl Slave {
                             token, from, to, ..
                         } => (token, RecoveryDependency::Rename { from, to }),
                     };
-                    self.outbound.finish_durable_settlement(
-                        token,
-                        ReleaseDisposition::AwaitRecovery(dep),
-                    );
+                    self.with_durable_settlement(token, |_| {
+                        Ok((ReleaseDisposition::AwaitRecovery(dep), ()))
+                    })?;
                 }
                 self.persist_in_flight_obligations(Some(checkout_id))?;
                 self.outbound.clear_outbound_checkout(checkout_id);
@@ -2594,79 +2599,68 @@ impl Slave {
                             needs_rescan: bool,
                         },
                     }
-                    let retire_res = (|| -> Result<
-                        (CanonicalPath, meta::PathPresence, InvalidRenameRetirement),
-                        SlaveError,
-                    > {
-                        let (ck, central) = self.checkout_id_central(checkout_id)?;
-                        let from_presence = if central.covers(&from) {
-                            let presence =
-                                self.checkout_fs(checkout_id)?.probe_presence(&from)?;
-                            if presence == meta::PathPresence::Unreadable {
-                                self.mark_unresolved(checkout_id, &from)?;
-                            }
-                            presence
-                        } else {
-                            meta::PathPresence::Gone
-                        };
-                        let retirement = self
-                            .store
-                            .write_batch(|tx| {
-                                let JournalSettlement::Settled(pending) =
-                                    tx.settle_pending_rename(&ck, &from, op_id)?
-                                else {
-                                    return Ok(InvalidRenameRetirement::Superseded);
-                                };
-                                let mut fallback_deletes = Vec::new();
-                                let mut needs_rescan = false;
-                                if failure == TransferFailure::InvalidRename
-                                    && from_presence == meta::PathPresence::Gone
-                                    && from.as_str() != "/"
-                                    && central.covers(&from)
-                                    && !is_reserved(&central, &from)
-                                {
-                                    match pending.fallback() {
-                                        SubtreeFallback::Complete(specs) => {
-                                            for spec in specs {
-                                                let sp = spec.path();
-                                                if sp.as_str() != "/"
-                                                    && central.covers(sp)
-                                                    && !is_reserved(&central, sp)
-                                                {
-                                                    let del = tx.enqueue_pending_delete(
-                                                        &ck,
-                                                        sp.clone(),
-                                                        spec.basis(),
-                                                    )?;
-                                                    fallback_deletes.push(del);
+                    let (central, from_presence, retirement) =
+                        self.with_durable_settlement(token, |this| {
+                            let (ck, central) = this.checkout_id_central(checkout_id)?;
+                            let from_presence = if central.covers(&from) {
+                                let presence =
+                                    this.checkout_fs(checkout_id)?.probe_presence(&from)?;
+                                if presence == meta::PathPresence::Unreadable {
+                                    this.mark_unresolved(checkout_id, &from)?;
+                                }
+                                presence
+                            } else {
+                                meta::PathPresence::Gone
+                            };
+                            let retirement = this
+                                .store
+                                .write_batch(|tx| {
+                                    let JournalSettlement::Settled(pending) =
+                                        tx.settle_pending_rename(&ck, &from, op_id)?
+                                    else {
+                                        return Ok(InvalidRenameRetirement::Superseded);
+                                    };
+                                    let mut fallback_deletes = Vec::new();
+                                    let mut needs_rescan = false;
+                                    if failure == TransferFailure::InvalidRename
+                                        && from_presence == meta::PathPresence::Gone
+                                        && from.as_str() != "/"
+                                        && central.covers(&from)
+                                        && !is_reserved(&central, &from)
+                                    {
+                                        match pending.fallback() {
+                                            SubtreeFallback::Complete(specs) => {
+                                                for spec in specs {
+                                                    let sp = spec.path();
+                                                    if sp.as_str() != "/"
+                                                        && central.covers(sp)
+                                                        && !is_reserved(&central, sp)
+                                                    {
+                                                        let del = tx.enqueue_pending_delete(
+                                                            &ck,
+                                                            sp.clone(),
+                                                            spec.basis(),
+                                                        )?;
+                                                        fallback_deletes.push(del);
+                                                    }
                                                 }
                                             }
-                                        }
-                                        SubtreeFallback::RequiresReconciliation => {
-                                            needs_rescan = true;
+                                            SubtreeFallback::RequiresReconciliation => {
+                                                needs_rescan = true;
+                                            }
                                         }
                                     }
-                                }
-                                Ok(InvalidRenameRetirement::Retired {
-                                    fallback_deletes,
-                                    needs_rescan,
+                                    Ok(InvalidRenameRetirement::Retired {
+                                        fallback_deletes,
+                                        needs_rescan,
+                                    })
                                 })
-                            })
-                            .map_err(SlaveError::index)?;
-                        Ok((central, from_presence, retirement))
-                    })();
-                    let (central, from_presence, retirement) = match retire_res {
-                        Ok(v) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Settled);
-                            v
-                        }
-                        Err(err) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                            return Err(err);
-                        }
-                    };
+                                .map_err(SlaveError::index)?;
+                            Ok((
+                                ReleaseDisposition::Settled,
+                                (central, from_presence, retirement),
+                            ))
+                        })?;
                     let (settled_rename, fallback_deletes, needs_rescan) = match retirement {
                         InvalidRenameRetirement::Superseded => (false, Vec::new(), false),
                         InvalidRenameRetirement::Retired {
@@ -2715,29 +2709,14 @@ impl Slave {
                     Ok(SlaveStep::Reply(Reply::Send(out)))
                 }
                 Some(FailedDurableOp::Delete { token, op_id, path }) => {
-                    let settle_res = (|| -> Result<
-                        (CanonicalPath, JournalSettlement<PendingDelete>),
-                        SlaveError,
-                    > {
-                        let (ck, central) = self.checkout_id_central(checkout_id)?;
-                        let settlement = self
+                    let (central, settlement) = self.with_durable_settlement(token, |this| {
+                        let (ck, central) = this.checkout_id_central(checkout_id)?;
+                        let settlement = this
                             .store
                             .write_batch(|tx| tx.settle_pending_delete(&ck, &path, op_id))
                             .map_err(SlaveError::index)?;
-                        Ok((central, settlement))
-                    })();
-                    let (central, settlement) = match settle_res {
-                        Ok(v) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Settled);
-                            v
-                        }
-                        Err(err) => {
-                            self.outbound
-                                .finish_durable_settlement(token, ReleaseDisposition::Requeue);
-                            return Err(err);
-                        }
-                    };
+                        Ok((ReleaseDisposition::Settled, (central, settlement)))
+                    })?;
                     self.clear_convergence_cache(checkout_id);
                     let mut batch = if failure == TransferFailure::DirNotEmpty {
                         let mut batch = self.pump_outbound_batch(None)?;
@@ -2778,10 +2757,9 @@ impl Slave {
             },
             FailureDisposition::DeferForReconciliation => {
                 if let Some(op) = failed_op {
-                    self.outbound.finish_durable_settlement(
-                        op.into_token(),
-                        ReleaseDisposition::DeferForReconciliation,
-                    );
+                    self.with_durable_settlement(op.into_token(), |_| {
+                        Ok((ReleaseDisposition::DeferForReconciliation, ()))
+                    })?;
                 }
                 if matches!(failure, TransferFailure::Wiping) {
                     let out = self.maybe_emit_convergence_reports()?;

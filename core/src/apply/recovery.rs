@@ -17,13 +17,12 @@ use super::displacement::{
 };
 use super::filesystem::{
     cleanup_empty_parents, dir_is_empty, exchange_with_dir_widen, is_exists_err, is_not_empty_err,
-    kind_from_metadata, open_dir_nofollow, open_new_nofollow, read_dir_names_fd, remove_path_tree,
-    rename_noreplace_with_dir_widen, rename_with_dir_widen, sync_dir, sync_parent, unique_tmp_name,
-    widen_parent,
+    kind_from_metadata, open_dir_nofollow, open_new_at_nofollow, read_dir_names_fd,
+    remove_path_tree, rename_noreplace_with_dir_widen, rename_with_dir_widen, renameat_fd,
+    sync_dir, sync_parent, unique_tmp_name, widen_parent,
 };
 use super::rollback::TargetIdentity;
 use super::sidecar::rescue_displaced_to_conflicts;
-use super::staging::TempFile;
 use super::{ApplyError, ExpectedEntry, apply_err_into_io, at};
 
 /// Operational role of a root directory during startup recovery (`prepare_root`).
@@ -311,7 +310,7 @@ fn ensure_ancestors_in_root(
                     cleanup_empty_parents(&created_dirs);
                     return Err(at(&cur)(err));
                 }
-                if let Err(err) = sync_parent(&cur, None) {
+                if let Err(err) = sync_parent(&cur) {
                     let _ = fs::remove_dir(&cur);
                     cleanup_empty_parents(&created_dirs);
                     return Err(err);
@@ -456,9 +455,9 @@ fn restore_into_absent_target(
             if let Some(orig_mode) = record.orig_dir_mode.or(widened_orig) {
                 let _ = fs::set_permissions(target, Permissions::from_mode(orig_mode & 0o7777));
             }
-            sync_parent(target, None)?;
+            sync_parent(target)?;
             fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir, None)?;
+            sync_dir(displaced_dir)?;
             Ok(RecordRecoveryOutcome::Resolved)
         }
         Err(err)
@@ -546,23 +545,42 @@ fn write_retained_info(
     overwrite: bool,
 ) -> Result<(), ApplyError> {
     let info_stem = final_name.strip_suffix(".entry").unwrap_or(final_name);
-    let info_path = retained_dir.join(format!("{info_stem}.info"));
+    let info_name = format!("{info_stem}.info");
+    let info_path = retained_dir.join(&info_name);
     if !overwrite && info_path.exists() {
         return Ok(());
     }
-    let tmp_path = retained_dir.join(format!(".{info_stem}.info.tmp"));
-    let _ = fs::remove_file(&tmp_path);
-    let mut tmp = TempFile(tmp_path);
+    let retained_dir_fd = open_dir_nofollow(retained_dir)?;
+    let info_name_c =
+        meta::c_string_from_bytes(info_name.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+    let tmp_name = format!(".{info_stem}.info.tmp");
+    let tmp_name_c =
+        meta::c_string_from_bytes(tmp_name.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+    let tmp_display = retained_dir.join(&tmp_name);
+    let _ = unsafe { libc::unlinkat(retained_dir_fd.as_raw_fd(), tmp_name_c.as_ptr(), 0) };
     let body = format!(
         "entry={final_name}\ntarget_rel={}\nmutation_id={mutation_id:?}\ndisposition={disposition:?}\nreason={reason}\n",
         target_rel.as_str()
     );
-    let mut file = open_new_nofollow(tmp.path())?;
-    file.write_all(body.as_bytes()).map_err(at(tmp.path()))?;
-    file.sync_all().map_err(at(tmp.path()))?;
+    let mut file = open_new_at_nofollow(retained_dir_fd.as_raw_fd(), &tmp_name_c, &tmp_display)?;
+    if let Err(err) = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = unsafe { libc::unlinkat(retained_dir_fd.as_raw_fd(), tmp_name_c.as_ptr(), 0) };
+        return Err(at(&tmp_display)(err));
+    }
     drop(file);
-    fs::rename(tmp.path(), &info_path).map_err(at(&info_path))?;
-    tmp.disarm();
+    if let Err(err) = renameat_fd(
+        retained_dir_fd.as_raw_fd(),
+        &tmp_name_c,
+        retained_dir_fd.as_raw_fd(),
+        &info_name_c,
+    ) {
+        let _ = unsafe { libc::unlinkat(retained_dir_fd.as_raw_fd(), tmp_name_c.as_ptr(), 0) };
+        return Err(at(&info_path)(err));
+    }
     Ok(())
 }
 
@@ -608,7 +626,7 @@ pub(super) fn quarantine_displaced_entry(
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(at(rec)(err)),
                 }
-                sync_dir(displaced_dir, None)?;
+                sync_dir(displaced_dir)?;
             }
             log::warn!(
                 "quarantined displaced entry for {} into slave conflicts at {} ({reason})",
@@ -621,7 +639,7 @@ pub(super) fn quarantine_displaced_entry(
             let tmp_dir = root.join(RESERVED_TMP);
             let retained_dir = retained_dir_for(root);
             fs::create_dir_all(&retained_dir).map_err(at(&retained_dir))?;
-            sync_dir(&tmp_dir, None)?;
+            sync_dir(&tmp_dir)?;
 
             let primary_dst = retained_dir.join(entry_name);
             let final_dst = match fs::symlink_metadata(entry_path) {
@@ -674,7 +692,7 @@ pub(super) fn quarantine_displaced_entry(
                 reason,
                 true,
             )?;
-            sync_dir(&retained_dir, None)?;
+            sync_dir(&retained_dir)?;
 
             if let Some(rec) = record_path {
                 match fs::remove_file(rec) {
@@ -682,7 +700,7 @@ pub(super) fn quarantine_displaced_entry(
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(at(rec)(err)),
                 }
-                sync_dir(displaced_dir, None)?;
+                sync_dir(displaced_dir)?;
             }
             log::warn!(
                 "quarantined unresolved displaced entry for {} to {} ({reason})",
@@ -722,9 +740,9 @@ fn recover_displaced_record(
                 "completed partial quarantine cleanup on restart",
                 false,
             );
-            let _ = sync_dir(&retained_dir, None);
+            let _ = sync_dir(&retained_dir);
             fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir, None)?;
+            sync_dir(displaced_dir)?;
             return Ok(RecordRecoveryOutcome::Resolved);
         }
     }
@@ -736,7 +754,7 @@ fn recover_displaced_record(
         if s.has_committed_mutation(mid)? {
             remove_path_tree(&entry_path, false, true)?;
             fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir, None)?;
+            sync_dir(displaced_dir)?;
             let _ = s.delete_committed_mutation(mid);
             return Ok(RecordRecoveryOutcome::Resolved);
         }
@@ -768,7 +786,7 @@ fn recover_displaced_record(
         {
             remove_path_tree(&entry_path, false, true)?;
             fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir, None)?;
+            sync_dir(displaced_dir)?;
             return Ok(RecordRecoveryOutcome::Resolved);
         }
     }
@@ -886,7 +904,7 @@ fn recover_displaced_record(
                                 {
                                     remove_path_tree(&entry_path, false, true)?;
                                     fs::remove_file(record_path).map_err(at(record_path))?;
-                                    sync_dir(displaced_dir, None)?;
+                                    sync_dir(displaced_dir)?;
                                     return Ok(RecordRecoveryOutcome::Resolved);
                                 }
                             }
@@ -1028,7 +1046,7 @@ fn recover_displaced_record(
                                     Permissions::from_mode(orig_mode & 0o7777),
                                 );
                             }
-                            sync_parent(&target, None)?;
+                            sync_parent(&target)?;
                             // Re-verify the now-isolated ex-target (at `entry_path`) to catch
                             // any external write that raced right before the swap.
                             let still_matches = staged_matches_isolated(
@@ -1041,7 +1059,7 @@ fn recover_displaced_record(
                             if still_matches {
                                 remove_path_tree(&entry_path, false, true)?;
                                 fs::remove_file(record_path).map_err(at(record_path))?;
-                                sync_dir(displaced_dir, None)?;
+                                sync_dir(displaced_dir)?;
                                 Ok(RecordRecoveryOutcome::Resolved)
                             } else {
                                 // External writer raced right before swap: `target` holds the
@@ -1084,7 +1102,7 @@ fn recover_displaced_record(
         DisplacedDisposition::DisposableTrash => {
             remove_path_tree(&entry_path, false, true)?;
             fs::remove_file(record_path).map_err(at(record_path))?;
-            sync_dir(displaced_dir, None)?;
+            sync_dir(displaced_dir)?;
             Ok(RecordRecoveryOutcome::Resolved)
         }
     }

@@ -1,23 +1,25 @@
 use std::ffi::{CStr, CString};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::hash::ContentHash;
-use crate::meta::{self, DirMetadata, EntryKind, RegularFileMetadata, SymlinkMetadata, hash_bytes};
+use crate::meta::{
+    self, DirMetadata, EntryKind, FileMetadata, RegularFileMetadata, SymlinkMetadata, hash_bytes,
+};
 use crate::path::{CanonicalPath, RESERVED_TMP};
 use crate::protocol::{BulkEncoding, BulkHeader, TransferId};
 
 use super::filesystem::{
-    apply_mode_and_mtime_at, apply_mode_and_mtime_fd, chmod_child_nofollow, open_new_at_nofollow,
-    open_new_nofollow, open_nofollow_nonblock, open_tmp_dir_fd, remove_child_tree_at,
-    set_symlink_mtime_at, tmp_path, unique_tmp_name,
+    apply_mode_and_mtime_fd, chmod_child_nofollow, hash_open_file_counted, open_new_at_nofollow,
+    open_new_at_nofollow_rdwr, open_nofollow_nonblock, open_tmp_dir_fd, remove_child_tree_at,
+    set_symlink_mtime_at, unique_tmp_name,
 };
-use super::{ApplyError, FileSource, SymlinkSource, at};
+use super::{ApplyError, FileSource, SymlinkSource, at, verify_live_root};
 
 /// Maximum symlink target size staged inline in RAM to avoid writing/fsyncing/re-reading
 /// a throwaway temp file during bulk verification.
@@ -29,32 +31,90 @@ pub enum ApplyBulkPlan<K, R> {
     Reconstruct(ApplyBulkJob<K>),
 }
 
-pub(super) struct TempFile(pub(super) PathBuf);
+/// Descriptor-anchored temporary file inside a verified `{root}/.arborsync-tmp`
+/// directory. Dropping an armed `RootedTempFile` unlinks via `unlinkat` on the
+/// pinned directory descriptor — never by mutable host pathname.
+pub(crate) struct RootedTempFile {
+    tmp_dir_fd: Arc<OwnedFd>,
+    dir_dev: u64,
+    dir_ino: u64,
+    name: CString,
+    display_path: PathBuf,
+    armed: bool,
+}
 
-impl TempFile {
-    pub(super) fn path(&self) -> &Path {
-        &self.0
+impl RootedTempFile {
+    pub(crate) fn new(
+        tmp_dir_fd: Arc<OwnedFd>,
+        dir_dev: u64,
+        dir_ino: u64,
+        name: CString,
+        display_path: PathBuf,
+    ) -> Self {
+        Self {
+            tmp_dir_fd,
+            dir_dev,
+            dir_ino,
+            name,
+            display_path,
+            armed: true,
+        }
     }
 
-    pub(super) fn disarm(&mut self) {
-        self.0.clear();
+    pub(crate) fn path(&self) -> &Path {
+        &self.display_path
     }
 
-    fn take(&mut self) -> Self {
-        Self(std::mem::take(&mut self.0))
+    pub(crate) fn tmp_dir_fd(&self) -> &Arc<OwnedFd> {
+        &self.tmp_dir_fd
     }
 
-    fn into_path(mut self) -> PathBuf {
-        std::mem::take(&mut self.0)
+    pub(crate) fn dir_dev(&self) -> u64 {
+        self.dir_dev
+    }
+
+    pub(crate) fn dir_ino(&self) -> u64 {
+        self.dir_ino
+    }
+
+    pub(crate) fn name(&self) -> &CStr {
+        &self.name
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn disarm_into_entry(mut self) -> (CString, PathBuf) {
+        self.armed = false;
+        let name = std::mem::take(&mut self.name);
+        let display_path = std::mem::take(&mut self.display_path);
+        (name, display_path)
     }
 }
 
-impl Drop for TempFile {
+impl Drop for RootedTempFile {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0);
+        if self.armed {
+            unsafe {
+                libc::unlinkat(self.tmp_dir_fd.as_raw_fd(), self.name.as_ptr(), 0);
+            }
         }
     }
+}
+
+/// Verify that `root` is still the live directory at its configured path, open
+/// (or create) `{root}/.arborsync-tmp` anchored on `root.as_raw_fd()`, and
+/// return `(Arc<OwnedFd>, dir_dev, dir_ino, tmp_dir_display)` for sharing one
+/// directory descriptor across multiple staged files in the same root.
+pub(crate) fn open_shared_tmp_dir(
+    root: &meta::RootHandle,
+) -> Result<(Arc<OwnedFd>, u64, u64, PathBuf), ApplyError> {
+    verify_live_root(root)?;
+    let fd = open_tmp_dir_fd(root)?;
+    let display = root.display_root().join(RESERVED_TMP);
+    let st = meta::fstat_fd(fd.as_raw_fd()).map_err(at(&display))?;
+    Ok((Arc::new(fd), st.dev(), st.ino(), display))
 }
 
 /// Opaque per-job identifier tracking a single in-flight bulk reconstruction
@@ -137,6 +197,12 @@ impl ActiveJobGuard {
     }
 }
 
+pub(super) struct BasisSnapshot {
+    // Field order matters: `file` closes before `tmp` unlinks the entry.
+    file: File,
+    tmp: RootedTempFile,
+}
+
 pub struct ApplyBulkJob<K> {
     key: K,
     registration: Option<ActiveJobGuard>,
@@ -145,9 +211,9 @@ pub struct ApplyBulkJob<K> {
     path: CanonicalPath,
     kind: EntryKind,
     encoding: BulkEncoding,
-    stage_root: PathBuf,
-    /// Streamed copy of the live basis for a delta. Not the file bytes.
-    basis_tmp: Option<TempFile>,
+    root: meta::RootHandle,
+    /// Descriptor-pinned snapshot of the live basis for a delta.
+    basis_tmp: Option<Box<BasisSnapshot>>,
     want_hash: ContentHash,
 }
 
@@ -320,10 +386,10 @@ impl<K> ApplyBulkJob<K> {
         key: K,
         header: &BulkHeader,
         kind: EntryKind,
-        stage_root: PathBuf,
-        host: &Path,
+        target: meta::RootedTarget,
         kind_changed: bool,
     ) -> Result<Self, ApplyError> {
+        verify_live_root(target.root_handle())?;
         let basis_tmp = if header.encoding == BulkEncoding::Whole
             || kind == EntryKind::Symlink
             || kind_changed
@@ -331,8 +397,9 @@ impl<K> ApplyBulkJob<K> {
         {
             None
         } else {
-            snapshot_basis(host, &stage_root)?.map(TempFile)
+            snapshot_basis_rooted(&target)?.map(Box::new)
         };
+        let root = target.root_handle().clone();
         Ok(Self {
             key,
             registration: None,
@@ -341,7 +408,7 @@ impl<K> ApplyBulkJob<K> {
             path: header.path.clone(),
             kind,
             encoding: header.encoding,
-            stage_root,
+            root,
             basis_tmp,
             want_hash: header.want_hash,
         })
@@ -376,12 +443,14 @@ impl<K> ApplyBulkJob<K> {
     }
 
     pub fn open_stage(&self) -> Result<BulkStage, ApplyError> {
-        BulkStage::open(&self.stage_root, !self.is_delta())
+        verify_live_root(&self.root)?;
+        BulkStage::open(&self.root, !self.is_delta())
     }
 
     pub fn complete_whole(self, stage: BulkStage) -> ApplyBulkOutcome<K> {
         let want = self.want_hash;
-        self.outcome_from(stage.finish(want))
+        let staged = verify_live_root(&self.root).and_then(|()| stage.finish(want));
+        self.outcome_from(staged)
     }
 
     pub(crate) fn complete_inline(self, bytes: Vec<u8>) -> ApplyBulkOutcome<K> {
@@ -389,34 +458,57 @@ impl<K> ApplyBulkJob<K> {
         let staged = if hash != self.want_hash {
             Err(ApplyError::ContentMismatch)
         } else {
-            Ok(VerifiedContent {
-                len: bytes.len() as u64,
-                backing: VerifiedBacking::Bytes(bytes),
-                hash,
-            })
+            Ok(VerifiedContent::from_verified_bytes(bytes, hash))
         };
         self.outcome_from(staged)
     }
 
-    pub fn complete_delta(self, body: &[u8]) -> ApplyBulkOutcome<K> {
-        let staged = stage_delta(
-            &self.stage_root,
-            self.basis_tmp.as_ref().map(TempFile::path),
-            body,
+    pub fn complete_delta(mut self, body: &[u8]) -> ApplyBulkOutcome<K> {
+        let basis = self.basis_tmp.take().map(|b| *b);
+        let (basis_file, _basis_tmp) = match basis {
+            Some(BasisSnapshot { file, tmp }) => (Some(file), Some(tmp)),
+            None => (None, None),
+        };
+        let staged = stage_delta_reader(
+            &self.root,
+            basis_file,
+            body.len() as u64,
+            self.root.display_root(),
+            io::Cursor::new(body),
             self.want_hash,
         );
         self.outcome_from(staged)
     }
 
-    pub fn complete_delta_stage(self, mut delta_stage: BulkStage) -> ApplyBulkOutcome<K> {
-        let staged = delta_stage.close_nosync().and_then(|()| {
-            stage_delta_file(
-                &self.stage_root,
-                self.basis_tmp.as_ref().map(TempFile::path),
-                delta_stage.path(),
+    pub fn complete_delta_stage(mut self, mut delta_stage: BulkStage) -> ApplyBulkOutcome<K> {
+        let basis = self.basis_tmp.take().map(|b| *b);
+        let (basis_file, _basis_tmp) = match basis {
+            Some(BasisSnapshot { file, tmp }) => (Some(file), Some(tmp)),
+            None => (None, None),
+        };
+        let staged = (|| -> Result<VerifiedContent, ApplyError> {
+            verify_live_root(&self.root)?;
+            let delta_path = delta_stage.path().to_path_buf();
+            let mut delta_file = delta_stage
+                .file
+                .take()
+                .ok_or_else(|| at(&delta_path)(io::Error::other("staged delta file is closed")))?;
+            delta_file.flush().map_err(at(&delta_path))?;
+            let delta_len = meta::fstat_fd(delta_file.as_raw_fd())
+                .map_err(at(&delta_path))?
+                .len();
+            delta_file
+                .seek(SeekFrom::Start(0))
+                .map_err(at(&delta_path))?;
+            stage_delta_reader(
+                &self.root,
+                basis_file,
+                delta_len,
+                &delta_path,
+                io::BufReader::new(delta_file),
                 self.want_hash,
             )
-        });
+        })();
         drop(delta_stage);
         self.outcome_from(staged)
     }
@@ -458,14 +550,44 @@ impl<K> ApplyBulkJob<K> {
     }
 }
 
+struct VerifiedTempFile {
+    // Field order matters: `file` must drop before `tmp` unlinks the entry.
+    /// Open descriptor to the exact file whose bytes were hashed and fsynced.
+    /// `Some(File)` for all bulk transfers and small restores; may be released
+    /// via `release_fd()` for large multi-file restores under tight FD limits,
+    /// in which case installation re-verifies BLAKE3 via `openat(tmp_dir_fd, name)`.
+    file: Option<File>,
+    tmp: RootedTempFile,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl VerifiedTempFile {
+    fn matches_stat(&self, st: &meta::EntryStat) -> bool {
+        st.is_file()
+            && st.dev() == self.dev
+            && st.ino() == self.ino
+            && st.len() == self.size
+            && st.mtime() == self.mtime_sec
+            && st.mtime_nsec() == self.mtime_nsec
+            && st.ctime() == self.ctime_sec
+            && st.ctime_nsec() == self.ctime_nsec
+    }
+}
+
 enum VerifiedBacking {
-    File(TempFile),
+    File(VerifiedTempFile),
     Bytes(Vec<u8>),
 }
 
-/// Bytes whose BLAKE3 matched the announced hash. Only [`BulkStage::finish`]
-/// or inline symlink verification produces one, so unhashed bytes cannot reach
-/// the live tree.
+/// Bytes whose BLAKE3 matched the announced hash. Only [`BulkStage::finish`],
+/// [`VerifiedContent::stage_from_rooted_source`], or inline verification
+/// produces one, so unhashed bytes cannot reach the live tree.
 #[must_use]
 pub struct VerifiedContent {
     backing: VerifiedBacking,
@@ -474,11 +596,12 @@ pub struct VerifiedContent {
 }
 
 /// Chunk writer for `{root}/.arborsync-tmp`. Drop closes the file handle and
-/// removes the temp file unless [`BulkStage::finish`] transfers ownership.
+/// unlinks the temp entry via `unlinkat` unless [`BulkStage::finish`] transfers
+/// ownership into [`VerifiedContent`].
 pub struct BulkStage {
-    // Field order matters: `file` must drop before `tmp` removes the path.
+    // Field order matters: `file` must drop before `tmp` unlinks the entry.
     file: Option<File>,
-    tmp: TempFile,
+    tmp: RootedTempFile,
     hasher: Option<blake3::Hasher>,
     written: u64,
 }
@@ -503,19 +626,34 @@ impl Write for BulkStage {
 }
 
 impl BulkStage {
-    pub fn create(root: &Path) -> Result<Self, ApplyError> {
-        Self::open(root, true)
-    }
-
-    fn open(root: &Path, hash: bool) -> Result<Self, ApplyError> {
-        let tmp = tmp_path(root, "")?;
-        let file = open_new_nofollow(&tmp)?;
+    pub(crate) fn open_in_dir(
+        tmp_dir_fd: Arc<OwnedFd>,
+        dir_dev: u64,
+        dir_ino: u64,
+        tmp_dir_display: &Path,
+        hash: bool,
+    ) -> Result<Self, ApplyError> {
+        let name_str = unique_tmp_name("");
+        let c_name = meta::c_string_from_bytes(name_str.as_bytes())
+            .map_err(|_| ApplyError::EscapesRoot)?;
+        let display = tmp_dir_display.join(&name_str);
+        let file = open_new_at_nofollow_rdwr(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
+        let tmp = RootedTempFile::new(tmp_dir_fd, dir_dev, dir_ino, c_name, display);
         Ok(Self {
             file: Some(file),
-            tmp: TempFile(tmp),
+            tmp,
             hasher: hash.then(blake3::Hasher::new),
             written: 0,
         })
+    }
+
+    pub fn create(root: &meta::RootHandle) -> Result<Self, ApplyError> {
+        Self::open(root, true)
+    }
+
+    fn open(root: &meta::RootHandle, hash: bool) -> Result<Self, ApplyError> {
+        let (tmp_dir_fd, dir_dev, dir_ino, tmp_dir_display) = open_shared_tmp_dir(root)?;
+        Self::open_in_dir(tmp_dir_fd, dir_dev, dir_ino, &tmp_dir_display, hash)
     }
 
     pub fn path(&self) -> &Path {
@@ -537,33 +675,57 @@ impl BulkStage {
         self.written += bytes.len() as u64;
     }
 
-    fn close_nosync(&mut self) -> Result<(), ApplyError> {
-        if let Some(mut file) = self.file.take() {
-            file.flush().map_err(at(self.tmp.path()))?;
-        }
-        Ok(())
-    }
-
-    fn sync(&mut self) -> Result<(), ApplyError> {
-        if let Some(file) = self.file.take() {
-            file.sync_all().map_err(at(self.tmp.path()))?;
-        }
-        Ok(())
-    }
-
     pub fn finish(mut self, want: ContentHash) -> Result<VerifiedContent, ApplyError> {
-        let hasher = self.hasher.take().expect("BulkStage::finish requires hashed stage");
+        let hasher = self
+            .hasher
+            .take()
+            .expect("BulkStage::finish requires hashed stage");
         let hash = ContentHash::from_bytes(*hasher.finalize().as_bytes());
         if hash != want {
             return Err(ApplyError::ContentMismatch);
         }
-        self.sync()?;
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| at(self.tmp.path())(io::Error::other("staged file is closed")))?;
+        file.flush().map_err(at(self.tmp.path()))?;
+        file.sync_all().map_err(at(self.tmp.path()))?;
+        let st = meta::fstat_fd(file.as_raw_fd()).map_err(at(self.tmp.path()))?;
+        if !st.is_file() || st.len() != self.written {
+            return Err(ApplyError::ContentMismatch);
+        }
         Ok(VerifiedContent {
-            backing: VerifiedBacking::File(self.tmp.take()),
+            backing: VerifiedBacking::File(VerifiedTempFile {
+                file: Some(file),
+                tmp: self.tmp,
+                dev: st.dev(),
+                ino: st.ino(),
+                size: st.len(),
+                mtime_sec: st.mtime(),
+                mtime_nsec: st.mtime_nsec(),
+                ctime_sec: st.ctime(),
+                ctime_nsec: st.ctime_nsec(),
+            }),
             len: self.written,
             hash,
         })
     }
+}
+
+fn read_all_pread(file: &File, expected_len: u64, display: &Path) -> Result<Vec<u8>, ApplyError> {
+    let cap = usize::try_from(expected_len).unwrap_or(0).min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut offset = 0u64;
+    loop {
+        let n = file.read_at(&mut chunk, offset).map_err(at(display))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        offset = offset.saturating_add(n as u64);
+    }
+    Ok(buf)
 }
 
 impl VerifiedContent {
@@ -575,57 +737,215 @@ impl VerifiedContent {
         self.len == 0
     }
 
-    pub fn read_bytes(&self) -> Result<Vec<u8>, ApplyError> {
-        match &self.backing {
-            VerifiedBacking::File(tmp) => fs::read(tmp.path()).map_err(at(tmp.path())),
-            VerifiedBacking::Bytes(bytes) => Ok(bytes.clone()),
+    pub(crate) fn from_verified_bytes(bytes: Vec<u8>, hash: ContentHash) -> Self {
+        debug_assert_eq!(hash_bytes(&bytes), hash);
+        Self {
+            len: bytes.len() as u64,
+            backing: VerifiedBacking::Bytes(bytes),
+            hash,
         }
+    }
+
+    /// Release the pinned open file descriptor while retaining the
+    /// descriptor-anchored [`RootedTempFile`] and stat identity. Installation
+    /// will re-open via `openat(tmp_dir_fd, name)`, verify `(dev, ino)` + stat
+    /// continuity, and re-verify BLAKE3.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn release_fd(&mut self) {
+        if let VerifiedBacking::File(vtf) = &mut self.backing {
+            vtf.file = None;
+        }
+    }
+
+    /// Stage and hash a regular file or symlink directly from a confined
+    /// [`meta::RootedTarget`] into a shared destination temp directory.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn stage_from_rooted_source(
+        source_target: &meta::RootedTarget,
+        dest_tmp_dir: &Arc<OwnedFd>,
+        dest_dir_dev: u64,
+        dest_dir_ino: u64,
+        dest_tmp_display: &Path,
+        expected_meta: &FileMetadata,
+    ) -> Result<Self, ApplyError> {
+        verify_live_root(source_target.root_handle())?;
+        let source_display = source_target.display_path();
+        match expected_meta {
+            FileMetadata::File(f) => {
+                let (mut src, _) = source_target
+                    .open_regular_nofollow()
+                    .map_err(at(&source_display))?;
+                let mut stage = BulkStage::open_in_dir(
+                    Arc::clone(dest_tmp_dir),
+                    dest_dir_dev,
+                    dest_dir_ino,
+                    dest_tmp_display,
+                    true,
+                )?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = src.read(&mut buf).map_err(at(&source_display))?;
+                    if n == 0 {
+                        break;
+                    }
+                    stage.write_all(&buf[..n]).map_err(at(stage.path()))?;
+                }
+                check_size(stage.written, f.size())?;
+                stage.finish(f.content_hash())
+            }
+            FileMetadata::Symlink(s) => {
+                let target_bytes = source_target
+                    .read_link_confined()
+                    .map_err(at(&source_display))?;
+                verify_size_and_hash(
+                    target_bytes.len() as u64,
+                    hash_bytes(&target_bytes),
+                    s.size(),
+                    s.content_hash(),
+                )?;
+                Ok(Self::from_verified_bytes(target_bytes, s.content_hash()))
+            }
+            FileMetadata::Dir(_) => Err(at(&source_display)(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot stage directory as verified content",
+            ))),
+        }
+    }
+
+    pub fn read_bytes(&self) -> Result<Vec<u8>, ApplyError> {
+        let buf = match &self.backing {
+            VerifiedBacking::File(vtf) => {
+                if let Some(file) = vtf.file.as_ref() {
+                    read_all_pread(file, self.len, vtf.tmp.path())?
+                } else {
+                    let (file, st) = match meta::open_regular_at_nofollow(
+                        vtf.tmp.tmp_dir_fd().as_raw_fd(),
+                        vtf.tmp.name(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) if meta::is_missing_or_non_regular(&err) => {
+                            return Err(ApplyError::ContentMismatch);
+                        }
+                        Err(err) => return Err(at(vtf.tmp.path())(err)),
+                    };
+                    if st.dev() != vtf.dev || st.ino() != vtf.ino {
+                        return Err(ApplyError::ContentMismatch);
+                    }
+                    read_all_pread(&file, self.len, vtf.tmp.path())?
+                }
+            }
+            VerifiedBacking::Bytes(bytes) => bytes.clone(),
+        };
+        if buf.len() as u64 != self.len || hash_bytes(&buf) != self.hash {
+            return Err(ApplyError::ContentMismatch);
+        }
+        Ok(buf)
     }
 
     fn into_bytes(self) -> Result<Vec<u8>, ApplyError> {
         match self.backing {
-            VerifiedBacking::File(tmp) => fs::read(tmp.path()).map_err(at(tmp.path())),
-            VerifiedBacking::Bytes(bytes) => Ok(bytes),
+            VerifiedBacking::File(_) => self.read_bytes(),
+            VerifiedBacking::Bytes(bytes) => {
+                if bytes.len() as u64 != self.len || hash_bytes(&bytes) != self.hash {
+                    return Err(ApplyError::ContentMismatch);
+                }
+                Ok(bytes)
+            }
         }
     }
 }
 
-/// Snapshot a regular file into `.arborsync-tmp` for delta reconstruction,
-/// preferring an O(1) hard link (safe because live updates always publish via
-/// atomic rename rather than in-place mutation) with a buffered copy fallback.
+/// Snapshot a regular file beneath a pinned [`meta::RootHandle`] into
+/// `{root}/.arborsync-tmp` for delta reconstruction, preferring an O(1)
+/// `linkat` (safe because live updates publish via atomic rename rather than
+/// in-place mutation) with a descriptor-anchored buffered copy fallback.
 /// Never fsyncs because this is a transient local basis snapshot.
-/// Returns `None` when the path is missing or not a regular file.
-pub(super) fn snapshot_basis(host: &Path, stage_root: &Path) -> Result<Option<PathBuf>, ApplyError> {
-    let mut src = match open_nofollow_nonblock(host) {
-        Ok(file) => file,
-        Err(err) if meta::is_missing_or_non_regular(&err) => return Ok(None),
-        Err(err) => return Err(at(host)(err)),
+/// Returns `None` when the target is missing or not a regular file.
+pub(super) fn snapshot_basis_rooted(
+    target: &meta::RootedTarget,
+) -> Result<Option<BasisSnapshot>, ApplyError> {
+    verify_live_root(target.root_handle())?;
+    let display = target.display_path();
+    let (parent_fd, leaf) = match target
+        .root_handle()
+        .open_parent_confined(target.relative())
+        .map_err(at(&display))?
+    {
+        meta::RootedParent::Entry { parent_fd, leaf } => (parent_fd, leaf),
+        meta::RootedParent::Missing
+        | meta::RootedParent::Obstructed(_)
+        | meta::RootedParent::Root => return Ok(None),
+        meta::RootedParent::Unreadable => {
+            return Err(at(&display)(io::Error::from(
+                io::ErrorKind::PermissionDenied,
+            )));
+        }
     };
-    let src_md = src.metadata().map_err(at(host))?;
-    let link_tmp = TempFile(tmp_path(stage_root, "")?);
-    if fs::hard_link(host, link_tmp.path()).is_ok() {
-        let same_inode = fs::symlink_metadata(link_tmp.path()).is_ok_and(|md| {
-            md.file_type().is_file() && md.dev() == src_md.dev() && md.ino() == src_md.ino()
-        });
+    let (mut src, src_st) = match meta::open_regular_at_nofollow(parent_fd.as_raw_fd(), &leaf) {
+        Ok(pair) => pair,
+        Err(err) if meta::is_missing_or_non_regular(&err) => return Ok(None),
+        Err(err) => return Err(at(&display)(err)),
+    };
+
+    let (tmp_dir_fd, dir_dev, dir_ino, tmp_dir_display) =
+        open_shared_tmp_dir(target.root_handle())?;
+
+    let link_name_str = unique_tmp_name("");
+    let c_link_name = meta::c_string_from_bytes(link_name_str.as_bytes())
+        .map_err(|_| ApplyError::EscapesRoot)?;
+    let link_display = tmp_dir_display.join(&link_name_str);
+    if unsafe {
+        libc::linkat(
+            parent_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            tmp_dir_fd.as_raw_fd(),
+            c_link_name.as_ptr(),
+            0,
+        )
+    } == 0
+    {
+        let link_tmp = RootedTempFile::new(
+            Arc::clone(&tmp_dir_fd),
+            dir_dev,
+            dir_ino,
+            c_link_name,
+            link_display,
+        );
+        let same_inode = meta::fstatat_nofollow(tmp_dir_fd.as_raw_fd(), link_tmp.name())
+            .is_ok_and(|st| st.is_file() && st.dev() == src_st.dev() && st.ino() == src_st.ino());
         if same_inode {
-            return Ok(Some(link_tmp.into_path()));
+            return Ok(Some(BasisSnapshot {
+                file: src,
+                tmp: link_tmp,
+            }));
         }
     }
-    drop(link_tmp);
-    let mut stage = BulkStage::open(stage_root, false)?;
+
+    let mut stage = BulkStage::open_in_dir(tmp_dir_fd, dir_dev, dir_ino, &tmp_dir_display, false)?;
     io::copy(&mut src, &mut stage).map_err(at(stage.path()))?;
-    stage.close_nosync()?;
-    Ok(Some(stage.tmp.take().into_path()))
+    stage.flush().map_err(at(stage.path()))?;
+    let mut basis_file = stage
+        .file
+        .take()
+        .ok_or_else(|| at(stage.path())(io::Error::other("staged file is closed")))?;
+    basis_file
+        .seek(SeekFrom::Start(0))
+        .map_err(at(stage.path()))?;
+    Ok(Some(BasisSnapshot {
+        file: basis_file,
+        tmp: stage.tmp,
+    }))
 }
 
 fn stage_delta_reader<R: io::Read>(
-    stage_root: &Path,
-    basis: Option<&Path>,
+    root: &meta::RootHandle,
+    mut basis: Option<File>,
     delta_len: u64,
     delta_path: &Path,
     reader: R,
     want: ContentHash,
 ) -> Result<VerifiedContent, ApplyError> {
+    verify_live_root(root)?;
     if delta_len > crate::transfer::MAX_DELTA_BYTES {
         return Err(ApplyError::Io {
             path: delta_path.to_path_buf(),
@@ -635,51 +955,18 @@ fn stage_delta_reader<R: io::Read>(
             )),
         });
     }
-    let mut stage = BulkStage::create(stage_root)?;
-    let basis_file = basis
-        .map(|p| open_nofollow_nonblock(p).map_err(at(p)))
-        .transpose()?;
-    crate::transfer::patch_into_reader(basis_file, reader, &mut stage).map_err(|err| {
+    if let Some(file) = basis.as_mut() {
+        file.seek(SeekFrom::Start(0))
+            .map_err(at(root.display_root()))?;
+    }
+    let mut stage = BulkStage::create(root)?;
+    crate::transfer::patch_into_reader(basis, reader, &mut stage).map_err(|err| {
         ApplyError::Io {
             path: stage.path().to_path_buf(),
             source: io::Error::other(err.to_string()),
         }
     })?;
     stage.finish(want)
-}
-
-fn stage_delta(
-    stage_root: &Path,
-    basis: Option<&Path>,
-    delta: &[u8],
-    want: ContentHash,
-) -> Result<VerifiedContent, ApplyError> {
-    stage_delta_reader(
-        stage_root,
-        basis,
-        delta.len() as u64,
-        stage_root,
-        io::Cursor::new(delta),
-        want,
-    )
-}
-
-fn stage_delta_file(
-    stage_root: &Path,
-    basis: Option<&Path>,
-    delta_path: &Path,
-    want: ContentHash,
-) -> Result<VerifiedContent, ApplyError> {
-    let delta_file = open_nofollow_nonblock(delta_path).map_err(at(delta_path))?;
-    let delta_len = delta_file.metadata().map_err(at(delta_path))?.len();
-    stage_delta_reader(
-        stage_root,
-        basis,
-        delta_len,
-        delta_path,
-        io::BufReader::new(delta_file),
-        want,
-    )
 }
 
 pub(super) struct StagedEntry {
@@ -758,6 +1045,7 @@ pub(super) fn stage_prepared(
     root: &meta::RootHandle,
     entry: StageableEntry<'_>,
 ) -> Result<StagedEntry, ApplyError> {
+    verify_live_root(root)?;
     let tmp_dir_fd = open_tmp_dir_fd(root)?;
     let tmp_dir_display = root.display_root().join(RESERVED_TMP);
     match entry {
@@ -779,47 +1067,122 @@ pub(super) fn stage_prepared(
                     apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
                     Ok(staged)
                 }
-                FileSource::Verified(mut verified) => {
+                FileSource::Verified(verified) => {
                     verify_size_and_hash(verified.len, verified.hash, size, content_hash)?;
-                    match &mut verified.backing {
-                        VerifiedBacking::File(tmp) => {
-                            let adopted = tmp.path().file_name().and_then(|fname| {
-                                let c_name = meta::c_string_from_bytes(fname.as_bytes()).ok()?;
-                                let st_at =
-                                    meta::fstatat_nofollow(tmp_dir_fd.as_raw_fd(), &c_name).ok()?;
-                                let st_tmp = fs::symlink_metadata(tmp.path()).ok()?;
-                                if st_at.is_file()
-                                    && st_at.dev() == st_tmp.dev()
-                                    && st_at.ino() == st_tmp.ino()
-                                {
-                                    Some((c_name, tmp_dir_display.join(fname)))
-                                } else {
-                                    None
+                    match verified.backing {
+                        VerifiedBacking::File(mut vtf) => {
+                            let dest_dir_st = meta::fstat_fd(tmp_dir_fd.as_raw_fd())
+                                .map_err(at(&tmp_dir_display))?;
+                            let same_dir = dest_dir_st.dev() == vtf.tmp.dir_dev()
+                                && dest_dir_st.ino() == vtf.tmp.dir_ino();
+                            let same_inode_stat = if same_dir {
+                                meta::fstatat_nofollow(tmp_dir_fd.as_raw_fd(), vtf.tmp.name())
+                                    .ok()
+                                    .filter(|st_at| {
+                                        st_at.is_file()
+                                            && st_at.dev() == vtf.dev
+                                            && st_at.ino() == vtf.ino
+                                    })
+                            } else {
+                                None
+                            };
+
+                            if let Some(st_at) = same_inode_stat {
+                                // Same-inode adoption: verify stat continuity and re-hash
+                                // the exact file descriptor before adopting it so neither
+                                // unlink+replace nor same-tick in-place mutation can slip
+                                // through.
+                                if !vtf.matches_stat(&st_at) {
+                                    return Err(ApplyError::ContentMismatch);
                                 }
-                            });
-                            if let Some((c_name, display)) = adopted {
-                                tmp.disarm();
-                                let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
-                                apply_mode_and_mtime_at(
-                                    staged.dir_fd(),
-                                    staged.name(),
-                                    &display,
+                                let mut file = match vtf.file.take() {
+                                    Some(file) => file,
+                                    None => {
+                                        let (opened, open_st) = match meta::open_regular_at_nofollow(
+                                            tmp_dir_fd.as_raw_fd(),
+                                            vtf.tmp.name(),
+                                        ) {
+                                            Ok(pair) => pair,
+                                            Err(err) if meta::is_missing_or_non_regular(&err) => {
+                                                return Err(ApplyError::ContentMismatch);
+                                            }
+                                            Err(err) => return Err(at(vtf.tmp.path())(err)),
+                                        };
+                                        if !vtf.matches_stat(&open_st) {
+                                            return Err(ApplyError::ContentMismatch);
+                                        }
+                                        opened
+                                    }
+                                };
+                                file.seek(SeekFrom::Start(0))
+                                    .map_err(at(vtf.tmp.path()))?;
+                                let (actual_hash, actual_len) =
+                                    hash_open_file_counted(&mut file)
+                                        .map_err(at(vtf.tmp.path()))?;
+                                if actual_len != verified.len || actual_hash != verified.hash {
+                                    return Err(ApplyError::ContentMismatch);
+                                }
+                                let st_after = meta::fstat_fd(file.as_raw_fd())
+                                    .map_err(at(vtf.tmp.path()))?;
+                                if !vtf.matches_stat(&st_after) || st_after != st_at {
+                                    return Err(ApplyError::ContentMismatch);
+                                }
+                                apply_mode_and_mtime_fd(
+                                    file.as_raw_fd(),
+                                    vtf.tmp.path(),
                                     &file_meta,
                                 )?;
-                                Ok(staged)
+                                drop(file);
+                                let (c_name, display) = vtf.tmp.disarm_into_entry();
+                                Ok(StagedEntry::new(tmp_dir_fd, c_name, display))
                             } else {
-                                let mut src =
-                                    open_nofollow_nonblock(tmp.path()).map_err(at(tmp.path()))?;
+                                if same_dir {
+                                    // The directory entry at `vtf.tmp.name()` no longer
+                                    // refers to our verified inode; do not unlink a
+                                    // foreign inode when `vtf.tmp` drops.
+                                    vtf.tmp.disarm();
+                                }
+                                let Some(mut src_file) = vtf.file.take() else {
+                                    return Err(ApplyError::ContentMismatch);
+                                };
+                                src_file
+                                    .seek(SeekFrom::Start(0))
+                                    .map_err(at(vtf.tmp.path()))?;
                                 let name_str = unique_tmp_name("");
                                 let c_name = meta::c_string_from_bytes(name_str.as_bytes())
                                     .map_err(|_| ApplyError::EscapesRoot)?;
                                 let display = tmp_dir_display.join(&name_str);
-                                let mut file =
-                                    open_new_at_nofollow(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
-                                let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
-                                io::copy(&mut src, &mut file).map_err(at(&display))?;
-                                file.sync_all().map_err(at(&display))?;
-                                apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
+                                let mut dst_file = open_new_at_nofollow(
+                                    tmp_dir_fd.as_raw_fd(),
+                                    &c_name,
+                                    &display,
+                                )?;
+                                let staged =
+                                    StagedEntry::new(tmp_dir_fd, c_name, display.clone());
+                                let mut hasher = blake3::Hasher::new();
+                                let mut buf = [0u8; 64 * 1024];
+                                let mut copied_len = 0u64;
+                                loop {
+                                    let n =
+                                        src_file.read(&mut buf).map_err(at(vtf.tmp.path()))?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    dst_file.write_all(&buf[..n]).map_err(at(&display))?;
+                                    hasher.update(&buf[..n]);
+                                    copied_len += n as u64;
+                                }
+                                let copied_hash =
+                                    ContentHash::from_bytes(*hasher.finalize().as_bytes());
+                                if copied_len != verified.len || copied_hash != verified.hash {
+                                    return Err(ApplyError::ContentMismatch);
+                                }
+                                dst_file.sync_all().map_err(at(&display))?;
+                                apply_mode_and_mtime_fd(
+                                    dst_file.as_raw_fd(),
+                                    &display,
+                                    &file_meta,
+                                )?;
                                 Ok(staged)
                             }
                         }
@@ -831,7 +1194,7 @@ pub(super) fn stage_prepared(
                             let mut file =
                                 open_new_at_nofollow(tmp_dir_fd.as_raw_fd(), &c_name, &display)?;
                             let staged = StagedEntry::new(tmp_dir_fd, c_name, display.clone());
-                            file.write_all(bytes).map_err(at(&display))?;
+                            file.write_all(&bytes).map_err(at(&display))?;
                             file.sync_all().map_err(at(&display))?;
                             apply_mode_and_mtime_fd(file.as_raw_fd(), &display, &file_meta)?;
                             Ok(staged)
@@ -913,7 +1276,8 @@ pub(super) fn stage_prepared(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     use super::*;
     use crate::apply::test_helpers::atomic_put;
@@ -957,18 +1321,30 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
         let bytes = b"hello-from-chunks";
         let meta = FileMetadata::file(bytes.len() as u64, 0, 0o100644, hash_bytes(bytes));
 
-        let mut stage = BulkStage::create(&root).unwrap();
+        let mut stage = BulkStage::create(&handle).unwrap();
         stage.write_all(&bytes[..5]).unwrap();
         stage.write_all(&bytes[5..]).unwrap();
         let verified = stage.finish(meta.content_hash()).unwrap();
-        install_verified(&root, &CanonicalPath::parse("/hello.txt").unwrap(), &meta, None, verified)
-            .unwrap();
+        install_verified(
+            &root,
+            &CanonicalPath::parse("/hello.txt").unwrap(),
+            &meta,
+            None,
+            verified,
+        )
+        .unwrap();
 
         assert_eq!(fs::read(root.join("hello.txt")).unwrap(), bytes);
-        assert_eq!(fs::read_dir(root.join(RESERVED_TMP)).map(|d| d.count()).unwrap_or(0), 0);
+        assert_eq!(
+            fs::read_dir(root.join(RESERVED_TMP))
+                .map(|d| d.count())
+                .unwrap_or(0),
+            0
+        );
     }
 
     #[test]
@@ -976,6 +1352,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
 
         let v1 = b"original-basis-bytes-v1";
         let v1_meta = FileMetadata::file(v1.len() as u64, 1_700_000_000, 0o100644, hash_bytes(v1));
@@ -983,9 +1360,11 @@ mod tests {
         atomic_put(&root, &path, &v1_meta, v1).unwrap();
 
         let host = root.join("doc.txt");
-        let basis_path = snapshot_basis(&host, &root)
+        let target = meta::RootedTarget::new(handle.clone(), path.clone());
+        let mut basis = snapshot_basis_rooted(&target)
             .unwrap()
             .expect("regular file produces a basis snapshot");
+        let basis_path = basis.tmp.path().to_path_buf();
         // Verify O(1) hard-link shares inode on same filesystem.
         assert_eq!(
             fs::symlink_metadata(&basis_path).unwrap().ino(),
@@ -997,15 +1376,23 @@ mod tests {
         let v2_meta = FileMetadata::file(v2.len() as u64, 1_700_000_001, 0o100600, hash_bytes(v2));
         atomic_put(&root, &path, &v2_meta, v2).unwrap();
 
-        // Live path has v2, while basis snapshot still has untouched v1 bytes.
+        // Live path has v2, while pinned basis FD & snapshot still have untouched v1 bytes.
         assert_eq!(fs::read(&host).unwrap(), v2);
-        assert_eq!(fs::read(&basis_path).unwrap(), v1);
-        fs::remove_file(&basis_path).unwrap();
+        let mut got_basis = Vec::new();
+        basis.file.read_to_end(&mut got_basis).unwrap();
+        assert_eq!(got_basis, v1);
+        drop(basis);
+        assert!(
+            !basis_path.exists(),
+            "RootedTempFile must unlink basis entry on drop"
+        );
 
         // Symlink must not be snapshotted as a basis.
         let link = root.join("sym.txt");
         symlink(&host, &link).unwrap();
-        assert_eq!(snapshot_basis(&link, &root).unwrap(), None);
+        let sym_target =
+            meta::RootedTarget::new(handle, CanonicalPath::parse("/sym.txt").unwrap());
+        assert!(snapshot_basis_rooted(&sym_target).unwrap().is_none());
     }
 
     #[test]
@@ -1013,12 +1400,13 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
 
         let payload: Vec<u8> = (0..(128 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
         let want = ContentHash::from_bytes(*blake3::hash(&payload).as_bytes());
 
         // Multi-chunk streaming write matches blake3::hash exactly.
-        let mut stage = BulkStage::create(&root).unwrap();
+        let mut stage = BulkStage::create(&handle).unwrap();
         for chunk in payload.chunks(4093) {
             stage.write_all(chunk).unwrap();
         }
@@ -1027,12 +1415,15 @@ mod tests {
         assert_eq!(verified.read_bytes().unwrap(), payload);
         drop(verified);
 
-        // Mismatch returns ContentMismatch and cleans up the temp file.
-        let mut bad = BulkStage::create(&root).unwrap();
+        // Mismatch returns ContentMismatch and cleans up the temp file via unlinkat.
+        let mut bad = BulkStage::create(&handle).unwrap();
         let tmp_path = bad.path().to_path_buf();
         bad.write_all(b"wrong-bytes").unwrap();
         assert!(matches!(bad.finish(want), Err(ApplyError::ContentMismatch)));
-        assert!(!tmp_path.exists(), "mismatched stage file must be removed on drop");
+        assert!(
+            !tmp_path.exists(),
+            "mismatched stage file must be removed on drop"
+        );
         assert_eq!(
             fs::read_dir(root.join(RESERVED_TMP))
                 .map(|d| d.count())
@@ -1046,6 +1437,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("root");
         fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
 
         let target = b"../target/file.txt";
         let want = hash_bytes(target);
@@ -1058,15 +1450,8 @@ mod tests {
             encoding: BulkEncoding::Whole,
             size: target.len() as u64,
         };
-        let job = ApplyBulkJob::prepare(
-            "k",
-            &header,
-            EntryKind::Symlink,
-            root.clone(),
-            &root.join("link"),
-            false,
-        )
-        .unwrap();
+        let rooted = meta::RootedTarget::new(handle, CanonicalPath::parse("/link").unwrap());
+        let job = ApplyBulkJob::prepare("k", &header, EntryKind::Symlink, rooted, false).unwrap();
         match job.run_slice(target).unwrap().kind {
             ApplyBulkOutcomeKind::Ready { verified, .. } => {
                 assert!(matches!(verified.backing, VerifiedBacking::Bytes(_)));
@@ -1083,9 +1468,196 @@ mod tests {
             ApplyBulkOutcomeKind::Failed { .. } => panic!("expected Ready"),
         }
         assert_eq!(
-            fs::read_link(root.join("link")).unwrap().as_os_str().as_bytes(),
+            fs::read_link(root.join("link"))
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
             target
         );
+    }
+
+    #[test]
+    fn stage_prepared_defeats_temp_file_unlink_replace_and_in_place_tampering() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
+
+        let original = b"verified-authentic-payload";
+        let evil = b"tampered-malicious-payload";
+        assert_eq!(original.len(), evil.len());
+        let file_meta =
+            FileMetadata::file(original.len() as u64, 1_700_000_000, 0o100644, hash_bytes(original));
+
+        // 1. Unlink + replace temp path while open FD is held: fallback copies from pinned FD,
+        //    installing the ORIGINAL verified bytes (never the replacement).
+        let mut stage = BulkStage::create(&handle).unwrap();
+        let staged_path = stage.path().to_path_buf();
+        stage.write_all(original).unwrap();
+        let verified = stage.finish(file_meta.content_hash()).unwrap();
+        fs::remove_file(&staged_path).unwrap();
+        fs::write(&staged_path, evil).unwrap();
+        install_verified(
+            &root,
+            &CanonicalPath::parse("/pinned.txt").unwrap(),
+            &file_meta,
+            None,
+            verified,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join("pinned.txt")).unwrap(),
+            original,
+            "pinned open FD must install original verified bytes despite path replacement"
+        );
+        let _ = fs::remove_file(&staged_path);
+
+        // 2. Unlink + replace temp path after release_fd(): MUST reject with ContentMismatch.
+        let mut stage = BulkStage::create(&handle).unwrap();
+        let staged_path = stage.path().to_path_buf();
+        stage.write_all(original).unwrap();
+        let mut verified = stage.finish(file_meta.content_hash()).unwrap();
+        verified.release_fd();
+        fs::remove_file(&staged_path).unwrap();
+        fs::write(&staged_path, evil).unwrap();
+        assert!(matches!(
+            install_verified(
+                &root,
+                &CanonicalPath::parse("/released-replaced.txt").unwrap(),
+                &file_meta,
+                None,
+                verified,
+            ),
+            Err(ApplyError::ContentMismatch)
+        ));
+        assert!(!root.join("released-replaced.txt").exists());
+        let _ = fs::remove_file(&staged_path);
+
+        // 3. Same-inode in-place overwrite (same length): MUST reject with ContentMismatch
+        //    both with open FD and after release_fd().
+        for release in [false, true] {
+            let mut stage = BulkStage::create(&handle).unwrap();
+            let staged_path = stage.path().to_path_buf();
+            stage.write_all(original).unwrap();
+            let mut verified = stage.finish(file_meta.content_hash()).unwrap();
+            if release {
+                verified.release_fd();
+            }
+            {
+                let mut tamper = OpenOptions::new().write(true).open(&staged_path).unwrap();
+                tamper.write_all(evil).unwrap();
+                tamper.sync_all().unwrap();
+            }
+            assert!(matches!(
+                install_verified(
+                    &root,
+                    &CanonicalPath::parse("/in-place-tampered.txt").unwrap(),
+                    &file_meta,
+                    None,
+                    verified,
+                ),
+                Err(ApplyError::ContentMismatch)
+            ));
+            assert!(!root.join("in-place-tampered.txt").exists());
+        }
+    }
+
+    #[test]
+    fn apply_bulk_job_rejects_detached_root_without_touching_replacement() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let moved = base.path().join("root-moved");
+        fs::create_dir_all(&root).unwrap();
+        let handle = meta::RootHandle::open(&root).unwrap();
+
+        let body = b"bulk-payload";
+        let header = BulkHeader {
+            transfer_id: TransferId(9),
+            path: CanonicalPath::parse("/f.txt").unwrap(),
+            checkout_id: "src".into(),
+            want_hash: hash_bytes(body),
+            encoding: BulkEncoding::Whole,
+            size: body.len() as u64,
+        };
+        let rooted = meta::RootedTarget::new(handle, CanonicalPath::parse("/f.txt").unwrap());
+        let job = ApplyBulkJob::prepare("k", &header, EntryKind::File, rooted, false).unwrap();
+
+        // Detach original root and substitute a brand-new directory at the same pathname.
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        assert!(
+            job.open_stage().is_err(),
+            "open_stage must reject detached root via verify_live_root"
+        );
+        assert!(
+            !root.join(RESERVED_TMP).exists(),
+            "detached ApplyBulkJob must never create .arborsync-tmp in replacement root"
+        );
+    }
+
+    #[test]
+    fn stage_from_rooted_source_stages_files_and_symlinks_and_rejects_mismatch() {
+        let base = tempfile::tempdir().unwrap();
+        let src_root = base.path().join("src");
+        let dst_root = base.path().join("dst");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&dst_root).unwrap();
+
+        let body = b"rooted-source-file-content";
+        fs::write(src_root.join("file.bin"), body).unwrap();
+        let link_target = b"../rel/target";
+        symlink(
+            std::ffi::OsStr::from_bytes(link_target),
+            src_root.join("sym"),
+        )
+        .unwrap();
+
+        let src_handle = meta::RootHandle::open(&src_root).unwrap();
+        let dst_handle = meta::RootHandle::open(&dst_root).unwrap();
+        let (tmp_dir_fd, dir_dev, dir_ino, tmp_display) = open_shared_tmp_dir(&dst_handle).unwrap();
+
+        let file_meta = FileMetadata::file(body.len() as u64, 0, 0o100644, hash_bytes(body));
+        let file_src =
+            meta::RootedTarget::new(src_handle.clone(), CanonicalPath::parse("/file.bin").unwrap());
+        let verified_file = VerifiedContent::stage_from_rooted_source(
+            &file_src,
+            &tmp_dir_fd,
+            dir_dev,
+            dir_ino,
+            &tmp_display,
+            &file_meta,
+        )
+        .unwrap();
+        assert_eq!(verified_file.read_bytes().unwrap(), body);
+
+        let wrong_hash = FileMetadata::file(body.len() as u64, 0, 0o100644, hash_bytes(b"other"));
+        assert!(matches!(
+            VerifiedContent::stage_from_rooted_source(
+                &file_src,
+                &tmp_dir_fd,
+                dir_dev,
+                dir_ino,
+                &tmp_display,
+                &wrong_hash,
+            ),
+            Err(ApplyError::ContentMismatch)
+        ));
+
+        let sym_meta =
+            FileMetadata::symlink(link_target.len() as u64, 0, 0o120777, hash_bytes(link_target));
+        let sym_src =
+            meta::RootedTarget::new(src_handle, CanonicalPath::parse("/sym").unwrap());
+        let verified_sym = VerifiedContent::stage_from_rooted_source(
+            &sym_src,
+            &tmp_dir_fd,
+            dir_dev,
+            dir_ino,
+            &tmp_display,
+            &sym_meta,
+        )
+        .unwrap();
+        assert_eq!(verified_sym.read_bytes().unwrap(), link_target);
     }
 
     #[test]
@@ -1103,9 +1675,11 @@ mod tests {
             (0o040500, 0o700),
             (0o040000, 0o700),
         ] {
-            let staged =
-                stage_prepared(&root_handle, StageableEntry::Dir(DirMetadata::new(0, target_mode)))
-                    .unwrap();
+            let staged = stage_prepared(
+                &root_handle,
+                StageableEntry::Dir(DirMetadata::new(0, target_mode)),
+            )
+            .unwrap();
             let md = fs::symlink_metadata(staged.path()).unwrap();
             assert!(md.file_type().is_dir());
             assert_eq!(

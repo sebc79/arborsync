@@ -1189,7 +1189,7 @@ mod tests {
         };
         assert!(tracker.matching_pending(&id, &header).is_some());
 
-        let mut stage = BulkStage::create(dir.path()).unwrap();
+        let mut stage = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
         stage.write_all(body).unwrap();
         let verified = stage.finish(hash).unwrap();
         assert_eq!(verified.len(), body.len() as u64);
@@ -1237,7 +1237,7 @@ mod tests {
         );
         tracker.assert_index_invariants();
 
-        let mut stage = BulkStage::create(dir.path()).unwrap();
+        let mut stage = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
         stage.write_all(body).unwrap();
         let verified = stage.finish(hash).unwrap();
         let guard = tracker.begin_job(&id).unwrap();
@@ -1286,7 +1286,7 @@ mod tests {
         );
         tracker.assert_index_invariants();
 
-        let mut stage = BulkStage::create(dir.path()).unwrap();
+        let mut stage = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
         stage.write_all(body1).unwrap();
         let verified1 = stage.finish(hash1).unwrap();
 
@@ -1347,8 +1347,10 @@ mod tests {
             id,
             &header2,
             crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &dir.path().join("a.txt"),
+            crate::meta::RootedTarget::new(
+                crate::meta::RootHandle::open(dir.path()).unwrap(),
+                p("/a.txt"),
+            ),
             false,
         )
         .unwrap()
@@ -1415,7 +1417,7 @@ mod tests {
         tracker.assert_index_invariants();
 
         let make_verified = |payload: &[u8], expected: ContentHash| {
-            let mut stage = BulkStage::create(dir.path()).unwrap();
+            let mut stage = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
             stage.write_all(payload).unwrap();
             stage.finish(expected).unwrap()
         };
@@ -1684,7 +1686,7 @@ mod tests {
 
         // finish (Commit / Retry / SizeMismatch / KeepLive) on scoped keys maintains invariants.
         let dir = tempfile::tempdir().unwrap();
-        let mut stage = BulkStage::create(dir.path()).unwrap();
+        let mut stage = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
         stage.write_all(b"b1").unwrap();
         let verified_b1 = stage.finish(hash_bytes(b"b1")).unwrap();
         let b1_guard = tracker.begin_job(&k_b1).unwrap();
@@ -2417,7 +2419,7 @@ mod tests {
         let g_new2 = tracker.begin_job(&key).unwrap();
         let j_new2 = g_new2.id();
         assert_eq!(tracker.active_job_count(&key), 2);
-        let mut stage = BulkStage::create(dir.path()).unwrap();
+        let mut stage = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
         stage.write_all(body_v2).unwrap();
         let verified = stage.finish(hash_v2).unwrap();
         assert!(matches!(
@@ -2458,13 +2460,15 @@ mod tests {
         let mut tracker: BulkApplyTracker<TransferId, ()> = BulkApplyTracker::new();
         let gen1 = tracker.track(id, id, "src".into(), p("/src/raii.txt"), meta_for(body), (), now);
 
+        let root = crate::meta::RootHandle::open(dir.path()).unwrap();
+        let target = crate::meta::RootedTarget::new(root, p("/raii.txt"));
+
         // 1. Dropping ApplyBulkJob without cancel_job or finish immediately releases liveness.
         let job = ApplyBulkJob::prepare(
             id,
             &header,
             crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &dir.path().join("raii.txt"),
+            target.clone(),
             false,
         )
         .unwrap()
@@ -2484,8 +2488,7 @@ mod tests {
             id,
             &header,
             crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &dir.path().join("raii.txt"),
+            target.clone(),
             false,
         )
         .unwrap()
@@ -2494,8 +2497,7 @@ mod tests {
             id,
             &header,
             crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &dir.path().join("raii.txt"),
+            target,
             false,
         )
         .unwrap()
@@ -2553,7 +2555,7 @@ mod tests {
             assert!(tracker.get(&key).is_some());
             assert!(!tracker.get(&key).unwrap().retried);
         }
-        let mut stage = BulkStage::create(dir.path()).unwrap();
+        let mut stage = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
         stage.write_all(body).unwrap();
         let verified_old = stage.finish(hash).unwrap();
         assert!(matches!(
@@ -2574,7 +2576,7 @@ mod tests {
         // Now a fresh gen2 job commits cleanly.
         let fresh_guard = tracker.begin_job(&key).unwrap();
         assert_eq!(fresh_guard.entry_gen(), gen2);
-        let mut stage2 = BulkStage::create(dir.path()).unwrap();
+        let mut stage2 = BulkStage::create(&crate::meta::RootHandle::open(dir.path()).unwrap()).unwrap();
         stage2.write_all(body).unwrap();
         let verified_fresh = stage2.finish(hash).unwrap();
         assert!(matches!(

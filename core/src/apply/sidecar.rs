@@ -212,7 +212,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-    use crate::apply::staging::snapshot_basis;
+    use crate::apply::staging::snapshot_basis_rooted;
 
     #[test]
     fn fifo_and_symlink_safety_for_read_and_sidecar() {
@@ -228,7 +228,14 @@ mod tests {
         );
         // Must not hang on FIFO.
         assert!(open_nofollow_nonblock(&fifo).is_err());
-        assert_eq!(snapshot_basis(&fifo, base.path()).unwrap(), None);
+        assert!(
+            snapshot_basis_rooted(&meta::RootedTarget::new(
+                root.clone(),
+                CanonicalPath::parse("/pipe").unwrap(),
+            ))
+            .unwrap()
+            .is_none()
+        );
         let sidecar = base.path().join("conflicts/pipe--0000000000000000");
         assert!(write_sidecar(&root, &fifo, &sidecar, EntryKind::File).is_err());
 

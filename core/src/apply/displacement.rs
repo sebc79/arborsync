@@ -21,7 +21,7 @@ use super::filesystem::{
     unique_tmp_name,
 };
 #[cfg(any(test, feature = "test-support"))]
-use super::filesystem::{open_new_nofollow, sync_dir};
+use super::filesystem::open_dir_nofollow;
 use super::recovery::{
     RootRole, TargetSlotStateAt, is_obstructed_ancestor_io, probe_target_slot_at,
     quarantine_displaced_entry,
@@ -30,8 +30,6 @@ use super::rollback::{
     RollbackPlan, TargetIdentity, execute_rollback, rollback_io, rollback_target_changed,
 };
 use super::staging::StagedEntry;
-#[cfg(any(test, feature = "test-support"))]
-use super::staging::TempFile;
 use super::{ApplyError, ExpectedEntry, RollbackError, apply_err_into_io, at};
 
 /// Subdirectory inside `{root}/.arborsync-tmp/` (Bucket B) holding active
@@ -765,27 +763,19 @@ fn write_displaced_record(
     record_path: &Path,
     record: &DisplacedRecord,
 ) -> Result<(), ApplyError> {
-    let encoded = bincode::serde::encode_to_vec(record, bincode::config::standard()).map_err(
-        |err| ApplyError::Io {
-            path: record_path.to_path_buf(),
-            source: io::Error::other(format!("encode displaced record: {err}")),
-        },
-    )?;
-    let tmp_name = format!(
-        ".{}.tmp",
-        record_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("record")
-    );
-    let mut tmp = TempFile(displaced_dir.join(tmp_name));
-    let mut file = open_new_nofollow(tmp.path())?;
-    file.write_all(&encoded).map_err(at(tmp.path()))?;
-    file.sync_all().map_err(at(tmp.path()))?;
-    drop(file);
-    fs::rename(tmp.path(), record_path).map_err(at(record_path))?;
-    tmp.disarm();
-    sync_dir(displaced_dir, None)
+    let dir_fd = open_dir_nofollow(displaced_dir)?;
+    let record_name = record_path
+        .file_name()
+        .ok_or(ApplyError::EscapesRoot)?;
+    let record_name_c =
+        meta::c_string_from_bytes(record_name.as_bytes()).map_err(|_| ApplyError::EscapesRoot)?;
+    write_displaced_record_at(
+        dir_fd.as_raw_fd(),
+        displaced_dir,
+        &record_name_c,
+        record_path,
+        record,
+    )
 }
 
 fn write_displaced_record_at(

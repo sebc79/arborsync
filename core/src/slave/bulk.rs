@@ -85,12 +85,10 @@ impl Slave {
                 header.want_hash,
             )));
         };
-        let _ = self.checkout_fs(&header.checkout_id)?.ensure_live_root()?;
-        let host = self.host_for(&header.checkout_id, &header.path)?;
+        let target = self.checkout_rooted_target(&header.checkout_id, &header.path)?;
         let previous = self.meta(&header.checkout_id, &header.path)?;
-        let stage_root = self.checkout(&header.checkout_id)?.local.clone();
         let kind_changed = previous.as_ref().is_some_and(|prev| prev.kind() != new_kind);
-        let job = ApplyBulkJob::prepare(key, &header, new_kind, stage_root, &host, kind_changed)?;
+        let job = ApplyBulkJob::prepare(key, &header, new_kind, target, kind_changed)?;
         let guard = self
             .outbound
             .begin_inbound_job(key)

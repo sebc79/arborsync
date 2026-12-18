@@ -47,6 +47,8 @@ pub use staging::{
     ApplyBulkJob, ApplyBulkOutcome, ApplyBulkPlan, BulkJobId, BulkStage, VerifiedContent,
 };
 pub(crate) use staging::{ActiveJobGuard, MAX_INLINE_SYMLINK, PendingGen};
+#[allow(unused_imports)]
+pub(crate) use staging::open_shared_tmp_dir;
 #[cfg(test)]
 pub(crate) use staging::ApplyBulkOutcomeKind;
 

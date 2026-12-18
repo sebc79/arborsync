@@ -158,15 +158,8 @@ impl Master {
                 ProtocolMessage::TransferResult(result),
             )));
         }
-        let host = canonical_to_host(&self.central_root, &header.path);
-        let job = ApplyBulkJob::prepare(
-            key,
-            &header,
-            entry_kind,
-            self.central_root.clone(),
-            &host,
-            kind_changed,
-        )?;
+        let target = self.central_fs().target(&header.path)?;
+        let job = ApplyBulkJob::prepare(key, &header, entry_kind, target, kind_changed)?;
         let guard = self
             .pending
             .begin_job(&key)

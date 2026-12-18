@@ -740,6 +740,50 @@ impl RootedTarget {
         }
     }
 
+    /// Open this target as a regular file read-only without following symlinks
+    /// and without blocking on FIFOs, anchored strictly on the pinned
+    /// [`RootHandle`] directory descriptor.
+    pub(crate) fn open_regular_nofollow(&self) -> io::Result<(fs::File, EntryStat)> {
+        match open_parent_confined_from_fd(self.root.as_raw_fd(), &self.relative)? {
+            ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+                open_regular_at_nofollow(parent_fd.as_raw_fd(), &leaf)
+            }
+            ConfinedParentOutcome::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
+            ConfinedParentOutcome::Obstructed(_) => {
+                Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+            }
+            ConfinedParentOutcome::Unreadable => {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            ConfinedParentOutcome::Root => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            )),
+        }
+    }
+
+    /// Read this target's symlink payload via `readlinkat` anchored strictly on
+    /// the pinned [`RootHandle`] directory descriptor.
+    pub(crate) fn read_link_confined(&self) -> io::Result<Vec<u8>> {
+        match open_parent_confined_from_fd(self.root.as_raw_fd(), &self.relative)? {
+            ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+                let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)?;
+                if !st.is_symlink() {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                readlinkat_confined(parent_fd.as_raw_fd(), &leaf, st.len())
+            }
+            ConfinedParentOutcome::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
+            ConfinedParentOutcome::Obstructed(_) => {
+                Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+            }
+            ConfinedParentOutcome::Unreadable => {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            ConfinedParentOutcome::Root => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+
     /// Lightweight `fstatat`-based observation for recovery survey delta
     /// tracking, confined beneath the pinned [`RootHandle`].
     pub(crate) fn stat_for_recovery(&self) -> Result<Option<FileMetadata>, io::Error> {
@@ -1153,6 +1197,14 @@ impl EntryStat {
 
     pub const fn nlink(&self) -> u64 {
         self.nlink
+    }
+
+    pub const fn mtime(&self) -> i64 {
+        self.mtime
+    }
+
+    pub const fn mtime_nsec(&self) -> i64 {
+        self.mtime_nsec
     }
 
     pub fn mtime_ns(&self) -> i64 {

@@ -559,6 +559,11 @@ mod tests {
         assert_eq!(delta_xfer.header.encoding, BulkEncoding::Delta);
 
         // Oversized delta rejected before allocating or reading.
+        let root_handle = crate::meta::RootHandle::open(dir.path()).unwrap();
+        let delta_target = crate::meta::RootedTarget::new(
+            root_handle.clone(),
+            CanonicalPath::parse("/delta.bin").unwrap(),
+        );
         let huge_hdr = BulkHeader {
             size: MAX_DELTA_BYTES + 1,
             ..delta_xfer.header.clone()
@@ -567,8 +572,7 @@ mod tests {
             "huge",
             &huge_hdr,
             crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &basis_path,
+            delta_target.clone(),
             false,
         )
         .unwrap();
@@ -587,8 +591,7 @@ mod tests {
             "ok",
             &delta_xfer.header,
             crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &basis_path,
+            delta_target,
             false,
         )
         .unwrap();
@@ -615,12 +618,15 @@ mod tests {
             encoding: BulkEncoding::Whole,
             size: body.len() as u64,
         };
+        let whole_target = crate::meta::RootedTarget::new(
+            root_handle,
+            CanonicalPath::parse("/stream.bin").unwrap(),
+        );
         let whole_job = ApplyBulkJob::prepare(
             "whole",
             &whole_hdr,
             crate::meta::EntryKind::File,
-            dir.path().to_path_buf(),
-            &dir.path().join("stream.bin"),
+            whole_target,
             false,
         )
         .unwrap();
