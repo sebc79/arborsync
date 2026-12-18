@@ -592,6 +592,12 @@ impl RootHandle {
         self.ino
     }
 
+    pub fn same_root(&self, other: &Self) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.display_root == other.display_root
+    }
+
     pub(crate) fn as_raw_fd(&self) -> RawFd {
         self.dir_fd.as_raw_fd()
     }
@@ -786,20 +792,30 @@ impl<'a> RootedFs<'a> {
         }
     }
 
+    pub fn ensure_live_root(&self) -> Result<RawFd, RootedFsError> {
+        self.root.verify_live_root().map_err(|source| RootedFsError::Io {
+            path: self.root.display_root().to_path_buf(),
+            source,
+        })?;
+        Ok(self.root.as_raw_fd())
+    }
+
     pub fn probe_presence(&self, path: &CanonicalPath) -> Result<PathPresence, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        probe_presence_confined_from_fd(self.root.as_raw_fd(), &relative)
+        let root_fd = self.ensure_live_root()?;
+        probe_presence_confined_from_fd(root_fd, &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 
     pub fn still_present(&self, path: &CanonicalPath) -> Result<bool, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        match probe_presence_confined_from_fd(self.root.as_raw_fd(), &relative).map_err(
-            |source| RootedFsError::Io {
+        let root_fd = self.ensure_live_root()?;
+        match probe_presence_confined_from_fd(root_fd, &relative).map_err(|source| {
+            RootedFsError::Io {
                 path: host.clone(),
                 source,
-            },
-        )? {
+            }
+        })? {
             PathPresence::Here => Ok(true),
             PathPresence::Gone => Ok(false),
             PathPresence::Unreadable => {
@@ -811,12 +827,14 @@ impl<'a> RootedFs<'a> {
 
     pub fn is_live_dir(&self, path: &CanonicalPath) -> Result<bool, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        is_live_dir_confined_from_fd(self.root.as_raw_fd(), &relative)
+        let root_fd = self.ensure_live_root()?;
+        is_live_dir_confined_from_fd(root_fd, &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 
     pub fn observe(&self, path: &CanonicalPath) -> Result<Observation, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
+        let _root_fd = self.ensure_live_root()?;
         observe_confined_from_fd(self.root, &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
@@ -830,6 +848,7 @@ impl<'a> RootedFs<'a> {
         path: &CanonicalPath,
     ) -> Result<CompleteObservation, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
+        let _root_fd = self.ensure_live_root()?;
         match observe_complete_confined_from_fd(self.root, &relative, &host)
             .map_err(|source| RootedFsError::Io { path: host, source })?
         {
@@ -842,7 +861,8 @@ impl<'a> RootedFs<'a> {
 
     pub fn inspect_target(&self, path: &CanonicalPath) -> Result<TargetState, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        match inspect_target_confined_from_fd(self.root.as_raw_fd(), &relative)
+        let root_fd = self.ensure_live_root()?;
+        match inspect_target_confined_from_fd(root_fd, &relative)
             .map_err(|source| RootedFsError::Io { path: host, source })?
         {
             TargetState::Obstructed(rel_anc) => {
@@ -859,6 +879,7 @@ impl<'a> RootedFs<'a> {
         force_rehash: bool,
     ) -> Result<(Inspected, bool), RootedFsError> {
         let (relative, host) = self.resolve(path)?;
+        let _root_fd = self.ensure_live_root()?;
         let (inspected, same_stat_forced) =
             inspect_for_hash_confined_from_fd(self.root, &relative, cached, force_rehash)
                 .map_err(|source| RootedFsError::Io { path: host, source })?;
@@ -887,29 +908,22 @@ impl<'a> RootedFs<'a> {
     /// a missing descendant (`Missing`), a non-directory/symlink obstruction
     /// (`Obstructed`, remapped into central coordinates), and a
     /// permission-denied descendant (`Unreadable`). Callers choose their
-    /// completeness policy explicitly. When listing the root itself, verifies
-    /// [`RootHandle::verify_live_root`] first so replacing or substituting the
-    /// root path fails cleanly with `Err(RootedFsError::Io { .. })`.
+    /// completeness policy explicitly. Verifies [`RootHandle::verify_live_root`]
+    /// for EVERY path so replacing or substituting the root path fails cleanly
+    /// with `Err(RootedFsError::Io { .. })`.
     pub fn read_dir_names(
         &self,
         dir: &CanonicalPath,
         skip_reserved_at_root: bool,
     ) -> Result<DirectoryListing, RootedFsError> {
         let (relative, host) = self.resolve(dir)?;
-        if relative.is_root() {
-            self.root
-                .verify_live_root()
-                .map_err(|source| RootedFsError::Io {
-                    path: host.clone(),
-                    source,
-                })?;
-        }
-        let dir_fd = match open_dir_confined_from_fd(self.root.as_raw_fd(), &relative).map_err(
-            |source| RootedFsError::Io {
+        let root_fd = self.ensure_live_root()?;
+        let dir_fd = match open_dir_confined_from_fd(root_fd, &relative).map_err(|source| {
+            RootedFsError::Io {
                 path: host.clone(),
                 source,
-            },
-        )? {
+            }
+        })? {
             ConfinedDirOutcome::Dir(fd) => fd,
             ConfinedDirOutcome::Missing => return Ok(DirectoryListing::Missing),
             ConfinedDirOutcome::Obstructed(rel_anc) => {
@@ -956,7 +970,8 @@ impl<'a> RootedFs<'a> {
     /// with `PermissionDenied`.
     pub(crate) fn check_regular_readable(&self, path: &CanonicalPath) -> Result<bool, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
-        match open_parent_confined_from_fd(self.root.as_raw_fd(), &relative).map_err(|source| {
+        let root_fd = self.ensure_live_root()?;
+        match open_parent_confined_from_fd(root_fd, &relative).map_err(|source| {
             RootedFsError::Io {
                 path: host.clone(),
                 source,
@@ -981,16 +996,11 @@ impl<'a> RootedFs<'a> {
         snap: &HashSnapshot,
         expected: &FileMetadata,
     ) -> Result<bool, RootedFsError> {
+        let (relative, host) = self.resolve(path)?;
+        let _root_fd = self.ensure_live_root()?;
         if snap.stale {
             return Ok(false);
         }
-        let (relative, host) = self.resolve(path)?;
-        self.root
-            .verify_live_root()
-            .map_err(|source| RootedFsError::Io {
-                path: host.clone(),
-                source,
-            })?;
         verify_snapshot_confined_from_fd(self.root, &relative, &host, snap, expected)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
@@ -1659,131 +1669,6 @@ fn observe_complete_entry_at(
         };
         let fst_after = match fstat_fd(file.as_raw_fd()) {
             Ok(after) => after,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
-            }
-            Err(err) => return Err(err),
-        };
-        if !regular_stat_stable(&fst_before, &fst_after) {
-            if attempt < MAX_COLLECT_RETRIES {
-                continue;
-            }
-            return Err(io::Error::other(
-                "file changed concurrently during complete observation",
-            ));
-        }
-        let meta = FileMetadata::file(
-            fst_after.len(),
-            fst_after.mtime_ns(),
-            fst_after.mode(),
-            content_hash,
-        );
-        return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
-            meta,
-        )));
-    }
-    Err(io::Error::other(
-        "exceeded retry bound during complete observation",
-    ))
-}
-
-pub(crate) fn observe_complete_path(host: &Path) -> io::Result<CompleteObservation> {
-    for attempt in 0..=MAX_COLLECT_RETRIES {
-        let st = match fs::symlink_metadata(host) {
-            Ok(md) => EntryStat::from_metadata(&md),
-            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
-            }
-            Err(err) => return Err(err),
-        };
-        if st.is_dir() {
-            return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
-                FileMetadata::directory(st.mtime_ns(), st.mode()),
-            )));
-        }
-        if st.is_symlink() {
-            let link_mtime_ns = st.mtime_ns();
-            match fs::read_link(host) {
-                Ok(target) => {
-                    let st_after = match fs::symlink_metadata(host) {
-                        Ok(after) => EntryStat::from_metadata(&after),
-                        Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
-                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                            return Ok(CompleteObservation::Unreadable);
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    if !symlink_stat_stable(&st, &st_after) {
-                        if attempt < MAX_COLLECT_RETRIES {
-                            continue;
-                        }
-                        return Err(io::Error::other(
-                            "symlink changed concurrently during complete observation",
-                        ));
-                    }
-                    let bytes = target.as_os_str().as_bytes();
-                    let meta = FileMetadata::symlink(
-                        bytes.len() as u64,
-                        link_mtime_ns,
-                        SYMLINK_MODE,
-                        hash_bytes(bytes),
-                    );
-                    return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
-                        meta,
-                    )));
-                }
-                Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    return Ok(CompleteObservation::Unreadable);
-                }
-                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                    if attempt < MAX_COLLECT_RETRIES {
-                        continue;
-                    }
-                    return Err(io::Error::other(
-                        "entry type changed repeatedly during complete observation",
-                    ));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if entry_kind(&st).is_none() {
-            log::warn!("skipping special file {}", host.display());
-            return Ok(CompleteObservation::Special);
-        }
-
-        let (mut file, fst_before) = match open_regular_nofollow(host) {
-            Ok((f, md)) => (f, EntryStat::from_metadata(&md)),
-            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
-            }
-            Err(err)
-                if err.kind() == io::ErrorKind::InvalidInput
-                    || matches!(
-                        err.raw_os_error(),
-                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP | libc::EMLINK)
-                    ) =>
-            {
-                if attempt < MAX_COLLECT_RETRIES {
-                    continue;
-                }
-                return Err(io::Error::other(
-                    "entry type changed repeatedly during complete observation",
-                ));
-            }
-            Err(err) => return Err(err),
-        };
-        let content_hash = match hash_open_file(&mut file) {
-            Ok(hash) => hash,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(CompleteObservation::Unreadable);
-            }
-            Err(err) => return Err(err),
-        };
-        let fst_after = match file.metadata() {
-            Ok(after) => EntryStat::from_metadata(&after),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 return Ok(CompleteObservation::Unreadable);
             }

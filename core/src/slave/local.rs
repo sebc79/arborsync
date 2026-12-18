@@ -15,7 +15,9 @@ use crate::storage::{
 };
 use crate::watch::LocalEvent;
 
-use super::operations::{ClaimHandle, ClaimId, ClaimOp, DirCasBasis, LockKind};
+use super::operations::{
+    ClaimHandle, ClaimOp, DirCasBasis, DurableClaimId, EphemeralClaimId, LockKind,
+};
 use super::outbound::{
     Admission, AdmissionPolicy, AdmitInspected, DeletePermit, DirtyMode, OutboundIntent,
     PersistedCoverage, RenameHint, StageTarget,
@@ -41,7 +43,7 @@ pub(super) enum DeferredIndexOp {
         found: FileMetadata,
         from_present: bool,
         rename_spec: Option<Box<PendingRenameSpec>>,
-        provisional_claims: Vec<ClaimId>,
+        provisional_claims: Vec<EphemeralClaimId>,
     },
     Delete {
         checkout_id: String,
@@ -50,7 +52,7 @@ pub(super) enum DeferredIndexOp {
         clear_unverified_only: bool,
         durable_specs: Vec<PendingDeleteSpec>,
         existing_deletes: Vec<PendingDelete>,
-        provisional_claim: Option<ClaimId>,
+        provisional_claim: Option<EphemeralClaimId>,
     },
     CertifySubtree {
         checkout_id: String,
@@ -165,8 +167,12 @@ pub(super) struct PlannedBatch {
 }
 
 impl PlannedBatch {
-    pub(super) fn push_claim(&mut self, claim_id: ClaimId) {
-        self.claims.push(ClaimHandle::Full(claim_id));
+    pub(super) fn push_ephemeral_claim(&mut self, claim_id: EphemeralClaimId) {
+        self.claims.push(ClaimHandle::Ephemeral(claim_id));
+    }
+
+    pub(super) fn push_durable_claim(&mut self, claim_id: DurableClaimId) {
+        self.claims.push(ClaimHandle::Durable(claim_id));
     }
 
     pub(super) fn push_claim_handle(&mut self, handle: ClaimHandle) {
@@ -690,12 +696,12 @@ impl Slave {
             Deletes {
                 checkout_id: String,
                 deletes: Vec<PendingDelete>,
-                provisional_claim: Option<ClaimId>,
+                provisional_claim: Option<EphemeralClaimId>,
             },
             Rename {
                 checkout_id: String,
                 rename: Box<PendingRename>,
-                provisional_claims: Vec<ClaimId>,
+                provisional_claims: Vec<EphemeralClaimId>,
             },
         }
         struct CommittedOutcome {
@@ -734,6 +740,19 @@ impl Slave {
             let mut extra_publishing: HashSet<&str> = HashSet::new();
             for walk in &batch.finished_rescans {
                 extra_publishing.insert(walk.checkout_id.as_str());
+                let ck_live = self.checkout(&walk.checkout_id)?;
+                if !walk.root_handle.same_root(&ck_live.root_handle) {
+                    return Err(SlaveError::Io {
+                        path: ck_live.local.clone(),
+                        source: std::io::Error::other(
+                            "finished rescan root handle detached from checkout",
+                        ),
+                    });
+                }
+                ck_live
+                    .root_handle
+                    .verify_live_root()
+                    .map_err(SlaveError::io(&ck_live.local))?;
                 let walk_fs = meta::RootedFs::from_handle(&walk.root_handle, &walk.central);
                 let pending_rename_dests = pending_rename_dest_scopes(
                     &self
@@ -1163,7 +1182,7 @@ impl Slave {
                     provisional_claim,
                 } => {
                     if let Some(cid) = provisional_claim {
-                        self.outbound.release(cid);
+                        self.outbound.release_ephemeral(cid);
                     }
                     self.emit_pending_deletes_into(&checkout_id, deletes, &mut batch);
                 }
@@ -1173,7 +1192,7 @@ impl Slave {
                     provisional_claims,
                 } => {
                     for cid in provisional_claims {
-                        self.outbound.release(cid);
+                        self.outbound.release_ephemeral(cid);
                     }
                     self.emit_pending_rename_into(&checkout_id, &rename, &mut batch);
                 }
@@ -1474,7 +1493,7 @@ impl Slave {
             let Some(claim_id) = self.outbound.record_hashing(id, path.clone()) else {
                 return batch;
             };
-            batch.push_claim(claim_id);
+            batch.push_ephemeral_claim(claim_id);
         } else if self.hashing.contains(&need.key) {
             return batch;
         }
@@ -1647,7 +1666,7 @@ impl Slave {
     pub(super) fn release_staged(&mut self, staged: Vec<StagedAnnounce>) {
         for row in staged {
             if let Some(claim_id) = row.claim_id {
-                self.outbound.release(claim_id);
+                self.outbound.release_ephemeral(claim_id);
             }
         }
     }
@@ -1707,7 +1726,7 @@ impl Slave {
         for row in staged {
             if !row.notify_master {
                 if let Some(claim_id) = row.claim_id {
-                    self.outbound.release(claim_id);
+                    self.outbound.release_ephemeral(claim_id);
                     released_transient = true;
                 }
                 continue;
@@ -1724,7 +1743,7 @@ impl Slave {
                         row.found.content_hash(),
                         file_node(&row.found),
                     );
-                    batch.push_claim(claim_id);
+                    batch.push_ephemeral_claim(claim_id);
                     batch.plan.send.push(ProtocolMessage::FileAnnounce {
                         transfer_id,
                         checkout_id: row.checkout_id,
@@ -1735,7 +1754,7 @@ impl Slave {
                 }
                 OutboundMode::RecoveryPush(epoch_id) => {
                     if let Some(claim_id) = row.claim_id {
-                        self.outbound.release(claim_id);
+                        self.outbound.release_ephemeral(claim_id);
                         released_transient = true;
                     }
                     let transfer_id = self.alloc_transfer_id();
@@ -1746,7 +1765,7 @@ impl Slave {
                         row.path.clone(),
                         file_node(&row.found),
                     ) {
-                        batch.push_claim(claim_id);
+                        batch.push_ephemeral_claim(claim_id);
                     }
                     batch.plan.send.push(ProtocolMessage::RecoveryPush {
                         transfer_id,
@@ -1758,7 +1777,7 @@ impl Slave {
                 }
                 OutboundMode::Suppress => {
                     if let Some(claim_id) = row.claim_id {
-                        self.outbound.release(claim_id);
+                        self.outbound.release_ephemeral(claim_id);
                         released_transient = true;
                     }
                 }
@@ -1859,7 +1878,7 @@ impl Slave {
                 self.outbound
                     .record_delete(checkout_id, root.clone(), remaining)
             {
-                batch.push_claim(claim_id);
+                batch.push_durable_claim(claim_id);
             }
             roots.push(root);
             batch.plan.send.extend(msgs);
@@ -2112,7 +2131,7 @@ impl Slave {
                         epoch_id,
                         path.clone(),
                     ) {
-                        batch.push_claim(claim_id);
+                        batch.push_ephemeral_claim(claim_id);
                     }
                     batch.plan.send.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,
@@ -2175,7 +2194,7 @@ impl Slave {
                 let claim_id = self
                     .outbound
                     .record_staged_subtree(checkout_id, path.clone());
-                batch.push_claim(claim_id);
+                batch.push_ephemeral_claim(claim_id);
                 claim_id
             });
         batch.push_deferred_index(DeferredIndexOp::Delete {

@@ -77,6 +77,10 @@ impl HashPump {
             let key = need.key.clone();
             let previous = need.previous.clone();
             let generation = need.generation;
+            let root_identity = Some((
+                need.target.root_handle().dev(),
+                need.target.root_handle().ino(),
+            ));
             let runner = Arc::clone(&self.runner);
             self.tasks.spawn(async move {
                 match tokio::task::spawn_blocking(move || runner(need)).await {
@@ -89,6 +93,7 @@ impl HashPump {
                             generation,
                             outcome: HashOutcome::Io(io::ErrorKind::Other),
                             snapshot: None,
+                            root_identity,
                         }
                     }
                 }
@@ -167,6 +172,10 @@ mod tests {
     }
 
     fn ok_done(need: HashNeed, byte: u8) -> HashDone {
+        let root_identity = Some((
+            need.target.root_handle().dev(),
+            need.target.root_handle().ino(),
+        ));
         HashDone {
             key: need.key,
             previous: need.previous,
@@ -178,6 +187,7 @@ mod tests {
                 ContentHash::from_bytes([byte; 32]),
             )),
             snapshot: None,
+            root_identity,
         }
     }
 

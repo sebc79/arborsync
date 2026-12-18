@@ -12638,6 +12638,7 @@ fn slave_fatal_batch_error_retires_remaining_hashes_and_marks_unresolved() {
         generation: 0,
         outcome: HashOutcome::Absent,
         snapshot: None,
+        root_identity: None,
     };
     let err = a.commit_hashed_batch([bad_done, done_x]).unwrap_err();
     assert!(

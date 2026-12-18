@@ -1750,31 +1750,35 @@ mod tests {
         assert!(!state.is_blocked("src", &p("/src/d/a.txt"), LockKind::Subtree));
 
         // Mismatched checkout/path or mismatched/None accepted node must not settle or unlock.
-        assert_eq!(
-            state.settle_transfer(id, "other", &p("/src/d"), &TransferOutcome::Accepted(Some(expected))),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "other", &p("/src/d"), &TransferOutcome::Accepted(Some(expected)))
+                .is_none()
         );
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/other"), &TransferOutcome::Accepted(Some(expected))),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "src", &p("/src/other"), &TransferOutcome::Accepted(Some(expected)))
+                .is_none()
         );
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(None))
+                .is_none()
         );
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(wrong))),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(wrong)))
+                .is_none()
         );
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
 
-        assert_eq!(
+        assert!(matches!(
             state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(expected))),
             Some(SettledOperation::Announce {
-                checkout_id: "src".into(),
-                path: p("/src/d"),
-            })
-        );
+                checkout_id,
+                path,
+            }) if checkout_id == "src" && path == p("/src/d")
+        ));
         assert!(!state.is_blocked("src", &p("/src/d"), LockKind::Point));
         state.assert_invariants();
     }
@@ -1801,43 +1805,60 @@ mod tests {
         assert!(state.is_blocked("src", &p("/src/a/child"), LockKind::Point));
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
 
-        assert_eq!(
-            state.settle_transfer(
-                TransferId(99),
-                "src",
-                &p("/src/b"),
-                &TransferOutcome::Accepted(Some(expected)),
-            ),
-            None
+        assert!(
+            state
+                .settle_transfer(
+                    TransferId(99),
+                    "src",
+                    &p("/src/b"),
+                    &TransferOutcome::Accepted(Some(expected)),
+                )
+                .is_none()
         );
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/c"), &TransferOutcome::Accepted(Some(expected))),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "src", &p("/src/c"), &TransferOutcome::Accepted(Some(expected)))
+                .is_none()
         );
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/a"), &TransferOutcome::Accepted(Some(expected))),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "src", &p("/src/a"), &TransferOutcome::Accepted(Some(expected)))
+                .is_none()
         );
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(None)),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(None))
+                .is_none()
         );
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(Some(wrong))),
-            None
+        assert!(
+            state
+                .settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(Some(wrong)))
+                .is_none()
         );
         assert_eq!(state.rename_count(), 1);
 
-        assert_eq!(
-            state.settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(Some(expected))),
-            Some(SettledOperation::Rename {
-                checkout_id: "src".into(),
-                op_id,
-                from: p("/src/a"),
-                to: p("/src/b"),
-                from_dir: None,
-            })
-        );
+        let Some(SettledOperation::Rename {
+            token,
+            checkout_id,
+            op_id: got_op,
+            from,
+            to,
+            from_dir,
+        }) = state.settle_transfer(
+            id,
+            "src",
+            &p("/src/b"),
+            &TransferOutcome::Accepted(Some(expected)),
+        )
+        else {
+            panic!("expected SettledOperation::Rename");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(got_op, op_id);
+        assert_eq!(from, p("/src/a"));
+        assert_eq!(to, p("/src/b"));
+        assert_eq!(from_dir, None);
+        state.finish_durable_settlement(token, ReleaseDisposition::Settled);
         assert_eq!(state.rename_count(), 0);
         assert!(!state.is_blocked("src", &p("/src/a"), LockKind::Point));
         assert!(!state.is_blocked("src", &p("/src/b"), LockKind::Point));
@@ -1871,45 +1892,64 @@ mod tests {
         assert!(state.is_blocked("src", &p("/src/d/new"), LockKind::Point));
 
         // Wrong path for id_a must not consume it.
-        assert_eq!(
-            state.settle_transfer(id_a, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None)),
-            None
+        assert!(
+            state
+                .settle_transfer(id_a, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None))
+                .is_none()
         );
 
-        assert_eq!(
-            state.settle_transfer(id_a, "src", &p("/src/d/a"), &TransferOutcome::Accepted(None)),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d/a"),
-                op_id: op_a,
-                dir_basis: None,
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_a,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = state.settle_transfer(id_a, "src", &p("/src/d/a"), &TransferOutcome::Accepted(None))
+        else {
+            panic!("expected SettledOperation::Delete for a");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d/a"));
+        assert_eq!(op_id, op_a);
+        assert_eq!(dir_basis, None);
+        state.finish_durable_settlement(tok_a, ReleaseDisposition::Settled);
         assert!(
             state.is_blocked("src", &p("/src/d/b"), LockKind::Point),
             "remaining deletes under /src/d must keep the subtree locked"
         );
 
-        assert_eq!(
-            state.settle_transfer(id_b, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None)),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d/b"),
-                op_id: op_b,
-                dir_basis: None,
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_b,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = state.settle_transfer(id_b, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None))
+        else {
+            panic!("expected SettledOperation::Delete for b");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d/b"));
+        assert_eq!(op_id, op_b);
+        assert_eq!(dir_basis, None);
+        state.finish_durable_settlement(tok_b, ReleaseDisposition::Settled);
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
 
-        assert_eq!(
-            state.settle_transfer(id_d, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d"),
-                op_id: op_d,
-                dir_basis: None,
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_d,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = state.settle_transfer(id_d, "src", &p("/src/d"), &TransferOutcome::Accepted(None))
+        else {
+            panic!("expected SettledOperation::Delete for d");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d"));
+        assert_eq!(op_id, op_d);
+        assert_eq!(dir_basis, None);
+        state.finish_durable_settlement(tok_d, ReleaseDisposition::Settled);
         assert!(!state.is_blocked("src", &p("/src/d"), LockKind::Point));
         assert!(state.is_empty());
         state.assert_invariants();
@@ -2080,7 +2120,7 @@ mod tests {
             .expect("other checkout isolated");
         // Ancestor Subtree lock on /src is blocked by descendant /src/a.
         assert_eq!(
-            reg.acquire_op("src", ClaimOp::Hashing { path: p("/src") }),
+            reg.acquire_ephemeral("src", ClaimOp::Hashing { path: p("/src") }),
             Err(Blocked)
         );
         // Point lock on /src is NOT blocked by descendant /src/a!
@@ -2101,7 +2141,7 @@ mod tests {
             dir_node,
         );
         reg.assert_invariants();
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 TransferId(10),
                 "src",
@@ -2109,20 +2149,20 @@ mod tests {
                 &TransferOutcome::Accepted(Some(dir_node)),
             ),
             Some(SettledOperation::Announce {
-                checkout_id: "src".into(),
-                path: p("/src"),
-            })
-        );
+                checkout_id,
+                path,
+            }) if checkout_id == "src" && path == p("/src")
+        ));
         // Release remaining locks from phase 1.
         for claim in [root_pt, child_file, sibling_prefix, other_ck] {
-            assert!(reg.release(claim).is_some());
+            assert!(reg.release_ephemeral(claim).is_some());
         }
         assert!(reg.is_empty());
         reg.assert_invariants();
 
         // 2. Multi-lock Rename: atomic conflict check (if `to` conflicts, `from` is NOT leaked).
         let blocker = reg
-            .acquire_op(
+            .acquire_ephemeral(
                 "src",
                 ClaimOp::Hashing {
                     path: p("/src/dst/busy"),
@@ -2134,7 +2174,7 @@ mod tests {
             crate::protocol::JournalPosition::new(1, 0x50).unwrap(),
         );
         assert_eq!(
-            reg.acquire_op(
+            reg.acquire_durable(
                 "src",
                 ClaimOp::Rename {
                     transfer_id: TransferId(20),
@@ -2151,9 +2191,9 @@ mod tests {
         assert_eq!(reg.rename_count(), 0);
         reg.assert_invariants();
 
-        assert!(reg.release(blocker).is_some());
+        assert!(reg.release_ephemeral(blocker).is_some());
         let ren = reg
-            .acquire_op(
+            .acquire_durable(
                 "src",
                 ClaimOp::Rename {
                     transfer_id: TransferId(20),
@@ -2171,9 +2211,9 @@ mod tests {
         assert!(!reg.has_subtree_rename_or_delete("src", &p("/src")));
         reg.assert_invariants();
         let released = reg
-            .release_claim(ren, ReleaseDisposition::Settled)
+            .release_durable(ren, ReleaseDisposition::Settled)
             .expect("release rename");
-        assert_eq!(released.claim_id, ren);
+        assert!(released.matches_durable(ren));
         assert_eq!(reg.rename_count(), 0);
         assert!(reg.is_empty());
 
@@ -2193,7 +2233,7 @@ mod tests {
         rem.insert(TransferId(30), (p("/src/d/sub"), del_sub_op, Some(basis.clone())));
         rem.insert(TransferId(31), (p("/src/d"), del_root_op, Some(basis.clone())));
         let _del = reg
-            .acquire_op(
+            .acquire_durable(
                 "src",
                 ClaimOp::Delete {
                     root: p("/src/d"),
@@ -2205,20 +2245,26 @@ mod tests {
         assert!(!reg.has_subtree_rename_or_delete("src", &p("/src")));
         reg.assert_invariants();
 
-        assert_eq!(
-            reg.settle_transfer(
-                TransferId(30),
-                "src",
-                &p("/src/d/sub"),
-                &TransferOutcome::Accepted(None),
-            ),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d/sub"),
-                op_id: del_sub_op,
-                dir_basis: Some(basis.clone()),
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_30,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(
+            TransferId(30),
+            "src",
+            &p("/src/d/sub"),
+            &TransferOutcome::Accepted(None),
+        )
+        else {
+            panic!("expected SettledOperation::Delete for 30");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d/sub"));
+        assert_eq!(op_id, del_sub_op);
+        assert_eq!(dir_basis, Some(basis.clone()));
+        reg.finish_durable_settlement(tok_30, ReleaseDisposition::Settled);
         // Attach retry onto the existing covering /src/d delete claim.
         let retry_basis = DirCasBasis {
             retried: true,
@@ -2232,36 +2278,48 @@ mod tests {
             retry_basis.clone(),
         );
         reg.assert_invariants();
-        assert_eq!(
-            reg.settle_transfer(
-                TransferId(31),
-                "src",
-                &p("/src/d"),
-                &TransferOutcome::Accepted(None),
-            ),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d"),
-                op_id: del_root_op,
-                dir_basis: Some(basis.clone()),
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_31,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(
+            TransferId(31),
+            "src",
+            &p("/src/d"),
+            &TransferOutcome::Accepted(None),
+        )
+        else {
+            panic!("expected SettledOperation::Delete for 31");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d"));
+        assert_eq!(op_id, del_root_op);
+        assert_eq!(dir_basis, Some(basis.clone()));
+        reg.finish_durable_settlement(tok_31, ReleaseDisposition::Settled);
         // Still locked while TransferId(32) remains!
         assert!(reg.is_blocked("src", &p("/src/d/other"), LockKind::Point));
-        assert_eq!(
-            reg.settle_transfer(
-                TransferId(32),
-                "src",
-                &p("/src/d/sub"),
-                &TransferOutcome::Accepted(None),
-            ),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d/sub"),
-                op_id: del_sub_op,
-                dir_basis: Some(retry_basis.clone()),
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_32,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(
+            TransferId(32),
+            "src",
+            &p("/src/d/sub"),
+            &TransferOutcome::Accepted(None),
+        )
+        else {
+            panic!("expected SettledOperation::Delete for 32");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d/sub"));
+        assert_eq!(op_id, del_sub_op);
+        assert_eq!(dir_basis, Some(retry_basis.clone()));
+        reg.finish_durable_settlement(tok_32, ReleaseDisposition::Settled);
         assert!(reg.is_empty());
 
         // Retry with no covering delete claim creates a fresh Delete claim on that path.
@@ -2273,20 +2331,26 @@ mod tests {
             retry_basis.clone(),
         );
         assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/child")));
-        assert_eq!(
-            reg.settle_transfer(
-                TransferId(33),
-                "src",
-                &p("/src/d"),
-                &TransferOutcome::Accepted(None),
-            ),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d"),
-                op_id: del_root_op,
-                dir_basis: Some(retry_basis),
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_33,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(
+            TransferId(33),
+            "src",
+            &p("/src/d"),
+            &TransferOutcome::Accepted(None),
+        )
+        else {
+            panic!("expected SettledOperation::Delete for 33");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d"));
+        assert_eq!(op_id, del_root_op);
+        assert_eq!(dir_basis, Some(retry_basis));
+        reg.finish_durable_settlement(tok_33, ReleaseDisposition::Settled);
         assert!(reg.is_empty());
 
         // 4. Authoritative Inbound (Transfer + Pull) and Recovery coexist with outbound,
@@ -2326,7 +2390,7 @@ mod tests {
 
         assert!(!reg.has_subtree_rename_or_delete("src", &p("/src/f.txt")));
         assert_eq!(
-            reg.acquire_op(
+            reg.acquire_ephemeral(
                 "src",
                 ClaimOp::Hashing {
                     path: p("/src/f.txt"),
@@ -2349,22 +2413,22 @@ mod tests {
 
         // clear_outbound_under drops outbound Announce but keeps Inbound and Recovery ops.
         reg.clear_outbound_under("src", &p("/src"));
-        assert!(reg.release(out_ann).is_none());
+        assert!(reg.release_ephemeral(out_ann).is_none());
         assert!(reg.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
         assert_eq!(reg.pending_recovery_count("src"), 2);
         reg.assert_invariants();
 
         // InboundTransfer ignores Accepted/Rejected and settles on Failed.
-        assert_eq!(
+        assert!(
             reg.settle_transfer(
                 TransferId(41),
                 "src",
                 &p("/src/f.txt"),
                 &TransferOutcome::Accepted(None),
-            ),
-            None
+            )
+            .is_none()
         );
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 TransferId(41),
                 "src",
@@ -2372,11 +2436,11 @@ mod tests {
                 &TransferOutcome::Failed(TransferFailure::MissingHash),
             ),
             Some(SettledOperation::Inbound {
-                checkout_id: "src".into(),
-                path: p("/src/f.txt"),
-            })
-        );
-        assert!(reg.release(in_xfer).is_none());
+                checkout_id,
+                path,
+            }) if checkout_id == "src" && path == p("/src/f.txt")
+        ));
+        assert!(reg.release_ephemeral(in_xfer).is_none());
         assert_eq!(reg.pending_inbound_count(), 0);
         assert!(reg.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
 
@@ -2389,7 +2453,7 @@ mod tests {
         reg.assert_invariants();
 
         // Settle one recovery op and clear the rest.
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 TransferId(42),
                 "src",
@@ -2397,11 +2461,11 @@ mod tests {
                 &TransferOutcome::Accepted(Some(rec1_node)),
             ),
             Some(SettledOperation::RecoveryPush {
-                checkout_id: "src".into(),
-                epoch_id: ep,
-                path: p("/src/r1.txt"),
-            })
-        );
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "src" && epoch_id == ep && path == p("/src/r1.txt")
+        ));
         assert_eq!(reg.pending_recovery_count("src"), 1);
         reg.clear_recovery("src");
         assert!(!reg.has_pending_recovery("src"));

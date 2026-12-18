@@ -303,7 +303,7 @@ impl Slave {
         );
         self.outbound
             .on_journal_dispatched(checkout_id, pending.op_id());
-        batch.push_claim(claim_id);
+        batch.push_durable_claim(claim_id);
         batch
             .plan
             .send
@@ -580,8 +580,8 @@ impl Slave {
             .outbound
             .record_staged_subtree(checkout_id, from.clone());
         let to_claim = self.outbound.record_staged_subtree(checkout_id, to.clone());
-        batch.push_claim(from_claim);
-        batch.push_claim(to_claim);
+        batch.push_ephemeral_claim(from_claim);
+        batch.push_ephemeral_claim(to_claim);
         batch.push_deferred_index(DeferredIndexOp::Rename {
             checkout_id: checkout_id.into(),
             ck,

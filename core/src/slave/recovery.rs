@@ -18,7 +18,7 @@ use crate::rules::TreeAuthority;
 use crate::storage::{CheckoutId, RedbStorage};
 
 use super::local::PlannedBatch;
-use super::operations::ClaimId;
+use super::operations::EphemeralClaimId;
 use super::reconcile::EnsuredDir;
 use super::{Checkout, RemoveOutcome, Reply, Slave, SlaveError};
 
@@ -598,7 +598,7 @@ impl Slave {
         epoch_id: EpochId,
         path: CanonicalPath,
         expected_node: FileNode,
-    ) -> Option<ClaimId> {
+    ) -> Option<EphemeralClaimId> {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
             if let Some((_, active)) = checkout.source_state.active_epoch() {
                 debug_assert_eq!(active.id, epoch_id);
@@ -621,7 +621,7 @@ impl Slave {
         checkout_id: &str,
         epoch_id: EpochId,
         path: CanonicalPath,
-    ) -> Option<ClaimId> {
+    ) -> Option<EphemeralClaimId> {
         if let Some(checkout) = self.checkouts.get_mut(checkout_id) {
             if let Some((_, active)) = checkout.source_state.active_epoch() {
                 debug_assert_eq!(active.id, epoch_id);
@@ -1315,7 +1315,7 @@ mod tests {
         assert!(!state.is_publishing());
         assert_eq!(ops.pending_recovery_count("ck"), 2);
 
-        assert_eq!(
+        assert!(matches!(
             ops.settle_transfer(
                 t1,
                 "ck",
@@ -1323,19 +1323,19 @@ mod tests {
                 &TransferOutcome::Accepted(Some(n1))
             ),
             Some(SettledOperation::RecoveryPush {
-                checkout_id: "ck".into(),
-                epoch_id: ep1.id,
-                path: p("/src/a.txt"),
-            })
-        );
-        assert_eq!(
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "ck" && epoch_id == ep1.id && path == p("/src/a.txt")
+        ));
+        assert!(
             ops.settle_transfer(
                 t1,
                 "ck",
                 &p("/src/a.txt"),
                 &TransferOutcome::Accepted(Some(n1))
-            ),
-            None
+            )
+            .is_none()
         );
         assert_eq!(ops.pending_recovery_count("ck"), 1);
 
@@ -1355,15 +1355,15 @@ mod tests {
         // Pending ops can start and finish while Publishing.
         ops.record_recovery_push(t3, "ck", ep1.id, p("/src/c.txt"), n2);
         assert_eq!(ops.pending_recovery_count("ck"), 2);
-        assert_eq!(
+        assert!(matches!(
             ops.settle_transfer(t2, "ck", &p("/src/b.txt"), &TransferOutcome::Accepted(None)),
             Some(SettledOperation::RecoveryDelete {
-                checkout_id: "ck".into(),
-                epoch_id: ep1.id,
-                path: p("/src/b.txt"),
-            })
-        );
-        assert_eq!(
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "ck" && epoch_id == ep1.id && path == p("/src/b.txt")
+        ));
+        assert!(matches!(
             ops.settle_transfer(
                 t3,
                 "ck",
@@ -1371,11 +1371,11 @@ mod tests {
                 &TransferOutcome::Accepted(Some(n2))
             ),
             Some(SettledOperation::RecoveryPush {
-                checkout_id: "ck".into(),
-                epoch_id: ep1.id,
-                path: p("/src/c.txt"),
-            })
-        );
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "ck" && epoch_id == ep1.id && path == p("/src/c.txt")
+        ));
         assert!(!ops.has_pending_recovery("ck"));
         assert_eq!(ops.pending_recovery_count("ck"), 0);
 

@@ -467,6 +467,7 @@ impl Master {
     /// written only when a fresh stat still matches it. A file that appeared
     /// or changed while the walk ran is left for the session that wrote it.
     pub fn adopt_survey(&mut self, walk: CentralWalk) -> Result<HashPlan, MasterError> {
+        self.central_fs().ensure_live_root()?;
         let skipped_to_mark: Vec<&CanonicalPath> = walk
             .skipped
             .iter()

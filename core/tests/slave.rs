@@ -1104,6 +1104,7 @@ fn slave_hash_outcome_absent_does_not_delete_concurrently_recreated_file() {
             generation: 0,
             outcome: HashOutcome::Absent,
             snapshot: None,
+            root_identity: None,
         })
         .unwrap();
     assert!(!out.iter().any(|m| matches!(m, ProtocolMessage::Delete { .. })));
@@ -1165,6 +1166,7 @@ fn commit_hashed_batch_deduplicates_identical_concurrent_hashes() {
         generation: 0,
         outcome: HashOutcome::File(found.clone()),
         snapshot: None,
+        root_identity: None,
     };
     let out = slave.commit_hashed_batch([make(), make()]).unwrap();
     assert!(matches!(&out[..], [ProtocolMessage::FileAnnounce { path, new, .. }] if path == &p("/src/dup.txt") && new == &found));

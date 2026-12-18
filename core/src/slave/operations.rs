@@ -668,15 +668,87 @@ impl Drop for MetaJobGuard {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ClaimId(u64);
+struct ClaimId(u64);
+
+/// Compile-time handle for a non-durable in-memory claim (`Hashing`, `Staged`,
+/// `Announce`, `RecoveryPush`, `RecoveryDelete`, `InboundTransfer`,
+/// `InboundMeta`, `InboundPull`). Can be released via
+/// [`OperationRegistry::release_ephemeral`] without a [`ReleaseDisposition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct EphemeralClaimId(ClaimId);
+
+/// Compile-time handle for a durable `PENDING_OUTBOUND`-owning claim
+/// (`ClaimOp::Delete`, `ClaimOp::Rename`). Cannot be passed to
+/// `release_ephemeral`; MUST be released via
+/// [`OperationRegistry::release_durable`] with an explicit
+/// [`ReleaseDisposition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DurableClaimId(ClaimId);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClaimHandle {
+    Ephemeral(EphemeralClaimId),
+    Durable(DurableClaimId),
+    DeleteRetryTransfer {
+        claim_id: DurableClaimId,
+        transfer_id: TransferId,
+        path: CanonicalPath,
+        op_id: OperationId,
+        dir_basis: Option<DirCasBasis>,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ClaimHandle {
-    Full(ClaimId),
-    DeleteRetryTransfer {
+enum DurableTokenKind {
+    Delete,
+    Rename,
+}
+
+/// Linear token produced by phase 1 of durable transfer settlement
+/// ([`OperationRegistry::settle_transfer`]) for `ClaimOp::Delete` and
+/// `ClaimOp::Rename`. The underlying claim and `transfer_to_claim` entry remain
+/// active until phase 2 ([`OperationRegistry::finish_durable_settlement`])
+/// consumes this token with an explicit [`ReleaseDisposition`].
+#[must_use = "pending durable settlement must be finalized with a ReleaseDisposition"]
+#[derive(Debug)]
+pub(super) struct DurableSettlementToken {
+    claim_id: ClaimId,
+    transfer_id: TransferId,
+    checkout_id: String,
+    op_id: OperationId,
+    kind: DurableTokenKind,
+    consumed: bool,
+}
+
+impl DurableSettlementToken {
+    fn new(
         claim_id: ClaimId,
         transfer_id: TransferId,
-    },
+        checkout_id: String,
+        op_id: OperationId,
+        kind: DurableTokenKind,
+    ) -> Self {
+        Self {
+            claim_id,
+            transfer_id,
+            checkout_id,
+            op_id,
+            kind,
+            consumed: false,
+        }
+    }
+}
+
+impl Drop for DurableSettlementToken {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.consumed || std::thread::panicking(),
+            "DurableSettlementToken for {:?} (op {:?} in {}) dropped without finish_durable_settlement",
+            self.transfer_id,
+            self.op_id,
+            self.checkout_id,
+        );
+    }
 }
 
 /// Explicit journal-scheduler disposition required whenever releasing a claim
@@ -919,12 +991,19 @@ impl ClaimOp {
 #[derive(Clone, Debug)]
 pub(super) struct ReleasedWork {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) claim_id: ClaimId,
+    claim_id: ClaimId,
     pub(super) checkout_id: String,
     pub(super) op: ClaimOp,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
+impl ReleasedWork {
+    pub(super) fn matches_durable(&self, id: DurableClaimId) -> bool {
+        self.claim_id == id.0
+    }
+}
+
+#[derive(Debug)]
 pub(super) enum SettledOperation {
     Inbound {
         checkout_id: String,
@@ -935,12 +1014,14 @@ pub(super) enum SettledOperation {
         path: CanonicalPath,
     },
     Delete {
+        token: DurableSettlementToken,
         checkout_id: String,
         path: CanonicalPath,
         op_id: OperationId,
         dir_basis: Option<DirCasBasis>,
     },
     Rename {
+        token: DurableSettlementToken,
         checkout_id: String,
         op_id: OperationId,
         from: CanonicalPath,
@@ -959,6 +1040,18 @@ pub(super) enum SettledOperation {
         epoch_id: EpochId,
         path: CanonicalPath,
     },
+}
+
+impl SettledOperation {
+    pub(super) fn into_durable_token(self) -> Option<DurableSettlementToken> {
+        match self {
+            Self::Delete { token, .. } | Self::Rename { token, .. } => Some(token),
+            Self::Inbound { .. }
+            | Self::Announce { .. }
+            | Self::RecoveryPush { .. }
+            | Self::RecoveryDelete { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1107,6 +1200,7 @@ impl OperationRegistry {
         self.journal_scheduler.reconcile_round(checkout_id)
     }
 
+    #[cfg(test)]
     pub(super) fn defer_journal_until_subscription(
         &mut self,
         checkout_id: &str,
@@ -1116,6 +1210,7 @@ impl OperationRegistry {
             .defer_until_subscription(checkout_id, op_id);
     }
 
+    #[cfg(test)]
     pub(super) fn defer_journal_until_recovery(
         &mut self,
         checkout_id: &str,
@@ -1126,6 +1221,7 @@ impl OperationRegistry {
             .defer_until_recovery(checkout_id, op_id, dep);
     }
 
+    #[cfg(test)]
     pub(super) fn defer_journal_for_reconciliation(
         &mut self,
         checkout_id: &str,
@@ -1143,6 +1239,7 @@ impl OperationRegistry {
         self.journal_scheduler.on_dispatched(checkout_id, op_id);
     }
 
+    #[cfg(test)]
     pub(super) fn on_journal_settled(&mut self, checkout_id: &str, op_id: OperationId) {
         self.journal_scheduler.on_settled(checkout_id, op_id);
     }
@@ -1186,7 +1283,7 @@ impl OperationRegistry {
         );
     }
 
-    pub(super) fn acquire_op(&mut self, checkout_id: &str, op: ClaimOp) -> Result<ClaimId, Blocked> {
+    fn acquire_op(&mut self, checkout_id: &str, op: ClaimOp) -> Result<ClaimId, Blocked> {
         debug_assert!(
             !matches!(
                 op,
@@ -1208,6 +1305,26 @@ impl OperationRegistry {
             return Err(Blocked);
         }
         Ok(self.insert_claim(checkout_id, op))
+    }
+
+    #[cfg(test)]
+    pub(super) fn acquire_ephemeral(
+        &mut self,
+        checkout_id: &str,
+        op: ClaimOp,
+    ) -> Result<EphemeralClaimId, Blocked> {
+        assert!(!op.is_durable(), "acquire_ephemeral requires non-durable ClaimOp");
+        self.acquire_op(checkout_id, op).map(EphemeralClaimId)
+    }
+
+    #[cfg(test)]
+    pub(super) fn acquire_durable(
+        &mut self,
+        checkout_id: &str,
+        op: ClaimOp,
+    ) -> Result<DurableClaimId, Blocked> {
+        assert!(op.is_durable(), "acquire_durable requires durable ClaimOp");
+        self.acquire_op(checkout_id, op).map(DurableClaimId)
     }
 
     fn insert_claim(&mut self, checkout_id: &str, op: ClaimOp) -> ClaimId {
@@ -1279,13 +1396,13 @@ impl OperationRegistry {
         claim_id
     }
 
-    fn apply_release_disposition(
+    fn apply_op_disposition(
         &mut self,
         checkout_id: &str,
-        op: &ClaimOp,
+        op_id: OperationId,
         disposition: &ReleaseDisposition,
     ) {
-        op.for_each_durable_op_id(|op_id| match disposition {
+        match disposition {
             ReleaseDisposition::Settled | ReleaseDisposition::Superseded => {
                 self.journal_scheduler.on_settled(checkout_id, op_id);
             }
@@ -1304,13 +1421,21 @@ impl OperationRegistry {
                 self.journal_scheduler
                     .defer_for_reconciliation(checkout_id, op_id);
             }
+        }
+    }
+
+    fn apply_release_disposition(
+        &mut self,
+        checkout_id: &str,
+        op: &ClaimOp,
+        disposition: &ReleaseDisposition,
+    ) {
+        op.for_each_durable_op_id(|op_id| {
+            self.apply_op_disposition(checkout_id, op_id, disposition);
         });
     }
 
-    /// Release any claim, applying `disposition` to every durable
-    /// `PENDING_OUTBOUND` `OperationId` owned by `ClaimOp::Delete` or
-    /// `ClaimOp::Rename`.
-    pub(super) fn release_claim(
+    fn release_raw_with_disposition(
         &mut self,
         claim_id: ClaimId,
         disposition: ReleaseDisposition,
@@ -1320,17 +1445,32 @@ impl OperationRegistry {
         Some(released)
     }
 
-    /// Release a non-durable claim (asserts in debug builds that durable
-    /// `Delete`/`Rename` claims go through [`Self::release_claim`]).
-    pub(super) fn release(&mut self, claim_id: ClaimId) -> Option<ReleasedWork> {
+    fn release_raw_ephemeral(&mut self, claim_id: ClaimId) -> Option<ReleasedWork> {
         debug_assert!(
             !self
                 .claims
                 .get(&claim_id)
                 .is_some_and(|rec| rec.op.is_durable()),
-            "durable claims must be released via release_claim with an explicit ReleaseDisposition"
+            "durable claims must be released via release_durable / finish_durable_settlement"
         );
         self.remove_claim_raw(claim_id)
+    }
+
+    /// Release a durable (`ClaimOp::Delete` / `ClaimOp::Rename`) claim,
+    /// requiring an explicit [`ReleaseDisposition`] at compile time so its
+    /// durable `PENDING_OUTBOUND` operations can never be silently dropped.
+    pub(super) fn release_durable(
+        &mut self,
+        id: DurableClaimId,
+        disposition: ReleaseDisposition,
+    ) -> Option<ReleasedWork> {
+        self.release_raw_with_disposition(id.0, disposition)
+    }
+
+    /// Release an ephemeral (non-durable) claim. Durable [`DurableClaimId`]s
+    /// are rejected at compile time.
+    pub(super) fn release_ephemeral(&mut self, id: EphemeralClaimId) -> Option<ReleasedWork> {
+        self.release_raw_ephemeral(id.0)
     }
 
     fn remove_claim_raw(&mut self, claim_id: ClaimId) -> Option<ReleasedWork> {
@@ -1443,33 +1583,34 @@ impl OperationRegistry {
 
     pub(super) fn rollback_claim_handle(&mut self, handle: ClaimHandle) -> Option<ReleasedWork> {
         match handle {
-            ClaimHandle::Full(claim_id) => {
-                self.release_claim(claim_id, ReleaseDisposition::Requeue)
-            }
+            ClaimHandle::Ephemeral(id) => self.release_ephemeral(id),
+            ClaimHandle::Durable(id) => self.release_durable(id, ReleaseDisposition::Requeue),
             ClaimHandle::DeleteRetryTransfer {
                 claim_id,
                 transfer_id,
+                ..
             } => {
+                let raw_id = claim_id.0;
                 let (removed_entry, now_empty, checkout_id) = {
-                    let record = self.claims.get_mut(&claim_id)?;
+                    let record = self.claims.get_mut(&raw_id)?;
                     let ClaimOp::Delete { remaining, .. } = &mut record.op else {
                         return None;
                     };
                     let removed = remaining.remove(&transfer_id)?;
                     (removed, remaining.is_empty(), record.checkout_id.clone())
                 };
-                if self.transfer_to_claim.get(&transfer_id) == Some(&claim_id) {
+                if self.transfer_to_claim.get(&transfer_id) == Some(&raw_id) {
                     self.transfer_to_claim.remove(&transfer_id);
                 }
                 let (path, op_id, dir_basis) = removed_entry;
                 self.journal_scheduler.enqueue_ready(&checkout_id, op_id);
                 if now_empty {
-                    let _ = self.remove_claim_raw(claim_id);
+                    let _ = self.remove_claim_raw(raw_id);
                 }
                 let mut remaining = HashMap::with_capacity(1);
                 remaining.insert(transfer_id, (path.clone(), op_id, dir_basis));
                 Some(ReleasedWork {
-                    claim_id,
+                    claim_id: raw_id,
                     checkout_id,
                     op: ClaimOp::Delete {
                         root: path,
@@ -1598,33 +1739,36 @@ impl OperationRegistry {
         checkout_id: &str,
         path: CanonicalPath,
         kind: EntryKind,
-    ) -> Result<ClaimId, Blocked> {
+    ) -> Result<EphemeralClaimId, Blocked> {
         self.acquire_op(checkout_id, ClaimOp::Staged { path, kind })
+            .map(EphemeralClaimId)
     }
 
     pub(super) fn record_staged_subtree(
         &mut self,
         checkout_id: &str,
         path: CanonicalPath,
-    ) -> ClaimId {
-        self.insert_claim(
+    ) -> EphemeralClaimId {
+        EphemeralClaimId(self.insert_claim(
             checkout_id,
             ClaimOp::Staged {
                 path,
                 kind: EntryKind::File,
             },
-        )
+        ))
     }
 
     pub(super) fn record_hashing(
         &mut self,
         checkout_id: &str,
         path: CanonicalPath,
-    ) -> Option<ClaimId> {
+    ) -> Option<EphemeralClaimId> {
         if self.has_hashing(checkout_id, &path) {
             return None;
         }
-        Some(self.insert_claim(checkout_id, ClaimOp::Hashing { path }))
+        Some(EphemeralClaimId(
+            self.insert_claim(checkout_id, ClaimOp::Hashing { path }),
+        ))
     }
 
     pub(super) fn has_hashing(&self, checkout_id: &str, path: &CanonicalPath) -> bool {
@@ -1648,23 +1792,23 @@ impl OperationRegistry {
         else {
             return false;
         };
-        self.release(claim_id).is_some()
+        self.release_raw_ephemeral(claim_id).is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn register_announce(
         &mut self,
-        claim_id: Option<ClaimId>,
+        claim_id: Option<EphemeralClaimId>,
         transfer_id: TransferId,
         checkout_id: &str,
         path: CanonicalPath,
         kind: EntryKind,
         content_hash: ContentHash,
         expected_node: FileNode,
-    ) -> ClaimId {
-        match claim_id {
+    ) -> EphemeralClaimId {
+        EphemeralClaimId(match claim_id {
             Some(cid) => self.promote_staged_to_announce(
-                cid,
+                cid.0,
                 transfer_id,
                 checkout_id,
                 path,
@@ -1680,7 +1824,7 @@ impl OperationRegistry {
                 content_hash,
                 expected_node,
             ),
-        }
+        })
     }
 
     fn record_announce(
@@ -1697,7 +1841,7 @@ impl OperationRegistry {
             .get(checkout_id)
             .and_then(|ck| ck.announce_to_claim.get(&path).copied())
         {
-            self.release(prev);
+            self.release_raw_ephemeral(prev);
         }
         self.insert_claim(
             checkout_id,
@@ -1728,7 +1872,7 @@ impl OperationRegistry {
             .and_then(|ck| ck.announce_to_claim.get(&path).copied())
             .filter(|&prev| prev != claim_id)
         {
-            self.release(prev);
+            self.release_raw_ephemeral(prev);
         }
         let can_promote = self.claims.get(&claim_id).is_some_and(|rec| {
             rec.checkout_id == checkout_id
@@ -1755,7 +1899,7 @@ impl OperationRegistry {
                 .insert(path, claim_id);
             claim_id
         } else {
-            self.release(claim_id);
+            self.release_raw_ephemeral(claim_id);
             self.record_announce(
                 transfer_id,
                 checkout_id,
@@ -1772,11 +1916,13 @@ impl OperationRegistry {
         checkout_id: &str,
         root: CanonicalPath,
         remaining: HashMap<TransferId, (CanonicalPath, OperationId, Option<DirCasBasis>)>,
-    ) -> Option<ClaimId> {
+    ) -> Option<DurableClaimId> {
         if remaining.is_empty() {
             return None;
         }
-        Some(self.insert_claim(checkout_id, ClaimOp::Delete { root, remaining }))
+        Some(DurableClaimId(
+            self.insert_claim(checkout_id, ClaimOp::Delete { root, remaining }),
+        ))
     }
 
     pub(super) fn record_delete_dir_retry(
@@ -1793,17 +1939,23 @@ impl OperationRegistry {
                 ..
             }) = self.claims.get_mut(&claim_id)
             {
-                remaining.insert(transfer_id, (path, op_id, Some(dir_basis)));
+                remaining.insert(transfer_id, (path.clone(), op_id, Some(dir_basis.clone())));
                 self.index_transfer(transfer_id, claim_id);
                 return ClaimHandle::DeleteRetryTransfer {
-                    claim_id,
+                    claim_id: DurableClaimId(claim_id),
                     transfer_id,
+                    path,
+                    op_id,
+                    dir_basis: Some(dir_basis),
                 };
             }
         }
         let mut remaining = HashMap::with_capacity(1);
         remaining.insert(transfer_id, (path.clone(), op_id, Some(dir_basis)));
-        ClaimHandle::Full(self.insert_claim(checkout_id, ClaimOp::Delete { root: path, remaining }))
+        ClaimHandle::Durable(DurableClaimId(self.insert_claim(
+            checkout_id,
+            ClaimOp::Delete { root: path, remaining },
+        )))
     }
 
     fn find_covering_delete(&self, checkout_id: &str, path: &CanonicalPath) -> Option<ClaimId> {
@@ -1832,8 +1984,8 @@ impl OperationRegistry {
         to: CanonicalPath,
         expected_to_node: FileNode,
         from_dir: Option<(DirCasBasis, FileMetadata)>,
-    ) -> ClaimId {
-        self.insert_claim(
+    ) -> DurableClaimId {
+        DurableClaimId(self.insert_claim(
             checkout_id,
             ClaimOp::Rename {
                 transfer_id,
@@ -1843,7 +1995,7 @@ impl OperationRegistry {
                 expected_to_node,
                 from_dir,
             },
-        )
+        ))
     }
 
     pub(super) fn record_recovery_push(
@@ -1853,8 +2005,8 @@ impl OperationRegistry {
         epoch_id: EpochId,
         path: CanonicalPath,
         expected_node: FileNode,
-    ) -> ClaimId {
-        self.insert_claim(
+    ) -> EphemeralClaimId {
+        EphemeralClaimId(self.insert_claim(
             checkout_id,
             ClaimOp::RecoveryPush {
                 transfer_id,
@@ -1862,7 +2014,7 @@ impl OperationRegistry {
                 path,
                 expected_node,
             },
-        )
+        ))
     }
 
     pub(super) fn record_recovery_delete(
@@ -1871,15 +2023,15 @@ impl OperationRegistry {
         checkout_id: &str,
         epoch_id: EpochId,
         path: CanonicalPath,
-    ) -> ClaimId {
-        self.insert_claim(
+    ) -> EphemeralClaimId {
+        EphemeralClaimId(self.insert_claim(
             checkout_id,
             ClaimOp::RecoveryDelete {
                 transfer_id,
                 epoch_id,
                 path,
             },
-        )
+        ))
     }
 
     pub(super) fn clear_recovery(&mut self, checkout_id: &str) {
@@ -1887,7 +2039,7 @@ impl OperationRegistry {
             return;
         };
         for claim_id in ids {
-            let released = self.release(claim_id);
+            let released = self.release_raw_ephemeral(claim_id);
             debug_assert!(matches!(
                 released,
                 Some(ReleasedWork {
@@ -1905,7 +2057,7 @@ impl OperationRegistry {
         path: CanonicalPath,
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
-    ) -> ClaimId {
+    ) -> EphemeralClaimId {
         self.drop_inbound_at_path(checkout_id, &path);
         let claim_id = self.insert_claim(
             checkout_id,
@@ -1925,7 +2077,7 @@ impl OperationRegistry {
             claim_id,
             Instant::now(),
         );
-        claim_id
+        EphemeralClaimId(claim_id)
     }
 
     fn is_meta_claim_live(&self, claim_id: ClaimId) -> bool {
@@ -1956,7 +2108,7 @@ impl OperationRegistry {
         for job_id in drained {
             if let Some(claim_id) = self.meta_job_to_claim.get(&job_id).copied() {
                 if !self.is_meta_claim_live(claim_id) {
-                    self.release(claim_id);
+                    self.release_raw_ephemeral(claim_id);
                     self.needs_pump = true;
                     reaped = true;
                 }
@@ -1984,7 +2136,7 @@ impl OperationRegistry {
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
         fail_on_unreadable: bool,
-    ) -> (u64, ClaimId, MetaJobGuard) {
+    ) -> (u64, EphemeralClaimId, MetaJobGuard) {
         self.drop_inbound_at_path(checkout_id, &path);
         let job_id = self.next_meta_job_id;
         self.next_meta_job_id = self
@@ -2007,12 +2159,12 @@ impl OperationRegistry {
                 live,
             },
         );
-        (job_id, claim_id, guard)
+        (job_id, EphemeralClaimId(claim_id), guard)
     }
 
     pub(super) fn finish_inbound_meta(&mut self, job_id: u64) -> Option<FinishedInboundMeta> {
         let claim_id = self.meta_job_to_claim.get(&job_id).copied()?;
-        let released = self.release(claim_id)?;
+        let released = self.release_raw_ephemeral(claim_id)?;
         let ClaimOp::InboundMeta {
             path,
             new,
@@ -2094,7 +2246,7 @@ impl OperationRegistry {
             return false;
         };
         if !self.is_meta_claim_live(claim_id) {
-            self.release(claim_id);
+            self.release_raw_ephemeral(claim_id);
             self.needs_pump = true;
             return false;
         }
@@ -2265,7 +2417,7 @@ impl OperationRegistry {
         match self.pending_bulk.finish(outcome) {
             FinishDecision::Commit { entry, verified } => {
                 let released = self
-                    .release(entry.extra)
+                    .release_raw_ephemeral(entry.extra)
                     .expect("pending_bulk entry missing authoritative claim");
                 let ClaimOp::InboundTransfer { sidecar_policy, .. } = released.op else {
                     unreachable!("pending_bulk claim must be InboundTransfer");
@@ -2297,7 +2449,7 @@ impl OperationRegistry {
             FinishDecision::Retry(msg) => InboundBulkFinish::Retry(msg),
             FinishDecision::Failed { entry, failure } => {
                 debug_assert!(self.pending_bulk.get(&entry.transfer_id).is_none());
-                let released = self.release(entry.extra).expect(
+                let released = self.release_raw_ephemeral(entry.extra).expect(
                     "FinishDecision::Failed entry missing authoritative InboundTransfer claim",
                 );
                 debug_assert!(matches!(
@@ -2346,13 +2498,13 @@ impl OperationRegistry {
                     } if *tid == transfer_id && p == path
                 )
         });
-        matches && self.release(claim_id).is_some()
+        matches && self.release_raw_ephemeral(claim_id).is_some()
     }
 
     pub(super) fn drop_inbound_at_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
         for transfer_id in self.pending_bulk.remove_by_slot(&(), checkout_id, path) {
             if let Some(&claim_id) = self.transfer_to_claim.get(&transfer_id) {
-                self.release(claim_id);
+                self.release_raw_ephemeral(claim_id);
             }
         }
         if let Some(claim_id) = self
@@ -2360,7 +2512,7 @@ impl OperationRegistry {
             .get(checkout_id)
             .and_then(|ck| ck.meta_to_claim.get(path).copied())
         {
-            self.release(claim_id);
+            self.release_raw_ephemeral(claim_id);
         }
     }
 
@@ -2369,7 +2521,7 @@ impl OperationRegistry {
             .pending_bulk
             .remove_by_checkout_under(&(), checkout_id, prefix)
         {
-            self.release(entry.extra);
+            self.release_raw_ephemeral(entry.extra);
         }
         let covered_claims: Vec<ClaimId> = self
             .checkouts
@@ -2383,7 +2535,7 @@ impl OperationRegistry {
             })
             .unwrap_or_default();
         for claim_id in covered_claims {
-            self.release(claim_id);
+            self.release_raw_ephemeral(claim_id);
         }
     }
 
@@ -2391,7 +2543,7 @@ impl OperationRegistry {
         &mut self,
         checkout_id: &str,
         path: CanonicalPath,
-    ) -> Option<ClaimId> {
+    ) -> Option<EphemeralClaimId> {
         if self
             .checkouts
             .get(checkout_id)
@@ -2399,7 +2551,9 @@ impl OperationRegistry {
         {
             return None;
         }
-        Some(self.insert_claim(checkout_id, ClaimOp::InboundPull { path }))
+        Some(EphemeralClaimId(
+            self.insert_claim(checkout_id, ClaimOp::InboundPull { path }),
+        ))
     }
 
     pub(super) fn remove_inbound_pull(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {
@@ -2410,14 +2564,23 @@ impl OperationRegistry {
         else {
             return false;
         };
-        self.release(claim_id).is_some()
+        self.release_raw_ephemeral(claim_id).is_some()
     }
 
-    /// Atomically validate and consume a single transfer-bearing operation from
-    /// an inbound `TransferResult`. Mismatched `(checkout_id, path)`,
-    /// disallowed outcomes (e.g. `Accepted`/`Rejected` on `InboundTransfer` or
-    /// `Rejected` on recovery), or mismatched expected `FileNode` values return
-    /// `None` without mutating any state.
+    /// Atomically validate an inbound `TransferResult` against its registered
+    /// operation.
+    ///
+    /// - Ephemeral operations (`InboundTransfer`, `Announce`, `RecoveryPush`,
+    ///   `RecoveryDelete`) are consumed immediately.
+    /// - Durable operations (`ClaimOp::Delete`, `ClaimOp::Rename`) use
+    ///   two-phase settlement: the claim and `transfer_to_claim` entry remain
+    ///   intact while the caller performs fallible DB/FS work, and are removed
+    ///   (along with the `JournalScheduler` update) only when the caller
+    ///   passes the returned [`DurableSettlementToken`] into
+    ///   [`Self::finish_durable_settlement`].
+    ///
+    /// Mismatched `(checkout_id, path)`, disallowed outcomes, or mismatched
+    /// expected `FileNode` values return `None` without mutating any state.
     pub(super) fn settle_transfer(
         &mut self,
         id: TransferId,
@@ -2440,7 +2603,7 @@ impl OperationRegistry {
                     .pending_bulk
                     .settle_matching(&id, checkout_id, path, outcome)?;
                 debug_assert_eq!(entry.extra, claim_id);
-                let released = self.release(claim_id);
+                let released = self.release_raw_ephemeral(claim_id);
                 debug_assert!(matches!(
                     released,
                     Some(ReleasedWork {
@@ -2453,58 +2616,60 @@ impl OperationRegistry {
                     path: entry.path,
                 })
             }
-            ClaimOp::Delete { .. } => {
-                let (rec_ck, entry_path, op_id, dir_basis, now_empty) = {
-                    let rec = self.claims.get_mut(&claim_id).expect("checked");
-                    let ClaimOp::Delete { remaining, .. } = &mut rec.op else {
-                        unreachable!("checked Delete");
-                    };
-                    let (entry_path, op_id, dir_basis) = remaining.remove(&id).expect("checked");
-                    (
-                        rec.checkout_id.clone(),
-                        entry_path,
-                        op_id,
-                        dir_basis,
-                        remaining.is_empty(),
-                    )
-                };
-                self.transfer_to_claim.remove(&id);
-                if now_empty {
-                    // Ownership of the final durable delete op transfers via
-                    // `SettledOperation::Delete` to `Slave::on_transfer_outcome`.
-                    self.remove_claim_raw(claim_id);
-                }
+            ClaimOp::Delete { remaining, .. } => {
+                let (entry_path, op_id, dir_basis) = remaining.get(&id).expect("checked").clone();
+                let rec_ck = rec.checkout_id.clone();
+                let token = DurableSettlementToken::new(
+                    claim_id,
+                    id,
+                    rec_ck.clone(),
+                    op_id,
+                    DurableTokenKind::Delete,
+                );
                 Some(SettledOperation::Delete {
+                    token,
                     checkout_id: rec_ck,
                     path: entry_path,
                     op_id,
                     dir_basis,
                 })
             }
+            ClaimOp::Rename {
+                op_id,
+                from,
+                to,
+                from_dir,
+                ..
+            } => {
+                let rec_ck = rec.checkout_id.clone();
+                let op_id = *op_id;
+                let from = from.clone();
+                let to = to.clone();
+                let from_dir = from_dir.clone();
+                let token = DurableSettlementToken::new(
+                    claim_id,
+                    id,
+                    rec_ck.clone(),
+                    op_id,
+                    DurableTokenKind::Rename,
+                );
+                Some(SettledOperation::Rename {
+                    token,
+                    checkout_id: rec_ck,
+                    op_id,
+                    from,
+                    to,
+                    from_dir,
+                })
+            }
             ClaimOp::Announce { .. }
-            | ClaimOp::Rename { .. }
             | ClaimOp::RecoveryPush { .. }
             | ClaimOp::RecoveryDelete { .. } => {
-                // Ownership of `ClaimOp::Rename` transfers via
-                // `SettledOperation::Rename` to `Slave::on_transfer_outcome`.
-                let released = self.remove_claim_raw(claim_id)?;
+                let released = self.release_raw_ephemeral(claim_id)?;
                 match released.op {
                     ClaimOp::Announce { path, .. } => Some(SettledOperation::Announce {
                         checkout_id: released.checkout_id,
                         path,
-                    }),
-                    ClaimOp::Rename {
-                        op_id,
-                        from,
-                        to,
-                        from_dir,
-                        ..
-                    } => Some(SettledOperation::Rename {
-                        checkout_id: released.checkout_id,
-                        op_id,
-                        from,
-                        to,
-                        from_dir,
                     }),
                     ClaimOp::RecoveryPush { epoch_id, path, .. } => {
                         Some(SettledOperation::RecoveryPush {
@@ -2530,6 +2695,57 @@ impl OperationRegistry {
                 unreachable!("non-transfer ClaimOp never accepts_result")
             }
         }
+    }
+
+    /// Phase 2 of durable transfer settlement: removes `token.transfer_id`
+    /// from `transfer_to_claim` and its owning `ClaimOp::Delete` /
+    /// `ClaimOp::Rename` (removing the claim when empty or on `Rename`, and
+    /// gracefully no-oping if the claim was already cleared by `clear_session`
+    /// or `drop_checkout`), and applies `disposition` to `(checkout_id, op_id)`
+    /// in `JournalScheduler`.
+    pub(super) fn finish_durable_settlement(
+        &mut self,
+        mut token: DurableSettlementToken,
+        disposition: ReleaseDisposition,
+    ) {
+        token.consumed = true;
+        let claim_id = token.claim_id;
+        let transfer_id = token.transfer_id;
+        let checkout_id = token.checkout_id.clone();
+        let op_id = token.op_id;
+        let kind = token.kind;
+
+        let still_owned = self.transfer_to_claim.get(&transfer_id) == Some(&claim_id)
+            && self.claims.contains_key(&claim_id);
+        if !still_owned {
+            return;
+        }
+
+        match kind {
+            DurableTokenKind::Delete => {
+                let now_empty = if let Some(rec) = self.claims.get_mut(&claim_id) {
+                    if let ClaimOp::Delete { remaining, .. } = &mut rec.op {
+                        remaining.remove(&transfer_id);
+                        remaining.is_empty()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if self.transfer_to_claim.get(&transfer_id) == Some(&claim_id) {
+                    self.transfer_to_claim.remove(&transfer_id);
+                }
+                if now_empty {
+                    self.remove_claim_raw(claim_id);
+                }
+            }
+            DurableTokenKind::Rename => {
+                self.remove_claim_raw(claim_id);
+            }
+        }
+
+        self.apply_op_disposition(&checkout_id, op_id, &disposition);
     }
 
     pub(super) fn abort_outbound_fulfill(
@@ -2565,7 +2781,7 @@ impl OperationRegistry {
         });
         match kind {
             Some(aborted) => {
-                self.release(claim_id);
+                self.release_raw_ephemeral(claim_id);
                 aborted
             }
             None => AbortedFulfill::None,
@@ -2611,7 +2827,7 @@ impl OperationRegistry {
                 })
                 .collect();
             for id in ids {
-                self.release_claim(id, ReleaseDisposition::Requeue);
+                self.release_raw_with_disposition(id, ReleaseDisposition::Requeue);
             }
         }
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
@@ -2640,7 +2856,7 @@ impl OperationRegistry {
                 })
                 .collect();
             for id in ids {
-                self.release_claim(id, ReleaseDisposition::Requeue);
+                self.release_raw_with_disposition(id, ReleaseDisposition::Requeue);
             }
         }
         if !self.dirty.is_empty() {
@@ -2662,7 +2878,7 @@ impl OperationRegistry {
                 .filter_map(|(&id, rec)| (rec.checkout_id == checkout_id).then_some(id))
                 .collect();
             for id in ids {
-                self.release_claim(id, ReleaseDisposition::Superseded);
+                self.release_raw_with_disposition(id, ReleaseDisposition::Superseded);
             }
         }
         self.completed_inbound.clear_checkout(&(), checkout_id);
@@ -2974,12 +3190,12 @@ mod tests {
             (ann_id, "src", p("/src/a.txt"), TransferOutcome::Accepted(Some(wrong))),
         ] {
             reg.assert_invariants();
-            assert_eq!(reg.settle_transfer(tid, ck, &path, &outcome), None);
+            assert!(reg.settle_transfer(tid, ck, &path, &outcome).is_none());
             reg.assert_invariants();
             assert!(reg.contains_transfer(ann_id));
             assert!(reg.is_blocked("src", &p("/src/a.txt"), LockKind::Point));
         }
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 ann_id,
                 "src",
@@ -2987,10 +3203,10 @@ mod tests {
                 &TransferOutcome::Accepted(Some(expected)),
             ),
             Some(SettledOperation::Announce {
-                checkout_id: "src".into(),
-                path: p("/src/a.txt"),
-            })
-        );
+                checkout_id,
+                path,
+            }) if checkout_id == "src" && path == p("/src/a.txt")
+        ));
         assert!(reg.is_empty());
         reg.assert_invariants();
 
@@ -3008,13 +3224,13 @@ mod tests {
                 meta.content_hash(),
                 expected,
             );
-            assert_eq!(
+            assert!(matches!(
                 reg.settle_transfer(tid, "src", &p("/src/a.txt"), &outcome),
                 Some(SettledOperation::Announce {
-                    checkout_id: "src".into(),
-                    path: p("/src/a.txt"),
-                })
-            );
+                    checkout_id,
+                    path,
+                }) if checkout_id == "src" && path == p("/src/a.txt")
+            ));
             assert!(reg.is_empty());
             reg.assert_invariants();
         }
@@ -3042,38 +3258,57 @@ mod tests {
             (del_child, "src", p("/src/d/child"), TransferOutcome::Accepted(Some(wrong))),
         ] {
             reg.assert_invariants();
-            assert_eq!(reg.settle_transfer(tid, ck, &path, &outcome), None);
+            assert!(reg.settle_transfer(tid, ck, &path, &outcome).is_none());
             reg.assert_invariants();
             assert!(reg.contains_transfer(del_child));
             assert!(reg.contains_transfer(del_dir));
             assert!(reg.is_blocked("src", &p("/src/d/new"), LockKind::Point));
         }
-        assert_eq!(
-            reg.settle_transfer(del_child, "src", &p("/src/d/child"), &TransferOutcome::Accepted(None)),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d/child"),
-                op_id: op_del_child,
-                dir_basis: None,
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_child,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(
+            del_child,
+            "src",
+            &p("/src/d/child"),
+            &TransferOutcome::Accepted(None),
+        )
+        else {
+            panic!("expected SettledOperation::Delete for del_child");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d/child"));
+        assert_eq!(op_id, op_del_child);
+        assert_eq!(dir_basis, None);
+        // Two-phase: transfer stays active until finish_durable_settlement.
+        assert!(reg.contains_transfer(del_child));
+        reg.finish_durable_settlement(tok_child, ReleaseDisposition::Settled);
         reg.assert_invariants();
         assert!(!reg.contains_transfer(del_child));
         assert!(reg.contains_transfer(del_dir));
-        assert_eq!(
-            reg.settle_transfer(del_dir, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(wrong))),
-            None
+        assert!(
+            reg.settle_transfer(del_dir, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(wrong)))
+                .is_none()
         );
         reg.assert_invariants();
-        assert_eq!(
-            reg.settle_transfer(del_dir, "src", &p("/src/d"), &TransferOutcome::Accepted(None)),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d"),
-                op_id: op_del_dir,
-                dir_basis: None,
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_dir,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(del_dir, "src", &p("/src/d"), &TransferOutcome::Accepted(None))
+        else {
+            panic!("expected SettledOperation::Delete for del_dir");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d"));
+        assert_eq!(op_id, op_del_dir);
+        assert_eq!(dir_basis, None);
+        reg.finish_durable_settlement(tok_dir, ReleaseDisposition::Settled);
         assert!(reg.is_empty());
         reg.assert_invariants();
 
@@ -3086,15 +3321,21 @@ mod tests {
                 p("/src/d"),
                 HashMap::from([(tid, (p("/src/d"), op_del_dir, None))]),
             );
-            assert_eq!(
-                reg.settle_transfer(tid, "src", &p("/src/d"), &outcome),
-                Some(SettledOperation::Delete {
-                    checkout_id: "src".into(),
-                    path: p("/src/d"),
-                    op_id: op_del_dir,
-                    dir_basis: None,
-                })
-            );
+            let Some(SettledOperation::Delete {
+                token,
+                checkout_id,
+                path,
+                op_id,
+                dir_basis,
+            }) = reg.settle_transfer(tid, "src", &p("/src/d"), &outcome)
+            else {
+                panic!("expected SettledOperation::Delete");
+            };
+            assert_eq!(checkout_id, "src");
+            assert_eq!(path, p("/src/d"));
+            assert_eq!(op_id, op_del_dir);
+            assert_eq!(dir_basis, None);
+            reg.finish_durable_settlement(token, ReleaseDisposition::Settled);
             assert!(reg.is_empty());
             reg.assert_invariants();
         }
@@ -3123,28 +3364,35 @@ mod tests {
             ("src", p("/src/to"), TransferOutcome::Accepted(Some(wrong))),
         ] {
             reg.assert_invariants();
-            assert_eq!(reg.settle_transfer(ren_id, ck, &path, &outcome), None);
+            assert!(reg.settle_transfer(ren_id, ck, &path, &outcome).is_none());
             reg.assert_invariants();
             assert!(reg.contains_transfer(ren_id));
             assert_eq!(reg.rename_count(), 1);
             assert!(reg.is_blocked("src", &p("/src/from"), LockKind::Point));
             assert!(reg.is_blocked("src", &p("/src/to"), LockKind::Point));
         }
-        assert_eq!(
-            reg.settle_transfer(
-                ren_id,
-                "src",
-                &p("/src/to"),
-                &TransferOutcome::Accepted(Some(expected)),
-            ),
-            Some(SettledOperation::Rename {
-                checkout_id: "src".into(),
-                op_id: op_ren,
-                from: p("/src/from"),
-                to: p("/src/to"),
-                from_dir: None,
-            })
-        );
+        let Some(SettledOperation::Rename {
+            token,
+            checkout_id,
+            op_id,
+            from,
+            to,
+            from_dir,
+        }) = reg.settle_transfer(
+            ren_id,
+            "src",
+            &p("/src/to"),
+            &TransferOutcome::Accepted(Some(expected)),
+        )
+        else {
+            panic!("expected SettledOperation::Rename");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(op_id, op_ren);
+        assert_eq!(from, p("/src/from"));
+        assert_eq!(to, p("/src/to"));
+        assert_eq!(from_dir, None);
+        reg.finish_durable_settlement(token, ReleaseDisposition::Settled);
         assert!(reg.is_empty());
         reg.assert_invariants();
 
@@ -3163,16 +3411,23 @@ mod tests {
                 expected,
                 None,
             );
-            assert_eq!(
-                reg.settle_transfer(tid, "src", &path, &outcome),
-                Some(SettledOperation::Rename {
-                    checkout_id: "src".into(),
-                    op_id: op_ren,
-                    from: p("/src/from"),
-                    to: p("/src/to"),
-                    from_dir: None,
-                })
-            );
+            let Some(SettledOperation::Rename {
+                token,
+                checkout_id,
+                op_id,
+                from,
+                to,
+                from_dir,
+            }) = reg.settle_transfer(tid, "src", &path, &outcome)
+            else {
+                panic!("expected SettledOperation::Rename");
+            };
+            assert_eq!(checkout_id, "src");
+            assert_eq!(op_id, op_ren);
+            assert_eq!(from, p("/src/from"));
+            assert_eq!(to, p("/src/to"));
+            assert_eq!(from_dir, None);
+            reg.finish_durable_settlement(token, ReleaseDisposition::Settled);
             assert!(reg.is_empty());
             reg.assert_invariants();
         }
@@ -3190,12 +3445,12 @@ mod tests {
             ("src", p("/src/rp.txt"), TransferOutcome::Rejected(Some(meta.clone()))),
         ] {
             reg.assert_invariants();
-            assert_eq!(reg.settle_transfer(rp_id, ck, &path, &outcome), None);
+            assert!(reg.settle_transfer(rp_id, ck, &path, &outcome).is_none());
             reg.assert_invariants();
             assert!(reg.contains_transfer(rp_id));
             assert_eq!(reg.pending_recovery_count("src"), 1);
         }
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 rp_id,
                 "src",
@@ -3203,17 +3458,17 @@ mod tests {
                 &TransferOutcome::Accepted(Some(expected)),
             ),
             Some(SettledOperation::RecoveryPush {
-                checkout_id: "src".into(),
-                epoch_id: ep,
-                path: p("/src/rp.txt"),
-            })
-        );
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "src" && epoch_id == ep && path == p("/src/rp.txt")
+        ));
         assert!(reg.is_empty());
         reg.assert_invariants();
 
         let rp_fail_id = TransferId(31);
         reg.record_recovery_push(rp_fail_id, "src", ep, p("/src/rp.txt"), expected);
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 rp_fail_id,
                 "src",
@@ -3221,11 +3476,11 @@ mod tests {
                 &TransferOutcome::Failed(TransferFailure::MissingHash),
             ),
             Some(SettledOperation::RecoveryPush {
-                checkout_id: "src".into(),
-                epoch_id: ep,
-                path: p("/src/rp.txt"),
-            })
-        );
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "src" && epoch_id == ep && path == p("/src/rp.txt")
+        ));
         assert!(reg.is_empty());
         reg.assert_invariants();
 
@@ -3242,7 +3497,7 @@ mod tests {
             ("src", p("/src/rd.txt"), TransferOutcome::Rejected(Some(meta.clone()))),
         ] {
             reg.assert_invariants();
-            assert_eq!(reg.settle_transfer(rd_id, ck, &path, &outcome), None);
+            assert!(reg.settle_transfer(rd_id, ck, &path, &outcome).is_none());
             reg.assert_invariants();
             assert!(reg.contains_transfer(rd_id));
             assert_eq!(reg.pending_recovery_count("src"), 1);
@@ -3253,20 +3508,20 @@ mod tests {
             AbortedFulfill::None
         );
         reg.assert_invariants();
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(rd_id, "src", &p("/src/rd.txt"), &TransferOutcome::Accepted(None)),
             Some(SettledOperation::RecoveryDelete {
-                checkout_id: "src".into(),
-                epoch_id: ep,
-                path: p("/src/rd.txt"),
-            })
-        );
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "src" && epoch_id == ep && path == p("/src/rd.txt")
+        ));
         assert!(reg.is_empty());
         reg.assert_invariants();
 
         let rd_fail_id = TransferId(41);
         reg.record_recovery_delete(rd_fail_id, "src", ep, p("/src/rd.txt"));
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 rd_fail_id,
                 "src",
@@ -3274,11 +3529,11 @@ mod tests {
                 &TransferOutcome::Failed(TransferFailure::DirNotEmpty),
             ),
             Some(SettledOperation::RecoveryDelete {
-                checkout_id: "src".into(),
-                epoch_id: ep,
-                path: p("/src/rd.txt"),
-            })
-        );
+                checkout_id,
+                epoch_id,
+                path,
+            }) if checkout_id == "src" && epoch_id == ep && path == p("/src/rd.txt")
+        ));
         assert!(reg.is_empty());
         reg.assert_invariants();
 
@@ -3301,13 +3556,13 @@ mod tests {
             ("src", p("/src/in.txt"), TransferOutcome::Rejected(Some(meta.clone()))),
         ] {
             reg.assert_invariants();
-            assert_eq!(reg.settle_transfer(in_id, ck, &path, &outcome), None);
+            assert!(reg.settle_transfer(in_id, ck, &path, &outcome).is_none());
             reg.assert_invariants();
             assert!(reg.contains_transfer(in_id));
             assert_eq!(reg.pending_inbound_count(), 1);
             assert!(reg.is_blocked("src", &p("/src/in.txt"), LockKind::Point));
         }
-        assert_eq!(
+        assert!(matches!(
             reg.settle_transfer(
                 in_id,
                 "src",
@@ -3315,10 +3570,10 @@ mod tests {
                 &TransferOutcome::Failed(TransferFailure::MissingHash),
             ),
             Some(SettledOperation::Inbound {
-                checkout_id: "src".into(),
-                path: p("/src/in.txt"),
-            })
-        );
+                checkout_id,
+                path,
+            }) if checkout_id == "src" && path == p("/src/in.txt")
+        ));
         assert!(reg.is_empty());
         reg.assert_invariants();
     }
@@ -3441,20 +3696,26 @@ mod tests {
 
         // Settle child `TransferId(10)` (rejected on Master) while parent `TransferId(11)`
         // stays in-flight on the same covering `ClaimOp::Delete`.
-        assert_eq!(
-            reg.settle_transfer(
-                TransferId(10),
-                "src",
-                &p("/src/d/sub"),
-                &TransferOutcome::Rejected(None),
-            ),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d/sub"),
-                op_id: sub_op,
-                dir_basis: Some(basis.clone()),
-            })
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_10,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(
+            TransferId(10),
+            "src",
+            &p("/src/d/sub"),
+            &TransferOutcome::Rejected(None),
+        )
+        else {
+            panic!("expected SettledOperation::Delete");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d/sub"));
+        assert_eq!(op_id, sub_op);
+        assert_eq!(dir_basis, Some(basis.clone()));
+        reg.finish_durable_settlement(tok_10, ReleaseDisposition::Settled);
 
         // Attach a directory-delete retry `TransferId(12)` onto the covering claim.
         let retry_basis = DirCasBasis {
@@ -3473,6 +3734,9 @@ mod tests {
             ClaimHandle::DeleteRetryTransfer {
                 claim_id,
                 transfer_id: TransferId(12),
+                path: p("/src/d/sub"),
+                op_id: retry_op,
+                dir_basis: Some(retry_basis.clone()),
             }
         );
         reg.assert_invariants();
@@ -3490,35 +3754,40 @@ mod tests {
         ));
         reg.assert_invariants();
         assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/child")));
-        assert_eq!(
+        assert!(
             reg.settle_transfer(
                 TransferId(12),
                 "src",
                 &p("/src/d/sub"),
                 &TransferOutcome::Accepted(None),
-            ),
-            None,
+            )
+            .is_none(),
             "rolled-back retry transfer must no longer settle"
         );
-        assert_eq!(
-            reg.settle_transfer(
-                TransferId(11),
-                "src",
-                &p("/src/d"),
-                &TransferOutcome::Accepted(None),
-            ),
-            Some(SettledOperation::Delete {
-                checkout_id: "src".into(),
-                path: p("/src/d"),
-                op_id: root_op,
-                dir_basis: Some(basis),
-            }),
-            "sibling transfer on the covering Delete claim must remain settleable"
-        );
+        let Some(SettledOperation::Delete {
+            token: tok_11,
+            checkout_id,
+            path,
+            op_id,
+            dir_basis,
+        }) = reg.settle_transfer(
+            TransferId(11),
+            "src",
+            &p("/src/d"),
+            &TransferOutcome::Accepted(None),
+        )
+        else {
+            panic!("sibling transfer on the covering Delete claim must remain settleable");
+        };
+        assert_eq!(checkout_id, "src");
+        assert_eq!(path, p("/src/d"));
+        assert_eq!(op_id, root_op);
+        assert_eq!(dir_basis, Some(basis));
+        reg.finish_durable_settlement(tok_11, ReleaseDisposition::Settled);
         assert!(reg.is_empty());
         reg.assert_invariants();
 
-        // Rolling back a standalone `ClaimHandle::Full` retry releases the whole claim.
+        // Rolling back a standalone `ClaimHandle::Durable` retry releases the whole claim.
         let standalone = reg.record_delete_dir_retry(
             TransferId(13),
             "src",
@@ -3526,7 +3795,7 @@ mod tests {
             retry_op,
             retry_basis,
         );
-        assert!(matches!(standalone, ClaimHandle::Full(_)));
+        assert!(matches!(standalone, ClaimHandle::Durable(_)));
         assert!(reg.rollback_claim_handle(standalone).is_some());
         assert!(reg.is_empty());
         reg.assert_invariants();
@@ -3764,12 +4033,12 @@ mod tests {
         // Additional overlapping claim on same path (e.g. Hashing or InboundPull) -> blocked!
         let hash_a = reg.record_hashing("src", p("/src/a")).unwrap();
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
-        reg.release(hash_a);
+        reg.release_ephemeral(hash_a);
         assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
 
         let pull_a = reg.insert_inbound_pull("src", p("/src/a")).unwrap();
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
-        reg.release(pull_a);
+        reg.release_ephemeral(pull_a);
         assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
 
         // Ancestor subtree claim (Delete or Rename) -> blocked!
@@ -3781,7 +4050,7 @@ mod tests {
             )
             .unwrap();
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
-        reg.release_claim(del_root, ReleaseDisposition::Settled);
+        reg.release_durable(del_root, ReleaseDisposition::Settled);
         assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
 
         let ren = reg.record_rename(
@@ -3794,13 +4063,13 @@ mod tests {
             None,
         );
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
-        reg.release_claim(ren, ReleaseDisposition::Settled);
+        reg.release_durable(ren, ReleaseDisposition::Settled);
         assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
 
         // Descendant claim under file path -> blocked!
         let desc_hash = reg.record_hashing("src", p("/src/a/child")).unwrap();
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
-        reg.release(desc_hash);
+        reg.release_ephemeral(desc_hash);
         assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
 
         // Queued rename hint overlapping path -> blocked!
@@ -3813,7 +4082,7 @@ mod tests {
         reg.push_rename_hint(RenameHint::new("src", p("/src"), p("/moved")));
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
         reg.rename_hints.clear();
-        reg.release(ann_a);
+        reg.release_ephemeral(ann_a);
 
         // Exact matching Dir announce (Point lock): allowed even when a child has a lock,
         // blocked when an ancestor has a Subtree lock or same path has another lock.
@@ -3835,9 +4104,9 @@ mod tests {
         // Staged Point lock on /src/d itself -> blocked.
         let staged_dir = reg.record_staged_subtree("src", p("/src/d"));
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/d"), EntryKind::Dir, n1));
-        reg.release(staged_dir);
-        reg.release(child_hash);
-        reg.release(ann_dir);
+        reg.release_ephemeral(staged_dir);
+        reg.release_ephemeral(child_hash);
+        reg.release_ephemeral(ann_dir);
         reg.assert_invariants();
     }
 
@@ -4120,7 +4389,7 @@ mod tests {
         assert!(reg.contains_transfer(TransferId(106)));
         reg.assert_invariants();
 
-        // 4. Explicit `release_claim` covers all 6 ReleaseDisposition variants.
+        // 4. Explicit `release_durable` covers all 6 ReleaseDisposition variants.
         let op_sub = OperationId::legacy([0xE1; 16]).unwrap();
         let op_rec = OperationId::legacy([0xE2; 16]).unwrap();
         let op_def = OperationId::legacy([0xE3; 16]).unwrap();
@@ -4133,7 +4402,7 @@ mod tests {
                 HashMap::from([(TransferId(201), (p("/docs/s"), op_sub, None))]),
             )
             .unwrap();
-        reg.release_claim(cid_sub, ReleaseDisposition::AwaitSubscription);
+        reg.release_durable(cid_sub, ReleaseDisposition::AwaitSubscription);
         assert_eq!(
             reg.journal_dispatch_state("docs", op_sub),
             JournalDispatchState::AwaitingSubscription
@@ -4146,7 +4415,7 @@ mod tests {
                 HashMap::from([(TransferId(202), (p("/docs/r"), op_rec, None))]),
             )
             .unwrap();
-        reg.release_claim(
+        reg.release_durable(
             cid_rec,
             ReleaseDisposition::AwaitRecovery(RecoveryDependency::Entry(p("/docs/r"))),
         );
@@ -4164,7 +4433,7 @@ mod tests {
                 HashMap::from([(TransferId(203), (p("/docs/d"), op_def, None))]),
             )
             .unwrap();
-        reg.release_claim(cid_def, ReleaseDisposition::DeferForReconciliation);
+        reg.release_durable(cid_def, ReleaseDisposition::DeferForReconciliation);
         assert_eq!(
             reg.journal_dispatch_state("docs", op_def),
             JournalDispatchState::Deferred { attempted_in: 0 }
@@ -4178,9 +4447,145 @@ mod tests {
                 HashMap::from([(TransferId(204), (p("/docs/done"), op_set, None))]),
             )
             .unwrap();
-        reg.release_claim(cid_set, ReleaseDisposition::Settled);
+        reg.release_durable(cid_set, ReleaseDisposition::Settled);
         assert!(reg.ready_journal_ops("docs").is_none());
         assert!(reg.is_journal_op_ready("docs", op_set));
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn two_phase_durable_settlement_retains_claim_until_finished_and_requeues_on_error() {
+        let mut reg = OperationRegistry::new();
+        let node = FileNode::from_bytes([0x66; 32]);
+        let op_del = OperationId::legacy([0xF1; 16]).unwrap();
+        let op_ren = OperationId::legacy([0xF2; 16]).unwrap();
+
+        // 1. Delete: settle_transfer retains claim + transfer_to_claim until finish_durable_settlement;
+        //    finishing with Requeue removes the claim AND places op_id into JournalScheduler.ready_queue.
+        reg.record_delete(
+            "src",
+            p("/src/f.txt"),
+            HashMap::from([(TransferId(301), (p("/src/f.txt"), op_del, None))]),
+        );
+        let Some(SettledOperation::Delete { token, op_id, .. }) = reg.settle_transfer(
+            TransferId(301),
+            "src",
+            &p("/src/f.txt"),
+            &TransferOutcome::Accepted(None),
+        ) else {
+            panic!("expected SettledOperation::Delete");
+        };
+        assert_eq!(op_id, op_del);
+        assert!(
+            reg.contains_transfer(TransferId(301)),
+            "two-phase settle_transfer must retain transfer_to_claim until finish_durable_settlement"
+        );
+        assert!(
+            reg.is_blocked("src", &p("/src/f.txt"), LockKind::Point),
+            "two-phase settle_transfer must retain Delete claim locks until finish_durable_settlement"
+        );
+        assert!(reg.ready_journal_ops("src").is_none());
+        reg.assert_invariants();
+
+        reg.finish_durable_settlement(token, ReleaseDisposition::Requeue);
+        assert!(!reg.contains_transfer(TransferId(301)));
+        assert!(!reg.is_blocked("src", &p("/src/f.txt"), LockKind::Point));
+        assert!(reg.is_empty());
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op_del])),
+            "Requeue disposition must enqueue op_id into JournalScheduler.ready_queue"
+        );
+        reg.assert_invariants();
+
+        // 2. Rename: same two-phase retention and Requeue semantics.
+        reg.clear_ready_journal_ops("src");
+        reg.record_rename(
+            TransferId(302),
+            op_ren,
+            "src",
+            p("/src/a"),
+            p("/src/b"),
+            node,
+            None,
+        );
+        let Some(SettledOperation::Rename { token, op_id, .. }) = reg.settle_transfer(
+            TransferId(302),
+            "src",
+            &p("/src/b"),
+            &TransferOutcome::Accepted(Some(node)),
+        ) else {
+            panic!("expected SettledOperation::Rename");
+        };
+        assert_eq!(op_id, op_ren);
+        assert!(reg.contains_transfer(TransferId(302)));
+        assert_eq!(reg.rename_count(), 1);
+        assert!(reg.is_blocked("src", &p("/src/a"), LockKind::Point));
+        assert!(reg.is_blocked("src", &p("/src/b"), LockKind::Point));
+        reg.assert_invariants();
+
+        reg.finish_durable_settlement(token, ReleaseDisposition::Requeue);
+        assert!(!reg.contains_transfer(TransferId(302)));
+        assert_eq!(reg.rename_count(), 0);
+        assert!(reg.is_empty());
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op_ren])));
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn batched_delete_two_phase_settlement_keeps_sibling_transfer_active_until_last_finishes() {
+        let mut reg = OperationRegistry::new();
+        let op1 = OperationId::legacy([0xF3; 16]).unwrap();
+        let op2 = OperationId::legacy([0xF4; 16]).unwrap();
+
+        reg.record_delete(
+            "src",
+            p("/src/dir"),
+            HashMap::from([
+                (TransferId(401), (p("/src/dir/child"), op1, None)),
+                (TransferId(402), (p("/src/dir"), op2, None)),
+            ]),
+        );
+        reg.assert_invariants();
+
+        // Phase 1 + 2 for transfer 1 (Settled): removes ONLY transfer 1, keeps claim & transfer 2 active.
+        let Some(SettledOperation::Delete { token: tok1, .. }) = reg.settle_transfer(
+            TransferId(401),
+            "src",
+            &p("/src/dir/child"),
+            &TransferOutcome::Accepted(None),
+        ) else {
+            panic!("expected Delete for transfer 1");
+        };
+        assert!(reg.contains_transfer(TransferId(401)));
+        assert!(reg.contains_transfer(TransferId(402)));
+        reg.finish_durable_settlement(tok1, ReleaseDisposition::Settled);
+        assert!(!reg.contains_transfer(TransferId(401)));
+        assert!(
+            reg.contains_transfer(TransferId(402)),
+            "sibling transfer 2 must remain active"
+        );
+        assert!(
+            reg.is_blocked("src", &p("/src/dir/other"), LockKind::Point),
+            "covering Delete claim must remain locked while transfer 2 is active"
+        );
+        assert!(reg.ready_journal_ops("src").is_none());
+        reg.assert_invariants();
+
+        // Phase 1 + 2 for transfer 2 (Requeue): removes claim AND requeues ONLY op2.
+        let Some(SettledOperation::Delete { token: tok2, .. }) = reg.settle_transfer(
+            TransferId(402),
+            "src",
+            &p("/src/dir"),
+            &TransferOutcome::Accepted(None),
+        ) else {
+            panic!("expected Delete for transfer 2");
+        };
+        assert!(reg.contains_transfer(TransferId(402)));
+        reg.finish_durable_settlement(tok2, ReleaseDisposition::Requeue);
+        assert!(reg.is_empty());
+        assert!(!reg.is_blocked("src", &p("/src/dir"), LockKind::Point));
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op2])));
         reg.assert_invariants();
     }
 }

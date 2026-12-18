@@ -97,6 +97,24 @@ impl Slave {
             .expect("front checked")
             .checkout_id
             .clone();
+        let root_check = {
+            let ck = self.checkout(&front_id)?;
+            let walk = self.crawl.front_rescan().expect("front checked");
+            if !walk.root_handle.same_root(&ck.root_handle) {
+                Err(SlaveError::Io {
+                    path: ck.local.clone(),
+                    source: io::Error::other("rescan walk root handle detached from checkout"),
+                })
+            } else {
+                ck.root_handle
+                    .verify_live_root()
+                    .map_err(SlaveError::io(&ck.local))
+            }
+        };
+        if let Err(err) = root_check {
+            self.abort_rescan(&front_id);
+            return Err(err);
+        }
         let mut batch = PlannedBatch::default();
         let mut first_err: Option<SlaveError> = None;
         for stated in done {
@@ -760,11 +778,33 @@ impl Slave {
         budget: usize,
         batch: &mut PlannedBatch,
     ) -> Result<(), SlaveError> {
-        let Some(walk) = self.crawl.front_rescan_mut() else {
+        let Some(checkout_id) = self
+            .crawl
+            .front_rescan()
+            .map(|walk| walk.checkout_id.clone())
+        else {
             return Ok(());
         };
+        let root_check = {
+            let ck = self.checkout(&checkout_id)?;
+            let walk = self.crawl.front_rescan().expect("front checked");
+            if !walk.root_handle.same_root(&ck.root_handle) {
+                Err(SlaveError::Io {
+                    path: ck.local.clone(),
+                    source: io::Error::other("rescan walk root handle detached from checkout"),
+                })
+            } else {
+                ck.root_handle
+                    .verify_live_root()
+                    .map_err(SlaveError::io(&ck.local))
+            }
+        };
+        if let Err(err) = root_check {
+            self.abort_rescan(&checkout_id);
+            return Err(err);
+        }
+        let walk = self.crawl.front_rescan_mut().expect("front checked");
         let ck = walk.ck.clone();
-        let checkout_id = walk.checkout_id.clone();
         let newly = {
             let read_txn = self.store.begin_read().map_err(SlaveError::index)?;
             match walk
@@ -1103,7 +1143,7 @@ impl Slave {
                         .outbound
                         .insert_inbound_pull(checkout_id, child_path.clone())
                     {
-                        batch.push_claim(claim_id);
+                        batch.push_ephemeral_claim(claim_id);
                     }
                     batch
                         .plan
@@ -1203,7 +1243,7 @@ impl Slave {
                                 epoch_id,
                                 child_path.clone(),
                             ) {
-                                batch.push_claim(claim_id);
+                                batch.push_ephemeral_claim(claim_id);
                             }
                             batch.plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id: del_id,
@@ -1221,7 +1261,7 @@ impl Slave {
                             child_path.clone(),
                             file_node(&found),
                         ) {
-                            batch.push_claim(claim_id);
+                            batch.push_ephemeral_claim(claim_id);
                         }
                         let is_dir = found.is_dir();
                         batch.plan.send.push(ProtocolMessage::RecoveryPush {
@@ -1268,7 +1308,7 @@ impl Slave {
                                 epoch_id,
                                 child_path.clone(),
                             ) {
-                                batch.push_claim(claim_id);
+                                batch.push_ephemeral_claim(claim_id);
                             }
                             batch.plan.send.push(ProtocolMessage::RecoveryDelete {
                                 transfer_id,
@@ -1308,7 +1348,7 @@ impl Slave {
                         epoch_id,
                         child_path.clone(),
                     ) {
-                        batch.push_claim(claim_id);
+                        batch.push_ephemeral_claim(claim_id);
                     }
                     batch.plan.send.push(ProtocolMessage::RecoveryDelete {
                         transfer_id,

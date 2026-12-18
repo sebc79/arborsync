@@ -27,6 +27,7 @@ pub struct HashDone {
     pub generation: u64,
     pub outcome: HashOutcome,
     pub snapshot: Option<HashSnapshot>,
+    pub root_identity: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -79,6 +80,10 @@ impl HashNeed {
     }
 
     pub fn run(self) -> HashDone {
+        let root_identity = Some((
+            self.target.root_handle().dev(),
+            self.target.root_handle().ino(),
+        ));
         let (outcome, snapshot) = match self.target.collect_for_hash() {
             Ok((meta::Collected::Present(meta), snapshot)) => (HashOutcome::File(meta), snapshot),
             Ok((meta::Collected::Absent, _)) => (HashOutcome::Absent, None),
@@ -94,12 +99,32 @@ impl HashNeed {
             generation: self.generation,
             outcome,
             snapshot,
+            root_identity,
         }
     }
 }
 
 impl HashDone {
     pub(crate) fn verify_at(&self, fs: meta::RootedFs<'_>, path: &CanonicalPath) -> VerifiedHash {
+        // Validate live root identity unconditionally BEFORE matching
+        // `&self.outcome` so detached or mismatched roots NEVER produce
+        // `Present`, `Absent`, or `Obstructed` (e.g. a spurious Delete).
+        if let Err(err) = fs.ensure_live_root() {
+            return match err {
+                meta::RootedFsError::Io { source, .. } => VerifiedHash::Unresolved {
+                    io_error: Some(source.kind()),
+                },
+                meta::RootedFsError::Path(_) => VerifiedHash::Unresolved { io_error: None },
+            };
+        }
+        if self
+            .root_identity
+            .is_some_and(|(dev, ino)| (dev, ino) != (fs.handle().dev(), fs.handle().ino()))
+        {
+            return VerifiedHash::Unresolved {
+                io_error: Some(io::ErrorKind::Other),
+            };
+        }
         match &self.outcome {
             HashOutcome::File(found) => match &self.snapshot {
                 None => VerifiedHash::Present(found.clone()),
@@ -278,6 +303,7 @@ mod tests {
             generation: 1,
             outcome: HashOutcome::Io(io::ErrorKind::Interrupted),
             snapshot: io_snap,
+            root_identity: Some((handle.dev(), handle.ino())),
         };
         assert_eq!(
             io_done.verify_at(rfs, &io_p),
@@ -303,6 +329,7 @@ mod tests {
             generation: 1,
             outcome: HashOutcome::Io(io::ErrorKind::Other),
             snapshot: None,
+            root_identity: Some((handle.dev(), handle.ino())),
         };
         assert_eq!(
             io_nosnap_done.verify_at(rfs, &io_nosnap_p),
@@ -449,5 +476,64 @@ mod tests {
         assert_eq!(dir_done2.verify_at(rfs, &overlong_p), expected_overlong);
         assert_eq!(absent_done.verify_at(rfs, &overlong_p), expected_overlong);
         assert_eq!(io_done.verify_at(rfs, &overlong_p), expected_overlong);
+    }
+
+    #[test]
+    fn verify_at_rejects_detached_or_mismatched_root_across_all_outcomes() {
+        let p = |raw: &str| CanonicalPath::parse(raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        fs::create_dir(&root_a).unwrap();
+        fs::create_dir(&root_b).unwrap();
+        fs::write(root_a.join("f.txt"), b"hello").unwrap();
+        fs::write(root_a.join("obs"), b"not-a-dir").unwrap();
+
+        let handle_a = meta::RootHandle::open(&root_a).unwrap();
+        let handle_b = meta::RootHandle::open(&root_b).unwrap();
+
+        let file_done = hash_need(&handle_a, &p("/f.txt")).run();
+        let absent_done = hash_need(&handle_a, &p("/missing.txt")).run();
+        let obstructed_done = hash_need(&handle_a, &p("/obs/child")).run();
+        assert!(matches!(file_done.outcome, HashOutcome::File(_)));
+        assert!(matches!(absent_done.outcome, HashOutcome::Absent));
+        assert!(matches!(obstructed_done.outcome, HashOutcome::Obstructed(_)));
+
+        // 1. Mismatched root identity (handle_a work verified against handle_b)
+        //    must return Unresolved for File, Absent, AND Obstructed.
+        let rfs_b = meta::RootedFs::at_handle(&handle_b);
+        for (done, path) in [
+            (&file_done, p("/f.txt")),
+            (&absent_done, p("/missing.txt")),
+            (&obstructed_done, p("/obs/child")),
+        ] {
+            assert_eq!(
+                done.verify_at(rfs_b, &path),
+                VerifiedHash::Unresolved {
+                    io_error: Some(io::ErrorKind::Other),
+                }
+            );
+        }
+
+        // 2. Detached root (root_a renamed away and replaced with a fresh dir):
+        //    even Absent and Obstructed MUST return Unresolved (never Absent/Obstructed).
+        let moved = tmp.path().join("root_a_moved");
+        fs::rename(&root_a, &moved).unwrap();
+        fs::create_dir(&root_a).unwrap();
+        let rfs_a_detached = meta::RootedFs::at_handle(&handle_a);
+        for (done, path) in [
+            (&file_done, p("/f.txt")),
+            (&absent_done, p("/missing.txt")),
+            (&obstructed_done, p("/obs/child")),
+        ] {
+            assert!(
+                matches!(
+                    done.verify_at(rfs_a_detached, &path),
+                    VerifiedHash::Unresolved { io_error: Some(_) }
+                ),
+                "detached root must return Unresolved for {:?}",
+                done.outcome
+            );
+        }
     }
 }
