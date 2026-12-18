@@ -21,7 +21,7 @@ use crate::merkle::file_node;
 use crate::meta::{self, EntryKind, FileMetadata, Observation};
 use crate::path::{
     CanonicalPath, PathError, canonical_to_host, confine_host, conflict_sidecar_path,
-    conflict_sidecar_path_raw, local_paths_overlap, strip_central,
+    conflict_sidecar_path_raw, join_central, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
     CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
@@ -247,6 +247,19 @@ impl<'a> CheckoutFs<'a> {
     pub(super) fn observe(&self, path: &CanonicalPath) -> Result<Observation, SlaveError> {
         let (relative, host) = self.resolve(path)?;
         meta::observe_confined(self.local, &relative).map_err(SlaveError::io(&host))
+    }
+
+    pub(super) fn inspect_target(
+        &self,
+        path: &CanonicalPath,
+    ) -> Result<meta::TargetState, SlaveError> {
+        let (relative, host) = self.resolve(path)?;
+        match meta::inspect_target_confined(self.local, &relative).map_err(SlaveError::io(&host))? {
+            meta::TargetState::Obstructed(rel_anc) => Ok(meta::TargetState::Obstructed(
+                join_central(self.central, rel_anc.as_str())?,
+            )),
+            other => Ok(other),
+        }
     }
 }
 
@@ -1511,21 +1524,19 @@ impl Slave {
         new: FileMetadata,
         fail_on_unreadable: bool,
     ) -> Result<SlaveStep, SlaveError> {
-        let host = self.host_for(checkout_id, &path)?;
-        match fs::symlink_metadata(&host) {
-            Err(err) if meta::is_absent_err(&err) => {
+        match self.checkout_fs(checkout_id)?.inspect_target(&path)? {
+            meta::TargetState::Missing => {
                 self.outbound.clear_dirty_for_path(checkout_id, &path, false);
                 self.apply_new(checkout_id, path, new, SidecarPolicy::IfChangedFrom(None))
             }
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            meta::TargetState::Unreadable => {
                 if fail_on_unreadable {
                     return Err(self.unreadable_err(checkout_id, &path)?);
                 }
                 self.outbound.clear_dirty_for_path(checkout_id, &path, false);
                 self.apply_new(checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
             }
-            Err(err) => Err(SlaveError::io(&host)(err)),
-            Ok(_) => {
+            meta::TargetState::Present(_) => {
                 self.outbound.clear_dirty_for_path(checkout_id, &path, false);
                 self.apply_file_meta_or_new(
                     checkout_id,
@@ -1534,6 +1545,9 @@ impl Slave {
                     SidecarPolicy::AlwaysIfDiffers,
                     fail_on_unreadable,
                 )
+            }
+            meta::TargetState::Obstructed(obstructing_ancestor) => {
+                self.on_obstructed_target(checkout_id, &path, obstructing_ancestor)
             }
         }
     }
@@ -2380,6 +2394,19 @@ impl Slave {
         }
     }
 
+    fn on_obstructed_target(
+        &mut self,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        obstructing_ancestor: CanonicalPath,
+    ) -> Result<SlaveStep, SlaveError> {
+        self.outbound.drop_inbound_at_path(checkout_id, path);
+        self.clear_convergence_cache(checkout_id);
+        self.outbound
+            .mark_dirty(checkout_id, obstructing_ancestor, DirtyMode::FORCED_SUBTREE);
+        Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)))
+    }
+
     fn apply_winner_or_meta(
         &mut self,
         checkout_id: &str,
@@ -2404,6 +2431,11 @@ impl Slave {
                     sidecar_policy,
                 ) {
                     return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
+                }
+                if let meta::TargetState::Obstructed(obstructing_ancestor) =
+                    self.checkout_fs(checkout_id)?.inspect_target(&path)?
+                {
+                    return self.on_obstructed_target(checkout_id, &path, obstructing_ancestor);
                 }
                 match self.apply_meta(checkout_id, &path, &new)? {
                     SyncMetaOutcome::Applied | SyncMetaOutcome::CommitDiverged => {
@@ -2444,9 +2476,10 @@ impl Slave {
         ) {
             return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
         }
-        let host = self.host_for(checkout_id, &path)?;
-        match fs::symlink_metadata(&host) {
-            Ok(md) if md.file_type().is_file() && md.len() == file_meta.size() => {
+        match self.checkout_fs(checkout_id)?.inspect_target(&path)? {
+            meta::TargetState::Present(md)
+                if md.file_type().is_file() && md.len() == file_meta.size() =>
+            {
                 let (local, relative) = self.checkout_target(checkout_id, &path)?;
                 let (job_id, _claim_id, guard) = self.outbound.track_inbound_meta(
                     checkout_id,
@@ -2467,13 +2500,14 @@ impl Slave {
                     also_send: Vec::new(),
                 })
             }
-            Ok(md) => {
+            meta::TargetState::Present(md) => {
                 if fail_on_unreadable {
                     let ft = md.file_type();
                     if !ft.is_file() && !ft.is_dir() && !ft.is_symlink() {
                         return Err(self.unreadable_err(checkout_id, &path)?);
                     }
                     if ft.is_file() {
+                        let host = self.host_for(checkout_id, &path)?;
                         if let Err(err) = meta::open_regular_nofollow(&host) {
                             if err.kind() == io::ErrorKind::PermissionDenied {
                                 return Err(self.unreadable_err(checkout_id, &path)?);
@@ -2483,16 +2517,16 @@ impl Slave {
                 }
                 self.apply_new(checkout_id, path, new, sidecar_policy)
             }
-            Err(err) if meta::is_absent_err(&err) => {
-                self.apply_new(checkout_id, path, new, sidecar_policy)
-            }
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            meta::TargetState::Missing => self.apply_new(checkout_id, path, new, sidecar_policy),
+            meta::TargetState::Unreadable => {
                 if fail_on_unreadable {
                     return Err(self.unreadable_err(checkout_id, &path)?);
                 }
                 self.apply_new(checkout_id, path, new, sidecar_policy)
             }
-            Err(err) => Err(SlaveError::io(&host)(err)),
+            meta::TargetState::Obstructed(obstructing_ancestor) => {
+                self.on_obstructed_target(checkout_id, &path, obstructing_ancestor)
+            }
         }
     }
 
@@ -2503,6 +2537,11 @@ impl Slave {
         new: FileMetadata,
         sidecar_policy: SidecarPolicy,
     ) -> Result<SlaveStep, SlaveError> {
+        if let meta::TargetState::Obstructed(obstructing_ancestor) =
+            self.checkout_fs(checkout_id)?.inspect_target(&path)?
+        {
+            return self.on_obstructed_target(checkout_id, &path, obstructing_ancestor);
+        }
         let previous = self.meta(checkout_id, &path)?;
         match new.kind() {
             EntryKind::Dir => Ok(SlaveStep::Reply(self.finish_apply(

@@ -546,87 +546,114 @@ pub(crate) fn probe_presence(host: &Path) -> io::Result<PathPresence> {
     }
 }
 
-/// Probe whether `relative` exists beneath `root` by validating each parent
-/// component one step at a time via `symlink_metadata`.
-///
-/// If any parent component is absent, returns `PathPresence::Gone`.
-/// If any parent component is not a directory (regular file, symlink,
-/// self-referential symlink loop `d -> d`, FIFO, etc.), stops traversal
-/// immediately and returns `PathPresence::Gone` so intermediate symlinks or
-/// non-directories never produce `ELOOP` or `ENOTDIR`. Only the final
-/// component may be a symlink (including a dangling or self-referential
-/// symlink), which returns `PathPresence::Here`.
-pub(crate) fn probe_presence_confined(
-    root: &Path,
-    relative: &CanonicalPath,
-) -> io::Result<PathPresence> {
-    let rel = relative.as_str().trim_start_matches('/');
-    if rel.is_empty() {
-        return probe_presence(root);
-    }
-    let mut current = root.to_path_buf();
-    let mut parts = rel.split('/').filter(|part| !part.is_empty()).peekable();
-    while let Some(part) = parts.next() {
-        current.push(part);
-        let is_last = parts.peek().is_none();
-        match fs::symlink_metadata(&current) {
-            Ok(md) => {
-                if is_last {
-                    return Ok(PathPresence::Here);
-                }
-                if !md.file_type().is_dir() {
-                    return Ok(PathPresence::Gone);
-                }
-            }
-            Err(err) if is_absent_err(&err) => return Ok(PathPresence::Gone),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(PathPresence::Unreadable);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    probe_presence(root)
+/// Confined classification of a checkout-relative target path obtained by
+/// walking each parent component via `lstat` without following intermediate
+/// symlinks (eliminating `ELOOP` and `ENOTDIR`).
+#[derive(Debug)]
+pub enum TargetState {
+    /// Every parent component is a real directory and the final component
+    /// exists with this `lstat` metadata.
+    Present(fs::Metadata),
+    /// Either the final component or a parent directory does not exist,
+    /// with no non-directory obstruction along the existing prefix.
+    Missing,
+    /// A strict ancestor component exists as a non-directory (regular file,
+    /// symlink, symlink loop, etc.), obstructing traversal at that
+    /// checkout-relative canonical path.
+    Obstructed(CanonicalPath),
+    /// A parent component or the final component returned `PermissionDenied`.
+    Unreadable,
 }
 
-/// Return `true` iff every parent component of `relative` beneath `root` is a
-/// real directory and the final component itself is a real directory (via
-/// `symlink_metadata`, never following symlinks).
+/// Inspect `relative` beneath `root` by walking each parent component via
+/// `symlink_metadata` without following intermediate symlinks (eliminating
+/// `ELOOP` and `ENOTDIR`).
 ///
-/// Any missing, permission-denied, or non-directory component (including
-/// regular files and self-referential symlink loops `d -> d`) returns
-/// `Ok(false)` without ever producing `ELOOP` or `ENOTDIR`.
-pub fn is_live_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<bool> {
+/// If a strict ancestor component exists as a non-directory (regular file,
+/// symlink, self-referential symlink loop `d -> d`, FIFO, etc.), stops
+/// immediately and returns `Ok(TargetState::Obstructed(anc_rel))` where
+/// `anc_rel` is the checkout-relative canonical path of that obstructing
+/// ancestor. Only the final component may be a non-directory (including a
+/// dangling or self-referential symlink), which returns
+/// `Ok(TargetState::Present(md))`.
+pub fn inspect_target_confined(root: &Path, relative: &CanonicalPath) -> io::Result<TargetState> {
     let rel = relative.as_str().trim_start_matches('/');
     if rel.is_empty() {
         return match fs::symlink_metadata(root) {
-            Ok(md) => Ok(md.file_type().is_dir()),
-            Err(err) if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied => {
-                Ok(false)
+            Ok(md) => Ok(TargetState::Present(md)),
+            Err(err) if is_absent_err(&err) => Ok(TargetState::Missing),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(TargetState::Unreadable)
             }
             Err(err) => Err(err),
         };
     }
     let mut current = root.to_path_buf();
+    let mut anc_rel = String::with_capacity(relative.as_str().len());
     let mut parts = rel.split('/').filter(|part| !part.is_empty()).peekable();
     while let Some(part) = parts.next() {
         current.push(part);
+        anc_rel.push('/');
+        anc_rel.push_str(part);
         let is_last = parts.peek().is_none();
         match fs::symlink_metadata(&current) {
             Ok(md) => {
-                if !md.file_type().is_dir() {
-                    return Ok(false);
-                }
                 if is_last {
-                    return Ok(true);
+                    return Ok(TargetState::Present(md));
+                }
+                if !md.file_type().is_dir() {
+                    let obstructed = CanonicalPath::parse(&anc_rel)
+                        .expect("prefix of valid CanonicalPath is canonical");
+                    return Ok(TargetState::Obstructed(obstructed));
                 }
             }
-            Err(err) if is_absent_err(&err) || err.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(false);
+            Err(err) if is_absent_err(&err) => return Ok(TargetState::Missing),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(TargetState::Unreadable);
             }
             Err(err) => return Err(err),
         }
     }
-    Ok(false)
+    match fs::symlink_metadata(root) {
+        Ok(md) => Ok(TargetState::Present(md)),
+        Err(err) if is_absent_err(&err) => Ok(TargetState::Missing),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(TargetState::Unreadable),
+        Err(err) => Err(err),
+    }
+}
+
+/// Probe whether `relative` exists beneath `root` by validating each parent
+/// component one step at a time via [`inspect_target_confined`].
+///
+/// If any parent component is absent or is not a directory (regular file,
+/// symlink, self-referential symlink loop `d -> d`, FIFO, etc.), stops
+/// traversal immediately and returns `PathPresence::Gone` so intermediate
+/// symlinks or non-directories never produce `ELOOP` or `ENOTDIR`. Only the
+/// final component may be a symlink (including a dangling or self-referential
+/// symlink), which returns `PathPresence::Here`.
+pub(crate) fn probe_presence_confined(
+    root: &Path,
+    relative: &CanonicalPath,
+) -> io::Result<PathPresence> {
+    match inspect_target_confined(root, relative)? {
+        TargetState::Present(_) => Ok(PathPresence::Here),
+        TargetState::Missing | TargetState::Obstructed(_) => Ok(PathPresence::Gone),
+        TargetState::Unreadable => Ok(PathPresence::Unreadable),
+    }
+}
+
+/// Return `true` iff every parent component of `relative` beneath `root` is a
+/// real directory and the final component itself is a real directory (via
+/// [`inspect_target_confined`], never following symlinks).
+///
+/// Any missing, permission-denied, or non-directory component (including
+/// regular files and self-referential symlink loops `d -> d`) returns
+/// `Ok(false)` without ever producing `ELOOP` or `ENOTDIR`.
+pub fn is_live_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<bool> {
+    match inspect_target_confined(root, relative)? {
+        TargetState::Present(md) => Ok(md.file_type().is_dir()),
+        TargetState::Missing | TargetState::Obstructed(_) | TargetState::Unreadable => Ok(false),
+    }
 }
 
 /// Fully observe `relative` beneath `root` after validating every parent
@@ -2258,5 +2285,82 @@ mod tests {
             observe_confined(root, &CanonicalPath::parse("/real/missing").unwrap()).unwrap(),
             Observation::Absent
         );
+    }
+
+    #[test]
+    fn inspect_target_confined_reports_obstructed_ancestor_for_symlink_loop_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Self-referential symlink loop `d -> d`:
+        //    `/d` itself is Present(symlink), while descendants report Obstructed("/d") with ZERO ELOOP.
+        std::os::unix::fs::symlink("d", root.join("d")).unwrap();
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/d").unwrap()).unwrap(),
+            TargetState::Present(md) if md.file_type().is_symlink()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/d/x").unwrap()).unwrap(),
+            TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/d").unwrap()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/d/a/b").unwrap()).unwrap(),
+            TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/d").unwrap()
+        ));
+
+        // 2. Regular file `f`:
+        //    `/f` itself is Present(file), while descendants report Obstructed("/f") with ZERO ENOTDIR.
+        fs::write(root.join("f"), b"regular").unwrap();
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/f").unwrap()).unwrap(),
+            TargetState::Present(md) if md.file_type().is_file()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/f/x").unwrap()).unwrap(),
+            TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/f").unwrap()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/f/a/b").unwrap()).unwrap(),
+            TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/f").unwrap()
+        ));
+
+        // 3. Nested symlink and nested regular file under real directory `real`:
+        fs::create_dir_all(root.join("real/sub")).unwrap();
+        fs::write(root.join("real/file"), b"hello").unwrap();
+        std::os::unix::fs::symlink("sub", root.join("real/link")).unwrap();
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::root()).unwrap(),
+            TargetState::Present(md) if md.file_type().is_dir()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/real/sub").unwrap()).unwrap(),
+            TargetState::Present(md) if md.file_type().is_dir()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/real/file").unwrap()).unwrap(),
+            TargetState::Present(md) if md.file_type().is_file()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/real/file/child").unwrap())
+                .unwrap(),
+            TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/real/file").unwrap()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/real/link").unwrap()).unwrap(),
+            TargetState::Present(md) if md.file_type().is_symlink()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/real/link/x").unwrap()).unwrap(),
+            TargetState::Obstructed(anc) if anc == CanonicalPath::parse("/real/link").unwrap()
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/real/missing").unwrap()).unwrap(),
+            TargetState::Missing
+        ));
+        assert!(matches!(
+            inspect_target_confined(root, &CanonicalPath::parse("/missing/deep/path").unwrap())
+                .unwrap(),
+            TargetState::Missing
+        ));
     }
 }
