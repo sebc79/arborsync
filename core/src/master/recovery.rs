@@ -2433,7 +2433,7 @@ fn collect_path_full(
     match meta::inspect_for_hash(host, previous).map_err(MasterError::io(host))? {
         Inspected::Ready(meta) => Ok(Some(meta)),
         Inspected::NeedHash(p) => meta::collect_from_path(&p).map_err(MasterError::io(&p)),
-        Inspected::Absent | Inspected::Skipped => Ok(None),
+        Inspected::Absent | Inspected::Obstructed(_) | Inspected::Skipped => Ok(None),
     }
 }
 

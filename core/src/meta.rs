@@ -1363,48 +1363,25 @@ pub(crate) fn collect_from_path_with_snapshot(
     collect_for_hash(host).map_err(|(err, _)| err)
 }
 
+#[derive(Debug)]
 pub enum Inspected {
     Ready(FileMetadata),
     NeedHash(PathBuf),
     Absent,
+    /// A strict ancestor component exists as a non-directory (regular file,
+    /// symlink, symlink loop, etc.), obstructing traversal at this canonical path.
+    Obstructed(CanonicalPath),
     Skipped,
 }
 
-/// Stat, directory, and symlink. A regular file whose mtime, size, and kind
-/// match `previous` is `Ready` and reuses that content hash. Symlinks and
-/// directories always re-collect (symlink target read is cheap). A file miss
-/// is `NeedHash`.
-pub fn inspect_for_hash(
+fn inspect_metadata_for_hash(
     host: &Path,
-    previous: Option<&FileMetadata>,
-) -> Result<Inspected, io::Error> {
-    inspect_for_hash_forced(host, previous, false).map(|(inspected, _)| inspected)
-}
-
-/// Like [`inspect_for_hash`], with an explicit `force_rehash` flag that
-/// performs at most one `lstat` syscall and returns `(inspected, same_stat_forced)`.
-///
-/// When `force_rehash` is `true` and `host` is a regular file whose `(size, mtime_ns)`
-/// still matches `previous`, returns `(Inspected::NeedHash(_), true)` so callers
-/// know a crash or session reset before hash completion would otherwise allow a
-/// subsequent rescan to reuse `previous`'s stale cached hash unless persisted in
-/// `UNVERIFIED_HASHES`.
-pub(crate) fn inspect_for_hash_forced(
-    host: &Path,
+    md: &fs::Metadata,
     previous: Option<&FileMetadata>,
     force_rehash: bool,
 ) -> Result<(Inspected, bool), io::Error> {
-    let md = match fs::symlink_metadata(host) {
-        Ok(md) => md,
-        Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("skipping {}: permission denied", host.display());
-            return Ok((Inspected::Skipped, false));
-        }
-        Err(err) => return Err(err),
-    };
     let mode = md.mode();
-    let file_mtime_ns = mtime_ns(&md);
+    let file_mtime_ns = mtime_ns(md);
     let ft = md.file_type();
     if ft.is_dir() {
         return Ok((
@@ -1456,6 +1433,71 @@ pub(crate) fn inspect_for_hash_forced(
         }
     }
     Ok((Inspected::NeedHash(host.to_path_buf()), false))
+}
+
+/// Stat, directory, and symlink. A regular file whose mtime, size, and kind
+/// match `previous` is `Ready` and reuses that content hash. Symlinks and
+/// directories always re-collect (symlink target read is cheap). A file miss
+/// is `NeedHash`.
+pub fn inspect_for_hash(
+    host: &Path,
+    previous: Option<&FileMetadata>,
+) -> Result<Inspected, io::Error> {
+    inspect_for_hash_forced(host, previous, false).map(|(inspected, _)| inspected)
+}
+
+/// Like [`inspect_for_hash`], with an explicit `force_rehash` flag that
+/// performs at most one `lstat` syscall and returns `(inspected, same_stat_forced)`.
+///
+/// When `force_rehash` is `true` and `host` is a regular file whose `(size, mtime_ns)`
+/// still matches `previous`, returns `(Inspected::NeedHash(_), true)` so callers
+/// know a crash or session reset before hash completion would otherwise allow a
+/// subsequent rescan to reuse `previous`'s stale cached hash unless persisted in
+/// `UNVERIFIED_HASHES`.
+pub(crate) fn inspect_for_hash_forced(
+    host: &Path,
+    previous: Option<&FileMetadata>,
+    force_rehash: bool,
+) -> Result<(Inspected, bool), io::Error> {
+    let md = match fs::symlink_metadata(host) {
+        Ok(md) => md,
+        Err(err) if is_absent_err(&err) => return Ok((Inspected::Absent, false)),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            log::warn!("skipping {}: permission denied", host.display());
+            return Ok((Inspected::Skipped, false));
+        }
+        Err(err) => return Err(err),
+    };
+    inspect_metadata_for_hash(host, &md, previous, force_rehash)
+}
+
+/// Confined version of [`inspect_for_hash_forced`] that walks each parent
+/// component beneath `root` via [`inspect_target_confined`] without following
+/// intermediate symlinks (eliminating `ELOOP` and `ENOTDIR`).
+///
+/// If a strict ancestor component exists as a non-directory (regular file,
+/// symlink, symlink loop, etc.), returns
+/// `Ok((Inspected::Obstructed(anc_rel), false))` where `anc_rel` is the
+/// checkout-relative canonical path of that obstructing ancestor.
+pub(crate) fn inspect_for_hash_confined(
+    root: &Path,
+    relative: &CanonicalPath,
+    cached: Option<&FileMetadata>,
+    force_rehash: bool,
+) -> io::Result<(Inspected, bool)> {
+    match inspect_target_confined(root, relative)? {
+        TargetState::Obstructed(anc_rel) => Ok((Inspected::Obstructed(anc_rel), false)),
+        TargetState::Missing => Ok((Inspected::Absent, false)),
+        TargetState::Unreadable => {
+            let host = crate::path::canonical_to_host(root, relative);
+            log::warn!("skipping {}: permission denied", host.display());
+            Ok((Inspected::Skipped, false))
+        }
+        TargetState::Present(md) => {
+            let host = crate::path::canonical_to_host(root, relative);
+            inspect_metadata_for_hash(&host, &md, cached, force_rehash)
+        }
+    }
 }
 
 /// Lightweight `lstat`-based observation for recovery survey delta tracking.
@@ -1564,7 +1606,7 @@ pub fn collect_for_rescan_status(
 ) -> Result<Collected, io::Error> {
     match inspect_for_hash(host, previous)? {
         Inspected::Ready(meta) => Ok(Collected::Present(meta)),
-        Inspected::Absent => Ok(Collected::Absent),
+        Inspected::Absent | Inspected::Obstructed(_) => Ok(Collected::Absent),
         Inspected::Skipped => Ok(Collected::Skipped),
         Inspected::NeedHash(_) => collect_from_path_status(host),
     }
@@ -2361,6 +2403,90 @@ mod tests {
             inspect_target_confined(root, &CanonicalPath::parse("/missing/deep/path").unwrap())
                 .unwrap(),
             TargetState::Missing
+        ));
+    }
+
+    #[test]
+    fn inspect_for_hash_confined_returns_obstructed_for_symlink_loop_and_file_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Self-referential symlink loop `d -> d`:
+        //    `/d` itself is Ready(Symlink), while descendants report Obstructed("/d") with ZERO ELOOP.
+        std::os::unix::fs::symlink("d", root.join("d")).unwrap();
+        assert!(matches!(
+            inspect_for_hash_confined(root, &CanonicalPath::parse("/d").unwrap(), None, false)
+                .unwrap(),
+            (Inspected::Ready(meta), false) if meta.is_symlink()
+        ));
+        assert!(matches!(
+            inspect_for_hash_confined(root, &CanonicalPath::parse("/d/x").unwrap(), None, false)
+                .unwrap(),
+            (Inspected::Obstructed(anc), false) if anc == CanonicalPath::parse("/d").unwrap()
+        ));
+        assert!(matches!(
+            inspect_for_hash_confined(root, &CanonicalPath::parse("/d/a/b").unwrap(), None, true)
+                .unwrap(),
+            (Inspected::Obstructed(anc), false) if anc == CanonicalPath::parse("/d").unwrap()
+        ));
+
+        // 2. Regular file parent `f`:
+        //    `/f` hits stat-cache/force_rehash semantics, while `/f/x` reports Obstructed("/f") with ZERO ENOTDIR.
+        fs::write(root.join("f"), b"regular").unwrap();
+        let cached_f = collect_from_path(&root.join("f")).unwrap().unwrap();
+        assert!(matches!(
+            inspect_for_hash_confined(
+                root,
+                &CanonicalPath::parse("/f").unwrap(),
+                Some(&cached_f),
+                false
+            )
+            .unwrap(),
+            (Inspected::Ready(meta), false) if meta == cached_f
+        ));
+        assert!(matches!(
+            inspect_for_hash_confined(
+                root,
+                &CanonicalPath::parse("/f").unwrap(),
+                Some(&cached_f),
+                true
+            )
+            .unwrap(),
+            (Inspected::NeedHash(_), true)
+        ));
+        assert!(matches!(
+            inspect_for_hash_confined(root, &CanonicalPath::parse("/f/x").unwrap(), None, false)
+                .unwrap(),
+            (Inspected::Obstructed(anc), false) if anc == CanonicalPath::parse("/f").unwrap()
+        ));
+
+        // 3. Real directory `real/file` and missing paths:
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/file"), b"hello").unwrap();
+        assert!(matches!(
+            inspect_for_hash_confined(root, &CanonicalPath::parse("/real").unwrap(), None, false)
+                .unwrap(),
+            (Inspected::Ready(meta), false) if meta.is_dir()
+        ));
+        assert!(matches!(
+            inspect_for_hash_confined(
+                root,
+                &CanonicalPath::parse("/real/file").unwrap(),
+                None,
+                false
+            )
+            .unwrap(),
+            (Inspected::NeedHash(host), false) if host == root.join("real/file")
+        ));
+        assert!(matches!(
+            inspect_for_hash_confined(
+                root,
+                &CanonicalPath::parse("/real/missing").unwrap(),
+                None,
+                false
+            )
+            .unwrap(),
+            (Inspected::Absent, false)
         ));
     }
 }

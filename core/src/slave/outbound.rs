@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::hash::ContentHash;
 use crate::hashing::{HashKey, HashNeed, HashPlan};
-use crate::meta::{self, FileMetadata, Inspected};
+use crate::meta::{FileMetadata, Inspected};
 use crate::path::CanonicalPath;
 use crate::protocol::{ProtocolMessage, TransferId};
 use crate::storage::{
@@ -1105,6 +1105,33 @@ impl Slave {
                 }
                 Ok(false)
             }
+            Inspected::Obstructed(obstructing_ancestor) => {
+                let (_, central) = self.checkout_id_central(checkout_id)?;
+                if !is_reserved(&central, &obstructing_ancestor) {
+                    self.outbound.mark_dirty(
+                        checkout_id,
+                        obstructing_ancestor,
+                        DirtyMode::FORCED_SUBTREE,
+                    );
+                }
+                if !lock_staged
+                    && self.admit_durable_journal_intent_into(
+                        checkout_id,
+                        ck,
+                        OutboundIntent::Delete(&path),
+                        batch,
+                    )? == Admission::Blocked
+                {
+                    self.outbound
+                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                    return Ok(true);
+                }
+                let should_clear = self.note_removed_into(checkout_id, &path, batch)?;
+                if should_clear {
+                    unverified.clear_prefix(ck.clone(), path);
+                }
+                Ok(true)
+            }
             Inspected::Skipped => {
                 unverified.mark(ck.clone(), path);
                 Ok(false)
@@ -1141,12 +1168,11 @@ impl Slave {
                     if is_reserved(&central, &path) {
                         continue;
                     }
-                    let host = self.host_for(&checkout_id, &path)?;
                     let indexed = self.indexed_meta(&checkout_id, &path)?;
                     let force_rehash = mode.force_rehash || indexed.needs_verification();
-                    let (inspected, same_stat_forced) =
-                        meta::inspect_for_hash_forced(&host, indexed.meta(), force_rehash)
-                            .map_err(SlaveError::io(&host))?;
+                    let (inspected, same_stat_forced) = self
+                        .checkout_fs(&checkout_id)?
+                        .inspect_for_hash(&path, indexed.meta(), force_rehash)?;
                     if same_stat_forced && !indexed.needs_verification() {
                         unverified.mark(ck.clone(), path.clone());
                     }
@@ -1173,6 +1199,21 @@ impl Slave {
                             OutboundIntent::Delete(&path),
                             batch,
                         )?,
+                        Inspected::Obstructed(obstructing_ancestor) => {
+                            if !is_reserved(&central, obstructing_ancestor) {
+                                self.outbound.mark_dirty(
+                                    &checkout_id,
+                                    obstructing_ancestor.clone(),
+                                    DirtyMode::FORCED_SUBTREE,
+                                );
+                            }
+                            self.admit_outbound_intent_into(
+                                &checkout_id,
+                                &ck,
+                                OutboundIntent::Delete(&path),
+                                batch,
+                            )?
+                        }
                         Inspected::Skipped => Admission::Allowed,
                     };
                     if admission == Admission::Blocked {
@@ -1299,7 +1340,7 @@ impl Slave {
 mod tests {
     use super::*;
     use crate::hash::FileNode;
-    use crate::meta::EntryKind;
+    use crate::meta::{self, EntryKind};
     use crate::protocol::{BulkEncoding, BulkHeader, TransferFailure, TransferOutcome};
     use crate::recovery::{EpochId, prefixes_overlap};
     use crate::slave::SidecarPolicy;

@@ -284,6 +284,25 @@ impl<'a> CheckoutFs<'a> {
             other => Ok(other),
         }
     }
+
+    pub(super) fn inspect_for_hash(
+        &self,
+        path: &CanonicalPath,
+        cached: Option<&FileMetadata>,
+        force_rehash: bool,
+    ) -> Result<(meta::Inspected, bool), SlaveError> {
+        let (relative, host) = self.resolve(path)?;
+        let (inspected, same_stat_forced) =
+            meta::inspect_for_hash_confined(self.local, &relative, cached, force_rehash)
+                .map_err(SlaveError::io(&host))?;
+        let inspected = match inspected {
+            meta::Inspected::Obstructed(rel_anc) => {
+                meta::Inspected::Obstructed(join_central(self.central, rel_anc.as_str())?)
+            }
+            other => other,
+        };
+        Ok((inspected, same_stat_forced))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

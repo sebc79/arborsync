@@ -519,7 +519,7 @@ impl Master {
                             )?);
                         }
                     }
-                    Ok(Inspected::Absent) => {
+                    Ok(Inspected::Absent | Inspected::Obstructed(_)) => {
                         self.note_removed(&path)?;
                         unverified_batch.clear_prefix(CheckoutId::master(), path);
                     }
@@ -540,7 +540,8 @@ impl Master {
                         Ok(Inspected::NeedHash(_)) => {
                             need.previous = indexed.into_meta();
                         }
-                        Ok(Inspected::Ready(_)) | Ok(Inspected::Absent) => continue,
+                        Ok(Inspected::Ready(_))
+                        | Ok(Inspected::Absent | Inspected::Obstructed(_)) => continue,
                         Ok(Inspected::Skipped) => {
                             unverified_batch.mark(CheckoutId::master(), path.clone());
                             continue;
@@ -651,7 +652,7 @@ impl Master {
             }
             let host = canonical_to_host(&self.central_root, path);
             match meta::inspect_for_hash(&host, Some(found)).map_err(MasterError::io(&host))? {
-                Inspected::Absent => {
+                Inspected::Absent | Inspected::Obstructed(_) => {
                     if let Some(previous) = current {
                         if !ancestor_removed(path, &removed_dirs) {
                             if previous.is_dir() {
@@ -742,7 +743,7 @@ impl Master {
                                 live.insert(path.clone(), cur);
                             }
                         }
-                        Inspected::Absent | Inspected::Skipped => {}
+                        Inspected::Absent | Inspected::Obstructed(_) | Inspected::Skipped => {}
                     }
                     Ok(())
                 };
@@ -776,7 +777,7 @@ impl Master {
                             live.insert((*path).clone(), cur);
                         }
                     }
-                    Inspected::Absent | Inspected::Skipped => {}
+                    Inspected::Absent | Inspected::Obstructed(_) | Inspected::Skipped => {}
                 }
             }
 
@@ -923,7 +924,7 @@ impl Master {
                     Ok(HashPlan::default())
                 }
             }
-            Inspected::Absent => {
+            Inspected::Absent | Inspected::Obstructed(_) => {
                 self.note_removed(&path)?;
                 unverified.clear_prefix(CheckoutId::master(), path);
                 Ok(HashPlan::default())
@@ -1021,7 +1022,7 @@ impl Master {
                             plan.hash.push(self.enqueue_hash(child, host, previous));
                             Ok(false)
                         }
-                        Inspected::Absent => {
+                        Inspected::Absent | Inspected::Obstructed(_) => {
                             unverified.clear_prefix(CheckoutId::master(), child);
                             Ok(false)
                         }
@@ -1127,7 +1128,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
             previous: root_indexed.into_meta(),
             generation: 0,
         }),
-        Inspected::Absent => {}
+        Inspected::Absent | Inspected::Obstructed(_) => {}
         Inspected::Skipped => skipped.push(root_path.clone()),
     }
     crate::crawl::walk_children(
@@ -1166,7 +1167,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
                     });
                     Ok(false)
                 }
-                Inspected::Absent => Ok(false),
+                Inspected::Absent | Inspected::Obstructed(_) => Ok(false),
                 Inspected::Skipped => {
                     skipped.push(child);
                     Ok(false)

@@ -1503,12 +1503,11 @@ impl Slave {
         if is_reserved(&central, &path) {
             return Ok(PlannedBatch::default());
         }
-        let host = self.host_for(checkout_id, &path)?;
         let indexed = self.indexed_meta(checkout_id, &path)?;
         let force_rehash = mode.force_rehash || indexed.needs_verification();
-        let (inspected, same_stat_forced) =
-            meta::inspect_for_hash_forced(&host, indexed.meta(), force_rehash)
-                .map_err(SlaveError::io(&host))?;
+        let (inspected, same_stat_forced) = self
+            .checkout_fs(checkout_id)?
+            .inspect_for_hash(&path, indexed.meta(), force_rehash)?;
         let mut unverified = VerificationBatch::default();
         if same_stat_forced && !indexed.needs_verification() {
             unverified.mark(ck.clone(), path.clone());

@@ -468,6 +468,21 @@ impl Slave {
         } else {
             from_indexed.cache_hint()
         };
+        match self.checkout_fs(checkout_id)?.inspect_target(&to)? {
+            meta::TargetState::Obstructed(obstructing_ancestor) => {
+                self.schedule_rename_rediscovery(checkout_id, [obstructing_ancestor, from, to]);
+                return Ok(Admission::Allowed);
+            }
+            meta::TargetState::Missing => {
+                self.schedule_rename_rediscovery(checkout_id, [from, to]);
+                return Ok(Admission::Allowed);
+            }
+            meta::TargetState::Unreadable => {
+                self.mark_unresolved(checkout_id, &to)?;
+                return Ok(Admission::Allowed);
+            }
+            meta::TargetState::Present(_) => {}
+        }
         let found = match meta::collect_for_rescan_status(&host, from_cache_hint)
             .map_err(SlaveError::io(&host))?
         {
@@ -623,11 +638,14 @@ impl Slave {
             }
             let rel = strip_central(from, &entry_path)?;
             let child_host = canonical_to_host(to_host, &rel);
-            match meta::inspect_for_hash(&child_host, Some(&indexed_meta))
+            match meta::inspect_for_hash_confined(to_host, &rel, Some(&indexed_meta), false)
                 .map_err(SlaveError::io(&child_host))?
+                .0
             {
                 meta::Inspected::Ready(live) if live != indexed_meta => return Ok(false),
-                meta::Inspected::Absent | meta::Inspected::NeedHash(_) => return Ok(false),
+                meta::Inspected::Absent
+                | meta::Inspected::Obstructed(_)
+                | meta::Inspected::NeedHash(_) => return Ok(false),
                 meta::Inspected::Ready(_) | meta::Inspected::Skipped => {}
             }
         }

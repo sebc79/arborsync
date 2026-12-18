@@ -1100,10 +1100,24 @@ impl Slave {
                 let Some(epoch_id) = policy.active_source_epoch else {
                     return Ok(());
                 };
-                let host = self.host_for(checkout_id, &child_path)?;
-                match meta::inspect_for_hash(&host, local_indexed.cache_hint())
-                    .map_err(SlaveError::io(&host))?
-                {
+                let (inspected, _) = self.checkout_fs(checkout_id)?.inspect_for_hash(
+                    &child_path,
+                    local_indexed.cache_hint(),
+                    false,
+                )?;
+                let mut pump_obstructed = false;
+                if let Inspected::Obstructed(ref obstructing_ancestor) = inspected {
+                    let (_, central) = self.checkout_id_central(checkout_id)?;
+                    if !is_reserved(&central, obstructing_ancestor) {
+                        self.outbound.mark_dirty(
+                            checkout_id,
+                            obstructing_ancestor.clone(),
+                            DirtyMode::FORCED_SUBTREE,
+                        );
+                        pump_obstructed = true;
+                    }
+                }
+                match inspected {
                     Inspected::Ready(found) => {
                         if local_meta != Some(&found) {
                             let ck = self.checkout(checkout_id)?.id.clone();
@@ -1179,7 +1193,7 @@ impl Slave {
                             generation: 0,
                         }));
                     }
-                    Inspected::Absent => {
+                    Inspected::Absent | Inspected::Obstructed(_) => {
                         let ck = self.checkout(checkout_id)?.id.clone();
                         batch.push_deferred_index(DeferredIndexOp::Delete {
                             checkout_id: checkout_id.into(),
@@ -1207,6 +1221,9 @@ impl Slave {
                                 path: child_path,
                                 recursive: matches!(master_child, Some(DirChild::Directory { .. })),
                             });
+                        }
+                        if pump_obstructed {
+                            self.pump_outbound_batch_into(None, batch)?;
                         }
                     }
                     Inspected::Skipped => {
@@ -1257,9 +1274,12 @@ impl Slave {
         path: &CanonicalPath,
         indexed: &IndexedMeta,
     ) -> Result<bool, SlaveError> {
-        let host = self.host_for(checkout_id, path)?;
-        match meta::inspect_for_hash(&host, indexed.cache_hint()).map_err(SlaveError::io(&host))? {
-            Inspected::Absent => Ok(false),
+        match self
+            .checkout_fs(checkout_id)?
+            .inspect_for_hash(path, indexed.cache_hint(), false)?
+            .0
+        {
+            Inspected::Absent | Inspected::Obstructed(_) => Ok(false),
             Inspected::NeedHash(_) | Inspected::Skipped => Ok(true),
             Inspected::Ready(live) => Ok(indexed.meta() != Some(&live)),
         }

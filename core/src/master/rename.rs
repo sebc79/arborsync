@@ -607,7 +607,9 @@ impl Master {
                         return Ok(false);
                     }
                 }
-                meta::Inspected::Absent | meta::Inspected::NeedHash(_) => return Ok(false),
+                meta::Inspected::Absent
+                | meta::Inspected::Obstructed(_)
+                | meta::Inspected::NeedHash(_) => return Ok(false),
                 meta::Inspected::Skipped => {}
             }
         }

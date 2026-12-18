@@ -14014,8 +14014,6 @@ fn crash_behind_announce() {
 
 #[test]
 fn drain_error() {
-    use std::os::unix::fs::symlink;
-
     let s = SyncSandbox::new();
     let mut a = alice_slave(&s, MemoryContent::new());
     let local = a.local("src");
@@ -14027,22 +14025,18 @@ fn drain_error() {
     fs::write(&f, b"new").unwrap();
     filetime::set_file_mtime(&f, orig_mtime).unwrap();
 
-    // Symlink loop `z -> z` causes `/src/z/y` to fail mid-batch AFTER `/src/x`
-    // has already been enqueued into the unpublished `HashPlan`.
-    symlink("z", local.join("z")).unwrap();
+    // Overlong component causes `ENAMETOOLONG` mid-batch AFTER `/src/x`
+    // (depth 2) has already been enqueued into the unpublished `HashPlan`.
+    let overlong = p(&format!("/src/{}/y", "z".repeat(300)));
     let err = a.plan_local_batch(
         "src",
-        [
-            LocalEvent::Changed(p(P)),
-            LocalEvent::Changed(p("/src/z/y")),
-        ],
+        [LocalEvent::Changed(p(P)), LocalEvent::Changed(overlong)],
     );
     assert!(
         err.is_err(),
-        "batch containing path through symlink loop must fail: {err:?}"
+        "batch containing ENAMETOOLONG path must fail: {err:?}"
     );
 
-    fs::remove_file(local.join("z")).unwrap();
     let _ = a.rescan("src").unwrap();
     let _ = a.finish_crawl().unwrap();
     assert!(
@@ -14670,8 +14664,6 @@ fn master_bad_first_before_rename_retains_rename_verification() {
 
 #[test]
 fn slave_unpublished_delete() {
-    use std::os::unix::fs::symlink;
-
     let s = SyncSandbox::new();
     let mut a = alice_slave(&s, MemoryContent::new());
     a.seed_remote_file("src", P, b"old");
@@ -14680,22 +14672,18 @@ fn slave_unpublished_delete() {
     let orig_mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&x).unwrap());
     fs::remove_file(&x).unwrap();
 
-    // Symlink loop `z -> z` causes `/src/z/y` (depth 3) to fail AFTER `/src/x`
+    // Overlong component (depth 3) causes `ENAMETOOLONG` AFTER `/src/x`
     // (depth 2) has already registered a provisional `Delete` claim.
-    symlink("z", local.join("z")).unwrap();
+    let overlong = p(&format!("/src/{}/y", "z".repeat(300)));
     let err = a.plan_local_batch(
         "src",
-        [
-            LocalEvent::Removed(p(P)),
-            LocalEvent::Changed(p("/src/z/y")),
-        ],
+        [LocalEvent::Removed(p(P)), LocalEvent::Changed(overlong)],
     );
     assert!(
         err.is_err(),
-        "batch with trailing ELOOP path must fail: {err:?}"
+        "batch with trailing ENAMETOOLONG path must fail: {err:?}"
     );
 
-    fs::remove_file(local.join("z")).unwrap();
     fs::write(&x, b"new").unwrap();
     filetime::set_file_mtime(&x, orig_mtime).unwrap();
 
@@ -14724,8 +14712,6 @@ fn slave_unpublished_delete() {
 
 #[test]
 fn slave_unpublished_rename() {
-    use std::os::unix::fs::symlink;
-
     let s = SyncSandbox::new();
     let mut a = alice_slave(&s, MemoryContent::new());
     a.seed_remote_file("src", "/src/x", b"old");
@@ -14737,9 +14723,9 @@ fn slave_unpublished_rename() {
     fs::write(&y, b"new").unwrap();
     filetime::set_file_mtime(&y, orig_mtime).unwrap();
 
-    // Symlink loop `z -> z` causes `/src/z/y` to fail AFTER `Renamed(x -> y)`
+    // Overlong component causes `ENAMETOOLONG` AFTER `Renamed(x -> y)`
     // has already registered a provisional `Rename` claim in `drain_rename_hints`.
-    symlink("z", local.join("z")).unwrap();
+    let overlong = p(&format!("/src/{}/y", "z".repeat(300)));
     let err = a.plan_local_batch(
         "src",
         [
@@ -14747,15 +14733,14 @@ fn slave_unpublished_rename() {
                 from: p("/src/x"),
                 to: p("/src/y"),
             },
-            LocalEvent::Changed(p("/src/z/y")),
+            LocalEvent::Changed(overlong),
         ],
     );
     assert!(
         err.is_err(),
-        "batch with trailing ELOOP path after rename must fail: {err:?}"
+        "batch with trailing ENAMETOOLONG path after rename must fail: {err:?}"
     );
 
-    fs::remove_file(local.join("z")).unwrap();
     let announced = a.note_local("src", LocalEvent::Changed(p("/src/y"))).unwrap();
     let rescanned = a.rescan("src").unwrap();
     assert_eq!(
@@ -14790,25 +14775,24 @@ fn slave_unpublished_announce_releases_claim_on_batch_error() {
 
     // `/src/a_link` stages a synchronous symlink Announce; `/src/b_absent`
     // flushes staged rows via `commit_staged_tracking` (promoting `/src/a_link`
-    // to a live `ClaimOp::Announce`); then `/src/z/y` (depth 3) hits ELOOP.
+    // to a live `ClaimOp::Announce`); then an overlong depth-3 path hits ENAMETOOLONG.
     symlink("target1", local.join("a_link")).unwrap();
     fs::remove_file(local.join("b_absent")).unwrap();
-    symlink("z", local.join("z")).unwrap();
+    let overlong = p(&format!("/src/{}/y", "z".repeat(300)));
 
     let err = a.plan_local_batch(
         "src",
         [
             LocalEvent::Changed(p("/src/a_link")),
             LocalEvent::Removed(p("/src/b_absent")),
-            LocalEvent::Changed(p("/src/z/y")),
+            LocalEvent::Changed(overlong),
         ],
     );
     assert!(
         err.is_err(),
-        "batch with trailing ELOOP after flushed Announce must fail: {err:?}"
+        "batch with trailing ENAMETOOLONG after flushed Announce must fail: {err:?}"
     );
 
-    fs::remove_file(local.join("z")).unwrap();
     fs::remove_file(local.join("a_link")).unwrap();
     symlink("target2", local.join("a_link")).unwrap();
 
@@ -14835,11 +14819,9 @@ fn slave_unpublished_announce_releases_claim_on_batch_error() {
 
 #[test]
 fn slave_bad_first_retains_later_forced_event_and_rename_hints() {
-    use std::os::unix::fs::symlink;
-
     use arborsync_core::storage::{CheckoutId, RedbStorage};
 
-    // Case 1: Leading ELOOP dirty path `/src/a/y` BEFORE same-stat `/src/z/x`
+    // Case 1: Leading ENAMETOOLONG dirty path BEFORE same-stat `/src/z/x`
     // and a `Renamed` hint in the same `plan_local_batch`.
     {
         let s = SyncSandbox::new();
@@ -14868,11 +14850,11 @@ fn slave_bad_first_retains_later_forced_event_and_rename_hints() {
         fs::write(&r2, b"r2n").unwrap();
         filetime::set_file_mtime(&r2, r_mtime).unwrap();
 
-        symlink("a", local.join("a")).unwrap();
+        let overlong = p(&format!("/src/{}/y", "a".repeat(300)));
         let err = a.plan_local_batch(
             "src",
             [
-                LocalEvent::Changed(p("/src/a/y")),
+                LocalEvent::Changed(overlong),
                 LocalEvent::Changed(p("/src/z/x")),
                 LocalEvent::Renamed {
                     from: p("/src/r1"),
@@ -14880,15 +14862,17 @@ fn slave_bad_first_retains_later_forced_event_and_rename_hints() {
                 },
             ],
         );
-        assert!(err.is_err(), "batch with leading ELOOP must fail: {err:?}");
+        assert!(
+            err.is_err(),
+            "batch with leading ENAMETOOLONG must fail: {err:?}"
+        );
         assert!(
             store
                 .is_hash_unverified(&CheckoutId::new("src"), &p("/src/z/x"))
                 .unwrap(),
-            "Stage 2 must durably mark /src/z/x before Stage 3 hits ELOOP on /src/a/y"
+            "Stage 2 must durably mark /src/z/x before Stage 3 hits ENAMETOOLONG"
         );
 
-        fs::remove_file(local.join("a")).unwrap();
         a.rescan("src").unwrap();
         assert_eq!(
             a.meta("src", &p("/src/z/x"))
@@ -14932,12 +14916,12 @@ fn slave_bad_first_retains_later_forced_event_and_rename_hints() {
         filetime::set_file_mtime(&zx, orig_mtime).unwrap();
         fs::rename(local.join("r1"), local.join("r2")).unwrap();
 
-        symlink("a", local.join("a")).unwrap();
+        let overlong = p(&format!("/src/{}/y", "a".repeat(300)));
         let err = a.plan_local_batch(
             "src",
             [
                 LocalEvent::Renamed {
-                    from: p("/src/a/y"),
+                    from: overlong,
                     to: p("/src/a/y2"),
                 },
                 LocalEvent::Renamed {
@@ -14949,16 +14933,15 @@ fn slave_bad_first_retains_later_forced_event_and_rename_hints() {
         );
         assert!(
             err.is_err(),
-            "batch with leading ELOOP rename must fail: {err:?}"
+            "batch with leading ENAMETOOLONG rename must fail: {err:?}"
         );
         assert!(
             store
                 .is_hash_unverified(&CheckoutId::new("src"), &p("/src/z/x"))
                 .unwrap(),
-            "Stage 2 must durably mark /src/z/x before leading rename hits ELOOP"
+            "Stage 2 must durably mark /src/z/x before leading rename hits ENAMETOOLONG"
         );
 
-        fs::remove_file(local.join("a")).unwrap();
         // Empty local batch pumps preserved queues without adding new events.
         let pumped = a.note_local_batch("src", std::iter::empty()).unwrap();
         assert!(
@@ -15308,28 +15291,22 @@ fn duplicate_rename_hints_deduplicate_subtree_scans_on_slave_and_master() {
 
 #[test]
 fn failed_batch_preserves_delete_for_retry_without_recreate() {
-    use std::os::unix::fs::symlink;
-
     let s = SyncSandbox::new();
     let mut a = alice_slave(&s, MemoryContent::new());
     let old = a.seed_remote_file("src", P, b"old");
     let local = a.local("src");
     fs::remove_file(local.join("x")).unwrap();
 
-    // Symlink loop `z -> z` causes `/src/z/y` (depth 3) to fail AFTER `/src/x`
-    // (depth 2) has already planned a provisional `Delete` claim and queued
-    // `DeferredIndexOp::Delete`.
-    symlink("z", local.join("z")).unwrap();
+    // Overlong depth-3 path causes `ENAMETOOLONG` AFTER `/src/x` (depth 2) has
+    // already planned a provisional `Delete` claim and queued `DeferredIndexOp::Delete`.
+    let overlong = p(&format!("/src/{}/y", "z".repeat(300)));
     let err = a.plan_local_batch(
         "src",
-        [
-            LocalEvent::Removed(p(P)),
-            LocalEvent::Changed(p("/src/z/y")),
-        ],
+        [LocalEvent::Removed(p(P)), LocalEvent::Changed(overlong)],
     );
     assert!(
         err.is_err(),
-        "batch with trailing ELOOP path must fail: {err:?}"
+        "batch with trailing ENAMETOOLONG path must fail: {err:?}"
     );
     assert_eq!(
         a.meta("src", &p(P)).unwrap().as_ref(),
@@ -15337,8 +15314,7 @@ fn failed_batch_preserves_delete_for_retry_without_recreate() {
         "failed batch must leave redb META unmutated when DeferredIndexOp::Delete rolls back"
     );
 
-    // Without recreating `/src/x`, remove `z` and retry `Removed("/src/x")` + `rescan`.
-    fs::remove_file(local.join("z")).unwrap();
+    // Without recreating `/src/x`, retry `Removed("/src/x")` + `rescan`.
     let retried = a.note_local("src", LocalEvent::Removed(p(P))).unwrap();
     let rescanned = a.rescan("src").unwrap();
     assert!(
@@ -15376,17 +15352,15 @@ fn failed_batch_preserves_delete_for_retry_without_recreate() {
 
 #[test]
 fn failed_batch_preserves_rename_for_retry_without_recreate() {
-    use std::os::unix::fs::symlink;
-
     let s = SyncSandbox::new();
     let mut a = alice_slave(&s, MemoryContent::new());
     let old = a.seed_remote_file("src", "/src/x", b"old");
     let local = a.local("src");
     fs::rename(local.join("x"), local.join("y")).unwrap();
 
-    // Symlink loop `z -> z` causes `/src/z/y` to fail AFTER `Renamed(x -> y)`
+    // Overlong depth-3 path causes `ENAMETOOLONG` AFTER `Renamed(x -> y)`
     // has recorded its provisional `Rename` claim and queued `DeferredIndexOp::Rename`.
-    symlink("z", local.join("z")).unwrap();
+    let overlong = p(&format!("/src/{}/y", "z".repeat(300)));
     let err = a.plan_local_batch(
         "src",
         [
@@ -15394,12 +15368,12 @@ fn failed_batch_preserves_rename_for_retry_without_recreate() {
                 from: p("/src/x"),
                 to: p("/src/y"),
             },
-            LocalEvent::Changed(p("/src/z/y")),
+            LocalEvent::Changed(overlong),
         ],
     );
     assert!(
         err.is_err(),
-        "batch with trailing ELOOP path after rename must fail: {err:?}"
+        "batch with trailing ENAMETOOLONG path after rename must fail: {err:?}"
     );
     assert_eq!(
         a.meta("src", &p("/src/x")).unwrap().as_ref(),
@@ -15411,8 +15385,7 @@ fn failed_batch_preserves_rename_for_retry_without_recreate() {
         "failed batch must not move /src/y into redb META"
     );
 
-    // Without recreating `/src/x` or modifying `/src/y`, remove `z` and retry `Renamed`.
-    fs::remove_file(local.join("z")).unwrap();
+    // Without recreating `/src/x` or modifying `/src/y`, retry `Renamed`.
     let retried = a
         .note_local(
             "src",
@@ -15546,14 +15519,14 @@ fn note_local_batch_drain_error_rolls_back_earlier_claims_and_deferred_deletes()
 
     fs::remove_file(local.join("x")).unwrap();
     symlink("target1", local.join("y")).unwrap();
-    symlink("z", local.join("z")).unwrap();
+    let overlong_dest = p(&format!("/src/{}/loop", "z".repeat(300)));
 
     // `plan_local_batch_owned` SUCCEEDS:
-    // - `Renamed(/src/dir -> /src/z/loop)` is blocked by `/src/dir/f`'s `Hashing` claim;
+    // - `Renamed(/src/dir -> overlong_dest)` is blocked by `/src/dir/f`'s `Hashing` claim;
     // - `/src/x` registers a provisional `Delete` claim + `DeferredIndexOp::Delete`;
     // - `/src/y` registers a provisional synchronous symlink `Announce` claim.
-    // Then `drain_planned_batch` drains `/src/dir/f`, unblocks `Renamed(/src/dir -> /src/z/loop)`,
-    // and hits ELOOP on `/src/z/loop`, rolling back the entire outer `PlannedBatch`.
+    // Then `drain_planned_batch` drains `/src/dir/f`, unblocks `Renamed(/src/dir -> overlong_dest)`,
+    // and hits ENAMETOOLONG on `overlong_dest`, rolling back the entire outer `PlannedBatch`.
     let err = a.note_local_batch(
         "src",
         [
@@ -15561,13 +15534,13 @@ fn note_local_batch_drain_error_rolls_back_earlier_claims_and_deferred_deletes()
             LocalEvent::Changed(p("/src/y")),
             LocalEvent::Renamed {
                 from: p("/src/dir"),
-                to: p("/src/z/loop"),
+                to: overlong_dest,
             },
         ],
     );
     assert!(
         err.is_err(),
-        "drain-phase ELOOP must fail note_local_batch: {err:?}"
+        "drain-phase ENAMETOOLONG must fail note_local_batch: {err:?}"
     );
     assert_eq!(
         a.meta("src", &p("/src/x")).unwrap().as_ref(),
@@ -15575,8 +15548,7 @@ fn note_local_batch_drain_error_rolls_back_earlier_claims_and_deferred_deletes()
         "drain-phase rollback must leave /src/x unmutated in redb META"
     );
 
-    // Clean up symlink loop `z`, retarget `/src/y` to `target2`, and retry both events.
-    fs::remove_file(local.join("z")).unwrap();
+    // Retarget `/src/y` to `target2` and retry both events.
     fs::remove_file(local.join("y")).unwrap();
     symlink("target2", local.join("y")).unwrap();
 
@@ -21016,9 +20988,9 @@ fn delete_retry_batch_rollback_preserves_sibling_transfers() {
     let tid_d = tid_d.expect("Delete(/src/d)");
     let orig_sub_op = orig_sub_op.expect("op_id for /src/d/sub");
 
-    // Stage an independent dirty path `/src/z/bad` held behind an ApplyMeta guard
-    // on `/src/z`, then turn `z` into a symlink loop `z -> z` and drop the guard
-    // so the next outbound pump (inside `publish_retry_batch`) fails with ELOOP!
+    // Stage an independent dirty path `/src/z/<overlong>` held behind an ApplyMeta guard
+    // on `/src/z`, then replace file `z` with a real directory and drop the guard
+    // so the next outbound pump (inside `publish_retry_batch`) fails with ENAMETOOLONG!
     let z_host = local.join("z");
     fs::write(&z_host, b"same-z").unwrap();
     set_mtime_ns(&z_host, 1_700_000_000_000_000_000);
@@ -21031,23 +21003,24 @@ fn delete_retry_batch_rollback_preserves_sibling_transfers() {
     let SlaveStep::ApplyMeta { job: job_z, .. } = a.step(incoming_z).unwrap() else {
         panic!("expected SlaveStep::ApplyMeta for /src/z");
     };
+    let z_overlong = p(&format!("/src/z/{}", "b".repeat(300)));
     assert!(
-        a.note_local("src", LocalEvent::Changed(p("/src/z/bad")))
+        a.note_local("src", LocalEvent::Changed(z_overlong))
             .unwrap()
             .is_empty(),
-        "/src/z/bad must sit blocked in dirty behind ApplyMeta guard"
+        "/src/z/<overlong> must sit blocked in dirty behind ApplyMeta guard"
     );
     fs::remove_file(&z_host).unwrap();
-    std::os::unix::fs::symlink("z", &z_host).unwrap();
+    fs::create_dir(&z_host).unwrap();
     drop(job_z);
 
     // Deliver mtime-only CasReject for `/src/d/sub`: persists retry in redb,
     // attaches retry transfer onto the grouped `/src/d` Delete claim, then hits
-    // ELOOP in `publish_retry_batch` and rolls back ONLY the retry transfer!
+    // ENAMETOOLONG in `publish_retry_batch` and rolls back ONLY the retry transfer!
     let drifted_sub = dir_meta_at(MTIME + 10_000_000_000, sub_meta.mode());
     let err = a
         .step(cas_reject(tid_sub, "src", "/src/d/sub", Some(drifted_sub)))
-        .expect_err("publish_retry_batch must fail on ELOOP from /src/z/bad and roll back");
+        .expect_err("publish_retry_batch must fail on ENAMETOOLONG from /src/z/<overlong> and roll back");
     let _ = err;
 
     // Retry row IS persisted in PENDING_OUTBOUND with a fresh op_id (`retried = true`).
@@ -21060,8 +21033,8 @@ fn delete_retry_batch_rollback_preserves_sibling_transfers() {
         other => panic!("expected persisted retry PendingDelete(/src/d/sub), got {other:?}"),
     };
 
-    // Clean up symlink loop `z` so subsequent pumps succeed.
-    fs::remove_file(&z_host).unwrap();
+    // Clean up directory `z` so subsequent pumps succeed cleanly.
+    fs::remove_dir(&z_host).unwrap();
 
     // Sibling transfers `tid_sib` and `tid_d` MUST STILL BE LIVE in the grouped
     // Delete claim and settle cleanly when accepted!
@@ -22019,4 +21992,534 @@ fn rescan_only_delete_with_mismatching_root_ack_and_recreation_converges() {
             "Sub-variant 2: Master and Slave must converge with recreated /src/x"
         );
     }
+}
+
+/// Round 27 Finding 1:
+/// Rescan must enforce `is_blocked` admission before deleting absent indexed
+/// entries so a local delete occurring while a `FileAnnounce` is still
+/// in-flight (withheld `CasAccept`) is deferred to `DirtyMode::CHANGED` rather
+/// than emitting a stale `Delete(old)`. Once the withheld `CasAccept(updated)`
+/// arrives, Slave immediately emits `Delete(/src/x, basis = file_node(updated))`
+/// and both Master and Slave converge with `/src/x` removed.
+#[test]
+fn rescan_defers_delete_while_announce_in_flight_and_uses_updated_basis() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let mut master = alice_master(&s, MemoryContent::new());
+    master.sub_alice();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+    let _ = a.subscribe();
+    let _ = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    let _ = a.finish_crawl().unwrap();
+
+    // 1. Synchronize `/src/x` containing `b"old"`.
+    fs::write(local.join("x"), b"old").unwrap();
+    let ann_old = a.note_local("src", LocalEvent::Changed(p("/src/x"))).unwrap();
+    let (old_tid, _, _) = master.expect_sig_req(ALICE, ann_old[0].clone());
+    let old_accept = master_send(
+        master
+            .apply_bulk(ALICE, whole_header_id(old_tid, "src", "/src/x", b"old"), b"old")
+            .unwrap(),
+    );
+    let _ = a.send_and_drain(old_accept);
+    assert_eq!(s.read_central("src/x"), b"old");
+
+    // 2. Modify `/src/x` to `b"updated"`, deliver `FileAnnounce` + bulk upload
+    //    so Master commits `updated`, and WITHHOLD Master's `CasAccept(updated)`.
+    fs::write(local.join("x"), b"updated").unwrap();
+    let ann_updated = a.note_local("src", LocalEvent::Changed(p("/src/x"))).unwrap();
+    let updated_meta = match &ann_updated[0] {
+        ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/x") => new.clone(),
+        other => panic!("expected FileAnnounce(/src/x, updated), got {other:?}"),
+    };
+    let (upd_tid, _, _) = master.expect_sig_req(ALICE, ann_updated[0].clone());
+    let withheld_accept = master_send(
+        master
+            .apply_bulk(
+                ALICE,
+                whole_header_id(upd_tid, "src", "/src/x", b"updated"),
+                b"updated",
+            )
+            .unwrap(),
+    );
+    assert_eq!(s.read_central("src/x"), b"updated");
+
+    // 3. Delete `/src/x` locally and run `rescan("src")` -> must NOT emit a
+    //    stale `Delete(/src/x, old)` or enqueue `PendingDelete(/src/x)` while
+    //    the announce claim is still in flight.
+    fs::remove_file(local.join("x")).unwrap();
+    let rescan_msgs = a.rescan("src").unwrap();
+    assert!(
+        !rescan_msgs
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/x"))),
+        "rescan must defer delete while FileAnnounce(/src/x) is in-flight: {rescan_msgs:?}"
+    );
+    assert!(
+        store.get_pending_outbound(&ck, &p("/src/x")).unwrap().is_none(),
+        "rescan must not enqueue stale PendingDelete(/src/x) while blocked by Announce"
+    );
+
+    // 4. Deliver withheld `CasAccept(updated)` -> Slave immediately emits
+    //    `Delete(/src/x, basis = file_node(&updated_meta))`.
+    let after_accept = a.send_and_drain(withheld_accept);
+    let del_msg = after_accept
+        .into_iter()
+        .find(|m| {
+            matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p("/src/x") && *basis == file_node(&updated_meta)
+            )
+        })
+        .expect("settling CasAccept(updated) must immediately emit Delete(/src/x) with updated basis");
+
+    // 5. Deliver `Delete` to Master -> Master accepts and both converge.
+    let del_accept = master_send(master.handle(ALICE, del_msg).unwrap());
+    let _ = a.send_and_drain(del_accept);
+
+    assert!(!s.central_exists("src/x"));
+    assert!(!local.join("x").exists());
+    assert!(a.meta("src", &p("/src/x")).unwrap().is_none());
+    assert!(master.meta(&p("/src/x")).unwrap().is_none());
+    assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+
+    let final_report = a
+        .rescan("src")
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+        .expect("rescan emits RootReport");
+    assert!(
+        matches!(
+            master.handle(ALICE, final_report).unwrap(),
+            arborsync_core::master::Reply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "Master and Slave must converge with /src/x deleted"
+    );
+}
+
+/// Round 27 Finding 2:
+/// `TransferFailure::InvalidRename` must retire `PendingRename(x -> y)` with
+/// zero `Rename` retries, enqueue fallback source delete for `x`, and unblock
+/// subsequent edits to `y` and Master-listing reconciliation for `x` so Master
+/// and Slave converge with ONLY `y = new`.
+#[test]
+fn invalid_rename_retires_and_allows_subsequent_dest_edit_and_source_reconcile() {
+    use arborsync_core::{
+        DurableOutboundOp,
+        storage::{CheckoutId, RedbStorage},
+    };
+
+    let s = SyncSandbox::new();
+    let mut master = alice_master(&s, MemoryContent::new());
+    master.sub_alice();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+    let _ = a.subscribe();
+    let _ = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    let _ = a.finish_crawl().unwrap();
+
+    // 1. Synchronize `/src/x` containing `b"old"`.
+    fs::write(local.join("x"), b"old").unwrap();
+    let ann_old = a.note_local("src", LocalEvent::Changed(p("/src/x"))).unwrap();
+    let old_meta = match &ann_old[0] {
+        ProtocolMessage::FileAnnounce { path, new, .. } if path == &p("/src/x") => new.clone(),
+        other => panic!("expected FileAnnounce(/src/x), got {other:?}"),
+    };
+    let (old_tid, _, _) = master.expect_sig_req(ALICE, ann_old[0].clone());
+    let old_accept = master_send(
+        master
+            .apply_bulk(ALICE, whole_header_id(old_tid, "src", "/src/x", b"old"), b"old")
+            .unwrap(),
+    );
+    let _ = a.send_and_drain(old_accept);
+
+    // 2. Rename `x -> y` -> emits `Rename(x -> y)`.
+    fs::rename(local.join("x"), local.join("y")).unwrap();
+    let ren_msgs = a
+        .note_local(
+            "src",
+            LocalEvent::Renamed {
+                from: p("/src/x"),
+                to: p("/src/y"),
+            },
+        )
+        .unwrap();
+    let ren_tid = ren_msgs
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::Rename {
+                transfer_id,
+                from,
+                to,
+                ..
+            } if from == &p("/src/x") && to == &p("/src/y") => Some(*transfer_id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Rename(/src/x -> /src/y), got {ren_msgs:?}"));
+
+    // 3. Deliver `TransferFailure::InvalidRename` -> assert 0 `Rename` retries
+    //    and `PendingRename(x -> y)` is retired!
+    let after_fail = a.send(transfer_failed(
+        ren_tid,
+        "src",
+        "/src/y",
+        TransferFailure::InvalidRename,
+    ));
+    assert!(
+        !after_fail
+            .iter()
+            .any(|m| matches!(m, ProtocolMessage::Rename { .. })),
+        "InvalidRename must not retry Rename: {after_fail:?}"
+    );
+    assert!(
+        !matches!(
+            store.get_pending_outbound(&ck, &p("/src/x")).unwrap(),
+            Some(DurableOutboundOp::Rename(_))
+        ),
+        "PendingRename(/src/x -> /src/y) must be retired after InvalidRename"
+    );
+
+    // 4. Modify `y` locally to `b"new"`, deliver `LocalEvent::Changed("/src/y")`,
+    //    run `rescan`, and reconcile against Master listing containing original `x`.
+    fs::write(local.join("y"), b"new").unwrap();
+    let mut y_msgs = a.note_local("src", LocalEvent::Changed(p("/src/y"))).unwrap();
+    y_msgs.extend(a.rescan("src").unwrap());
+
+    let y_announce = y_msgs
+        .iter()
+        .find(|m| {
+            matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, basis, .. }
+                    if path == &p("/src/y")
+                        && new.content_hash() == hash_bytes(b"new")
+                        && basis.is_none()
+            )
+        })
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!("expected FileAnnounce(/src/y, new, basis=None) after InvalidRename: {y_msgs:?}")
+        });
+    let (y_tid, _, _) = master.expect_sig_req(ALICE, y_announce);
+    let y_accept = master_send(
+        master
+            .apply_bulk(ALICE, whole_header_id(y_tid, "src", "/src/y", b"new"), b"new")
+            .unwrap(),
+    );
+    let _ = a.send_and_drain(y_accept);
+    assert_eq!(s.read_central("src/y"), b"new");
+
+    // Reconcile against Master listing containing original `/src/x` (and `/src/y`):
+    // `RootReport` -> `RootAck(matched=false)` -> `DirListRequest` ->
+    // `DirListResponse` -> `Delete(/src/x, basis = old)`.
+    let report = a
+        .rescan("src")
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { path, .. } if path == &p("/src")))
+        .expect("rescan emits RootReport(/src)");
+    let ack = master_send(master.handle(ALICE, report).unwrap());
+    assert!(
+        matches!(ack, ProtocolMessage::RootAck { matched: false, .. }),
+        "expected mismatching RootAck while Master still has /src/x, got {ack:?}"
+    );
+    let reqs = a.send_and_drain(ack);
+    let dl_req = reqs
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::DirListRequest { path, .. } if path == &p("/src")))
+        .expect("mismatching RootAck must trigger DirListRequest(/src)");
+    let dl_resp = master_send(master.handle(ALICE, dl_req).unwrap());
+    let reconcile_msgs = a.send_and_drain(dl_resp);
+
+    let del_x = reconcile_msgs
+        .into_iter()
+        .find(|m| {
+            matches!(
+                m,
+                ProtocolMessage::Delete { path, basis, .. }
+                    if path == &p("/src/x") && *basis == file_node(&old_meta)
+            )
+        })
+        .expect("reconciling against Master listing with /src/x must emit Delete(/src/x, basis=old)");
+
+    let del_accept = master_send(master.handle(ALICE, del_x).unwrap());
+    let _ = a.send_and_drain(del_accept);
+
+    // Master and Slave converge with ONLY `y = new`.
+    assert!(!s.central_exists("src/x"));
+    assert_eq!(s.read_central("src/y"), b"new");
+    assert!(!local.join("x").exists());
+    assert_eq!(fs::read(local.join("y")).unwrap(), b"new");
+    assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+
+    let final_report = a
+        .rescan("src")
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+        .expect("rescan emits RootReport");
+    assert!(
+        matches!(
+            master.handle(ALICE, final_report).unwrap(),
+            arborsync_core::master::Reply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "Master and Slave must converge with ONLY /src/y = new"
+    );
+}
+
+/// Round 27 Finding 3:
+/// Recovery-blocked journal operations are scoped by `(checkout_id, op_id)` and
+/// `AwaitingRecovery { path }`: calling `cancel_source_recovery` on another
+/// checkout (`docs`, returning `false`/`None`) or clearing recovery on an
+/// unrelated prefix (`/src/other`) MUST NOT unblock a pending delete on
+/// `/src/x`. Only clearing recovery on a covering prefix (`/src`) unblocks it.
+#[test]
+fn cancel_source_recovery_on_other_checkout_does_not_unblock_awaiting_recovery_delete() {
+    use arborsync_core::{
+        hash::SubtreeRoot,
+        recovery::{EpochId, RecoveryEntry},
+        storage::RedbStorage,
+    };
+
+    let s = SyncSandbox::new();
+    let local_src = s.add_checkout("dev-alice", "src");
+    let local_docs = s.add_checkout("dev-alice", "docs");
+    let store = RedbStorage::in_memory().unwrap();
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local_src), ("docs", "/docs", &local_docs)],
+        store,
+        MemoryContent::new(),
+    );
+    let _ = a.subscribe();
+    let _ = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    let _ = a.finish_crawl().unwrap();
+
+    // 1. Synchronize `/src/x`, then delete `/src/x` -> emits `Delete(/src/x)`.
+    let x_meta = a.seed_local_src("x", b"content");
+    fs::remove_file(local_src.join("x")).unwrap();
+    let del_msgs = a
+        .note_local("src", LocalEvent::Removed(p("/src/x")))
+        .unwrap();
+    let (del_tid, del_op_id) = del_msgs
+        .iter()
+        .find_map(|m| match m {
+            ProtocolMessage::Delete {
+                transfer_id,
+                op_id,
+                path,
+                ..
+            } if path == &p("/src/x") => Some((*transfer_id, *op_id)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Delete(/src/x), got {del_msgs:?}"));
+
+    // 2. Deliver `TransferFailure::RecoveryInProgress` for `/src/x` ->
+    //    marks `("src", op_id)` as `AwaitingRecovery { path: "/src/x" }`.
+    let fail_out = a.send_and_drain(transfer_failed(
+        del_tid,
+        "src",
+        "/src/x",
+        TransferFailure::RecoveryInProgress,
+    ));
+    assert!(
+        fail_out.is_empty(),
+        "RecoveryInProgress must hold outbound delete: {fail_out:?}"
+    );
+
+    // 3. Call `cancel_source_recovery("docs")` (had == false / removed_prefix == None).
+    let (had_docs_recovery, _) = a.cancel_source_recovery("docs").unwrap();
+    assert!(!had_docs_recovery);
+
+    // 4. Deliver matching `RootAck("src", "/src", matched = true)` ->
+    //    assert 0 messages emitted (delete in `src` is STILL blocked!).
+    let after_docs_cancel = a.send_and_drain(root_ack("src", "/src", true, SubtreeRoot::ZERO));
+    assert!(
+        after_docs_cancel.is_empty(),
+        "cancel_source_recovery on unrelated checkout `docs` must NOT unblock /src/x delete: {after_docs_cancel:?}"
+    );
+
+    // 5. Clearing recovery on an unrelated prefix `/src/other` must ALSO NOT
+    //    unblock `/src/x`.
+    let _ = a.send_and_drain(ProtocolMessage::RecoveryState {
+        entries: vec![RecoveryEntry::aborted(
+            p("/src/other"),
+            EpochId::from_bytes([2; 16]),
+            1,
+        )],
+    });
+    let after_unrelated_prefix = a.send_and_drain(root_ack("src", "/src", true, SubtreeRoot::ZERO));
+    assert!(
+        after_unrelated_prefix.is_empty(),
+        "clearing recovery on unrelated prefix /src/other must NOT unblock /src/x delete: {after_unrelated_prefix:?}"
+    );
+
+    // 6. Deliver `RecoveryState` clearing/aborting recovery on `/src` + matching
+    //    `RootAck("src", "/src", matched = true)` -> `Delete(/src/x)` IS dispatched!
+    let _ = a.send_and_drain(ProtocolMessage::RecoveryState {
+        entries: vec![RecoveryEntry::aborted(
+            p("/src"),
+            EpochId::from_bytes([1; 16]),
+            1,
+        )],
+    });
+    let after_covering_clear = a.send_and_drain(root_ack("src", "/src", true, SubtreeRoot::ZERO));
+    assert!(
+        after_covering_clear.iter().any(|m| matches!(
+            m,
+            ProtocolMessage::Delete {
+                op_id,
+                path,
+                basis,
+                ..
+            } if path == &p("/src/x")
+                && *op_id == del_op_id
+                && *basis == file_node(&x_meta)
+        )),
+        "clearing recovery on /src + RootAck(matched=true) must dispatch Delete(/src/x): {after_covering_clear:?}"
+    );
+}
+
+/// Round 27 Finding 4:
+/// Replacing an indexed directory `/src/d` (containing `/src/d/x`) with a
+/// self-referential symlink `d -> d` and then delivering a delayed
+/// `LocalEvent::Removed("/src/d/x")` via `note_local` MUST succeed without
+/// `ELOOP`/`FilesystemLoop`, emit `Delete("/src/d/x")`, and schedule/announce
+/// the obstructing symlink `/src/d` cleanly once the descendant delete settles.
+#[test]
+fn local_removed_under_symlink_loop_succeeds_without_eloop() {
+    use arborsync_core::storage::{CheckoutId, RedbStorage};
+
+    let s = SyncSandbox::new();
+    let mut master = alice_master(&s, MemoryContent::new());
+    master.sub_alice();
+    let local = s.add_checkout("dev-alice", "src");
+    let store = RedbStorage::in_memory().unwrap();
+    let ck = CheckoutId::new("src");
+    let mut a = s.open_slave_with_store(
+        "dev-alice",
+        &[("src", "/src", &local)],
+        store.clone(),
+        MemoryContent::new(),
+    );
+    let _ = a.subscribe();
+    let _ = a.send(ProtocolMessage::SubscribeAck {
+        checkouts: Vec::new(),
+    });
+    let _ = a.finish_crawl().unwrap();
+
+    // 1. Synchronize `/src/d` and `/src/d/x` on both Slave and Master.
+    fs::create_dir(local.join("d")).unwrap();
+    fs::write(local.join("d/x"), b"inside-d").unwrap();
+    let created = a.note_local("src", LocalEvent::Changed(p("/src/d"))).unwrap();
+    for msg in created {
+        match &msg {
+            ProtocolMessage::FileAnnounce { path, new, .. } if new.is_dir() => {
+                assert_eq!(path, &p("/src/d"));
+                let acc = master_send(master.handle(ALICE, msg).unwrap());
+                let _ = a.send_and_drain(acc);
+            }
+            ProtocolMessage::FileAnnounce { path, .. } if path == &p("/src/d/x") => {
+                let (tid, _, _) = master.expect_sig_req(ALICE, msg);
+                let acc = master_send(
+                    master
+                        .apply_bulk(
+                            ALICE,
+                            whole_header_id(tid, "src", "/src/d/x", b"inside-d"),
+                            b"inside-d",
+                        )
+                        .unwrap(),
+                );
+                let _ = a.send_and_drain(acc);
+            }
+            other => panic!("unexpected announce while seeding /src/d/x: {other:?}"),
+        }
+    }
+    assert_eq!(s.read_central("src/d/x"), b"inside-d");
+
+    // 2. Replace `d` on disk with self-referential symlink `d -> d`.
+    fs::remove_dir_all(local.join("d")).unwrap();
+    std::os::unix::fs::symlink("d", local.join("d")).unwrap();
+
+    // 3. Deliver delayed `LocalEvent::Removed("/src/d/x")` via `note_local`:
+    //    must return `Ok(msgs)` with ZERO `FilesystemLoop` error and emit
+    //    `Delete("/src/d/x")` while scheduling `/src/d` for rediscovery.
+    let msgs = a
+        .note_local("src", LocalEvent::Removed(p("/src/d/x")))
+        .expect("note_local Removed under self-referential symlink loop must not ELOOP");
+    let del_dx = msgs
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/d/x")))
+        .expect("expected Delete(/src/d/x) for obstructed descendant");
+
+    // 4. Settle `Delete("/src/d/x")` on Master -> Slave immediately announces
+    //    the obstructing symlink `/src/d` (`d -> d`) cleanly!
+    let del_accept = master_send(master.handle(ALICE, del_dx).unwrap());
+    let after_del = a.send_and_drain(del_accept);
+    let symlink_ann = after_del
+        .into_iter()
+        .find(|m| {
+            matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/d") && new.is_symlink()
+            )
+        })
+        .expect("settling Delete(/src/d/x) must immediately announce obstructing symlink /src/d");
+
+    let (sym_tid, _, _) = master.expect_sig_req(ALICE, symlink_ann);
+    let sym_accept = master_send(
+        master
+            .apply_bulk(ALICE, whole_header_id(sym_tid, "src", "/src/d", b"d"), b"d")
+            .unwrap(),
+    );
+    let _ = a.send_and_drain(sym_accept);
+
+    assert_eq!(
+        fs::read_link(s.central_root().join("src/d")).unwrap(),
+        std::path::PathBuf::from("d")
+    );
+    assert_eq!(
+        fs::read_link(local.join("d")).unwrap(),
+        std::path::PathBuf::from("d")
+    );
+    assert!(store.list_pending_outbound(&ck).unwrap().is_empty());
+
+    let final_report = a
+        .rescan("src")
+        .unwrap()
+        .into_iter()
+        .find(|m| matches!(m, ProtocolMessage::RootReport { .. }))
+        .expect("rescan emits RootReport");
+    assert!(
+        matches!(
+            master.handle(ALICE, final_report).unwrap(),
+            arborsync_core::master::Reply::Send(ProtocolMessage::RootAck { matched: true, .. })
+        ),
+        "Master and Slave must converge with symlink loop /src/d -> d"
+    );
 }

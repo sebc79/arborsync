@@ -380,7 +380,7 @@ impl RescanWalk {
                     generation: 0,
                 })))
             }
-            Inspected::Absent => Ok(None),
+            Inspected::Absent | Inspected::Obstructed(_) => Ok(None),
             Inspected::Skipped => Ok(Some(Walked::Skipped(stat.child))),
         }
     }
