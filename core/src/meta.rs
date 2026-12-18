@@ -587,8 +587,9 @@ impl RootedTarget {
         &self,
     ) -> Result<(Collected, Option<HashSnapshot>), (io::Error, Option<HashSnapshot>)> {
         match open_parent_confined(&self.root, &self.relative) {
-            Ok(ConfinedParentOutcome::Missing | ConfinedParentOutcome::Obstructed(_)) => {
-                Ok((Collected::Absent, None))
+            Ok(ConfinedParentOutcome::Missing) => Ok((Collected::Absent, None)),
+            Ok(ConfinedParentOutcome::Obstructed(rel_anc)) => {
+                Ok((Collected::Obstructed(rel_anc), None))
             }
             Ok(ConfinedParentOutcome::Unreadable) => {
                 log::warn!(
@@ -723,6 +724,25 @@ impl<'a> RootedFs<'a> {
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 
+    /// Strict descriptor-relative observation for completeness-critical walks
+    /// (such as restore manifest collection) that must never confuse an
+    /// unreadable entry (`PermissionDenied`) with an absent entry or a skipped
+    /// special file (FIFO, socket, device).
+    pub fn observe_complete(
+        &self,
+        path: &CanonicalPath,
+    ) -> Result<CompleteObservation, RootedFsError> {
+        let (relative, host) = self.resolve(path)?;
+        match observe_complete_confined(self.root, &relative, &host)
+            .map_err(|source| RootedFsError::Io { path: host, source })?
+        {
+            CompleteObservation::Obstructed(rel_anc) => Ok(CompleteObservation::Obstructed(
+                self.remap_obstructed(rel_anc)?,
+            )),
+            other => Ok(other),
+        }
+    }
+
     pub fn inspect_target(&self, path: &CanonicalPath) -> Result<TargetState, RootedFsError> {
         let (relative, host) = self.resolve(path)?;
         match inspect_target_confined(self.root, &relative)
@@ -766,15 +786,17 @@ impl<'a> RootedFs<'a> {
     /// Confined directory listing using `openat(..., O_NOFOLLOW | O_DIRECTORY)`
     /// + `fdopendir` + `readdir`.
     ///
-    /// Returns `Ok(None)` when a descendant directory is missing, obstructed by
-    /// a symlink or non-directory, or unreadable (`PermissionDenied`, logged).
-    /// Root-level errors (e.g. `ENOENT` / `ENOTDIR` / `EACCES` opening `self.root`
-    /// itself) are propagated as `Err(RootedFsError::Io { .. })`.
+    /// Preserves the exact distinction between a listed directory (`Entries`),
+    /// a missing descendant (`Missing`), a non-directory/symlink obstruction
+    /// (`Obstructed`, remapped into central coordinates), and a
+    /// permission-denied descendant (`Unreadable`). Callers choose their
+    /// completeness policy explicitly. Root-level errors opening `self.root`
+    /// itself are propagated as `Err(RootedFsError::Io { .. })`.
     pub fn read_dir_names(
         &self,
         dir: &CanonicalPath,
         skip_reserved_at_root: bool,
-    ) -> Result<Option<Vec<String>>, RootedFsError> {
+    ) -> Result<DirectoryListing, RootedFsError> {
         let (relative, host) = self.resolve(dir)?;
         let dir_fd = match open_dir_confined(self.root, &relative).map_err(|source| {
             RootedFsError::Io {
@@ -783,15 +805,17 @@ impl<'a> RootedFs<'a> {
             }
         })? {
             ConfinedDirOutcome::Dir(fd) => fd,
-            ConfinedDirOutcome::Missing | ConfinedDirOutcome::Obstructed(_) => return Ok(None),
-            ConfinedDirOutcome::Unreadable => {
-                log::warn!("skipping {}: permission denied", host.display());
-                return Ok(None);
+            ConfinedDirOutcome::Missing => return Ok(DirectoryListing::Missing),
+            ConfinedDirOutcome::Obstructed(rel_anc) => {
+                return Ok(DirectoryListing::Obstructed(
+                    self.remap_obstructed(rel_anc)?,
+                ));
             }
+            ConfinedDirOutcome::Unreadable => return Ok(DirectoryListing::Unreadable),
         };
         let skip_reserved = skip_reserved_at_root && relative.is_root();
         read_dir_names_owned_fd(dir_fd, &host, skip_reserved)
-            .map(Some)
+            .map(DirectoryListing::Entries)
             .map_err(|source| RootedFsError::Io { path: host, source })
     }
 
@@ -805,15 +829,19 @@ impl<'a> RootedFs<'a> {
     ) -> Result<Collected, RootedFsError> {
         match self.inspect_for_hash_cached(path, previous)? {
             Inspected::Ready(meta) => Ok(Collected::Present(meta)),
-            Inspected::Absent | Inspected::Obstructed(_) => Ok(Collected::Absent),
+            Inspected::Absent => Ok(Collected::Absent),
+            Inspected::Obstructed(anc) => Ok(Collected::Obstructed(anc)),
             Inspected::Skipped => Ok(Collected::Skipped),
-            Inspected::NeedHash(target) => target
-                .collect_for_hash()
-                .map(|(collected, _)| collected)
-                .map_err(|(source, _)| RootedFsError::Io {
+            Inspected::NeedHash(target) => match target.collect_for_hash() {
+                Ok((Collected::Obstructed(rel_anc), _)) => {
+                    Ok(Collected::Obstructed(self.remap_obstructed(rel_anc)?))
+                }
+                Ok((collected, _)) => Ok(collected),
+                Err((source, _)) => Err(RootedFsError::Io {
                     path: target.display_path(),
                     source,
                 }),
+            },
         }
     }
 
@@ -1291,6 +1319,32 @@ fn is_live_dir_confined(root: &Path, relative: &CanonicalPath) -> io::Result<boo
     }
 }
 
+/// Outcome of a confined [`RootedFs::read_dir_names`] call. Distinguishes
+/// missing, obstructed, and permission-denied descendant directories so
+/// completeness-critical walks (e.g. restore) cannot silently treat an
+/// unreadable directory as empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectoryListing {
+    Entries(Vec<String>),
+    Missing,
+    Obstructed(CanonicalPath),
+    Unreadable,
+}
+
+/// Strict observation of a single filesystem path for completeness-critical
+/// walks (such as restore manifest collection) that must never confuse a
+/// permission-denied file (`Unreadable`) with a missing entry (`Absent`) or a
+/// skipped special file (`Special`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompleteObservation {
+    Present(VerifiedMetadata),
+    Absent,
+    Obstructed(CanonicalPath),
+    Unreadable,
+    /// Non-regular special file (FIFO, socket, device) skipped by spec §6.
+    Special,
+}
+
 /// Fully observe `relative` beneath `root` using descriptor-relative confined
 /// traversal (`openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fstatat`/`openat`/`readlinkat`).
 fn observe_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Observation> {
@@ -1309,11 +1363,280 @@ fn observe_confined(root: &Path, relative: &CanonicalPath) -> io::Result<Observa
                 Collected::Present(meta) => {
                     Ok(Observation::Present(VerifiedMetadata::from_disk(meta)))
                 }
-                Collected::Absent => Ok(Observation::Absent),
+                Collected::Absent | Collected::Obstructed(_) => Ok(Observation::Absent),
                 Collected::Skipped => Ok(Observation::Unreadable),
             }
         }
     }
+}
+
+fn observe_complete_confined(
+    root: &Path,
+    relative: &CanonicalPath,
+    display_path: &Path,
+) -> io::Result<CompleteObservation> {
+    match open_parent_confined(root, relative)? {
+        ConfinedParentOutcome::Missing => Ok(CompleteObservation::Absent),
+        ConfinedParentOutcome::Obstructed(rel_anc) => Ok(CompleteObservation::Obstructed(rel_anc)),
+        ConfinedParentOutcome::Unreadable => Ok(CompleteObservation::Unreadable),
+        ConfinedParentOutcome::Root => observe_complete_host(root),
+        ConfinedParentOutcome::Entry { parent_fd, leaf } => {
+            observe_complete_entry_at(parent_fd.as_raw_fd(), &leaf, display_path)
+        }
+    }
+}
+
+fn observe_complete_entry_at(
+    parent_fd: RawFd,
+    leaf: &CStr,
+    display_path: &Path,
+) -> io::Result<CompleteObservation> {
+    for attempt in 0..=MAX_COLLECT_RETRIES {
+        let st = match fstatat_nofollow(parent_fd, leaf) {
+            Ok(st) => st,
+            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err) => return Err(err),
+        };
+        if st.is_dir() {
+            return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
+                FileMetadata::directory(st.mtime_ns(), st.mode()),
+            )));
+        }
+        if st.is_symlink() {
+            let link_mtime_ns = st.mtime_ns();
+            match readlinkat_confined(parent_fd, leaf, st.len()) {
+                Ok(bytes) => {
+                    let st_after = match fstatat_nofollow(parent_fd, leaf) {
+                        Ok(after) => after,
+                        Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            return Ok(CompleteObservation::Unreadable);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if !symlink_stat_stable(&st, &st_after) {
+                        if attempt < MAX_COLLECT_RETRIES {
+                            continue;
+                        }
+                        return Err(io::Error::other(
+                            "symlink changed concurrently during complete observation",
+                        ));
+                    }
+                    let meta = FileMetadata::symlink(
+                        bytes.len() as u64,
+                        link_mtime_ns,
+                        SYMLINK_MODE,
+                        hash_bytes(&bytes),
+                    );
+                    return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
+                        meta,
+                    )));
+                }
+                Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return Ok(CompleteObservation::Unreadable);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    if attempt < MAX_COLLECT_RETRIES {
+                        continue;
+                    }
+                    return Err(io::Error::other(
+                        "entry type changed repeatedly during complete observation",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if entry_kind(&st).is_none() {
+            log::warn!("skipping special file {}", display_path.display());
+            return Ok(CompleteObservation::Special);
+        }
+
+        let (mut file, fst_before) = match open_regular_at_nofollow(parent_fd, leaf) {
+            Ok(pair) => pair,
+            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::InvalidInput
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP | libc::EMLINK)
+                    ) =>
+            {
+                if attempt < MAX_COLLECT_RETRIES {
+                    continue;
+                }
+                return Err(io::Error::other(
+                    "entry type changed repeatedly during complete observation",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let content_hash = match hash_open_file(&mut file) {
+            Ok(hash) => hash,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err) => return Err(err),
+        };
+        let fst_after = match fstat_fd(file.as_raw_fd()) {
+            Ok(after) => after,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err) => return Err(err),
+        };
+        if !regular_stat_stable(&fst_before, &fst_after) {
+            if attempt < MAX_COLLECT_RETRIES {
+                continue;
+            }
+            return Err(io::Error::other(
+                "file changed concurrently during complete observation",
+            ));
+        }
+        let meta = FileMetadata::file(
+            fst_after.len(),
+            fst_after.mtime_ns(),
+            fst_after.mode(),
+            content_hash,
+        );
+        return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
+            meta,
+        )));
+    }
+    Err(io::Error::other(
+        "exceeded retry bound during complete observation",
+    ))
+}
+
+fn observe_complete_host(host: &Path) -> io::Result<CompleteObservation> {
+    for attempt in 0..=MAX_COLLECT_RETRIES {
+        let st = match fs::symlink_metadata(host) {
+            Ok(md) => EntryStat::from_metadata(&md),
+            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err) => return Err(err),
+        };
+        if st.is_dir() {
+            return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
+                FileMetadata::directory(st.mtime_ns(), st.mode()),
+            )));
+        }
+        if st.is_symlink() {
+            let link_mtime_ns = st.mtime_ns();
+            match fs::read_link(host) {
+                Ok(target) => {
+                    let st_after = match fs::symlink_metadata(host) {
+                        Ok(after) => EntryStat::from_metadata(&after),
+                        Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            return Ok(CompleteObservation::Unreadable);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if !symlink_stat_stable(&st, &st_after) {
+                        if attempt < MAX_COLLECT_RETRIES {
+                            continue;
+                        }
+                        return Err(io::Error::other(
+                            "symlink changed concurrently during complete observation",
+                        ));
+                    }
+                    let bytes = target.as_os_str().as_bytes();
+                    let meta = FileMetadata::symlink(
+                        bytes.len() as u64,
+                        link_mtime_ns,
+                        SYMLINK_MODE,
+                        hash_bytes(bytes),
+                    );
+                    return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
+                        meta,
+                    )));
+                }
+                Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return Ok(CompleteObservation::Unreadable);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    if attempt < MAX_COLLECT_RETRIES {
+                        continue;
+                    }
+                    return Err(io::Error::other(
+                        "entry type changed repeatedly during complete observation",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if entry_kind(&st).is_none() {
+            log::warn!("skipping special file {}", host.display());
+            return Ok(CompleteObservation::Special);
+        }
+
+        let (mut file, fst_before) = match open_regular_nofollow(host) {
+            Ok((f, md)) => (f, EntryStat::from_metadata(&md)),
+            Err(err) if is_absent_err(&err) => return Ok(CompleteObservation::Absent),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::InvalidInput
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP | libc::EMLINK)
+                    ) =>
+            {
+                if attempt < MAX_COLLECT_RETRIES {
+                    continue;
+                }
+                return Err(io::Error::other(
+                    "entry type changed repeatedly during complete observation",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let content_hash = match hash_open_file(&mut file) {
+            Ok(hash) => hash,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err) => return Err(err),
+        };
+        let fst_after = match file.metadata() {
+            Ok(after) => EntryStat::from_metadata(&after),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(CompleteObservation::Unreadable);
+            }
+            Err(err) => return Err(err),
+        };
+        if !regular_stat_stable(&fst_before, &fst_after) {
+            if attempt < MAX_COLLECT_RETRIES {
+                continue;
+            }
+            return Err(io::Error::other(
+                "file changed concurrently during complete observation",
+            ));
+        }
+        let meta = FileMetadata::file(
+            fst_after.len(),
+            fst_after.mtime_ns(),
+            fst_after.mode(),
+            content_hash,
+        );
+        return Ok(CompleteObservation::Present(VerifiedMetadata::from_disk(
+            meta,
+        )));
+    }
+    Err(io::Error::other(
+        "exceeded retry bound during complete observation",
+    ))
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
@@ -1622,6 +1945,11 @@ pub fn hash_file(host: &Path) -> Result<ContentHash, io::Error> {
 pub enum Collected {
     Present(FileMetadata),
     Absent,
+    /// A strict ancestor component exists as a non-directory (regular file,
+    /// symlink, symlink loop, etc.), obstructing traversal at this canonical
+    /// path (root-relative for [`RootedTarget::collect_for_hash`], remapped
+    /// into central coordinates for [`RootedFs::collect_for_rescan_status`]).
+    Obstructed(CanonicalPath),
     Skipped,
 }
 
@@ -1735,7 +2063,7 @@ impl Observation {
 pub fn observe_path(host: &Path) -> Result<Observation, io::Error> {
     Ok(match collect_from_path_status(host)? {
         Collected::Present(meta) => Observation::Present(VerifiedMetadata::from_disk(meta)),
-        Collected::Absent => Observation::Absent,
+        Collected::Absent | Collected::Obstructed(_) => Observation::Absent,
         Collected::Skipped => Observation::Unreadable,
     })
 }
@@ -1756,7 +2084,7 @@ pub fn collect_cached(
 pub fn collect_from_path(host: &Path) -> Result<Option<FileMetadata>, io::Error> {
     Ok(match collect_from_path_status(host)? {
         Collected::Present(meta) => Some(meta),
-        Collected::Absent | Collected::Skipped => None,
+        Collected::Absent | Collected::Obstructed(_) | Collected::Skipped => None,
     })
 }
 
@@ -2313,6 +2641,7 @@ fn inspect_stat_for_hash(
                 match collected {
                     Collected::Present(meta) => Inspected::Ready(meta),
                     Collected::Absent => Inspected::Absent,
+                    Collected::Obstructed(anc) => Inspected::Obstructed(anc),
                     Collected::Skipped => Inspected::Skipped,
                 }
             }
@@ -2584,7 +2913,8 @@ pub fn collect_for_rescan_status(
 ) -> Result<Collected, io::Error> {
     match inspect_for_hash(host, previous)? {
         Inspected::Ready(meta) => Ok(Collected::Present(meta)),
-        Inspected::Absent | Inspected::Obstructed(_) => Ok(Collected::Absent),
+        Inspected::Absent => Ok(Collected::Absent),
+        Inspected::Obstructed(anc) => Ok(Collected::Obstructed(anc)),
         Inspected::Skipped => Ok(Collected::Skipped),
         Inspected::NeedHash(_) => collect_from_path_status(host),
     }
@@ -2599,7 +2929,7 @@ pub fn collect_for_rescan(
 ) -> Result<Option<FileMetadata>, io::Error> {
     Ok(match collect_for_rescan_status(host, previous)? {
         Collected::Present(meta) => Some(meta),
-        Collected::Absent | Collected::Skipped => None,
+        Collected::Absent | Collected::Obstructed(_) | Collected::Skipped => None,
     })
 }
 
@@ -3560,5 +3890,111 @@ mod tests {
             prefixed.inspect_target(&p("/other/d/x")),
             Err(RootedFsError::Path(PathError::EscapesRoot))
         ));
+    }
+
+    #[test]
+    fn read_dir_names_and_observe_complete_distinguish_missing_obstructed_special_and_unreadable() {
+        let p = |raw: &str| CanonicalPath::parse(raw).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file.txt"), b"hello").unwrap();
+        std::os::unix::fs::symlink("file.txt", root.join("sub/link")).unwrap();
+        let fifo = root.join("sub/pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+
+        let prefix = p("/src");
+        let prefixed = RootedFs::new(root, &prefix);
+
+        // DirectoryListing: Entries, Missing, Obstructed (remapped).
+        let DirectoryListing::Entries(mut names) =
+            prefixed.read_dir_names(&p("/src/sub"), false).unwrap()
+        else {
+            panic!("expected Entries for /src/sub");
+        };
+        names.sort();
+        assert_eq!(names, vec!["file.txt", "link", "pipe"]);
+        assert_eq!(
+            prefixed.read_dir_names(&p("/src/missing"), false).unwrap(),
+            DirectoryListing::Missing
+        );
+        assert_eq!(
+            prefixed
+                .read_dir_names(&p("/src/sub/file.txt"), false)
+                .unwrap(),
+            DirectoryListing::Obstructed(p("/src/sub/file.txt"))
+        );
+        assert_eq!(
+            prefixed.read_dir_names(&p("/src/sub/link"), false).unwrap(),
+            DirectoryListing::Obstructed(p("/src/sub/link"))
+        );
+
+        // CompleteObservation: Present (dir/file/symlink), Absent, Obstructed, Special (FIFO).
+        assert!(matches!(
+            prefixed.observe_complete(&p("/src/sub")).unwrap(),
+            CompleteObservation::Present(v) if v.is_dir()
+        ));
+        assert!(matches!(
+            prefixed.observe_complete(&p("/src/sub/file.txt")).unwrap(),
+            CompleteObservation::Present(v) if v.as_meta().is_file()
+        ));
+        assert!(matches!(
+            prefixed.observe_complete(&p("/src/sub/link")).unwrap(),
+            CompleteObservation::Present(v) if v.as_meta().is_symlink()
+        ));
+        assert_eq!(
+            prefixed.observe_complete(&p("/src/sub/missing")).unwrap(),
+            CompleteObservation::Absent
+        );
+        assert_eq!(
+            prefixed
+                .observe_complete(&p("/src/sub/file.txt/child"))
+                .unwrap(),
+            CompleteObservation::Obstructed(p("/src/sub/file.txt"))
+        );
+        assert_eq!(
+            prefixed.observe_complete(&p("/src/sub/pipe")).unwrap(),
+            CompleteObservation::Special
+        );
+
+        // Unreadable directory and unreadable regular file (skipped when running as root).
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let locked_dir = root.join("locked_dir");
+            fs::create_dir(&locked_dir).unwrap();
+            fs::write(locked_dir.join("inside.txt"), b"secret").unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let locked_file = root.join("sub/locked.txt");
+            fs::write(&locked_file, b"cant-read").unwrap();
+            fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+            assert_eq!(
+                prefixed
+                    .read_dir_names(&p("/src/locked_dir"), false)
+                    .unwrap(),
+                DirectoryListing::Unreadable
+            );
+            assert_eq!(
+                prefixed
+                    .observe_complete(&p("/src/locked_dir/inside.txt"))
+                    .unwrap(),
+                CompleteObservation::Unreadable
+            );
+            // chmod 000 regular file MUST be Unreadable, NEVER Special!
+            assert_eq!(
+                prefixed
+                    .observe_complete(&p("/src/sub/locked.txt"))
+                    .unwrap(),
+                CompleteObservation::Unreadable
+            );
+
+            // Restore permissions so tempdir cleanup succeeds.
+            let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o644));
+        }
     }
 }

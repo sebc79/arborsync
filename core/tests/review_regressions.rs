@@ -23278,15 +23278,16 @@ fn master_local_removed_under_symlink_loop_and_file_parent_succeeds_without_eloo
     assert_eq!(indexed_f.content_hash(), hash_bytes(b"replacement"));
 }
 
-/// Round 29 Finding 1a:
+/// Round 29 Finding 1a + Round 30 Finding 4:
 /// An asynchronous `HashNeed` carries a `RootedTarget` (never an unconfined raw
 /// host `PathBuf`) and resolves every ancestor beneath the root with
 /// `openat(..., O_NOFOLLOW | O_DIRECTORY)`. If an intermediate directory `/src/d`
 /// is replaced by a symlink pointing outside the checkout (or central root)
-/// BEFORE `job.run()` executes, `job.run()` MUST return `HashOutcome::Absent`,
-/// NEVER read bytes from the outside directory, and delivering `done` back to
-/// Slave or Master MUST cleanly resolve the obstruction without indexing or
-/// announcing outside content.
+/// BEFORE `job.run()` executes, `job.run()` MUST return
+/// `HashOutcome::Obstructed(rel_anc)`, NEVER read bytes from the outside
+/// directory, and delivering `done` back to Slave or Master MUST cleanly
+/// resolve the obstruction and rediscover `/src/d` as the obstructing symlink
+/// without indexing or announcing outside content.
 #[test]
 fn async_hash_need_refuses_symlink_swap_outside_checkout() {
     use arborsync_core::hashing::HashOutcome;
@@ -23320,8 +23321,8 @@ fn async_hash_need_refuses_symlink_swap_outside_checkout() {
 
         let done = job.run();
         assert!(
-            matches!(done.outcome, HashOutcome::Absent),
-            "symlink-swapped parent must yield HashOutcome::Absent, never read outside: {done:?}"
+            matches!(done.outcome, HashOutcome::Obstructed(ref anc) if anc == &p("/d")),
+            "symlink-swapped parent must yield HashOutcome::Obstructed(/d), never read outside: {done:?}"
         );
 
         let mut msgs = a.commit_hashed_batch(vec![done]).unwrap();
@@ -23334,6 +23335,20 @@ fn async_hash_need_refuses_symlink_swap_outside_checkout() {
             "Slave must NEVER announce outside content: {msgs:?}"
         );
         assert_eq!(a.meta("src", &p("/src/d/f")).unwrap(), None);
+        assert!(
+            a.meta("src", &p("/src/d"))
+                .unwrap()
+                .is_some_and(|meta| meta.is_symlink()),
+            "Slave must preserve Obstructed and rediscover /src/d as symlink"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/d") && new.is_symlink()
+            )),
+            "Slave must announce the obstructing symlink /src/d: {msgs:?}"
+        );
     }
 
     // 2. Master side: Master::plan_local queues a HashNeed for `/src/d/f`, then
@@ -23362,8 +23377,8 @@ fn async_hash_need_refuses_symlink_swap_outside_checkout() {
 
         let done = job.run();
         assert!(
-            matches!(done.outcome, HashOutcome::Absent),
-            "Master symlink-swapped parent must yield HashOutcome::Absent: {done:?}"
+            matches!(done.outcome, HashOutcome::Obstructed(ref anc) if anc == &p("/src/d")),
+            "Master symlink-swapped parent must yield HashOutcome::Obstructed(/src/d): {done:?}"
         );
 
         let followup = m.commit_hashed_batch(vec![done]).unwrap();
@@ -23380,6 +23395,20 @@ fn async_hash_need_refuses_symlink_swap_outside_checkout() {
             "Master must NEVER fan out outside content: {polled:?}"
         );
         assert_eq!(m.meta(&p("/src/d/f")).unwrap(), None);
+        assert!(
+            m.meta(&p("/src/d"))
+                .unwrap()
+                .is_some_and(|meta| meta.is_symlink()),
+            "Master must preserve Obstructed and rediscover /src/d as symlink"
+        );
+        assert!(
+            polled.iter().any(|msg| matches!(
+                msg,
+                ProtocolMessage::FileAnnounce { path, new, .. }
+                    if path == &p("/src/d") && new.is_symlink()
+            )),
+            "Master must fan out the obstructing symlink /src/d: {polled:?}"
+        );
     }
 }
 

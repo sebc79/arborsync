@@ -1440,7 +1440,7 @@ mod tests {
     use crate::recovery::{EpochId, prefixes_overlap};
     use crate::slave::SidecarPolicy;
     use crate::slave::operations::{
-        Blocked, ClaimOp, DirCasBasis, SettledOperation, locks_conflict,
+        Blocked, ClaimOp, DirCasBasis, ReleaseDisposition, SettledOperation, locks_conflict,
     };
 
     fn p(raw: &str) -> CanonicalPath {
@@ -2163,7 +2163,9 @@ mod tests {
         assert!(reg.has_subtree_rename_or_delete("src", &p("/src/dst/child")));
         assert!(!reg.has_subtree_rename_or_delete("src", &p("/src")));
         reg.assert_invariants();
-        let released = reg.release(ren).expect("release rename");
+        let released = reg
+            .release_claim(ren, ReleaseDisposition::Settled)
+            .expect("release rename");
         assert_eq!(released.claim_id, ren);
         assert_eq!(reg.rename_count(), 0);
         assert!(reg.is_empty());

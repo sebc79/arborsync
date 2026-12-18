@@ -331,8 +331,15 @@ impl RescanWalk {
             let remaining = match meta::RootedFs::at_root(&self.local)
                 .read_dir_names(&rel_dir, rel_dir.is_root())
             {
-                Ok(Some(names)) => names,
-                Ok(None) => continue,
+                Ok(meta::DirectoryListing::Entries(names)) => names,
+                Ok(meta::DirectoryListing::Missing | meta::DirectoryListing::Obstructed(_)) => {
+                    continue;
+                }
+                Ok(meta::DirectoryListing::Unreadable) => {
+                    let host = canonical_to_host(&self.local, &rel_dir);
+                    log::warn!("skipping {}: permission denied", host.display());
+                    continue;
+                }
                 Err(meta::RootedFsError::Io { source, .. })
                     if source.kind() == io::ErrorKind::NotFound =>
                 {
@@ -445,22 +452,44 @@ pub(crate) fn walk_children<E>(
     let mut pending = vec![start.clone()];
     while let Some(dir) = pending.pop() {
         let rel = strip_central(central, &dir).map_err(&mut on_path)?;
+        let host = canonical_to_host(root, &rel);
         let entries = match rooted.read_dir_names(&rel, skip_reserved_at_root && rel.is_root()) {
-            Ok(Some(entries)) => entries,
-            Ok(None) => continue,
+            Ok(meta::DirectoryListing::Entries(entries)) => entries,
+            Ok(meta::DirectoryListing::Missing) => {
+                if skip_missing_or_not_dir {
+                    continue;
+                }
+                return Err(on_io(
+                    &host,
+                    io::Error::new(io::ErrorKind::NotFound, "directory vanished during walk"),
+                ));
+            }
+            Ok(meta::DirectoryListing::Obstructed(_)) => {
+                if skip_missing_or_not_dir {
+                    continue;
+                }
+                return Err(on_io(
+                    &host,
+                    io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "directory obstructed during walk",
+                    ),
+                ));
+            }
+            Ok(meta::DirectoryListing::Unreadable) => {
+                if skip_eperm {
+                    log::warn!("skipping {}: permission denied", host.display());
+                    continue;
+                }
+                return Err(on_io(
+                    &host,
+                    io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+                ));
+            }
             Err(meta::RootedFsError::Io { path, source })
                 if skip_eperm && source.kind() == io::ErrorKind::PermissionDenied =>
             {
                 log::warn!("skipping {}: permission denied", path.display());
-                continue;
-            }
-            Err(meta::RootedFsError::Io { source, .. })
-                if skip_missing_or_not_dir
-                    && matches!(
-                        source.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-            {
                 continue;
             }
             Err(meta::RootedFsError::Io { path, source }) => return Err(on_io(&path, source)),

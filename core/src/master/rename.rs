@@ -542,6 +542,9 @@ impl Master {
             meta::Collected::Absent => {
                 return self.rediscover_rename_paths([from, to], unverified);
             }
+            meta::Collected::Obstructed(obstructing_ancestor) => {
+                return self.rediscover_rename_paths([obstructing_ancestor, from, to], unverified);
+            }
             meta::Collected::Skipped => {
                 unverified.mark(CheckoutId::master(), to);
                 return Ok(HashPlan::default());

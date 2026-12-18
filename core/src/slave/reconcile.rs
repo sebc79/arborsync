@@ -711,7 +711,7 @@ impl Slave {
                 }
                 Some(meta)
             }
-            meta::Collected::Absent => {
+            meta::Collected::Absent | meta::Collected::Obstructed(_) => {
                 self.clear_unresolved_prefix(checkout_id, &central)?;
                 None
             }

@@ -679,6 +679,20 @@ pub(super) enum ClaimHandle {
     },
 }
 
+/// Explicit journal-scheduler disposition required whenever releasing a claim
+/// that may own durable `PENDING_OUTBOUND` operations (`ClaimOp::Delete` or
+/// `ClaimOp::Rename`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReleaseDisposition {
+    Settled,
+    Requeue,
+    AwaitRecovery(RecoveryDependency),
+    AwaitSubscription,
+    DeferForReconciliation,
+    Superseded,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Blocked;
 
@@ -865,6 +879,29 @@ impl ClaimOp {
 
     fn is_structural(&self) -> bool {
         matches!(self, Self::Delete { .. } | Self::Rename { .. })
+    }
+
+    fn is_durable(&self) -> bool {
+        matches!(self, Self::Delete { .. } | Self::Rename { .. })
+    }
+
+    fn for_each_durable_op_id(&self, mut f: impl FnMut(OperationId)) {
+        match self {
+            Self::Delete { remaining, .. } => {
+                for &(_, op_id, _) in remaining.values() {
+                    f(op_id);
+                }
+            }
+            Self::Rename { op_id, .. } => f(*op_id),
+            Self::Hashing { .. }
+            | Self::Staged { .. }
+            | Self::Announce { .. }
+            | Self::RecoveryPush { .. }
+            | Self::RecoveryDelete { .. }
+            | Self::InboundTransfer { .. }
+            | Self::InboundMeta { .. }
+            | Self::InboundPull { .. } => {}
+        }
     }
 
     fn is_steady_outbound(&self) -> bool {
@@ -1242,7 +1279,61 @@ impl OperationRegistry {
         claim_id
     }
 
+    fn apply_release_disposition(
+        &mut self,
+        checkout_id: &str,
+        op: &ClaimOp,
+        disposition: &ReleaseDisposition,
+    ) {
+        op.for_each_durable_op_id(|op_id| match disposition {
+            ReleaseDisposition::Settled | ReleaseDisposition::Superseded => {
+                self.journal_scheduler.on_settled(checkout_id, op_id);
+            }
+            ReleaseDisposition::Requeue => {
+                self.journal_scheduler.enqueue_ready(checkout_id, op_id);
+            }
+            ReleaseDisposition::AwaitRecovery(dep) => {
+                self.journal_scheduler
+                    .defer_until_recovery(checkout_id, op_id, dep.clone());
+            }
+            ReleaseDisposition::AwaitSubscription => {
+                self.journal_scheduler
+                    .defer_until_subscription(checkout_id, op_id);
+            }
+            ReleaseDisposition::DeferForReconciliation => {
+                self.journal_scheduler
+                    .defer_for_reconciliation(checkout_id, op_id);
+            }
+        });
+    }
+
+    /// Release any claim, applying `disposition` to every durable
+    /// `PENDING_OUTBOUND` `OperationId` owned by `ClaimOp::Delete` or
+    /// `ClaimOp::Rename`.
+    pub(super) fn release_claim(
+        &mut self,
+        claim_id: ClaimId,
+        disposition: ReleaseDisposition,
+    ) -> Option<ReleasedWork> {
+        let released = self.remove_claim_raw(claim_id)?;
+        self.apply_release_disposition(&released.checkout_id, &released.op, &disposition);
+        Some(released)
+    }
+
+    /// Release a non-durable claim (asserts in debug builds that durable
+    /// `Delete`/`Rename` claims go through [`Self::release_claim`]).
     pub(super) fn release(&mut self, claim_id: ClaimId) -> Option<ReleasedWork> {
+        debug_assert!(
+            !self
+                .claims
+                .get(&claim_id)
+                .is_some_and(|rec| rec.op.is_durable()),
+            "durable claims must be released via release_claim with an explicit ReleaseDisposition"
+        );
+        self.remove_claim_raw(claim_id)
+    }
+
+    fn remove_claim_raw(&mut self, claim_id: ClaimId) -> Option<ReleasedWork> {
         let record = self.claims.remove(&claim_id)?;
         let structural = record.op.is_structural();
         if record.op.has_locks() {
@@ -1352,7 +1443,9 @@ impl OperationRegistry {
 
     pub(super) fn rollback_claim_handle(&mut self, handle: ClaimHandle) -> Option<ReleasedWork> {
         match handle {
-            ClaimHandle::Full(claim_id) => self.release(claim_id),
+            ClaimHandle::Full(claim_id) => {
+                self.release_claim(claim_id, ReleaseDisposition::Requeue)
+            }
             ClaimHandle::DeleteRetryTransfer {
                 claim_id,
                 transfer_id,
@@ -1368,21 +1461,21 @@ impl OperationRegistry {
                 if self.transfer_to_claim.get(&transfer_id) == Some(&claim_id) {
                     self.transfer_to_claim.remove(&transfer_id);
                 }
+                let (path, op_id, dir_basis) = removed_entry;
+                self.journal_scheduler.enqueue_ready(&checkout_id, op_id);
                 if now_empty {
-                    self.release(claim_id)
-                } else {
-                    let (path, op_id, dir_basis) = removed_entry;
-                    let mut remaining = HashMap::with_capacity(1);
-                    remaining.insert(transfer_id, (path.clone(), op_id, dir_basis));
-                    Some(ReleasedWork {
-                        claim_id,
-                        checkout_id,
-                        op: ClaimOp::Delete {
-                            root: path,
-                            remaining,
-                        },
-                    })
+                    let _ = self.remove_claim_raw(claim_id);
                 }
+                let mut remaining = HashMap::with_capacity(1);
+                remaining.insert(transfer_id, (path.clone(), op_id, dir_basis));
+                Some(ReleasedWork {
+                    claim_id,
+                    checkout_id,
+                    op: ClaimOp::Delete {
+                        root: path,
+                        remaining,
+                    },
+                })
             }
         }
     }
@@ -2377,7 +2470,9 @@ impl OperationRegistry {
                 };
                 self.transfer_to_claim.remove(&id);
                 if now_empty {
-                    self.release(claim_id);
+                    // Ownership of the final durable delete op transfers via
+                    // `SettledOperation::Delete` to `Slave::on_transfer_outcome`.
+                    self.remove_claim_raw(claim_id);
                 }
                 Some(SettledOperation::Delete {
                     checkout_id: rec_ck,
@@ -2390,7 +2485,9 @@ impl OperationRegistry {
             | ClaimOp::Rename { .. }
             | ClaimOp::RecoveryPush { .. }
             | ClaimOp::RecoveryDelete { .. } => {
-                let released = self.release(claim_id)?;
+                // Ownership of `ClaimOp::Rename` transfers via
+                // `SettledOperation::Rename` to `Slave::on_transfer_outcome`.
+                let released = self.remove_claim_raw(claim_id)?;
                 match released.op {
                     ClaimOp::Announce { path, .. } => Some(SettledOperation::Announce {
                         checkout_id: released.checkout_id,
@@ -2514,15 +2611,16 @@ impl OperationRegistry {
                 })
                 .collect();
             for id in ids {
-                self.release(id);
+                self.release_claim(id, ReleaseDisposition::Requeue);
             }
         }
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
         self.rename_hints.drop_checkout(checkout_id);
         // Intentionally preserve `journal_scheduler` (`blocked`, `ready_queue`,
         // `reconcile_round`) so blocked journal ops remain gated until the
-        // overlapping recovery prefix clears or the session resets, and
-        // ready-queued ops remain scheduled for the next reconciliation round.
+        // overlapping recovery prefix clears or the session resets, while
+        // unrelated durable ops released above are requeued into `ready_queue`
+        // for the next reconciliation round.
     }
 
     pub(super) fn clear_outbound_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
@@ -2542,7 +2640,7 @@ impl OperationRegistry {
                 })
                 .collect();
             for id in ids {
-                self.release(id);
+                self.release_claim(id, ReleaseDisposition::Requeue);
             }
         }
         if !self.dirty.is_empty() {
@@ -2564,7 +2662,7 @@ impl OperationRegistry {
                 .filter_map(|(&id, rec)| (rec.checkout_id == checkout_id).then_some(id))
                 .collect();
             for id in ids {
-                self.release(id);
+                self.release_claim(id, ReleaseDisposition::Superseded);
             }
         }
         self.completed_inbound.clear_checkout(&(), checkout_id);
@@ -3683,7 +3781,7 @@ mod tests {
             )
             .unwrap();
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
-        reg.release(del_root);
+        reg.release_claim(del_root, ReleaseDisposition::Settled);
         assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
 
         let ren = reg.record_rename(
@@ -3696,7 +3794,7 @@ mod tests {
             None,
         );
         assert!(reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
-        reg.release(ren);
+        reg.release_claim(ren, ReleaseDisposition::Settled);
         assert!(!reg.is_blocked_except_matching_announce("src", &p("/src/a"), EntryKind::File, n1));
 
         // Descendant claim under file path -> blocked!
@@ -3933,6 +4031,156 @@ mod tests {
         assert!(reg.ready_journal_ops("docs").is_none());
         assert!(reg.is_journal_op_ready("docs", op1));
         assert_eq!(reg.reconcile_round("docs"), 0);
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn release_disposition_requeues_durable_claims_on_clear_outbound_and_supersedes_on_drop() {
+        let mut reg = OperationRegistry::new();
+        let node = FileNode::from_bytes([0x55; 32]);
+        let op_x = OperationId::legacy([0xD1; 16]).unwrap();
+        let op_y = OperationId::legacy([0xD2; 16]).unwrap();
+        let op_z = OperationId::legacy([0xD3; 16]).unwrap();
+        let op_other = OperationId::legacy([0xD4; 16]).unwrap();
+
+        // 1. `clear_outbound_checkout`: `op_x` is already `AwaitingRecovery`;
+        //    unrelated in-flight `Delete(y)` and `Rename(z)` MUST be requeued
+        //    into `ready_queue` while `op_x` stays `AwaitingRecovery`.
+        reg.record_delete(
+            "src",
+            p("/src/x"),
+            HashMap::from([(TransferId(101), (p("/src/x"), op_x, None))]),
+        );
+        reg.record_delete(
+            "src",
+            p("/src/y"),
+            HashMap::from([(TransferId(102), (p("/src/y"), op_y, None))]),
+        );
+        reg.record_rename(
+            TransferId(103),
+            op_z,
+            "src",
+            p("/src/old"),
+            p("/src/new"),
+            node,
+            None,
+        );
+        reg.defer_journal_until_recovery("src", op_x, RecoveryDependency::Entry(p("/src/x")));
+
+        reg.clear_outbound_checkout("src");
+        assert!(reg.is_empty());
+        assert_eq!(
+            reg.journal_dispatch_state("src", op_x),
+            JournalDispatchState::AwaitingRecovery {
+                dep: RecoveryDependency::Entry(p("/src/x")),
+            }
+        );
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op_y, op_z])),
+            "unrelated durable claims cleared by clear_outbound_checkout must be requeued"
+        );
+        reg.assert_invariants();
+
+        // 2. `clear_outbound_under`: requeues overlapping durable ops while
+        //    leaving non-overlapping durable claims untouched.
+        reg.clear_ready_journal_ops("src");
+        reg.record_delete(
+            "src",
+            p("/src/a/child"),
+            HashMap::from([(TransferId(104), (p("/src/a/child"), op_y, None))]),
+        );
+        reg.record_delete(
+            "src",
+            p("/src/b/keep"),
+            HashMap::from([(TransferId(105), (p("/src/b/keep"), op_other, None))]),
+        );
+        reg.clear_outbound_under("src", &p("/src/a"));
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op_y])),
+            "overlapping durable delete must be requeued by clear_outbound_under"
+        );
+        assert!(
+            reg.contains_transfer(TransferId(105)),
+            "non-overlapping durable delete must remain in-flight"
+        );
+        reg.assert_invariants();
+
+        // 3. `drop_checkout`: uses `Superseded` and clears `journal_scheduler` for that checkout only.
+        reg.record_delete(
+            "docs",
+            p("/docs/keep"),
+            HashMap::from([(TransferId(106), (p("/docs/keep"), op_other, None))]),
+        );
+        reg.drop_checkout("src");
+        assert!(!reg.contains_transfer(TransferId(105)));
+        assert!(reg.ready_journal_ops("src").is_none());
+        assert!(reg.is_journal_op_ready("src", op_x));
+        assert!(reg.contains_transfer(TransferId(106)));
+        reg.assert_invariants();
+
+        // 4. Explicit `release_claim` covers all 6 ReleaseDisposition variants.
+        let op_sub = OperationId::legacy([0xE1; 16]).unwrap();
+        let op_rec = OperationId::legacy([0xE2; 16]).unwrap();
+        let op_def = OperationId::legacy([0xE3; 16]).unwrap();
+        let op_set = OperationId::legacy([0xE4; 16]).unwrap();
+
+        let cid_sub = reg
+            .record_delete(
+                "docs",
+                p("/docs/s"),
+                HashMap::from([(TransferId(201), (p("/docs/s"), op_sub, None))]),
+            )
+            .unwrap();
+        reg.release_claim(cid_sub, ReleaseDisposition::AwaitSubscription);
+        assert_eq!(
+            reg.journal_dispatch_state("docs", op_sub),
+            JournalDispatchState::AwaitingSubscription
+        );
+
+        let cid_rec = reg
+            .record_delete(
+                "docs",
+                p("/docs/r"),
+                HashMap::from([(TransferId(202), (p("/docs/r"), op_rec, None))]),
+            )
+            .unwrap();
+        reg.release_claim(
+            cid_rec,
+            ReleaseDisposition::AwaitRecovery(RecoveryDependency::Entry(p("/docs/r"))),
+        );
+        assert_eq!(
+            reg.journal_dispatch_state("docs", op_rec),
+            JournalDispatchState::AwaitingRecovery {
+                dep: RecoveryDependency::Entry(p("/docs/r")),
+            }
+        );
+
+        let cid_def = reg
+            .record_delete(
+                "docs",
+                p("/docs/d"),
+                HashMap::from([(TransferId(203), (p("/docs/d"), op_def, None))]),
+            )
+            .unwrap();
+        reg.release_claim(cid_def, ReleaseDisposition::DeferForReconciliation);
+        assert_eq!(
+            reg.journal_dispatch_state("docs", op_def),
+            JournalDispatchState::Deferred { attempted_in: 0 }
+        );
+
+        reg.enqueue_journal_ready("docs", op_set);
+        let cid_set = reg
+            .record_delete(
+                "docs",
+                p("/docs/done"),
+                HashMap::from([(TransferId(204), (p("/docs/done"), op_set, None))]),
+            )
+            .unwrap();
+        reg.release_claim(cid_set, ReleaseDisposition::Settled);
+        assert!(reg.ready_journal_ops("docs").is_none());
+        assert!(reg.is_journal_op_ready("docs", op_set));
         reg.assert_invariants();
     }
 }

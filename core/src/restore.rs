@@ -125,17 +125,142 @@ fn require_source_dir(source: &Path) -> Result<(), RestoreError> {
     Ok(())
 }
 
-type TreeManifest = BTreeMap<CanonicalPath, FileMetadata>;
+/// Verified complete manifest of a restore tree. Private construction ensures
+/// restore planning, pretend, and apply paths can never operate on a partial
+/// walk that silently dropped unreadable directories or files.
+struct CompleteManifest(BTreeMap<CanonicalPath, FileMetadata>);
+
+impl CompleteManifest {
+    fn collect(
+        host_root: &Path,
+        prefix: &CanonicalPath,
+        allow_missing_root: bool,
+    ) -> Result<Self, RestoreError> {
+        let mut out = BTreeMap::new();
+        let rooted = meta::RootedFs::new(host_root, prefix);
+        let root_meta = match rooted.observe_complete(prefix) {
+            Ok(meta::CompleteObservation::Present(v)) => v.into_inner(),
+            Ok(meta::CompleteObservation::Absent) if allow_missing_root => {
+                return Ok(Self(out));
+            }
+            Ok(meta::CompleteObservation::Absent) => {
+                return Err(io_at(
+                    host_root,
+                    io::Error::new(io::ErrorKind::NotFound, "restore source missing"),
+                ));
+            }
+            Ok(meta::CompleteObservation::Unreadable) => {
+                return Err(io_at(
+                    host_root,
+                    io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+                ));
+            }
+            Ok(meta::CompleteObservation::Obstructed(_)) => {
+                return Err(io_at(
+                    host_root,
+                    io::Error::new(io::ErrorKind::NotADirectory, "restore root obstructed"),
+                ));
+            }
+            Ok(meta::CompleteObservation::Special) => {
+                if !allow_missing_root {
+                    return Err(RestoreError::SourceNotDirectory(host_root.to_path_buf()));
+                }
+                return Err(io_at(
+                    host_root,
+                    io::Error::new(io::ErrorKind::InvalidInput, "restore root is a special file"),
+                ));
+            }
+            Err(meta::RootedFsError::Io { path, source }) => return Err(io_at(&path, source)),
+            Err(meta::RootedFsError::Path(err)) => return Err(RestoreError::from(err)),
+        };
+        let is_dir = root_meta.is_dir();
+        out.insert(prefix.clone(), root_meta);
+        if is_dir {
+            crate::crawl::walk_children(
+                host_root,
+                prefix,
+                prefix,
+                prefix.as_str() == "/",
+                false,
+                false,
+                io_at,
+                RestoreError::from,
+                |child| {
+                    let child_host = canonical_to_host(host_root, &strip_central(prefix, &child)?);
+                    let meta = match rooted.observe_complete(&child) {
+                        Ok(meta::CompleteObservation::Present(v)) => v.into_inner(),
+                        Ok(meta::CompleteObservation::Special) => return Ok(false),
+                        Ok(meta::CompleteObservation::Unreadable) => {
+                            return Err(io_at(
+                                &child_host,
+                                io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "permission denied",
+                                ),
+                            ));
+                        }
+                        Ok(meta::CompleteObservation::Absent) => {
+                            return Err(io_at(
+                                &child_host,
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    "entry vanished during restore manifest collection",
+                                ),
+                            ));
+                        }
+                        Ok(meta::CompleteObservation::Obstructed(_)) => {
+                            return Err(io_at(
+                                &child_host,
+                                io::Error::new(
+                                    io::ErrorKind::NotADirectory,
+                                    "entry obstructed during restore manifest collection",
+                                ),
+                            ));
+                        }
+                        Err(meta::RootedFsError::Io { path, source }) => {
+                            return Err(io_at(&path, source));
+                        }
+                        Err(meta::RootedFsError::Path(err)) => return Err(RestoreError::from(err)),
+                    };
+                    let descend = meta.is_dir();
+                    out.insert(child, meta);
+                    Ok(descend)
+                },
+            )?;
+        }
+        Ok(Self(out))
+    }
+
+    fn entries(&self) -> &BTreeMap<CanonicalPath, FileMetadata> {
+        &self.0
+    }
+
+    fn get(&self, path: &CanonicalPath) -> Option<&FileMetadata> {
+        self.0.get(path)
+    }
+
+    fn keys(&self) -> std::collections::btree_map::Keys<'_, CanonicalPath, FileMetadata> {
+        self.0.keys()
+    }
+
+    fn iter(&self) -> std::collections::btree_map::Iter<'_, CanonicalPath, FileMetadata> {
+        self.0.iter()
+    }
+
+    fn contains_key(&self, path: &CanonicalPath) -> bool {
+        self.0.contains_key(path)
+    }
+}
 
 fn collect_pair(
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
-) -> Result<(TreeManifest, TreeManifest), RestoreError> {
+) -> Result<(CompleteManifest, CompleteManifest), RestoreError> {
     require_source_dir(source)?;
     Ok((
-        collect_tree(source, prefix)?,
-        collect_tree(&canonical_to_host(central_root, prefix), prefix)?,
+        CompleteManifest::collect(source, prefix, false)?,
+        CompleteManifest::collect(&canonical_to_host(central_root, prefix), prefix, true)?,
     ))
 }
 
@@ -143,7 +268,7 @@ fn diff_trees(
     central_root: &Path,
     source: &Path,
     prefix: &CanonicalPath,
-) -> Result<(Vec<RestoreChange>, BTreeMap<CanonicalPath, FileMetadata>), RestoreError> {
+) -> Result<(Vec<RestoreChange>, CompleteManifest), RestoreError> {
     let (from_source, on_central) = collect_pair(central_root, source, prefix)?;
     let mut changes: Vec<RestoreChange> = from_source
         .iter()
@@ -161,7 +286,7 @@ fn diff_trees(
         .chain(
             on_central
                 .keys()
-                .filter(|path| !from_source.contains_key(*path))
+                .filter(|path| !from_source.contains_key(path))
                 .map(|path| RestoreChange {
                     path: path.clone(),
                     action: RestoreAction::Delete,
@@ -198,7 +323,7 @@ pub fn restore_prefix(
         count(RestoreAction::Replace),
         count(RestoreAction::Delete),
     );
-    let walk_node = index::manifest_dir_node(prefix, &manifest);
+    let walk_node = index::manifest_dir_node(prefix, manifest.entries());
     let mark = store.recovery_mark(prefix)?;
     let indexed_node = store.get_dir_node(&CheckoutId::master(), prefix)?;
 
@@ -250,49 +375,6 @@ pub fn restore_prefix(
     })
 }
 
-fn collect_tree(
-    host_root: &Path,
-    prefix: &CanonicalPath,
-) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
-    let mut out = BTreeMap::new();
-    let Some(root_meta) =
-        meta::collect_from_path(host_root).map_err(|err| io_at(host_root, err))?
-    else {
-        return Ok(out);
-    };
-    let is_dir = root_meta.is_dir();
-    out.insert(prefix.clone(), root_meta);
-    if is_dir {
-        let rooted = meta::RootedFs::new(host_root, prefix);
-        crate::crawl::walk_children(
-            host_root,
-            prefix,
-            prefix,
-            prefix.as_str() == "/",
-            false,
-            false,
-            io_at,
-            RestoreError::from,
-            |child| {
-                let meta = match rooted.observe(&child) {
-                    Ok(meta::Observation::Present(v)) => v.into_inner(),
-                    Ok(meta::Observation::Absent | meta::Observation::Unreadable) => {
-                        return Ok(false);
-                    }
-                    Err(meta::RootedFsError::Io { path, source }) => {
-                        return Err(io_at(&path, source));
-                    }
-                    Err(meta::RootedFsError::Path(err)) => return Err(RestoreError::from(err)),
-                };
-                let descend = meta.is_dir();
-                out.insert(child, meta);
-                Ok(descend)
-            },
-        )?;
-    }
-    Ok(out)
-}
-
 struct WidenGuard(Vec<(PathBuf, u32)>);
 
 impl Drop for WidenGuard {
@@ -307,7 +389,7 @@ fn widen_readonly_dirs(
     central_root: &Path,
     prefix: &CanonicalPath,
     changes: &[RestoreChange],
-    manifest: &BTreeMap<CanonicalPath, FileMetadata>,
+    manifest: &CompleteManifest,
 ) -> Result<WidenGuard, RestoreError> {
     let mut dirs = BTreeSet::from([prefix.clone()]);
     for path in changes.iter().map(|c| &c.path).chain(manifest.keys()) {
@@ -365,7 +447,7 @@ fn apply_disk(
     source: &Path,
     prefix: &CanonicalPath,
     changes: &[RestoreChange],
-    manifest: &BTreeMap<CanonicalPath, FileMetadata>,
+    manifest: &CompleteManifest,
 ) -> Result<BTreeMap<CanonicalPath, FileMetadata>, RestoreError> {
     let mut widen_guard = widen_readonly_dirs(central_root, prefix, changes, manifest)?;
     let mut dirty_dirs = apply::DirSyncBatch::default();
@@ -402,7 +484,7 @@ fn apply_disk(
 
     let mut committed = BTreeMap::new();
     let mut dirs = Vec::new();
-    for (path, meta) in manifest {
+    for (path, meta) in manifest.iter() {
         if let Some(dir_meta) = meta.as_dir() {
             dirs.push((path, meta, dir_meta));
         } else {
@@ -1213,5 +1295,105 @@ mod tests {
             .expect_err("regular file ancestor must fail rather than fabricate directory metadata");
         assert!(matches!(file_err, RestoreError::Io { .. }));
         assert_eq!(store.get_meta(&ck, &prefix("/a")).unwrap(), None);
+    }
+
+    #[test]
+    fn restore_fails_closed_on_unreadable_source_dir_or_file_without_deleting_central() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src/sub")).unwrap();
+        fs::write(central.join("src/sub/keep.txt"), b"central-precious").unwrap();
+        fs::write(central.join("src/top.txt"), b"central-top").unwrap();
+
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/keep.txt"), b"source-precious").unwrap();
+        fs::write(source.join("top.txt"), b"source-top").unwrap();
+
+        // A FIFO in source is still cleanly skipped per spec §6 when everything else is readable.
+        let fifo = source.join("ignored.pipe");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(plan_prefix(&central, &source, &prefix("/src")).is_ok());
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+
+        // 1. Unreadable descendant directory (`chmod 000 source/sub`):
+        //    plan_prefix, pretend_lines, and restore_prefix MUST fail with PermissionDenied
+        //    and MUST NOT emit or execute RestoreAction::Delete on central/src/sub/keep.txt.
+        fs::set_permissions(source.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        for res in [
+            plan_prefix(&central, &source, &prefix("/src")).map(|_| ()),
+            pretend_lines(&central, &source, &prefix("/src")).map(|_| ()),
+            restore_prefix(&store, &central, &source, &prefix("/src")).map(|_| ()),
+        ] {
+            match res {
+                Err(RestoreError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied => {}
+                other => panic!(
+                    "unreadable source dir must fail with PermissionDenied, got {other:?}"
+                ),
+            }
+        }
+        assert_eq!(
+            fs::read(central.join("src/sub/keep.txt")).unwrap(),
+            b"central-precious",
+            "central file under unreadable source dir must never be deleted"
+        );
+        fs::set_permissions(source.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2. Unreadable regular file (`chmod 000 source/top.txt`):
+        //    plan_prefix, pretend_lines, and restore_prefix MUST fail with PermissionDenied
+        //    and MUST NOT emit or execute RestoreAction::Delete on central/src/top.txt.
+        fs::set_permissions(source.join("top.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+        for res in [
+            plan_prefix(&central, &source, &prefix("/src")).map(|_| ()),
+            pretend_lines(&central, &source, &prefix("/src")).map(|_| ()),
+            restore_prefix(&store, &central, &source, &prefix("/src")).map(|_| ()),
+        ] {
+            match res {
+                Err(RestoreError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied => {}
+                other => panic!(
+                    "unreadable source file must fail with PermissionDenied, got {other:?}"
+                ),
+            }
+        }
+        assert_eq!(
+            fs::read(central.join("src/top.txt")).unwrap(),
+            b"central-top",
+            "central file matching unreadable source file must never be deleted"
+        );
+        fs::set_permissions(source.join("top.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 3. Unreadable source root (`chmod 000 source`):
+        //    MUST fail with PermissionDenied and leave central untouched.
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
+        for res in [
+            plan_prefix(&central, &source, &prefix("/src")).map(|_| ()),
+            pretend_lines(&central, &source, &prefix("/src")).map(|_| ()),
+            restore_prefix(&store, &central, &source, &prefix("/src")).map(|_| ()),
+        ] {
+            match res {
+                Err(RestoreError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied => {}
+                other => panic!(
+                    "unreadable source root must fail with PermissionDenied, got {other:?}"
+                ),
+            }
+        }
+        assert_eq!(
+            fs::read(central.join("src/sub/keep.txt")).unwrap(),
+            b"central-precious"
+        );
+        assert_eq!(
+            fs::read(central.join("src/top.txt")).unwrap(),
+            b"central-top"
+        );
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

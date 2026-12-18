@@ -214,7 +214,8 @@ impl Master {
                     continue;
                 }
                 current_in_progress = Some(path.clone());
-                match done.verify_at(self.central_fs(), &path) {
+                let verified = done.verify_at(self.central_fs(), &path);
+                match verified {
                     VerifiedHash::Rediscover => {
                         if recheck_seen.insert(path.clone()) {
                             recheck.push_back(path);
@@ -254,7 +255,17 @@ impl Master {
                             previous: current,
                         });
                     }
-                    VerifiedHash::Absent => {
+                    VerifiedHash::Absent | VerifiedHash::Obstructed(_) => {
+                        if let VerifiedHash::Obstructed(obstructing_ancestor) = verified {
+                            if obstructing_ancestor != path
+                                && obstructing_ancestor.as_str() != "/"
+                                && !obstructing_ancestor.has_reserved_root_name()
+                                && !self.path_under_active_recovery(&obstructing_ancestor)
+                                && recheck_seen.insert(obstructing_ancestor.clone())
+                            {
+                                recheck.push_back(obstructing_ancestor);
+                            }
+                        }
                         if path.as_str() == "/" || path.has_reserved_root_name() {
                             current_in_progress = None;
                             continue;
@@ -984,7 +995,7 @@ impl Master {
                 &CanonicalPath::root(),
                 dir,
                 true,
-                false,
+                true,
                 true,
                 |p, err| MasterError::io(p)(err),
                 MasterError::from,
@@ -1158,7 +1169,7 @@ pub fn survey_central(root: &Path, store: &RedbStorage) -> Result<CentralWalk, M
         &root_path,
         &root_path,
         true,
-        false,
+        true,
         true,
         |p, err| MasterError::io(p)(err),
         MasterError::from,

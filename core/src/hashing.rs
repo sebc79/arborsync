@@ -33,6 +33,10 @@ pub struct HashDone {
 pub enum HashOutcome {
     File(FileMetadata),
     Absent,
+    /// A strict ancestor component beneath the rooted target was obstructed by
+    /// a non-directory (regular file, symlink, symlink loop, etc.). Holds the
+    /// root-relative obstructing ancestor path.
+    Obstructed(CanonicalPath),
     Skipped,
     Io(io::ErrorKind),
 }
@@ -42,6 +46,9 @@ pub enum HashOutcome {
 pub(crate) enum VerifiedHash {
     Present(FileMetadata),
     Absent,
+    /// A strict ancestor component is obstructed by a non-directory; holds the
+    /// obstructing ancestor remapped into central coordinates by `RootedFs`.
+    Obstructed(CanonicalPath),
     Rediscover,
     Unresolved { io_error: Option<io::ErrorKind> },
 }
@@ -75,6 +82,9 @@ impl HashNeed {
         let (outcome, snapshot) = match self.target.collect_for_hash() {
             Ok((meta::Collected::Present(meta), snapshot)) => (HashOutcome::File(meta), snapshot),
             Ok((meta::Collected::Absent, _)) => (HashOutcome::Absent, None),
+            Ok((meta::Collected::Obstructed(rel_anc), _)) => {
+                (HashOutcome::Obstructed(rel_anc), None)
+            }
             Ok((meta::Collected::Skipped, snapshot)) => (HashOutcome::Skipped, snapshot),
             Err((err, snapshot)) => (HashOutcome::Io(err.kind()), snapshot),
         };
@@ -104,14 +114,16 @@ impl HashDone {
                     }
                 },
             },
-            HashOutcome::Absent => match fs.probe_presence(path) {
-                Ok(meta::PathPresence::Gone) => VerifiedHash::Absent,
-                Ok(meta::PathPresence::Here) => VerifiedHash::Rediscover,
-                Ok(meta::PathPresence::Unreadable) => VerifiedHash::Unresolved { io_error: None },
+            HashOutcome::Absent | HashOutcome::Obstructed(_) => match fs.inspect_target(path) {
+                Ok(meta::TargetState::Missing) => VerifiedHash::Absent,
+                Ok(meta::TargetState::Obstructed(anc)) => VerifiedHash::Obstructed(anc),
+                Ok(meta::TargetState::Present(_)) => VerifiedHash::Rediscover,
+                Ok(meta::TargetState::Unreadable) | Err(meta::RootedFsError::Path(_)) => {
+                    VerifiedHash::Unresolved { io_error: None }
+                }
                 Err(meta::RootedFsError::Io { source, .. }) => VerifiedHash::Unresolved {
                     io_error: Some(source.kind()),
                 },
-                Err(meta::RootedFsError::Path(_)) => VerifiedHash::Unresolved { io_error: None },
             },
             HashOutcome::Skipped => match fs.inspect_target(path) {
                 Ok(meta::TargetState::Missing | meta::TargetState::Obstructed(_)) => {
@@ -367,8 +379,10 @@ mod tests {
         );
 
         // 6a. Symlink loop ancestor (`loop_a -> loop_b -> loop_a`): confined
-        // RootedFs traversal never triggers ELOOP; Absent stays Absent and
-        // File/Skipped/Io classify as Rediscover.
+        // RootedFs traversal never triggers ELOOP; HashNeed::run produces
+        // HashOutcome::Obstructed("/loop_a"), Absent/Obstructed classify as
+        // VerifiedHash::Obstructed(remapped_ancestor), and File/Skipped/Io
+        // classify as Rediscover.
         let loop_a = root.join("loop_a");
         let loop_b = root.join("loop_b");
         std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
@@ -381,11 +395,43 @@ mod tests {
         assert!(matches!(file_done.outcome, HashOutcome::File(_)));
         assert!(file_done.snapshot.is_some());
 
+        let obstructed_done = hash_need(root, &looped_p).run();
+        assert!(
+            matches!(obstructed_done.outcome, HashOutcome::Obstructed(ref anc) if anc == &p("/loop_a")),
+            "expected HashOutcome::Obstructed(/loop_a), got {:?}",
+            obstructed_done.outcome
+        );
+        assert!(obstructed_done.snapshot.is_none());
+
         assert_eq!(fifo_done.verify_at(rfs, &looped_p), VerifiedHash::Rediscover);
         assert_eq!(file_done.verify_at(rfs, &looped_p), VerifiedHash::Rediscover);
         assert_eq!(dir_done2.verify_at(rfs, &looped_p), VerifiedHash::Rediscover);
-        assert_eq!(absent_done.verify_at(rfs, &looped_p), VerifiedHash::Absent);
+        assert_eq!(
+            absent_done.verify_at(rfs, &looped_p),
+            VerifiedHash::Obstructed(p("/loop_a"))
+        );
+        assert_eq!(
+            obstructed_done.verify_at(rfs, &looped_p),
+            VerifiedHash::Obstructed(p("/loop_a"))
+        );
+        let src_prefix = p("/src");
+        let prefixed_rfs = meta::RootedFs::new(root, &src_prefix);
+        assert_eq!(
+            obstructed_done.verify_at(prefixed_rfs, &p("/src/loop_a/entry")),
+            VerifiedHash::Obstructed(p("/src/loop_a"))
+        );
         assert_eq!(io_done.verify_at(rfs, &looped_p), VerifiedHash::Rediscover);
+
+        // Removing the obstructing symlink turns Obstructed -> Absent;
+        // recreating the real directory + file turns Obstructed -> Rediscover.
+        fs::remove_file(&loop_a).unwrap();
+        assert_eq!(obstructed_done.verify_at(rfs, &looped_p), VerifiedHash::Absent);
+        fs::create_dir(&loop_a).unwrap();
+        fs::write(loop_a.join("entry"), b"now-present").unwrap();
+        assert_eq!(
+            obstructed_done.verify_at(rfs, &looped_p),
+            VerifiedHash::Rediscover
+        );
 
         // 6b. Genuine I/O error (ENAMETOOLONG): verify_at is infallible and
         // returns Unresolved { io_error: Some(<ENAMETOOLONG ErrorKind>) } across

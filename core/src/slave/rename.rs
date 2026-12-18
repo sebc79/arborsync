@@ -494,6 +494,10 @@ impl Slave {
                 self.schedule_rename_rediscovery(checkout_id, [from, to]);
                 return Ok(Admission::Allowed);
             }
+            meta::Collected::Obstructed(obstructing_ancestor) => {
+                self.schedule_rename_rediscovery(checkout_id, [obstructing_ancestor, from, to]);
+                return Ok(Admission::Allowed);
+            }
             meta::Collected::Skipped => {
                 self.mark_unresolved(checkout_id, &to)?;
                 return Ok(Admission::Allowed);

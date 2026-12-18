@@ -2432,7 +2432,12 @@ fn collect_path_full(
         Inspected::Ready(meta) => Ok(Some(meta)),
         Inspected::NeedHash(target) => match target.collect_for_hash() {
             Ok((meta::Collected::Present(meta), _)) => Ok(Some(meta)),
-            Ok((meta::Collected::Absent | meta::Collected::Skipped, _)) => Ok(None),
+            Ok((
+                meta::Collected::Absent
+                | meta::Collected::Obstructed(_)
+                | meta::Collected::Skipped,
+                _,
+            )) => Ok(None),
             Err((err, _)) => Err(MasterError::io(&target.display_path())(err)),
         },
         Inspected::Absent | Inspected::Obstructed(_) | Inspected::Skipped => Ok(None),

@@ -461,7 +461,23 @@ impl Slave {
                             dirs_to_scan.push((id, path));
                         }
                     }
-                    VerifiedHash::Absent => {
+                    VerifiedHash::Absent | VerifiedHash::Obstructed(_) => {
+                        if let VerifiedHash::Obstructed(obstructing_ancestor) = verified {
+                            if let Some(central) =
+                                self.checkouts.get(&id).map(|ck| ck.central.clone())
+                            {
+                                if obstructing_ancestor != path
+                                    && central.covers(&obstructing_ancestor)
+                                    && !is_reserved(&central, &obstructing_ancestor)
+                                {
+                                    self.outbound.mark_dirty(
+                                        &id,
+                                        obstructing_ancestor,
+                                        DirtyMode::FORCED_SUBTREE,
+                                    );
+                                }
+                            }
+                        }
                         if staged_paths.contains_key(&key) {
                             self.finish_rescan_hash(&id, &path, None);
                             self.outbound
@@ -1332,17 +1348,11 @@ impl Slave {
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &path);
                     requeue_dirty.push((checkout_id, path, DirtyMode::FORCED_SUBTREE));
                 }
-                ClaimOp::Delete { root, remaining } => {
-                    for (_, op_id, _) in remaining.values() {
-                        self.outbound.enqueue_journal_ready(&checkout_id, *op_id);
-                    }
+                ClaimOp::Delete { root, .. } => {
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &root);
                     requeue_dirty.push((checkout_id, root, DirtyMode::FORCED_SUBTREE));
                 }
-                ClaimOp::Rename {
-                    op_id, from, to, ..
-                } => {
-                    self.outbound.enqueue_journal_ready(&checkout_id, op_id);
+                ClaimOp::Rename { from, to, .. } => {
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &from);
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &to);
                     self.add_blocked_scope(&mut rename_scopes, &checkout_id, &from, true);
