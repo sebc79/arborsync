@@ -15,8 +15,8 @@ use crate::storage::{
 };
 use crate::watch::LocalEvent;
 
-use super::operations::{ClaimHandle, ClaimId, ClaimOp, DirCasBasis, LockKind};
-use super::outbound::{Admission, DirtyMode, OutboundFootprint, PersistedCoverage, RenameHint, StageMode};
+use super::operations::{ClaimHandle, ClaimId, ClaimOp, DirCasBasis};
+use super::outbound::{Admission, DirtyMode, OutboundIntent, PersistedCoverage, RenameHint, StageMode};
 use super::recovery::OutboundMode;
 use super::{CheckoutFs, Slave, SlaveError, StagedAnnounce, is_reserved};
 
@@ -400,12 +400,12 @@ impl Slave {
                             current_in_progress = None;
                             continue;
                         }
-                        let footprint = if found.is_dir() {
-                            OutboundFootprint::Entry(&path)
+                        let intent = if found.is_dir() {
+                            OutboundIntent::AnnounceDir(&path)
                         } else {
-                            OutboundFootprint::Subtree(&path)
+                            OutboundIntent::AnnounceEntry(&path)
                         };
-                        if self.admit_outbound_footprint_into(&id, &ck_id, footprint, batch)?
+                        if self.admit_outbound_intent_into(&id, &ck_id, intent, batch)?
                             == Admission::Blocked
                         {
                             if found.is_file() {
@@ -465,7 +465,13 @@ impl Slave {
                             current_in_progress = None;
                             continue;
                         }
-                        if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
+                        if self.admit_outbound_intent_into(
+                            &id,
+                            &ck_id,
+                            OutboundIntent::Delete(&path),
+                            batch,
+                        )? == Admission::Blocked
+                        {
                             self.outbound
                                 .mark_dirty(&id, path.clone(), DirtyMode::FORCED_SUBTREE);
                             self.finish_rescan_hash(&id, &path, None);
@@ -1050,8 +1056,20 @@ impl Slave {
                 if !changes.is_empty() {
                     index::apply_leaves_in_batch(tx, &walk.ck, &changes, &[])?;
                 }
+                let mut rescan_enqueued = Vec::with_capacity(rescan_durable_specs.len());
                 for spec in rescan_durable_specs {
-                    tx.enqueue_pending_delete(&walk.ck, spec.path().clone(), spec.basis())?;
+                    rescan_enqueued.push(tx.enqueue_pending_delete(
+                        &walk.ck,
+                        spec.path().clone(),
+                        spec.basis(),
+                    )?);
+                }
+                if self.subscribed && !rescan_enqueued.is_empty() {
+                    persisted_outbound.push(PersistedOutbound::Deletes {
+                        checkout_id: walk.checkout_id.clone(),
+                        deletes: rescan_enqueued,
+                        provisional_claim: None,
+                    });
                 }
                 for path in &prep.absent_unverified {
                     if !pending_rename_dests.covers_entry(path) {
@@ -1827,6 +1845,9 @@ impl Slave {
         for (_, op) in entries {
             match op {
                 DurableOutboundOp::Delete(pending) => {
+                    if !self.outbound.is_journal_op_ready(pending.op_id()) {
+                        continue;
+                    }
                     let path = pending.path();
                     let policy = self.path_policy(checkout_id, path);
                     if policy.quarantined
@@ -1841,6 +1862,9 @@ impl Slave {
                     valid_deletes.push(pending);
                 }
                 DurableOutboundOp::Rename(pending) => {
+                    if !self.outbound.is_journal_op_ready(pending.op_id()) {
+                        continue;
+                    }
                     let from_policy = self.path_policy(checkout_id, pending.from());
                     let to_policy = self.path_policy(checkout_id, pending.to());
                     if from_policy.quarantined
@@ -1916,6 +1940,7 @@ impl Slave {
                     !p.quarantined
                         && !p.source_shielded
                         && p.outbound == OutboundMode::Steady
+                        && self.outbound.is_journal_op_ready(entry.op_id())
                         && !self
                             .outbound
                             .has_active_structural_cover(checkout_id, entry.path())
@@ -2009,6 +2034,7 @@ impl Slave {
         if is_dir {
             for entry in self.collect_pending_delete_entries(&ck, path)? {
                 if self.outbound_mode(checkout_id, entry.path()) == OutboundMode::Steady
+                    && self.outbound.is_journal_op_ready(entry.op_id())
                     && seen.insert(entry.path().clone())
                 {
                     existing_deletes.push(entry);

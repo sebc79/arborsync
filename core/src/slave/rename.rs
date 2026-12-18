@@ -16,7 +16,7 @@ use crate::storage::{
 
 use super::local::{DeferredIndexOp, PlannedBatch, build_pending_delete_spec};
 use super::operations::{DirCasBasis, LockKind};
-use super::outbound::{Admission, DirtyMode, OutboundFootprint};
+use super::outbound::{Admission, DirtyMode, OutboundIntent};
 use super::recovery::OutboundMode;
 use super::{
     RemoveOutcome, RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep,
@@ -402,6 +402,9 @@ impl Slave {
                     && !dest_policy.source_shielded
                     && dest_policy.outbound == OutboundMode::Steady;
                 if dest_policy_ok {
+                    if !self.outbound.is_journal_op_ready(pending.op_id()) {
+                        return Ok(Admission::Blocked);
+                    }
                     if !same_dest
                         && self
                             .outbound
@@ -443,10 +446,10 @@ impl Slave {
             }
             return Ok(Admission::Allowed);
         }
-        if self.admit_outbound_footprint_into(
+        if self.admit_outbound_intent_into(
             checkout_id,
             &ck,
-            OutboundFootprint::Rename {
+            OutboundIntent::Rename {
                 from: &from,
                 to: &to,
             },

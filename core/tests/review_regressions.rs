@@ -20320,6 +20320,13 @@ fn rescan_pending_delete_after_matching_root_ack_does_not_block_recreated_file()
         .find(|msg| matches!(msg, ProtocolMessage::RootReport { checkout_id, .. } if checkout_id == "src"))
         .cloned()
         .unwrap_or_else(|| panic!("expected RootReport from rescan: {rescan_msgs:?}"));
+    let dispatched_del = rescan_msgs
+        .iter()
+        .find(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/x")))
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!("subscribed rescan must immediately dispatch Delete(/src/x): {rescan_msgs:?}")
+        });
     assert!(
         matches!(
             store.get_pending_outbound(&ck, &p("/src/x")).unwrap(),
@@ -20339,15 +20346,12 @@ fn rescan_pending_delete_after_matching_root_ack_does_not_block_recreated_file()
         other => panic!("expected RootAck(matched=true), got {other:?}"),
     };
 
-    // Delivering matching RootAck must dispatch the unclaimed PendingDelete(/src/x)!
+    // Matching RootAck must not duplicate the already-in-flight Delete(/src/x).
     let ack_out = a.send(root_ack);
-    let dispatched_del = ack_out
-        .iter()
-        .find(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/x")))
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!("matching RootAck must dispatch unclaimed PendingDelete(/src/x): {ack_out:?}")
-        });
+    assert!(
+        !ack_out.iter().any(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/x"))),
+        "matching RootAck must not duplicate in-flight Delete(/src/x): {ack_out:?}"
+    );
 
     let del_reply = match m.handle(ALICE, dispatched_del).unwrap() {
         MasterReply::Send(msg) => msg,
@@ -20388,7 +20392,14 @@ fn rescan_pending_delete_after_matching_root_ack_does_not_block_recreated_file()
     a.send(announce("src", "/src/y", old_y, None));
 
     fs::remove_file(local.join("y")).unwrap();
-    let _unprocessed_rescan = a.rescan("src").unwrap();
+    let rescan_y = a.rescan("src").unwrap();
+    let del_y = rescan_y
+        .iter()
+        .find(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/y")))
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!("subscribed rescan must immediately dispatch Delete(/src/y): {rescan_y:?}")
+        });
     assert!(
         matches!(
             store.get_pending_outbound(&ck, &p("/src/y")).unwrap(),
@@ -20400,13 +20411,6 @@ fn rescan_pending_delete_after_matching_root_ack_does_not_block_recreated_file()
     // Without processing RootAck, recreate `/src/y = new-y` and deliver Changed.
     fs::write(local.join("y"), b"new-y").unwrap();
     let changed_y = a.note_local("src", LocalEvent::Changed(p("/src/y"))).unwrap();
-    let del_y = changed_y
-        .iter()
-        .find(|msg| matches!(msg, ProtocolMessage::Delete { path, .. } if path == &p("/src/y")))
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!("subscribed Changed must immediately dispatch blocking Delete(/src/y): {changed_y:?}")
-        });
     assert!(
         !changed_y.iter().any(|msg| matches!(
             msg,
@@ -20604,13 +20608,26 @@ fn local_rename_onto_pending_delete_is_blocked_after_reopen_and_after_rescan() {
         a.offer(b"body-b");
         a.send(announce("src", "/src/b", body_b, None));
 
-        // Remove `/src/a` on disk and rescan (records PendingDelete(/src/a)).
+        // Remove `/src/a` on disk and rescan (records and immediately dispatches PendingDelete(/src/a)).
         fs::remove_file(local.join("a")).unwrap();
-        let _ = a.rescan("src").unwrap();
+        let rescan_a = a.rescan("src").unwrap();
         let rescan_del_op_id = match store.get_pending_outbound(&ck, &p("/src/a")).unwrap() {
             Some(DurableOutboundOp::Delete(del)) => del.op_id(),
             other => panic!("rescan must record PendingDelete(/src/a), got {other:?}"),
         };
+        let del_a = rescan_a
+            .iter()
+            .find(|msg| {
+                matches!(
+                    msg,
+                    ProtocolMessage::Delete { path, op_id, .. }
+                        if path == &p("/src/a") && *op_id == Some(rescan_del_op_id)
+                )
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("subscribed rescan must immediately dispatch Delete(/src/a): {rescan_a:?}")
+            });
 
         // Rename `b -> a` and deliver LocalEvent::Renamed on subscribed slave.
         fs::rename(local.join("b"), local.join("a")).unwrap();
@@ -20623,19 +20640,6 @@ fn local_rename_onto_pending_delete_is_blocked_after_reopen_and_after_rescan() {
                 },
             )
             .unwrap();
-        let del_a = on_ren
-            .iter()
-            .find(|msg| {
-                matches!(
-                    msg,
-                    ProtocolMessage::Delete { path, op_id, .. }
-                        if path == &p("/src/a") && *op_id == Some(rescan_del_op_id)
-                )
-            })
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!("subscribed Renamed(b -> a) must immediately dispatch Delete(/src/a): {on_ren:?}")
-            });
         assert!(
             !on_ren.iter().any(|msg| matches!(msg, ProtocolMessage::Rename { .. })),
             "Rename(b -> a) must NOT be emitted before Delete(/src/a) settles: {on_ren:?}"

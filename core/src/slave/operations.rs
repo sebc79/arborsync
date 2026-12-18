@@ -23,6 +23,20 @@ pub(super) enum LockKind {
     Subtree,
 }
 
+/// Explicit session-scoped dispatch eligibility for a durable
+/// `PENDING_OUTBOUND` operation identified by its immutable `OperationId`.
+///
+/// Only `Ready` operations may be dispatched on the current session;
+/// failures transition the operation out of `Ready` so dirty pumping,
+/// rescanning, or admission checks can never spin in an unbounded retry loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JournalDispatchState {
+    Ready,
+    AwaitingSubscription,
+    AwaitingRecovery,
+    RequiresReconciliation,
+}
+
 pub(super) fn locks_conflict(
     a_path: &CanonicalPath,
     a_kind: LockKind,
@@ -635,6 +649,7 @@ pub(super) struct OperationRegistry {
     dropped_meta_jobs: Arc<Mutex<Vec<u64>>>,
     has_dropped_meta_jobs: Arc<AtomicBool>,
     needs_pump: bool,
+    journal_dispatch: HashMap<OperationId, JournalDispatchState>,
     pub(super) dirty: BTreeMap<(String, usize, CanonicalPath), DirtyMode>,
     pub(super) rename_hints: RenameHintQueue,
 }
@@ -657,9 +672,57 @@ impl OperationRegistry {
             dropped_meta_jobs: Arc::new(Mutex::new(Vec::new())),
             has_dropped_meta_jobs: Arc::new(AtomicBool::new(false)),
             needs_pump: false,
+            journal_dispatch: HashMap::new(),
             dirty: BTreeMap::new(),
             rename_hints: RenameHintQueue::default(),
         }
+    }
+
+    pub(super) fn journal_dispatch_state(&self, op_id: OperationId) -> JournalDispatchState {
+        self.journal_dispatch
+            .get(&op_id)
+            .copied()
+            .unwrap_or(JournalDispatchState::Ready)
+    }
+
+    pub(super) fn is_journal_op_ready(&self, op_id: OperationId) -> bool {
+        self.journal_dispatch_state(op_id) == JournalDispatchState::Ready
+    }
+
+    pub(super) fn classify_journal_failure(
+        &mut self,
+        op_id: OperationId,
+        failure: &TransferFailure,
+    ) {
+        let state = match failure {
+            TransferFailure::NoSession | TransferFailure::UnknownCheckout => {
+                JournalDispatchState::AwaitingSubscription
+            }
+            TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
+                JournalDispatchState::AwaitingRecovery
+            }
+            TransferFailure::KeepLive
+            | TransferFailure::SizeMismatch { .. }
+            | TransferFailure::MissingHash
+            | TransferFailure::UnknownTransfer
+            | TransferFailure::Wiping
+            | TransferFailure::DirNotEmpty
+            | TransferFailure::InvalidRename
+            | TransferFailure::InvalidRoot
+            | TransferFailure::OutsideCentral
+            | TransferFailure::ReservedName
+            | TransferFailure::Other { .. } => JournalDispatchState::RequiresReconciliation,
+        };
+        self.journal_dispatch.insert(op_id, state);
+    }
+
+    pub(super) fn clear_journal_dispatch(&mut self, op_id: OperationId) {
+        self.journal_dispatch.remove(&op_id);
+    }
+
+    pub(super) fn clear_journal_recovery_blocks(&mut self) {
+        self.journal_dispatch
+            .retain(|_, state| *state != JournalDispatchState::AwaitingRecovery);
     }
 
     fn index_transfer(&mut self, transfer_id: TransferId, claim_id: ClaimId) {
@@ -1967,6 +2030,7 @@ impl OperationRegistry {
         self.meta_count = 0;
         self.pull_count = 0;
         self.dirty.clear();
+        self.journal_dispatch.clear();
         if let Ok(mut queue) = self.dropped_meta_jobs.lock() {
             queue.clear();
             self.has_dropped_meta_jobs.store(false, Ordering::Release);
@@ -2902,5 +2966,127 @@ mod tests {
         assert!(reg.rollback_claim_handle(standalone).is_some());
         assert!(reg.is_empty());
         reg.assert_invariants();
+    }
+
+    #[test]
+    fn journal_dispatch_state_classifies_failures_and_resets_on_session_clear() {
+        let mut reg = OperationRegistry::new();
+        let op_sub_1 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 1).unwrap());
+        let op_sub_2 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 2).unwrap());
+        let op_rec_1 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 3).unwrap());
+        let op_rec_2 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 4).unwrap());
+        let op_reconcile_1 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 5).unwrap());
+        let op_reconcile_2 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 6).unwrap());
+        let op_reconcile_3 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 7).unwrap());
+        let op_reconcile_4 =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 8).unwrap());
+
+        for op in [
+            op_sub_1,
+            op_sub_2,
+            op_rec_1,
+            op_rec_2,
+            op_reconcile_1,
+            op_reconcile_2,
+            op_reconcile_3,
+            op_reconcile_4,
+        ] {
+            assert!(reg.is_journal_op_ready(op));
+            assert_eq!(reg.journal_dispatch_state(op), JournalDispatchState::Ready);
+        }
+
+        reg.classify_journal_failure(op_sub_1, &TransferFailure::NoSession);
+        reg.classify_journal_failure(op_sub_2, &TransferFailure::UnknownCheckout);
+        reg.classify_journal_failure(op_rec_1, &TransferFailure::RecoveryInProgress);
+        reg.classify_journal_failure(op_rec_2, &TransferFailure::EpochUnapplied);
+        reg.classify_journal_failure(op_reconcile_1, &TransferFailure::InvalidRename);
+        reg.classify_journal_failure(op_reconcile_2, &TransferFailure::ReservedName);
+        reg.classify_journal_failure(op_reconcile_3, &TransferFailure::DirNotEmpty);
+        reg.classify_journal_failure(
+            op_reconcile_4,
+            &TransferFailure::Other {
+                code: "disk_error".into(),
+                message: "disk error".into(),
+            },
+        );
+
+        assert_eq!(
+            reg.journal_dispatch_state(op_sub_1),
+            JournalDispatchState::AwaitingSubscription
+        );
+        assert_eq!(
+            reg.journal_dispatch_state(op_sub_2),
+            JournalDispatchState::AwaitingSubscription
+        );
+        assert_eq!(
+            reg.journal_dispatch_state(op_rec_1),
+            JournalDispatchState::AwaitingRecovery
+        );
+        assert_eq!(
+            reg.journal_dispatch_state(op_rec_2),
+            JournalDispatchState::AwaitingRecovery
+        );
+        for op in [
+            op_reconcile_1,
+            op_reconcile_2,
+            op_reconcile_3,
+            op_reconcile_4,
+        ] {
+            assert_eq!(
+                reg.journal_dispatch_state(op),
+                JournalDispatchState::RequiresReconciliation
+            );
+        }
+        for op in [
+            op_sub_1,
+            op_sub_2,
+            op_rec_1,
+            op_rec_2,
+            op_reconcile_1,
+            op_reconcile_2,
+            op_reconcile_3,
+            op_reconcile_4,
+        ] {
+            assert!(!reg.is_journal_op_ready(op));
+        }
+
+        // Clearing recovery blocks unblocks ONLY `AwaitingRecovery`.
+        reg.clear_journal_recovery_blocks();
+        assert!(reg.is_journal_op_ready(op_rec_1));
+        assert!(reg.is_journal_op_ready(op_rec_2));
+        assert!(!reg.is_journal_op_ready(op_sub_1));
+        assert!(!reg.is_journal_op_ready(op_sub_2));
+        assert!(!reg.is_journal_op_ready(op_reconcile_1));
+        assert!(!reg.is_journal_op_ready(op_reconcile_2));
+        assert!(!reg.is_journal_op_ready(op_reconcile_3));
+        assert!(!reg.is_journal_op_ready(op_reconcile_4));
+
+        // Clearing a single op resets only that op.
+        reg.clear_journal_dispatch(op_reconcile_1);
+        assert!(reg.is_journal_op_ready(op_reconcile_1));
+        assert!(!reg.is_journal_op_ready(op_reconcile_2));
+
+        // `clear_session` resets every blocked op back to `Ready`.
+        reg.clear_session();
+        for op in [
+            op_sub_1,
+            op_sub_2,
+            op_rec_1,
+            op_rec_2,
+            op_reconcile_1,
+            op_reconcile_2,
+            op_reconcile_3,
+            op_reconcile_4,
+        ] {
+            assert!(reg.is_journal_op_ready(op));
+            assert_eq!(reg.journal_dispatch_state(op), JournalDispatchState::Ready);
+        }
     }
 }

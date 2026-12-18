@@ -420,6 +420,7 @@ impl Slave {
             checkout.last_reported_convergence.clear();
         }
         self.outbound.clear_recovery(checkout_id);
+        self.outbound.clear_journal_recovery_blocks();
         let mut out = Vec::new();
         if self.subscribed {
             out.push(self.epoch_report());
@@ -709,6 +710,7 @@ impl Slave {
                                 checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             }
                             self.outbound.clear_recovery(id);
+                            self.outbound.clear_journal_recovery_blocks();
                             continue;
                         }
                         if shielded {
@@ -723,6 +725,7 @@ impl Slave {
                             let checkout = self.checkout_mut(id)?;
                             checkout.recovery_fences.retain(|f| f.prefix != entry.prefix);
                             checkout.quarantined_prefixes.remove(&entry.prefix);
+                            self.outbound.clear_journal_recovery_blocks();
                             continue;
                         }
 
@@ -787,6 +790,7 @@ impl Slave {
                                 .put_source_recovery(&ck, &sr)
                                 .map_err(SlaveError::index)?;
                         }
+                        self.outbound.clear_journal_recovery_blocks();
                     }
                 }
             }
@@ -847,6 +851,7 @@ impl Slave {
             checkout.no_sidecar_prefixes.remove(&ep.prefix);
             checkout.last_reported_convergence.clear();
         }
+        self.outbound.clear_journal_recovery_blocks();
         let out = if self.subscribed {
             self.maybe_emit_convergence_reports()?
         } else {

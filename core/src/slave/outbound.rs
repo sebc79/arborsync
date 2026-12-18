@@ -399,13 +399,15 @@ impl OperationRegistry {
     }
 }
 
+/// Typed steady-state outbound mutation intent whose footprint is derived
+/// directly from the intent itself. Every local mutation path—including
+/// deletion—must obtain [`Admission::Allowed`] before staging or mutating
+/// the index.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum OutboundFootprint<'a> {
-    /// Exact directory point entry (only conflicts with covering ancestors or exact entry).
-    Entry(&'a CanonicalPath),
-    /// Non-directory or recursive subtree (conflicts with ancestors, exact entry, or descendants).
-    Subtree(&'a CanonicalPath),
-    /// Rename touching both `from` and `to` subtrees.
+pub(super) enum OutboundIntent<'a> {
+    AnnounceDir(&'a CanonicalPath),
+    AnnounceEntry(&'a CanonicalPath),
+    Delete(&'a CanonicalPath),
     Rename {
         from: &'a CanonicalPath,
         to: &'a CanonicalPath,
@@ -603,22 +605,22 @@ impl Slave {
         self.outbound.is_blocked(checkout_id, path, lock)
     }
 
-    pub(super) fn admit_outbound_footprint_into(
+    pub(super) fn admit_outbound_intent_into(
         &mut self,
         checkout_id: &str,
         ck: &CheckoutId,
-        footprint: OutboundFootprint<'_>,
+        intent: OutboundIntent<'_>,
         batch: &mut PlannedBatch,
     ) -> Result<Admission, SlaveError> {
         // Step 1: Check active in-memory claims (and queued rename hints).
-        let in_memory_blocked = match footprint {
-            OutboundFootprint::Entry(p) => {
+        let in_memory_blocked = match intent {
+            OutboundIntent::AnnounceDir(p) => {
                 self.outbound.is_blocked(checkout_id, p, LockKind::Point)
             }
-            OutboundFootprint::Subtree(p) => {
+            OutboundIntent::AnnounceEntry(p) | OutboundIntent::Delete(p) => {
                 self.outbound.is_blocked(checkout_id, p, LockKind::Subtree)
             }
-            OutboundFootprint::Rename { from, to } => {
+            OutboundIntent::Rename { from, to } => {
                 self.outbound.is_blocked(checkout_id, from, LockKind::Subtree)
                     || self.outbound.is_blocked(checkout_id, to, LockKind::Subtree)
             }
@@ -629,26 +631,68 @@ impl Slave {
 
         // Step 2 & 3: Check durable `PENDING_OUTBOUND` (steady-state only) and
         // dispatch overlapping blocking ops when subscribed.
-        self.admit_durable_journal_footprint_into(checkout_id, ck, footprint, batch)
+        self.admit_durable_journal_intent_into(checkout_id, ck, intent, batch)
     }
 
-    /// Durable-journal half of [`Self::admit_outbound_footprint_into`]: checks
+    /// Durable-journal half of [`Self::admit_outbound_intent_into`]: checks
     /// steady-state `PENDING_OUTBOUND` overlap and, when subscribed, dispatches
     /// the overlapping blocking ops into `batch`. Used directly by
-    /// `StageMode::Direct` (`dispatch_path` during `DirListResponse` reconcile),
-    /// where `apply_dir_child` has already checked structural/inbound/hashing
-    /// claims while intentionally allowing reconcile to re-announce an
-    /// unsettled `FileAnnounce`.
-    pub(super) fn admit_durable_journal_footprint_into(
+    /// `StageMode::Direct` (`dispatch_path` during `DirListResponse` reconcile)
+    /// and rescan absorption (`absorb_walked_into`), where callers have already
+    /// checked structural/inbound/hashing claims while intentionally allowing
+    /// reconcile to re-announce an unsettled `FileAnnounce`.
+    pub(super) fn admit_durable_journal_intent_into(
         &mut self,
         checkout_id: &str,
         ck: &CheckoutId,
-        footprint: OutboundFootprint<'_>,
+        intent: OutboundIntent<'_>,
         batch: &mut PlannedBatch,
     ) -> Result<Admission, SlaveError> {
+        if let OutboundIntent::Delete(p) = intent {
+            if self.outbound_mode(checkout_id, p) != OutboundMode::Steady {
+                return Ok(Admission::Allowed);
+            }
+            if !self
+                .store
+                .has_unsettled_journal_overlap(ck, p)
+                .map_err(SlaveError::index)?
+            {
+                return Ok(Admission::Allowed);
+            }
+            let blocking_ops = self
+                .store
+                .collect_overlapping_pending_outbound(ck, &[p])
+                .map_err(SlaveError::index)?;
+            let is_pure_delete_replay = self.meta(checkout_id, p)?.is_none()
+                && !blocking_ops.is_empty()
+                && blocking_ops.iter().all(|(_, op)| {
+                    matches!(op, DurableOutboundOp::Delete(d) if p.covers(d.path()))
+                });
+            if is_pure_delete_replay {
+                let any_ready = blocking_ops
+                    .iter()
+                    .any(|(_, op)| self.outbound.is_journal_op_ready(op.op_id()));
+                return Ok(if any_ready {
+                    Admission::Allowed
+                } else {
+                    Admission::Blocked
+                });
+            }
+            if self.subscribed {
+                self.dispatch_blocking_pending_ops_into(
+                    checkout_id,
+                    ck,
+                    &[p],
+                    blocking_ops,
+                    batch,
+                )?;
+            }
+            return Ok(Admission::Blocked);
+        }
+
         // Step 2: Check durable `PENDING_OUTBOUND` (steady-state only).
-        let (is_steady, durable_overlap) = match footprint {
-            OutboundFootprint::Entry(p) => {
+        let (is_steady, durable_overlap) = match intent {
+            OutboundIntent::AnnounceDir(p) => {
                 let steady = self.outbound_mode(checkout_id, p) == OutboundMode::Steady;
                 let overlap = steady
                     && self
@@ -657,7 +701,7 @@ impl Slave {
                         .map_err(SlaveError::index)?;
                 (steady, overlap)
             }
-            OutboundFootprint::Subtree(p) => {
+            OutboundIntent::AnnounceEntry(p) => {
                 let steady = self.outbound_mode(checkout_id, p) == OutboundMode::Steady;
                 let overlap = steady
                     && self
@@ -666,7 +710,7 @@ impl Slave {
                         .map_err(SlaveError::index)?;
                 (steady, overlap)
             }
-            OutboundFootprint::Rename { from, to } => {
+            OutboundIntent::Rename { from, to } => {
                 let steady = self.outbound_mode(checkout_id, from) == OutboundMode::Steady
                     && self.outbound_mode(checkout_id, to) == OutboundMode::Steady;
                 let overlap = steady
@@ -680,6 +724,7 @@ impl Slave {
                             .map_err(SlaveError::index)?);
                 (steady, overlap)
             }
+            OutboundIntent::Delete(_) => unreachable!("handled above"),
         };
         if !is_steady || !durable_overlap {
             return Ok(Admission::Allowed);
@@ -690,15 +735,16 @@ impl Slave {
         // `batch` so the blocked operation is guaranteed forward progress.
         if self.subscribed {
             let paths: [&CanonicalPath; 2];
-            let slice: &[&CanonicalPath] = match footprint {
-                OutboundFootprint::Entry(p) | OutboundFootprint::Subtree(p) => {
+            let slice: &[&CanonicalPath] = match intent {
+                OutboundIntent::AnnounceDir(p) | OutboundIntent::AnnounceEntry(p) => {
                     paths = [p, p];
                     &paths[..1]
                 }
-                OutboundFootprint::Rename { from, to } => {
+                OutboundIntent::Rename { from, to } => {
                     paths = [from, to];
                     &paths[..]
                 }
+                OutboundIntent::Delete(_) => unreachable!("handled above"),
             };
             let blocking_ops = self
                 .store
@@ -966,15 +1012,15 @@ impl Slave {
         match inspected {
             Inspected::Ready(found) => {
                 if !lock_staged {
-                    let footprint = if found.is_dir() {
-                        OutboundFootprint::Entry(&path)
+                    let intent = if found.is_dir() {
+                        OutboundIntent::AnnounceDir(&path)
                     } else {
-                        OutboundFootprint::Subtree(&path)
+                        OutboundIntent::AnnounceEntry(&path)
                     };
-                    if self.admit_durable_journal_footprint_into(
+                    if self.admit_durable_journal_intent_into(
                         checkout_id,
                         ck,
-                        footprint,
+                        intent,
                         batch,
                     )? == Admission::Blocked
                     {
@@ -1017,10 +1063,10 @@ impl Slave {
             }
             Inspected::NeedHash(host) => {
                 if !lock_staged
-                    && self.admit_durable_journal_footprint_into(
+                    && self.admit_durable_journal_intent_into(
                         checkout_id,
                         ck,
-                        OutboundFootprint::Subtree(&path),
+                        OutboundIntent::AnnounceEntry(&path),
                         batch,
                     )? == Admission::Blocked
                 {
@@ -1041,6 +1087,18 @@ impl Slave {
                 Ok(false)
             }
             Inspected::Absent => {
+                if !lock_staged
+                    && self.admit_durable_journal_intent_into(
+                        checkout_id,
+                        ck,
+                        OutboundIntent::Delete(&path),
+                        batch,
+                    )? == Admission::Blocked
+                {
+                    self.outbound
+                        .mark_dirty(checkout_id, path, DirtyMode::FORCED_SUBTREE);
+                    return Ok(false);
+                }
                 let should_clear = self.note_removed_into(checkout_id, &path, batch)?;
                 if should_clear {
                     unverified.clear_prefix(ck.clone(), path);
@@ -1096,31 +1154,25 @@ impl Slave {
                     // files, symlinks, hashes, and deletes require a Subtree lock.
                     let admission = match &inspected {
                         Inspected::Ready(found) => {
-                            let footprint = if found.is_dir() {
-                                OutboundFootprint::Entry(&path)
+                            let intent = if found.is_dir() {
+                                OutboundIntent::AnnounceDir(&path)
                             } else {
-                                OutboundFootprint::Subtree(&path)
+                                OutboundIntent::AnnounceEntry(&path)
                             };
-                            self.admit_outbound_footprint_into(
-                                &checkout_id,
-                                &ck,
-                                footprint,
-                                batch,
-                            )?
+                            self.admit_outbound_intent_into(&checkout_id, &ck, intent, batch)?
                         }
-                        Inspected::NeedHash(_) => self.admit_outbound_footprint_into(
+                        Inspected::NeedHash(_) => self.admit_outbound_intent_into(
                             &checkout_id,
                             &ck,
-                            OutboundFootprint::Subtree(&path),
+                            OutboundIntent::AnnounceEntry(&path),
                             batch,
                         )?,
-                        Inspected::Absent => {
-                            if self.is_dirty_blocked(&checkout_id, &path, LockKind::Subtree) {
-                                Admission::Blocked
-                            } else {
-                                Admission::Allowed
-                            }
-                        }
+                        Inspected::Absent => self.admit_outbound_intent_into(
+                            &checkout_id,
+                            &ck,
+                            OutboundIntent::Delete(&path),
+                            batch,
+                        )?,
                         Inspected::Skipped => Admission::Allowed,
                     };
                     if admission == Admission::Blocked {

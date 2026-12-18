@@ -24,7 +24,8 @@ use crate::path::{
     conflict_sidecar_path_raw, local_paths_overlap, strip_central,
 };
 use crate::protocol::{
-    CheckoutRef, ProtocolMessage, TransferFailure, TransferId, TransferOutcome, TransferResult,
+    CheckoutRef, OperationId, ProtocolMessage, TransferFailure, TransferId, TransferOutcome,
+    TransferResult,
 };
 use crate::recovery::{EpochId, RecoveryEntry, SourceRecovery};
 use crate::rules::should_retry_dir_mtime_cas;
@@ -1772,6 +1773,7 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
+                        self.outbound.clear_journal_dispatch(op_id);
                         if settlement.is_settled() {
                             watermark_checkout = Some(checkout_id);
                         }
@@ -1798,6 +1800,7 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
+                        self.outbound.clear_journal_dispatch(op_id);
                         if settlement.is_settled() {
                             watermark_checkout = Some(checkout_id);
                         }
@@ -1832,18 +1835,22 @@ impl Slave {
                 self.settle_outbound_reject(settled, &path, current)
             }
             (settled, TransferOutcome::Failed(failure)) => {
-                let (checkout_id, was_recovery) = match settled {
+                let (checkout_id, was_recovery, failed_op_id) = match settled {
                     SettledOperation::Inbound { .. } => unreachable!(),
-                    SettledOperation::Announce { checkout_id, .. }
-                    | SettledOperation::Delete { checkout_id, .. }
-                    | SettledOperation::Rename { checkout_id, .. } => (checkout_id, false),
+                    SettledOperation::Announce { checkout_id, .. } => (checkout_id, false, None),
+                    SettledOperation::Delete {
+                        checkout_id, op_id, ..
+                    }
+                    | SettledOperation::Rename {
+                        checkout_id, op_id, ..
+                    } => (checkout_id, false, Some(op_id)),
                     SettledOperation::RecoveryPush { checkout_id, .. }
                     | SettledOperation::RecoveryDelete { checkout_id, .. } => {
                         self.clear_convergence_cache(&checkout_id);
-                        (checkout_id, true)
+                        (checkout_id, true, None)
                     }
                 };
-                self.settle_outbound_failure(&checkout_id, failure, was_recovery)
+                self.settle_outbound_failure(&checkout_id, failed_op_id, failure, was_recovery)
             }
         }
     }
@@ -1962,6 +1969,7 @@ impl Slave {
                                     })
                                     .map_err(SlaveError::index)?;
                                 if let RetryOutcome::Persisted(retry_op) = retry_outcome {
+                                    self.outbound.clear_journal_dispatch(*op_id);
                                     let retry_id = self.alloc_transfer_id();
                                     let retry_claim = self.outbound.record_rename(
                                         retry_id,
@@ -2036,6 +2044,7 @@ impl Slave {
                             }
                         })
                         .map_err(SlaveError::index)?;
+                    self.outbound.clear_journal_dispatch(*op_id);
                     match outcome {
                         RenameFallbackOutcome::Superseded => {
                             return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
@@ -2121,6 +2130,7 @@ impl Slave {
                         .store
                         .settle_pending_rename_if_present(&ck, from, *op_id)
                         .map_err(SlaveError::index)?;
+                    self.outbound.clear_journal_dispatch(*op_id);
                     if !settlement.is_settled() {
                         return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                     }
@@ -2202,6 +2212,7 @@ impl Slave {
                                 })
                                 .map_err(SlaveError::index)?;
                             if let RetryOutcome::Persisted(retry_op) = retry_outcome {
+                                self.outbound.clear_journal_dispatch(*op_id);
                                 let retry_id = self.alloc_transfer_id();
                                 let handle = self.outbound.record_delete_dir_retry(
                                     retry_id,
@@ -2230,6 +2241,7 @@ impl Slave {
                     .store
                     .settle_pending_delete_if_present(&ck, &target_path, *op_id)
                     .map_err(SlaveError::index)?;
+                self.outbound.clear_journal_dispatch(*op_id);
                 if !settlement.is_settled() {
                     return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                 }
@@ -2327,9 +2339,13 @@ impl Slave {
     fn settle_outbound_failure(
         &mut self,
         checkout_id: &str,
+        failed_op_id: Option<OperationId>,
         failure: TransferFailure,
         was_recovery: bool,
     ) -> Result<SlaveStep, SlaveError> {
+        if let Some(op_id) = failed_op_id {
+            self.outbound.classify_journal_failure(op_id, &failure);
+        }
         match failure {
             TransferFailure::RecoveryInProgress | TransferFailure::EpochUnapplied => {
                 self.persist_in_flight_obligations(Some(checkout_id))?;

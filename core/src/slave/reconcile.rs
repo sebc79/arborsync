@@ -18,8 +18,7 @@ use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
 
 use super::local::{DeferredIndexOp, PlannedBatch};
 use super::operations::LockKind;
-use super::outbound::DirtyMode;
-use super::recovery::OutboundMode;
+use super::outbound::{Admission, DirtyMode, OutboundIntent};
 use super::{RemoveOutcome, Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,17 +736,20 @@ impl Slave {
                             }
                             continue;
                         }
-                        if self.outbound_mode(checkout_id, &path) == OutboundMode::Steady
-                            && if found.is_dir() {
-                                self.store
-                                    .has_unsettled_journal_cover(&ck, &path)
-                                    .map_err(SlaveError::index)?
-                            } else {
-                                self.store
-                                    .has_unsettled_journal_overlap(&ck, &path)
-                                    .map_err(SlaveError::index)?
-                            }
+                        let intent = if found.is_dir() {
+                            OutboundIntent::AnnounceDir(&path)
+                        } else {
+                            OutboundIntent::AnnounceEntry(&path)
+                        };
+                        if self.admit_durable_journal_intent_into(
+                            checkout_id,
+                            &ck,
+                            intent,
+                            batch,
+                        )? == Admission::Blocked
                         {
+                            self.outbound
+                                .mark_dirty(checkout_id, path.clone(), DirtyMode::FORCED_SUBTREE);
                             if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
                                 walk.found.remove(&path);
                             }
@@ -820,12 +822,15 @@ impl Slave {
                                 }
                                 continue;
                             }
-                            if self.outbound_mode(id, path) == OutboundMode::Steady
-                                && self
-                                    .store
-                                    .has_unsettled_journal_overlap(&ck, path)
-                                    .map_err(SlaveError::index)?
+                            if self.admit_durable_journal_intent_into(
+                                id,
+                                &ck,
+                                OutboundIntent::AnnounceEntry(path),
+                                batch,
+                            )? == Admission::Blocked
                             {
+                                self.outbound
+                                    .mark_dirty(id, path.clone(), DirtyMode::FORCED_SUBTREE);
                                 if let Some(walk) = self.crawl.rescan_for_mut(checkout_id) {
                                     walk.awaiting_hash.remove(path);
                                 }
