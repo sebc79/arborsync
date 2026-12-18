@@ -37,7 +37,7 @@ pub(crate) use filesystem::file_time;
 #[cfg(test)]
 use recovery::{prepare_root, prepare_slave_root};
 pub(crate) use recovery::{
-    RootRole, prepare_root_with_store, prepare_slave_root_with_store,
+    RootRole, prepare_root_with_handle, prepare_root_with_store, prepare_slave_root_with_store,
     recover_and_wipe_tmp_with_store,
 };
 

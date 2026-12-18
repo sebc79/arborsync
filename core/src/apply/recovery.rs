@@ -8,7 +8,9 @@ use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::meta::{self, FileMetadata};
-use crate::path::{CanonicalPath, EntryName, RESERVED_TMP, canonical_to_host};
+use crate::path::{
+    CanonicalPath, EntryName, RESERVED_CONFLICTS, RESERVED_TMP, canonical_to_host,
+};
 use crate::storage::{CheckoutId, MutationId, RedbStorage};
 
 use super::displacement::{
@@ -17,13 +19,13 @@ use super::displacement::{
 };
 use super::filesystem::{
     cleanup_empty_parents, dir_is_empty, exchange_with_dir_widen, is_exists_err, is_not_empty_err,
-    kind_from_metadata, open_dir_nofollow, open_new_at_nofollow, read_dir_names_fd,
-    remove_path_tree, rename_noreplace_with_dir_widen, rename_with_dir_widen, renameat_fd,
-    sync_dir, sync_parent, unique_tmp_name, widen_parent,
+    kind_from_metadata, open_dir_nofollow, open_new_at_nofollow, open_or_create_subdir_fd,
+    open_tmp_dir_fd, read_dir_names_fd, remove_path_tree, rename_noreplace_with_dir_widen,
+    rename_with_dir_widen, renameat_fd, sync_dir, sync_parent, unique_tmp_name, widen_parent,
 };
 use super::rollback::TargetIdentity;
 use super::sidecar::rescue_displaced_to_conflicts;
-use super::{ApplyError, ExpectedEntry, apply_err_into_io, at};
+use super::{ApplyError, ExpectedEntry, apply_err_into_io, at, verify_live_root};
 
 /// Operational role of a root directory during startup recovery (`prepare_root`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1317,6 +1319,29 @@ pub(crate) fn prepare_root_with_store(
     let root = fs::canonicalize(configured).map_err(at(configured))?;
     recover_and_wipe_tmp_with_store(&root, role, store)?;
     Ok(root)
+}
+
+/// Prepare a root directory strictly through its pinned [`meta::RootHandle`],
+/// verifying root identity, anchoring `.arborsync-tmp` (and
+/// `.arborsync-conflicts` for slaves) directly on `root.as_raw_fd()` via
+/// `mkdirat` + `openat(..., O_NOFOLLOW | O_DIRECTORY)`, and running startup
+/// displacement recovery and disposable tmp cleanup.
+pub(crate) fn prepare_root_with_handle(
+    root: &meta::RootHandle,
+    role: RootRole,
+    store: Option<&RedbStorage>,
+) -> Result<(), ApplyError> {
+    verify_live_root(root)?;
+    let tmp_fd = open_tmp_dir_fd(root)?;
+    drop(tmp_fd);
+    if role == RootRole::Slave {
+        let conflicts_fd = open_or_create_subdir_fd(root, &[RESERVED_CONFLICTS])?;
+        drop(conflicts_fd);
+    }
+    verify_live_root(root)?;
+    recover_and_wipe_tmp_inner(root.display_root(), role, store)?;
+    verify_live_root(root)?;
+    Ok(())
 }
 
 #[cfg(test)]

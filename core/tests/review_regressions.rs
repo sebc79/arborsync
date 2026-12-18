@@ -25695,3 +25695,359 @@ fn settling_durable_transfer_rejects_duplicate_and_scoped_error_requeues() {
     }
 }
 
+/// Round 33 Finding 1 (Critical, E2E):
+/// When `central_root` does not exist at `RestoreSession::collect()` time,
+/// `RestoreDestination::Missing` pins the deepest existing ancestor handle and
+/// materializes the missing components via `mkdirat` + `openat(O_NOFOLLOW | O_DIRECTORY)`.
+/// Substituting a symlink at `central_root` between `collect()` and `execute()`
+/// must fail closed without touching the symlink target or sealing an epoch.
+#[test]
+fn missing_restore_destination_symlink_substitution_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::RestoreSession;
+    use arborsync_core::storage::RedbStorage;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let unrelated = tmp.path().join("unrelated");
+    let central = tmp.path().join("central");
+
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("hello.txt"), b"from-source").unwrap();
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("victim.txt"), b"KEEP_ME").unwrap();
+
+    let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+    let prefix = p("/src");
+    let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+    // Substitute a symlink pointing to an unrelated directory at the missing
+    // `central` path before `execute()` runs.
+    symlink(&unrelated, &central).unwrap();
+
+    let err = session
+        .execute(&store)
+        .expect_err("symlink substitution at missing restore destination must fail closed");
+    assert!(
+        matches!(
+            err,
+            arborsync_core::restore::RestoreError::Io { ref source, .. }
+                if source.kind() == std::io::ErrorKind::AlreadyExists
+        ),
+        "expected AlreadyExists error from mkdirat, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(unrelated.join("victim.txt")).unwrap(),
+        b"KEEP_ME",
+        "unrelated symlink target must remain untouched"
+    );
+    assert!(
+        !unrelated.join("src").exists(),
+        "restore must never create /src inside symlink target"
+    );
+    assert!(
+        !matches!(
+            store.recovery_mark(&prefix).unwrap(),
+            Some(MasterRecoveryMark::Sealed(_))
+        ),
+        "failed restore must never seal a recovery epoch"
+    );
+    assert!(
+        store.recovery_mark(&prefix).unwrap().is_none(),
+        "failed destination materialization must not even allocate Replacing"
+    );
+}
+
+/// Round 33 Finding 2 (High, E2E):
+/// `VerifiedDestinationManifest::verify` re-hashes and checks every installed
+/// AND retained destination entry (and rejects newly appeared extra entries)
+/// before `commit_manifest` or epoch sealing — including on the `already_matched`
+/// fast path.
+#[test]
+fn restore_refuses_to_seal_when_retained_destination_file_mutated_or_extra_file_appeared() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use arborsync_core::recovery::MasterRecoveryMark;
+    use arborsync_core::restore::{RestoreSession, restore_prefix};
+    use arborsync_core::storage::RedbStorage;
+
+    let fixed_time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    let prefix = p("/src");
+
+    // Variant A: Retained destination file mutated between collect() and execute().
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(central.join("src/same.txt"), b"v1").unwrap();
+        fs::write(source.join("same.txt"), b"v1").unwrap();
+        for f in [central.join("src/same.txt"), source.join("same.txt")] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+            filetime::set_file_mtime(&f, fixed_time).unwrap();
+        }
+        for d in [central.join("src"), source.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            filetime::set_file_mtime(&d, fixed_time).unwrap();
+        }
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        // Mutate retained file after collect() and before execute().
+        fs::write(central.join("src/same.txt"), b"different-longer-bytes").unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("mutated retained file must fail verification before sealing");
+        let _ = err;
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "restore must NEVER seal an epoch when a retained destination file diverged"
+        );
+    }
+
+    // Variant B: `already_matched` fast path when retained destination file is mutated after collect().
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&central).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("same.txt"), b"v1").unwrap();
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let first = restore_prefix(&store, &central, &source, &prefix).unwrap();
+        assert_eq!(first.generation, 1);
+        assert!(!first.already_matched);
+
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+        fs::write(central.join("src/same.txt"), b"corrupted-after-seal").unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("already_matched fast path must verify destination and fail closed");
+        let _ = err;
+    }
+
+    // Variant C: Extra unexpected file appeared in destination between collect() and execute().
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(central.join("src/same.txt"), b"v1").unwrap();
+        fs::write(source.join("same.txt"), b"v1").unwrap();
+        for f in [central.join("src/same.txt"), source.join("same.txt")] {
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+            filetime::set_file_mtime(&f, fixed_time).unwrap();
+        }
+        for d in [central.join("src"), source.clone()] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+            filetime::set_file_mtime(&d, fixed_time).unwrap();
+        }
+
+        let store = RedbStorage::open(&tmp.path().join("index.redb")).unwrap();
+        let session = RestoreSession::collect(&central, &source, &prefix).unwrap();
+
+        fs::write(central.join("src/intruder.txt"), b"surprise").unwrap();
+
+        let err = session
+            .execute(&store)
+            .expect_err("unexpected extra file in destination must fail verification before sealing");
+        let _ = err;
+        assert!(
+            !matches!(
+                store.recovery_mark(&prefix).unwrap(),
+                Some(MasterRecoveryMark::Sealed(_))
+            ),
+            "restore must NEVER seal an epoch when an unexpected file appeared in destination"
+        );
+    }
+}
+
+/// Round 33 Finding 3 (High, E2E):
+/// Dropping an abandoned `ApplyBulkOutcome` cleans up its temp staging file
+/// strictly via inode-verified `unlinkat` on the pinned `.arborsync-tmp` fd,
+/// so if the staging slot was replaced by an unrelated file, dropping the
+/// outcome NEVER deletes the replacement file.
+#[test]
+fn dropping_abandoned_bulk_outcome_does_not_delete_replaced_staging_file() {
+    use std::io::Write;
+
+    use arborsync_core::transfer::ApplyBulkPlan;
+
+    let s = SyncSandbox::new();
+    let mut a = alice_slave(&s, MemoryContent::new());
+    let payload = vec![0x5Au8; 128 * 1024];
+
+    let req = a.send(announce(
+        "src",
+        "/src/abandoned.bin",
+        file_meta(&payload),
+        None,
+    ));
+    let tid = match &req[..] {
+        [ProtocolMessage::SignatureRequest { transfer_id, .. }] => *transfer_id,
+        other => panic!("expected SignatureRequest, got {other:?}"),
+    };
+    let job = match a
+        .prepare_apply_bulk(whole_header_id(tid, "src", "/src/abandoned.bin", &payload))
+        .unwrap()
+    {
+        ApplyBulkPlan::Reconstruct(job) => job,
+        ApplyBulkPlan::Done(reply) => panic!("expected Reconstruct job, got {reply:?}"),
+    };
+    let mut stage = job.open_stage().unwrap();
+    let stage_path = stage.path().to_path_buf();
+    stage.write_all(&payload).unwrap();
+    let outcome = job.complete_whole(stage);
+
+    // Move the verified staging file aside and place an unrelated replacement
+    // file at the exact same pathname.
+    let moved_aside = stage_path.with_extension("moved_aside");
+    fs::rename(&stage_path, &moved_aside).unwrap();
+    fs::write(&stage_path, b"DO_NOT_DELETE").unwrap();
+
+    // Abandon the bulk outcome without installing it.
+    drop(outcome);
+
+    assert!(
+        stage_path.exists(),
+        "dropping abandoned ApplyBulkOutcome must NOT unlink a foreign replacement file at stage_path"
+    );
+    assert_eq!(
+        fs::read(&stage_path).unwrap(),
+        b"DO_NOT_DELETE",
+        "foreign replacement file at stage_path must remain intact"
+    );
+}
+
+/// Round 33 Finding 4 (Medium, E2E):
+/// Depth-first per-directory scoped `WidenGuard`s plus shared bounded staged
+/// and dir-sync FD caps allow restoring 110 existing read-only (`0o555`)
+/// sibling directories cleanly under a 64-descriptor soft `RLIMIT_NOFILE` cap.
+#[test]
+fn restore_110_readonly_sibling_dirs_succeeds_under_64_fd_soft_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "ARBORSYNC_TEST_RLIMIT_64";
+    const SIBLING_COUNT: usize = 110;
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) },
+            0,
+            "getrlimit(RLIMIT_NOFILE) failed"
+        );
+        assert!(
+            rlim.rlim_cur <= 64,
+            "expected child soft RLIMIT_NOFILE <= 64, got {}",
+            rlim.rlim_cur
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let central = tmp.path().join("central");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(central.join("src")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+
+        for i in 0..SIBLING_COUNT {
+            let name = format!("d{i:03}");
+            let c_dir = central.join("src").join(&name);
+            let s_dir = source.join(&name);
+            fs::create_dir_all(&c_dir).unwrap();
+            fs::create_dir_all(&s_dir).unwrap();
+            fs::write(c_dir.join("f.txt"), format!("old-{i:03}")).unwrap();
+            fs::write(s_dir.join("f.txt"), format!("new-{i:03}")).unwrap();
+            fs::set_permissions(&c_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&s_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let store = arborsync_core::storage::RedbStorage::open(&tmp.path().join("index.redb"))
+            .unwrap();
+        let outcome =
+            arborsync_core::restore::restore_prefix(&store, &central, &source, &p("/src"))
+                .unwrap();
+        assert_eq!(outcome.generation, 1);
+        assert!(!outcome.already_matched);
+        assert!(
+            outcome.replaced >= SIBLING_COUNT as u64,
+            "expected at least {SIBLING_COUNT} replacements, got {outcome:?}"
+        );
+
+        for i in 0..SIBLING_COUNT {
+            let name = format!("d{i:03}");
+            let c_dir = central.join("src").join(&name);
+            assert_eq!(
+                fs::symlink_metadata(&c_dir).unwrap().permissions().mode() & 0o777,
+                0o555,
+                "{name} must keep 0o555 permissions after restore"
+            );
+            assert_eq!(
+                fs::read_to_string(c_dir.join("f.txt")).unwrap(),
+                format!("new-{i:03}"),
+                "{name}/f.txt must contain restored bytes"
+            );
+        }
+
+        // Restore writable permissions so tempdir cleanup succeeds cleanly on non-root.
+        for i in 0..SIBLING_COUNT {
+            let name = format!("d{i:03}");
+            let _ = fs::set_permissions(
+                central.join("src").join(&name),
+                fs::Permissions::from_mode(0o755),
+            );
+            let _ = fs::set_permissions(source.join(&name), fs::Permissions::from_mode(0o755));
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "restore_110_readonly_sibling_dirs_succeeds_under_64_fd_soft_limit",
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env(CHILD_ENV, "1");
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut rlim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            rlim.rlim_cur = rlim.rlim_max.min(64);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "64-FD child restore test failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+

@@ -571,12 +571,19 @@ pub struct RootHandle {
 impl RootHandle {
     pub fn open(root: &Path) -> io::Result<Self> {
         let fd = open_root_dir(root)?;
+        Self::from_owned_fd(fd, root.to_path_buf())
+    }
+
+    pub(crate) fn from_owned_fd(fd: OwnedFd, display_root: PathBuf) -> io::Result<Self> {
         let st = fstat_fd(fd.as_raw_fd())?;
+        if !st.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
         Ok(Self {
             dir_fd: Arc::new(fd),
             dev: st.dev(),
             ino: st.ino(),
-            display_root: root.to_path_buf(),
+            display_root,
         })
     }
 
@@ -1094,95 +1101,6 @@ impl<'a> RootedFs<'a> {
         }
         verify_snapshot_confined_from_fd(self.root, &relative, &host, snap, expected)
             .map_err(|source| RootedFsError::Io { path: host, source })
-    }
-
-    /// Refresh live `mtime_ns` and `mode` for `path` strictly through this
-    /// pinned [`RootHandle`] (`fstatat(..., AT_SYMLINK_NOFOLLOW)` after
-    /// verifying [`RootHandle::verify_live_root`]), verifying that the live
-    /// entry kind matches `expected.kind()` while preserving verified
-    /// `size` and `content_hash`.
-    pub(crate) fn refresh_disk_meta(
-        &self,
-        path: &CanonicalPath,
-        expected: &FileMetadata,
-    ) -> Result<FileMetadata, RootedFsError> {
-        let (_, host) = self.resolve(path)?;
-        let st = match self.inspect_target(path)? {
-            TargetState::Present(st) => st,
-            TargetState::Missing => {
-                return Err(RootedFsError::Io {
-                    path: host,
-                    source: io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "expected entry missing on disk when refreshing metadata",
-                    ),
-                });
-            }
-            TargetState::Obstructed(anc) => {
-                let anc_host = self.display_path(&anc)?;
-                return Err(RootedFsError::Io {
-                    path: anc_host,
-                    source: io::Error::new(
-                        io::ErrorKind::NotADirectory,
-                        format!(
-                            "path obstructed at {} when refreshing metadata",
-                            anc.as_str()
-                        ),
-                    ),
-                });
-            }
-            TargetState::Unreadable => {
-                return Err(RootedFsError::Io {
-                    path: host,
-                    source: io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "permission denied when refreshing metadata",
-                    ),
-                });
-            }
-        };
-        let disk_mtime_ns = st.mtime_ns();
-        match *expected {
-            FileMetadata::Dir(_) => {
-                if !st.is_dir() {
-                    return Err(RootedFsError::Io {
-                        path: host,
-                        source: io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "expected directory on disk when refreshing metadata",
-                        ),
-                    });
-                }
-                Ok(FileMetadata::directory(disk_mtime_ns, st.mode()))
-            }
-            FileMetadata::File(file) => {
-                if !st.is_file() {
-                    return Err(RootedFsError::Io {
-                        path: host,
-                        source: io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "expected regular file on disk when refreshing metadata",
-                        ),
-                    });
-                }
-                Ok(file
-                    .with_mtime(disk_mtime_ns)
-                    .with_mode(st.mode())
-                    .into_file_metadata())
-            }
-            FileMetadata::Symlink(sym) => {
-                if !st.is_symlink() {
-                    return Err(RootedFsError::Io {
-                        path: host,
-                        source: io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "expected symlink on disk when refreshing metadata",
-                        ),
-                    });
-                }
-                Ok(sym.with_mtime(disk_mtime_ns).into_file_metadata())
-            }
-        }
     }
 }
 
