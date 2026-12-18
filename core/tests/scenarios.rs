@@ -3,13 +3,12 @@ use arborsync_core::master::Reply as MasterReply;
 use arborsync_core::merkle::{empty_dir_node, file_node};
 use arborsync_core::meta::{EntryKind, collect_from_path, hash_bytes};
 use arborsync_core::path::{RESERVED_CONFLICTS, RESERVED_TMP, conflict_sidecar_path};
-use arborsync_core::protocol::{
-    ProtocolMessage, TransferFailure, TransferOutcome, TransferResult,
-};
+use arborsync_core::protocol::{ChangeEntry, ChangeKind, ProtocolMessage};
 use arborsync_core::test_support::{
-    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, TestPair, alice_slave, announce,
-    backup_slave, cas_accept, cas_reject, dir_list_resp, file_meta, master_send as master_msg,
-    msg_transfer_id, p, root_ack, slave_send as slave_msgs, subscribe, two_slave_master,
+    ALICE, BACKUP, MTIME, MemoryContent, SyncSandbox, TestMaster, TestPair, TestSlave, alice_slave,
+    announce, backup_slave, cas_accept, cas_reject, dir_list_resp, file_meta,
+    master_send as master_msg, msg_transfer_id, p, root_ack, slave_send as slave_msgs, subscribe,
+    two_slave_master,
 };
 use arborsync_core::watch::{WatchEvent, WatchKind, to_local_events};
 
@@ -19,6 +18,55 @@ fn tmp_contains_body(tmp: &std::path::Path, body: &[u8]) -> bool {
             .filter_map(|e| e.ok())
             .any(|e| std::fs::read(e.path()).ok().is_some_and(|b| b == body))
     })
+}
+
+fn fetch_changes(
+    master: &mut TestMaster,
+    peer: [u8; 32],
+    checkout_id: &str,
+    since_seq: u64,
+) -> (Vec<ChangeEntry>, u64) {
+    match master_msg(
+        master
+            .handle(
+                peer,
+                ProtocolMessage::GetChanges {
+                    checkout_id: checkout_id.into(),
+                    since_seq,
+                    limit: 100,
+                },
+            )
+            .unwrap(),
+    ) {
+        ProtocolMessage::ChangesResponse {
+            entries, next_seq, ..
+        } => (entries, next_seq),
+        other => panic!("expected ChangesResponse, got {other:?}"),
+    }
+}
+
+fn deliver_changes(
+    master: &mut TestMaster,
+    peer: [u8; 32],
+    slave: &mut TestSlave,
+    notifications: Vec<ProtocolMessage>,
+) -> Vec<String> {
+    let mut fetched_checkouts = Vec::new();
+    let mut queue = std::collections::VecDeque::from(notifications);
+    while let Some(msg) = queue.pop_front() {
+        for req in slave.send(msg) {
+            if let ProtocolMessage::GetChanges {
+                ref checkout_id, ..
+            } = req
+            {
+                fetched_checkouts.push(checkout_id.clone());
+            }
+            if let MasterReply::Send(reply) = master.handle(peer, req).unwrap() {
+                queue.push_back(reply);
+            }
+        }
+    }
+    fetched_checkouts
 }
 
 #[test]
@@ -67,7 +115,8 @@ fn same_slave_src_and_root_apply_independently() {
 
     let (src, bak) = (slave.local("src"), slave.local("bak"));
     sandbox.tree(&src).file("hello.txt", b"src-only");
-    match &slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap()[..] {
+    let local_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    match &slave.settle_offers(local_msgs)[..] {
         [ProtocolMessage::FileAnnounce { path, new, .. }] => {
             assert_eq!(path, &p("/src/hello.txt"));
             assert_eq!(new.content_hash(), hash_bytes(b"src-only"));
@@ -86,24 +135,10 @@ fn same_slave_src_and_root_apply_independently() {
     assert!(master.poll(ALICE).is_empty());
 
     let pushed = master.poll(BACKUP);
-    let mut ids: Vec<_> = pushed
-        .iter()
-        .map(|msg| match msg {
-            ProtocolMessage::FileAnnounce { checkout_id, path, new: n, basis, .. } => {
-                assert_eq!(path, &p("/src/other.txt"));
-                assert_eq!(n, &new);
-                assert_eq!(*basis, None);
-                checkout_id.clone()
-            }
-            other => panic!("expected FileAnnounce, got {other:?}"),
-        })
-        .collect();
+    assert!(matches!(&pushed[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let mut ids = deliver_changes(&mut master, BACKUP, &mut slave, pushed);
     ids.sort();
     assert_eq!(ids, ["bak", "src"]);
-
-    for msg in pushed {
-        assert!(slave.send(msg).is_empty());
-    }
     assert_eq!(std::fs::read(src.join("other.txt")).unwrap(), hello);
     assert_eq!(std::fs::read(bak.join("src/other.txt")).unwrap(), hello);
     assert_eq!(slave.last_synced("src", &p("/src/other.txt")).unwrap(), Some(file_node(&new)));
@@ -121,7 +156,8 @@ fn cas_reject_sidecars_loser_then_live_path_is_the_winner() {
 
     let local = slave.local("src");
     sandbox.tree(&local).file("hello.txt", b"local");
-    let msg = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap().pop().unwrap();
+    let local_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let msg = slave.settle_offers(local_msgs).pop().unwrap();
     let id = msg_transfer_id(&msg);
     let (_, current) = master.expect_cas_reject(ALICE, msg);
     assert_eq!(current.as_ref().unwrap().content_hash(), hash_bytes(winner));
@@ -175,7 +211,8 @@ fn unmodified_echo_is_silent_then_immediate_mtime_and_mode_edits_announce() {
     let disk = collect_from_path(&local.join("hello.txt")).unwrap().unwrap();
     assert_eq!(disk.content_hash(), hash_bytes(hello));
     assert_ne!(file_node(&disk), applied_node);
-    let (mtime_id, mtime_node) = match &slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap()[..] {
+    let mtime_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let (mtime_id, mtime_node) = match &slave.settle_offers(mtime_msgs)[..] {
         [ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. }] => {
             assert_eq!(path, &p("/src/hello.txt"));
             assert_eq!(new.content_hash(), hash_bytes(hello));
@@ -190,7 +227,8 @@ fn unmodified_echo_is_silent_then_immediate_mtime_and_mode_edits_announce() {
 
     // An immediate chmod announces right away too.
     std::fs::set_permissions(local.join("hello.txt"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (mode_id, mode_node) = match &slave.note_local("src", LocalEvent::Metadata(p("/src/hello.txt"))).unwrap()[..] {
+    let mode_msgs = slave.note_local("src", LocalEvent::Metadata(p("/src/hello.txt"))).unwrap();
+    let (mode_id, mode_node) = match &slave.settle_offers(mode_msgs)[..] {
         [ProtocolMessage::FileAnnounce { transfer_id, path, new, basis, .. }] => {
             assert_eq!(path, &p("/src/hello.txt"));
             assert_eq!(new.mode() & 0o7777, 0o700);
@@ -203,7 +241,8 @@ fn unmodified_echo_is_silent_then_immediate_mtime_and_mode_edits_announce() {
 
     // And a content edit announces with the updated basis.
     sandbox.tree(&local).file("hello.txt", b"edited");
-    match &slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap()[..] {
+    let edit_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    match &slave.settle_offers(edit_msgs)[..] {
         [ProtocolMessage::FileAnnounce { path, new, basis, .. }] => {
             assert_eq!(path, &p("/src/hello.txt"));
             assert_eq!(new.content_hash(), hash_bytes(b"edited"));
@@ -260,10 +299,11 @@ fn master_rescan_fans_out_a_file_the_watcher_never_saw() {
     sandbox.tree(&sandbox.central_root()).file("src/missed.txt", b"missed");
     master.rescan().unwrap();
 
-    let pushed = master.poll(BACKUP);
-    assert!(pushed.iter().any(|msg| matches!(
-        msg,
-        ProtocolMessage::FileAnnounce { path, new, .. }
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, seq) = fetch_changes(&mut master, BACKUP, "bak", 0);
+    assert!(changes.iter().any(|entry| matches!(
+        entry,
+        ChangeEntry { path, kind: ChangeKind::Present(new), .. }
             if path == &p("/src/missed.txt") && new.content_hash() == hash_bytes(b"missed")
     )));
     let disk = collect_from_path(&sandbox.central_root().join("src/missed.txt")).unwrap().unwrap();
@@ -271,9 +311,11 @@ fn master_rescan_fans_out_a_file_the_watcher_never_saw() {
 
     std::fs::remove_file(sandbox.central_root().join("src/missed.txt")).unwrap();
     master.rescan().unwrap();
-    assert!(master.poll(BACKUP).iter().any(|msg| matches!(
-        msg,
-        ProtocolMessage::Delete { path, .. } if path == &p("/src/missed.txt")
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (deletes, _) = fetch_changes(&mut master, BACKUP, "bak", seq);
+    assert!(deletes.iter().any(|entry| matches!(
+        entry,
+        ChangeEntry { path, kind: ChangeKind::Deleted, .. } if path == &p("/src/missed.txt")
     )));
     assert_eq!(master.meta(&p("/src/missed.txt")).unwrap(), None);
 }
@@ -284,7 +326,8 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
     let mut slave = alice_slave(&sandbox, MemoryContent::new());
     sandbox.tree(&slave.local("src")).file("leftover.txt", b"mine");
 
-    let scanned = slave.rescan("src").unwrap();
+    let raw_scanned = slave.rescan("src").unwrap();
+    let scanned = slave.settle_offers(raw_scanned);
     assert!(scanned.iter().any(|m| matches!(
         m, ProtocolMessage::RootReport { path, root, .. } if path == &p("/src") && *root != empty_dir_node().into()
     )));
@@ -298,8 +341,9 @@ fn slave_rescan_then_reconcile_announces_a_file_the_watcher_never_saw() {
         &slave.send(root_ack("src", "/src", false, empty_dir_node().into()))[..],
         [ProtocolMessage::DirListRequest { checkout_id, path, .. }] if checkout_id == "src" && path == &p("/src")
     ));
+    let dir_reply = slave.send(dir_list_resp("src", "/src", None, vec![], false));
     assert!(matches!(
-        &slave.send(dir_list_resp("src", "/src", None, vec![], false))[..],
+        &slave.settle_offers(dir_reply)[..],
         [ProtocolMessage::FileAnnounce { checkout_id, path, new, basis: None, .. }]
             if checkout_id == "src" && path == &p("/src/leftover.txt") && new.content_hash() == hash_bytes(b"mine")
     ));
@@ -339,12 +383,14 @@ fn same_window_rename_is_one_message_and_moves_central() {
 
     let local = slave.local("src");
     sandbox.tree(&local).file("old.txt", b"moved");
-    let created = slave.note_local("src", LocalEvent::Changed(p("/src/old.txt"))).unwrap().pop().unwrap();
+    let created_msgs = slave.note_local("src", LocalEvent::Changed(p("/src/old.txt"))).unwrap();
+    let created = slave.settle_offers(created_msgs).pop().unwrap();
     let ProtocolMessage::FileAnnounce { transfer_id, ref new, .. } = created else { panic!("expected FileAnnounce") };
     let node = file_node(new);
     assert_eq!(master.expect_cas_accept(ALICE, created), Some(node));
     slave.send(cas_accept(transfer_id, "src", "/src/old.txt", Some(node)));
     let _ = master.poll(BACKUP);
+    let (_, seq_before_rename) = fetch_changes(&mut master, BACKUP, "bak", 0);
 
     std::fs::rename(local.join("old.txt"), local.join("new.txt")).unwrap();
     let ren = slave
@@ -360,10 +406,10 @@ fn same_window_rename_is_one_message_and_moves_central() {
 
     assert_eq!(master.expect_rename_accept(ALICE, ren, "/src/old.txt", "/src/new.txt"), Some(to_node));
     assert!(sandbox.central_exists("src/new.txt") && !sandbox.central_exists("src/old.txt"));
-    assert!(matches!(
-        &master.poll(BACKUP)[..],
-        [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/old.txt") && to == &p("/src/new.txt")
-    ));
+    assert!(matches!(&master.poll(BACKUP)[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    let (changes, _) = fetch_changes(&mut master, BACKUP, "bak", seq_before_rename);
+    assert!(changes.iter().any(|e| e.path == p("/src/old.txt") && e.kind == ChangeKind::Deleted));
+    assert!(changes.iter().any(|e| matches!(e, ChangeEntry { path, kind: ChangeKind::Present(_), .. } if path == &p("/src/new.txt"))));
 }
 
 #[test]
@@ -378,14 +424,15 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
 
     let local = alice.local("src");
     sandbox.tree(&local).file("hello.txt", hello);
-    let created = alice.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap().pop().unwrap();
+    let created_msgs = alice.note_local("src", LocalEvent::Changed(p("/src/hello.txt"))).unwrap();
+    let created = alice.settle_offers(created_msgs).pop().unwrap();
     let ProtocolMessage::FileAnnounce { transfer_id: create_id, ref new, .. } = created else { panic!("expected FileAnnounce") };
     let old_meta = new.clone();
     assert_eq!(master.expect_cas_accept(ALICE, created), Some(file_node(&old_meta)));
     alice.send(cas_accept(create_id, "src", "/src/hello.txt", Some(file_node(&old_meta))));
-    for msg in master.poll(BACKUP) {
-        assert!(backup.send(msg).is_empty());
-    }
+    let initial_pushed = master.poll(BACKUP);
+    assert!(matches!(&initial_pushed[..], [ProtocolMessage::ChangesAvailable { .. }]));
+    deliver_changes(&mut master, BACKUP, &mut backup, initial_pushed);
     let backup_src = backup.local("src");
     assert_eq!(std::fs::read(backup_src.join("hello.txt")).unwrap(), hello);
 
@@ -402,18 +449,9 @@ fn alice_replaces_a_synced_file_with_a_directory_and_backup_applies() {
     alice.send(cas_accept(change_id, "src", "/src/hello.txt", Some(file_node(&as_dir))));
 
     let pushed = master.poll(BACKUP);
-    assert!(!pushed.is_empty());
-    for msg in &pushed {
-        assert!(matches!(
-            msg,
-            ProtocolMessage::FileAnnounce { path, new, basis, .. }
-                if path == &p("/src/hello.txt") && new == &as_dir && *basis == Some(file_node(&old_meta))
-        ));
-    }
+    assert!(matches!(&pushed[..], [ProtocolMessage::ChangesAvailable { .. }]));
     assert_eq!(backup.meta("src", &p("/src/hello.txt")).unwrap().as_ref().map(file_node), Some(file_node(&old_meta)));
-    for msg in pushed {
-        assert!(backup.send(msg).is_empty());
-    }
+    deliver_changes(&mut master, BACKUP, &mut backup, pushed);
     assert!(backup_src.join("hello.txt").is_dir());
     assert_eq!(backup.last_synced("src", &p("/src/hello.txt")).unwrap(), Some(file_node(&as_dir)));
     assert!(!conflict_sidecar_path(&backup_src, &p("/src/hello.txt"), &old_meta.content_hash()).exists());
@@ -639,13 +677,7 @@ fn file_edit_before_fulfill_aborts_missing_hash_and_announces_v2_cleanly() {
 
     let (rejects, errors) = pair.drive(v1_msgs);
     assert!(rejects.is_empty(), "{rejects:?}");
-    assert!(matches!(
-        &errors[..],
-        [ProtocolMessage::TransferResult(TransferResult {
-            outcome: TransferOutcome::Failed(TransferFailure::MissingHash),
-            ..
-        })]
-    ));
+    assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(pair.read_central("src/same.txt"), b"cccc");
     assert_eq!(pair.read_local("same.txt"), b"cccc");
     pair.assert_roots_converged("file_edit_before_fulfill");
@@ -662,7 +694,7 @@ fn file_delete_while_announce_in_flight_waits_for_cas_accept_and_deletes_cleanly
     assert!(pair.slave.note_local("src", LocalEvent::Removed(p("/src/ephemeral.txt"))).unwrap().is_empty());
 
     let follow = slave_msgs(pair.slave.handle(cas_accept_v1).unwrap());
-    assert!(matches!(&follow[..], [ProtocolMessage::Delete { path, .. }] if path == &p("/src/ephemeral.txt")));
+    assert!(follow.iter().any(|m| matches!(m, ProtocolMessage::Delete { path, .. } if path == &p("/src/ephemeral.txt"))));
     pair.drive_ok(follow, "delete follow-up");
     assert!(!pair.sandbox.central_exists("src/ephemeral.txt") && !pair.local.join("ephemeral.txt").exists());
     pair.assert_roots_converged("file_delete_while_announce_in_flight");
@@ -683,10 +715,10 @@ fn file_rename_while_announce_in_flight_waits_for_cas_accept_and_renames_cleanly
         .is_empty());
 
     let follow = slave_msgs(pair.slave.handle(cas_accept_v1).unwrap());
-    assert!(matches!(
-        &follow[..],
-        [ProtocolMessage::Rename { from, to, .. }] if from == &p("/src/draft.txt") && to == &p("/src/final.txt")
-    ));
+    assert!(follow.iter().any(|m| matches!(
+        m,
+        ProtocolMessage::Rename { from, to, .. } if from == &p("/src/draft.txt") && to == &p("/src/final.txt")
+    )));
     pair.drive_ok(follow, "rename follow-up");
     assert!(!pair.sandbox.central_exists("src/draft.txt"));
     assert_eq!(pair.read_central("src/final.txt"), b"draft-body");

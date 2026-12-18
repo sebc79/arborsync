@@ -1309,9 +1309,11 @@ impl Slave {
                     }
                 }
                 ChangeKind::Deleted => {
-                    let basis = self
-                        .last_synced(&checkout_id, &entry.path)?
-                        .unwrap_or_else(|| FileNode::from_bytes([0; 32]));
+                    let Some(basis) = self.last_synced(&checkout_id, &entry.path)? else {
+                        // Never synced (or already moved/deleted by this slave): never
+                        // delete an unindexed local entry on a remote tombstone.
+                        continue;
+                    };
                     if let Reply::Send(msgs) =
                         self.on_delete(checkout_id.clone(), entry.path, basis)?
                     {
@@ -1365,7 +1367,7 @@ impl Slave {
             return Err(self.unreadable_err(&checkout_id, &path)?);
         }
         let current = live_obs.as_meta();
-        let effective_basis = if was_pending_pull && basis.is_none() {
+        let effective_basis = if (was_pending_pull || incoming_seq.is_some()) && basis.is_none() {
             self.last_synced(&checkout_id, &path)?
         } else {
             basis

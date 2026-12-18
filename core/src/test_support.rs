@@ -1145,25 +1145,39 @@ impl TestPair {
         out
     }
 
-    /// Drive a single slave `FileAnnounce` through `SignatureRequest` + `Bulk` on
-    /// master, stopping right before delivering the resulting `CasAccept` to slave.
-    pub fn commit_inflight_announce(&mut self, announce_msg: ProtocolMessage) -> ProtocolMessage {
-        let sig_req = master_send(self.master.handle(ALICE, announce_msg).unwrap());
-        let bulk = match self.slave.handle(sig_req).unwrap() {
-            SlaveReply::Bulk(xfer) => xfer,
-            other => panic!("expected Bulk, got {other:?}"),
-        };
-        match self
-            .master
-            .apply_bulk(ALICE, bulk.header, &bulk.body)
-            .unwrap()
-        {
+    /// Drive a single slave `BlobOffer` (or `FileAnnounce`) through the
+    /// upload-then-commit handshake (`BlobOffer` -> `NeedChunks` -> `Bulk` ->
+    /// `BlobReady` -> `FileAnnounce`) on master, stopping right before
+    /// delivering the resulting `TransferResult(Accepted)` to slave.
+    pub fn commit_inflight_announce(&mut self, mut msg: ProtocolMessage) -> ProtocolMessage {
+        if matches!(msg, ProtocolMessage::BlobOffer { .. }) {
+            let reply = master_send(self.master.handle(ALICE, msg).unwrap());
+            let blob_ready = match reply {
+                ProtocolMessage::BlobReady { .. } => reply,
+                need @ ProtocolMessage::NeedChunks { .. } => {
+                    let bulk = match self.slave.handle(need).unwrap() {
+                        SlaveReply::Bulk(xfer) => xfer,
+                        other => panic!("expected Bulk, got {other:?}"),
+                    };
+                    master_send(
+                        self.master
+                            .apply_bulk(ALICE, bulk.header, &bulk.body)
+                            .unwrap(),
+                    )
+                }
+                other => panic!("expected NeedChunks or BlobReady, got {other:?}"),
+            };
+            let mut announces = slave_send(self.slave.handle(blob_ready).unwrap());
+            assert_eq!(announces.len(), 1, "expected 1 FileAnnounce after BlobReady, got {announces:?}");
+            msg = announces.pop().unwrap();
+        }
+        match self.master.handle(ALICE, msg).unwrap() {
             MasterReply::Send(
-                msg @ ProtocolMessage::TransferResult(TransferResult {
+                accepted @ ProtocolMessage::TransferResult(TransferResult {
                     outcome: TransferOutcome::Accepted(_),
                     ..
                 }),
-            ) => msg,
+            ) => accepted,
             other => panic!("expected TransferResult(Accepted), got {other:?}"),
         }
     }
