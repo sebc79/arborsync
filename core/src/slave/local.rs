@@ -481,8 +481,7 @@ impl Slave {
                         self.finish_rescan_hash(&id, &path, None);
                         let current = self.meta(&id, &path)?;
                         if current.as_ref() == done.previous.as_ref() {
-                            let should_clear =
-                                self.note_removed_into(&id, &path, delete_permit, batch)?;
+                            let should_clear = self.note_removed_into(delete_permit, batch)?;
                             if should_clear {
                                 unverified.clear_prefix(ck_id, path);
                             }
@@ -1333,11 +1332,17 @@ impl Slave {
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &path);
                     requeue_dirty.push((checkout_id, path, DirtyMode::FORCED_SUBTREE));
                 }
-                ClaimOp::Delete { root, .. } => {
+                ClaimOp::Delete { root, remaining } => {
+                    for (_, op_id, _) in remaining.values() {
+                        self.outbound.enqueue_journal_ready(&checkout_id, *op_id);
+                    }
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &root);
                     requeue_dirty.push((checkout_id, root, DirtyMode::FORCED_SUBTREE));
                 }
-                ClaimOp::Rename { from, to, .. } => {
+                ClaimOp::Rename {
+                    op_id, from, to, ..
+                } => {
+                    self.outbound.enqueue_journal_ready(&checkout_id, op_id);
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &from);
                     mark_if_covered(&self.checkouts, &mut unverified, &checkout_id, &to);
                     self.add_blocked_scope(&mut rename_scopes, &checkout_id, &from, true);
@@ -1528,7 +1533,7 @@ impl Slave {
                 AdmitInspected::Admitted(admitted) => self.apply_admitted_dirty(
                     checkout_id,
                     &ck,
-                    path,
+                    &path,
                     mode,
                     indexed.into_meta(),
                     admitted,
@@ -1754,11 +1759,11 @@ impl Slave {
 
     pub(super) fn note_removed_into(
         &mut self,
-        checkout_id: &str,
-        path: &CanonicalPath,
-        _permit: DeletePermit,
+        permit: DeletePermit<'_>,
         batch: &mut PlannedBatch,
     ) -> Result<bool, SlaveError> {
+        let checkout_id = permit.checkout_id();
+        let path = permit.path();
         let central = self.checkout(checkout_id)?.central.clone();
         if is_reserved(&central, path) {
             return Ok(false);
@@ -1836,6 +1841,7 @@ impl Slave {
                 let transfer_id = self.alloc_transfer_id();
                 let op_id = entry.op_id();
                 let path = entry.path().clone();
+                self.outbound.on_journal_dispatched(checkout_id, op_id);
                 remaining.insert(transfer_id, (path, op_id, dir_basis));
                 msgs.push(entry.to_wire_message(transfer_id, checkout_id));
             }
@@ -1985,6 +1991,9 @@ impl Slave {
     ) -> Result<bool, SlaveError> {
         if deletes.is_empty() {
             return Ok(false);
+        }
+        for d in &deletes {
+            self.outbound.enqueue_journal_ready(checkout_id, d.op_id());
         }
         let mut scheduled_dirty = false;
         let paths: Vec<CanonicalPath> = deletes.iter().map(|d| d.path().clone()).collect();

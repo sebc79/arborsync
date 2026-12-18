@@ -302,6 +302,8 @@ impl Slave {
             pending.expected_to_node(),
             from_dir,
         );
+        self.outbound
+            .on_journal_dispatched(checkout_id, pending.op_id());
         batch.push_claim(claim_id);
         batch
             .plan

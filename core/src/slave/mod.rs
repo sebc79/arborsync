@@ -40,8 +40,8 @@ use crate::tune::Tune;
 
 use local::PlannedBatch;
 use operations::{
-    ClaimId, DirCasBasis, FailureDisposition, JournalDispatchState, MetaJobGuard,
-    OperationRegistry, RecoveryDependency, SettledOperation, classify_failure_disposition,
+    ClaimId, DirCasBasis, FailureDisposition, MetaJobGuard, OperationRegistry, RecoveryDependency,
+    SettledOperation, classify_failure_disposition,
 };
 use outbound::{DirtyMode, PersistedCoverage};
 use recovery::SourceState;
@@ -830,6 +830,44 @@ impl Slave {
             settled_seq: wm.settled_seq,
             legacy_ops_settled: wm.legacy_ops_settled,
         }))
+    }
+
+    /// Best-effort post-publish `OpWatermark` emission. Never fails after
+    /// outbound claims have already been published; storage read errors are
+    /// logged so published protocol messages cannot be discarded and strand
+    /// registered claims.
+    fn append_op_watermark_best_effort(
+        &mut self,
+        checkout_id: &str,
+        out: &mut Vec<ProtocolMessage>,
+    ) {
+        match self.maybe_emit_op_watermark(checkout_id, false) {
+            Ok(Some(wm)) => out.push(wm),
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!(
+                    "emit op watermark for {checkout_id} after batch publish failed: {err}"
+                );
+            }
+        }
+    }
+
+    /// Single final publication boundary for a `PlannedBatch` with optional
+    /// best-effort `OpWatermark` bookkeeping. Once `publish_planned_batch`
+    /// succeeds and registers live claims, this method cannot fail before
+    /// returning the outbound messages.
+    fn finalize_planned_batch(
+        &mut self,
+        batch: PlannedBatch,
+        watermark_checkout: Option<&str>,
+    ) -> Result<Vec<ProtocolMessage>, SlaveError> {
+        let plan = self.publish_planned_batch(batch)?;
+        self.pending_hash.extend(plan.hash);
+        let mut out = plan.send;
+        if let Some(checkout_id) = watermark_checkout {
+            self.append_op_watermark_best_effort(checkout_id, &mut out);
+        }
+        Ok(out)
     }
 
     pub fn flush_op_watermarks(&mut self) -> Result<Vec<ProtocolMessage>, SlaveError> {
@@ -1767,7 +1805,7 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        self.outbound.clear_journal_dispatch(&checkout_id, op_id);
+                        self.outbound.on_journal_settled(&checkout_id, op_id);
                         if settlement.is_settled() {
                             watermark_checkout = Some(checkout_id);
                         }
@@ -1794,7 +1832,7 @@ impl Slave {
                                 Ok(settlement)
                             })
                             .map_err(SlaveError::index)?;
-                        self.outbound.clear_journal_dispatch(&checkout_id, op_id);
+                        self.outbound.on_journal_settled(&checkout_id, op_id);
                         if settlement.is_settled() {
                             watermark_checkout = Some(checkout_id);
                         }
@@ -1819,9 +1857,7 @@ impl Slave {
                 }
                 let mut out = self.pump_and_report()?;
                 if let Some(ck_id) = watermark_checkout {
-                    if let Some(wm) = self.maybe_emit_op_watermark(&ck_id, false)? {
-                        out.push(wm);
-                    }
+                    self.append_op_watermark_best_effort(&ck_id, &mut out);
                 }
                 Ok(SlaveStep::Reply(Reply::Send(out)))
             }
@@ -1978,7 +2014,7 @@ impl Slave {
                                     })
                                     .map_err(SlaveError::index)?;
                                 if let RetryOutcome::Persisted(retry_op) = retry_outcome {
-                                    self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
+                                    self.outbound.on_journal_settled(&checkout_id, *op_id);
                                     let retry_id = self.alloc_transfer_id();
                                     let retry_claim = self.outbound.record_rename(
                                         retry_id,
@@ -2053,7 +2089,7 @@ impl Slave {
                             }
                         })
                         .map_err(SlaveError::index)?;
-                    self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
+                    self.outbound.on_journal_settled(&checkout_id, *op_id);
                     match outcome {
                         RenameFallbackOutcome::Superseded => {
                             return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
@@ -2085,20 +2121,16 @@ impl Slave {
                                             return Err(err);
                                         }
                                     };
-                                    let pumped = match self.pump_outbound_to_pending() {
+                                    let pumped = match self.pump_outbound_batch(None) {
                                         Ok(pumped) => pumped,
                                         Err(err) => {
                                             self.rollback_planned_batch(batch);
                                             return Err(err);
                                         }
                                     };
-                                    let mut out = batch.plan.send;
-                                    out.extend(pumped);
-                                    if let Some(wm) =
-                                        self.maybe_emit_op_watermark(&checkout_id, false)?
-                                    {
-                                        out.push(wm);
-                                    }
+                                    batch.extend_from(pumped);
+                                    let out = self
+                                        .finalize_planned_batch(batch, Some(&checkout_id))?;
                                     return Ok(prepend_step_messages(out, step));
                                 }
                             }
@@ -2107,14 +2139,8 @@ impl Slave {
                                 Ok(pumped) => {
                                     batch.extend_from(pumped);
                                     batch.check_convergence = true;
-                                    let plan = self.publish_planned_batch(batch)?;
-                                    self.pending_hash.extend(plan.hash);
-                                    let mut out = plan.send;
-                                    if let Some(wm) =
-                                        self.maybe_emit_op_watermark(&checkout_id, false)?
-                                    {
-                                        out.push(wm);
-                                    }
+                                    let out = self
+                                        .finalize_planned_batch(batch, Some(&checkout_id))?;
                                     return Ok(SlaveStep::Reply(Reply::Send(out)));
                                 }
                                 Err(err) => {
@@ -2139,7 +2165,7 @@ impl Slave {
                         .store
                         .settle_pending_rename_if_present(&ck, from, *op_id)
                         .map_err(SlaveError::index)?;
-                    self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
+                    self.outbound.on_journal_settled(&checkout_id, *op_id);
                     if !settlement.is_settled() {
                         return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                     }
@@ -2221,7 +2247,7 @@ impl Slave {
                                 })
                                 .map_err(SlaveError::index)?;
                             if let RetryOutcome::Persisted(retry_op) = retry_outcome {
-                                self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
+                                self.outbound.on_journal_settled(&checkout_id, *op_id);
                                 let retry_id = self.alloc_transfer_id();
                                 let handle = self.outbound.record_delete_dir_retry(
                                     retry_id,
@@ -2250,7 +2276,7 @@ impl Slave {
                     .store
                     .settle_pending_delete_if_present(&ck, &target_path, *op_id)
                     .map_err(SlaveError::index)?;
-                self.outbound.clear_journal_dispatch(&checkout_id, *op_id);
+                self.outbound.on_journal_settled(&checkout_id, *op_id);
                 if !settlement.is_settled() {
                     return Ok(SlaveStep::Reply(Reply::Send(self.pump_and_report()?)));
                 }
@@ -2276,9 +2302,7 @@ impl Slave {
                 .mark_dirty(&checkout_id, target_path, DirtyMode::FORCED_SUBTREE);
             let mut out = self.pump_outbound_to_pending()?;
             if settled_durable {
-                if let Some(wm) = self.maybe_emit_op_watermark(&checkout_id, false)? {
-                    out.push(wm);
-                }
+                self.append_op_watermark_best_effort(&checkout_id, &mut out);
             }
             return Ok(SlaveStep::Reply(Reply::Send(out)));
         }
@@ -2309,9 +2333,7 @@ impl Slave {
         }
         let mut pumped = self.pump_outbound_to_pending()?;
         if settled_durable {
-            if let Some(wm) = self.maybe_emit_op_watermark(&checkout_id, false)? {
-                pumped.push(wm);
-            }
+            self.append_op_watermark_best_effort(&checkout_id, &mut pumped);
         }
         Ok(append_step_messages(step, pumped))
     }
@@ -2324,18 +2346,7 @@ impl Slave {
         match self.pump_outbound_batch(None) {
             Ok(pumped) => {
                 batch.extend_from(pumped);
-                let plan = self.publish_planned_batch(batch)?;
-                self.pending_hash.extend(plan.hash);
-                let mut out = plan.send;
-                match self.maybe_emit_op_watermark(checkout_id, false) {
-                    Ok(Some(wm)) => out.push(wm),
-                    Ok(None) => {}
-                    Err(err) => {
-                        log::warn!(
-                            "emit op watermark for {checkout_id} after retry publish failed: {err}"
-                        );
-                    }
-                }
+                let out = self.finalize_planned_batch(batch, Some(checkout_id))?;
                 Ok(SlaveStep::Reply(Reply::Send(out)))
             }
             Err(err) => {
@@ -2355,19 +2366,15 @@ impl Slave {
         match classify_failure_disposition(&failure) {
             FailureDisposition::AwaitSubscription => {
                 if let Some(op) = failed_op {
-                    self.outbound.set_journal_dispatch_state(
-                        checkout_id,
-                        op.op_id(),
-                        JournalDispatchState::AwaitingSubscription,
-                    );
+                    self.outbound
+                        .defer_journal_until_subscription(checkout_id, op.op_id());
                 }
                 let mut batch = self.pump_outbound_batch(None)?;
                 if was_recovery {
                     batch.check_convergence = true;
                 }
-                let plan = self.publish_planned_batch(batch)?;
-                self.pending_hash.extend(plan.hash);
-                Ok(SlaveStep::Reply(Reply::Send(plan.send)))
+                let out = self.finalize_planned_batch(batch, None)?;
+                Ok(SlaveStep::Reply(Reply::Send(out)))
             }
             FailureDisposition::AwaitRecovery => {
                 if let Some(op) = failed_op {
@@ -2378,11 +2385,8 @@ impl Slave {
                             RecoveryDependency::Rename { from, to }
                         }
                     };
-                    self.outbound.set_journal_dispatch_state(
-                        checkout_id,
-                        op_id,
-                        JournalDispatchState::AwaitingRecovery { dep },
-                    );
+                    self.outbound
+                        .defer_journal_until_recovery(checkout_id, op_id, dep);
                 }
                 self.persist_in_flight_obligations(Some(checkout_id))?;
                 self.outbound.clear_outbound_checkout(checkout_id);
@@ -2452,7 +2456,7 @@ impl Slave {
                             })
                         })
                         .map_err(SlaveError::index)?;
-                    self.outbound.clear_journal_dispatch(checkout_id, op_id);
+                    self.outbound.on_journal_settled(checkout_id, op_id);
                     let (settled_rename, fallback_deletes, needs_rescan) = match retirement {
                         InvalidRenameRetirement::Superseded => (false, Vec::new(), false),
                         InvalidRenameRetirement::Retired {
@@ -2494,14 +2498,10 @@ impl Slave {
                         self.rollback_planned_batch(batch);
                         return Err(err);
                     }
-                    let plan = self.publish_planned_batch(batch)?;
-                    self.pending_hash.extend(plan.hash);
-                    let mut out = plan.send;
-                    if settled_rename {
-                        if let Some(wm) = self.maybe_emit_op_watermark(checkout_id, false)? {
-                            out.push(wm);
-                        }
-                    }
+                    let out = self.finalize_planned_batch(
+                        batch,
+                        settled_rename.then_some(checkout_id),
+                    )?;
                     Ok(SlaveStep::Reply(Reply::Send(out)))
                 }
                 Some(FailedDurableOp::Delete { op_id, path }) => {
@@ -2510,7 +2510,7 @@ impl Slave {
                         .store
                         .write_batch(|tx| tx.settle_pending_delete(&ck, &path, op_id))
                         .map_err(SlaveError::index)?;
-                    self.outbound.clear_journal_dispatch(checkout_id, op_id);
+                    self.outbound.on_journal_settled(checkout_id, op_id);
                     self.clear_convergence_cache(checkout_id);
                     let mut batch = if failure == TransferFailure::DirNotEmpty {
                         let mut batch = self.pump_outbound_batch(None)?;
@@ -2534,14 +2534,10 @@ impl Slave {
                     if was_recovery {
                         batch.check_convergence = true;
                     }
-                    let plan = self.publish_planned_batch(batch)?;
-                    self.pending_hash.extend(plan.hash);
-                    let mut out = plan.send;
-                    if settlement.is_settled() {
-                        if let Some(wm) = self.maybe_emit_op_watermark(checkout_id, false)? {
-                            out.push(wm);
-                        }
-                    }
+                    let out = self.finalize_planned_batch(
+                        batch,
+                        settlement.is_settled().then_some(checkout_id),
+                    )?;
                     Ok(SlaveStep::Reply(Reply::Send(out)))
                 }
                 None => {
@@ -2549,19 +2545,14 @@ impl Slave {
                     if was_recovery {
                         batch.check_convergence = true;
                     }
-                    let plan = self.publish_planned_batch(batch)?;
-                    self.pending_hash.extend(plan.hash);
-                    Ok(SlaveStep::Reply(Reply::Send(plan.send)))
+                    let out = self.finalize_planned_batch(batch, None)?;
+                    Ok(SlaveStep::Reply(Reply::Send(out)))
                 }
             },
             FailureDisposition::DeferForReconciliation => {
                 if let Some(op) = failed_op {
-                    let deferred_at_round = self.outbound.reconcile_round(checkout_id);
-                    self.outbound.set_journal_dispatch_state(
-                        checkout_id,
-                        op.op_id(),
-                        JournalDispatchState::RequiresReconciliation { deferred_at_round },
-                    );
+                    self.outbound
+                        .defer_journal_for_reconciliation(checkout_id, op.op_id());
                 }
                 if matches!(failure, TransferFailure::Wiping) {
                     let out = self.maybe_emit_convergence_reports()?;
@@ -2571,9 +2562,8 @@ impl Slave {
                 if was_recovery {
                     batch.check_convergence = true;
                 }
-                let plan = self.publish_planned_batch(batch)?;
-                self.pending_hash.extend(plan.hash);
-                Ok(SlaveStep::Reply(Reply::Send(plan.send)))
+                let out = self.finalize_planned_batch(batch, None)?;
+                Ok(SlaveStep::Reply(Reply::Send(out)))
             }
         }
     }

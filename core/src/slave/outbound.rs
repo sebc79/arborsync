@@ -432,13 +432,26 @@ pub(super) enum Admission {
     Blocked,
 }
 
-/// Unforgeable admission proof for steady-state outbound deletion.
+/// Unforgeable, checkout-and-path-bound admission proof for steady-state
+/// outbound deletion.
 ///
-/// The private field prevents construction outside `slave::outbound`; the ONLY
+/// The private fields prevent construction outside `slave::outbound`; the ONLY
 /// constructor is [`Slave::admit_delete_into`], which checks both Step 1
-/// in-memory claim admission and Step 2/3 durable journal admission.
-pub(super) struct DeletePermit {
-    _private: (),
+/// in-memory claim admission and Step 2/3 durable journal admission for the
+/// exact `(checkout_id, path)` stored inside the permit.
+pub(super) struct DeletePermit<'a> {
+    checkout_id: &'a str,
+    path: &'a CanonicalPath,
+}
+
+impl<'a> DeletePermit<'a> {
+    pub(super) fn checkout_id(&self) -> &'a str {
+        self.checkout_id
+    }
+
+    pub(super) fn path(&self) -> &'a CanonicalPath {
+        self.path
+    }
 }
 
 /// Controls how [`Slave::admit_inspected_into`] admits `Inspected::Ready`.
@@ -453,21 +466,21 @@ pub(super) enum AdmissionPolicy {
     Reconcile,
 }
 
-enum AdmittedInspectedKind {
+enum AdmittedInspectedKind<'a> {
     Ready(FileMetadata),
     NeedHash(PathBuf),
-    Absent(DeletePermit),
-    Obstructed(DeletePermit),
+    Absent(DeletePermit<'a>),
+    Obstructed(DeletePermit<'a>),
     Skipped,
 }
 
 /// Unforgeable admitted filesystem observation produced exclusively by
 /// [`Slave::admit_inspected_into`], ensuring neither dirty pumping nor
 /// reconcile dispatch can bypass the single admission gate.
-pub(super) struct AdmittedInspected(AdmittedInspectedKind);
+pub(super) struct AdmittedInspected<'a>(AdmittedInspectedKind<'a>);
 
-pub(super) enum AdmitInspected {
-    Admitted(AdmittedInspected),
+pub(super) enum AdmitInspected<'a> {
+    Admitted(AdmittedInspected<'a>),
     Blocked {
         is_present: bool,
         needs_unverified: bool,
@@ -660,35 +673,35 @@ impl Slave {
         self.outbound.is_blocked(checkout_id, path, lock)
     }
 
-    pub(super) fn admit_delete_into(
+    pub(super) fn admit_delete_into<'a>(
         &mut self,
-        checkout_id: &str,
+        checkout_id: &'a str,
         ck: &CheckoutId,
-        path: &CanonicalPath,
+        path: &'a CanonicalPath,
         batch: &mut PlannedBatch,
-    ) -> Result<Option<DeletePermit>, SlaveError> {
+    ) -> Result<Option<DeletePermit<'a>>, SlaveError> {
         match self.admit_outbound_intent_into(
             checkout_id,
             ck,
             OutboundIntent::Delete(path),
             batch,
         )? {
-            Admission::Allowed => Ok(Some(DeletePermit { _private: () })),
+            Admission::Allowed => Ok(Some(DeletePermit { checkout_id, path })),
             Admission::Blocked => Ok(None),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn admit_inspected_into(
+    pub(super) fn admit_inspected_into<'a>(
         &mut self,
-        checkout_id: &str,
+        checkout_id: &'a str,
         ck: &CheckoutId,
         central: &CanonicalPath,
-        path: &CanonicalPath,
+        path: &'a CanonicalPath,
         inspected: Inspected,
         policy: AdmissionPolicy,
         batch: &mut PlannedBatch,
-    ) -> Result<AdmitInspected, SlaveError> {
+    ) -> Result<AdmitInspected<'a>, SlaveError> {
         match inspected {
             Inspected::Ready(found) => {
                 let intent = match policy {
@@ -1173,10 +1186,10 @@ impl Slave {
         &mut self,
         checkout_id: &str,
         ck: &CheckoutId,
-        path: CanonicalPath,
+        path: &CanonicalPath,
         mode: DirtyMode,
         previous: Option<FileMetadata>,
-        admitted: AdmittedInspected,
+        admitted: AdmittedInspected<'_>,
         target: StageTarget<'_>,
         unverified: &mut VerificationBatch,
         batch: &mut PlannedBatch,
@@ -1212,7 +1225,7 @@ impl Slave {
                     }
                 }
                 if recurse {
-                    self.mark_existing_children_dirty(checkout_id, &path, mode.child_mode())?;
+                    self.mark_existing_children_dirty(checkout_id, path, mode.child_mode())?;
                 }
                 Ok(recurse)
             }
@@ -1220,7 +1233,7 @@ impl Slave {
                 batch.extend_from(self.enqueue_hash(HashNeed {
                     key: HashKey::Checkout {
                         id: checkout_id.into(),
-                        path,
+                        path: path.clone(),
                     },
                     host,
                     previous,
@@ -1229,21 +1242,21 @@ impl Slave {
                 Ok(false)
             }
             AdmittedInspectedKind::Absent(permit) => {
-                let should_clear = self.note_removed_into(checkout_id, &path, permit, batch)?;
+                let should_clear = self.note_removed_into(permit, batch)?;
                 if should_clear {
-                    unverified.clear_prefix(ck.clone(), path);
+                    unverified.clear_prefix(ck.clone(), path.clone());
                 }
                 Ok(false)
             }
             AdmittedInspectedKind::Obstructed(permit) => {
-                let should_clear = self.note_removed_into(checkout_id, &path, permit, batch)?;
+                let should_clear = self.note_removed_into(permit, batch)?;
                 if should_clear {
-                    unverified.clear_prefix(ck.clone(), path);
+                    unverified.clear_prefix(ck.clone(), path.clone());
                 }
                 Ok(true)
             }
             AdmittedInspectedKind::Skipped => {
-                unverified.mark(ck.clone(), path);
+                unverified.mark(ck.clone(), path.clone());
                 Ok(false)
             }
         }
@@ -1301,7 +1314,7 @@ impl Slave {
                             self.apply_admitted_dirty(
                                 &checkout_id,
                                 &ck,
-                                path,
+                                &path,
                                 mode,
                                 indexed.into_meta(),
                                 admitted,

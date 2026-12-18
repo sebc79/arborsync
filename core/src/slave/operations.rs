@@ -77,6 +77,7 @@ impl RecoveryDependency {
 /// Only `Ready` operations may be dispatched on the current session;
 /// failures transition the operation out of `Ready` so dirty pumping,
 /// rescanning, or admission checks can never spin in an unbounded retry loop.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum JournalDispatchState {
     Ready,
@@ -84,9 +85,250 @@ pub(super) enum JournalDispatchState {
     /// Waiting for recovery overlapping `dep` in `checkout_id` to clear across
     /// every endpoint in its footprint.
     AwaitingRecovery { dep: RecoveryDependency },
-    /// Deferred after a transient failure during `deferred_at_round`; released
-    /// on the next reconciliation round (`RootAck`) or explicit `ReplayPending`.
-    RequiresReconciliation { deferred_at_round: u64 },
+    /// Deferred after a transient failure in `attempted_in`; ineligible for
+    /// retry until a fresh reconciliation round advances past `attempted_in`.
+    Deferred { attempted_in: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JournalBlockedState {
+    AwaitingSubscription,
+    AwaitingRecovery(RecoveryDependency),
+    Deferred { attempted_in: u64 },
+}
+
+/// Consolidated session-scoped scheduler for durable `PENDING_OUTBOUND`
+/// operations.
+///
+/// Maintains three invariants:
+/// 1. Disjointness: a `(checkout_id, op_id)` is never simultaneously in
+///    `blocked` and `ready_queue[checkout_id]`.
+/// 2. Guaranteed scheduling obligation: every op released from
+///    `AwaitingRecovery` or `Deferred` (or explicitly queued via
+///    `enqueue_ready`) is placed into `ready_queue[checkout_id]` until
+///    dispatched (`on_dispatched`), settled (`on_settled`), re-blocked
+///    (`defer_*`), or pruned as absent from `PENDING_OUTBOUND`.
+/// 3. Strict single-retry-per-round bound: an op deferred in round `R`
+///    remains `Deferred { attempted_in: R }` until `advance_reconcile_round`
+///    advances past `R`; there is no unguarded bypass to clear `Deferred`
+///    within the same round.
+#[derive(Default, Debug)]
+pub(super) struct JournalScheduler {
+    blocked: HashMap<JournalKey, JournalBlockedState>,
+    ready_queue: HashMap<String, HashSet<OperationId>>,
+    reconcile_round: HashMap<String, u64>,
+}
+
+impl JournalScheduler {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn dispatch_state(
+        &self,
+        checkout_id: &str,
+        op_id: OperationId,
+    ) -> JournalDispatchState {
+        if self.blocked.is_empty() {
+            return JournalDispatchState::Ready;
+        }
+        match self.blocked.get(&JournalKey::new(checkout_id, op_id)) {
+            None => JournalDispatchState::Ready,
+            Some(JournalBlockedState::AwaitingSubscription) => {
+                JournalDispatchState::AwaitingSubscription
+            }
+            Some(JournalBlockedState::AwaitingRecovery(dep)) => {
+                JournalDispatchState::AwaitingRecovery { dep: dep.clone() }
+            }
+            Some(JournalBlockedState::Deferred { attempted_in }) => {
+                JournalDispatchState::Deferred {
+                    attempted_in: *attempted_in,
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_ready(&self, checkout_id: &str, op_id: OperationId) -> bool {
+        self.blocked.is_empty() || !self.blocked.contains_key(&JournalKey::new(checkout_id, op_id))
+    }
+
+    pub(super) fn reconcile_round(&self, checkout_id: &str) -> u64 {
+        self.reconcile_round.get(checkout_id).copied().unwrap_or(0)
+    }
+
+    fn remove_from_ready_queue(&mut self, checkout_id: &str, op_id: OperationId) {
+        if let Some(ops) = self.ready_queue.get_mut(checkout_id) {
+            ops.remove(&op_id);
+            if ops.is_empty() {
+                self.ready_queue.remove(checkout_id);
+            }
+        }
+    }
+
+    pub(super) fn defer_until_subscription(&mut self, checkout_id: &str, op_id: OperationId) {
+        self.blocked.insert(
+            JournalKey::new(checkout_id, op_id),
+            JournalBlockedState::AwaitingSubscription,
+        );
+        self.remove_from_ready_queue(checkout_id, op_id);
+    }
+
+    pub(super) fn defer_until_recovery(
+        &mut self,
+        checkout_id: &str,
+        op_id: OperationId,
+        dep: RecoveryDependency,
+    ) {
+        self.blocked.insert(
+            JournalKey::new(checkout_id, op_id),
+            JournalBlockedState::AwaitingRecovery(dep),
+        );
+        self.remove_from_ready_queue(checkout_id, op_id);
+    }
+
+    pub(super) fn defer_for_reconciliation(&mut self, checkout_id: &str, op_id: OperationId) {
+        let attempted_in = self.reconcile_round(checkout_id);
+        self.blocked.insert(
+            JournalKey::new(checkout_id, op_id),
+            JournalBlockedState::Deferred { attempted_in },
+        );
+        self.remove_from_ready_queue(checkout_id, op_id);
+    }
+
+    pub(super) fn enqueue_ready(&mut self, checkout_id: &str, op_id: OperationId) {
+        if self.is_ready(checkout_id, op_id) {
+            self.ready_queue
+                .entry(checkout_id.to_string())
+                .or_default()
+                .insert(op_id);
+        }
+    }
+
+    pub(super) fn on_dispatched(&mut self, checkout_id: &str, op_id: OperationId) {
+        self.remove_from_ready_queue(checkout_id, op_id);
+    }
+
+    pub(super) fn on_settled(&mut self, checkout_id: &str, op_id: OperationId) {
+        if !self.blocked.is_empty() {
+            self.blocked.remove(&JournalKey::new(checkout_id, op_id));
+        }
+        self.remove_from_ready_queue(checkout_id, op_id);
+    }
+
+    pub(super) fn on_recovery_cleared(
+        &mut self,
+        checkout_id: &str,
+        changed_prefix: &CanonicalPath,
+        mut is_endpoint_clear: impl FnMut(&CanonicalPath) -> bool,
+    ) -> Vec<OperationId> {
+        if self.blocked.is_empty() {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        self.blocked.retain(|key, state| {
+            if key.checkout_id == checkout_id {
+                if let JournalBlockedState::AwaitingRecovery(dep) = state {
+                    if dep.overlaps_prefix(changed_prefix)
+                        && dep.all_endpoints_clear(&mut is_endpoint_clear)
+                    {
+                        released.push(key.op_id);
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        if !released.is_empty() {
+            self.ready_queue
+                .entry(checkout_id.to_string())
+                .or_default()
+                .extend(released.iter().copied());
+        }
+        released
+    }
+
+    pub(super) fn advance_reconcile_round(&mut self, checkout_id: &str) -> Vec<OperationId> {
+        let round = self
+            .reconcile_round
+            .entry(checkout_id.to_string())
+            .or_insert(0);
+        *round = round.saturating_add(1);
+        let new_round = *round;
+        if self.blocked.is_empty() {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        self.blocked.retain(|key, state| {
+            if key.checkout_id == checkout_id {
+                if let JournalBlockedState::Deferred { attempted_in } = state {
+                    if *attempted_in < new_round {
+                        released.push(key.op_id);
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        if !released.is_empty() {
+            self.ready_queue
+                .entry(checkout_id.to_string())
+                .or_default()
+                .extend(released.iter().copied());
+        }
+        released
+    }
+
+    pub(super) fn ready_ops(&self, checkout_id: &str) -> Option<&HashSet<OperationId>> {
+        self.ready_queue.get(checkout_id)
+    }
+
+    pub(super) fn retain_ready_ops(
+        &mut self,
+        checkout_id: &str,
+        mut keep: impl FnMut(OperationId) -> bool,
+    ) {
+        if let Some(ops) = self.ready_queue.get_mut(checkout_id) {
+            ops.retain(|&op_id| keep(op_id));
+            if ops.is_empty() {
+                self.ready_queue.remove(checkout_id);
+            }
+        }
+    }
+
+    pub(super) fn clear_ready_ops(&mut self, checkout_id: &str) {
+        self.ready_queue.remove(checkout_id);
+    }
+
+    pub(super) fn on_session_cleared(&mut self) {
+        self.blocked.clear();
+        self.ready_queue.clear();
+        // Keep `reconcile_round` monotonic across session resets.
+    }
+
+    pub(super) fn drop_checkout(&mut self, checkout_id: &str) {
+        self.blocked.retain(|key, _| key.checkout_id != checkout_id);
+        self.ready_queue.remove(checkout_id);
+        self.reconcile_round.remove(checkout_id);
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_invariants(&self) {
+        for (checkout_id, ops) in &self.ready_queue {
+            assert!(
+                !ops.is_empty(),
+                "empty ready_queue entry left for checkout {checkout_id}"
+            );
+            for &op_id in ops {
+                assert!(
+                    !self
+                        .blocked
+                        .contains_key(&JournalKey::new(checkout_id, op_id)),
+                    "op {op_id:?} in checkout {checkout_id} is both blocked and ready-queued"
+                );
+            }
+        }
+    }
 }
 
 /// Executable disposition produced when an outbound transfer fails with a
@@ -107,9 +349,8 @@ pub(super) enum FailureDisposition {
     RetireAndReconcile,
     /// Transient/session failure (`KeepLive`, `SizeMismatch`, `MissingHash`,
     /// `UnknownTransfer`, `Wiping`, `Other`): retain journal row under
-    /// `RequiresReconciliation` (preventing tight retry loops) until remote
-    /// reconciliation (`DirListResponse` / `ReplayPending`) or reconnect
-    /// re-admits a single controlled replay.
+    /// `Deferred { attempted_in }` (preventing tight retry loops) until a fresh
+    /// reconciliation round (`RootAck`) or reconnect authorizes a single replay.
     DeferForReconciliation,
 }
 
@@ -782,8 +1023,7 @@ pub(super) struct OperationRegistry {
     dropped_meta_jobs: Arc<Mutex<Vec<u64>>>,
     has_dropped_meta_jobs: Arc<AtomicBool>,
     needs_pump: bool,
-    journal_dispatch: HashMap<JournalKey, JournalDispatchState>,
-    reconcile_round: HashMap<String, u64>,
+    journal_scheduler: JournalScheduler,
     pub(super) dirty: BTreeMap<(String, usize, CanonicalPath), DirtyMode>,
     pub(super) rename_hints: RenameHintQueue,
 }
@@ -806,122 +1046,98 @@ impl OperationRegistry {
             dropped_meta_jobs: Arc::new(Mutex::new(Vec::new())),
             has_dropped_meta_jobs: Arc::new(AtomicBool::new(false)),
             needs_pump: false,
-            journal_dispatch: HashMap::new(),
-            reconcile_round: HashMap::new(),
+            journal_scheduler: JournalScheduler::new(),
             dirty: BTreeMap::new(),
             rename_hints: RenameHintQueue::default(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn journal_dispatch_state(
         &self,
         checkout_id: &str,
         op_id: OperationId,
     ) -> JournalDispatchState {
-        if self.journal_dispatch.is_empty() {
-            return JournalDispatchState::Ready;
-        }
-        self.journal_dispatch
-            .get(&JournalKey::new(checkout_id, op_id))
-            .cloned()
-            .unwrap_or(JournalDispatchState::Ready)
+        self.journal_scheduler.dispatch_state(checkout_id, op_id)
     }
 
     pub(super) fn is_journal_op_ready(&self, checkout_id: &str, op_id: OperationId) -> bool {
-        self.journal_dispatch_state(checkout_id, op_id) == JournalDispatchState::Ready
+        self.journal_scheduler.is_ready(checkout_id, op_id)
     }
 
-    pub(super) fn set_journal_dispatch_state(
+    #[cfg(test)]
+    pub(super) fn reconcile_round(&self, checkout_id: &str) -> u64 {
+        self.journal_scheduler.reconcile_round(checkout_id)
+    }
+
+    pub(super) fn defer_journal_until_subscription(
         &mut self,
         checkout_id: &str,
         op_id: OperationId,
-        state: JournalDispatchState,
     ) {
-        let key = JournalKey::new(checkout_id, op_id);
-        if state == JournalDispatchState::Ready {
-            self.journal_dispatch.remove(&key);
-        } else {
-            self.journal_dispatch.insert(key, state);
-        }
+        self.journal_scheduler
+            .defer_until_subscription(checkout_id, op_id);
     }
 
-    pub(super) fn clear_journal_dispatch(&mut self, checkout_id: &str, op_id: OperationId) {
-        if !self.journal_dispatch.is_empty() {
-            self.journal_dispatch
-                .remove(&JournalKey::new(checkout_id, op_id));
-        }
+    pub(super) fn defer_journal_until_recovery(
+        &mut self,
+        checkout_id: &str,
+        op_id: OperationId,
+        dep: RecoveryDependency,
+    ) {
+        self.journal_scheduler
+            .defer_until_recovery(checkout_id, op_id, dep);
     }
 
-    pub(super) fn reconcile_round(&self, checkout_id: &str) -> u64 {
-        self.reconcile_round.get(checkout_id).copied().unwrap_or(0)
+    pub(super) fn defer_journal_for_reconciliation(
+        &mut self,
+        checkout_id: &str,
+        op_id: OperationId,
+    ) {
+        self.journal_scheduler
+            .defer_for_reconciliation(checkout_id, op_id);
     }
 
-    pub(super) fn advance_reconcile_round(&mut self, checkout_id: &str) -> HashSet<OperationId> {
-        let round = self
-            .reconcile_round
-            .entry(checkout_id.to_string())
-            .or_insert(0);
-        *round = round.saturating_add(1);
-        let new_round = *round;
-        let mut released = HashSet::new();
-        if self.journal_dispatch.is_empty() {
-            return released;
-        }
-        self.journal_dispatch.retain(|key, state| {
-            if key.checkout_id == checkout_id {
-                if let JournalDispatchState::RequiresReconciliation { deferred_at_round } = state {
-                    if *deferred_at_round < new_round {
-                        released.insert(key.op_id);
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-        released
+    pub(super) fn enqueue_journal_ready(&mut self, checkout_id: &str, op_id: OperationId) {
+        self.journal_scheduler.enqueue_ready(checkout_id, op_id);
     }
 
-    pub(super) fn reevaluate_journal_recovery_blocks_for(
+    pub(super) fn on_journal_dispatched(&mut self, checkout_id: &str, op_id: OperationId) {
+        self.journal_scheduler.on_dispatched(checkout_id, op_id);
+    }
+
+    pub(super) fn on_journal_settled(&mut self, checkout_id: &str, op_id: OperationId) {
+        self.journal_scheduler.on_settled(checkout_id, op_id);
+    }
+
+    pub(super) fn on_journal_recovery_cleared(
         &mut self,
         checkout_id: &str,
         changed_prefix: &CanonicalPath,
-        mut is_endpoint_clear: impl FnMut(&CanonicalPath) -> bool,
-    ) -> bool {
-        if self.journal_dispatch.is_empty() {
-            return false;
-        }
-        let mut unblocked = false;
-        self.journal_dispatch.retain(|key, state| {
-            if key.checkout_id == checkout_id {
-                if let JournalDispatchState::AwaitingRecovery { dep } = state {
-                    if dep.overlaps_prefix(changed_prefix)
-                        && dep.all_endpoints_clear(&mut is_endpoint_clear)
-                    {
-                        unblocked = true;
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-        unblocked
+        is_endpoint_clear: impl FnMut(&CanonicalPath) -> bool,
+    ) -> Vec<OperationId> {
+        self.journal_scheduler
+            .on_recovery_cleared(checkout_id, changed_prefix, is_endpoint_clear)
     }
 
-    pub(super) fn clear_journal_reconciliation_for(
+    pub(super) fn advance_reconcile_round(&mut self, checkout_id: &str) -> Vec<OperationId> {
+        self.journal_scheduler.advance_reconcile_round(checkout_id)
+    }
+
+    pub(super) fn ready_journal_ops(&self, checkout_id: &str) -> Option<&HashSet<OperationId>> {
+        self.journal_scheduler.ready_ops(checkout_id)
+    }
+
+    pub(super) fn retain_ready_journal_ops(
         &mut self,
         checkout_id: &str,
-        op_id: OperationId,
+        keep: impl FnMut(OperationId) -> bool,
     ) {
-        if self.journal_dispatch.is_empty() {
-            return;
-        }
-        let key = JournalKey::new(checkout_id, op_id);
-        if matches!(
-            self.journal_dispatch.get(&key),
-            Some(JournalDispatchState::RequiresReconciliation { .. })
-        ) {
-            self.journal_dispatch.remove(&key);
-        }
+        self.journal_scheduler.retain_ready_ops(checkout_id, keep);
+    }
+
+    pub(super) fn clear_ready_journal_ops(&mut self, checkout_id: &str) {
+        self.journal_scheduler.clear_ready_ops(checkout_id);
     }
 
     fn index_transfer(&mut self, transfer_id: TransferId, claim_id: ClaimId) {
@@ -2274,7 +2490,7 @@ impl OperationRegistry {
         self.meta_count = 0;
         self.pull_count = 0;
         self.dirty.clear();
-        self.journal_dispatch.clear();
+        self.journal_scheduler.on_session_cleared();
         if let Ok(mut queue) = self.dropped_meta_jobs.lock() {
             queue.clear();
             self.has_dropped_meta_jobs.store(false, Ordering::Release);
@@ -2303,9 +2519,10 @@ impl OperationRegistry {
         }
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
         self.rename_hints.drop_checkout(checkout_id);
-        // Intentionally preserve `journal_dispatch` entries (such as
-        // `AwaitingRecovery { path }`) so blocked journal ops remain gated
-        // until the overlapping recovery prefix clears or the session resets.
+        // Intentionally preserve `journal_scheduler` (`blocked`, `ready_queue`,
+        // `reconcile_round`) so blocked journal ops remain gated until the
+        // overlapping recovery prefix clears or the session resets, and
+        // ready-queued ops remain scheduled for the next reconciliation round.
     }
 
     pub(super) fn clear_outbound_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
@@ -2353,9 +2570,7 @@ impl OperationRegistry {
         self.completed_inbound.clear_checkout(&(), checkout_id);
         self.dirty.retain(|(ck, _, _), _| ck != checkout_id);
         self.rename_hints.drop_checkout(checkout_id);
-        self.journal_dispatch
-            .retain(|key, _| key.checkout_id != checkout_id);
-        self.reconcile_round.remove(checkout_id);
+        self.journal_scheduler.drop_checkout(checkout_id);
     }
 
     #[cfg(test)]
@@ -2410,6 +2625,7 @@ impl OperationRegistry {
     pub(super) fn assert_invariants(&self) {
         self.pending_bulk.assert_index_invariants();
         self.completed_inbound.assert_invariants();
+        self.journal_scheduler.assert_invariants();
 
         let mut expected_tries: HashMap<String, CheckoutLockTrie> = HashMap::new();
         let mut expected_hashing: HashMap<(String, CanonicalPath), ClaimId> = HashMap::new();
@@ -3286,35 +3502,12 @@ mod tests {
 
         // 2. JournalKey is checkout-scoped: same OperationId on "docs" stays Ready
         //    when blocked on "src".
-        reg.set_journal_dispatch_state("src", op_sub, JournalDispatchState::AwaitingSubscription);
-        reg.set_journal_dispatch_state(
-            "src",
-            op_rec_a,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Entry(p("/src/a")),
-            },
-        );
-        reg.set_journal_dispatch_state(
-            "src",
-            op_rec_b,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Entry(p("/src/b")),
-            },
-        );
-        reg.set_journal_dispatch_state(
-            "docs",
-            op_rec_a,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Entry(p("/docs/a")),
-            },
-        );
-        reg.set_journal_dispatch_state(
-            "src",
-            op_reconcile,
-            JournalDispatchState::RequiresReconciliation {
-                deferred_at_round: reg.reconcile_round("src"),
-            },
-        );
+        reg.defer_journal_until_subscription("src", op_sub);
+        reg.defer_journal_until_recovery("src", op_rec_a, RecoveryDependency::Entry(p("/src/a")));
+        reg.defer_journal_until_recovery("src", op_rec_b, RecoveryDependency::Entry(p("/src/b")));
+        reg.defer_journal_until_recovery("docs", op_rec_a, RecoveryDependency::Entry(p("/docs/a")));
+        reg.defer_journal_for_reconciliation("src", op_reconcile);
+        reg.assert_invariants();
 
         assert!(!reg.is_journal_op_ready("src", op_sub));
         assert!(reg.is_journal_op_ready("docs", op_sub));
@@ -3330,8 +3523,16 @@ mod tests {
                 dep: RecoveryDependency::Entry(p("/docs/a")),
             }
         );
+        assert_eq!(
+            reg.journal_dispatch_state("src", op_reconcile),
+            JournalDispatchState::Deferred { attempted_in: 0 }
+        );
 
-        // 3. `clear_outbound_checkout("src")` MUST preserve `AwaitingRecovery` entries.
+        // 3. `clear_outbound_checkout("src")` MUST preserve `AwaitingRecovery`,
+        //    `Deferred`, and `ready_queue` entries.
+        let op_queued =
+            OperationId::from_position(crate::protocol::JournalPosition::new(1, 5).unwrap());
+        reg.enqueue_journal_ready("src", op_queued);
         reg.clear_outbound_checkout("src");
         assert_eq!(
             reg.journal_dispatch_state("src", op_rec_a),
@@ -3345,51 +3546,69 @@ mod tests {
                 dep: RecoveryDependency::Entry(p("/src/b")),
             }
         );
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op_queued]))
+        );
+        reg.assert_invariants();
 
         // 4. Scoped recovery clearing: clearing ("docs", "/docs") or ("src", "/src/b")
-        //    MUST NOT clear ("src", op_rec_a) at "/src/a".
-        assert!(reg.reevaluate_journal_recovery_blocks_for("docs", &p("/docs"), |_| true));
+        //    MUST NOT clear ("src", op_rec_a) at "/src/a", AND MUST enqueue released ops
+        //    into `ready_queue`.
+        assert_eq!(
+            reg.on_journal_recovery_cleared("docs", &p("/docs"), |_| true),
+            vec![op_rec_a]
+        );
         assert!(reg.is_journal_op_ready("docs", op_rec_a));
+        assert_eq!(
+            reg.ready_journal_ops("docs"),
+            Some(&HashSet::from([op_rec_a]))
+        );
         assert!(!reg.is_journal_op_ready("src", op_rec_a));
         assert!(!reg.is_journal_op_ready("src", op_rec_b));
 
-        assert!(reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/b"), |_| true));
+        assert_eq!(
+            reg.on_journal_recovery_cleared("src", &p("/src/b"), |_| true),
+            vec![op_rec_b]
+        );
         assert!(reg.is_journal_op_ready("src", op_rec_b));
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op_queued, op_rec_b]))
+        );
         assert!(!reg.is_journal_op_ready("src", op_rec_a));
         assert!(!reg.is_journal_op_ready("src", op_sub));
         assert!(!reg.is_journal_op_ready("src", op_reconcile));
 
         // Clearing ("src", "/src/a") or ancestor ("src", "/src") clears ("src", op_rec_a).
-        assert!(reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/a"), |_| true));
-        assert!(reg.is_journal_op_ready("src", op_rec_a));
-
-        reg.set_journal_dispatch_state(
-            "src",
-            op_rec_a,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Entry(p("/src/a")),
-            },
+        assert_eq!(
+            reg.on_journal_recovery_cleared("src", &p("/src/a"), |_| true),
+            vec![op_rec_a]
         );
-        assert!(reg.reevaluate_journal_recovery_blocks_for("src", &p("/src"), |_| true));
         assert!(reg.is_journal_op_ready("src", op_rec_a));
+        assert!(reg.ready_journal_ops("src").unwrap().contains(&op_rec_a));
 
-        // 5. `clear_journal_reconciliation_for` ONLY unblocks `RequiresReconciliation`,
-        //    never `AwaitingSubscription` or `AwaitingRecovery`.
-        reg.set_journal_dispatch_state(
-            "src",
-            op_rec_a,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Entry(p("/src/a")),
-            },
+        reg.defer_journal_until_recovery("src", op_rec_a, RecoveryDependency::Entry(p("/src/a")));
+        assert!(!reg.ready_journal_ops("src").unwrap().contains(&op_rec_a));
+        assert_eq!(
+            reg.on_journal_recovery_cleared("src", &p("/src"), |_| true),
+            vec![op_rec_a]
         );
-        reg.clear_journal_reconciliation_for("src", op_sub);
-        reg.clear_journal_reconciliation_for("src", op_rec_a);
+        assert!(reg.is_journal_op_ready("src", op_rec_a));
+        assert!(reg.ready_journal_ops("src").unwrap().contains(&op_rec_a));
+        reg.assert_invariants();
+
+        // 5. `advance_reconcile_round` ONLY unblocks `Deferred`, never
+        //    `AwaitingSubscription` or `AwaitingRecovery`, and enqueues released ops.
+        reg.defer_journal_until_recovery("src", op_rec_a, RecoveryDependency::Entry(p("/src/a")));
+        assert_eq!(reg.advance_reconcile_round("src"), vec![op_reconcile]);
         assert!(!reg.is_journal_op_ready("src", op_sub));
         assert!(!reg.is_journal_op_ready("src", op_rec_a));
-        reg.clear_journal_reconciliation_for("src", op_reconcile);
         assert!(reg.is_journal_op_ready("src", op_reconcile));
+        assert!(reg.ready_journal_ops("src").unwrap().contains(&op_reconcile));
+        reg.assert_invariants();
 
-        // 6. `clear_session` resets every blocked op back to `Ready`.
+        // 6. `clear_session` resets every blocked op back to `Ready` and empties `ready_queue`.
         reg.clear_session();
         for op in [op_sub, op_rec_a, op_rec_b, op_reconcile] {
             assert!(reg.is_journal_op_ready("src", op));
@@ -3398,6 +3617,9 @@ mod tests {
                 JournalDispatchState::Ready
             );
         }
+        assert!(reg.ready_journal_ops("src").is_none());
+        assert!(reg.ready_journal_ops("docs").is_none());
+        reg.assert_invariants();
     }
 
     #[test]
@@ -3528,55 +3750,62 @@ mod tests {
         let op_ren = OperationId::legacy([0xA2; 16]).unwrap();
         let op_other_ck = OperationId::legacy([0xA3; 16]).unwrap();
 
-        reg.set_journal_dispatch_state(
+        reg.defer_journal_until_recovery(
             "src",
             op_del,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Entry(p("/src/a/file")),
-            },
+            RecoveryDependency::Entry(p("/src/a/file")),
         );
-        reg.set_journal_dispatch_state(
+        reg.defer_journal_until_recovery(
             "src",
             op_ren,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Rename {
-                    from: p("/src/a/old"),
-                    to: p("/src/b/new"),
-                },
+            RecoveryDependency::Rename {
+                from: p("/src/a/old"),
+                to: p("/src/b/new"),
             },
         );
-        reg.set_journal_dispatch_state(
+        reg.defer_journal_until_recovery(
             "docs",
             op_other_ck,
-            JournalDispatchState::AwaitingRecovery {
-                dep: RecoveryDependency::Rename {
-                    from: p("/src/a/old"),
-                    to: p("/src/b/new"),
-                },
+            RecoveryDependency::Rename {
+                from: p("/src/a/old"),
+                to: p("/src/b/new"),
             },
         );
 
         // Unrelated prefix does not unblock anything.
-        assert!(!reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/c"), |_| true));
+        assert!(
+            reg.on_journal_recovery_cleared("src", &p("/src/c"), |_| true)
+                .is_empty()
+        );
         assert!(!reg.is_journal_op_ready("src", op_del));
         assert!(!reg.is_journal_op_ready("src", op_ren));
+        assert!(reg.ready_journal_ops("src").is_none());
 
         // Partial clear: `/src/a` clears, but `/src/b` is STILL fenced.
-        // `op_del` (`/src/a/file`) unblocks; `op_ren` (`/src/a/old` -> `/src/b/new`) stays blocked!
-        let unblocked = reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/a"), |path| {
+        // `op_del` (`/src/a/file`) unblocks and enters `ready_queue`;
+        // `op_ren` (`/src/a/old` -> `/src/b/new`) stays blocked!
+        let released = reg.on_journal_recovery_cleared("src", &p("/src/a"), |path| {
             !prefixes_overlap(&p("/src/b"), path)
         });
-        assert!(unblocked);
+        assert_eq!(released, vec![op_del]);
         assert!(reg.is_journal_op_ready("src", op_del));
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op_del])));
         assert!(!reg.is_journal_op_ready("src", op_ren));
         assert!(!reg.is_journal_op_ready("docs", op_other_ck));
 
-        // Now `/src/b` clears too -> `op_ren` unblocks even though `changed_prefix` is `/src/b` (the `to` side)!
-        let unblocked = reg.reevaluate_journal_recovery_blocks_for("src", &p("/src/b"), |_| true);
-        assert!(unblocked);
+        // Now `/src/b` clears too -> `op_ren` unblocks even though `changed_prefix` is `/src/b` (the `to` side),
+        // and joins `op_del` in `ready_queue`!
+        let released = reg.on_journal_recovery_cleared("src", &p("/src/b"), |_| true);
+        assert_eq!(released, vec![op_ren]);
         assert!(reg.is_journal_op_ready("src", op_ren));
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op_del, op_ren]))
+        );
         // Unrelated checkout remains blocked.
         assert!(!reg.is_journal_op_ready("docs", op_other_ck));
+        assert!(reg.ready_journal_ops("docs").is_none());
+        reg.assert_invariants();
     }
 
     #[test]
@@ -3587,51 +3816,123 @@ mod tests {
         let op_sub = OperationId::legacy([0xB3; 16]).unwrap();
 
         assert_eq!(reg.reconcile_round("src"), 0);
-        reg.set_journal_dispatch_state(
-            "src",
-            op1,
-            JournalDispatchState::RequiresReconciliation {
-                deferred_at_round: reg.reconcile_round("src"),
-            },
-        );
-        reg.set_journal_dispatch_state("src", op_sub, JournalDispatchState::AwaitingSubscription);
-        reg.set_journal_dispatch_state(
-            "docs",
-            op2,
-            JournalDispatchState::RequiresReconciliation {
-                deferred_at_round: reg.reconcile_round("docs"),
-            },
-        );
+        reg.defer_journal_for_reconciliation("src", op1);
+        reg.defer_journal_until_subscription("src", op_sub);
+        reg.defer_journal_for_reconciliation("docs", op2);
 
         assert!(!reg.is_journal_op_ready("src", op1));
-        // Advancing `src` to round 1 releases `op1` only (not `op_sub`, not `docs::op2`).
+        assert_eq!(
+            reg.journal_dispatch_state("src", op1),
+            JournalDispatchState::Deferred { attempted_in: 0 }
+        );
+        // Advancing `src` to round 1 releases `op1` only (not `op_sub`, not `docs::op2`)
+        // AND enqueues `op1` into `ready_queue`.
         let released = reg.advance_reconcile_round("src");
         assert_eq!(reg.reconcile_round("src"), 1);
-        assert_eq!(released, HashSet::from([op1]));
+        assert_eq!(released, vec![op1]);
         assert!(reg.is_journal_op_ready("src", op1));
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op1])));
         assert!(!reg.is_journal_op_ready("src", op_sub));
         assert!(!reg.is_journal_op_ready("docs", op2));
 
-        // Re-deferring `op1` at round 1 keeps it blocked within round 1.
-        reg.set_journal_dispatch_state(
-            "src",
-            op1,
-            JournalDispatchState::RequiresReconciliation {
-                deferred_at_round: reg.reconcile_round("src"),
-            },
-        );
+        // Dispatch removes `op1` from `ready_queue`; re-deferring in round 1 keeps it
+        // blocked at `Deferred { attempted_in: 1 }` and absent from `ready_queue`.
+        reg.on_journal_dispatched("src", op1);
+        assert!(reg.ready_journal_ops("src").is_none());
+        reg.defer_journal_for_reconciliation("src", op1);
         assert!(!reg.is_journal_op_ready("src", op1));
+        assert_eq!(
+            reg.journal_dispatch_state("src", op1),
+            JournalDispatchState::Deferred { attempted_in: 1 }
+        );
+        // `enqueue_journal_ready` while blocked MUST be a no-op (disjointness invariant).
+        reg.enqueue_journal_ready("src", op1);
+        assert!(reg.ready_journal_ops("src").is_none());
 
-        // Advancing `src` to round 2 releases `op1` again.
+        // Advancing `src` to round 2 releases `op1` again and enqueues it.
         let released2 = reg.advance_reconcile_round("src");
         assert_eq!(reg.reconcile_round("src"), 2);
-        assert_eq!(released2, HashSet::from([op1]));
+        assert_eq!(released2, vec![op1]);
         assert!(reg.is_journal_op_ready("src", op1));
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op1])));
 
-        // `clear_session` keeps `reconcile_round` monotonic.
+        // `clear_session` keeps `reconcile_round` monotonic while clearing blocked & ready_queue.
         reg.clear_session();
         assert_eq!(reg.reconcile_round("src"), 2);
+        assert!(reg.ready_journal_ops("src").is_none());
         assert!(reg.advance_reconcile_round("src").is_empty());
         assert_eq!(reg.reconcile_round("src"), 3);
+        reg.assert_invariants();
+    }
+
+    #[test]
+    fn journal_scheduler_ready_queue_lifecycle_and_pruning() {
+        let mut reg = OperationRegistry::new();
+        let op1 = OperationId::legacy([0xC1; 16]).unwrap();
+        let op2 = OperationId::legacy([0xC2; 16]).unwrap();
+        let op3 = OperationId::legacy([0xC3; 16]).unwrap();
+
+        // Direct enqueue_ready populates ready_queue; on_dispatched / on_settled / defer_* remove it.
+        reg.enqueue_journal_ready("src", op1);
+        reg.enqueue_journal_ready("src", op2);
+        reg.enqueue_journal_ready("src", op3);
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op1, op2, op3]))
+        );
+        reg.assert_invariants();
+
+        // on_dispatched removes only op1.
+        reg.on_journal_dispatched("src", op1);
+        assert_eq!(
+            reg.ready_journal_ops("src"),
+            Some(&HashSet::from([op2, op3]))
+        );
+
+        // defer_until_subscription removes op2 from ready_queue and blocks it.
+        reg.defer_journal_until_subscription("src", op2);
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op3])));
+        assert_eq!(
+            reg.journal_dispatch_state("src", op2),
+            JournalDispatchState::AwaitingSubscription
+        );
+        // Enqueuing a blocked op must not violate disjointness.
+        reg.enqueue_journal_ready("src", op2);
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op3])));
+        reg.assert_invariants();
+
+        // on_settled removes from BOTH blocked and ready_queue.
+        reg.on_journal_settled("src", op2);
+        reg.on_journal_settled("src", op3);
+        assert!(reg.is_journal_op_ready("src", op2));
+        assert!(reg.ready_journal_ops("src").is_none());
+        reg.assert_invariants();
+
+        // retain_ready_ops prunes stale ops while keeping still-present ops,
+        // and drops empty checkout entries cleanly.
+        reg.enqueue_journal_ready("src", op1);
+        reg.enqueue_journal_ready("src", op2);
+        reg.retain_ready_journal_ops("src", |id| id == op2);
+        assert_eq!(reg.ready_journal_ops("src"), Some(&HashSet::from([op2])));
+        reg.retain_ready_journal_ops("src", |_| false);
+        assert!(reg.ready_journal_ops("src").is_none());
+        reg.assert_invariants();
+
+        // clear_ready_journal_ops clears only the target checkout.
+        reg.enqueue_journal_ready("src", op1);
+        reg.enqueue_journal_ready("docs", op2);
+        reg.clear_ready_journal_ops("src");
+        assert!(reg.ready_journal_ops("src").is_none());
+        assert_eq!(reg.ready_journal_ops("docs"), Some(&HashSet::from([op2])));
+        reg.assert_invariants();
+
+        // drop_checkout clears blocked, ready_queue, and reconcile_round for that checkout only.
+        let _ = reg.advance_reconcile_round("docs");
+        reg.defer_journal_for_reconciliation("docs", op1);
+        reg.drop_checkout("docs");
+        assert!(reg.ready_journal_ops("docs").is_none());
+        assert!(reg.is_journal_op_ready("docs", op1));
+        assert_eq!(reg.reconcile_round("docs"), 0);
+        reg.assert_invariants();
     }
 }

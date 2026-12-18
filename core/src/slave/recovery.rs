@@ -552,16 +552,15 @@ impl Slave {
         changed_prefix: &CanonicalPath,
     ) -> bool {
         let checkout = self.checkouts.get(checkout_id);
-        self.outbound.reevaluate_journal_recovery_blocks_for(
-            checkout_id,
-            changed_prefix,
-            |path| {
+        !self
+            .outbound
+            .on_journal_recovery_cleared(checkout_id, changed_prefix, |path| {
                 let policy = checkout.map_or(PathPolicy::STEADY, |ck| ck.path_policy(path));
                 !policy.quarantined
                     && !policy.source_shielded
                     && policy.outbound == OutboundMode::Steady
-            },
-        )
+            })
+            .is_empty()
     }
 
     pub(super) fn is_inbound_blocked(&self, checkout_id: &str, path: &CanonicalPath) -> bool {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 
 use crate::apply;
@@ -11,7 +11,7 @@ use crate::index;
 use crate::merkle::{DirChild, file_node};
 use crate::meta::{self, DirMetadata, EntryKind, FileMetadata, Inspected};
 use crate::path::{CanonicalPath, EntryName, confine_host, join_central};
-use crate::protocol::ProtocolMessage;
+use crate::protocol::{OperationId, ProtocolMessage};
 use crate::rules::{LocalReconcileState, TreeAuthority, WalkAction, decide_under};
 use crate::storage::DurableOutboundOp;
 use crate::storage::{CheckoutId, IndexedMeta, VerificationBatch};
@@ -329,13 +329,14 @@ impl Slave {
                 return Ok(Reply::Send(msgs));
             }
         }
-        let released_ops = self.outbound.advance_reconcile_round(checkout_id);
+        let _ = self.outbound.advance_reconcile_round(checkout_id);
         if matched {
             if !self
                 .store
                 .has_any_pending_outbound(&ck)
                 .map_err(SlaveError::index)?
             {
+                self.outbound.clear_ready_journal_ops(checkout_id);
                 return Ok(Reply::Send(Vec::new()));
             }
             let mut batch = PlannedBatch::default();
@@ -344,6 +345,10 @@ impl Slave {
                     .store
                     .list_pending_outbound(&ck)
                     .map_err(SlaveError::index)?;
+                let present_ops: HashSet<OperationId> =
+                    entries.iter().map(|(_, op)| op.op_id()).collect();
+                self.outbound
+                    .retain_ready_journal_ops(checkout_id, |op_id| present_ops.contains(&op_id));
                 let scheduled =
                     self.restore_pending_entries_into(checkout_id, entries, &mut batch)?;
                 if scheduled {
@@ -360,12 +365,20 @@ impl Slave {
             return Ok(Reply::Send(plan.send));
         }
         let req_path = if central.covers(&path) { path } else { central };
-        if released_ops.is_empty()
-            || !self
-                .store
-                .has_any_pending_outbound(&ck)
-                .map_err(SlaveError::index)?
+        let queued: HashSet<OperationId> = self
+            .outbound
+            .ready_journal_ops(checkout_id)
+            .cloned()
+            .unwrap_or_default();
+        if queued.is_empty() {
+            return Ok(Reply::Send(vec![dir_list_request(checkout_id, req_path)]));
+        }
+        if !self
+            .store
+            .has_any_pending_outbound(&ck)
+            .map_err(SlaveError::index)?
         {
+            self.outbound.clear_ready_journal_ops(checkout_id);
             return Ok(Reply::Send(vec![dir_list_request(checkout_id, req_path)]));
         }
         let mut batch = PlannedBatch::default();
@@ -374,13 +387,17 @@ impl Slave {
                 .store
                 .list_pending_outbound(&ck)
                 .map_err(SlaveError::index)?;
-            let released_entries: Vec<(CanonicalPath, DurableOutboundOp)> = all_entries
+            let present_ops: HashSet<OperationId> =
+                all_entries.iter().map(|(_, op)| op.op_id()).collect();
+            self.outbound
+                .retain_ready_journal_ops(checkout_id, |op_id| present_ops.contains(&op_id));
+            let queued_entries: Vec<(CanonicalPath, DurableOutboundOp)> = all_entries
                 .iter()
-                .filter(|(_, op)| released_ops.contains(&op.op_id()))
+                .filter(|(_, op)| queued.contains(&op.op_id()))
                 .cloned()
                 .collect();
-            if !released_entries.is_empty() {
-                let dir_delete_roots: Vec<CanonicalPath> = released_entries
+            if !queued_entries.is_empty() {
+                let dir_delete_roots: Vec<CanonicalPath> = queued_entries
                     .iter()
                     .filter_map(|(p, op)| match op {
                         DurableOutboundOp::Delete(del) if del.basis().is_dir() => Some(p.clone()),
@@ -389,12 +406,12 @@ impl Slave {
                     .collect();
                 let entries: Vec<(CanonicalPath, DurableOutboundOp)> = if dir_delete_roots.is_empty()
                 {
-                    released_entries
+                    queued_entries
                 } else {
                     all_entries
                         .into_iter()
                         .filter(|(p, op)| {
-                            released_ops.contains(&op.op_id())
+                            queued.contains(&op.op_id())
                                 || dir_delete_roots.iter().any(|root| root.covers(p))
                         })
                         .collect()
@@ -1022,10 +1039,6 @@ impl Slave {
                     .store
                     .range_pending_outbound(&ck, &child_path)
                     .map_err(SlaveError::index)?;
-                for (_, op) in &entries {
-                    self.outbound
-                        .clear_journal_reconciliation_for(checkout_id, op.op_id());
-                }
                 if self.restore_pending_entries_into(checkout_id, entries, batch)? {
                     self.pump_outbound_batch_into(None, batch)?;
                 }

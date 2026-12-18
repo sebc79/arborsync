@@ -21844,8 +21844,8 @@ fn rescan_only_delete_with_mismatching_root_ack_and_recreation_converges() {
 
         // Re-subscribe; simulate the replayed Delete hitting RecoveryInProgress
         // and recovery then clearing so Slave is subscribed with `PendingDelete(/src/x)`
-        // Ready in redb but not currently in-flight, and deliver a mismatching
-        // RootAck + DirListResponse containing ONLY `/src/other` (missing `/src/x`).
+        // Ready in redb but not yet dispatched (before the next RootAck), then
+        // deliver a DirListResponse containing ONLY `/src/other` (missing `/src/x`).
         let _ = a.subscribe();
         let mut ack_msgs = a.send(ProtocolMessage::SubscribeAck {
             checkouts: Vec::new(),
@@ -21876,12 +21876,6 @@ fn rescan_only_delete_with_mismatching_root_ack_and_recreation_converges() {
                 1,
             )],
         });
-        let _ = a.send_and_drain(root_ack(
-            "src",
-            "/src",
-            false,
-            arborsync_core::hash::SubtreeRoot::ZERO,
-        ));
         let dl_out = a.send_and_drain(dir_list_resp(
             "src",
             "/src",
@@ -22732,8 +22726,25 @@ fn recovery_blocked_rename_unblocks_when_destination_recovery_clears_and_waits_i
             )],
         });
 
-        // Deliver `RootAck(matched = false)` + `DirListResponse` containing `x`.
-        let _ = a.send_and_drain(root_ack("src", "/src", false, SubtreeRoot::ZERO));
+        // Deliver `RootAck(matched = false)`: because `JournalScheduler` moved
+        // the recovery-unblocked rename into `ready_queue`, `on_root_ack` MUST
+        // immediately replay `Rename` with the original `op_id` alongside
+        // `DirListRequest` (never stranding it even on a mismatching RootAck!),
+        // and the subsequent `DirListResponse` must not emit a duplicate while
+        // the rename is already in flight.
+        let after_ack = a.send_and_drain(root_ack("src", "/src", false, SubtreeRoot::ZERO));
+        assert!(
+            after_ack.iter().any(|m| matches!(
+                m,
+                ProtocolMessage::Rename {
+                    op_id,
+                    from,
+                    to,
+                    ..
+                } if *op_id == ren_op_id && from == &p("/src/x") && to == &p("/src/y")
+            )),
+            "clearing destination /src/y recovery + mismatching RootAck must replay Rename with original op_id: {after_ack:?}"
+        );
         let mut after_list = a.send_and_drain(ProtocolMessage::DirListResponse {
             checkout_id: "src".into(),
             path: p("/src"),
@@ -22745,16 +22756,10 @@ fn recovery_blocked_rename_unblocks_when_destination_recovery_clears_and_waits_i
             after_list.extend(a.finish_crawl().unwrap());
         }
         assert!(
-            after_list.iter().any(|m| matches!(
-                m,
-                ProtocolMessage::Rename {
-                    op_id,
-                    from,
-                    to,
-                    ..
-                } if *op_id == ren_op_id && from == &p("/src/x") && to == &p("/src/y")
-            )),
-            "clearing destination /src/y recovery + DirListResponse must replay Rename with original op_id: {after_list:?}"
+            !after_list
+                .iter()
+                .any(|m| matches!(m, ProtocolMessage::Rename { .. })),
+            "DirListResponse must not emit duplicate Rename while already in flight: {after_list:?}"
         );
     }
 
