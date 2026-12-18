@@ -1,6 +1,6 @@
 mod bulk;
+mod cycle;
 mod local;
-mod outbound;
 mod reconcile;
 mod rename;
 
@@ -33,7 +33,7 @@ use crate::transfer::BulkTransfer;
 use crate::tune::Tune;
 
 use bulk::{PendingDownload, PendingUpload};
-use outbound::{ClaimId, DirtyMode, OutboundState, ResolvedClaim};
+use cycle::{CheckoutCycle, DirtyMode, InFlightOp};
 
 pub use crate::apply::ApplyError;
 pub use crate::crawl::{RescanStat, RescanStated};
@@ -51,7 +51,6 @@ struct StagedAnnounce {
     last_synced_meta: Option<FileMetadata>,
     base_seq: Option<u64>,
     dirty: bool,
-    claim_id: Option<ClaimId>,
 }
 
 #[derive(Debug)]
@@ -151,6 +150,7 @@ struct Checkout {
     changes_in_flight: bool,
     pending_merkle_seq: Option<u64>,
     plan_gate: PlanGate,
+    cycle: CheckoutCycle,
 }
 
 impl Checkout {
@@ -166,6 +166,7 @@ impl Checkout {
             changes_in_flight: false,
             pending_merkle_seq: None,
             plan_gate: PlanGate::Live,
+            cycle: CheckoutCycle::default(),
         }
     }
 }
@@ -211,7 +212,6 @@ pub struct Slave {
     pending_uploads: HashMap<ContentHash, Vec<PendingUpload>>,
     master_has_blobs: HashSet<ContentHash>,
     pending_pulls: HashSet<(String, CanonicalPath)>,
-    outbound: OutboundState,
     next_transfer_id: u64,
     denied_centrals: HashSet<CanonicalPath>,
     crawl: Crawl,
@@ -257,7 +257,6 @@ impl Slave {
             pending_uploads: HashMap::new(),
             master_has_blobs: HashSet::new(),
             pending_pulls: HashSet::new(),
-            outbound: OutboundState::new(),
             next_transfer_id: 1,
             denied_centrals: HashSet::new(),
             crawl: Crawl::default(),
@@ -520,7 +519,9 @@ impl Slave {
             }
         });
         for (id, path) in dropped {
-            self.outbound.release_hashing(&id, &path);
+            if let Some(ck) = self.checkouts.get_mut(&id) {
+                ck.cycle.end_hashing(&path);
+            }
             self.crawl.clear_awaiting_hash(&id, &path);
         }
     }
@@ -705,7 +706,11 @@ impl Slave {
         Queues {
             pending: pending_downloads + pending_uploads,
             pending_pulls: self.pending_pulls.len(),
-            pending_renames: self.outbound.rename_count(),
+            pending_renames: self
+                .checkouts
+                .values()
+                .map(|ck| ck.cycle.in_flight_renames())
+                .sum(),
             parked: link.parked,
             sending: link.sending,
             work: link.work_depth,
@@ -867,7 +872,6 @@ impl Slave {
                     .map_err(SlaveError::index)?;
             }
             self.drop_pending_checkout(id);
-            self.outbound.drop_checkout(id);
             self.crawl.drop_checkout(id);
             self.invalidate_hash_checkout(id);
         }
@@ -1376,8 +1380,7 @@ impl Slave {
         ) {
             ReplicaAction::NoopRefresh => {
                 self.drop_pending_checkout_path(&checkout_id, &path);
-                self.outbound
-                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 if indexed.as_ref() != Some(&new) {
                     let ck = self.checkout(&checkout_id)?.id.clone();
                     self.index_ancestors(&checkout_id, &path, index::LastSynced::AdoptLeaf)?;
@@ -1392,12 +1395,13 @@ impl Slave {
                     incoming_seq,
                 )?;
                 self.invalidate_hash_for_write(&checkout_id, &path, new.is_dir());
-                Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)))
+                Ok(SlaveStep::Reply(Reply::Send(
+                    self.advance_cycles_to_pending()?,
+                )))
             }
             ReplicaAction::ApplyMetaOnly => {
                 self.drop_pending_checkout_path(&checkout_id, &path);
-                self.outbound
-                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 if self.apply_meta(&checkout_id, &path, &new)? {
                     if incoming_seq.is_some() {
                         self.write_last_synced_seq(
@@ -1409,7 +1413,9 @@ impl Slave {
                             incoming_seq,
                         )?;
                     }
-                    Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)))
+                    Ok(SlaveStep::Reply(Reply::Send(
+                        self.advance_cycles_to_pending()?,
+                    )))
                 } else {
                     // Local entry changed concurrently before metadata could be updated;
                     // fall back to full verified replacement with conflict preservation.
@@ -1417,19 +1423,16 @@ impl Slave {
                 }
             }
             ReplicaAction::DeferToLocalContent => {
-                self.outbound
-                    .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
-                let out = self.pump_outbound_to_pending()?;
+                self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                let out = self.advance_cycles_to_pending()?;
                 Ok(SlaveStep::Reply(Reply::Send(out)))
             }
             ReplicaAction::SidecarThenApply => {
-                self.outbound
-                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 self.apply_new(&checkout_id, path, new, SidecarPolicy::AlwaysIfDiffers)
             }
             ReplicaAction::Apply => {
-                self.outbound
-                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 let policy = SidecarPolicy::IfChangedFrom(
                     current.and_then(|meta| meta.content().map(|(_, hash)| hash)),
                 );
@@ -1448,8 +1451,7 @@ impl Slave {
             return Ok(Reply::Send(Vec::new()));
         }
         self.clear_pending_under(&checkout_id, &path);
-        self.outbound
-            .clear_dirty_for_path(&checkout_id, &path, false);
+        self.clear_dirty_for_path(&checkout_id, &path, false);
         let indexed = self.meta(&checkout_id, &path)?;
         let last_synced = self.last_synced(&checkout_id, &path)?;
         let last_content = self.last_synced_content(&checkout_id, &path)?;
@@ -1472,7 +1474,7 @@ impl Slave {
                     self.write_last_synced(&checkout_id, &path, None, None, None)?;
                     self.invalidate_hash_prefix(&checkout_id, &path);
                 }
-                return Ok(Reply::Send(self.pump_outbound_to_pending()?));
+                return Ok(Reply::Send(self.advance_cycles_to_pending()?));
             }
             Err(err) => return Err(err.into()),
         };
@@ -1508,7 +1510,7 @@ impl Slave {
             self.write_last_synced(&checkout_id, &path, None, None, None)?;
             self.invalidate_hash_prefix(&checkout_id, &path);
         }
-        Ok(Reply::Send(self.pump_outbound_to_pending()?))
+        Ok(Reply::Send(self.advance_cycles_to_pending()?))
     }
 
     fn on_transfer_result(&mut self, result: TransferResult) -> Result<SlaveStep, SlaveError> {
@@ -1521,17 +1523,13 @@ impl Slave {
         } = result;
 
         // Outbound operation settlement.
-        let claim = self.outbound.take_claim_by_id(id);
+        let op = self.take_in_flight_op(&checkout_id, id);
 
         match outcome {
             TransferOutcome::Accepted(node) => {
                 let base_seq = (master_seq > 0).then_some(master_seq);
-                let accepted_ck = match claim {
-                    ResolvedClaim::Rename {
-                        checkout_id: claim_ck,
-                        from,
-                        to,
-                    } => {
+                let accepted_ck = match op {
+                    Some((claim_ck, InFlightOp::Rename { from, to })) => {
                         self.write_last_synced(&claim_ck, &from, None, None, None)?;
                         let matched_local = match node {
                             Some(accepted) => self
@@ -1549,14 +1547,15 @@ impl Slave {
                         )?;
                         Some(claim_ck)
                     }
-                    ResolvedClaim::Announce {
-                        checkout_id: claim_ck,
-                        path: claim_path,
-                    }
-                    | ResolvedClaim::Delete {
-                        checkout_id: claim_ck,
-                        path: claim_path,
-                    } => {
+                    Some((
+                        claim_ck,
+                        InFlightOp::Announce {
+                            path: claim_path, ..
+                        }
+                        | InFlightOp::Delete {
+                            path: claim_path, ..
+                        },
+                    )) => {
                         let matched_local = match node {
                             Some(accepted) => self
                                 .meta(&claim_ck, &claim_path)?
@@ -1573,7 +1572,7 @@ impl Slave {
                         )?;
                         Some(claim_ck)
                     }
-                    ResolvedClaim::None => {
+                    None => {
                         if self.checkouts.contains_key(&checkout_id) {
                             let matched_local = match node {
                                 Some(accepted) => self
@@ -1595,7 +1594,7 @@ impl Slave {
                         }
                     }
                 };
-                let mut out = self.pump_outbound_to_pending()?;
+                let mut out = self.advance_cycles_to_pending()?;
                 if master_seq > 0 {
                     if let Some(ck_name) = accepted_ck {
                         if let Some(ck) = self.checkouts.get_mut(&ck_name) {
@@ -1627,8 +1626,8 @@ impl Slave {
                     return Ok(SlaveStep::Reply(Reply::Send(Vec::new())));
                 }
                 let mut preserve_recreated = false;
-                match &claim {
-                    ResolvedClaim::Rename { from, to, .. } => {
+                match op.as_ref().map(|(_, inner)| inner) {
+                    Some(InFlightOp::Rename { from, to }) => {
                         match self.undo_rename_disk(&checkout_id, from, to) {
                             Ok(true) => {
                                 let moved = self.meta(&checkout_id, to)?;
@@ -1687,7 +1686,7 @@ impl Slave {
                             }
                         }
                     }
-                    ResolvedClaim::Delete { .. } => {
+                    Some(InFlightOp::Delete { .. }) => {
                         if current.is_none() {
                             let host = self.host_for(&checkout_id, &path)?;
                             if meta::still_present(&host).map_err(SlaveError::io(&host))? {
@@ -1695,18 +1694,16 @@ impl Slave {
                             }
                         }
                     }
-                    ResolvedClaim::Announce { .. } | ResolvedClaim::None => {}
+                    Some(InFlightOp::Announce { .. }) | None => {}
                 }
                 if preserve_recreated {
                     self.write_last_synced(&checkout_id, &path, None, None, None)?;
-                    self.outbound
-                        .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
-                    let out = self.pump_outbound_to_pending()?;
+                    self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                    let out = self.advance_cycles_to_pending()?;
                     return Ok(SlaveStep::Reply(Reply::Send(out)));
                 }
                 let keep_strict_descendants = current.as_ref().is_some_and(FileMetadata::is_dir);
-                self.outbound
-                    .clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
+                self.clear_dirty_for_path(&checkout_id, &path, keep_strict_descendants);
                 let step = match current {
                     None => {
                         self.remove_path_with_policy(
@@ -1720,7 +1717,7 @@ impl Slave {
                         self.apply_new(&checkout_id, path, winner, SidecarPolicy::AlwaysIfDiffers)?
                     }
                 };
-                let pumped = self.pump_outbound_to_pending()?;
+                let pumped = self.advance_cycles_to_pending()?;
                 if pumped.is_empty() {
                     return Ok(step);
                 }
@@ -1735,10 +1732,9 @@ impl Slave {
             TransferOutcome::Failed(failure) => {
                 if failure == TransferFailure::MissingBlob && self.checkouts.contains_key(&checkout_id) {
                     self.master_has_blobs.clear();
-                    self.outbound
-                        .mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
+                    self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
                 }
-                let out = self.pump_outbound_to_pending()?;
+                let out = self.advance_cycles_to_pending()?;
                 Ok(SlaveStep::Reply(Reply::Send(out)))
             }
         }
@@ -1783,9 +1779,8 @@ impl Slave {
                         apply::LiveSource::Verified(verified),
                         sidecar_policy,
                     )?;
-                    self.outbound
-                        .clear_dirty_for_path(checkout_id, &path, new.is_dir());
-                    let mut out = self.pump_outbound_to_pending()?;
+                    self.clear_dirty_for_path(checkout_id, &path, new.is_dir());
+                    let mut out = self.advance_cycles_to_pending()?;
                     self.maybe_confirm_merkle_convergence(checkout_id, &mut out)?;
                     return Ok(SlaveStep::Reply(Reply::Send(out)));
                 }
@@ -1824,7 +1819,7 @@ impl Slave {
             apply::LiveSource::Bytes(body),
             sidecar_policy,
         )?;
-        Ok(Reply::Send(self.pump_outbound_to_pending()?))
+        Ok(Reply::Send(self.advance_cycles_to_pending()?))
     }
 
     pub(super) fn detect_on_disk_case_collision(

@@ -12,7 +12,7 @@ use crate::path::{
 };
 use crate::protocol::{ProtocolMessage, TransferFailure, TransferId};
 
-use super::outbound::DirtyMode;
+use super::cycle::DirtyMode;
 use super::{
     RenameAction, Reply, SidecarPolicy, Slave, SlaveError, SlaveStep, decide_rename, is_reserved,
 };
@@ -47,10 +47,8 @@ impl Slave {
         }
         self.clear_pending_under(&checkout_id, &from);
         self.clear_pending_under(&checkout_id, &to);
-        self.outbound
-            .clear_dirty_for_path(&checkout_id, &from, false);
-        self.outbound
-            .clear_dirty_for_path(&checkout_id, &to, to_new.is_dir());
+        self.clear_dirty_for_path(&checkout_id, &from, false);
+        self.clear_dirty_for_path(&checkout_id, &to, to_new.is_dir());
 
         let from_indexed = self.meta(&checkout_id, &from)?;
         let from_obs = self.observe_live(&checkout_id, &from)?;
@@ -100,7 +98,7 @@ impl Slave {
                         &from,
                         SidecarPolicy::IfChangedFrom(last_synced_from_content),
                     )?;
-                    return Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)));
+                    return Ok(SlaveStep::Reply(Reply::Send(self.advance_cycles_to_pending()?)));
                 }
                 self.remove_path_with_policy(
                     &checkout_id,
@@ -139,7 +137,7 @@ impl Slave {
                     )?;
                     self.invalidate_hash_for_write(&checkout_id, &to, to_new.is_dir());
                 }
-                Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)))
+                Ok(SlaveStep::Reply(Reply::Send(self.advance_cycles_to_pending()?)))
             }
             RenameAction::CreateAtTo => {
                 if from_indexed.is_some() {
@@ -161,7 +159,7 @@ impl Slave {
                         expected_from.as_ref(),
                         &to_new,
                     )? {
-                        return Ok(SlaveStep::Reply(Reply::Send(self.pump_outbound_to_pending()?)));
+                        return Ok(SlaveStep::Reply(Reply::Send(self.advance_cycles_to_pending()?)));
                     }
                 }
                 let from_policy = if action == RenameAction::SidecarThenApply {
@@ -230,11 +228,9 @@ impl Slave {
         let (from_res, to_res) = (is_reserved(&central, &from), is_reserved(&central, &to));
         if from_res || to_res || from == to || from.covers(&to) || to.covers(&from) {
             if !to_res {
-                self.outbound
-                    .mark_dirty(checkout_id, to, DirtyMode::CHANGED);
+                self.mark_dirty(checkout_id, to, DirtyMode::CHANGED);
             } else if !from_res {
-                self.outbound
-                    .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+                self.mark_dirty(checkout_id, from, DirtyMode::CHANGED);
             }
             return Ok(Vec::new());
         }
@@ -244,12 +240,10 @@ impl Slave {
         let host = self.host_for(checkout_id, &to)?;
         let Some(from_prev) = self.meta(checkout_id, &from)? else {
             if meta::still_present(&host).map_err(SlaveError::io(&host))? {
-                self.outbound
-                    .mark_dirty(checkout_id, to, DirtyMode::CHANGED);
+                self.mark_dirty(checkout_id, to, DirtyMode::CHANGED);
             }
             if from_present {
-                self.outbound
-                    .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+                self.mark_dirty(checkout_id, from, DirtyMode::CHANGED);
             }
             return Ok(Vec::new());
         };
@@ -262,8 +256,7 @@ impl Slave {
         {
             meta::Collected::Present(found) => found,
             meta::Collected::Absent => {
-                self.outbound
-                    .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+                self.mark_dirty(checkout_id, from, DirtyMode::CHANGED);
                 return Ok(Vec::new());
             }
             meta::Collected::Skipped => return Ok(Vec::new()),
@@ -285,11 +278,12 @@ impl Slave {
         self.index_ancestors(checkout_id, &to, index::LastSynced::Keep)?;
         self.rename_index(&ck, &from, &to, &found, index::LastSynced::Keep)?;
         let transfer_id = self.alloc_transfer_id();
-        self.outbound
-            .record_rename(transfer_id, checkout_id, from.clone(), to.clone());
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            ck.cycle
+                .record_rename(transfer_id, from.clone(), to.clone());
+        }
         if from_present {
-            self.outbound
-                .mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);
+            self.mark_dirty(checkout_id, from.clone(), DirtyMode::CHANGED);
         }
         let base_seq = self.last_synced_base_seq(checkout_id, &from)?;
         Ok(vec![ProtocolMessage::Rename {
@@ -309,10 +303,8 @@ impl Slave {
         from: CanonicalPath,
         to: CanonicalPath,
     ) {
-        self.outbound
-            .mark_dirty(checkout_id, from, DirtyMode::CHANGED);
-        self.outbound
-            .mark_dirty(checkout_id, to, DirtyMode::CHANGED);
+        self.mark_dirty(checkout_id, from, DirtyMode::CHANGED);
+        self.mark_dirty(checkout_id, to, DirtyMode::CHANGED);
     }
 
     fn dir_index_matches_disk(

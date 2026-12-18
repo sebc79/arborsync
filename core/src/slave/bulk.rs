@@ -10,7 +10,7 @@ use crate::path::CanonicalPath;
 use crate::protocol::{BulkHeader, ProtocolMessage, TransferId};
 use crate::transfer::{FulfillJob, ReceiveBulkJob, ReceiveBulkOutcome, ReceiveBulkPlan};
 
-use super::outbound::{ClaimId, DirtyMode};
+use super::cycle::DirtyMode;
 use super::{Reply, SidecarPolicy, Slave, SlaveError, SlaveStep};
 
 pub(super) struct PendingUpload {
@@ -26,9 +26,6 @@ pub(super) struct PendingInstall {
     pub new: FileMetadata,
     pub sidecar_policy: SidecarPolicy,
     pub incoming_seq: Option<u64>,
-    pub claim_id: ClaimId,
-    #[allow(dead_code)]
-    pub transfer_id: TransferId,
 }
 
 pub(super) struct PendingDownload {
@@ -113,7 +110,7 @@ impl Slave {
                         return self.install_assembled_blob(content_hash, &blob_path);
                     }
                     self.fail_pending_download(content_hash);
-                    return Ok(Reply::Send(self.pump_outbound_to_pending()?));
+                    return Ok(Reply::Send(self.advance_cycles_to_pending()?));
                 }
                 Ok(Reply::Send(vec![ProtocolMessage::NeedChunks {
                     content_hash,
@@ -122,7 +119,7 @@ impl Slave {
             }
             ReceiveBulkOutcome::Failed { content_hash } => {
                 self.fail_pending_download(content_hash);
-                Ok(Reply::Send(self.pump_outbound_to_pending()?))
+                Ok(Reply::Send(self.advance_cycles_to_pending()?))
             }
         }
     }
@@ -137,7 +134,9 @@ impl Slave {
         };
         let mut touched_checkouts = HashSet::new();
         for waiter in dl.waiters {
-            self.outbound.release(waiter.claim_id);
+            if let Some(ck) = self.checkouts.get_mut(&waiter.checkout_id) {
+                ck.cycle.remove_inbound(&waiter.path);
+            }
             if !self.checkouts.contains_key(&waiter.checkout_id) {
                 continue;
             }
@@ -171,11 +170,10 @@ impl Slave {
                     waiter.incoming_seq,
                 )?;
             }
-            self.outbound
-                .clear_dirty_for_path(&waiter.checkout_id, &waiter.path, waiter.new.is_dir());
+            self.clear_dirty_for_path(&waiter.checkout_id, &waiter.path, waiter.new.is_dir());
             touched_checkouts.insert(waiter.checkout_id);
         }
-        let mut out = self.pump_outbound_to_pending()?;
+        let mut out = self.advance_cycles_to_pending()?;
         let mut sorted: Vec<String> = touched_checkouts.into_iter().collect();
         sorted.sort();
         for ck in sorted {
@@ -187,7 +185,9 @@ impl Slave {
     fn fail_pending_download(&mut self, content_hash: ContentHash) {
         if let Some(dl) = self.pending_downloads.remove(&content_hash) {
             for waiter in dl.waiters {
-                self.outbound.release(waiter.claim_id);
+                if let Some(ck) = self.checkouts.get_mut(&waiter.checkout_id) {
+                    ck.cycle.remove_inbound(&waiter.path);
+                }
                 self.remove_pending_pull(&waiter.checkout_id, &waiter.path);
             }
         }
@@ -308,7 +308,7 @@ impl Slave {
     ) -> Result<Reply, SlaveError> {
         self.fail_pending_download(content_hash);
         self.abort_pending_uploads(content_hash);
-        Ok(Reply::Send(self.pump_outbound_to_pending()?))
+        Ok(Reply::Send(self.advance_cycles_to_pending()?))
     }
 
     /// Notify the slave that fulfilling a master `NeedChunks` for `content_hash`
@@ -318,18 +318,15 @@ impl Slave {
         content_hash: ContentHash,
     ) -> Result<Vec<ProtocolMessage>, SlaveError> {
         self.abort_pending_uploads(content_hash);
-        self.pump_outbound_to_pending()
+        self.advance_cycles_to_pending()
     }
 
     pub(super) fn abort_pending_uploads(&mut self, content_hash: ContentHash) {
         self.master_has_blobs.remove(&content_hash);
         if let Some(uploads) = self.pending_uploads.remove(&content_hash) {
             for u in uploads {
-                let _ = self.outbound.take_claim_by_id(u.transfer_id);
-                if self.checkouts.contains_key(&u.checkout_id) {
-                    self.outbound
-                        .mark_dirty(&u.checkout_id, u.path, DirtyMode::CHANGED);
-                }
+                let _ = self.take_in_flight_op(&u.checkout_id, u.transfer_id);
+                self.mark_dirty(&u.checkout_id, u.path, DirtyMode::CHANGED);
             }
         }
     }
@@ -438,18 +435,15 @@ impl Slave {
         self.drop_pending_checkout_path(checkout_id, &path);
         let want_hash = new.content_hash();
         let stage_root = self.checkout(checkout_id)?.local.clone();
-        let transfer_id = self.alloc_transfer_id();
-        let claim_id = self
-            .outbound
-            .record_inbound_transfer(transfer_id, checkout_id, path.clone());
+        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+            ck.cycle.add_inbound(&path);
+        }
         let waiter = PendingInstall {
             checkout_id: checkout_id.into(),
             path,
             new,
             sidecar_policy,
             incoming_seq,
-            claim_id,
-            transfer_id,
         };
         if let Some(dl) = self.pending_downloads.get_mut(&want_hash) {
             dl.waiters.push(waiter);
@@ -468,11 +462,13 @@ impl Slave {
     }
 
     pub(super) fn drop_pending_checkout_path(&mut self, checkout_id: &str, path: &CanonicalPath) {
-        let outbound = &mut self.outbound;
+        let checkouts = &mut self.checkouts;
         self.pending_downloads.retain(|_, dl| {
             dl.waiters.retain(|w| {
                 if w.checkout_id == checkout_id && &w.path == path {
-                    outbound.release(w.claim_id);
+                    if let Some(ck) = checkouts.get_mut(&w.checkout_id) {
+                        ck.cycle.remove_inbound(&w.path);
+                    }
                     false
                 } else {
                     true
@@ -483,11 +479,13 @@ impl Slave {
     }
 
     pub(super) fn clear_pending_under(&mut self, checkout_id: &str, prefix: &CanonicalPath) {
-        let outbound = &mut self.outbound;
+        let checkouts = &mut self.checkouts;
         self.pending_downloads.retain(|_, dl| {
             dl.waiters.retain(|w| {
                 if w.checkout_id == checkout_id && prefix.covers(&w.path) {
-                    outbound.release(w.claim_id);
+                    if let Some(ck) = checkouts.get_mut(&w.checkout_id) {
+                        ck.cycle.remove_inbound(&w.path);
+                    }
                     false
                 } else {
                     true
@@ -498,7 +496,9 @@ impl Slave {
         self.pending_uploads.retain(|_, uploads| {
             uploads.retain(|u| {
                 if u.checkout_id == checkout_id && prefix.covers(&u.path) {
-                    let _ = outbound.take_claim_by_id(u.transfer_id);
+                    if let Some(ck) = checkouts.get_mut(&u.checkout_id) {
+                        let _ = ck.cycle.take_in_flight(u.transfer_id);
+                    }
                     false
                 } else {
                     true
@@ -507,10 +507,11 @@ impl Slave {
             !uploads.is_empty()
         });
         if !self.pending_pulls.is_empty() {
-            let outbound = &mut self.outbound;
-            self.pending_pulls.retain(|(ck, path)| {
-                if ck == checkout_id && prefix.covers(path) {
-                    outbound.release_inbound_pull(ck, path);
+            self.pending_pulls.retain(|(ck_id, path)| {
+                if ck_id == checkout_id && prefix.covers(path) {
+                    if let Some(ck) = checkouts.get_mut(ck_id) {
+                        ck.cycle.remove_inbound(path);
+                    }
                     false
                 } else {
                     true
@@ -520,11 +521,13 @@ impl Slave {
     }
 
     pub(super) fn drop_pending_checkout(&mut self, checkout_id: &str) {
-        let outbound = &mut self.outbound;
+        let checkouts = &mut self.checkouts;
         self.pending_downloads.retain(|_, dl| {
             dl.waiters.retain(|w| {
                 if w.checkout_id == checkout_id {
-                    outbound.release(w.claim_id);
+                    if let Some(ck) = checkouts.get_mut(&w.checkout_id) {
+                        ck.cycle.remove_inbound(&w.path);
+                    }
                     false
                 } else {
                     true
@@ -535,7 +538,9 @@ impl Slave {
         self.pending_uploads.retain(|_, uploads| {
             uploads.retain(|u| {
                 if u.checkout_id == checkout_id {
-                    let _ = outbound.take_claim_by_id(u.transfer_id);
+                    if let Some(ck) = checkouts.get_mut(&u.checkout_id) {
+                        let _ = ck.cycle.take_in_flight(u.transfer_id);
+                    }
                     false
                 } else {
                     true
@@ -544,10 +549,11 @@ impl Slave {
             !uploads.is_empty()
         });
         if !self.pending_pulls.is_empty() {
-            let outbound = &mut self.outbound;
-            self.pending_pulls.retain(|(ck, path)| {
-                if ck == checkout_id {
-                    outbound.release_inbound_pull(ck, path);
+            self.pending_pulls.retain(|(ck_id, path)| {
+                if ck_id == checkout_id {
+                    if let Some(ck) = checkouts.get_mut(ck_id) {
+                        ck.cycle.remove_inbound(path);
+                    }
                     false
                 } else {
                     true
@@ -561,18 +567,24 @@ impl Slave {
         self.pending_uploads.clear();
         self.master_has_blobs.clear();
         self.pending_pulls.clear();
-        self.outbound.clear_all();
+        for ck in self.checkouts.values_mut() {
+            ck.cycle.clear();
+        }
     }
 
     pub(super) fn insert_pending_pull(&mut self, checkout_id: &str, path: CanonicalPath) {
         if self.pending_pulls.insert((checkout_id.into(), path.clone())) {
-            self.outbound.record_inbound_pull(checkout_id, path);
+            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                ck.cycle.add_inbound(&path);
+            }
         }
     }
 
     pub(super) fn remove_pending_pull(&mut self, checkout_id: &str, path: &CanonicalPath) -> bool {
         if self.pending_pulls.remove(&(checkout_id.into(), path.clone())) {
-            self.outbound.release_inbound_pull(checkout_id, path);
+            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                ck.cycle.remove_inbound(path);
+            }
             true
         } else {
             false

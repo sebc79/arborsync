@@ -17,7 +17,7 @@ use crate::protocol::ProtocolMessage;
 use crate::rules::{DirModeAction, WalkAction, decide_child};
 use crate::storage::CheckoutId;
 
-use super::outbound::{DirtyMode, LockKind};
+use super::cycle::DirtyMode;
 use super::{Reply, SidecarPolicy, Slave, SlaveError, is_reserved};
 
 impl Slave {
@@ -576,12 +576,8 @@ impl Slave {
         for row in newly {
             match row {
                 Walked::Ready(path, found, previous) => {
-                    if self
-                        .outbound
-                        .has_subtree_rename_or_delete(checkout_id, &path)
-                    {
-                        self.outbound
-                            .mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
+                    if self.has_structural_cover(checkout_id, &path) {
+                        self.mark_dirty(checkout_id, path.clone(), DirtyMode::CHANGED);
                         if let Some(walk) = self.crawl.front_rescan_mut() {
                             if walk.checkout_id == checkout_id {
                                 walk.found.remove(&path);
@@ -613,12 +609,10 @@ impl Slave {
                 }
                 Walked::Needs(need) => {
                     if let HashKey::Checkout { id, path } = &need.key {
-                        if self.outbound.has_subtree_rename_or_delete(id, path)
-                            || (self.outbound.is_blocked(id, path, LockKind::Subtree)
-                                && !self.outbound.has_hashing(id, path))
+                        if self.has_structural_cover(id, path)
+                            || (self.is_path_busy(id, path, true) && !self.is_hashing(id, path))
                         {
-                            self.outbound
-                                .mark_dirty(id, path.clone(), DirtyMode::CHANGED);
+                            self.mark_dirty(id, path.clone(), DirtyMode::CHANGED);
                             if let Some(walk) = self.crawl.front_rescan_mut() {
                                 if walk.checkout_id == checkout_id {
                                     walk.awaiting_hash.remove(path);
@@ -644,9 +638,7 @@ impl Slave {
         let mut changes = Vec::new();
         for path in indexed.keys() {
             if walk.found.contains_key(path)
-                || self
-                    .outbound
-                    .has_subtree_rename_or_delete(&walk.checkout_id, path)
+                || self.has_structural_cover(&walk.checkout_id, path)
             {
                 continue;
             }
@@ -662,10 +654,7 @@ impl Slave {
             });
         }
         for (path, entry) in &walk.found {
-            if self
-                .outbound
-                .has_subtree_rename_or_delete(&walk.checkout_id, path)
-            {
+            if self.has_structural_cover(&walk.checkout_id, path) {
                 continue;
             }
             let current = indexed.get(path);
@@ -758,10 +747,7 @@ impl Slave {
         if is_reserved(&central, &child_path) {
             return Ok(HashPlan::default());
         }
-        if self
-            .outbound
-            .has_subtree_rename_or_delete(checkout_id, &child_path)
-        {
+        if self.has_structural_cover(checkout_id, &child_path) {
             return Ok(HashPlan::default());
         }
         let last_synced = self.last_synced(checkout_id, &child_path)?;
@@ -853,18 +839,17 @@ impl Slave {
                 if meta::still_present(&host).map_err(SlaveError::io(&host))? {
                     plan.append(self.dispatch_path(checkout_id, child_path, DirtyMode::CHANGED)?);
                 } else if let Some(basis) = last_synced {
-                    if self
-                        .outbound
-                        .is_blocked(checkout_id, &child_path, LockKind::Subtree)
-                    {
-                        self.outbound
-                            .mark_dirty(checkout_id, child_path, DirtyMode::CHANGED);
+                    if self.is_path_busy(checkout_id, &child_path, true) {
+                        self.mark_dirty(checkout_id, child_path, DirtyMode::CHANGED);
                     } else {
                         let transfer_id = self.alloc_transfer_id();
-                        let mut remaining = std::collections::HashMap::with_capacity(1);
-                        remaining.insert(transfer_id, child_path.clone());
-                        self.outbound
-                            .record_delete(checkout_id, child_path.clone(), remaining);
+                        if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                            ck.cycle.record_delete(
+                                transfer_id,
+                                child_path.clone(),
+                                child_path.clone(),
+                            );
+                        }
                         let base_seq = self.last_synced_base_seq(checkout_id, &child_path)?;
                         plan.send.push(ProtocolMessage::Delete {
                             transfer_id,

@@ -10,7 +10,7 @@ use crate::protocol::ProtocolMessage;
 use crate::storage::{CheckoutId, MetaRow};
 use crate::watch::LocalEvent;
 
-use super::outbound::{DirtyMode, LockKind, StageMode};
+use super::cycle::DirtyMode;
 use super::{Slave, SlaveError, StagedAnnounce, is_reserved};
 
 impl Slave {
@@ -58,102 +58,91 @@ impl Slave {
         let mut out = Vec::new();
         let mut staged = Vec::new();
         let mut staged_paths: HashMap<(String, CanonicalPath), FileMetadata> = HashMap::new();
-        let res = (|| -> Result<(), SlaveError> {
-            for done in dones {
-                if done.generation != 0 {
-                    if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+        for done in dones {
+            if done.generation != 0 {
+                if self.active_hash_gen.get(&done.key) != Some(&done.generation) {
+                    continue;
+                }
+                self.active_hash_gen.remove(&done.key);
+            }
+            self.hashing.remove(&done.key);
+            let HashKey::Checkout { id, path } = done.key else {
+                continue;
+            };
+            if let Some(ck) = self.checkouts.get_mut(&id) {
+                ck.cycle.end_hashing(&path);
+            }
+            if !self.checkouts.contains_key(&id) {
+                continue;
+            }
+            let key = (id.clone(), path.clone());
+            match &done.outcome {
+                HashOutcome::File(found) => {
+                    if let Some(already) = staged_paths.get(&key) {
+                        if already != found {
+                            self.mark_dirty(&id, path, DirtyMode::CHANGED);
+                        }
                         continue;
                     }
-                    self.active_hash_gen.remove(&done.key);
                 }
-                self.hashing.remove(&done.key);
-                let HashKey::Checkout { id, path } = done.key else {
-                    continue;
-                };
-                self.outbound.release_hashing(&id, &path);
-                if !self.checkouts.contains_key(&id) {
-                    continue;
-                }
-                let key = (id.clone(), path.clone());
-                match &done.outcome {
-                    HashOutcome::File(found) => {
-                        if let Some(already) = staged_paths.get(&key) {
-                            if already != found {
-                                self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
-                            }
-                            continue;
-                        }
+                HashOutcome::Absent => {
+                    if staged_paths.contains_key(&key) {
+                        self.finish_rescan_hash(&id, &path, None);
+                        self.mark_dirty(&id, path, DirtyMode::CHANGED);
+                        continue;
                     }
-                    HashOutcome::Absent => {
-                        if staged_paths.contains_key(&key) {
-                            self.finish_rescan_hash(&id, &path, None);
-                            self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
-                            continue;
-                        }
-                    }
-                    HashOutcome::Skipped | HashOutcome::Io(_) => {}
                 }
-                if self.outbound.is_blocked(&id, &path, LockKind::Subtree) {
-                    self.outbound
-                        .mark_dirty(&id, path.clone(), DirtyMode::CHANGED);
+                HashOutcome::Skipped | HashOutcome::Io(_) => {}
+            }
+            if self.is_path_busy(&id, &path, true) {
+                self.mark_dirty(&id, path.clone(), DirtyMode::CHANGED);
+                self.finish_rescan_hash(&id, &path, None);
+                continue;
+            }
+            match done.outcome {
+                HashOutcome::File(found) => {
+                    let current = self.meta(&id, &path)?;
+                    if current.as_ref() == Some(&found) {
+                        self.finish_rescan_hash(&id, &path, Some((found, current)));
+                        continue;
+                    }
+                    if current.as_ref() != done.previous.as_ref() {
+                        self.finish_rescan_hash(&id, &path, None);
+                        self.mark_dirty(&id, path, DirtyMode::CHANGED);
+                        continue;
+                    }
+                    let staged_row = self.stage_announce(&id, path.clone(), found.clone())?;
+                    let expected = match &staged_row {
+                        Some(row) if row.dirty => Some(found.clone()),
+                        _ => current,
+                    };
+                    self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
+                    if let Some(mut row) = staged_row {
+                        row.stat = done.stat;
+                        staged_paths.insert(key, found);
+                        staged.push(row);
+                    }
+                }
+                HashOutcome::Absent => {
                     self.finish_rescan_hash(&id, &path, None);
-                    continue;
+                    let host = self.host_for(&id, &path)?;
+                    let present = meta::still_present(&host).map_err(SlaveError::io(&host))?;
+                    let current = self.meta(&id, &path)?;
+                    if !present && current.as_ref() == done.previous.as_ref() {
+                        out.extend(self.note_removed(&id, &path)?);
+                    } else {
+                        self.mark_dirty(&id, path, DirtyMode::CHANGED);
+                    }
                 }
-                match done.outcome {
-                    HashOutcome::File(found) => {
-                        let current = self.meta(&id, &path)?;
-                        if current.as_ref() == Some(&found) {
-                            self.finish_rescan_hash(&id, &path, Some((found, current)));
-                            continue;
-                        }
-                        if current.as_ref() != done.previous.as_ref() {
-                            self.finish_rescan_hash(&id, &path, None);
-                            self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
-                            continue;
-                        }
-                        let staged_row = self.stage_announce(&id, path.clone(), found.clone())?;
-                        let expected = match &staged_row {
-                            Some(row) if row.dirty => Some(found.clone()),
-                            _ => current,
-                        };
-                        self.finish_rescan_hash(&id, &path, Some((found.clone(), expected)));
-                        if let Some(mut row) = staged_row {
-                            row.stat = done.stat;
-                            let claim_id = self
-                                .outbound
-                                .acquire_staged(&id, row.path.clone(), row.found.kind())
-                                .expect("hashed path already checked unblocked");
-                            row.claim_id = Some(claim_id);
-                            staged_paths.insert(key, found);
-                            staged.push(row);
-                        }
-                    }
-                    HashOutcome::Absent => {
-                        self.finish_rescan_hash(&id, &path, None);
-                        let host = self.host_for(&id, &path)?;
-                        let present = meta::still_present(&host).map_err(SlaveError::io(&host))?;
-                        let current = self.meta(&id, &path)?;
-                        if !present && current.as_ref() == done.previous.as_ref() {
-                            out.extend(self.note_removed(&id, &path)?);
-                        } else {
-                            self.outbound.mark_dirty(&id, path, DirtyMode::CHANGED);
-                        }
-                    }
-                    HashOutcome::Skipped => self.finish_rescan_hash(&id, &path, None),
-                    HashOutcome::Io(kind) => {
-                        self.finish_rescan_hash(&id, &path, None);
-                        log::warn!("hash {}: {kind}", path.as_str());
-                    }
+                HashOutcome::Skipped => self.finish_rescan_hash(&id, &path, None),
+                HashOutcome::Io(kind) => {
+                    self.finish_rescan_hash(&id, &path, None);
+                    log::warn!("hash {}: {kind}", path.as_str());
                 }
             }
-            out.extend(self.commit_staged(std::mem::take(&mut staged))?);
-            out.extend(self.pump_outbound_to_pending()?);
-            Ok(())
-        })();
-        if !staged.is_empty() {
-            self.release_staged(staged);
         }
-        res?;
+        out.extend(self.commit_staged(staged)?);
+        out.extend(self.advance_cycles_to_pending()?);
         Ok(out)
     }
 
@@ -187,7 +176,11 @@ impl Slave {
 
     pub(super) fn enqueue_hash(&mut self, mut need: HashNeed) -> HashPlan {
         if let HashKey::Checkout { ref id, ref path } = need.key {
-            if !self.outbound.record_hashing(id, path.clone()) {
+            let started = self
+                .checkouts
+                .get_mut(id)
+                .is_some_and(|ck| ck.cycle.begin_hashing(path.clone()));
+            if !started {
                 return HashPlan::default();
             }
         } else if self.hashing.contains(&need.key) {
@@ -248,11 +241,11 @@ impl Slave {
             mode,
             previous,
             inspected,
-            StageMode::Direct(&mut staged),
+            &mut staged,
         )?;
         plan.send.extend(self.commit_staged(staged)?);
         if walked {
-            plan.append(self.pump_outbound()?);
+            plan.append(self.advance_cycles()?);
         }
         Ok(plan)
     }
@@ -300,16 +293,7 @@ impl Slave {
             last_synced_meta,
             base_seq,
             dirty,
-            claim_id: None,
         }))
-    }
-
-    pub(super) fn release_staged(&mut self, staged: Vec<StagedAnnounce>) {
-        for row in staged {
-            if let Some(claim_id) = row.claim_id {
-                self.outbound.release(claim_id);
-            }
-        }
     }
 
     pub(super) fn commit_staged(
@@ -319,66 +303,45 @@ impl Slave {
         if staged.is_empty() {
             return Ok(Vec::new());
         }
-        let write_res = (|| -> Result<(), SlaveError> {
-            let mut by_ck: HashMap<CheckoutId, Vec<index::LeafChange<'_>>> = HashMap::new();
-            let mut stats_by_ck: HashMap<CheckoutId, HashMap<&CanonicalPath, meta::StatFingerprint>> =
-                HashMap::new();
-            for row in staged.iter().filter(|row| row.dirty) {
-                self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
-                by_ck.entry(row.ck.clone()).or_default().push(index::LeafChange {
-                    path: &row.path,
-                    meta: Some(&row.found),
-                    last_synced: index::LastSynced::Keep,
-                });
-                if let Some(fp) = row.stat {
-                    stats_by_ck
-                        .entry(row.ck.clone())
-                        .or_default()
-                        .insert(&row.path, fp);
-                }
+        let mut by_ck: HashMap<CheckoutId, Vec<index::LeafChange<'_>>> = HashMap::new();
+        let mut stats_by_ck: HashMap<CheckoutId, HashMap<&CanonicalPath, meta::StatFingerprint>> =
+            HashMap::new();
+        for row in staged.iter().filter(|row| row.dirty) {
+            self.index_ancestors(&row.checkout_id, &row.path, index::LastSynced::Keep)?;
+            by_ck.entry(row.ck.clone()).or_default().push(index::LeafChange {
+                path: &row.path,
+                meta: Some(&row.found),
+                last_synced: index::LastSynced::Keep,
+            });
+            if let Some(fp) = row.stat {
+                stats_by_ck
+                    .entry(row.ck.clone())
+                    .or_default()
+                    .insert(&row.path, fp);
             }
-            for (ck, changes) in by_ck {
-                let stats = stats_by_ck.remove(&ck).unwrap_or_default();
-                let target = self
-                    .checkouts
-                    .get(ck.as_str())
-                    .map(|c| (c.local.clone(), c.central.clone()));
-                self.write_indexes_with_stats(&ck, changes, |path| {
-                    stats.get(path).copied().or_else(|| {
-                        let (local, central) = target.as_ref()?;
-                        let rel = crate::path::strip_central(central, path).ok()?;
-                        let host = crate::path::resolve_disk_spelling(local, &rel)
-                            .unwrap_or_else(|_| crate::path::canonical_to_host(local, &rel));
-                        meta::StatFingerprint::from_path(&host).ok().flatten()
-                    })
-                })?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            self.release_staged(staged);
-            return Err(err);
+        }
+        for (ck, changes) in by_ck {
+            let stats = stats_by_ck.remove(&ck).unwrap_or_default();
+            let target = self
+                .checkouts
+                .get(ck.as_str())
+                .map(|c| (c.local.clone(), c.central.clone()));
+            self.write_indexes_with_stats(&ck, changes, |path| {
+                stats.get(path).copied().or_else(|| {
+                    let (local, central) = target.as_ref()?;
+                    let rel = crate::path::strip_central(central, path).ok()?;
+                    let host = crate::path::resolve_disk_spelling(local, &rel)
+                        .unwrap_or_else(|_| crate::path::canonical_to_host(local, &rel));
+                    meta::StatFingerprint::from_path(&host).ok().flatten()
+                })
+            })?;
         }
         let mut out = Vec::new();
         for row in staged {
             let transfer_id = self.alloc_transfer_id();
-            if let Some(claim_id) = row.claim_id {
-                self.outbound.promote_staged_to_announce(
-                    claim_id,
-                    transfer_id,
-                    &row.checkout_id,
-                    row.path.clone(),
-                    row.found.kind(),
-                    row.found.content_hash(),
-                );
-            } else {
-                self.outbound.record_announce(
-                    transfer_id,
-                    &row.checkout_id,
-                    row.path.clone(),
-                    row.found.kind(),
-                    row.found.content_hash(),
-                );
+            if let Some(ck) = self.checkouts.get_mut(&row.checkout_id) {
+                ck.cycle
+                    .record_announce(transfer_id, row.path.clone(), row.found.is_dir());
             }
             let needs_blob = !row.found.is_dir()
                 && row.found.size() > 0
@@ -437,10 +400,9 @@ impl Slave {
                     });
                 }
                 None => {
-                    // File changed or vanished before we could chunk it; release claim and re-scan path.
-                    let _ = self.outbound.take_claim_by_id(transfer_id);
-                    self.outbound
-                        .mark_dirty(&checkout_id, path, super::outbound::DirtyMode::CHANGED);
+                    // File changed or vanished before we could chunk it; release in-flight op and re-scan path.
+                    let _ = self.take_in_flight_op(&checkout_id, transfer_id);
+                    self.mark_dirty(&checkout_id, path, DirtyMode::CHANGED);
                 }
             }
         }
@@ -480,14 +442,16 @@ impl Slave {
             vec![(path.clone(), previous)]
         };
         let mut msgs = Vec::with_capacity(entries.len());
-        let mut remaining = HashMap::with_capacity(entries.len());
         for (entry_path, entry_meta) in entries {
             let basis = self
                 .last_synced(checkout_id, &entry_path)?
                 .unwrap_or_else(|| file_node(&entry_meta));
             let base_seq = self.last_synced_base_seq(checkout_id, &entry_path)?;
             let transfer_id = self.alloc_transfer_id();
-            remaining.insert(transfer_id, entry_path.clone());
+            if let Some(ck) = self.checkouts.get_mut(checkout_id) {
+                ck.cycle
+                    .record_delete(transfer_id, path.clone(), entry_path.clone());
+            }
             msgs.push(ProtocolMessage::Delete {
                 transfer_id,
                 checkout_id: checkout_id.into(),
@@ -497,8 +461,6 @@ impl Slave {
                 authoritative: false,
             });
         }
-        self.outbound
-            .record_delete(checkout_id, path.clone(), remaining);
         self.write_index(&ck, path, None, index::LastSynced::Keep)?;
         Ok(msgs)
     }
