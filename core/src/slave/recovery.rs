@@ -1261,7 +1261,18 @@ mod tests {
     #[test]
     fn source_state_transitions_and_pending_carryover() {
         use crate::protocol::TransferOutcome;
-        use crate::slave::operations::{OperationRegistry, SettledOperation};
+        use crate::slave::operations::{OperationRegistry, SettledOperation, SettlementCommit};
+
+        let settle_ephemeral = |ops: &mut OperationRegistry,
+                                id: TransferId,
+                                ck: &str,
+                                path: &CanonicalPath,
+                                outcome: &TransferOutcome| {
+            ops.settle_transfer_scoped::<_, ()>(id, ck, path, outcome, |op| {
+                Ok(SettlementCommit::Ephemeral(op))
+            })
+            .unwrap()
+        };
 
         let sr = source_recovery("/src");
         let ep1 = epoch(0x11, 1);
@@ -1316,7 +1327,8 @@ mod tests {
         assert_eq!(ops.pending_recovery_count("ck"), 2);
 
         assert!(matches!(
-            ops.settle_transfer(
+            settle_ephemeral(
+                &mut ops,
                 t1,
                 "ck",
                 &p("/src/a.txt"),
@@ -1329,7 +1341,8 @@ mod tests {
             }) if checkout_id == "ck" && epoch_id == ep1.id && path == p("/src/a.txt")
         ));
         assert!(
-            ops.settle_transfer(
+            settle_ephemeral(
+                &mut ops,
                 t1,
                 "ck",
                 &p("/src/a.txt"),
@@ -1356,7 +1369,7 @@ mod tests {
         ops.record_recovery_push(t3, "ck", ep1.id, p("/src/c.txt"), n2);
         assert_eq!(ops.pending_recovery_count("ck"), 2);
         assert!(matches!(
-            ops.settle_transfer(t2, "ck", &p("/src/b.txt"), &TransferOutcome::Accepted(None)),
+            settle_ephemeral(&mut ops, t2, "ck", &p("/src/b.txt"), &TransferOutcome::Accepted(None)),
             Some(SettledOperation::RecoveryDelete {
                 checkout_id,
                 epoch_id,
@@ -1364,7 +1377,8 @@ mod tests {
             }) if checkout_id == "ck" && epoch_id == ep1.id && path == p("/src/b.txt")
         ));
         assert!(matches!(
-            ops.settle_transfer(
+            settle_ephemeral(
+                &mut ops,
                 t3,
                 "ck",
                 &p("/src/c.txt"),

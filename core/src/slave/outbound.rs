@@ -1447,11 +1447,41 @@ mod tests {
     use crate::recovery::{EpochId, prefixes_overlap};
     use crate::slave::SidecarPolicy;
     use crate::slave::operations::{
-        Blocked, ClaimOp, DirCasBasis, ReleaseDisposition, SettledOperation, locks_conflict,
+        Blocked, ClaimOp, DirCasBasis, ReleaseDisposition, SettledOperation, SettlementCommit,
+        locks_conflict,
     };
 
     fn p(raw: &str) -> CanonicalPath {
         CanonicalPath::parse(raw).unwrap()
+    }
+
+    fn settle_ephemeral(
+        reg: &mut OperationRegistry,
+        id: TransferId,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        outcome: &TransferOutcome,
+    ) -> Option<SettledOperation> {
+        reg.settle_transfer_scoped::<_, ()>(id, checkout_id, path, outcome, |op| {
+            Ok(SettlementCommit::Ephemeral(op))
+        })
+        .unwrap()
+    }
+
+    fn settle_durable(
+        reg: &mut OperationRegistry,
+        id: TransferId,
+        checkout_id: &str,
+        path: &CanonicalPath,
+        outcome: &TransferOutcome,
+    ) -> Option<SettledOperation> {
+        reg.settle_transfer_scoped::<_, ()>(id, checkout_id, path, outcome, |op| {
+            Ok(SettlementCommit::Durable {
+                disposition: ReleaseDisposition::Settled,
+                value: op,
+            })
+        })
+        .unwrap()
     }
 
     #[test]
@@ -1751,29 +1781,49 @@ mod tests {
 
         // Mismatched checkout/path or mismatched/None accepted node must not settle or unlock.
         assert!(
-            state
-                .settle_transfer(id, "other", &p("/src/d"), &TransferOutcome::Accepted(Some(expected)))
+            settle_ephemeral(
+                &mut state,
+                id,
+                "other",
+                &p("/src/d"),
+                &TransferOutcome::Accepted(Some(expected)),
+            )
+            .is_none()
+        );
+        assert!(
+            settle_ephemeral(
+                &mut state,
+                id,
+                "src",
+                &p("/src/other"),
+                &TransferOutcome::Accepted(Some(expected)),
+            )
+            .is_none()
+        );
+        assert!(
+            settle_ephemeral(&mut state, id, "src", &p("/src/d"), &TransferOutcome::Accepted(None))
                 .is_none()
         );
         assert!(
-            state
-                .settle_transfer(id, "src", &p("/src/other"), &TransferOutcome::Accepted(Some(expected)))
-                .is_none()
-        );
-        assert!(
-            state
-                .settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(None))
-                .is_none()
-        );
-        assert!(
-            state
-                .settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(wrong)))
-                .is_none()
+            settle_ephemeral(
+                &mut state,
+                id,
+                "src",
+                &p("/src/d"),
+                &TransferOutcome::Accepted(Some(wrong)),
+            )
+            .is_none()
         );
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
 
         assert!(matches!(
-            state.settle_transfer(id, "src", &p("/src/d"), &TransferOutcome::Accepted(Some(expected))),
+            settle_ephemeral(
+                &mut state,
+                id,
+                "src",
+                &p("/src/d"),
+                &TransferOutcome::Accepted(Some(expected)),
+            ),
             Some(SettledOperation::Announce {
                 checkout_id,
                 path,
@@ -1806,45 +1856,59 @@ mod tests {
         assert!(state.is_blocked("src", &p("/src/b/child"), LockKind::Point));
 
         assert!(
-            state
-                .settle_transfer(
-                    TransferId(99),
-                    "src",
-                    &p("/src/b"),
-                    &TransferOutcome::Accepted(Some(expected)),
-                )
+            settle_durable(
+                &mut state,
+                TransferId(99),
+                "src",
+                &p("/src/b"),
+                &TransferOutcome::Accepted(Some(expected)),
+            )
+            .is_none()
+        );
+        assert!(
+            settle_durable(
+                &mut state,
+                id,
+                "src",
+                &p("/src/c"),
+                &TransferOutcome::Accepted(Some(expected)),
+            )
+            .is_none()
+        );
+        assert!(
+            settle_durable(
+                &mut state,
+                id,
+                "src",
+                &p("/src/a"),
+                &TransferOutcome::Accepted(Some(expected)),
+            )
+            .is_none()
+        );
+        assert!(
+            settle_durable(&mut state, id, "src", &p("/src/b"), &TransferOutcome::Accepted(None))
                 .is_none()
         );
         assert!(
-            state
-                .settle_transfer(id, "src", &p("/src/c"), &TransferOutcome::Accepted(Some(expected)))
-                .is_none()
-        );
-        assert!(
-            state
-                .settle_transfer(id, "src", &p("/src/a"), &TransferOutcome::Accepted(Some(expected)))
-                .is_none()
-        );
-        assert!(
-            state
-                .settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(None))
-                .is_none()
-        );
-        assert!(
-            state
-                .settle_transfer(id, "src", &p("/src/b"), &TransferOutcome::Accepted(Some(wrong)))
-                .is_none()
+            settle_durable(
+                &mut state,
+                id,
+                "src",
+                &p("/src/b"),
+                &TransferOutcome::Accepted(Some(wrong)),
+            )
+            .is_none()
         );
         assert_eq!(state.rename_count(), 1);
 
         let Some(SettledOperation::Rename {
-            token,
             checkout_id,
             op_id: got_op,
             from,
             to,
             from_dir,
-        }) = state.settle_transfer(
+        }) = settle_durable(
+            &mut state,
             id,
             "src",
             &p("/src/b"),
@@ -1858,7 +1922,6 @@ mod tests {
         assert_eq!(from, p("/src/a"));
         assert_eq!(to, p("/src/b"));
         assert_eq!(from_dir, None);
-        state.finish_durable_settlement(token, ReleaseDisposition::Settled);
         assert_eq!(state.rename_count(), 0);
         assert!(!state.is_blocked("src", &p("/src/a"), LockKind::Point));
         assert!(!state.is_blocked("src", &p("/src/b"), LockKind::Point));
@@ -1893,18 +1956,28 @@ mod tests {
 
         // Wrong path for id_a must not consume it.
         assert!(
-            state
-                .settle_transfer(id_a, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None))
-                .is_none()
+            settle_durable(
+                &mut state,
+                id_a,
+                "src",
+                &p("/src/d/b"),
+                &TransferOutcome::Accepted(None),
+            )
+            .is_none()
         );
 
         let Some(SettledOperation::Delete {
-            token: tok_a,
             checkout_id,
             path,
             op_id,
             dir_basis,
-        }) = state.settle_transfer(id_a, "src", &p("/src/d/a"), &TransferOutcome::Accepted(None))
+        }) = settle_durable(
+            &mut state,
+            id_a,
+            "src",
+            &p("/src/d/a"),
+            &TransferOutcome::Accepted(None),
+        )
         else {
             panic!("expected SettledOperation::Delete for a");
         };
@@ -1912,19 +1985,23 @@ mod tests {
         assert_eq!(path, p("/src/d/a"));
         assert_eq!(op_id, op_a);
         assert_eq!(dir_basis, None);
-        state.finish_durable_settlement(tok_a, ReleaseDisposition::Settled);
         assert!(
             state.is_blocked("src", &p("/src/d/b"), LockKind::Point),
             "remaining deletes under /src/d must keep the subtree locked"
         );
 
         let Some(SettledOperation::Delete {
-            token: tok_b,
             checkout_id,
             path,
             op_id,
             dir_basis,
-        }) = state.settle_transfer(id_b, "src", &p("/src/d/b"), &TransferOutcome::Accepted(None))
+        }) = settle_durable(
+            &mut state,
+            id_b,
+            "src",
+            &p("/src/d/b"),
+            &TransferOutcome::Accepted(None),
+        )
         else {
             panic!("expected SettledOperation::Delete for b");
         };
@@ -1932,16 +2009,20 @@ mod tests {
         assert_eq!(path, p("/src/d/b"));
         assert_eq!(op_id, op_b);
         assert_eq!(dir_basis, None);
-        state.finish_durable_settlement(tok_b, ReleaseDisposition::Settled);
         assert!(state.is_blocked("src", &p("/src/d"), LockKind::Point));
 
         let Some(SettledOperation::Delete {
-            token: tok_d,
             checkout_id,
             path,
             op_id,
             dir_basis,
-        }) = state.settle_transfer(id_d, "src", &p("/src/d"), &TransferOutcome::Accepted(None))
+        }) = settle_durable(
+            &mut state,
+            id_d,
+            "src",
+            &p("/src/d"),
+            &TransferOutcome::Accepted(None),
+        )
         else {
             panic!("expected SettledOperation::Delete for d");
         };
@@ -1949,7 +2030,6 @@ mod tests {
         assert_eq!(path, p("/src/d"));
         assert_eq!(op_id, op_d);
         assert_eq!(dir_basis, None);
-        state.finish_durable_settlement(tok_d, ReleaseDisposition::Settled);
         assert!(!state.is_blocked("src", &p("/src/d"), LockKind::Point));
         assert!(state.is_empty());
         state.assert_invariants();
@@ -2142,7 +2222,8 @@ mod tests {
         );
         reg.assert_invariants();
         assert!(matches!(
-            reg.settle_transfer(
+            settle_ephemeral(
+                &mut reg,
                 TransferId(10),
                 "src",
                 &p("/src"),
@@ -2246,12 +2327,12 @@ mod tests {
         reg.assert_invariants();
 
         let Some(SettledOperation::Delete {
-            token: tok_30,
             checkout_id,
             path,
             op_id,
             dir_basis,
-        }) = reg.settle_transfer(
+        }) = settle_durable(
+            &mut reg,
             TransferId(30),
             "src",
             &p("/src/d/sub"),
@@ -2264,7 +2345,6 @@ mod tests {
         assert_eq!(path, p("/src/d/sub"));
         assert_eq!(op_id, del_sub_op);
         assert_eq!(dir_basis, Some(basis.clone()));
-        reg.finish_durable_settlement(tok_30, ReleaseDisposition::Settled);
         // Attach retry onto the existing covering /src/d delete claim.
         let retry_basis = DirCasBasis {
             retried: true,
@@ -2279,12 +2359,12 @@ mod tests {
         );
         reg.assert_invariants();
         let Some(SettledOperation::Delete {
-            token: tok_31,
             checkout_id,
             path,
             op_id,
             dir_basis,
-        }) = reg.settle_transfer(
+        }) = settle_durable(
+            &mut reg,
             TransferId(31),
             "src",
             &p("/src/d"),
@@ -2297,16 +2377,15 @@ mod tests {
         assert_eq!(path, p("/src/d"));
         assert_eq!(op_id, del_root_op);
         assert_eq!(dir_basis, Some(basis.clone()));
-        reg.finish_durable_settlement(tok_31, ReleaseDisposition::Settled);
         // Still locked while TransferId(32) remains!
         assert!(reg.is_blocked("src", &p("/src/d/other"), LockKind::Point));
         let Some(SettledOperation::Delete {
-            token: tok_32,
             checkout_id,
             path,
             op_id,
             dir_basis,
-        }) = reg.settle_transfer(
+        }) = settle_durable(
+            &mut reg,
             TransferId(32),
             "src",
             &p("/src/d/sub"),
@@ -2319,7 +2398,6 @@ mod tests {
         assert_eq!(path, p("/src/d/sub"));
         assert_eq!(op_id, del_sub_op);
         assert_eq!(dir_basis, Some(retry_basis.clone()));
-        reg.finish_durable_settlement(tok_32, ReleaseDisposition::Settled);
         assert!(reg.is_empty());
 
         // Retry with no covering delete claim creates a fresh Delete claim on that path.
@@ -2332,12 +2410,12 @@ mod tests {
         );
         assert!(reg.has_subtree_rename_or_delete("src", &p("/src/d/child")));
         let Some(SettledOperation::Delete {
-            token: tok_33,
             checkout_id,
             path,
             op_id,
             dir_basis,
-        }) = reg.settle_transfer(
+        }) = settle_durable(
+            &mut reg,
             TransferId(33),
             "src",
             &p("/src/d"),
@@ -2350,7 +2428,6 @@ mod tests {
         assert_eq!(path, p("/src/d"));
         assert_eq!(op_id, del_root_op);
         assert_eq!(dir_basis, Some(retry_basis));
-        reg.finish_durable_settlement(tok_33, ReleaseDisposition::Settled);
         assert!(reg.is_empty());
 
         // 4. Authoritative Inbound (Transfer + Pull) and Recovery coexist with outbound,
@@ -2420,7 +2497,8 @@ mod tests {
 
         // InboundTransfer ignores Accepted/Rejected and settles on Failed.
         assert!(
-            reg.settle_transfer(
+            settle_ephemeral(
+                &mut reg,
                 TransferId(41),
                 "src",
                 &p("/src/f.txt"),
@@ -2429,7 +2507,8 @@ mod tests {
             .is_none()
         );
         assert!(matches!(
-            reg.settle_transfer(
+            settle_ephemeral(
+                &mut reg,
                 TransferId(41),
                 "src",
                 &p("/src/f.txt"),
@@ -2454,7 +2533,8 @@ mod tests {
 
         // Settle one recovery op and clear the rest.
         assert!(matches!(
-            reg.settle_transfer(
+            settle_ephemeral(
+                &mut reg,
                 TransferId(42),
                 "src",
                 &p("/src/r1.txt"),
@@ -2631,7 +2711,7 @@ mod tests {
 
             for (tid, path) in transfer_ids {
                 assert!(matches!(
-                    state.settle_transfer(tid, "src", &path, &TransferOutcome::Accepted(Some(node))),
+                    settle_ephemeral(&mut state, tid, "src", &path, &TransferOutcome::Accepted(Some(node))),
                     Some(SettledOperation::Announce { .. })
                 ));
             }

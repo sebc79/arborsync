@@ -21,7 +21,8 @@ use super::filesystem::{
     rename_noreplace_at_with_dir_widen, restore_entry_meta_at, sync_dir_fd,
 };
 use super::recovery::{TargetSlotStateAt, is_obstructed_ancestor_io, probe_target_slot_at};
-use super::{ExpectedEntry, RollbackError, apply_err_into_io};
+use super::staging::StagedEntry;
+use super::{ApplyError, ExpectedEntry, RollbackError, apply_err_into_io};
 
 /// Captured inode + content/metadata identity of a live entry installed or
 /// modified by a mutation. Verified during commit postcondition checking and
@@ -178,26 +179,35 @@ impl TargetIdentity {
         Self::from_entry_stat_and_expected(&st, Some(ExpectedEntry::Dir { mode: st.mode() }))
     }
 
-    pub(super) fn for_staged_at(
-        dir_fd: RawFd,
-        name: &CStr,
+    pub(super) fn for_staged(
+        staged: &StagedEntry,
         meta: &FileMetadata,
-    ) -> io::Result<(Self, FileMetadata)> {
-        let st = meta::fstatat_nofollow(dir_fd, name)?;
-        let kind = st
-            .kind()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unsupported entry kind"))?;
+    ) -> Result<(Self, FileMetadata), ApplyError> {
+        let st = staged.verify_identity()?;
+        debug_assert_eq!((st.dev(), st.ino()), (staged.dev(), staged.ino()));
+        let kind = staged.kind();
         let (expected, actual_meta) = match *meta {
             FileMetadata::File(file) => {
+                if kind != EntryKind::File || st.len() != file.size() {
+                    return Err(ApplyError::ContentMismatch);
+                }
                 let actual =
                     FileMetadata::file(st.len(), st.mtime_ns(), st.mode(), file.content_hash());
                 (ExpectedEntry::Exact(actual.clone()), actual)
             }
             FileMetadata::Symlink(sym) => {
+                if kind != EntryKind::Symlink || st.len() != sym.size() {
+                    return Err(ApplyError::ContentMismatch);
+                }
                 let actual = sym.with_mtime(st.mtime_ns()).into_file_metadata();
                 (ExpectedEntry::Exact(actual.clone()), actual)
             }
-            FileMetadata::Dir(_) => (ExpectedEntry::Dir { mode: st.mode() }, meta.clone()),
+            FileMetadata::Dir(_) => {
+                if kind != EntryKind::Dir {
+                    return Err(ApplyError::ContentMismatch);
+                }
+                (ExpectedEntry::Dir { mode: st.mode() }, meta.clone())
+            }
         };
         let ctime = (st.ctime(), st.ctime_nsec());
         Ok((

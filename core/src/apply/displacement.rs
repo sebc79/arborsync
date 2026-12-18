@@ -842,23 +842,24 @@ fn cleanup_unused_swap_slot(
         let _ = unsafe { libc::unlinkat(slot_staged.dir_fd(), rec_c.as_ptr(), 0) };
     }
     if had_displaced_dir {
-        if let Ok(tmp_fd) = open_tmp_dir_fd(root) {
-            let disposable_name = unique_tmp_name("stage-");
-            if let Ok(disposable_c) = meta::c_string_from_bytes(disposable_name.as_bytes()) {
-                let disposable_path = root
-                    .display_root()
-                    .join(RESERVED_TMP)
-                    .join(&disposable_name);
-                if renameat_fd(
-                    slot_staged.dir_fd(),
-                    slot_staged.name(),
-                    tmp_fd.as_raw_fd(),
-                    &disposable_c,
-                )
-                .is_ok()
-                {
-                    let _ = slot_staged.disarm();
-                    slot_staged = StagedEntry::new(tmp_fd, disposable_c, disposable_path);
+        if slot_staged.verify_identity().is_ok() {
+            if let Ok(tmp_fd) = open_tmp_dir_fd(root) {
+                let disposable_name = unique_tmp_name("stage-");
+                if let Ok(disposable_c) = meta::c_string_from_bytes(disposable_name.as_bytes()) {
+                    let disposable_path = root
+                        .display_root()
+                        .join(RESERVED_TMP)
+                        .join(&disposable_name);
+                    if renameat_fd(
+                        slot_staged.dir_fd(),
+                        slot_staged.name(),
+                        tmp_fd.as_raw_fd(),
+                        &disposable_c,
+                    )
+                    .is_ok()
+                    {
+                        slot_staged = slot_staged.relocate(tmp_fd, disposable_c, disposable_path);
+                    }
                 }
             }
         }
@@ -875,7 +876,7 @@ fn cleanup_unused_swap_slot(
 /// cleanly distinguishable and recoverable.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_swap_with_record(
-    mut staged: StagedEntry,
+    staged: StagedEntry,
     staged_meta: &FileMetadata,
     expected_previous: Option<&ExpectedEntry>,
     target_parent_fd: RawFd,
@@ -887,6 +888,7 @@ pub(super) fn try_swap_with_record(
 ) -> Result<SwapOutcome, ApplyError> {
     let (mut slot_staged, rec_name_opt, record_path, record_opt, had_displaced_dir, staged_id) =
         if disposition.is_recoverable() {
+            staged.verify_identity()?;
             let disp_fd = open_displaced_dir_fd(root)?;
             let dir_display = displaced_dir_for(root.display_root());
             let id = unique_tmp_name("disp-");
@@ -905,11 +907,8 @@ pub(super) fn try_swap_with_record(
                 &entry_name_c,
             )
             .map_err(at(&entry_path))?;
-            let _ = staged.disarm();
-            let slot = StagedEntry::new(disp_fd, entry_name_c, entry_path);
-            let (staged_id, actual_staged_meta) =
-                TargetIdentity::for_staged_at(slot.dir_fd(), slot.name(), staged_meta)
-                    .map_err(at(slot.path()))?;
+            let slot = staged.relocate(disp_fd, entry_name_c, entry_path);
+            let (staged_id, actual_staged_meta) = TargetIdentity::for_staged(&slot, staged_meta)?;
             let record = DisplacedRecord {
                 version: DISPLACED_RECORD_VERSION,
                 mutation_id: MutationId::random(),
@@ -937,11 +936,14 @@ pub(super) fn try_swap_with_record(
                 staged_id,
             )
         } else {
-            let (staged_id, _) =
-                TargetIdentity::for_staged_at(staged.dir_fd(), staged.name(), staged_meta)
-                    .map_err(at(staged.path()))?;
+            let (staged_id, _) = TargetIdentity::for_staged(&staged, staged_meta)?;
             (staged, None, None, None, false, staged_id)
         };
+
+    if let Err(err) = slot_staged.verify_identity() {
+        let _ = cleanup_unused_swap_slot(root, slot_staged, rec_name_opt, had_displaced_dir);
+        return Err(err);
+    }
 
     match exchange_at_with_dir_widen(
         slot_staged.dir_fd(),

@@ -1244,17 +1244,13 @@ impl PreparedMutation {
                     PreparedEntry::File(source, meta) => {
                         let new_meta = meta.into_file_metadata();
                         let staged = stage_prepared(root, StageableEntry::File(source, meta))?;
-                        let (staged_id, _) =
-                            TargetIdentity::for_staged_at(staged.dir_fd(), staged.name(), &new_meta)
-                                .map_err(at(staged.path()))?;
+                        let (staged_id, _) = TargetIdentity::for_staged(&staged, &new_meta)?;
                         PreparedAction::CreateLeaf { staged, staged_id }
                     }
                     PreparedEntry::Symlink(source, meta) => {
                         let new_meta = meta.into_file_metadata();
                         let staged = stage_prepared(root, StageableEntry::Symlink(source, meta))?;
-                        let (staged_id, _) =
-                            TargetIdentity::for_staged_at(staged.dir_fd(), staged.name(), &new_meta)
-                                .map_err(at(staged.path()))?;
+                        let (staged_id, _) = TargetIdentity::for_staged(&staged, &new_meta)?;
                         PreparedAction::CreateLeaf { staged, staged_id }
                     }
                     PreparedEntry::MetaOnly(_) => unreachable!(),
@@ -1360,9 +1356,7 @@ impl PreparedMutation {
                 PreparedEntry::File(source, meta) => {
                     let new_meta = meta.into_file_metadata();
                     let staged = stage_prepared(root, StageableEntry::File(source, meta))?;
-                    let (staged_id, staged_meta) =
-                        TargetIdentity::for_staged_at(staged.dir_fd(), staged.name(), &new_meta)
-                            .map_err(at(staged.path()))?;
+                    let (staged_id, staged_meta) = TargetIdentity::for_staged(&staged, &new_meta)?;
                     PreparedAction::ForceInstallLeaf {
                         staged,
                         staged_id,
@@ -1372,9 +1366,7 @@ impl PreparedMutation {
                 PreparedEntry::Symlink(source, meta) => {
                     let new_meta = meta.into_file_metadata();
                     let staged = stage_prepared(root, StageableEntry::Symlink(source, meta))?;
-                    let (staged_id, staged_meta) =
-                        TargetIdentity::for_staged_at(staged.dir_fd(), staged.name(), &new_meta)
-                            .map_err(at(staged.path()))?;
+                    let (staged_id, staged_meta) = TargetIdentity::for_staged(&staged, &new_meta)?;
                     PreparedAction::ForceInstallLeaf {
                         staged,
                         staged_id,
@@ -1669,6 +1661,12 @@ fn apply_create_leaf(
             return Err(err);
         }
     };
+    if let Err(err) = staged.verify_identity() {
+        drop(_widen);
+        drop(parent_fd);
+        cleanup_empty_parents_at(root, &created_parents);
+        return Err(err);
+    }
     match rename_noreplace_at(
         staged.dir_fd(),
         staged.name(),
@@ -1794,6 +1792,7 @@ fn apply_replace(
         SwapOutcome::Unsupported(mut staged, staged_id) => {
             // Fallback when OS/filesystem lacks atomic rename exchange.
             if expected.expects_dir() {
+                staged.verify_identity()?;
                 if unsafe {
                     libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR)
                 } != 0
@@ -1806,6 +1805,17 @@ fn apply_replace(
                         return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
                     }
                     return Err(at(&target)(err));
+                }
+                if let Err(err) = staged.verify_identity() {
+                    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), leaf.as_ptr(), 0o755) } == 0 {
+                        let _ = apply_mode_and_mtime_at(
+                            parent_fd.as_raw_fd(),
+                            &leaf,
+                            &target,
+                            pre_verified.as_meta(),
+                        );
+                    }
+                    return Err(err);
                 }
                 match rename_noreplace_at(
                     staged.dir_fd(),
@@ -1861,9 +1871,7 @@ fn apply_replace(
                     }
                 }
             } else {
-                let (_, actual_staged_meta) =
-                    TargetIdentity::for_staged_at(staged.dir_fd(), staged.name(), &new_meta)
-                        .map_err(at(staged.path()))?;
+                let (_, actual_staged_meta) = TargetIdentity::for_staged(&staged, &new_meta)?;
                 let Some(displaced) = move_to_displaced_with_record(
                     root,
                     target_rel,
@@ -1875,6 +1883,10 @@ fn apply_replace(
                 else {
                     return Ok(TxOutcome::Diverged(ObservedEntry::Absent));
                 };
+                if let Err(err) = staged.verify_identity() {
+                    let _ = displaced.restore_noreplace_or_quarantine(target_rel, &target);
+                    return Err(err);
+                }
                 match rename_noreplace_at(
                     staged.dir_fd(),
                     staged.name(),
@@ -2047,6 +2059,7 @@ fn install_over_moved_displaced(
     disposition: &DisplacedDisposition,
     defer: Option<&mut DirSyncBatch>,
 ) -> Result<TxOutcome<AppliedMutation>, ApplyError> {
+    staged.verify_identity()?;
     let displaced = move_to_displaced_with_record(
         root,
         target_rel,
@@ -2055,6 +2068,12 @@ fn install_over_moved_displaced(
         Some(staged_id.dev_ino()),
         Some(staged_meta),
     )?;
+    if let Err(err) = staged.verify_identity() {
+        if let Some(d) = displaced {
+            let _ = d.restore_noreplace_or_quarantine(target_rel, &target);
+        }
+        return Err(err);
+    }
     match renameat_fd(staged.dir_fd(), staged.name(), parent_fd, leaf) {
         Ok(()) => {
             let _ = staged.disarm();
@@ -2320,6 +2339,12 @@ fn apply_force_install_leaf(
         }
     };
     for attempt in 0..4 {
+        if let Err(err) = staged.verify_identity() {
+            drop(_widen);
+            drop(parent_fd);
+            cleanup_empty_parents_at(root, &created_parents);
+            return Err(err);
+        }
         match rename_noreplace_at(
             staged.dir_fd(),
             staged.name(),
